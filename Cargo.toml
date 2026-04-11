@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "core_pipeline",
+    "cli_interface",
+    "device_manager",
+    "project-x-types",
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

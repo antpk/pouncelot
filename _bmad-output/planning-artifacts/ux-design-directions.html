@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Project X - Design Directions</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #0a0a0a; color: #e5e5e5; font-family: 'Inter', sans-serif; }
+        .mockup-card { background: #171717; border: 1px solid #262626; border-radius: 8px; overflow: hidden; }
+        .video-placeholder { background: #262626; aspect-ratio: 16/9; display: flex; align-items: center; justify-content: center; color: #525252; }
+        .accent-cyan { color: #22d3ee; }
+        .bg-accent-cyan { background-color: #22d3ee; }
+        .accent-amber { color: #fbbf24; }
+        .bg-accent-amber { background-color: #fbbf24; }
+    </style>
+</head>
+<body class="p-8">
+    <header class="mb-12 text-center">
+        <h1 class="text-4xl font-bold mb-2">Project X</h1>
+        <p class="text-zinc-500 text-lg">Design Direction Showcase</p>
+    </header>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+        
+        <!-- Direction 1: The Stealth Pilot -->
+        <div class="mockup-card">
+            <div class="p-4 border-b border-zinc-800 text-sm font-bold uppercase tracking-widest text-zinc-500">Direction 1: Stealth Pilot</div>
+            <div class="video-placeholder relative">
+                <span class="text-xs italic text-zinc-600 text-center p-4">Ultra-minimalist: Video occupies 98% of space. Status hints appear as tiny, glowing cyan pulses at the corner.</span>
+                <div class="absolute top-4 right-4 w-2 h-2 rounded-full bg-accent-cyan animate-pulse"></div>
+            </div>
+            <div class="p-6">
+                <h3 classs="font-semibold text-lg mb-2">Ultra-Minimalist</h3>
+                <p class="text-sm text-zinc-400 mb-4">Focus on maximum real estate. Zero visual noise.</p>
+                <div class="text-xs text-zinc-500 italic">Key: High concentration, low distraction.</div>
+            </div>
+        </div>
+
+        <!-- Direction 2: The Command Deck -->
+        <div class="mockup-card">
+            <div class="p-4 border-b border-zinc-800 text-sm font-bold uppercase tracking-widest text-zinc-500">Direction 2: Command Deck</div>
+            <div class="video-placeholder relative">
+                <span class="text-xs italic text-zinc-600 text-center p-4">Structured: Organized status area at the bottom. High clarity, high confidence.</span>
+                <div class="absolute bottom-0 left-0 w-full h-12 bg-black/60 border-t border-zinc-800 flex items-center px-4 space-x-4">
+                    <div class="w-3 h-3 rounded-full bg-accent-cyan"></div>
+                    <div class="text-[10px] font-mono uppercase tracking-tighter text-zinc-400">Feed 02: Active | Latency: 12ms</div>
+                </div>
+            </div>
+            <div class="p-6">
+                <h3 class="font-semibold text-lg mb-2">Structured Confidence</h3>
+                <p class="text-sm text-zinc-400 mb-4">Clear, organized information hierarchy.</p>
+                <div class="text-xs text-zinc-500 italic">Key: Total situational awareness.</div>
+            </div>
+        </div>
+
+        <!-- Direction 3: The Kinetic Interface -->
+        <div class="mockup-card">
+            <div class="p-4 border-b border-zinc-800 text-sm font-bold uppercase tracking-widest text-zinc-500">Direction 3: Kinetic</div>
+            <div class="video-placeholder relative overflow-hidden">
+                <span class="text-xs italic text-zinc-600 text-center p-4">Motion-centric: Subtle, high-speed transitions and active feedback.</span>
+                <div class="absolute inset-x-0 top-1/2 h-[1px] bg-accent-cyan/50 animate-[ping_1s_linear_infinite]"></div>
+            </div>
+            <div class="p-6">
+                <h3 class="font-semibold text-lg mb-2">High-Velocity Feedback</h3>
+                <p class="text-sm text-zinc-400 mb-4">Emphasizing the "Speed King" momentum.</p>
+                <div class="text-xs text-zinc-500 italic">Key: Immediate gratification.</div>
+            </div>
+        </div>
+
+    </div>
+
+    <footer class="mt-20 text-center text-zinc-600 text-sm">
+        <p>Select a direction to refine or combine elements.</p>
+    </footer>
+</body>
+</html>
