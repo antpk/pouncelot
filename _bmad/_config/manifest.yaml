@@ -1,21 +1,22 @@
 installation:
-  version: 6.2.2
+  version: 6.4.0
   installDate: 2026-04-09T22:50:29.845Z
-  lastUpdated: 2026-04-09T22:50:29.845Z
+  lastUpdated: 2026-04-25T14:21:10.766Z
 modules:
   - name: core
-    version: 6.2.2
+    version: 6.4.0
     installDate: 2026-04-09T22:50:29.845Z
-    lastUpdated: 2026-04-09T22:50:29.845Z
+    lastUpdated: 2026-04-25T14:21:10.765Z
     source: built-in
     npmPackage: null
     repoUrl: null
   - name: bmm
-    version: 6.2.2
+    version: 6.4.0
     installDate: 2026-04-09T22:50:29.816Z
-    lastUpdated: 2026-04-09T22:50:29.845Z
+    lastUpdated: 2026-04-25T14:21:10.766Z
     source: built-in
     npmPackage: null
     repoUrl: null
 ides:
   - opencode
+  - github-copilot

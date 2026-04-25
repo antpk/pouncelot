@@ -1,0 +1,5 @@
+_bmad_venv/
+**/__pycache__/
+*.pyc
+_bmad-output/**/*.pyc
+target/
