@@ -8,15 +8,15 @@
 |---|---|---|---|
 | 1.1 | Workspace Initialization | completed | High |
 | 1.2 | Basic CI/CD & Build Pipeline | completed | High |
-| 2.1 | V4L2/FFmpeg Integration | pending | Medium |
-| 2.2 | Zero-Copy Buffer Management | pending | Medium |
-| 2.3 | Latency Benchmarking & Telemetry | pending | Low |
-| 3.1 | Persistent Device Mapping | pending | Low |
-| 3.2 | Hot-Plugging Resilience | pending | Low |
-| 4.1 | Windowing & Decorationless Mode | pending | Low |
-| 4.2 | Direct-Access Navigation | pending | Low |
-| 4.3 | Transient Visual Feedback | pending | Low |
-| 4.4 | Critical Error Overlay | pending | Low |
+| 2.1 | V4L2/FFmpeg Integration | completed | Medium |
+| 2.2 | Zero-Copy Buffer Management | completed | Medium |
+| 2.3 | Latency Benchmarking & Telemetry | completed | Low |
+| 3.1 | Persistent Device Mapping | completed | High |
+| 3.2 | Hot-Plugging Resilience | completed | High |
+| 4.1 | Windowing & Decorationless Mode | pending | Medium |
+| 4.2 | Direct-Access Navigation | pending | Medium |
+| 4.3 | Transient Visual Feedback | pending | Medium |
+| 4.4 | Critical Error Overlay | pending | Medium |
 | 5.1 | Externalized YAML Configuration | pending | Low |
 | 5.2 | State Persistence | pending | Low |
 

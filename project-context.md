@@ -16,3 +16,15 @@
 ### Autonomy vs. Consultation
 - **Autonomous Analysis**: Do not pause or request permission for routine investigative actions, such as reading files, searching the codebase, or performing technical research to gather context. Proceed with these tasks automatically.
 - **Significant Decisions**: Stop and seek user input when faced with significant architectural choices, major refactors, changes to project structure, or decisions that require human preference/judgment.
+
+### Containerized Development & Testing
+- **Environment Constraint**: The local development environment has linker issues (e.g., `cannot find crtbeginS.o`). **Always use containerized builds and tests — never run `cargo` directly on the host.**
+- **Makefile Targets** (defined in the project-root `Makefile`):
+    - `make build` — Builds the container image (`podman build -t project-x-build .`)
+    - `make test` — Runs `cargo test` inside the container image
+    - `make dev-test ARGS="..."` — Runs `cargo test` inside the container with host device mounts (`/dev/video0`) for hardware-access testing
+- **Container Image**: Uses `rust:1.82-slim-bookworm` with FFmpeg/system dependencies pre-installed.
+- **When to use which**:
+    - `make build` → after any source or `Cargo.toml` changes, before testing
+    - `make test` → for general test runs and CI
+    - `make dev-test ARGS="test_name"` → when tests need access to real hardware (e.g., V4L2 video devices)
