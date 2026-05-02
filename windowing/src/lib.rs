@@ -1,0 +1,42 @@
+/// # Windowing Crate — GTK4 Windowing Layer for Project X
+///
+/// Provides a decorationless, positionable window system backed by GTK4
+/// with support for both Wayland and X11 display backends.
+///
+/// ## Architecture
+///
+/// The windowing crate is the **presentation layer** for Project X — it
+/// creates and manages the decorationless window that displays video frames
+/// captured from V4L2/FFmpeg in `core_pipeline`.
+///
+/// ## Quick Start
+///
+/// ```no_run
+/// use windowing::{WindowManager, WindowConfig, DisplayManager};
+///
+/// // Enumerate monitors
+/// let monitors = DisplayManager::monitors();
+///
+/// // Create window configuration
+/// let config = WindowConfig::default();
+///
+/// // Create and show the window
+/// let wm = WindowManager::new(config);
+/// wm.show();
+///
+/// // The window is decorationless, 1920x1080, at position (0, 0)
+/// ```
+///
+/// ## Module Organization
+///
+/// - `config` — `WindowConfig` and `MonitorInfo` types
+/// - `monitor` — `DisplayManager` for monitor enumeration and backend detection
+/// - `window` — `WindowManager` for window creation and lifecycle
+
+pub mod config;
+pub mod monitor;
+pub mod window;
+
+pub use config::{MonitorInfo, WindowConfig};
+pub use monitor::DisplayManager;
+pub use window::WindowManager;

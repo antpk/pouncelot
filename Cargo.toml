@@ -5,6 +5,7 @@ members = [
     "cli_interface",
     "device_manager",
     "project-x-types",
+    "windowing",
 ]
 
 [profile.release]

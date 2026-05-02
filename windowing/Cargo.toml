@@ -1,0 +1,23 @@
+[package]
+name = "windowing"
+version = "0.1.0"
+edition = "2021"
+description = "GTK4-based windowing layer for Project X — decorationless, positionable, monitor-aware windows"
+
+[features]
+default = ["v4_8"]
+v4_8 = ["gtk4/v4_8"]
+v4_10 = ["gtk4/v4_10"]
+v4_12 = ["gtk4/v4_12"]
+v4_14 = ["gtk4/v4_14"]
+v4_16 = ["gtk4/v4_16"]
+
+[dependencies]
+gtk4 = { version = "0.10", features = ["v4_10"] }
+gdk4 = { version = "0.10" }
+glib = "0.21"
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+serde_yaml = "0.9"
