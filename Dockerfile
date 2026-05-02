@@ -13,25 +13,12 @@ RUN apt-get update && apt-get install -y \
     libavfilter-dev \
     libavdevice-dev \
     libgtk-4-dev \
+    xvfb \
     clang \
     libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# --- Stage 1: Copy manifests first to cache dependency downloads ---
-COPY Cargo.toml Cargo.lock .
-COPY core_pipeline/Cargo.toml core_pipeline/
-COPY project-x-types/Cargo.toml project-x-types/
-COPY cli_interface/Cargo.toml cli_interface/
-COPY device_manager/Cargo.toml device_manager/
-COPY windowing/Cargo.toml windowing/
+# No COPY needed — source is always mounted via -v in Makefile
 
-# Download dependencies while source code is still cached (invalidates this layer only on dep changes)
-RUN cargo check --all-targets 2>&1 || true
-
-# --- Stage 2: Copy source code and build ---
-COPY . .
-
-# Build the entire workspace
-CMD ["cargo", "build", "--release"]

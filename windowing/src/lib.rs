@@ -32,11 +32,14 @@
 /// - `config` — `WindowConfig` and `MonitorInfo` types
 /// - `monitor` — `DisplayManager` for monitor enumeration and backend detection
 /// - `window` — `WindowManager` for window creation and lifecycle
+/// - `input` — `InputManager` for direct-access navigation (Story 4.2)
 
 pub mod config;
 pub mod monitor;
 pub mod window;
+pub mod input;
 
-pub use config::{MonitorInfo, WindowConfig};
+pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
 pub use monitor::DisplayManager;
 pub use window::WindowManager;
+pub use input::{InputManager, InputEvent};
