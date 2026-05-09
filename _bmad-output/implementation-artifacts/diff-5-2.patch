@@ -1,0 +1,526 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 382ae83..31f7754 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -223,6 +223,62 @@ dependencies = [
+  "serde_yaml",
+ ]
+ 
++[[package]]
++name = "crossbeam"
++version = "0.8.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1137cd7e7fc0fb5d3c5a8678be38ec56e819125d8d7907411fe24ccb943faca8"
++dependencies = [
++ "crossbeam-channel",
++ "crossbeam-deque",
++ "crossbeam-epoch",
++ "crossbeam-queue",
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-channel"
++version = "0.5.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
++dependencies = [
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-deque"
++version = "0.8.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9dd111b7b7f7d55b72c0a6ae361660ee5853c9af73f70c3c2ef6858b950e2e51"
++dependencies = [
++ "crossbeam-epoch",
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-epoch"
++version = "0.9.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
++dependencies = [
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-queue"
++version = "0.3.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0f58bbc28f91df819d0aa2a2c00cd19754769c2fad90579b3592b1c9ba7a3115"
++dependencies = [
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-utils"
++version = "0.8.21"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
++
+ [[package]]
+ name = "device_manager"
+ version = "0.1.0"
+@@ -1587,6 +1643,7 @@ name = "windowing"
+ version = "0.1.0"
+ dependencies = [
+  "cairo-rs 0.20.12",
++ "crossbeam",
+  "device_manager",
+  "egui",
+  "gdk4",
+@@ -1596,6 +1653,7 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "serde_yaml",
++ "tempfile",
+ ]
+ 
+ [[package]]
+diff --git a/device_manager/src/config.rs b/device_manager/src/config.rs
+index c405b29..f7df6ec 100644
+--- a/device_manager/src/config.rs
++++ b/device_manager/src/config.rs
+@@ -170,6 +170,19 @@ impl From<&MonitorConfig> for crate::monitor::MonitorConfig {
+     }
+ }
+ 
++/// Application state — persisted across restarts.
++///
++/// Stored in a separate file (`state.yaml`) from the main config
++/// to avoid mixing user-editable config with auto-written state.
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++#[serde(default, deny_unknown_fields)]
++pub struct State {
++    /// The last active feed index (0-based).
++    /// `None` means no previous state (first run).
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub active_feed: Option<usize>,
++}
++
+ /// Unified application configuration that aggregates all config sections.
+ ///
+ /// This is the root config type loaded from `~/.config/project-x/config.yaml`.
+@@ -202,6 +215,12 @@ pub struct AppConfig {
+     /// Device monitor polling settings.
+     #[serde(default)]
+     pub monitor: MonitorConfig,
++
++    /// Application state (persisted across restarts).
++    /// Note: This field is NOT written to config.yaml. State is stored
++    /// separately in `state.yaml` to avoid mixing user edits with auto-writes.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub state: Option<State>,
+ }
+ 
+ /// Window configuration — re-exported from windowing crate.
+@@ -595,6 +614,84 @@ pub fn load_default_config() -> Result<AppConfig, ConfigError> {
+     load_config(path.to_str().unwrap_or("~/.config/project-x/config.yaml"))
+ }
+ 
++// ============================================================
++// State Persistence (Story 5.2)
++// ============================================================
++
++/// Default path for the state file.
++pub const DEFAULT_STATE_PATH: &str = "~/.config/project-x/state.yaml";
++
++/// Get the default state file path.
++pub fn default_state_path() -> PathBuf {
++    default_config_dir().join("state.yaml")
++}
++
++/// Load the last active feed from the state file.
++///
++/// # Arguments
++///
++/// * `path` — Path to the state file (supports `~` for home directory).
++///
++/// # Returns
++///
++/// * `Some(usize)` — The last active feed index.
++/// * `None` — No state file exists or it is empty/invalid.
++///
++/// # Error Handling
++///
++/// All errors are non-fatal. Missing files, malformed YAML, and out-of-range
++/// feed indices all return `None`, causing the caller to default to feed 0.
++pub fn load_state(path: &str) -> Option<usize> {
++    let resolved = resolve_config_path(path);
++
++    if !resolved.exists() {
++        return None;
++    }
++
++    let content = std::fs::read_to_string(&resolved).ok()?;
++    let state: State = serde_yaml::from_str(&content).ok()?;
++    state.active_feed
++}
++
++/// Save the current active feed to the state file.
++///
++/// Uses an atomic write pattern: write to a temporary file, then rename.
++/// This prevents corruption if the write is interrupted.
++///
++/// # Arguments
++///
++/// * `path` — Path to the state file (supports `~` for home directory).
++/// * `active_feed` — The feed index to save.
++///
++/// # Returns
++///
++/// * `Ok(())` — State saved successfully.
++/// * `Err(ConfigError)` — Error during save (file not writable, I/O error, etc.).
++pub fn save_state(path: &str, active_feed: usize) -> Result<(), ConfigError> {
++    let resolved = resolve_config_path(path);
++
++    // Ensure parent directory exists
++    if let Some(dir) = resolved.parent() {
++        std::fs::create_dir_all(dir).map_err(|e| ConfigError::IoError(e.to_string()))?;
++    }
++
++    let state = State {
++        active_feed: Some(active_feed),
++    };
++
++    let yaml = serde_yaml::to_string(&state)
++        .map_err(|e| ConfigError::ParseError(e.to_string()))?;
++
++    // Atomic write: write to temp file, then rename
++    let temp_path = resolved.with_extension("state.yaml.tmp");
++    std::fs::write(&temp_path, &yaml)
++        .map_err(|e| ConfigError::IoError(e.to_string()))?;
++    std::fs::rename(&temp_path, &resolved)
++        .map_err(|e| ConfigError::IoError(e.to_string()))?;
++
++    Ok(())
++}
++
+ // ============================================================
+ // Helper module path aliases for From<> implementations
+ // ============================================================
+@@ -1059,4 +1156,123 @@ window:
+         let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+         assert!(result.is_err(), "Expected parse error for unknown field 'titl'");
+     }
++
++    // ============================================================
++    // ============================================================
++
++    #[test]
++    fn state_default_is_empty() {
++        let state = State::default();
++        assert_eq!(state.active_feed, None);
++    }
++
++    #[test]
++    fn state_serde_roundtrip() {
++        let state = State { active_feed: Some(3) };
++        let yaml = serde_yaml::to_string(&state).unwrap();
++        assert!(yaml.contains("active_feed: 3"));
++        let deserialized: State = serde_yaml::from_str(&yaml).unwrap();
++        assert_eq!(deserialized.active_feed, Some(3));
++    }
++
++    #[test]
++    fn state_serde_serializes_none_as_absent() {
++        let state = State { active_feed: None };
++        let yaml = serde_yaml::to_string(&state).unwrap();
++        // skip_serializing_if should omit the field entirely
++        assert!(!yaml.contains("active_feed"));
++    }
++
++    #[test]
++    fn save_and_load_state_roundtrip() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("state.yaml");
++        let path = state_path.to_str().unwrap();
++
++        // Save state
++        let result = save_state(path, 5);
++        assert!(result.is_ok());
++
++        // Verify file exists
++        assert!(state_path.exists());
++
++        // Load state
++        let loaded = load_state(path);
++        assert_eq!(loaded, Some(5));
++    }
++
++    #[test]
++    fn load_state_missing_file_returns_none() {
++        let result = load_state("/nonexistent/path/state.yaml");
++        assert_eq!(result, None);
++    }
++
++    #[test]
++    fn load_state_malformed_file_returns_none() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("state.yaml");
++        let mut file = std::fs::File::create(&state_path).unwrap();
++        use std::io::Write;
++        writeln!(file, "not: valid: yaml: {{broken}}").unwrap();
++        drop(file);
++
++        let result = load_state(state_path.to_str().unwrap());
++        assert_eq!(result, None);
++    }
++
++    #[test]
++    fn load_state_empty_file_returns_none() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("state.yaml");
++        std::fs::write(&state_path, "").unwrap();
++
++        let result = load_state(state_path.to_str().unwrap());
++        assert_eq!(result, None);
++    }
++
++    #[test]
++    fn save_state_creates_parent_directory() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("subdir").join("state.yaml");
++        let path = state_path.to_str().unwrap();
++
++        let result = save_state(path, 2);
++        assert!(result.is_ok());
++        assert!(state_path.exists());
++    }
++
++    #[test]
++    fn save_state_atomic_write_no_tmp_remaining() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("state.yaml");
++        let path = state_path.to_str().unwrap();
++
++        save_state(path, 1).unwrap();
++
++        // After successful atomic write, no .tmp file should remain
++        let tmp_path = temp.path().join("state.yaml.state.yaml.tmp");
++        assert!(!tmp_path.exists());
++    }
++
++    #[test]
++    fn state_with_feed_zero() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("state.yaml");
++        let path = state_path.to_str().unwrap();
++
++        save_state(path, 0).unwrap();
++        let loaded = load_state(path);
++        assert_eq!(loaded, Some(0));
++    }
++
++    #[test]
++    fn state_with_large_feed_index() {
++        let temp = TempDir::new().unwrap();
++        let state_path = temp.path().join("state.yaml");
++        let path = state_path.to_str().unwrap();
++
++        save_state(path, 999).unwrap();
++        let loaded = load_state(path);
++        assert_eq!(loaded, Some(999));
++    }
+ }
+diff --git a/device_manager/src/lib.rs b/device_manager/src/lib.rs
+index ebdac75..9d451a1 100644
+--- a/device_manager/src/lib.rs
++++ b/device_manager/src/lib.rs
+@@ -17,6 +17,11 @@ pub use config::{
+     AppConfig, WindowConfig, InputConfig, MonitorConfig, PipelineConfig, Edge,
+     DEFAULT_CONFIG_PATH,
+ };
++
++// State persistence (Story 5.2)
++pub use config::{
++    default_state_path, DEFAULT_STATE_PATH, State, save_state, load_state,
++};
+ pub use device::{DeviceMapping, DeviceState};
+ pub use discovery::{enumerate_devices, generate_device_name, parse_by_id_name};
+ pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
+diff --git a/windowing/Cargo.toml b/windowing/Cargo.toml
+index c72adf4..a95d53f 100644
+--- a/windowing/Cargo.toml
++++ b/windowing/Cargo.toml
+@@ -22,6 +22,8 @@ serde_json = "1.0"
+ egui = "0.33"
+ cairo-rs = "0.20"
+ device_manager = { path = "../device_manager" }
++crossbeam = "0.8"
+ 
+ [dev-dependencies]
+ serde_yaml = "0.9"
++tempfile = "3"
+diff --git a/windowing/src/lib.rs b/windowing/src/lib.rs
+index 1fee550..1cefcf3 100644
+--- a/windowing/src/lib.rs
++++ b/windowing/src/lib.rs
+@@ -43,6 +43,7 @@ pub mod input;
+ pub mod visual_feedback;
+ pub mod trigger_latency;
+ pub mod feed_id_flash;
++pub mod state_saver;
+ 
+ pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
+ pub use monitor::DisplayManager;
+@@ -55,6 +56,7 @@ pub use trigger_latency::{
+ };
+ pub use feed_id_flash::{ErrorState, FeedIdFlash, FeedIdFlashConfig};
+ pub use window::DeviceStatus;
++pub use state_saver::StateSaver;
+ 
+ // ================================================================
+ // Device Event Telemetry (Story 4.4)
+diff --git a/windowing/src/window.rs b/windowing/src/window.rs
+index 37a756f..e64d7bf 100644
+--- a/windowing/src/window.rs
++++ b/windowing/src/window.rs
+@@ -22,6 +22,7 @@ use crate::config::{MonitorInfo, WindowConfig};
+ use crate::feed_id_flash::{FeedIdFlash, FeedIdFlashConfig};
+ use crate::input::{InputEvent, InputManager};
+ use crate::monitor::DisplayManager;
++use crate::state_saver::StateSaver;
+ use crate::trigger_latency::{LatencyThresholds, TriggerLatencyTracker, TriggerLatencyReport, measure_trigger_latency};
+ use crate::visual_feedback::{FeedbackColor, VisualFeedback};
+ 
+@@ -84,6 +85,9 @@ pub struct WindowManager {
+     /// Active device status (Story 4.4).
+     /// Used to determine when to show the persistent error overlay.
+     device_status: std::sync::Arc<std::sync::atomic::AtomicU8>,
++    /// State saver for persisting active feed across restarts (Story 5.2).
++    /// Created via `setup_state_saver()` — `None` until configured.
++    state_saver: Option<StateSaver>,
+ }
+ 
+ impl WindowManager {
+@@ -159,6 +163,7 @@ impl WindowManager {
+             current_feed: AtomicUsize::new(usize::MAX), // sentinel: no feed set
+             total_feeds: AtomicUsize::new(0),
+             device_status: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(DeviceStatus::Active as u8)),
++            state_saver: None,
+         };
+ 
+         wm.configure_window();
+@@ -348,6 +353,8 @@ impl WindowManager {
+         let new_index = input.cycle_next(total);
+         self.current_feed.store(new_index, Ordering::SeqCst);
+         debug!("Cycled next to feed {}", new_index);
++        // Persist state (AC-1, AC-5)
++        self.request_state_save(new_index);
+         new_index
+     }
+ 
+@@ -370,6 +377,8 @@ impl WindowManager {
+         let new_index = input.cycle_prev(total);
+         self.current_feed.store(new_index, Ordering::SeqCst);
+         debug!("Cycled prev to feed {}", new_index);
++        // Persist state (AC-1, AC-5)
++        self.request_state_save(new_index);
+         new_index
+     }
+ 
+@@ -388,6 +397,8 @@ impl WindowManager {
+             InputEvent::FeedSwitch(feed_index, trigger_timestamp) => {
+                 self.current_feed.store(feed_index, Ordering::SeqCst);
+                 debug!("Direct feed switch to {}", feed_index);
++                // Persist state (AC-1, AC-5) — fire-and-forget, non-blocking
++                self.request_state_save(feed_index);
+                 // Trigger confirmation pulse (AC 1)
+                 if let Some(vf) = &self.visual_feedback {
+                     vf.show_pulse();
+@@ -825,6 +836,90 @@ impl WindowManager {
+     pub fn application(&self) -> &Application {
+         &self.app
+     }
++
++    // ================================================================
++    // State Persistence (Story 5.2)
++    // ================================================================
++
++    /// Restore the last active feed from the state file.
++    ///
++    /// Loads the saved feed index from `state.yaml` and sets it as the
++    /// current feed. This should be called after `set_total_feeds()`
++    /// but before `show()`.
++    ///
++    /// # Returns
++    ///
++    /// * `true` — A saved feed was found and restored.
++    /// * `false` — No state file exists or it was empty (defaults to feed 0).
++    ///
++    /// # Safety
++    ///
++    /// If the restored feed index is >= `total_feeds`, it is clamped to 0.
++    /// This prevents out-of-bounds access if the config changed between runs.
++    ///
++    /// # AC Traceability
++    ///
++    /// - AC-2: Loads last active feed on startup
++    /// - AC-3: Defaults to feed 0 if no state exists
++    pub fn restore_last_feed(&mut self) -> bool {
++        let total = self.total_feeds.load(Ordering::SeqCst);
++
++        // If total_feeds is 0, we can't restore anything meaningful
++        if total == 0 {
++            debug!("Total feeds is 0, skipping state restore");
++            return false;
++        }
++
++        match device_manager::load_state(device_manager::DEFAULT_STATE_PATH) {
++            Some(saved_feed) => {
++                // Clamp to valid range
++                let feed = if saved_feed < total {
++                    saved_feed
++                } else {
++                    debug!(
++                        "Saved feed {} >= total feeds {}, clamping to 0",
++                        saved_feed, total
++                    );
++                    0
++                };
++                self.current_feed.store(feed, Ordering::SeqCst);
++                debug!("Restored last active feed: {}", feed);
++                true
++            }
++            None => {
++                debug!("No saved state found, defaulting to feed 0");
++                self.current_feed.store(0, Ordering::SeqCst);
++                false
++            }
++        }
++    }
++
++    /// Set up the state saver for persisting feed changes.
++    ///
++    /// Creates a `StateSaver` that runs on a background thread and
++    /// debounces state saves to prevent excessive disk I/O.
++    ///
++    /// # Arguments
++    ///
++    /// * `state_path` — Path to the state file (supports `~` for home directory).
++    pub fn setup_state_saver(&mut self, state_path: &str) {
++        debug!("Setting up StateSaver for path: {}", state_path);
++        self.state_saver = Some(StateSaver::new(state_path.to_string()));
++    }
++
++    /// Request a state save for the given feed index.
++    ///
++    /// This is a fire-and-forget call — it returns immediately and
++    /// the actual file write happens on the background thread.
++    ///
++    /// # Arguments
++    ///
++    /// * `feed_index` — The feed index to persist.
++    pub fn request_state_save(&self, feed_index: usize) {
++        if let Some(ref saver) = self.state_saver {
++            saver.request_save(feed_index);
++        }
++    }
+ }
+ 
+ // ================================================================

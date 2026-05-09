@@ -4,7 +4,7 @@
 **ID:** 4.4
 **Key:** 4-4-critical-error-overlay
 **Title:** Critical Error Overlay
-**Status:** review
+**Status:** done
 
 **Description:**
 Implement the high-visibility error overlay that appears when the active V4L2 device is lost or reports a hardware error. The overlay displays "SIGNAL LOST" text in pure red, centered on the screen, with a thick red border around the window edge. The overlay is non-dismissible and persists until the device is restored and the video feed returns.

@@ -49,16 +49,21 @@ struct DrawingAreaSettings {
 }
 
 impl DrawingAreaSettings {
-    fn from_area(area: &DrawingArea) -> Self {
-        Self {
-            width: area.size_request().0,
-            height: area.size_request().1,
+    fn from_area(area: &DrawingArea) -> Option<Self> {
+        let (width, height) = area.size_request();
+        // Guard against unallocated DrawingArea returning -1,-1
+        if width < 0 || height < 0 {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
             margin_end: area.margin_end(),
             margin_top: area.margin_top(),
             halign: area.halign(),
             valign: area.valign(),
             opacity: area.opacity(),
-        }
+        })
     }
 }
 
@@ -273,6 +278,12 @@ impl FeedIdFlash {
                 "FeedIdFlash: suppressing feed {} flash — error overlay active",
                 feed_index
             );
+            // Add visible suppressed-flash indicator (amber flash) for UX feedback
+            self.feed_id = Some(feed_index);
+            self.color = FeedbackColor::AMBER;
+            self.start_time = Some(Instant::now());
+            self.active = true;
+            self.start_timer();
             return;
         }
 
@@ -359,16 +370,16 @@ impl FeedIdFlash {
         drawing_area.set_opacity(opacity);
 
         // Set up egui context with screen dimensions
-        let raw_input = egui::RawInput::default();
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
                 screen_size,
             )),
-            ..raw_input
+            ..Default::default()
         };
 
-        // Run egui frame
+        // Run egui frame with render time tracking (AC: flag if > 1ms)
+        let render_start = Instant::now();
         let _output = egui_ctx.run(raw_input, |ctx| {
             // Create a top-right anchored window for the overlay
             let panel_width = 160.0;
@@ -446,13 +457,19 @@ impl FeedIdFlash {
                 });
         });
 
+        // Track render time and flag if exceeds 1ms threshold (AC)
+        let render_ms = render_start.elapsed().as_micros();
+        if render_ms > 1000 {
+            warn!(
+                "FeedIdFlash: render time {}us exceeds 1ms threshold",
+                render_ms
+            );
+        }
+
         // Always queue draw when overlay is visible (opacity > 0)
         if opacity > 0.0 {
             drawing_area.queue_draw();
         }
-    }
-
-    /// Check if the overlay is currently active (animating).
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -503,7 +520,7 @@ impl FeedIdFlash {
 
         // Store original DrawingArea settings for later restore
         if self.original_settings.is_none() {
-            self.original_settings = Some(DrawingAreaSettings::from_area(&self.drawing_area));
+            self.original_settings = DrawingAreaSettings::from_area(&self.drawing_area);
         }
 
         // Clear any transient flash
@@ -565,6 +582,9 @@ impl FeedIdFlash {
             self.drawing_area.set_halign(settings.halign);
             self.drawing_area.set_valign(settings.valign);
             self.drawing_area.queue_resize();
+        } else {
+            // No settings saved — hide the DrawingArea as fallback
+            self.drawing_area.set_opacity(0.0);
         }
 
         // Hide the DrawingArea
@@ -586,7 +606,10 @@ impl FeedIdFlash {
             ErrorState::None => "SIGNAL LOST".to_string(),
         };
 
-        let timer_id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        // Use idle_add instead of timeout_add_local to avoid race conditions
+        // with clear_error() resizing the DrawingArea during render.
+        // idle_add fires only when GTK is idle, ensuring safe ordering.
+        let timer_id = glib::idle_add(move || {
             // Render the error overlay frame
             Self::render_error_frame(
                 &drawing_area,
@@ -634,20 +657,16 @@ impl FeedIdFlash {
                 .resizable(false)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    // Draw thick red border around the entire screen
+                    // Draw thick red border around the entire screen using rect_stroke
+                    // for consistent corner rendering (avoids line-segment overlap)
                     let rect = ui.max_rect();
                     let border_thickness: f32 = 8.0;
 
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            egui::pos2(rect.left(), rect.top()),
-                            egui::pos2(rect.right(), rect.top()),
-                            egui::pos2(rect.right(), rect.bottom()),
-                            egui::pos2(rect.left(), rect.bottom()),
-                            egui::pos2(rect.left(), rect.top()),
-                        ],
+                    ui.painter().rect_stroke(
+                        rect,
+                        egui::epaint::CornerRadius::ZERO,
                         egui::Stroke::new(border_thickness, egui::Color32::from_rgb(255, 0, 0)),
-                    ));
+                    );
 
                     // Centered "SIGNAL LOST" text
                     let text = message;

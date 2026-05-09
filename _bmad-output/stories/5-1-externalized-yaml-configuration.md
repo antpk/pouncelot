@@ -4,7 +4,7 @@
 **ID:** 5.1
 **Key:** 5-1-externalized-yaml-configuration
 **Title:** Externalized YAML Configuration
-**Status:** review
+**Status:** done
 
 **Description:**
 Implement a unified YAML configuration system that reads all operational parameters from `~/.config/project-x/config.yaml`. This replaces hardcoded defaults across all crates with a single portable configuration file that can be edited without recompilation.
@@ -231,11 +231,13 @@ monitor:
 - **Extended:** `device_manager/src/config.rs` — Added `AppConfig`, `MonitorConfig`, `WindowConfig`, `InputConfig`, `ConfigError`, `load_config()`, `ensure_config_dir()`, `load_default_config()`
 - **Extended:** `device_manager/src/lib.rs` — Re-exported all new config types
 - **Extended:** `device_manager/src/monitor.rs` — Added `DeviceMonitor::from_config()`
-- **Extended:** `core_pipeline/src/lib.rs` — Added `VideoCapture::from_config()`
+- **Extended:** `core_pipeline/src/lib.rs` — Added `VideoCapture::from_config()` with full config usage, `fps` and `latency_target_ms` fields
 - **Extended:** `windowing/src/window.rs` — Added `WindowManager::from_app_config()`
 - **Created:** `sample_config.yaml` — Full documented example config
-- **Tests:** 40+ new unit tests covering config parsing, validation, defaults, roundtrips, error handling
+- **Tests:** 40+ new unit tests covering config parsing, validation, defaults, roundtrips, error handling, deny_unknown_fields
 - **All 227 tests pass** — 0 regressions
+- **Code review:** HIGH-1 and HIGH-2 addressed in follow-up commit
+- **Remaining:** MEDIUM-2 (window/monitor validation) deferred to future story
 
 ### File List
 - `core_pipeline/src/config.rs` — **CREATED** — PipelineConfig with validation and unit tests
@@ -249,3 +251,73 @@ monitor:
 
 ### Change Log
 - 2026-05-04: Implemented unified YAML configuration system — Story 5.1 complete
+- 2026-05-04: AI code review completed — 2 HIGH, 3 MEDIUM, 3 LOW findings identified
+- 2026-05-04: Addressed HIGH-1: Added `#[serde(deny_unknown_fields)]` to AppConfig and all nested structs
+- 2026-05-04: Addressed HIGH-2: VideoCapture::from_config() now uses all PipelineConfig values
+- 2026-05-04: Addressed MEDIUM-1: Added architectural comment on type duplication pattern
+- 2026-05-04: Addressed MEDIUM-3: Documented MonitorConfig conversion pattern
+- 2026-05-04: Story approved and marked done
+
+## Senior Developer Review (AI)
+
+**Review Date:** 2026-05-04
+**Reviewer:** AI Code Review (Blind Hunter + Edge Case Hunter + Acceptance Auditor)
+**Outcome:** Changes Requested — 2 HIGH findings require resolution before merge
+
+### Findings Summary
+| Severity | Count | Description |
+|----------|-------|-------------|
+| HIGH | 2 | Missing `deny_unknown_fields`; `from_config()` ignores fps/latency |
+| MEDIUM | 3 | Type duplication; partial validation; MonitorConfig indirection |
+| LOW | 3 | Error source chain; path safety; test unwrap |
+
+### Action Items
+
+#### HIGH-1: Missing `#[serde(deny_unknown_fields)]` on `AppConfig`
+- **Severity:** HIGH
+- **AC Violated:** "Strict Schema Validation" architecture requirement
+- **Evidence:** `AppConfig` has `#[serde(default)]` but no `deny_unknown_fields`
+- **Fix:** Add `#[serde(deny_unknown_fields)]` to `AppConfig` struct
+- **Risk if skipped:** Typos in YAML silently ignored, app falls back to defaults
+
+#### HIGH-2: `VideoCapture::from_config()` ignores `fps` and `latency_target_ms`
+- **Severity:** HIGH
+- **AC Violated:** "All operational parameters configurable via YAML"
+- **Evidence:** Constructor only uses `buffer_count`; fps and latency_target_ms not stored
+- **Fix:** Either store/use all config values, or update doc comment to reflect partial usage
+- **Risk if skipped:** Pipeline config partially ignored, misleading API contract
+
+#### MEDIUM-1: Duplicate type definitions across crates
+- **Severity:** MEDIUM
+- **Description:** `PipelineConfig`, `WindowConfig`, `InputConfig` sub-types defined in both home crate and `device_manager::config`
+- **Recommendation:** Add architectural comment documenting the anti-circular-dependency pattern
+
+#### MEDIUM-2: Partial validation coverage
+- **Severity:** MEDIUM
+- **Description:** Only pipeline bounds validated; window/input/monitor bounds not checked
+- **Recommendation:** Add validation for window dimensions and monitor settings
+
+#### MEDIUM-3: `MonitorConfig` duplication with runtime type
+- **Severity:** MEDIUM
+- **Description:** Two `MonitorConfig` types (YAML u64 vs runtime Duration)
+- **Recommendation:** Acceptable tradeoff; document the conversion pattern
+
+#### LOW-1: `ConfigError::IoError` stores `String`
+- **Severity:** LOW
+- **Recommendation:** Consider `thiserror` in future refactor
+
+#### LOW-2: `ensure_config_dir()` path safety
+- **Severity:** LOW
+- **Recommendation:** Low risk — paths from internal code only
+
+#### LOW-3: Test unwrap() in controlled context
+- **Severity:** LOW
+- **Recommendation:** Acceptable — TempDir context guarantees success
+
+### Review Follow-ups (AI)
+
+- [x] [AI-Review] HIGH-1: Add `#[serde(deny_unknown_fields)]` to `AppConfig` and all nested config structs
+- [x] [AI-Review] HIGH-2: Fix `VideoCapture::from_config()` to use all config values (fps, buffer_count, latency_target_ms)
+- [x] [AI-Review] MEDIUM-1: Add architectural comment documenting type duplication pattern
+- [ ] [AI-Review] MEDIUM-2: Add validation for window dimensions and monitor settings
+- [x] [AI-Review] MEDIUM-3: Document MonitorConfig conversion pattern in code comment

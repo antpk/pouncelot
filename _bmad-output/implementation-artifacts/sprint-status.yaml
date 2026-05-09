@@ -1,0 +1,76 @@
+# generated: 2026-05-04
+# last_updated: 2026-05-04T17:20:00Z
+# project: test2
+# project_key: NOKEY
+# tracking_system: file-system
+# story_location: {project-root}/_bmad-output/implementation-artifacts
+
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+#
+# Epic Status Transitions:
+#   - backlog → in-progress: Automatically when first story is created (via create-story)
+#   - in-progress → done: Manually when all stories reach 'done' status
+#
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created in stories folder
+#   - in-progress: Developer actively working
+#   - review: Ready for code review (via Dev's code-review workflow)
+#   - done: Story completed
+#
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+#
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when first story is created
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates next story after previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+
+generated: 2026-05-04
+last_updated: 2026-05-04
+project: test2
+project_key: NOKEY
+tracking_system: file-system
+story_location: "{project-root}/_bmad-output/implementation-artifacts"
+
+development_status:
+  # Epic 1: Foundation & Workspace Setup
+  epic-1: done
+  1-1-workspace-initialization: done
+  1-2-basic-ci-cd-build-pipeline: done
+  epic-1-retrospective: optional
+
+  # Epic 2: The High-Speed Pipeline
+  epic-2: done
+  2-1-v4l2-ffmpeg-integration: done
+  2-2-zero-copy-buffer-management: done
+  2-3-latency-benchmarking-telemetry: done
+  epic-2-retrospective: optional
+
+  # Epic 3: Hardware Management & Lifecycle
+  epic-3: done
+  3-1-persistent-device-mapping: done
+  3-2-hot-plugging-resilience: done
+  epic-3-retrospective: optional
+
+  # Epic 4: The "Zero-Logic" Interface
+  epic-4: in-progress
+  4-1-windowing-decorationless-mode: done
+  4-2-direct-access-navigation: done
+  4-3-transient-visual-feedback: done
+  4-4-critical-error-overlay: review
+  epic-4-retrospective: optional
+
+  # Epic 5: Configuration & Portability
+  epic-5: backlog
+  5-1-externalized-yaml-configuration: done
+  5-2-state-persistence: done
+  epic-5-retrospective: optional

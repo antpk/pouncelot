@@ -9,6 +9,7 @@
 /// `cycle_next()` / `cycle_prev()` methods that delegate to the
 /// `InputManager`'s built-in `FeedRouter`. The router handles wrapping
 /// and emits `FeedSwitch` events automatically.
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -22,6 +23,7 @@ use crate::config::{MonitorInfo, WindowConfig};
 use crate::feed_id_flash::{FeedIdFlash, FeedIdFlashConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::monitor::DisplayManager;
+use crate::state_saver::StateSaver;
 use crate::trigger_latency::{LatencyThresholds, TriggerLatencyTracker, TriggerLatencyReport, measure_trigger_latency};
 use crate::visual_feedback::{FeedbackColor, VisualFeedback};
 
@@ -84,6 +86,12 @@ pub struct WindowManager {
     /// Active device status (Story 4.4).
     /// Used to determine when to show the persistent error overlay.
     device_status: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// State saver for persisting active feed across restarts (Story 5.2).
+    /// Created via `setup_state_saver()` — `None` until configured.
+    state_saver: Option<StateSaver>,
+    /// Path to the state file, set via `setup_state_saver()`.
+    /// Used by `restore_last_feed()` to load the saved state.
+    state_path: String,
 }
 
 impl WindowManager {
@@ -154,11 +162,13 @@ impl WindowManager {
             root,
             input: None,
             visual_feedback: None,
-            feed_id_flash: FeedIdFlash::new(FeedIdFlashConfig::default(), 10),
+            feed_id_flash: RefCell::new(FeedIdFlash::new(FeedIdFlashConfig::default(), 10)),
             trigger_latency: std::sync::Arc::new(std::sync::Mutex::new(None)),
             current_feed: AtomicUsize::new(usize::MAX), // sentinel: no feed set
             total_feeds: AtomicUsize::new(0),
             device_status: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(DeviceStatus::Active as u8)),
+            state_saver: None,
+            state_path: String::new(),
         };
 
         wm.configure_window();
@@ -255,8 +265,8 @@ impl WindowManager {
     }
 
     /// Get a mutable reference to the Feed ID flash overlay.
-    pub fn feed_id_flash(&mut self) -> &mut FeedIdFlash {
-        &mut self.feed_id_flash
+    pub fn feed_id_flash(&self) -> RefCell<FeedIdFlash> {
+        self.feed_id_flash.clone()
     }
 
     /// Set up the Feed ID flash overlay with custom configuration.
@@ -270,12 +280,12 @@ impl WindowManager {
             "Setting up FeedIdFlash: duration={}ms, text_size={}pt, feeds={}",
             config.duration_ms, config.text_size, total_feeds
         );
-        self.feed_id_flash = FeedIdFlash::new(config, total_feeds);
+        *self.feed_id_flash.borrow_mut() = FeedIdFlash::new(config, total_feeds);
     }
 
     /// Check if the Feed ID flash overlay is currently active.
     pub fn is_feed_id_flash_active(&self) -> bool {
-        self.feed_id_flash.is_active()
+        self.feed_id_flash.borrow().is_active()
     }
 
     /// Set up input handling with edge detection on the given monitor.
@@ -348,6 +358,8 @@ impl WindowManager {
         let new_index = input.cycle_next(total);
         self.current_feed.store(new_index, Ordering::SeqCst);
         debug!("Cycled next to feed {}", new_index);
+        // Persist state (AC-1, AC-5)
+        self.request_state_save(new_index);
         new_index
     }
 
@@ -370,6 +382,8 @@ impl WindowManager {
         let new_index = input.cycle_prev(total);
         self.current_feed.store(new_index, Ordering::SeqCst);
         debug!("Cycled prev to feed {}", new_index);
+        // Persist state (AC-1, AC-5)
+        self.request_state_save(new_index);
         new_index
     }
 
@@ -388,12 +402,14 @@ impl WindowManager {
             InputEvent::FeedSwitch(feed_index, trigger_timestamp) => {
                 self.current_feed.store(feed_index, Ordering::SeqCst);
                 debug!("Direct feed switch to {}", feed_index);
+                // Persist state (AC-1, AC-5) — fire-and-forget, non-blocking
+                self.request_state_save(feed_index);
                 // Trigger confirmation pulse (AC 1)
                 if let Some(vf) = &self.visual_feedback {
                     vf.show_pulse();
                 }
                 // Trigger Feed ID flash overlay (Story 4.3)
-                self.feed_id_flash.show(feed_index, FeedbackColor::CYAN);
+                self.feed_id_flash.borrow_mut().show(feed_index, FeedbackColor::CYAN);
                 // Measure and record trigger-to-switch latency (Task 6)
                 if let Some(latency_ms) = measure_trigger_latency(trigger_timestamp) {
                     if let Ok(mut guard) = self.trigger_latency.lock() {
@@ -589,13 +605,13 @@ impl WindowManager {
             match status {
                 DeviceStatus::Lost => {
                     // Trigger the persistent error overlay (AC 1, AC 3)
-                    self.feed_id_flash.show_error("SIGNAL LOST");
+                    self.feed_id_flash.borrow_mut().show_error("SIGNAL LOST");
                     log::warn!("{}", event.to_log_message());
                 }
                 DeviceStatus::Active => {
                     // Clear the error overlay instantly (AC 7, AC 8)
                     // No animation — instant switch per UX Spec
-                    self.feed_id_flash.clear_error();
+                    self.feed_id_flash.borrow_mut().clear_error();
                     if event.is_recovery {
                         // Log recovery event with telemetry (Gap 3)
                         log::info!("{}", event.to_log_message());
@@ -627,7 +643,13 @@ impl WindowManager {
             0 => DeviceStatus::Active,
             1 => DeviceStatus::Lost,
             2 => DeviceStatus::Recovering,
-            _ => DeviceStatus::Active, // default to Active for unknown values
+            _ => {
+                warn!(
+                    "DeviceStatus: unknown value {} — defaulting to Active",
+                    self.device_status.load(Ordering::SeqCst)
+                );
+                DeviceStatus::Active
+            }
         }
     }
 
@@ -640,12 +662,12 @@ impl WindowManager {
     ///
     /// Add this to the window's root container to display the error overlay.
     pub fn error_drawing_area(&self) -> &gtk4::DrawingArea {
-        self.feed_id_flash.drawing_area()
+        self.feed_id_flash.borrow().drawing_area()
     }
 
     /// Check if the error overlay is currently active.
     pub fn is_error_overlay_active(&self) -> bool {
-        self.feed_id_flash.is_error_active()
+        self.feed_id_flash.borrow().is_error_active()
     }
 
     /// Update the input manager's window position to match the current window position.
@@ -824,6 +846,106 @@ impl WindowManager {
     /// Get a reference to the underlying GTK `Application`.
     pub fn application(&self) -> &Application {
         &self.app
+    }
+
+    // ================================================================
+    // State Persistence (Story 5.2)
+    // ================================================================
+
+    /// Restore the last active feed from the state file.
+    ///
+    /// Loads the saved feed index from the state file (set via
+    /// `setup_state_saver()`) and sets it as the current feed.
+    /// This should be called after `set_total_feeds()` but before `show()`.
+    ///
+    /// # Returns
+    ///
+    /// * `true` — A saved feed was found and restored.
+    /// * `false` — No state file exists, no state path configured,
+    ///   or it was empty (defaults to feed 0).
+    ///
+    /// # Safety
+    ///
+    /// If the restored feed index is >= `total_feeds`, it is clamped to 0.
+    /// This prevents out-of-bounds access if the config changed between runs.
+    ///
+    /// # AC Traceability
+    ///
+    /// - AC-2: Loads last active feed on startup
+    /// - AC-3: Defaults to feed 0 if no state exists
+    pub fn restore_last_feed(&mut self) -> bool {
+        let total = self.total_feeds.load(Ordering::SeqCst);
+
+        // If total_feeds is 0 or no state path configured, skip restore
+        if total == 0 || self.state_path.is_empty() {
+            debug!("Total feeds is 0 or no state path configured, skipping state restore");
+            return false;
+        }
+
+        match device_manager::load_state(&self.state_path) {
+            Some(saved_feed) => {
+                // Clamp to valid range
+                let feed = if saved_feed < total {
+                    saved_feed
+                } else {
+                    debug!(
+                        "Saved feed {} >= total feeds {}, clamping to 0",
+                        saved_feed, total
+                    );
+                    0
+                };
+                self.current_feed.store(feed, Ordering::SeqCst);
+                debug!("Restored last active feed: {}", feed);
+                true
+            }
+            None => {
+                debug!("No saved state found, defaulting to feed 0");
+                self.current_feed.store(0, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    /// Set up the state saver for persisting feed changes.
+    ///
+    /// Creates a `StateSaver` that runs on a background thread and
+    /// debounces state saves to prevent excessive disk I/O.
+    /// The same path is used by `restore_last_feed()` to load saved state.
+    ///
+    /// # Arguments
+    ///
+    /// * `state_path` — Path to the state file. Supports `~` for home directory
+    ///   expansion (e.g., `~/.config/project-x/state.json`).
+    pub fn setup_state_saver(&mut self, state_path: &str) {
+        // Expand `~` to home directory if present
+        let expanded = if state_path.starts_with("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                format!("{}/{}", home, &state_path[2..])
+            } else {
+                warn!("HOME env var not set, using raw path: {}", state_path);
+                state_path.to_string()
+            }
+        } else {
+            state_path.to_string()
+        };
+
+        debug!("Setting up StateSaver for path: {}", expanded);
+        self.state_path = expanded;
+        self.state_saver = Some(StateSaver::new(self.state_path.clone()));
+    }
+
+    /// Request a state save for the given feed index.
+    ///
+    /// This is a fire-and-forget call — it returns immediately and
+    /// the actual file write happens on the background thread.
+    ///
+    /// # Arguments
+    ///
+    /// * `feed_index` — The feed index to persist.
+    pub fn request_state_save(&self, feed_index: usize) {
+        if let Some(ref saver) = self.state_saver {
+            saver.request_save(feed_index);
+        }
     }
 }
 

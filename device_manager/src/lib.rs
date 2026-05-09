@@ -17,6 +17,11 @@ pub use config::{
     AppConfig, WindowConfig, InputConfig, MonitorConfig, PipelineConfig, Edge,
     DEFAULT_CONFIG_PATH,
 };
+
+// State persistence (Story 5.2)
+pub use config::{
+    default_state_path, DEFAULT_STATE_PATH, State, save_state, load_state,
+};
 pub use device::{DeviceMapping, DeviceState};
 pub use discovery::{enumerate_devices, generate_device_name, parse_by_id_name};
 pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};

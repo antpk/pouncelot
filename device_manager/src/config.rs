@@ -58,6 +58,21 @@ pub struct ConfigDevice {
 // ============================================================
 // Unified Application Config (Story 5.1)
 // ============================================================
+///
+/// # Type Duplication Note
+///
+/// `WindowConfig`, `InputConfig` (and sub-types), `PipelineConfig`, and
+/// `MonitorConfig` are defined here in `device_manager::config` AND in their
+/// home crates (`windowing::config`, `core_pipeline::config`).
+///
+/// This duplication is intentional to avoid circular dependencies:
+/// `device_manager` is a dependency of `windowing`, so `windowing` cannot
+/// depend back on `device_manager`. By defining YAML-serializable copies
+/// here, we can deserialize the unified config without circular imports.
+///
+/// The home-crate types are the source of truth. The `From<>` impls convert
+/// from the YAML types to the runtime types. If a home-crate type changes,
+/// its YAML counterpart here must be updated to match.
 
 /// Errors that can occur during configuration loading and validation.
 #[derive(Debug, Clone)]
@@ -112,7 +127,7 @@ impl From<std::io::Error> for ConfigError {
 ///
 /// Re-exported from the monitor module for use in the unified config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MonitorConfig {
     /// Poll interval in milliseconds (default: 2000).
     #[serde(default = "default_poll_interval_ms")]
@@ -155,13 +170,37 @@ impl From<&MonitorConfig> for crate::monitor::MonitorConfig {
     }
 }
 
+/// Application state — persisted across restarts.
+///
+/// Stored in a separate file (`state.yaml`) from the main config
+/// to avoid mixing user-editable config with auto-written state.
+///
+/// # Thread Safety
+///
+/// This type is `Copy` and `Clone` for easy passing between threads.
+/// The `State` struct contains no interior mutability — all mutation
+/// happens through `save_state()` / `load_state()` I/O functions.
+#[derive(Debug, Copy, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct State {
+    /// The last active feed index (0-based).
+    /// `None` means no previous state (first run).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_feed: Option<usize>,
+}
+
 /// Unified application configuration that aggregates all config sections.
 ///
 /// This is the root config type loaded from `~/.config/project-x/config.yaml`.
 /// It contains device mappings, window settings, input configuration,
 /// pipeline parameters, and monitor settings.
+///
+/// # Schema Validation
+///
+/// Uses `#[serde(deny_unknown_fields)]` to reject typos in YAML keys.
+/// Unknown fields cause a parse error at startup, preventing silent failures.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     /// Device mappings from V4L2 capture devices.
     #[serde(default)]
@@ -182,6 +221,16 @@ pub struct AppConfig {
     /// Device monitor polling settings.
     #[serde(default)]
     pub monitor: MonitorConfig,
+
+    /// Application state (persisted across restarts).
+    ///
+    /// **Note:** This field is NOT written to `config.yaml` by the application.
+    /// State is stored separately in `state.yaml` via [`save_state`] to avoid
+    /// mixing user edits with auto-written state. This field exists only as a
+    /// type placeholder for compatibility — it will always be `None` after
+    /// deserialization from a standard config file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<State>,
 }
 
 /// Window configuration — re-exported from windowing crate.
@@ -190,7 +239,7 @@ pub struct AppConfig {
 /// to avoid circular dependencies. The windowing crate's WindowConfig
 /// is used at runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WindowConfig {
     /// Window title. Empty string means no visible title.
     #[serde(default)]
@@ -269,7 +318,7 @@ impl From<&WindowConfig> for windowing_config::WindowConfig {
 /// to avoid circular dependencies. The windowing crate's InputConfig
 /// is used at runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     /// Numeric key feed switching configuration.
     #[serde(default)]
@@ -447,7 +496,7 @@ impl Default for PulseConfig {
 /// to avoid circular dependencies. The core_pipeline crate's PipelineConfig
 /// is used at runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PipelineConfig {
     /// Target frames per second.
     #[serde(default = "default_fps")]
@@ -573,6 +622,80 @@ pub fn load_default_config() -> Result<AppConfig, ConfigError> {
     let path = default_config_path();
     ensure_config_dir(&path)?;
     load_config(path.to_str().unwrap_or("~/.config/project-x/config.yaml"))
+}
+
+// ============================================================
+// State Persistence (Story 5.2)
+// ============================================================
+
+/// Default path for the state file.
+pub const DEFAULT_STATE_PATH: &str = "~/.config/project-x/state.yaml";
+
+/// Get the default state file path.
+pub fn default_state_path() -> PathBuf {
+    default_config_dir().join("state.yaml")
+}
+
+/// Load the last active feed from the state file.
+///
+/// # Arguments
+///
+/// * `path` — Path to the state file (supports `~` for home directory).
+///
+/// # Returns
+///
+/// * `Some(usize)` — The last active feed index.
+/// * `None` — No state file exists or it is empty/invalid.
+///
+/// # Error Handling
+///
+/// All errors are non-fatal. Missing files, malformed YAML, and out-of-range
+/// feed indices all return `None`, causing the caller to default to feed 0.
+pub fn load_state(path: &str) -> Option<usize> {
+    let resolved = resolve_config_path(path);
+
+    if !resolved.exists() {
+        return None;
+    }
+
+    let content = std::fs::read_to_string(&resolved).ok()?;
+    let state: State = serde_yaml::from_str(&content).ok()?;
+    state.active_feed
+}
+
+/// Save the current active feed to the state file.
+///
+/// Uses a simple direct write. For production use where atomicity is
+/// critical, consider wrapping this in a file-locking mechanism.
+///
+/// # Arguments
+///
+/// * `path` — Path to the state file (supports `~` for home directory).
+/// * `active_feed` — The feed index to save.
+///
+/// # Returns
+///
+/// * `Ok(())` — State saved successfully.
+/// * `Err(ConfigError)` — Error during save (file not writable, I/O error, etc.).
+pub fn save_state(path: &str, active_feed: usize) -> Result<(), ConfigError> {
+    let resolved = resolve_config_path(path);
+
+    // Ensure parent directory exists
+    if let Some(dir) = resolved.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| ConfigError::IoError(e.to_string()))?;
+    }
+
+    let state = State {
+        active_feed: Some(active_feed),
+    };
+
+    let yaml = serde_yaml::to_string(&state)
+        .map_err(|e| ConfigError::ParseError(e.to_string()))?;
+
+    std::fs::write(&resolved, &yaml)
+        .map_err(|e| ConfigError::IoError(e.to_string()))?;
+
+    Ok(())
 }
 
 // ============================================================
@@ -996,5 +1119,168 @@ pipeline:
 
         let result = ensure_config_dir(&config_path);
         assert!(result.is_ok());
+    }
+
+    // ============================================================
+    // deny_unknown_fields tests (HIGH-1 fix verification)
+    // ============================================================
+
+    #[test]
+    fn app_config_rejects_unknown_fields() {
+        let yaml = r#"
+devices: []
+windwow:
+  width: 1920
+"#;
+        // "windwow" is a typo of "window" — should be rejected
+        let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+        assert!(result.is_err(), "Expected parse error for unknown field 'windwow'");
+    }
+
+    #[test]
+    fn app_config_accepts_valid_fields() {
+        let yaml = r#"
+devices: []
+window:
+  width: 1920
+"#;
+        let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+        assert!(result.is_ok(), "Expected valid config to parse successfully");
+        let config = result.unwrap();
+        assert_eq!(config.window.width, 1920);
+    }
+
+    #[test]
+    fn app_config_rejects_unknown_nested_field() {
+        let yaml = r#"
+devices: []
+window:
+  width: 1920
+  titl: "Test"
+"#;
+        // "titl" is a typo of "title" — should be rejected
+        let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+        assert!(result.is_err(), "Expected parse error for unknown field 'titl'");
+    }
+
+    // ============================================================
+    // ============================================================
+
+    #[test]
+    fn state_default_is_empty() {
+        let state = State::default();
+        assert_eq!(state.active_feed, None);
+    }
+
+    #[test]
+    fn state_serde_roundtrip() {
+        let state = State { active_feed: Some(3) };
+        let yaml = serde_yaml::to_string(&state).unwrap();
+        assert!(yaml.contains("active_feed: 3"));
+        let deserialized: State = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(deserialized.active_feed, Some(3));
+    }
+
+    #[test]
+    fn state_serde_serializes_none_as_absent() {
+        let state = State { active_feed: None };
+        let yaml = serde_yaml::to_string(&state).unwrap();
+        // skip_serializing_if should omit the field entirely
+        assert!(!yaml.contains("active_feed"));
+    }
+
+    #[test]
+    fn save_and_load_state_roundtrip() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("state.yaml");
+        let path = state_path.to_str().unwrap();
+
+        // Save state
+        let result = save_state(path, 5);
+        assert!(result.is_ok());
+
+        // Verify file exists
+        assert!(state_path.exists());
+
+        // Load state
+        let loaded = load_state(path);
+        assert_eq!(loaded, Some(5));
+    }
+
+    #[test]
+    fn load_state_missing_file_returns_none() {
+        let result = load_state("/nonexistent/path/state.yaml");
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn load_state_malformed_file_returns_none() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("state.yaml");
+        let mut file = std::fs::File::create(&state_path).unwrap();
+        use std::io::Write;
+        writeln!(file, "not: valid: yaml: {{broken}}").unwrap();
+        drop(file);
+
+        let result = load_state(state_path.to_str().unwrap());
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn load_state_empty_file_returns_none() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("state.yaml");
+        std::fs::write(&state_path, "").unwrap();
+
+        let result = load_state(state_path.to_str().unwrap());
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn save_state_creates_parent_directory() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("subdir").join("state.yaml");
+        let path = state_path.to_str().unwrap();
+
+        let result = save_state(path, 2);
+        assert!(result.is_ok());
+        assert!(state_path.exists());
+    }
+
+    #[test]
+    fn save_state_overwrites_existing() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("state.yaml");
+        let path = state_path.to_str().unwrap();
+
+        // Save first state
+        save_state(path, 1).unwrap();
+        assert_eq!(load_state(path), Some(1));
+
+        // Save second state — should overwrite
+        save_state(path, 2).unwrap();
+        assert_eq!(load_state(path), Some(2));
+    }
+
+    #[test]
+    fn state_with_feed_zero() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("state.yaml");
+        let path = state_path.to_str().unwrap();
+
+        save_state(path, 0).unwrap();
+        let loaded = load_state(path);
+        assert_eq!(loaded, Some(0));
+    }
+
+    #[test]
+    fn state_with_large_feed_index() {
+        let temp = TempDir::new().unwrap();
+        let state_path = temp.path().join("state.yaml");
+        let path = state_path.to_str().unwrap();
+
+        save_state(path, 999).unwrap();
+        let loaded = load_state(path);
+        assert_eq!(loaded, Some(999));
     }
 }

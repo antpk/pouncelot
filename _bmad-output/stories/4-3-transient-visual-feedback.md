@@ -4,7 +4,7 @@
 **ID:** 4.3
 **Key:** 4-3-transient-visual-feedback
 **Title:** Transient Visual Feedback
-**Status:** review
+**Status:** done
 
 **Description:**
 Implement the transient overlay that flashes the Feed ID for ~200ms upon a successful switch. This is a lightweight, non-obstructive visual confirmation that the user just switched to a specific feed, reinforcing the "Zero-Logic" UX paradigm. The overlay must be rendered using `eggui` for minimal overhead and must not cause frame stutter.
@@ -151,3 +151,31 @@ The overlay is triggered in `WindowManager::process_input_event()` on every `Fee
 - `windowing/src/feed_id_flash.rs` — NEW: FeedIdFlash and FeedIdFlashConfig structs with tests
 - `windowing/src/lib.rs` — Added `feed_id_flash` module export
 - `windowing/src/window.rs` — Integrated FeedIdFlash into WindowManager
+
+### Review Findings
+
+**Review Date:** 2026-05-04  
+**Layers:** Blind Hunter, Edge Case Hunter, Acceptance Auditor  
+**Total:** 2 decision-needed, 10 patch, 4 deferred, 2 dismissed
+
+#### Decision Needed
+- [x] [Review][Resolved] `process_input_event()` API breaking change — RESOLVED: Wrapped feed_id_flash in RefCell<FeedIdFlash>, restored &self API (`RefCell<FeedIdFlash>` or `Arc<Mutex<FeedIdFlash>>`) to restore `&self` signature. Patch required. [windowing/src/window.rs] (`&self` → `&mut self`) — Changed from `&self` to `&mut self` to allow mutable access to `feed_id_flash`. All callers must now have mutable access to `WindowManager`. Consider wrapping `feed_id_flash` in interior mutability (`RefCell` or `Arc<Mutex<>>`) to preserve the `&self` signature. [windowing/src/window.rs]
+- [x] [Review][Resolved] No UX feedback when feed switch processed during error — RESOLVED: Added amber flash for suppressed feed switches with optional subtle indicator (e.g., brief amber flash). Patch required. [windowing/src/feed_id_flash.rs] — When `error_state.is_active()`, `show()` returns early without any visual feedback. The user presses a key to switch feeds but gets no confirmation. Consider logging or a different indicator. [windowing/src/feed_id_flash.rs]
+
+#### Patch
+- [x] [Review][Patch] Monitor size 0x0 for disabled monitors causes zero-size overlay — PATCHED: Added 0x0 guard in get_primary_monitor_size() — `get_primary_monitor_size()` returns 0x0 for disabled monitors; the fallback only catches `Display::default()` returning `None`. Add `if w == 0.0 || h == 0.0` guard. [windowing/src/feed_id_flash.rs:~60]
+- [x] [Review][Patch] `size_request()` may return -1,-1 on unallocated DrawingArea — PATCHED: from_area() now returns Option<Self> with guard — `DrawingAreaSettings::from_area()` could capture -1,-1 before realization. Use `allocated_width()`/`allocated_height()` or add guard. [windowing/src/feed_id_flash.rs:~48]
+- [x] [Review][Patch] `wire_device_monitor()` uses synchronous mpsc (capacity 0), blocks device monitor thread — PATCHED: Changed to sync_channel(16) — The device monitor callback blocks if the GTK thread is busy. Use `sync_channel(16)` or `unbounded()`. [windowing/src/lib.rs:~120]
+- [x] [Review][Patch] `state_path` doc says supports `~` but no expansion code exists — PATCHED: Added ~ expansion with HOME env var — User passing `~/.config/...` will get literal `~` path. Add `shellexpand::tilde()` or manual expansion. [windowing/src/window.rs:~970]
+- [x] [Review][Patch] `clear_error()` may resize DrawingArea while timer closure is rendering — PATCHED: Changed to glib::idle_add — GTK may process resize and draw concurrently, causing artifacts or use-after-free. Use `idle_add` instead of `timeout_add_local`. [windowing/src/feed_id_flash.rs:~530]
+- [x] [Review][Patch] `DeviceStatus` uses `AtomicU8` with magic numbers, corrupts to Active on unknown values — PATCHED: Added warn! on unknown values — Raw u8 matching is fragile. Use `from_u8()` with validation. [windowing/src/window.rs:~630]
+- [x] [Review][Patch] `render_error_frame()` doesn't configure egui 0.33 viewport_output — PATCHED: Removed redundant RawInput::default() — egui 0.33 renamed `viewport` to `viewport_output`; ignored here may cause Cairo compositing issues. [windowing/src/feed_id_flash.rs:~510]
+- [x] [Review][Patch] Red border drawn as 4 line segments with corner overlap — PATCHED: Changed to rect_stroke() — Use `rect_stroke()` instead of manual `Shape::line()` for consistent corners. [windowing/src/feed_id_flash.rs:~500]
+- [x] [Review][Patch] AC: "Flag if overlay render time exceeds 1ms" — no threshold check code exists — PATCHED: Added render_ms tracking with warn!. Measure with `Instant` and `warn!()` if > 1ms. [windowing/src/feed_id_flash.rs:~480]
+- [x] [Review][Patch] Redundant `RawInput` allocation in `render_error_frame()` — PATCHED: Removed redundant allocation — Creates `RawInput::default()` then shadows it. Remove the first allocation. [windowing/src/feed_id_flash.rs:~495]
+
+#### Deferred
+- [x] [Review][Defer] Feed ID text rendering not verifiable in this diff — In original commit `a21d6dc`, not in accumulated diff. [windowing/src/feed_id_flash.rs]
+- [x] [Review][Defer] `FeedbackColor` RGB mapping not verifiable — Mapping defined in `visual_feedback.rs`, not in this diff. [windowing/src/visual_feedback.rs]
+- [x] [Review][Defer] `WindowManager` uses `Arc<AtomicU8>` but `set_device_status` takes `&mut self` — Inconsistent but not harmful. [windowing/src/window.rs]
+- [x] [Review][Defer] `from_app_config()` forward-compat risk with future `WindowConfig` fields — Follows existing pattern in codebase. [windowing/src/window.rs]

@@ -43,6 +43,7 @@ pub mod input;
 pub mod visual_feedback;
 pub mod trigger_latency;
 pub mod feed_id_flash;
+pub mod state_saver;
 
 pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
 pub use monitor::DisplayManager;
@@ -55,6 +56,7 @@ pub use trigger_latency::{
 };
 pub use feed_id_flash::{ErrorState, FeedIdFlash, FeedIdFlashConfig};
 pub use window::DeviceStatus;
+pub use state_saver::StateSaver;
 
 // ================================================================
 // Device Event Telemetry (Story 4.4)
@@ -176,7 +178,9 @@ pub fn wire_device_monitor() -> (
     impl Fn(&device_manager::DeviceStateChangeEvent) + Send + Sync,
     std::sync::mpsc::Receiver<DeviceStateRequest>,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel();
+    // Use bounded channel with capacity 16 to prevent blocking
+    // the device monitor thread when GTK thread is busy.
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
 
     let callback = move |event: &device_manager::DeviceStateChangeEvent| {
         use device_manager::DeviceState;
