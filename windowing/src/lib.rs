@@ -33,13 +33,21 @@
 /// - `monitor` — `DisplayManager` for monitor enumeration and backend detection
 /// - `window` — `WindowManager` for window creation and lifecycle
 /// - `input` — `InputManager` for direct-access navigation (Story 4.2)
+/// - `visual_feedback` — Pulse indicators and telemetry strip (Story 4.2 Task 5)
 
 pub mod config;
 pub mod monitor;
 pub mod window;
 pub mod input;
+pub mod visual_feedback;
+pub mod trigger_latency;
 
 pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
 pub use monitor::DisplayManager;
 pub use window::WindowManager;
-pub use input::{InputManager, InputEvent};
+pub use input::{InputManager, InputEvent, FeedRouter, CycleDirection};
+pub use visual_feedback::{VisualFeedback, FeedbackColor, FeedbackEvent};
+pub use trigger_latency::{
+    LatencyThresholds, LatencyStatus, TriggerLatencyTracker, TriggerLatencyReport,
+    TriggerLatencySample, measure_trigger_latency,
+};

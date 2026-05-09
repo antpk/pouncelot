@@ -14,7 +14,7 @@
 | 3.1 | Persistent Device Mapping | completed | High |
 | 3.2 | Hot-Plugging Resilience | completed | High |
 | 4.1 | Windowing & Decorationless Mode | completed | Medium |
-| 4.2 | Direct-Access Navigation | pending | Medium |
+| 4.2 | Direct-Access Navigation | completed | Medium |
 | 4.3 | Transient Visual Feedback | pending | Medium |
 | 4.4 | Critical Error Overlay | pending | Medium |
 | 5.1 | Externalized YAML Configuration | pending | Low |

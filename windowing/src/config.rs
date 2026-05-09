@@ -2,7 +2,6 @@
 ///
 /// Defines `WindowConfig` for window creation parameters and `MonitorInfo`
 /// for display/monitor enumeration data.
-
 use serde::{Deserialize, Serialize};
 
 /// Configuration for creating a window.
@@ -73,7 +72,7 @@ pub struct MonitorInfo {
 // ============================================================
 
 /// Which monitor edges can trigger the ghost sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Edge {
     Top,
@@ -134,8 +133,12 @@ pub struct CyclingConfig {
     pub prev_key: String,
 }
 
-fn default_next_key() -> String { "Tab".to_string() }
-fn default_prev_key() -> String { "Shift+Tab".to_string() }
+fn default_next_key() -> String {
+    "Tab".to_string()
+}
+fn default_prev_key() -> String {
+    "Shift+Tab".to_string()
+}
 
 impl Default for CyclingConfig {
     fn default() -> Self {
@@ -163,11 +166,15 @@ pub struct EdgeDetectionConfig {
     pub trigger_action: String,
 }
 
-fn default_edge_sensitivity() -> u32 { 20 }
+fn default_edge_sensitivity() -> u32 {
+    20
+}
 fn default_edges() -> Vec<Edge> {
     vec![Edge::Top, Edge::Bottom, Edge::Left, Edge::Right]
 }
-fn default_trigger_action() -> String { "sidebar".to_string() }
+fn default_trigger_action() -> String {
+    "sidebar".to_string()
+}
 
 impl Default for EdgeDetectionConfig {
     fn default() -> Self {
@@ -193,8 +200,12 @@ pub struct PulseConfig {
     pub color: String,
 }
 
-fn default_pulse_duration() -> u64 { 300 }
-fn default_pulse_color() -> String { "cyan".to_string() }
+fn default_pulse_duration() -> u64 {
+    300
+}
+fn default_pulse_color() -> String {
+    "cyan".to_string()
+}
 
 impl Default for PulseConfig {
     fn default() -> Self {
@@ -296,7 +307,8 @@ mod tests {
         };
 
         let yaml = serde_yaml::to_string(&config).expect("serialize WindowConfig");
-        let deserialized: WindowConfig = serde_yaml::from_str(&yaml).expect("deserialize WindowConfig");
+        let deserialized: WindowConfig =
+            serde_yaml::from_str(&yaml).expect("deserialize WindowConfig");
 
         assert_eq!(deserialized.title, config.title);
         assert_eq!(deserialized.width, config.width);
@@ -411,17 +423,36 @@ mod tests {
     fn input_config_serde_roundtrip() {
         let config = InputConfig::default();
         let yaml = serde_yaml::to_string(&config).expect("serialize InputConfig");
-        let deserialized: InputConfig = serde_yaml::from_str(&yaml).expect("deserialize InputConfig");
+        let deserialized: InputConfig =
+            serde_yaml::from_str(&yaml).expect("deserialize InputConfig");
 
-        assert_eq!(deserialized.numeric_keys.enabled, config.numeric_keys.enabled);
-        assert_eq!(deserialized.numeric_keys.mapping.len(), config.numeric_keys.mapping.len());
+        assert_eq!(
+            deserialized.numeric_keys.enabled,
+            config.numeric_keys.enabled
+        );
+        assert_eq!(
+            deserialized.numeric_keys.mapping.len(),
+            config.numeric_keys.mapping.len()
+        );
         assert_eq!(deserialized.cycling.enabled, config.cycling.enabled);
         assert_eq!(deserialized.cycling.next_key, config.cycling.next_key);
         assert_eq!(deserialized.cycling.prev_key, config.cycling.prev_key);
-        assert_eq!(deserialized.edge_detection.sensitivity, config.edge_detection.sensitivity);
-        assert_eq!(deserialized.edge_detection.edges.len(), config.edge_detection.edges.len());
-        assert_eq!(deserialized.pulse_confirmation.duration_ms, config.pulse_confirmation.duration_ms);
-        assert_eq!(deserialized.pulse_confirmation.color, config.pulse_confirmation.color);
+        assert_eq!(
+            deserialized.edge_detection.sensitivity,
+            config.edge_detection.sensitivity
+        );
+        assert_eq!(
+            deserialized.edge_detection.edges.len(),
+            config.edge_detection.edges.len()
+        );
+        assert_eq!(
+            deserialized.pulse_confirmation.duration_ms,
+            config.pulse_confirmation.duration_ms
+        );
+        assert_eq!(
+            deserialized.pulse_confirmation.color,
+            config.pulse_confirmation.color
+        );
     }
 
     #[test]

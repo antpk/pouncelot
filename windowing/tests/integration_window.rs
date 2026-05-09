@@ -1,44 +1,78 @@
 /// Integration tests for window.rs (WindowManager).
-/// These tests need GTK initialized on the main thread before any test runs.
+///
+/// These tests require a display server (X11/Wayland) to be available.
+/// When run under `xvfb-run`, an Xvfb virtual display is started and
+/// the `DISPLAY` environment variable is automatically inherited by
+/// the test binary.
+///
+/// Run with:
+///   DISPLAY=:99 cargo test -p windowing --test integration_window
+///
+/// Or via make:
+///   make test-windowing
+///
+/// ## Architecture Note
+///
+/// GTK4 only allows **one** `Application` instance per process.
+/// All tests share a single `WindowManager` created once via
+/// `std::sync::Once`, and all operations happen on that shared instance.
+///
+/// Tests must be run sequentially (`--test-threads=1`) because GTK
+/// is not thread-safe.
+use std::sync::Once;
 
-// Initialize GTK once in main() before cargo spawns test threads.
-fn gtk_init_main() {
-    std::env::set_var("GTK_INIT_DONE", "1");
-    let _ = gtk4::init();
-}
-
-// Run GTK init before any tests.
-gtk_init_main();
-
+use gtk4::prelude::GtkWindowExt;
 use windowing::config::WindowConfig;
 use windowing::window::WindowManager;
 
-fn make_config() -> WindowConfig {
-    WindowConfig {
-        title: "Test".to_string(),
-        width: 800,
-        height: 600,
-        x: 0,
-        y: 0,
-        monitor_index: None,
-        decorationless: true,
-        transparent: false,
-        resizable: false,
+/// Shared WindowManager used by all tests.
+/// GTK4 only allows one Application per process, so we create a single
+/// WindowManager once and reuse it across all test functions.
+static mut WM: Option<WindowManager> = None;
+
+/// Initialize GTK and create the shared WindowManager.
+/// This is called exactly once via `std::sync::Once`.
+fn init_gtk() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = gtk4::init();
+        let config = WindowConfig {
+            title: "Test".to_string(),
+            width: 800,
+            height: 600,
+            x: 0,
+            y: 0,
+            monitor_index: None,
+            decorationless: true,
+            transparent: false,
+            resizable: false,
+        };
+        unsafe {
+            WM = Some(WindowManager::new(config));
+        }
+    });
+}
+
+/// Get a reference to the shared WindowManager.
+fn get_wm() -> &'static WindowManager {
+    unsafe {
+        WM.as_ref()
+            .expect("GTK not initialized. Call init_gtk() first.")
     }
 }
 
 #[test]
 fn window_manager_creates_with_custom_config() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     assert!(!wm.is_visible());
 }
 
 #[test]
 fn window_manager_show_and_hide() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     assert!(!wm.is_visible());
     wm.show();
@@ -49,8 +83,8 @@ fn window_manager_show_and_hide() {
 
 #[test]
 fn window_manager_set_position() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     // Should not panic
     wm.set_position(100, 200);
@@ -58,8 +92,8 @@ fn window_manager_set_position() {
 
 #[test]
 fn window_manager_set_size() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     // Should not panic
     wm.set_size(1024, 768);
@@ -67,8 +101,8 @@ fn window_manager_set_size() {
 
 #[test]
 fn window_manager_window_accessor() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     let window = wm.window();
     assert_eq!(window.title(), Some(glib::GString::from("Test")));
@@ -76,8 +110,8 @@ fn window_manager_window_accessor() {
 
 #[test]
 fn window_manager_decorated_toggle() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     // Should not panic
     wm.set_decorated(true);
@@ -86,8 +120,8 @@ fn window_manager_decorated_toggle() {
 
 #[test]
 fn window_manager_opacity() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     // Should not panic
     wm.set_opacity(0.5);
@@ -97,8 +131,8 @@ fn window_manager_opacity() {
 
 #[test]
 fn window_manager_resizable_toggle() {
-    let config = make_config();
-    let wm = WindowManager::new(config);
+    init_gtk();
+    let wm = get_wm();
 
     // Should not panic
     wm.set_resizable(true);

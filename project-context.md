@@ -6,7 +6,7 @@
 - **Mandatory Virtual Environment**: All Python-based agent tools and scripts must execute within a dedicated virtual environment located at `_bmad_venv/`.
 - **No Global Installs**: Never install Python packages into the system Python. 
 - **Execution Pattern**: Always use the explicit path to the venv interpreter for installations and executions (e.g., `./_bmad_venv/bin/python -m pip install ...` or `./_bmad_venv/bin/python script.py`).
-- **Dependency Isolation**: The `_bmad_venv/` is strictly for BMad agent utility tools and must not be used for the actual product development.
+- **Dependency Isolation**: The `_bmad_venv/` is strictly for BMad agent utilit1y tools and must not be used for the actual product development.
 
 ### Documentation & Artifacts
 - **Output Location**: Project artifacts (PRDs, Architecture, Stories) are stored in `_bmad-output/`.

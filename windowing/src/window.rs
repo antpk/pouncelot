@@ -2,17 +2,27 @@
 ///
 /// Provides `WindowManager` — the main struct for creating and controlling
 /// a decorationless GTK4 window with position, size, and monitor support.
+///
+/// ## Cycling Commands (Task 4)
+///
+/// The `WindowManager` tracks the current feed index and provides
+/// `cycle_next()` / `cycle_prev()` methods that delegate to the
+/// `InputManager`'s built-in `FeedRouter`. The router handles wrapping
+/// and emits `FeedSwitch` events automatically.
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use log::{debug, info, warn};
 use gtk4::{
     prelude::{GtkWindowExt, WidgetExt},
     Application, ApplicationWindow, Grid,
 };
+use log::{debug, info, warn};
 
 use crate::config::{MonitorInfo, WindowConfig};
+use crate::input::{InputEvent, InputManager};
 use crate::monitor::DisplayManager;
+use crate::trigger_latency::{LatencyThresholds, TriggerLatencyTracker, TriggerLatencyReport, measure_trigger_latency};
+use crate::visual_feedback::VisualFeedback;
 
 /// Manages a GTK4 window with full lifecycle control.
 ///
@@ -32,6 +42,17 @@ pub struct WindowManager {
     visible: AtomicBool,
     /// The root widget for the window (empty Grid by default).
     root: Grid,
+    /// Input manager for keyboard/mouse edge detection (Story 4.2).
+    input: Option<InputManager>,
+    /// Visual feedback layer — pulse indicators and telemetry strip (Story 4.2 Task 5).
+    visual_feedback: Option<VisualFeedback>,
+    /// Trigger-to-switch latency tracker (Story 4.2 Task 6).
+    /// Wrapped in Arc<Mutex<>> for interior mutability from &self.
+    trigger_latency: std::sync::Arc<std::sync::Mutex<Option<TriggerLatencyTracker>>>,
+    /// Current feed index, tracked by the WindowManager for cycling (Task 4).
+    current_feed: AtomicUsize,
+    /// Total number of feeds, set by the caller (Task 4).
+    total_feeds: AtomicUsize,
 }
 
 impl WindowManager {
@@ -48,9 +69,7 @@ impl WindowManager {
             .application_id("xyz.project-x.windowing")
             .build();
 
-        let window = ApplicationWindow::builder()
-            .application(&app)
-            .build();
+        let window = ApplicationWindow::builder().application(&app).build();
 
         Self::from_application(app, window, config)
     }
@@ -65,13 +84,15 @@ impl WindowManager {
     ) -> Self {
         debug!(
             "Creating WindowManager: {}x{}@({},{}) decor={} trans={}",
-            config.width, config.height, config.x, config.y, config.decorationless, config.transparent
+            config.width,
+            config.height,
+            config.x,
+            config.y,
+            config.decorationless,
+            config.transparent
         );
 
-        let root = Grid::builder()
-            .column_spacing(0)
-            .row_spacing(0)
-            .build();
+        let root = Grid::builder().column_spacing(0).row_spacing(0).build();
 
         window.set_child(Some(&root));
 
@@ -81,6 +102,11 @@ impl WindowManager {
             config,
             visible: AtomicBool::new(false),
             root,
+            input: None,
+            visual_feedback: None,
+            trigger_latency: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            current_feed: AtomicUsize::new(usize::MAX), // sentinel: no feed set
+            total_feeds: AtomicUsize::new(0),
         };
 
         wm.configure_window();
@@ -96,7 +122,8 @@ impl WindowManager {
         }
 
         // Set initial size
-        self.window.set_default_size(self.config.width as i32, self.config.height as i32);
+        self.window
+            .set_default_size(self.config.width as i32, self.config.height as i32);
         debug!(
             "Default size set: {}x{}",
             self.config.width, self.config.height
@@ -130,6 +157,333 @@ impl WindowManager {
         info!("Window created on '{}' backend", backend);
     }
 
+    /// Set up the visual feedback layer with the given pulse configuration.
+    ///
+    /// This creates a `VisualFeedback` instance and connects its draw handlers.
+    /// The pulse indicator DrawingArea and telemetry DrawingArea should be added
+    /// to the window's root container after this call.
+    ///
+    /// # Arguments
+    ///
+    /// * `pulse_config` — Pulse configuration from `InputConfig.pulse_confirmation`.
+    /// * `pulse_size` — Diameter of the pulse indicator in pixels (default 16).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let pulse_config = config.pulse_confirmation.clone();
+    /// wm.setup_visual_feedback(pulse_config, 16);
+    ///
+    /// // Add the DrawingAreas to the root container
+    /// wm.visual_feedback()
+    ///     .unwrap()
+    ///     .pulse_area()
+    ///     .clone()
+    ///     .set_parent(&wm.root_widget());
+    /// ```
+    pub fn setup_visual_feedback(
+        &mut self,
+        pulse_config: crate::config::PulseConfig,
+        pulse_size: u32,
+    ) {
+        debug!(
+            "Setting up VisualFeedback: duration={}ms, color={}, size={}px",
+            pulse_config.duration_ms,
+            pulse_config.color,
+            pulse_size
+        );
+
+        let vf = VisualFeedback::new(pulse_config, pulse_size);
+        self.visual_feedback = Some(vf);
+    }
+
+    /// Get a reference to the visual feedback layer, if configured.
+    pub fn visual_feedback(&self) -> Option<&VisualFeedback> {
+        self.visual_feedback.as_ref()
+    }
+
+    /// Set up input handling with edge detection on the given monitor.
+    ///
+    /// Call this after the window is shown so that the initial position
+    /// is known. The motion controller is attached to the window widget.
+    pub fn setup_input(&mut self, config: crate::config::InputConfig, monitor: MonitorInfo) {
+        let input = InputManager::new(config);
+        let window = self.window.clone();
+        input.attach_motion_to_window(&window, monitor.clone());
+        self.input = Some(input);
+    }
+
+    /// Get a reference to the input manager, if one is configured.
+    pub fn input(&self) -> Option<&InputManager> {
+        self.input.as_ref()
+    }
+
+    // ================================================================
+    // Cycling Commands (Task 4)
+    // ================================================================
+
+    /// Set the total number of available feeds.
+    ///
+    /// This must be called before cycling can work correctly.
+    ///
+    /// # Arguments
+    ///
+    /// * `total_feeds` — Total number of feeds (0-9 max, per PRD).
+    pub fn set_total_feeds(&self, total_feeds: usize) {
+        assert!(total_feeds > 0, "total_feeds must be > 0");
+        assert!(total_feeds <= 10, "total_feeds must be <= 10 (0-9)");
+        self.total_feeds.store(total_feeds, Ordering::SeqCst);
+        debug!("Total feeds set to {}", total_feeds);
+    }
+
+    /// Get the total number of available feeds.
+    pub fn total_feeds(&self) -> usize {
+        self.total_feeds.load(Ordering::SeqCst)
+    }
+
+    /// Get the current feed index.
+    ///
+    /// Returns `None` if no feed has been selected yet.
+    pub fn current_feed(&self) -> Option<usize> {
+        let val = self.current_feed.load(Ordering::SeqCst);
+        if val == usize::MAX {
+            None
+        } else {
+            Some(val)
+        }
+    }
+
+    /// Cycle to the next feed, wrapping around if at the end.
+    ///
+    /// Delegates to the `InputManager`'s `cycle_next()` which uses
+    /// the embedded `FeedRouter` for state tracking and wrapping.
+    ///
+    /// # Returns
+    ///
+    /// The new feed index after cycling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no input manager is configured or total feeds is 0.
+    pub fn cycle_next(&self) -> usize {
+        let total = self.total_feeds.load(Ordering::SeqCst);
+        assert!(total > 0, "Call set_total_feeds() before cycling");
+        let input = self.input.as_ref().expect("InputManager not configured");
+        let new_index = input.cycle_next(total);
+        self.current_feed.store(new_index, Ordering::SeqCst);
+        debug!("Cycled next to feed {}", new_index);
+        new_index
+    }
+
+    /// Cycle to the previous feed, wrapping around if at the beginning.
+    ///
+    /// Delegates to the `InputManager`'s `cycle_prev()` which uses
+    /// the embedded `FeedRouter` for state tracking and wrapping.
+    ///
+    /// # Returns
+    ///
+    /// The new feed index after cycling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no input manager is configured or total feeds is 0.
+    pub fn cycle_prev(&self) -> usize {
+        let total = self.total_feeds.load(Ordering::SeqCst);
+        assert!(total > 0, "Call set_total_feeds() before cycling");
+        let input = self.input.as_ref().expect("InputManager not configured");
+        let new_index = input.cycle_prev(total);
+        self.current_feed.store(new_index, Ordering::SeqCst);
+        debug!("Cycled prev to feed {}", new_index);
+        new_index
+    }
+
+    /// Process an input event from the `InputManager`.
+    ///
+    /// Routes `FeedSwitch` events to update the current feed index.
+    /// On successful feed switch, triggers a confirmation pulse.
+    /// Measures trigger-to-switch latency for Task 6 telemetry.
+    /// This is the central event dispatcher for direct-access navigation.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the event was processed, `false` otherwise.
+    pub fn process_input_event(&self, event: InputEvent) -> bool {
+        match event {
+            InputEvent::FeedSwitch(feed_index, trigger_timestamp) => {
+                self.current_feed.store(feed_index, Ordering::SeqCst);
+                debug!("Direct feed switch to {}", feed_index);
+                // Trigger confirmation pulse (AC 1)
+                if let Some(vf) = &self.visual_feedback {
+                    vf.show_pulse();
+                }
+                // Measure and record trigger-to-switch latency (Task 6)
+                if let Some(latency_ms) = measure_trigger_latency(trigger_timestamp) {
+                    if let Ok(mut guard) = self.trigger_latency.lock() {
+                        if let Some(ref mut tracker) = *guard {
+                            tracker.record(latency_ms, feed_index);
+                        }
+                    }
+                }
+                true
+            }
+            InputEvent::CycleNext => {
+                warn!("Received bare CycleNext event — use cycle_next() method instead");
+                false
+            }
+            InputEvent::CyclePrev => {
+                warn!("Received bare CyclePrev event — use cycle_prev() method instead");
+                false
+            }
+            InputEvent::EdgeEntered(edge) => {
+                debug!("Edge entered: {}", edge);
+                true
+            }
+            InputEvent::EdgeExited(edge) => {
+                debug!("Edge exited: {}", edge);
+                true
+            }
+        }
+    }
+
+    /// Show a recovery indicator (amber).
+    ///
+    /// Call this when a device reconnects successfully.
+    /// (AC 2 — recovery indicator)
+    pub fn show_recovery(&self) {
+        if let Some(vf) = &self.visual_feedback {
+            debug!("VisualFeedback: showing recovery indicator");
+            vf.show_recovery();
+        }
+    }
+
+    /// Show an error indicator (red).
+    ///
+    /// Call this when a device disconnects or a capture failure occurs.
+    /// (AC 2 — error indicator)
+    pub fn show_error(&self) {
+        if let Some(vf) = &self.visual_feedback {
+            debug!("VisualFeedback: showing error indicator");
+            vf.show_error();
+        }
+    }
+
+    /// Update the telemetry strip with a latency value.
+    ///
+    /// # Arguments
+    ///
+    /// * `latency_ms` — The measured trigger-to-photonic latency in milliseconds.
+    /// (AC 5 — telemetry strip)
+    pub fn update_telemetry(&self, latency_ms: u32) {
+        if let Some(vf) = &self.visual_feedback {
+            debug!("VisualFeedback: telemetry update ({}ms)", latency_ms);
+            vf.update_telemetry(latency_ms);
+        }
+    }
+
+    // ================================================================
+    // Trigger Latency Telemetry (Task 6)
+    // ================================================================
+
+    /// Set up the trigger-to-switch latency tracker.
+    ///
+    /// Call this to enable latency measurement for numeric key feed switches.
+    /// The tracker will measure the time from key-press to feed switch completion,
+    /// classify samples against thresholds, and flag violations.
+    ///
+    /// # Arguments
+    ///
+    /// * `thresholds` — Latency thresholds for evaluation zone and hard failure classification.
+    pub fn setup_trigger_latency(&self, thresholds: LatencyThresholds) {
+        let eval_zone = thresholds.evaluation_zone_ms;
+        let hard_failure = thresholds.hard_failure_ms;
+        if let Ok(mut guard) = self.trigger_latency.lock() {
+            *guard = Some(TriggerLatencyTracker::with_thresholds(thresholds));
+        }
+        debug!(
+            "Trigger latency tracking enabled: eval_zone={}ms, hard_failure={}ms",
+            eval_zone, hard_failure
+        );
+    }
+
+    /// Record a trigger-to-switch latency measurement.
+    ///
+    /// Call this when the feed switch has completed (after the pipeline
+    /// has processed the switch). The latency is measured from the
+    /// original trigger timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// * `trigger_timestamp` — The timestamp captured at key-press time.
+    /// * `feed_index` — The feed index that was switched to.
+    pub fn record_trigger_latency(&self, trigger_timestamp: Option<Instant>, feed_index: usize) {
+        if let Some(latency_ms) = measure_trigger_latency(trigger_timestamp) {
+            if let Ok(mut guard) = self.trigger_latency.lock() {
+                if let Some(ref mut tracker) = *guard {
+                    tracker.record(latency_ms, feed_index);
+                }
+            }
+        }
+    }
+
+    /// Get the current trigger latency report.
+    ///
+    /// Returns `None` if latency tracking has not been enabled.
+    pub fn trigger_latency_report(&self) -> Option<TriggerLatencyReport> {
+        self.trigger_latency
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|tr| tr.report()))
+    }
+
+    /// Check if any hard failures have been recorded.
+    pub fn has_trigger_latency_hard_failures(&self) -> bool {
+        self.trigger_latency
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|tr| tr.has_hard_failures()))
+            .unwrap_or(false)
+    }
+
+    /// Get the total number of trigger latency measurements recorded.
+    pub fn trigger_latency_sample_count(&self) -> usize {
+        self.trigger_latency
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|tr| tr.total_triggers()))
+            .unwrap_or(0)
+    }
+
+    /// Print the trigger latency report to stdout.
+    pub fn print_trigger_latency_report(&self) {
+        if let Some(report) = self.trigger_latency_report() {
+            println!("{}", report.to_string());
+        } else {
+            println!("Trigger latency tracking not enabled.");
+        }
+    }
+
+    /// Process pending visual feedback events from the channel.
+    ///
+    /// Call this from your main event loop after processing input events
+    /// to dispatch queued visual feedback events.
+    pub fn process_visual_feedback(&self) {
+        if let Some(vf) = &self.visual_feedback {
+            vf.process_events();
+        }
+    }
+
+    /// Update the input manager's window position to match the current window position.
+    ///
+    /// Call this whenever the window position changes so edge detection
+    /// can compute global cursor coordinates from window-relative motion events.
+    pub fn update_input_position(&self) {
+        if let Some(input) = &self.input {
+            let x = self.config.x;
+            let y = self.config.y;
+            input.set_window_pos(x, y);
+        }
+    }
+
     /// Apply monitor selection and positioning.
     fn apply_monitor(&self) {
         match self.config.monitor_index {
@@ -154,7 +508,10 @@ impl WindowManager {
 
         // Set absolute position
         // GTK4 0.10: GeometryConstraints not available; we set default size instead.
-        debug!("Positioning window at ({},{}) with size {}x{}", self.config.x, self.config.y, self.config.width, self.config.height);
+        debug!(
+            "Positioning window at ({},{}) with size {}x{}",
+            self.config.x, self.config.y, self.config.width, self.config.height
+        );
     }
 
     /// Position the window on a specific monitor.
@@ -171,11 +528,18 @@ impl WindowManager {
         // For GTK4, we set the position via the window's geometry
         if self.config.monitor_index.is_some() {
             // When a specific monitor is requested, clamp to monitor bounds
-            let clamped_x = x.clamp(monitor.x, monitor.x + monitor.width_px as i32 - self.config.width as i32);
-            let clamped_y = y.clamp(monitor.y, monitor.y + monitor.height_px as i32 - self.config.height as i32);
+            let clamped_x = x.clamp(
+                monitor.x,
+                monitor.x + monitor.width_px as i32 - self.config.width as i32,
+            );
+            let clamped_y = y.clamp(
+                monitor.y,
+                monitor.y + monitor.height_px as i32 - self.config.height as i32,
+            );
 
             // Use set_size_request to enforce the size for clamping
-            self.window.set_size_request(self.config.width as i32, self.config.height as i32);
+            self.window
+                .set_size_request(self.config.width as i32, self.config.height as i32);
             debug!(
                 "Clamped position: ({},{}) on monitor '{}'",
                 clamped_x, clamped_y, monitor.name

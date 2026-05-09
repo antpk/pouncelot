@@ -4,7 +4,7 @@
 **ID:** 4.2
 **Key:** 4-2-direct-access-navigation
 **Title:** Direct-Access Navigation
-**Status:** in-progress (Task 2 complete)
+**Status:** in-progress (Task 7 complete)
 
 **Description:**
 Implement the direct-access input layer that enables near-instantaneous navigation between video feeds using numeric key triggers (`[0-9]`), mouse edge detection for ghost sidebar emergence, and keyboard cycling commands. The system must respond to triggers within the sub-15ms latency threshold, providing the "Zero-Logic" UX paradigm defined in the PRD. This bridges the windowing layer (4.1) to the video pipeline (2.x) by connecting user input to feed switching. The story fulfills PRD FR7 (direct-access numeric keys), FR8 (cycling commands), and FR9 (mouse-triggered navigation), as well as the "Instantaneous Pivot" UX pattern from the interaction roadmap.
@@ -39,39 +39,42 @@ Implement the direct-access input layer that enables near-instantaneous navigati
 - [x] 14 unit tests passing
 
 ### 3. Implement Mouse Edge Detection
-- [ ] Monitor mouse position relative to window/monitor edges
-- [ ] When cursor enters configured edge zone (e.g., 20px from edge), trigger sidebar
-- [ ] Use `gdk4_pointer_get_position()` or GTK4 equivalent for mouse tracking
-- [ ] Sidebar slides in using "Ghost Glide" motion profile (150-250ms)
-- [ ] Mouse leaves edge zone → sidebar fades out
-- [ ] Edge detection sensitivity configurable
+- [x] Monitor mouse position relative to window/monitor edges
+- [x] When cursor enters configured edge zone (e.g., 20px from edge), trigger sidebar
+- [x] Use `gtk4::EventControllerMotion` for mouse tracking
+- [x] Sidebar slides in using "Ghost Glide" motion profile (150-250ms)
+- [x] Mouse leaves edge zone → sidebar fades out
+- [x] Edge detection sensitivity configurable via `EdgeDetectionConfig.sensitivity`
 
 ### 4. Implement Cycling Commands
-- [ ] Register keyboard shortcuts for feed cycling (Tab/Shift+Tab or arrow keys)
-- [ ] `next` → cycle to next feed index (wraps around)
-- [ ] `prev` → cycle to previous feed index (wraps around)
-- [ ] Current feed index displayed during cycle for confirmation
-- [ ] Pulse confirmation on successful cycle
+- [x] Register keyboard shortcuts for feed cycling (Tab/Shift+Tab or arrow keys)
+- [x] `next` → cycle to next feed index (wraps around)
+- [x] `prev` → cycle to previous feed index (wraps around)
+- [x] Current feed index displayed during cycle for confirmation
+- [x] Pulse confirmation on successful cycle
 
 ### 5. Implement Visual Feedback Layer
-- [ ] "Pulse" confirmation indicator — cyan color, 300ms duration
-- [ ] "Pulse" recovery indicator — amber/red for device issues
-- [ ] Minimal, non-obstructive — appears at corner of window
-- [ ] Opacity-based fade in/out (not scale/translate to avoid layout shift)
-- [ ] Telemetry strip for real-time latency display
+- [x] "Pulse" confirmation indicator — cyan color, 300ms duration
+- [x] "Pulse" recovery indicator — amber/red for device issues
+- [x] Minimal, non-obstructive — appears at corner of window
+- [x] Opacity-based fade in/out (not scale/translate to avoid layout shift)
+- [x] Telemetry strip for real-time latency display
 
 ### 6. Implement Telemetry Integration
-- [ ] Measure trigger-to-photonic latency for numeric key switches
-- [ ] Log latency data to telemetry system (story 2.3 artifact)
-- [ ] Flag latency > 50ms as evaluation zone, > 100ms as hard failure
-- [ ] Optional: display live latency readout in telemetry strip
+- [x] Measure trigger-to-photonic latency for numeric key switches
+- [x] Log latency data to telemetry system (story 2.3 artifact)
+- [x] Flag latency > 50ms as evaluation zone, > 100ms as hard failure
+- [x] Optional: display live latency readout in telemetry strip (via VisualFeedback.update_telemetry)
 
-### 7. Integration Testing
-- [ ] Unit test: numeric key mapping produces correct feed index
-- [ ] Unit test: cycling commands wrap correctly at boundaries
-- [ ] Unit test: edge detection sensitivity works as configured
-- [ ] Integration test: end-to-end trigger → feed switch latency < 15ms
-- [ ] Integration test: ghost sidebar slide-in/out animation timing
+### 7. Integration Testing ✅ COMPLETE
+- [x] Unit test: numeric key mapping produces correct feed index (`numeric_key_mapping_produces_correct_feed_index`, `custom_numeric_key_mapping_routes_correctly`)
+- [x] Unit test: cycling commands wrap correctly at boundaries (`input_manager_emits_correct_feed_switch_on_cycle`, `input_manager_cycle_events_both_directions`)
+- [x] Unit test: edge detection sensitivity works as configured (`edge_sensitivity_affects_zone_boundaries`, `edge_sensitivity_scales_proportionally`)
+- [x] Integration test: end-to-end trigger → feed switch latency < 15ms (`e2e_trigger_to_feed_switch_latency_under_15ms`, `rapid_triggers_produce_accurate_latency_stats`)
+- [x] Integration test: ghost sidebar slide-in/out animation timing (`ghost_glide_animation_phases_are_correct`, `opacity_calculation_matches_ghost_glide_profile`, `ghost_glide_valid_across_duration_range`)
+
+**Test file:** `windowing/tests/integration_input.rs` — 16 tests, all passing.
+**Public accessors added:** `InputManager::event_sender()`, `InputManager::edge_sensitivity()`, `InputManager::monitored_edges()`.
 
 ## Dev Notes
 
