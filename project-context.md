@@ -28,3 +28,10 @@
     - `make build` → after any source or `Cargo.toml` changes, before testing
     - `make test` → for general test runs and CI
     - `make dev-test ARGS="test_name"` → when tests need access to real hardware (e.g., V4L2 video devices)
+
+### Configuration File
+- **Location**: `~/.config/project-x/config.yaml`
+- **Sample**: `sample_config.yaml` (project root) — copy to config location and customize
+- **Format**: YAML with `serde` validation. All fields have defaults — only override what you need.
+- **Structure**: `devices`, `window`, `input`, `pipeline`, `monitor` sections
+- **Loading**: `device_manager::load_config()` or `device_manager::load_default_config()`

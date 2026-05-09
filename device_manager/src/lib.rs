@@ -11,16 +11,20 @@ pub mod monitor;
 pub mod registry;
 
 // Re-export public types at crate root for convenience
-pub use config::{default_config_dir, default_config_path, resolve_config_path, ConfigDevice, ConfigFile, DEFAULT_CONFIG_PATH};
+pub use config::{
+    default_config_dir, default_config_path, resolve_config_path, ensure_config_dir,
+    load_config, load_default_config, ConfigDevice, ConfigFile, ConfigError,
+    AppConfig, WindowConfig, InputConfig, MonitorConfig, PipelineConfig, Edge,
+    DEFAULT_CONFIG_PATH,
+};
 pub use device::{DeviceMapping, DeviceState};
 pub use discovery::{enumerate_devices, generate_device_name, parse_by_id_name};
-pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorConfig, MonitorHandle};
+pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
 pub use registry::DeviceRegistry;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
     use tempfile::TempDir;

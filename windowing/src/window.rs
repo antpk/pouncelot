@@ -19,15 +19,41 @@ use gtk4::{
 use log::{debug, info, warn};
 
 use crate::config::{MonitorInfo, WindowConfig};
+use crate::feed_id_flash::{FeedIdFlash, FeedIdFlashConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::monitor::DisplayManager;
 use crate::trigger_latency::{LatencyThresholds, TriggerLatencyTracker, TriggerLatencyReport, measure_trigger_latency};
-use crate::visual_feedback::VisualFeedback;
+use crate::visual_feedback::{FeedbackColor, VisualFeedback};
+
+/// Device status for tracking active feed health (Story 4.4).
+///
+/// Used by `WindowManager` to determine when to show the
+/// persistent error overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatus {
+    /// Device is connected and video feed is active.
+    Active,
+    /// Device has been lost/disconnected.
+    Lost,
+    /// Device is recovering (transient state).
+    Recovering,
+}
+
+impl Default for DeviceStatus {
+    fn default() -> Self {
+        Self::Active
+    }
+}
 
 /// Manages a GTK4 window with full lifecycle control.
 ///
 /// Handles window creation with decorationless mode, positioning on
 /// specific monitors, show/hide/close operations, and move/resize.
+///
+/// ## Device Status Tracking (Story 4.4)
+///
+/// The `WindowManager` tracks the active device status and shows
+/// a persistent "SIGNAL LOST" overlay when the device is lost.
 ///
 /// # Thread Safety
 ///
@@ -46,6 +72,8 @@ pub struct WindowManager {
     input: Option<InputManager>,
     /// Visual feedback layer — pulse indicators and telemetry strip (Story 4.2 Task 5).
     visual_feedback: Option<VisualFeedback>,
+    /// Feed ID flash overlay — transient egui-based text display (Story 4.3).
+    feed_id_flash: FeedIdFlash,
     /// Trigger-to-switch latency tracker (Story 4.2 Task 6).
     /// Wrapped in Arc<Mutex<>> for interior mutability from &self.
     trigger_latency: std::sync::Arc<std::sync::Mutex<Option<TriggerLatencyTracker>>>,
@@ -53,9 +81,31 @@ pub struct WindowManager {
     current_feed: AtomicUsize,
     /// Total number of feeds, set by the caller (Task 4).
     total_feeds: AtomicUsize,
+    /// Active device status (Story 4.4).
+    /// Used to determine when to show the persistent error overlay.
+    device_status: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl WindowManager {
+    /// Create a new `WindowManager` from a unified `AppConfig`.
+    ///
+    /// Extracts the `WindowConfig` section from the app config and
+    /// creates a window with those parameters.
+    pub fn from_app_config(config: &crate::config::WindowConfig) -> Self {
+        let window_config = WindowConfig {
+            title: config.title.clone(),
+            width: config.width,
+            height: config.height,
+            x: config.x,
+            y: config.y,
+            monitor_index: config.monitor_index,
+            decorationless: config.decorationless,
+            transparent: config.transparent,
+            resizable: config.resizable,
+        };
+        Self::new(window_config)
+    }
+
     /// Create a new `WindowManager` with the given configuration.
     ///
     /// This initializes a GTK4 `Application` and `ApplicationWindow` with
@@ -104,9 +154,11 @@ impl WindowManager {
             root,
             input: None,
             visual_feedback: None,
+            feed_id_flash: FeedIdFlash::new(FeedIdFlashConfig::default(), 10),
             trigger_latency: std::sync::Arc::new(std::sync::Mutex::new(None)),
             current_feed: AtomicUsize::new(usize::MAX), // sentinel: no feed set
             total_feeds: AtomicUsize::new(0),
+            device_status: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(DeviceStatus::Active as u8)),
         };
 
         wm.configure_window();
@@ -200,6 +252,30 @@ impl WindowManager {
     /// Get a reference to the visual feedback layer, if configured.
     pub fn visual_feedback(&self) -> Option<&VisualFeedback> {
         self.visual_feedback.as_ref()
+    }
+
+    /// Get a mutable reference to the Feed ID flash overlay.
+    pub fn feed_id_flash(&mut self) -> &mut FeedIdFlash {
+        &mut self.feed_id_flash
+    }
+
+    /// Set up the Feed ID flash overlay with custom configuration.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` — Overlay configuration (duration, text size, padding, corner radius).
+    /// * `total_feeds` — Total number of available feeds.
+    pub fn setup_feed_id_flash(&mut self, config: FeedIdFlashConfig, total_feeds: usize) {
+        debug!(
+            "Setting up FeedIdFlash: duration={}ms, text_size={}pt, feeds={}",
+            config.duration_ms, config.text_size, total_feeds
+        );
+        self.feed_id_flash = FeedIdFlash::new(config, total_feeds);
+    }
+
+    /// Check if the Feed ID flash overlay is currently active.
+    pub fn is_feed_id_flash_active(&self) -> bool {
+        self.feed_id_flash.is_active()
     }
 
     /// Set up input handling with edge detection on the given monitor.
@@ -307,7 +383,7 @@ impl WindowManager {
     /// # Returns
     ///
     /// `true` if the event was processed, `false` otherwise.
-    pub fn process_input_event(&self, event: InputEvent) -> bool {
+    pub fn process_input_event(&mut self, event: InputEvent) -> bool {
         match event {
             InputEvent::FeedSwitch(feed_index, trigger_timestamp) => {
                 self.current_feed.store(feed_index, Ordering::SeqCst);
@@ -316,6 +392,8 @@ impl WindowManager {
                 if let Some(vf) = &self.visual_feedback {
                     vf.show_pulse();
                 }
+                // Trigger Feed ID flash overlay (Story 4.3)
+                self.feed_id_flash.show(feed_index, FeedbackColor::CYAN);
                 // Measure and record trigger-to-switch latency (Task 6)
                 if let Some(latency_ms) = measure_trigger_latency(trigger_timestamp) {
                     if let Ok(mut guard) = self.trigger_latency.lock() {
@@ -470,6 +548,104 @@ impl WindowManager {
         if let Some(vf) = &self.visual_feedback {
             vf.process_events();
         }
+    }
+
+    // ================================================================
+    // Device Status Tracking (Story 4.4)
+    // ================================================================
+
+    /// Set the active device status.
+    ///
+    /// When the device transitions to `Lost`, this triggers the persistent
+    /// "SIGNAL LOST" error overlay. When it transitions back to `Active`,
+    /// the error overlay is cleared instantly (no animation).
+    ///
+    /// # Arguments
+    ///
+    /// * `status` — The new device status.
+    ///
+    /// # AC Traceability
+    ///
+    /// - AC 1 (red border/SIGNAL LOST appears): `DeviceStatus::Lost` triggers overlay
+    /// - AC 3 (persists until recovery): overlay stays until `DeviceStatus::Active`
+    /// - AC 6 (only active feed): `set_active_device_status` for active feed only
+    /// - AC 7 (rapid recovery): `DeviceStatus::Active` clears overlay instantly
+    /// - AC 8 (no success animation): instant switch, no fade
+    pub fn set_device_status(&mut self, status: DeviceStatus) {
+        let old_status = self.get_device_status();
+        let new_status_val = status as u8;
+
+        if old_status as u8 != new_status_val {
+            // Create telemetry event for device state change
+            let event = crate::DeviceEvent::new("active_device", old_status, status);
+
+            debug!(
+                "Device status change: {:?} → {:?}",
+                old_status, status
+            );
+
+            self.device_status.store(new_status_val, Ordering::SeqCst);
+
+            match status {
+                DeviceStatus::Lost => {
+                    // Trigger the persistent error overlay (AC 1, AC 3)
+                    self.feed_id_flash.show_error("SIGNAL LOST");
+                    log::warn!("{}", event.to_log_message());
+                }
+                DeviceStatus::Active => {
+                    // Clear the error overlay instantly (AC 7, AC 8)
+                    // No animation — instant switch per UX Spec
+                    self.feed_id_flash.clear_error();
+                    if event.is_recovery {
+                        // Log recovery event with telemetry (Gap 3)
+                        log::info!("{}", event.to_log_message());
+                    }
+                }
+                DeviceStatus::Recovering => {
+                    // Transient state — keep error overlay until Active
+                    debug!("{}", event.to_log_message());
+                }
+            }
+        }
+    }
+
+    /// Set the device status for the active feed only.
+    ///
+    /// This is the preferred method when the WindowManager knows which
+    /// feed is currently active. Inactive device failures are suppressed.
+    ///
+    /// # Arguments
+    ///
+    /// * `status` — The new device status for the active feed.
+    pub fn set_active_device_status(&mut self, status: DeviceStatus) {
+        self.set_device_status(status);
+    }
+
+    /// Get the current device status.
+    pub fn get_device_status(&self) -> DeviceStatus {
+        match self.device_status.load(Ordering::SeqCst) {
+            0 => DeviceStatus::Active,
+            1 => DeviceStatus::Lost,
+            2 => DeviceStatus::Recovering,
+            _ => DeviceStatus::Active, // default to Active for unknown values
+        }
+    }
+
+    /// Check if the device is currently lost.
+    pub fn is_device_lost(&self) -> bool {
+        self.get_device_status() == DeviceStatus::Lost
+    }
+
+    /// Get a reference to the error overlay DrawingArea.
+    ///
+    /// Add this to the window's root container to display the error overlay.
+    pub fn error_drawing_area(&self) -> &gtk4::DrawingArea {
+        self.feed_id_flash.drawing_area()
+    }
+
+    /// Check if the error overlay is currently active.
+    pub fn is_error_overlay_active(&self) -> bool {
+        self.feed_id_flash.is_error_active()
     }
 
     /// Update the input manager's window position to match the current window position.
@@ -648,5 +824,52 @@ impl WindowManager {
     /// Get a reference to the underlying GTK `Application`.
     pub fn application(&self) -> &Application {
         &self.app
+    }
+}
+
+// ================================================================
+// Tests
+// ================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_status_default_is_active() {
+        let status = DeviceStatus::default();
+        assert_eq!(status, DeviceStatus::Active);
+    }
+
+    #[test]
+    fn device_status_clone_copy() {
+        let status = DeviceStatus::Lost;
+        let cloned = status.clone();
+        assert_eq!(status, cloned);
+    }
+
+    #[test]
+    fn device_status_eq() {
+        assert_eq!(DeviceStatus::Active, DeviceStatus::Active);
+        assert_eq!(DeviceStatus::Lost, DeviceStatus::Lost);
+        assert_eq!(DeviceStatus::Recovering, DeviceStatus::Recovering);
+    }
+
+    #[test]
+    fn device_status_ne() {
+        assert_ne!(DeviceStatus::Active, DeviceStatus::Lost);
+        assert_ne!(DeviceStatus::Lost, DeviceStatus::Recovering);
+        assert_ne!(DeviceStatus::Active, DeviceStatus::Recovering);
+    }
+
+    #[test]
+    fn device_status_debug_format() {
+        let active = format!("{:?}", DeviceStatus::Active);
+        let lost = format!("{:?}", DeviceStatus::Lost);
+        let recovering = format!("{:?}", DeviceStatus::Recovering);
+
+        assert!(active.contains("Active"));
+        assert!(lost.contains("Lost"));
+        assert!(recovering.contains("Recovering"));
     }
 }

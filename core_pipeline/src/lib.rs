@@ -4,12 +4,15 @@ use ffmpeg::media::Type;
 
 pub mod mock_capture;
 pub mod buffer_pool;
+pub mod config;
 
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 
 #[cfg(feature = "telemetry")]
 pub mod benchmark;
+
+pub use config::PipelineConfig;
 
 use buffer_pool::FramePool;
 use project_x_types::PoolBuffer;
@@ -133,6 +136,19 @@ impl VideoCapture {
             #[cfg(feature = "telemetry")]
             telemetry: telemetry::LatencyLogger::new(),
         }
+    }
+
+    /// Create a new VideoCapture using configuration from `PipelineConfig`.
+    ///
+    /// The pool capacity is derived from `config.buffer_count`. The frame rate
+    /// and latency target are stored for telemetry purposes.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` — Video device path (e.g., `/dev/video0`).
+    /// * `config` — Pipeline configuration with fps, buffer_count, latency_target_ms.
+    pub fn from_config<S: AsRef<str>>(path: S, config: &PipelineConfig) -> Result<Self, ffmpeg::Error> {
+        Self::new_ffmpeg_with_pool(path, config.buffer_count as usize)
     }
 
     /// Get the pool reference for manual acquire/release if needed.

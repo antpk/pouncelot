@@ -1,0 +1,116 @@
+# Project X — Sample Configuration
+#
+# Location: ~/.config/project-x/config.yaml
+#
+# This file controls all operational parameters for Project X.
+# Changes take effect on next startup — no recompilation needed.
+#
+# All fields have sensible defaults. Only override what you need.
+# Missing fields fall back to defaults automatically.
+
+# ============================================================
+# Device Mappings
+# ============================================================
+# Map human-readable device names to V4L2 capture devices.
+# Uses /dev/v4l/by-id/ symlinks for robustness across reboots.
+# The video_node is optional — if omitted, by_id is used directly.
+devices:
+  - name: "Main Capture Card"
+    by_id: "/dev/v4l/by-id/usb-Elgato_Game_Key_12345678-video-if00"
+    video_node: "/dev/video0"
+  - name: "Secondary Camera"
+    by_id: "/dev/v4l/by-id/usb-Logitech_Webcam_87654321-video-if00"
+    video_node: "/dev/video1"
+  # Add more devices as needed...
+
+# ============================================================
+# Window Configuration
+# ============================================================
+# Controls the decorationless window appearance and positioning.
+window:
+  # Window title (empty = no visible title)
+  title: ""
+
+  # Window size in pixels
+  width: 1920
+  height: 1080
+
+  # Position in absolute screen coordinates
+  x: 0
+  y: 0
+
+  # Monitor index (None = primary monitor)
+  monitor_index: null
+
+  # Visual options
+  decorationless: true   # Strip title bar and borders
+  transparent: false     # Fully opaque background
+  resizable: false       # Fixed size
+
+# ============================================================
+# Input / Navigation Configuration
+# ============================================================
+# Controls keyboard and mouse navigation behavior.
+input:
+  # Numeric key feed switching (0-9 keys)
+  numeric_keys:
+    enabled: true
+    # Custom key-to-feed mapping (default: 0→0, 1→1, ..., 9→9)
+    mapping:
+      "0": 0
+      "1": 1
+      "2": 2
+      "3": 3
+      "4": 4
+      "5": 5
+      "6": 6
+      "7": 7
+      "8": 8
+      "9": 9
+
+  # Keyboard cycling (next/previous feed)
+  cycling:
+    enabled: true
+    next_key: "Tab"
+    prev_key: "Shift+Tab"
+
+  # Mouse edge detection (hover near screen edge to show sidebar)
+  edge_detection:
+    enabled: true
+    sensitivity: 20      # Pixels from edge to trigger
+    edges: [top, bottom, left, right]
+    trigger_action: "sidebar"
+
+  # Pulse confirmation indicator (brief flash on feed switch)
+  pulse_confirmation:
+    enabled: true
+    duration_ms: 300
+    color: "cyan"
+
+# ============================================================
+# Video Pipeline Configuration
+# ============================================================
+# Controls video capture and processing parameters.
+pipeline:
+  # Target frames per second (1-120)
+  fps: 60
+
+  # Number of zero-copy buffers in the pool (1-64)
+  buffer_count: 4
+
+  # Target end-to-end latency in milliseconds (1-100)
+  latency_target_ms: 15
+
+# ============================================================
+# Device Monitor Configuration
+# ============================================================
+# Controls hot-plug detection and auto-rebind behavior.
+monitor:
+  # How often to poll device states (milliseconds)
+  poll_interval_ms: 2000
+
+  # Minimum wait time before re-scanning a reconnected device (milliseconds)
+  reconnect_wait_ms: 500
+
+  # Automatically update device paths when devices reconnect
+  auto_rebind: true

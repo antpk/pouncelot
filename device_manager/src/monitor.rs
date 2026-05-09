@@ -100,6 +100,15 @@ impl DeviceMonitor {
         }
     }
 
+    /// Create a new DeviceMonitor from a unified `MonitorConfig`.
+    ///
+    /// Converts the YAML config into the runtime `MonitorConfig` type
+    /// and creates the monitor with the given registry.
+    pub fn from_config(registry: DeviceRegistry, config: &crate::config::MonitorConfig) -> Self {
+        let runtime_config: MonitorConfig = config.into();
+        Self::new(registry, runtime_config)
+    }
+
     /// Create a new DeviceMonitor with default config.
     pub fn with_default_config(registry: DeviceRegistry) -> Self {
         Self::new(registry, MonitorConfig::default())
