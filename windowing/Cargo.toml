@@ -7,9 +7,9 @@ description = "winit-based windowing layer for Project X — decorationless, pos
 [dependencies]
 winit = { version = "0.30", features = ["x11", "wayland"] }
 wgpu = "0.20"
-egui = "0.33"
-egui-wgpu = "0.33"
-egui-winit = "0.33"
+egui = "0.28"
+egui-wgpu = "0.28"
+egui-winit = "0.28"
 bytemuck = { version = "1", features = ["derive"] }
 raw-window-handle = "0.6"
 log = "0.4"

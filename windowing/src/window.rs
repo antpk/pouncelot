@@ -9,14 +9,16 @@ use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, ModifiersState, PhysicalKey},
+    keyboard::{Key, PhysicalKey},
     window::WindowId,
 };
 
 use crate::config::WindowConfig;
 use crate::input::{InputEvent, InputManager};
+use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
 use crate::trigger_latency::TriggerLatencyTracker;
+use crate::DeviceStateRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceStatus {
@@ -64,6 +66,8 @@ pub struct WindowManager {
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
     /// Receiver for frames from the capture thread.
     frame_receiver: Option<Receiver<IncomingFrame>>,
+    /// Receiver for device state changes from the device monitor.
+    device_state_receiver: Option<std::sync::mpsc::Receiver<DeviceStateRequest>>,
     /// Queued frame waiting to be rendered.
     pending_frame: Option<IncomingFrame>,
 }
@@ -83,6 +87,7 @@ impl WindowManager {
             visible: false,
             event_loop_proxy: None,
             frame_receiver: None,
+            device_state_receiver: None,
             pending_frame: None,
         }
     }
@@ -97,6 +102,15 @@ impl WindowManager {
         if self.device_status != status {
             debug!("Device status: {:?} → {:?}", self.device_status, status);
             self.device_status = status;
+            // Update overlay error state to match device status
+            if let Some(ref mut overlay) = self.overlay {
+                let error_state = match status {
+                    DeviceStatus::Active => ErrorState::None,
+                    DeviceStatus::Recovering => ErrorState::Reconnecting,
+                    DeviceStatus::Lost => ErrorState::Disconnected,
+                };
+                overlay.set_error_state(error_state);
+            }
         }
     }
 
@@ -108,6 +122,11 @@ impl WindowManager {
             debug!("Switching feed: {} → {}", self.active_feed, feed);
             self.active_feed = feed;
             self.latency_tracker.record_transition(now);
+            // Flash feed ID in overlay
+            if let Some(ref mut overlay) = self.overlay {
+                overlay.flash_feed_id(feed);
+                overlay.show_pulse(crate::overlay::FeedbackColor::Green);
+            }
         }
     }
 
@@ -169,15 +188,19 @@ impl WindowManager {
         }
     }
 
-    /// Run the winit event loop, processing frames from the capture thread.
+    /// Run the winit event loop, processing frames from the capture thread
+    /// and device state changes from the device monitor.
     ///
     /// # Arguments
     ///
     /// * `frame_receiver` — A `crossbeam::channel::Receiver<IncomingFrame>` for
     ///   receiving frames from the capture thread.
-    pub fn run(mut self, frame_receiver: Receiver<IncomingFrame>) {
+    /// * `device_state_receiver` — A `std::sync::mpsc::Receiver<DeviceStateRequest>`
+    ///   for receiving device state changes from the device monitor.
+    pub fn run(mut self, frame_receiver: Receiver<IncomingFrame>, device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>) {
         info!("Starting winit event loop");
         self.frame_receiver = Some(frame_receiver);
+        self.device_state_receiver = Some(device_state_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
         self.event_loop_proxy = Some(event_loop.create_proxy());
         let mut handler = WindowAppHandler::new(self);
@@ -186,57 +209,25 @@ impl WindowManager {
     }
 }
 
-/// Simple overlay for visual feedback (feed flash, error state).
-pub struct Overlay {
-    error_state: Option<ErrorStateKind>,
-    error_timestamp: Option<Instant>,
-    feed_flash: Option<(usize, Instant)>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorStateKind {
-    Disconnected,
-    Reconnecting,
-}
-
-impl Default for Overlay {
-    fn default() -> Self {
-        Self {
-            error_state: None,
-            error_timestamp: None,
-            feed_flash: None,
-        }
-    }
-}
-
-impl Overlay {
-    pub fn set_error_state(&mut self, state: Option<ErrorStateKind>) {
-        self.error_state = state;
-        self.error_timestamp = if state.is_some() { Some(Instant::now()) } else { None };
-    }
-
-    pub fn flash_feed_id(&mut self, feed: usize) {
-        self.feed_flash = Some((feed, Instant::now()));
-    }
-
-    pub fn has_active_feedback(&self) -> bool {
-        let has_flash = self.feed_flash.as_ref()
-            .map(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500))
-            .unwrap_or(false);
-        let has_error = self.error_state.is_some()
-            && self.error_timestamp
-                .map(|t| t.elapsed() < std::time::Duration::from_secs(5))
-                .unwrap_or(false);
-        has_flash || has_error
-    }
-}
-
 struct WindowAppHandler {
     wm: WindowManager,
+    /// egui context for overlay rendering.
+    egui_ctx: egui::Context,
+    /// egui-wgpu renderer for converting egui paint jobs to wgpu commands.
+    egui_renderer: Option<egui_wgpu::Renderer>,
+    /// wgpu surface format (for egui renderer).
+    surface_format: wgpu::TextureFormat,
 }
 
 impl WindowAppHandler {
-    fn new(wm: WindowManager) -> Self { Self { wm } }
+    fn new(wm: WindowManager) -> Self {
+        Self {
+            wm,
+            egui_ctx: egui::Context::default(),
+            egui_renderer: None,
+            surface_format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        }
+    }
 
     fn init_renderer(
         &mut self,
@@ -296,6 +287,16 @@ impl WindowAppHandler {
             instance, surface, device, queue, adapter, width, height, format,
         );
 
+        // Create egui renderer before moving renderer into WindowManager
+        // egui-wgpu 0.28 takes &Device, format, depth_stencil_format, msaa_samples
+        self.surface_format = format;
+        self.egui_renderer = Some(egui_wgpu::Renderer::new(
+            &renderer.device,
+            format,
+            None, // no depth/stencil
+            1,    // msaa samples
+        ));
+
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
         self.wm.overlay = Some(Overlay::default());
@@ -317,7 +318,23 @@ impl WindowAppHandler {
 
             let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-            // Encode render commands
+            // Run egui overlay
+            let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
+                if let Some(ref overlay) = self.wm.overlay {
+                    overlay.render(ctx);
+                }
+            });
+
+            // Tessellate egui shapes into primitives
+            let primitives = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
+
+            // Create screen descriptor for egui
+            let screen_descriptor = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [size.width, size.height],
+                pixels_per_point: self.egui_ctx.pixels_per_point(),
+            };
+
+            // Encode render commands (video + egui in same pass)
             let mut encoder = renderer.device.create_command_encoder(
                 &wgpu::CommandEncoderDescriptor { label: Some("frame-encoder") },
             );
@@ -338,6 +355,15 @@ impl WindowAppHandler {
                     occlusion_query_set: None,
                 });
                 // Video frames rendered by Renderer::render_texture()
+
+                // Render egui overlay into the same render pass
+                if let Some(ref mut egui_renderer) = self.egui_renderer {
+                    let _ = egui_renderer.render(
+                        &mut render_pass,
+                        &primitives,
+                        &screen_descriptor,
+                    );
+                }
             }
 
             renderer.queue.submit(std::iter::once(encoder.finish()));
@@ -352,6 +378,7 @@ impl WindowAppHandler {
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }
+            // Shutdown handled in user_event() — no-op here to avoid double-exit
             WindowCommand::Shutdown => {}
         }
     }
@@ -450,13 +477,34 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // Process device state changes from the monitor channel
+        // Collect requests first to avoid borrow conflicts
+        let mut device_requests: Vec<DeviceStateRequest> = Vec::new();
+        if let Some(ref receiver) = self.wm.device_state_receiver {
+            while let Ok(request) = receiver.try_recv() {
+                debug!("Device state change: {} -> {:?}", request.device_name, request.new_status);
+                device_requests.push(request);
+            }
+        }
+        // Now process collected requests (no borrow conflict)
+        for request in device_requests {
+            self.wm.set_device_status(request.new_status);
+        }
+
         // Process any pending frames from the capture thread
         let mut has_frame = false;
+        // Collect frames first to avoid borrow conflicts
+        let mut frames: Vec<IncomingFrame> = Vec::new();
         if let Some(ref receiver) = self.wm.frame_receiver {
             while let Ok(frame) = receiver.try_recv() {
-                self.wm.handle_frame(frame);
+                frames.push(frame);
                 has_frame = true;
             }
+        }
+
+        // Render all collected frames
+        for frame in frames {
+            self.wm.handle_frame(frame);
         }
 
         // Render pending frame if one arrived, otherwise do a minimal render

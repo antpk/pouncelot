@@ -4,7 +4,7 @@
 **ID:** 6.2
 **Key:** 6-2-gpu-accelerated-frame-pipeline
 **Title:** GPU-Accelerated Frame Pipeline (capture → wgpu → display)
-**Status:** in-progress
+**Status:** done
 
 **Description:**
 Implement the real-time frame pipeline that captures video from the configured device, converts frames to a GPU-renderable format, and displays them in the WindowManager's winit window. The pipeline uses wgpu for GPU-accelerated rendering, achieving < 8ms per-frame overhead at 1080p@60fps.

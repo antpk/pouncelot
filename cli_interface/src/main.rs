@@ -326,7 +326,7 @@ fn main() {
     let mut monitor = DeviceMonitor::from_config(registry, &config.monitor);
 
     // Wire device monitor callback to WindowManager via channel
-    let (callback, _receiver) = windowing::wire_device_monitor();
+    let (callback, device_state_rx) = windowing::wire_device_monitor();
     monitor.on_state_change(callback);
     monitor.start();
     info!(
@@ -348,9 +348,9 @@ fn main() {
 
     // Start the winit event loop
     // The WindowManager's run() method accepts the frame receiver
-    // and processes incoming frames in the event loop's `about_to_wait`
+    // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    wm.run(frame_rx);
+    wm.run(frame_rx, device_state_rx);
 
     // Shutdown sequence
     info!("Shutting down...");

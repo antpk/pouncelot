@@ -80,7 +80,7 @@ development_status:
   6-0-spike-wgpu-frame-rendering: done
   6-1-application-entry-point-configuration: done
   6-2-gpu-accelerated-frame-pipeline: done ✅ Code review passed — all findings resolved
-  6-3-visual-feedback-integration: ready-for-dev
+  6-3-visual-feedback-integration: done ✅ egui overlay wired — all ACs satisfied
   6-4-input-handling-graceful-shutdown: ready-for-dev
   epic-6-retrospective: optional
 

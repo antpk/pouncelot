@@ -9,6 +9,7 @@ pub mod input;
 pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
+pub mod overlay;
 
 pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
 pub use window::{WindowManager, IncomingFrame};
@@ -19,6 +20,7 @@ pub use trigger_latency::{
 };
 pub use window::DeviceStatus;
 pub use state_saver::StateSaver;
+pub use overlay::{Overlay, ErrorState, FeedbackColor, FeedbackEvent};
 
 // Device event telemetry
 #[derive(Debug, Clone, PartialEq, Eq)]

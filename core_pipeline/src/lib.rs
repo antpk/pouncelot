@@ -242,9 +242,10 @@ impl VideoCapture {
 /// A `Vec<u8>` containing the contiguous YUV420P data, or `None` if extraction fails
 /// (including format mismatch).
 pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
-    // Validate pixel format — swscale expects YUV420P
+    // Validate pixel format — swscale expects YUV420P (value 0)
     let format = video.format();
-    if format != ffmpeg::format::PixelFormat::YUV420P {
+    // YUV420P has integer value 0 in FFmpeg
+    if format != ffmpeg::format::Pixel::YUV420P {
         log::warn!(
             "Unexpected frame format: {:?} (expected YUV420P), skipping frame",
             format
@@ -266,29 +267,40 @@ pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
 
     let mut yuv = vec![0u8; total_size];
 
-    unsafe {
-        let data = video.data();
-        let linesize = video.linesize();
+    // Get plane data using ffmpeg-next API: data(plane_index) -> &[u8]
+    let y_plane = video.data(0);
+    let u_plane = video.data(1);
+    let v_plane = video.data(2);
 
-        // Copy Y plane (may have stride > width due to padding)
-        for row in 0..height {
-            let src_ptr = data[0].add(row * linesize[0] as usize) as *const u8;
-            let dst_ptr = yuv.as_mut_ptr().add(row * width);
-            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, width);
+    // Y plane: width × height bytes (may have stride padding)
+    let y_stride = y_plane.len().saturating_div(height).max(1);
+    for row in 0..height {
+        let src_start = row * y_stride;
+        let src_end = src_start + width.min(y_plane.len() - src_start);
+        if src_start < y_plane.len() {
+            yuv[row * width..row * width + (src_end - src_start)].copy_from_slice(&y_plane[src_start..src_end]);
         }
+    }
 
-        // Copy U plane
-        for row in 0..uv_height {
-            let src_ptr = data[1].add(row * linesize[1] as usize) as *const u8;
-            let dst_ptr = yuv.as_mut_ptr().add(y_size + row * uv_width);
-            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, uv_width);
+    // U plane: (width/2) × (height/2) bytes
+    let u_stride = u_plane.len().saturating_div(uv_height).max(1);
+    for row in 0..uv_height {
+        let src_start = row * u_stride;
+        let src_end = src_start + uv_width.min(u_plane.len() - src_start);
+        if src_start < u_plane.len() {
+            yuv[y_size + row * uv_width..y_size + row * uv_width + (src_end - src_start)]
+                .copy_from_slice(&u_plane[src_start..src_end]);
         }
+    }
 
-        // Copy V plane
-        for row in 0..uv_height {
-            let src_ptr = data[2].add(row * linesize[2] as usize) as *const u8;
-            let dst_ptr = yuv.as_mut_ptr().add(y_size + uv_size + row * uv_width);
-            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, uv_width);
+    // V plane: (width/2) × (height/2) bytes
+    let v_stride = v_plane.len().saturating_div(uv_height).max(1);
+    for row in 0..uv_height {
+        let src_start = row * v_stride;
+        let src_end = src_start + uv_width.min(v_plane.len() - src_start);
+        if src_start < v_plane.len() {
+            yuv[y_size + uv_size + row * uv_width..y_size + uv_size + row * uv_width + (src_end - src_start)]
+                .copy_from_slice(&v_plane[src_start..src_end]);
         }
     }
 

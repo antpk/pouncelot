@@ -1,10 +1,11 @@
 /// egui-based visual overlay for feed flash, error state, and telemetry.
 ///
-/// Replaces the GTK4 Cairo-based `feed_id_flash` and `visual_feedback` modules.
-/// Uses egui for lightweight, GPU-accelerated overlay rendering.
+/// Uses egui Area widgets for rendering on top of the wgpu video surface.
+/// Compatible with egui 0.28 + wgpu 0.20.
 
 use std::time::{Duration, Instant};
 
+use egui::{Align2, Color32, FontId, Pos2, Vec2};
 use log::debug;
 
 /// Error state for the overlay.
@@ -37,34 +38,35 @@ pub enum FeedbackEvent {
     Error,
 }
 
-/// Color for visual feedback.
+/// Color for visual feedback — matches UX spec exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedbackColor {
-    /// Green — success/active.
+    /// Cyan — success/switch complete.
     Green,
     /// Red — error/disconnected.
     Red,
-    /// Yellow — warning/reconnecting.
+    /// Amber — warning/reconnecting.
     Yellow,
     /// White — feed ID flash.
     White,
 }
 
 impl FeedbackColor {
-    fn egui_color(&self) -> egui::Color32 {
+    fn egui_color(&self) -> Color32 {
         match self {
-            FeedbackColor::Green => egui::Color32::from_rgb(0, 200, 0),
-            FeedbackColor::Red => egui::Color32::from_rgb(200, 0, 0),
-            FeedbackColor::Yellow => egui::Color32::from_rgb(200, 200, 0),
-            FeedbackColor::White => egui::Color32::WHITE,
+            // UX spec: cyan=success, amber=warning, red=error
+            FeedbackColor::Green => Color32::from_rgb(0, 255, 255),   // cyan
+            FeedbackColor::Red => Color32::from_rgb(255, 0, 0),        // red
+            FeedbackColor::Yellow => Color32::from_rgb(255, 128, 0),   // amber
+            FeedbackColor::White => Color32::WHITE,
         }
     }
 }
 
 /// Overlay state for visual feedback.
 ///
-/// Manages feed flash, error overlay, and telemetry display.
-/// All visual feedback is rendered via egui overlays on top of the video frame.
+/// Manages feed flash, error overlay, pulse, and telemetry display.
+/// All visual feedback is rendered via egui Area overlays on top of the video frame.
 pub struct Overlay {
     /// Error state (disconnected, reconnecting).
     error_state: ErrorState,
@@ -127,11 +129,13 @@ impl Overlay {
 
     /// Render the overlay using egui.
     ///
-    /// Draws error overlay, feed flash, pulse, and telemetry strip.
+    /// Draws error overlay, feed flash, pulse, and telemetry strip
+    /// using egui Area widgets for proper layering.
     pub fn render(&self, ctx: &egui::Context) {
-        use egui::Align2;
+        let viewport = ctx.screen_rect();
+        let size = viewport.size();
 
-        // Error overlay (centered, semi-transparent)
+        // Error overlay (centered, semi-transparent with red border)
         if self.error_state != ErrorState::None {
             let show_error = match self.error_timestamp {
                 Some(ts) => ts.elapsed() < Duration::from_secs(5),
@@ -139,77 +143,82 @@ impl Overlay {
             };
 
             if show_error {
-                let overlay_size = ctx.screen_rect().size();
                 let text = format!("{}", self.error_state);
-                let font_id = egui::FontId::monospace(egui::FontWeight::Bold, 24.0);
-
-                ctx.set_clip_rect(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    overlay_size,
-                ));
-
-                let text_size = ctx.font(|f| f.measure_text(&text, font_id, f32::INFINITY));
-                let text_pos = egui::Pos2::new(
-                    (overlay_size.x - text_size.x) / 2.0,
-                    (overlay_size.y - text_size.y) / 2.0,
+                let font_id = FontId::monospace(24.0);
+                let galley = ctx.fonts(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
+                let text_size = galley.rect.size();
+                let text_pos = Pos2::new(
+                    (size.x - text_size.x) / 2.0,
+                    (size.y - text_size.y) / 2.0,
                 );
 
-                // Semi-transparent background
-                ctx.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        overlay_size,
-                    ),
-                    0.0,
-                    egui::Color32::from_rgba_premultiplied(0, 0, 0, 180),
-                );
-
-                // Error text
-                ctx.painter().text(
-                    text_pos,
-                    Align2::CENTER_CENTER,
-                    &text,
-                    font_id,
-                    egui::Color32::RED,
-                );
-            } else {
-                // Error timed out — clear it
-                // (handled by caller via set_error_state)
+                // Use an Area for the error overlay — draws on top of video
+                egui::Area::new(egui::Id::new("error-overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(size);
+                        ui.painter().rect_filled(
+                            ui.max_rect(),
+                            0.0,
+                            Color32::from_rgba_premultiplied(0, 0, 0, 180),
+                        );
+                        // Red border around the window edge (8px thick)
+                        ui.painter().rect_stroke(
+                            ui.max_rect(),
+                            0.0,
+                            (8.0, Color32::from_rgb(255, 0, 0)),
+                        );
+                        // Centered error text
+                        ui.painter().text(
+                            text_pos,
+                            Align2::CENTER_CENTER,
+                            &text,
+                            font_id,
+                            Color32::from_rgb(255, 0, 0),
+                        );
+                    });
             }
         }
 
         // Feed ID flash (centered, brief)
         if let Some(ref flash) = self.feed_flash {
             if flash.start.elapsed() < Duration::from_millis(500) {
-                let overlay_size = ctx.screen_rect().size();
                 let text = format!("Feed {}", flash.feed);
-                let font_id = egui::FontId::monospace(egui::FontWeight::Bold, 32.0);
-
-                let text_size = ctx.font(|f| f.measure_text(&text, font_id, f32::INFINITY));
-                let text_pos = egui::Pos2::new(
-                    (overlay_size.x - text_size.x) / 2.0,
-                    (overlay_size.y - text_size.y) / 2.0,
+                let font_id = FontId::monospace(32.0);
+                let galley = ctx.fonts(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
+                let text_size = galley.rect.size();
+                let text_pos = Pos2::new(
+                    (size.x - text_size.x) / 2.0,
+                    (size.y - text_size.y) / 2.0,
                 );
 
-                ctx.painter().text(
-                    text_pos,
-                    Align2::CENTER_CENTER,
-                    &text,
-                    font_id,
-                    egui::Color32::WHITE,
-                );
-            } else {
-                // Flash timed out
-                // (handled by caller clearing feed_flash)
+                egui::Area::new(egui::Id::new("feed-flash"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(size);
+                        ui.painter().text(
+                            text_pos,
+                            Align2::CENTER_CENTER,
+                            &text,
+                            font_id,
+                            Color32::WHITE,
+                        );
+                    });
             }
         }
 
         // Pulse confirmation (corner indicator)
         if let Some(ref pulse) = self.pulse {
             if pulse.start.elapsed() < Duration::from_millis(300) {
-                let corner = egui::pos2(ctx.screen_rect().max.x - 20.0, ctx.screen_rect().min.y + 20.0);
-                let radius = 8.0;
-                ctx.painter().circle_filled(corner, radius, pulse.color.egui_color());
+                let corner = Pos2::new(viewport.max.x - 20.0, viewport.min.y + 20.0);
+                egui::Area::new(egui::Id::new("pulse"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(corner)
+                    .show(ctx, |ui| {
+                        ui.painter().circle_filled(corner, 8.0, pulse.color.egui_color());
+                    });
             }
         }
 
@@ -281,39 +290,43 @@ impl TelemetryStrip {
         self.last_update = Instant::now();
     }
 
-    /// Render the telemetry strip.
+    /// Render the telemetry strip using egui.
     fn render(&self, ctx: &egui::Context) {
         if self.entries.is_empty() {
             return;
         }
 
-        let strip_height = 24.0;
-        let strip_rect = egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::Vec2::new(ctx.screen_rect().width(), strip_height),
-        );
+        let viewport = ctx.screen_rect();
+        let _strip_height = 24.0;
 
-        // Semi-transparent background
-        ctx.painter().rect_filled(
-            strip_rect,
-            0.0,
-            egui::Color32::from_rgba_premultiplied(0, 0, 0, 128),
-        );
+        egui::Area::new(egui::Id::new("telemetry-strip"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                let strip_size = Vec2::new(viewport.width(), 24.0);
+                ui.set_min_size(strip_size);
+                // Semi-transparent background
+                ui.painter().rect_filled(
+                    ui.max_rect(),
+                    0.0,
+                    Color32::from_rgba_premultiplied(0, 0, 0, 128),
+                );
 
-        // Telemetry text
-        let font_id = egui::FontId::monospace(12.0);
-        let text = self.entries
-            .iter()
-            .map(|(label, value)| format!("{}: {}", label, value))
-            .collect::<Vec<_>>()
-            .join("  ");
+                // Telemetry text
+                let font_id = FontId::monospace(12.0);
+                let text = self.entries
+                    .iter()
+                    .map(|(label, value)| format!("{}: {}", label, value))
+                    .collect::<Vec<_>>()
+                    .join("  ");
 
-        ctx.painter().text(
-            egui::pos2(8.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            &text,
-            font_id,
-            egui::Color32::from_rgb(180, 180, 180),
-        );
+                ui.painter().text(
+                    Pos2::new(8.0, 4.0),
+                    Align2::LEFT_TOP,
+                    &text,
+                    font_id,
+                    Color32::from_rgb(180, 180, 180),
+                );
+            });
     }
 }
