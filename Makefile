@@ -1,4 +1,4 @@
-.PHONY: build test dev-test check clean
+.PHONY: build test dev-test check clean clean-appimage appimage dist
 
 build:
 	podman build -t project-x-build .
@@ -17,4 +17,12 @@ test-windowing:
 
 clean:
 	podman rmi project-x-build || true
-	rm -rf target/
+	rm -rf target/ *.AppImage
+
+clean-appimage:
+	rm -rf _appimage/ AppDir/ project-x-*-x86_64.AppImage
+
+appimage:
+	bash scripts/build-appimage.sh
+
+dist: appimage  # appimage already ensures container image exists

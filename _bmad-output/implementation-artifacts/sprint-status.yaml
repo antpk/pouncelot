@@ -35,7 +35,8 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-04
-last_updated: 2026-05-05T10:45:00Z
+last_updated: 2026-05-05T18:30:00Z
+# Story 7.1 AppImage built successfully (59MB ELF). AC-4/AC-7 deferred pending FUSE availability. Review fixes applied: shipped tools in tools/, removed GTK deps, arch detection, error handling.
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -81,11 +82,11 @@ development_status:
   6-1-application-entry-point-configuration: done
   6-2-gpu-accelerated-frame-pipeline: done ✅ Code review passed — all findings resolved
   6-3-visual-feedback-integration: done ✅ egui overlay wired — all ACs satisfied
-  6-4-input-handling-graceful-shutdown: ready-for-dev
+  6-4-input-handling-graceful-shutdown: done ✅ Code review passed — all findings accepted as trade-offs
   epic-6-retrospective: optional
 
   # Epic 7: Distributable Build Pipeline
   epic-7: in-progress
-  7-1-appimage-build-target: ready-for-dev
-  7-2-release-ci: ready-for-dev
+  7-1-appimage-build-target: done
+  7-2-release-ci: review
   epic-7-retrospective: optional

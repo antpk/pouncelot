@@ -68,8 +68,8 @@ pub struct WindowManager {
     frame_receiver: Option<Receiver<IncomingFrame>>,
     /// Receiver for device state changes from the device monitor.
     device_state_receiver: Option<std::sync::mpsc::Receiver<DeviceStateRequest>>,
-    /// Queued frame waiting to be rendered.
-    pending_frame: Option<IncomingFrame>,
+    /// Last rendered frame data — persisted so render() can re-draw it when no new frame arrives.
+    last_frame: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl WindowManager {
@@ -88,7 +88,7 @@ impl WindowManager {
             event_loop_proxy: None,
             frame_receiver: None,
             device_state_receiver: None,
-            pending_frame: None,
+            last_frame: None,
         }
     }
 
@@ -159,25 +159,16 @@ impl WindowManager {
         debug!("Window resized to {}x{}", width, height);
     }
 
-    /// Queue an incoming frame for rendering.
-    /// The frame is stored and rendered on the next render cycle.
+    /// Store an incoming frame for rendering on the next render cycle.
+    /// Replaces any previously stored frame.
     pub fn handle_frame(&mut self, frame: IncomingFrame) {
-        debug!("Queuing frame: {}x{} ({} bytes)", frame.width, frame.height, frame.data.len());
-        self.pending_frame = Some(frame);
+        debug!("Storing frame: {}x{} ({} bytes)", frame.width, frame.height, frame.data.len());
+        self.last_frame = Some((frame.width, frame.height, frame.data));
     }
 
-    /// Render any pending frame. Returns true if a frame was rendered.
-    /// This is called from the event loop's `about_to_wait` handler.
-    pub fn render_pending_frame(&mut self) -> bool {
-        if let Some(frame) = self.pending_frame.take() {
-            if let Some(renderer) = &mut self.renderer {
-                let texture = renderer.create_texture(frame.width, frame.height, &frame.data);
-                renderer.render_texture(&texture);
-                debug!("Rendered queued frame: {}x{}", frame.width, frame.height);
-                return true;
-            }
-        }
-        false
+    /// Check if there is a stored frame to render.
+    pub fn has_pending_frame(&self) -> bool {
+        self.last_frame.is_some()
     }
 
     /// Draw a texture directly to the surface (for direct texture rendering).
@@ -191,6 +182,9 @@ impl WindowManager {
     /// Run the winit event loop, processing frames from the capture thread
     /// and device state changes from the device monitor.
     ///
+    /// Registers SIGINT/SIGTERM handlers that send `WindowCommand::Shutdown`
+    /// via the event loop proxy, enabling graceful shutdown.
+    ///
     /// # Arguments
     ///
     /// * `frame_receiver` — A `crossbeam::channel::Receiver<IncomingFrame>` for
@@ -202,7 +196,29 @@ impl WindowManager {
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
-        self.event_loop_proxy = Some(event_loop.create_proxy());
+        let proxy = event_loop.create_proxy();
+        self.event_loop_proxy = Some(proxy.clone());
+
+        // Register SIGINT handler — sends Shutdown command via proxy
+        {
+            let proxy = proxy.clone();
+            let _source = glib::unix_signal_add(libc::SIGINT as i32, move || {
+                debug!("SIGINT received — scheduling shutdown");
+                let _ = proxy.send_event(WindowCommand::Shutdown);
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Register SIGTERM handler — identical to SIGINT
+        {
+            let proxy = proxy.clone();
+            let _source = glib::unix_signal_add(libc::SIGTERM as i32, move || {
+                debug!("SIGTERM received — scheduling shutdown");
+                let _ = proxy.send_event(WindowCommand::Shutdown);
+                glib::ControlFlow::Continue
+            });
+        }
+
         let mut handler = WindowAppHandler::new(self);
         event_loop.run_app(&mut handler).expect("Event loop failed");
         info!("Event loop exited");
@@ -310,6 +326,12 @@ impl WindowAppHandler {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
 
+            // Update persistent frame texture if new frame available.
+            // This uploads in-place (no GPU allocation) — texture is reused across frames.
+            if let Some((width, height, ref rgba_data)) = self.wm.last_frame {
+                renderer.update_frame_texture(width, height, rgba_data);
+            }
+
             // Get current surface texture
             let surface_texture = match renderer.surface.get_current_texture() {
                 Ok(t) => t,
@@ -340,6 +362,24 @@ impl WindowAppHandler {
             );
 
             {
+                // Prepare video bind_group from persistent texture
+                let video_bind_group = renderer.frame_texture_view().map(|texture_view| {
+                    renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("video-bind-group"),
+                        layout: &renderer.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&texture_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&renderer.sampler),
+                            },
+                        ],
+                    })
+                });
+
                 let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("composite-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -354,7 +394,15 @@ impl WindowAppHandler {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                // Video frames rendered by Renderer::render_texture()
+
+                // Render video frame if available
+                if let Some(ref bind_group) = video_bind_group {
+                    render_pass.set_pipeline(&renderer.pipeline);
+                    render_pass.set_bind_group(0, bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
+                    render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
+                }
 
                 // Render egui overlay into the same render pass
                 if let Some(ref mut egui_renderer) = self.egui_renderer {
@@ -492,29 +540,22 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         }
 
         // Process any pending frames from the capture thread
-        let mut has_frame = false;
         // Collect frames first to avoid borrow conflicts
         let mut frames: Vec<IncomingFrame> = Vec::new();
         if let Some(ref receiver) = self.wm.frame_receiver {
             while let Ok(frame) = receiver.try_recv() {
                 frames.push(frame);
-                has_frame = true;
             }
         }
 
-        // Render all collected frames
+        // Store all collected frames (last one wins — most recent frame)
         for frame in frames {
             self.wm.handle_frame(frame);
         }
 
-        // Render pending frame if one arrived, otherwise do a minimal render
-        if has_frame {
-            // handle_frame queued the frame; render_pending_frame will render it
-            self.wm.render_pending_frame();
-        } else {
-            // No new frame — do a minimal render to keep the window alive
-            self.render();
-        }
+        // Always render: composites video (if stored) + egui overlay in a single pass.
+        // The last frame is preserved across cycles so the screen never goes black.
+        self.render();
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}

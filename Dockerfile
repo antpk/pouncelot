@@ -1,7 +1,7 @@
 FROM rust:1.95-slim-trixie
 
 # Install system dependencies for building Rust crates and video processing
-# GTK4 dev packages for the windowing crate
+# Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs
 RUN apt-get update && apt-get install -y \
     pkg-config \
     libssl-dev \
@@ -12,7 +12,6 @@ RUN apt-get update && apt-get install -y \
     libswresample-dev \
     libavfilter-dev \
     libavdevice-dev \
-    libgtk-4-dev \
     libwayland-dev \
     libwayland-client0 \
     libx11-xcb1 \
@@ -20,6 +19,9 @@ RUN apt-get update && apt-get install -y \
     libxcb-xfixes0 \
     libegl1-mesa-dev \
     libgles2-mesa-dev \
+    libglib2.0-dev \
+    libxkbcommon-dev \
+    libxkbcommon-x11-0 \
     xvfb \
     clang \
     libclang-dev \
@@ -28,4 +30,3 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 # No COPY needed — source is always mounted via -v in Makefile
-

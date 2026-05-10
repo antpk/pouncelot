@@ -2,10 +2,19 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg::format::input;
 use ffmpeg::media::Type;
 
+/// Initialize FFmpeg device support (V4L2, etc.).
+/// Must be called once before any capture device is opened.
+pub fn init_ffmpeg() {
+    unsafe {
+        ffmpeg_sys_next::avdevice_register_all();
+    }
+}
+
 pub mod mock_capture;
 pub mod buffer_pool;
 pub mod config;
 pub mod frame_converter;
+pub mod v4l2_capture;
 
 pub use frame_converter::benchmark_yuv420_to_rgb24;
 
@@ -129,6 +138,35 @@ impl VideoCapture {
         })
     }
 
+    /// Create a VideoCapture using direct V4L2 ioctls (bypasses ffmpeg V4L2 input).
+    ///
+    /// This is the preferred method for USB capture devices like the Elgato HD60 X.
+    pub fn new_v4l2<S: AsRef<str>>(path: S) -> Result<Self, String> {
+        let pool = FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY);
+        let provider = v4l2_capture::V4l2CaptureProvider::new(path.as_ref(), pool.clone())?;
+        
+        Ok(Self {
+            provider: Box::new(provider),
+            pool,
+            fps: 0,
+            latency_target_ms: 0,
+            #[cfg(feature = "telemetry")]
+            telemetry: telemetry::LatencyLogger::new(),
+        })
+    }
+
+    /// Create a VideoCapture, trying V4L2 first, then falling back to ffmpeg.
+    pub fn new_auto<S: AsRef<str>>(path: S) -> Result<Self, String> {
+        log::info!("new_auto called for {}", path.as_ref());
+        log::info!("new_auto: trying V4L2 first");
+        if let Ok(capture) = Self::new_v4l2(&path) {
+            log::info!("new_auto: V4L2 capture succeeded");
+            return Ok(capture);
+        }
+        log::info!("new_auto: falling back to ffmpeg");
+        Self::new_ffmpeg(&path).map_err(|e| e.to_string())
+    }
+
     /// Create a mock VideoCapture with a pool-backed mock provider.
     pub fn new_mock(max_frames: usize) -> Self {
         Self {
@@ -163,6 +201,8 @@ impl VideoCapture {
     /// * `path` — Video device path (e.g., `/dev/video0`).
     /// * `config` — Pipeline configuration with fps, buffer_count, latency_target_ms.
     pub fn from_config<S: AsRef<str>>(path: S, config: &PipelineConfig) -> Result<Self, ffmpeg::Error> {
+        log::info!("from_config: path={}, fps={}, buffer_count={}, latency_target_ms={}", 
+            path.as_ref(), config.fps, config.buffer_count, config.latency_target_ms);
         let path_str = path.as_ref();
         let format_context = input(&path_str)?;
         
@@ -242,26 +282,45 @@ impl VideoCapture {
 /// A `Vec<u8>` containing the contiguous YUV420P data, or `None` if extraction fails
 /// (including format mismatch).
 pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
-    // Validate pixel format — swscale expects YUV420P (value 0)
     let format = video.format();
-    // YUV420P has integer value 0 in FFmpeg
+    let width = video.width() as u32;
+    let height = video.height() as u32;
+
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    // Handle YUYV 4:2:2 format (common for USB capture devices like Elgato)
+    if format == ffmpeg::format::Pixel::YUYV422 {
+        log::debug!("Converting YUYV422 → YUV420P via swscale");
+        // Extract YUYV plane data
+        let yuyv_stride = video.stride(0) as usize;
+        let yuyv_plane = video.data(0);
+        let mut yuyv_data = Vec::with_capacity((width * height * 2) as usize);
+        for row in 0..height as usize {
+            let row_start = row * yuyv_stride;
+            let copy_len = std::cmp::min(width as usize * 2, yuyv_plane.len().saturating_sub(row_start));
+            if copy_len > 0 {
+                yuyv_data.extend_from_slice(&yuyv_plane[row_start..row_start + copy_len]);
+            }
+        }
+        return frame_converter::convert_yuyv422_to_yuv420p(&yuyv_data, width, height);
+    }
+
+    // Handle YUV420P format (direct extraction)
     if format != ffmpeg::format::Pixel::YUV420P {
         log::warn!(
-            "Unexpected frame format: {:?} (expected YUV420P), skipping frame",
+            "Unexpected frame format: {:?} (expected YUV420P or YUYV422), skipping frame",
             format
         );
         return None;
     }
 
-    let width = video.width() as usize;
-    let height = video.height() as usize;
-    if width == 0 || height == 0 {
-        return None;
-    }
-
-    let y_size = width * height;
-    let uv_width = width / 2;
-    let uv_height = height / 2;
+    let width_u = width as usize;
+    let height_u = height as usize;
+    let y_size = width_u * height_u;
+    let uv_width = width_u / 2;
+    let uv_height = height_u / 2;
     let uv_size = uv_width * uv_height;
     let total_size = y_size + uv_size + uv_size;
 
@@ -273,12 +332,12 @@ pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
     let v_plane = video.data(2);
 
     // Y plane: width × height bytes (may have stride padding)
-    let y_stride = y_plane.len().saturating_div(height).max(1);
-    for row in 0..height {
+    let y_stride = y_plane.len().saturating_div(height_u).max(1);
+    for row in 0..height_u {
         let src_start = row * y_stride;
-        let src_end = src_start + width.min(y_plane.len() - src_start);
+        let src_end = src_start + width_u.min(y_plane.len() - src_start);
         if src_start < y_plane.len() {
-            yuv[row * width..row * width + (src_end - src_start)].copy_from_slice(&y_plane[src_start..src_end]);
+            yuv[row * width_u..row * width_u + (src_end - src_start)].copy_from_slice(&y_plane[src_start..src_end]);
         }
     }
 

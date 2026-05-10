@@ -3,3 +3,9 @@ _bmad_venv/
 *.pyc
 _bmad-output/**/*.pyc
 target/
+
+# AppImage build artifacts
+*.AppImage
+
+# AppImage build tools (downloaded, not source)
+tools/

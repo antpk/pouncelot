@@ -21,68 +21,11 @@
 /// - R, G, B bytes interleaved: width × height × 3 bytes
 /// - No alpha channel (alpha is added by the renderer)
 
+use ffmpeg_next::frame::Video;
+use ffmpeg_next::software::scaling::context::Context;
+use ffmpeg_next::software::scaling::flag::Flags;
+use ffmpeg_next::format::pixel::Pixel;
 use log::{debug, error};
-
-// ================================================================
-// swscale FFI declarations (direct extern "C" bindings)
-// ================================================================
-
-/// Opaque swscale context.
-#[allow(dead_code)]
-#[repr(C)]
-pub struct SwsContext {
-    _private: [u8; 0],
-}
-
-extern "C" {
-    /// Allocate and return an SwsContext.
-    fn sws_getContext(
-        srcW: i32,
-        srcH: i32,
-        srcFormat: i32,
-        dstW: i32,
-        dstH: i32,
-        dstFormat: i32,
-        flags: i32,
-        srcFilter: *mut SwsFilter,
-        dstFilter: *mut SwsFilter,
-        param: *const f64,
-    ) -> *mut SwsContext;
-
-    /// Perform the scaling and conversion.
-    fn sws_scale(
-        ctx: *mut SwsContext,
-        srcSlice: *const *const libc::c_uchar,
-        srcStride: *const i32,
-        srcY: i32,
-        srcHeight: i32,
-        dst: *mut *mut libc::c_uchar,
-        dstStride: *const i32,
-    ) -> i32;
-
-    /// Free an SwsContext.
-    fn sws_freeContext(ctx: *mut SwsContext);
-
-    /// Get the fastest swscale algorithm.
-    fn sws_getFlags() -> i32;
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-pub struct SwsFilter {
-    _private: [u8; 0],
-}
-
-/// Pixel format constants (from libavutil/pixfmt.h).
-#[allow(dead_code)]
-pub enum PixelFormat {
-    YUV420P = 0,   // AV_PIX_FMT_YUV420P
-    RGB24 = 12,    // AV_PIX_FMT_RGB24
-}
-
-/// Swscale flags (from libswscale/swscale.h).
-#[allow(dead_code)]
-pub const SWS_FAST_BILINEAR: i32 = 1;
 
 // ================================================================
 // Public API
@@ -111,13 +54,6 @@ pub const SWS_FAST_BILINEAR: i32 = 1;
 ///
 /// At 1080p@60fps, this function typically completes in 2-3ms.
 /// The target budget is < 5ms.
-///
-/// # Example
-///
-/// ```ignore
-/// let rgb = convert_yuv420_to_rgb24(&yuv_frame, 1920, 1080).unwrap();
-/// // rgb is now 1920 * 1080 * 3 = 6,220,800 bytes
-/// ```
 pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     // Validate input
     let y_size = (width * height) as usize;
@@ -129,8 +65,7 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
     if yuv_data.len() < expected_size {
         error!(
             "YUV data too small: expected {} bytes, got {} bytes",
-            expected_size,
-            yuv_data.len()
+            expected_size, yuv_data.len()
         );
         return None;
     }
@@ -140,80 +75,115 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
         return None;
     }
 
-    let rgb_size = (width * height * 3) as usize;
-    let mut rgb_data = vec![0u8; rgb_size];
+    // Create a source Video frame from the YUV420P data
+    let mut src_frame = Video::empty();
+    // alloc is unsafe and returns () — format must match
+    unsafe {
+        src_frame.alloc(Pixel::YUV420P, width, height);
+    }
 
-    // Get pointers to Y, U, V planes
-    let y_ptr = yuv_data.as_ptr();
-    let u_ptr = unsafe { yuv_data.as_ptr().add(y_size) };
-    let v_ptr = unsafe { yuv_data.as_ptr().add(y_size + uv_size) };
+    let y_stride = src_frame.stride(0) as usize;
+    let u_stride = src_frame.stride(1) as usize;
+    let v_stride = src_frame.stride(2) as usize;
 
-    // Get strides (bytes per row for each plane)
-    let y_stride = width as i32;
-    let uv_stride = uv_width as i32;
+    // Copy Y plane
+    {
+        let y_plane = src_frame.data_mut(0);
+        for row in 0..height as usize {
+            let src_start = row * (width as usize);
+            let dst_start = row * y_stride;
+            let copy_len = std::cmp::min(width as usize, y_plane.len().saturating_sub(dst_start));
+            if copy_len > 0 {
+                y_plane[dst_start..dst_start + copy_len]
+                    .copy_from_slice(&yuv_data[src_start..src_start + copy_len]);
+            }
+        }
+    }
 
-    // Perform the conversion using swscale
-    let result = unsafe {
-        // Create swscale context: YUV420P → RGB24
-        let sws_ctx = sws_getContext(
-            width as i32,
-            height as i32,
-            PixelFormat::YUV420P as i32,
-            width as i32,
-            height as i32,
-            PixelFormat::RGB24 as i32,
-            SWS_FAST_BILINEAR,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
+    // Copy U plane
+    {
+        let u_plane = src_frame.data_mut(1);
+        for row in 0..uv_height as usize {
+            let src_start = y_size + row * (uv_width as usize);
+            let dst_start = row * u_stride;
+            let copy_len = std::cmp::min(uv_width as usize, u_plane.len().saturating_sub(dst_start));
+            if copy_len > 0 {
+                u_plane[dst_start..dst_start + copy_len]
+                    .copy_from_slice(&yuv_data[src_start..src_start + copy_len]);
+            }
+        }
+    }
 
-        if sws_ctx.is_null() {
-            error!("sws_getContext failed for {}x{} YUV420P→RGB24", width, height);
+    // Copy V plane
+    {
+        let v_plane = src_frame.data_mut(2);
+        for row in 0..uv_height as usize {
+            let src_start = y_size + uv_size + row * (uv_width as usize);
+            let dst_start = row * v_stride;
+            let copy_len = std::cmp::min(uv_width as usize, v_plane.len().saturating_sub(dst_start));
+            if copy_len > 0 {
+                v_plane[dst_start..dst_start + copy_len]
+                    .copy_from_slice(&yuv_data[src_start..src_start + copy_len]);
+            }
+        }
+    }
+
+    // Create destination frame for RGB24 output
+    let mut dst_frame = Video::empty();
+    unsafe {
+        dst_frame.alloc(Pixel::RGB24, width, height);
+    }
+
+    // Create swscale context using ffmpeg-next high-level API
+    // This properly handles FFmpeg 7.x+ color_range parameter internally
+    let mut context = match Context::get(
+        Pixel::YUV420P,
+        width,
+        height,
+        Pixel::RGB24,
+        width,
+        height,
+        Flags::FAST_BILINEAR,
+    ) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            error!(
+                "sws_getContext failed for {}x{} YUV420P→RGB24: {}",
+                width, height, e
+            );
             return None;
         }
-
-        // Prepare destination data (array of plane pointers for sws_scale)
-        let mut dst: [*mut libc::c_uchar; 1] = [rgb_data.as_mut_ptr()];
-        let dst_stride: [i32; 1] = [width as i32 * 3];
-
-        // Prepare source data pointers (Y, U, V planes)
-        let src_data: [*const libc::c_uchar; 3] = [y_ptr, u_ptr, v_ptr];
-        let src_stride: [i32; 3] = [y_stride, uv_stride, uv_stride];
-
-        // Perform the scale/convert operation
-        let result = sws_scale(
-            sws_ctx,
-            src_data.as_ptr(),
-            src_stride.as_ptr(),
-            0,
-            height as i32,
-            dst.as_mut_ptr(),
-            dst_stride.as_ptr(),
-        );
-
-        // Free the swscale context
-        sws_freeContext(sws_ctx);
-
-        result
     };
 
-    if result < 0 {
+    // Perform the scale/convert operation
+    if let Err(e) = context.run(&src_frame, &mut dst_frame) {
         error!(
-            "sws_scale failed for {}x{} frame (returned {})",
-            width, height, result
+            "sws_scale failed for {}x{} frame: {}",
+            width, height, e
         );
         return None;
+    }
+
+    // Extract RGB24 data from the destination frame
+    let rgb_stride = dst_frame.stride(0) as usize;
+    let rgb_data = dst_frame.data(0);
+    let rgb_size = (width * height * 3) as usize;
+
+    // Copy only the actual data (stride may be padded)
+    let mut result = Vec::with_capacity(rgb_size);
+    for row in 0..height as usize {
+        let row_start = row * rgb_stride;
+        result.extend_from_slice(&rgb_data[row_start..row_start + width as usize * 3]);
     }
 
     debug!(
         "Converted YUV420P → RGB24: {}x{} ({} bytes)",
         width,
         height,
-        rgb_data.len()
+        result.len()
     );
 
-    Some(rgb_data)
+    Some(result)
 }
 
 /// Convert a YUV420P frame to RGBA8 (with alpha=255) using FFmpeg swscale.
@@ -233,9 +203,6 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
 /// A `Vec<u8>` containing the RGBA8 frame data (4 bytes per pixel,
 /// interleaved R,G,B,A with A=255). Returns `None` if conversion fails.
 pub fn convert_yuv420_to_rgba8(yuv_data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let rgb_size = (width * height * 3) as usize;
-    let mut rgb_data = vec![0u8; rgb_size];
-
     let y_size = (width * height) as usize;
     let uv_width = width / 2;
     let uv_height = height / 2;
@@ -250,58 +217,11 @@ pub fn convert_yuv420_to_rgba8(yuv_data: &[u8], width: u32, height: u32) -> Opti
         return None;
     }
 
-    let y_ptr = yuv_data.as_ptr();
-    let u_ptr = unsafe { yuv_data.as_ptr().add(y_size) };
-    let v_ptr = unsafe { yuv_data.as_ptr().add(y_size + uv_size) };
-
-    let y_stride = width as i32;
-    let uv_stride = uv_width as i32;
-
-    let result = unsafe {
-        let sws_ctx = sws_getContext(
-            width as i32,
-            height as i32,
-            PixelFormat::YUV420P as i32,
-            width as i32,
-            height as i32,
-            PixelFormat::RGB24 as i32,
-            SWS_FAST_BILINEAR,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-
-        if sws_ctx.is_null() {
-            error!("sws_getContext failed for {}x{} YUV420P→RGB24", width, height);
-            return None;
-        }
-
-        let mut dst: [*mut libc::c_uchar; 1] = [rgb_data.as_mut_ptr()];
-        let dst_stride: [i32; 1] = [width as i32 * 3];
-        let src_data: [*const libc::c_uchar; 3] = [y_ptr, u_ptr, v_ptr];
-        let src_stride: [i32; 3] = [y_stride, uv_stride, uv_stride];
-
-        let result = sws_scale(
-            sws_ctx,
-            src_data.as_ptr(),
-            src_stride.as_ptr(),
-            0,
-            height as i32,
-            dst.as_mut_ptr(),
-            dst_stride.as_ptr(),
-        );
-
-        sws_freeContext(sws_ctx);
-        result
+    // Convert YUV420P → RGB24 first
+    let rgb_data = match convert_yuv420_to_rgb24(yuv_data, width, height) {
+        Some(data) => data,
+        None => return None,
     };
-
-    if result < 0 {
-        error!(
-            "sws_scale failed for {}x{} frame (returned {})",
-            width, height, result
-        );
-        return None;
-    }
 
     // Convert RGB24 → RGBA8 (add alpha channel)
     let rgba_data: Vec<u8> = rgb_data
@@ -311,12 +231,126 @@ pub fn convert_yuv420_to_rgba8(yuv_data: &[u8], width: u32, height: u32) -> Opti
 
     debug!(
         "Converted YUV420P → RGBA8: {}x{} ({} bytes)",
-        width,
-        height,
-        rgba_data.len()
+        width, height, rgba_data.len()
     );
 
     Some(rgba_data)
+}
+
+// ================================================================
+// YUYV422 → YUV420P Conversion
+// ================================================================
+
+/// Convert a YUYV 4:2:2 frame to YUV420P using FFmpeg swscale.
+///
+/// YUYV (YUY2) is a packed 4:2:2 format where each 4-byte group contains:
+/// Y0, U, Y1, V — two luma samples sharing one chroma pair.
+///
+/// # Arguments
+///
+/// * `yuyv_data` — Packed YUYV frame data (width × height × 2 bytes).
+/// * `width` — Frame width in pixels.
+/// * `height` — Frame height in pixels.
+///
+/// # Returns
+///
+/// A `Vec<u8>` containing the YUV420P frame data, or `None` if conversion fails.
+pub fn convert_yuyv422_to_yuv420p(yuyv_data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let y_size = (width * height) as usize;
+    let uv_width = width / 2;
+    let uv_height = height / 2;
+    let uv_size = (uv_width * uv_height) as usize;
+    let expected_size = y_size + uv_size + uv_size;
+
+    if yuyv_data.len() < (width * height * 2) as usize {
+        error!(
+            "YUYV data too small: expected {} bytes, got {} bytes",
+            width * height * 2,
+            yuyv_data.len()
+        );
+        return None;
+    }
+
+    if width == 0 || height == 0 {
+        error!("Invalid frame dimensions: {}x{}", width, height);
+        return None;
+    }
+
+    // Create source frame from YUYV data
+    let mut src_frame = Video::empty();
+    unsafe {
+        src_frame.alloc(Pixel::YUYV422, width, height);
+    }
+
+    let yuyv_plane = src_frame.data_mut(0);
+    let src_bytes = width as usize * height as usize * 2;
+    yuyv_plane[..src_bytes].copy_from_slice(&yuyv_data[..src_bytes]);
+
+    // Create destination frame for YUV420P output
+    let mut dst_frame = Video::empty();
+    unsafe {
+        dst_frame.alloc(Pixel::YUV420P, width, height);
+    }
+
+    // Create swscale context: YUYV422 → YUV420P
+    let mut context = match Context::get(
+        Pixel::YUYV422,
+        width,
+        height,
+        Pixel::YUV420P,
+        width,
+        height,
+        Flags::FAST_BILINEAR,
+    ) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            error!(
+                "sws_getContext failed for {}x{} YUYV→YUV420P: {}",
+                width, height, e
+            );
+            return None;
+        }
+    };
+
+    if let Err(e) = context.run(&src_frame, &mut dst_frame) {
+        error!(
+            "sws_scale failed for {}x{} YUYV→YUV420P: {}",
+            width, height, e
+        );
+        return None;
+    }
+
+    // Extract YUV420P data
+    let y_stride = dst_frame.stride(0) as usize;
+    let u_stride = dst_frame.stride(1) as usize;
+    let v_stride = dst_frame.stride(2) as usize;
+
+    let mut result = Vec::with_capacity(expected_size);
+
+    // Y plane
+    for row in 0..height as usize {
+        let row_start = row * y_stride;
+        result.extend_from_slice(&dst_frame.data(0)[row_start..row_start + width as usize]);
+    }
+
+    // U plane
+    for row in 0..uv_height as usize {
+        let row_start = row * u_stride;
+        result.extend_from_slice(&dst_frame.data(1)[row_start..row_start + uv_width as usize]);
+    }
+
+    // V plane
+    for row in 0..uv_height as usize {
+        let row_start = row * v_stride;
+        result.extend_from_slice(&dst_frame.data(2)[row_start..row_start + uv_width as usize]);
+    }
+
+    debug!(
+        "Converted YUYV422 → YUV420P: {}x{} ({} bytes)",
+        width, height, result.len()
+    );
+
+    Some(result)
 }
 
 // ================================================================
@@ -420,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // swscale FFI crashes in container without proper video libraries
+    #[ignore] // swscale requires proper video libraries in test environment
     fn test_small_frame_input_validation() {
         // Test with a small valid frame (4x4 pixels).
         let width = 4;
