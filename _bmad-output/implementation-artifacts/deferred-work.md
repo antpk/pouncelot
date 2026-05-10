@@ -1,7 +1,8 @@
+# Deferred Work Items
 
-## Deferred from: code review of story-4.3 (2026-05-04)
+## Deferred from: code review of story 6-2-gpu-accelerated-frame-pipeline (2026-05-05)
 
-- Feed ID text rendering not verifiable in this diff — In original commit `a21d6dc`, not in accumulated diff. Verify original commit has the text rendering.
-- `FeedbackColor` RGB mapping not verifiable — Mapping defined in `visual_feedback.rs`, not in this diff. Verify `FeedbackColor::CYAN` maps to `rgb(0, 255, 255)`.
-- `WindowManager` uses `Arc<AtomicU8>` but `set_device_status` takes `&mut self` — Inconsistent but not harmful. Consider unifying the mutability approach.
-- `from_app_config()` forward-compat risk with future `WindowConfig` fields — Follows existing pattern in codebase. Consider using struct update syntax `..Default::default()` if new fields get defaults.
+- **RGBA8 allocation churn** — `Renderer::create_texture()` allocates `width × height × 4` bytes per frame for RGB→RGBA conversion. At 1080p@60fps: ~500 MB/s allocation. Optimize with pre-allocated buffer pool.
+- **FPS throttling imprecision** — `thread::sleep(frame_interval - elapsed)` has ±10-20% variance due to OS timer granularity. Consider using a more precise timer or frame-accurate scheduling.
+- **No duplicate frame prevention** — If FFmpeg decoder returns the same frame twice, both are rendered. Add frame counter or timestamp comparison in capture thread.
+- **Benchmark results not stored** — `run_benchmarks()` logs results but doesn't persist them. Consider writing to a file or storing in config for regression tracking.

@@ -2,25 +2,20 @@
 name = "windowing"
 version = "0.1.0"
 edition = "2021"
-description = "GTK4-based windowing layer for Project X — decorationless, positionable, monitor-aware windows"
-
-[features]
-default = ["v4_8"]
-v4_8 = ["gtk4/v4_8", "gdk4/v4_8"]
-v4_10 = ["gtk4/v4_10", "gdk4/v4_10"]
-v4_12 = ["gtk4/v4_12", "gdk4/v4_12"]
-v4_14 = ["gtk4/v4_14", "gdk4/v4_14"]
-v4_16 = ["gtk4/v4_16", "gdk4/v4_16"]
+description = "winit-based windowing layer for Project X — decorationless, positionable, monitor-aware windows with wgpu rendering"
 
 [dependencies]
-gtk4 = { version = "0.11", features = ["v4_12"] }
-gdk4 = { version = "0.11" }
-glib = "0.22"
+winit = { version = "0.30", features = ["x11", "wayland"] }
+wgpu = "0.20"
+egui = "0.33"
+egui-wgpu = "0.33"
+egui-winit = "0.33"
+bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
+futures = "0.3"
 serde_json = "1.0"
-egui = "0.33"
-cairo-rs = "0.20"
 device_manager = { path = "../device_manager" }
 crossbeam = "0.8"
 

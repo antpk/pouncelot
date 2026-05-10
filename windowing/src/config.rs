@@ -67,6 +67,20 @@ pub struct MonitorInfo {
     pub is_primary: bool,
 }
 
+impl MonitorInfo {
+    pub fn backend_name() -> &'static str {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var("WAYLAND_DISPLAY").is_ok() { "wayland" }
+            else if std::env::var("DISPLAY").is_ok() { "x11" }
+            else { "headless" }
+        }
+        #[cfg(not(target_os = "linux"))] { "native" }
+    }
+    pub fn is_wayland() -> bool { Self::backend_name() == "wayland" }
+    pub fn is_x11() -> bool { Self::backend_name() == "x11" }
+}
+
 // ============================================================
 // Input Configuration (Story 4.2: Direct-Access Navigation)
 // ============================================================

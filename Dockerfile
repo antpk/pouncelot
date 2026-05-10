@@ -13,6 +13,13 @@ RUN apt-get update && apt-get install -y \
     libavfilter-dev \
     libavdevice-dev \
     libgtk-4-dev \
+    libwayland-dev \
+    libwayland-client0 \
+    libx11-xcb1 \
+    libxcb1 \
+    libxcb-xfixes0 \
+    libegl1-mesa-dev \
+    libgles2-mesa-dev \
     xvfb \
     clang \
     libclang-dev \

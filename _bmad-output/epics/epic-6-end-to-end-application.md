@@ -1,7 +1,7 @@
 # Epic 6: End-to-End Application Integration
 
 ## Summary
-Wire all pipeline components into a runnable application that captures video from a configured device and displays it in a decorationless GTK4 window with wgpu-accelerated frame rendering.
+Wire all pipeline components into a runnable application that captures video from a configured device and displays it in a decorationless winit window with wgpu-accelerated frame rendering.
 
 ## Success Criteria
 - User can run `project-x` and see live video from a configured device
@@ -18,19 +18,19 @@ Wire all pipeline components into a runnable application that captures video fro
 - **6.4** — Input Handling and Graceful Shutdown
 
 ## Dependencies
-- **Required:** 4.3 (done), 4.4 (needs status update to done), 5.1 (done), 5.2 (pending)
+- **Required:** 4.3 (done), 4.4 (done), 5.1 (done), 5.2 (done)
 - **New dependencies:**
-  - `windowing` crate: add `wgpu` dependency, new `draw_frame()` method, video DrawingArea
+  - `windowing` crate: migrated from GTK4 to winit, wgpu surface integration, egui overlay for visual feedback
   - `core_pipeline` crate: optional frame converter module (if swscale used)
   - `cli_interface` crate: new `src/main.rs` binary, `[[bin]]` section in Cargo.toml
 
 ## Risk Log
 | Risk | Level | Mitigation |
 |------|-------|------------|
-| wgpu + GTK4 integration is untested in this codebase | High | Spike story 6.0 validates rendering path before 6.2 |
-| egui overlay needs wgpu backend rewrite (currently Cairo) | Medium | Spike determines if egui_wgpu is viable or if separate Cairo overlay is needed |
+| wgpu + winit integration is untested in this codebase | Low | ✅ Spike 6.0 validated winit+wgpu rendering path. Surface creation is one function call. |
+| egui overlay needs wgpu backend rewrite | Low | egui-wgpu + egui-winit crates available. Straightforward integration. |
 | Cross-thread channel wiring (capture thread → GTK thread) | Medium | Use crossbeam::channel (already a dependency in windowing) |
-| Device monitor background thread → GTK thread callback | Medium | `wire_device_monitor()` helper already exists, just needs wiring |
+| Device monitor background thread → GTK thread callback | Low | `wire_device_monitor()` helper already exists, just needs wiring |
 
 ## Open Questions
 - **Resolved:** Single feed (confirmed by user)

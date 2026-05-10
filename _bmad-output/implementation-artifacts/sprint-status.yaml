@@ -1,5 +1,5 @@
 # generated: 2026-05-04
-# last_updated: 2026-05-04T17:20:00Z
+# last_updated: 2026-05-04T21:30:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -21,7 +21,7 @@
 #   - ready-for-dev: Story file created in stories folder
 #   - in-progress: Developer actively working
 #   - review: Ready for code review (via Dev's code-review workflow)
-#   - done: Story completed
+#   - done: Completed
 #
 # Retrospective Status:
 #   - optional: Can be completed but not required
@@ -35,7 +35,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-04
-last_updated: 2026-05-04
+last_updated: 2026-05-05T10:45:00Z
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -62,15 +62,30 @@ development_status:
   epic-3-retrospective: optional
 
   # Epic 4: The "Zero-Logic" Interface
-  epic-4: in-progress
+  epic-4: done
   4-1-windowing-decorationless-mode: done
   4-2-direct-access-navigation: done
   4-3-transient-visual-feedback: done
-  4-4-critical-error-overlay: review
+  4-4-critical-error-overlay: done
   epic-4-retrospective: optional
 
   # Epic 5: Configuration & Portability
-  epic-5: backlog
+  epic-5: done
   5-1-externalized-yaml-configuration: done
   5-2-state-persistence: done
   epic-5-retrospective: optional
+
+  # Epic 6: End-to-End Application Integration
+  epic-6: in-progress
+  6-0-spike-wgpu-frame-rendering: done
+  6-1-application-entry-point-configuration: done
+  6-2-gpu-accelerated-frame-pipeline: done ✅ Code review passed — all findings resolved
+  6-3-visual-feedback-integration: ready-for-dev
+  6-4-input-handling-graceful-shutdown: ready-for-dev
+  epic-6-retrospective: optional
+
+  # Epic 7: Distributable Build Pipeline
+  epic-7: in-progress
+  7-1-appimage-build-target: ready-for-dev
+  7-2-release-ci: ready-for-dev
+  epic-7-retrospective: optional

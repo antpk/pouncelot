@@ -5,6 +5,9 @@ use ffmpeg::media::Type;
 pub mod mock_capture;
 pub mod buffer_pool;
 pub mod config;
+pub mod frame_converter;
+
+pub use frame_converter::benchmark_yuv420_to_rgb24;
 
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
@@ -223,6 +226,109 @@ impl VideoCapture {
 
         result
     }
+}
+
+/// Extract YUV420P plane data from an ffmpeg Video frame into a contiguous buffer.
+///
+/// The Y, U, and V planes are copied into a single Vec<u8> in the order:
+/// Y plane (width × height), U plane ((w/2) × (h/2)), V plane ((w/2) × (h/2)).
+///
+/// # Arguments
+///
+/// * `video` — An ffmpeg Video frame (must be YUV420P format).
+///
+/// # Returns
+///
+/// A `Vec<u8>` containing the contiguous YUV420P data, or `None` if extraction fails
+/// (including format mismatch).
+pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
+    // Validate pixel format — swscale expects YUV420P
+    let format = video.format();
+    if format != ffmpeg::format::PixelFormat::YUV420P {
+        log::warn!(
+            "Unexpected frame format: {:?} (expected YUV420P), skipping frame",
+            format
+        );
+        return None;
+    }
+
+    let width = video.width() as usize;
+    let height = video.height() as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let y_size = width * height;
+    let uv_width = width / 2;
+    let uv_height = height / 2;
+    let uv_size = uv_width * uv_height;
+    let total_size = y_size + uv_size + uv_size;
+
+    let mut yuv = vec![0u8; total_size];
+
+    unsafe {
+        let data = video.data();
+        let linesize = video.linesize();
+
+        // Copy Y plane (may have stride > width due to padding)
+        for row in 0..height {
+            let src_ptr = data[0].add(row * linesize[0] as usize) as *const u8;
+            let dst_ptr = yuv.as_mut_ptr().add(row * width);
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, width);
+        }
+
+        // Copy U plane
+        for row in 0..uv_height {
+            let src_ptr = data[1].add(row * linesize[1] as usize) as *const u8;
+            let dst_ptr = yuv.as_mut_ptr().add(y_size + row * uv_width);
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, uv_width);
+        }
+
+        // Copy V plane
+        for row in 0..uv_height {
+            let src_ptr = data[2].add(row * linesize[2] as usize) as *const u8;
+            let dst_ptr = yuv.as_mut_ptr().add(y_size + uv_size + row * uv_width);
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, uv_width);
+        }
+    }
+
+    Some(yuv)
+}
+
+/// Capture a single frame and convert it to RGB24.
+///
+/// This is the complete capture → extract YUV → convert to RGB pipeline
+/// used by the capture thread.
+///
+/// # Arguments
+///
+/// * `capture` — A mutable reference to the VideoCapture.
+///
+/// # Returns
+///
+/// `Ok(Some((width, height, rgb_data)))` on success,
+/// `Ok(None)` on EOF, or `Err(String)` on error.
+pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    let buf = capture.next_frame().map_err(|e| e.to_string())?;
+
+    // Handle EOF gracefully — None means capture ended, not an error
+    let buf = buf.ok_or_else(|| "Capture ended (EOF)".to_string())?;
+
+    let video = buf.as_video();
+    let width = video.width();
+    let height = video.height();
+
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+
+    let yuv_data = extract_yuv420p(video)
+        .ok_or_else(|| "Failed to extract YUV420P data from frame".to_string())?;
+
+    let rgb = frame_converter::convert_yuv420_to_rgb24(&yuv_data, width, height)
+        .ok_or_else(|| "YUV→RGB conversion failed".to_string())?;
+
+    Ok(Some((width, height, rgb)))
 }
 
 #[cfg(test)]

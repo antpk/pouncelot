@@ -130,12 +130,15 @@ cargo new device_manager
 ## Frontend/UI Architecture
 
 ### Windowing & Rendering
-**Decision: Native OS Windowing (GTK4)**
-- Uses GTK4 for stable, decorationless window management on Wayland/X11.
+**Decision: winit + wgpu**
+- Uses winit for native window creation with built-in wgpu surface support.
+- wgpu for GPU-accelerated video rendering (validated by spike 6.0).
+- egui + egui-wgpu for lightweight overlay rendering (feed flash, error overlay).
+- Rationale: GTK4 proved incompatible with wgpu surface creation in this environment. winit provides first-class wgpu integration, simpler API, and was validated by the spike (6.0).
 
 ### Interaction Model
-**Decision: Immediate Mode Overlay (`eggui`)**
-- High-speed, frame-accurate visual feedback overlaid on the video stream.
+**Decision: Immediate Mode Overlay (egui)**
+- High-speed, frame-accurate visual feedback overlaid on the video stream via egui + egui-wgpu.
 
 ### Visual Presence
 **Decision: Contextual UI**
