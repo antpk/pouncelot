@@ -39,12 +39,14 @@
 //! ```
 
 use core_pipeline::{
-    benchmark_yuv420_to_rgb24, capture_and_convert_rgb,
+    benchmark_yuv420_to_rgb24,
     VideoCapture,
 };
 use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
+use std::collections::hash_map::DefaultHasher;
 use std::env;
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -156,37 +158,45 @@ fn spawn_capture_thread(
 
             let frame_start = std::time::Instant::now();
 
-            // Capture a frame and convert to RGB24
-            match capture_and_convert_rgb(&mut capture) {
-                Ok(Some((width, height, rgb_data))) => {
+            // Capture a frame and split YUYV into planes for GPU-side conversion
+            match core_pipeline::capture_and_split_planes(&mut capture) {
+                Ok(Some((width, height, y_plane, uv_plane))) => {
                     capture_count += 1;
 
                     // DEBUG: trace conversion pipeline
                     if capture_count <= 5 || capture_count % 60 == 0 {
-                        eprintln!("CaptureThread: converted frame {} ({}x{} RGB {} bytes)", capture_count, width, height, rgb_data.len());
+                        eprintln!("CaptureThread: frame {} ({}x{} Y={} bytes UV={} bytes)", capture_count, width, height, y_plane.len(), uv_plane.len());
                     }
 
-                    // DEBUG: dump first 12 RGB pixels for first 5 frames to verify conversion output
-                    if capture_count <= 5 && rgb_data.len() >= 36 {
-                        let mut pixels = String::new();
-                        for i in 0..12 {
-                            let offset = i * 3;
-                            let r = rgb_data[offset];
-                            let g = rgb_data[offset + 1];
-                            let b = rgb_data[offset + 2];
-                            if i > 0 { pixels.push_str(", "); }
-                            pixels.push_str(&format!("({},{},{})", r, g, b));
-                        }
-                        eprintln!("CaptureThread: RGB dump frame {} first 12px: [{}]", capture_count, pixels);
-                    }
-
-                    // Quick frame dedup: hash first 512 bytes (or all if smaller)
+                    // Frame dedup: hash 4KB from 4 regions (top-left, top-right,
+                    // center, bottom) to detect changes anywhere in the frame.
+                    // Single-region sampling was too biased — uniform areas like
+                    // desktop backgrounds produced identical hashes across many frames.
                     if dedup_enabled {
-                        let hash_len = std::cmp::min(512, rgb_data.len());
-                        use std::collections::hash_map::DefaultHasher;
-                        use std::hash::{Hash, Hasher};
+                        let y_len = y_plane.len();
+                        let region_size = 1024; // 1KB per region
+
                         let mut hasher = DefaultHasher::new();
-                        rgb_data[..hash_len].hash(&mut hasher);
+                        let width_bytes = width as usize; // Y plane is row-major, 1 byte/pixel
+
+                        // Helper: write a slice of the Y plane into the hasher
+                        macro_rules! h {
+                            ($off:expr) => {
+                                let end = std::cmp::min($off + region_size, y_len);
+                                hasher.write(&y_plane[$off..end]);
+                            };
+                        }
+
+                        // Top-left corner
+                        h!(0);
+                        // Top-right corner (shift by ~3/4 width in bytes)
+                        let tr_off = std::cmp::min(width_bytes - region_size, width_bytes * 3 / 4);
+                        h!(tr_off);
+                        // Center of frame
+                        h!((y_len / 2) - (region_size / 2));
+                        // Bottom-left corner
+                        h!(y_len - region_size);
+
                         let current_hash = hasher.finish();
 
                         // Skip duplicate frames (same content as last frame)
@@ -200,18 +210,12 @@ fn spawn_capture_thread(
                         last_frame_hash = current_hash;
                     }
 
-                    // Convert RGB24 → RGBA (add alpha=255) for wgpu texture upload.
-                    // Done in capture thread so main render thread doesn't pay the cost.
-                    let rgba_data: Vec<u8> = rgb_data
-                        .chunks_exact(3)
-                        .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-                        .collect();
-
                     // Send through the bounded channel (non-blocking: drop if full)
                     if frame_tx.try_send(windowing::IncomingFrame {
                         width,
                         height,
-                        data: rgba_data,
+                        y_plane,
+                        uv_plane,
                     }).is_err() {
                         // Channel full — main thread is slow, drop this frame
                         if capture_count <= 10 {

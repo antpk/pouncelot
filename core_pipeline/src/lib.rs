@@ -17,6 +17,7 @@ pub mod frame_converter;
 pub mod v4l2_capture;
 
 pub use frame_converter::benchmark_yuv420_to_rgb24;
+pub use frame_converter::split_yuyv422_to_planes;
 
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
@@ -400,6 +401,68 @@ pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32
         .ok_or_else(|| "YUV→RGB conversion failed".to_string())?;
 
     Ok(Some((width, height, rgb)))
+}
+
+/// Capture a single frame and split YUYV into Y + UV planes for GPU upload.
+///
+/// For YUYV422 sources (V4L2 capture): extracts raw plane data and splits into
+/// separate Y (luminance) and UV (chrominance) buffers. No CPU-side color
+/// conversion — the GPU fragment shader handles YUV→RGB.
+///
+/// For non-YUYV sources (mock, ffmpeg): falls back to `capture_and_convert_rgb()`
+/// and returns RGBA data in the Y-slot with an empty UV plane.
+///
+/// # Returns
+///
+/// `Ok(Some((width, height, y_plane, uv_plane)))` on success,
+/// `Ok(None)` on EOF, or `Err(String)` on error.
+pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u32, u32, Vec<u8>, Vec<u8>)>, String> {
+    let buf = capture.next_frame().map_err(|e| e.to_string())?;
+
+    let buf = buf.ok_or_else(|| "Capture ended (EOF)".to_string())?;
+
+    let video = buf.as_video();
+    let width = video.width();
+    let height = video.height();
+
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+
+    // Fast path: YUYV422 → split planes directly (no swscale)
+    if video.format() == ffmpeg::format::Pixel::YUYV422 {
+        let yuyv_stride = video.stride(0) as usize;
+        let yuyv_plane_data = video.data(0);
+        let mut yuyv_packed = Vec::with_capacity((width * height * 3) as usize); // over-estimate
+        for row in 0..height as usize {
+            let row_start = row * yuyv_stride;
+            let copy_len = std::cmp::min(width as usize * 2, yuyv_plane_data.len().saturating_sub(row_start));
+            if copy_len > 0 {
+                yuyv_packed.extend_from_slice(&yuyv_plane_data[row_start..row_start + copy_len]);
+            }
+        }
+
+        match split_yuyv422_to_planes(&yuyv_packed, width, height) {
+            Some((y_plane, uv_plane)) => Ok(Some((width, height, y_plane, uv_plane))),
+            None => Err("Failed to split YUYV planes".to_string()),
+        }
+    } else {
+        // Fallback: non-YUYV source → use existing conversion path on already-captured frame
+        let yuv_data = match extract_yuv420p(video) {
+            Some(data) => data,
+            None => return Err("Failed to extract YUV data from frame".to_string()),
+        };
+        let rgb_data = match frame_converter::convert_yuv420_to_rgb24(&yuv_data, width, height) {
+            Some(data) => data,
+            None => return Err("YUV→RGB conversion failed".to_string()),
+        };
+        // Return RGBA data in y_plane slot; uv_plane empty signals RGBA fallback
+        let rgba_data: Vec<u8> = rgb_data
+            .chunks_exact(3)
+            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+            .collect();
+        Ok(Some((width, height, rgba_data, Vec::new())))
+    }
 }
 
 #[cfg(test)]

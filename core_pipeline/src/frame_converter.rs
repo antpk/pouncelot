@@ -354,6 +354,76 @@ pub fn convert_yuyv422_to_yuv420p(yuyv_data: &[u8], width: u32, height: u32) -> 
 }
 
 // ================================================================
+// YUYV422 Plane Splitting (no swscale — pure byte unpack)
+// ================================================================
+
+/// Unpack packed YUYV422 data into separate Y and UV planes for GPU upload.
+///
+/// YUYV stores two luma samples per chroma pair: `Y0 U Y1 V`.
+/// This function splits them so the GPU can upload them as separate textures:
+/// - **Y plane**: `width × height` bytes (full-resolution luminance, for `R8Unorm` texture)
+/// - **UV plane**: `(width/2) × height × 2` bytes (interleaved U,V, for `Rg8Unorm` texture)
+///
+/// This is a zero-cost byte-stride copy — no color math, no swscale.
+///
+/// # Arguments
+///
+/// * `yuyv_data` — Packed YUYV422 frame data (`width × height × 2` bytes).
+/// * `width` — Frame width in pixels.
+/// * `height` — Frame height in pixels.
+///
+/// # Returns
+///
+/// `(y_plane, uv_plane)` on success, or `None` if input is invalid.
+pub fn split_yuyv422_to_planes(yuyv_data: &[u8], width: u32, height: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+    let width_u = width as usize;
+    let height_u = height as usize;
+    let expected_size = width_u * height_u * 2;
+
+    if yuyv_data.len() < expected_size {
+        error!(
+            "YUYV data too small for plane split: expected {} bytes, got {}",
+            expected_size,
+            yuyv_data.len()
+        );
+        return None;
+    }
+
+    if width_u == 0 || height_u == 0 {
+        error!("Invalid frame dimensions for plane split: {}x{}", width, height);
+        return None;
+    }
+
+    let y_size = width_u * height_u;
+    let uv_width = width_u / 2;
+    let uv_size = uv_width * height_u * 2; // interleaved U,V at half horizontal resolution
+
+    let mut y_plane = Vec::with_capacity(y_size);
+    let mut uv_plane = Vec::with_capacity(uv_size);
+
+    // Unpack: every 4-byte group [Y0, U, Y1, V] → Y gets Y0,Y1; UV gets U,V
+    for row in 0..height_u {
+        let row_offset = row * width_u * 2;
+        for i in (0..width_u * 2).step_by(4) {
+            let base = row_offset + i;
+            if base + 3 < yuyv_data.len() {
+                y_plane.push(yuyv_data[base]);     // Y0
+                y_plane.push(yuyv_data[base + 2]); // Y1
+                uv_plane.push(yuyv_data[base + 1]); // U
+                uv_plane.push(yuyv_data[base + 3]); // V
+            }
+        }
+    }
+
+    debug!(
+        "Split YUYV422 → planes: {}x{} (Y={} bytes, UV={} bytes)",
+        width, height, y_plane.len(), uv_plane.len()
+    );
+
+    Some((y_plane, uv_plane))
+}
+
+// ================================================================
 // Benchmark
 // ================================================================
 

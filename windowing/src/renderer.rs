@@ -39,6 +39,50 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// YUV two-plane shader — samples Y and UV textures separately,
+/// applies BT.709 YUV→RGB matrix conversion on GPU.
+const SHADER_YUV_WGSL: &str = r#"
+struct VSOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+) -> VSOut {
+    return VSOut(vec4<f32>(pos, 0.0, 1.0), uv);
+}
+
+@group(0) @binding(0) var y_tex: texture_2d<f32>;
+@group(0) @binding(1) var uv_tex: texture_2d<f32>;
+@group(0) @binding(2) var y_sampler: sampler;
+@group(0) @binding(3) var uv_sampler: sampler;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    // Y from R8Unorm texture: camera sends limited-range (16-235).
+    // Convert to full range [0, 1] for BT.709 matrix.
+    // Formula: y_full = y_limited * 255/219 - 16/219
+    let y_raw = textureSample(y_tex, y_sampler, uv).r;
+    let y = y_raw * (255.0 / 219.0) - (16.0 / 219.0);
+
+    // UV from Rg8Unorm: camera sends limited-range chroma (16-240).
+    // Convert to full range, then center at 0 for the matrix.
+    let uv_sampled = textureSample(uv_tex, uv_sampler, uv);
+    let u = uv_sampled.r * (255.0 / 224.0) - (16.0 / 224.0) - 0.5;
+    let v = uv_sampled.g * (255.0 / 224.0) - (16.0 / 224.0) - 0.5;
+
+    // BT.709 YUV → RGB (full-range output)
+    let r = y + 1.5748 * v;
+    let g = y - 0.1873 * u - 0.4681 * v;
+    let b = y + 1.8556 * u;
+
+    return vec4<f32>(r, g, b, 1.0);
+}
+"#;
+
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -67,6 +111,7 @@ pub struct Renderer {
     pub pipeline: wgpu::RenderPipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub sampler: wgpu::Sampler,
+    pub sampler_yuv: wgpu::Sampler,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: usize,
@@ -74,6 +119,12 @@ pub struct Renderer {
     /// Stored as raw pointer to break borrow-checker chain when creating views.
     frame_texture: *mut wgpu::Texture,
     frame_size: (u32, u32),
+    // YUV two-plane rendering
+    pub pipeline_yuv: wgpu::RenderPipeline,
+    pub bind_group_layout_yuv: wgpu::BindGroupLayout,
+    y_texture: *mut wgpu::Texture,
+    uv_texture: *mut wgpu::Texture,
+    yuv_size: (u32, u32),
 }
 
 impl Renderer {
@@ -192,6 +243,17 @@ impl Renderer {
             ..Default::default()
         });
 
+        // YUV samplers — same filtering config, shared between Y and UV planes
+        let sampler_yuv = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("yuv-sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("renderer-pipeline-layout"),
             bind_group_layouts: &[&bind_group_layout],
@@ -256,6 +318,102 @@ impl Renderer {
             multiview: None,
         });
 
+        // --- YUV two-plane shader pipeline ---
+        let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("yuv-shader"),
+            source: ShaderSource::Wgsl(SHADER_YUV_WGSL.into()),
+        });
+
+        let bind_group_layout_yuv = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("yuv-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout_yuv = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("yuv-pipeline-layout"),
+            bind_group_layouts: &[&bind_group_layout_yuv],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline_yuv = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("yuv-pipeline"),
+            layout: Some(&pipeline_layout_yuv),
+            vertex: VertexState {
+                module: &yuv_shader,
+                entry_point: "vs_main",
+                buffers: &[VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 8,
+                            shader_location: 1,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+                compilation_options: PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &yuv_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: PipelineCompilationOptions::default(),
+            }),
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(Face::Back),
+                polygon_mode: PolygonMode::Fill,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+        });
+
         debug!("wgpu Renderer initialized successfully");
 
         Self {
@@ -267,11 +425,17 @@ impl Renderer {
             pipeline,
             bind_group_layout,
             sampler,
+            sampler_yuv,
             vertex_buffer,
             index_buffer,
             index_count: INDICES.len(),
             frame_texture: std::ptr::null_mut(),
             frame_size: (0, 0),
+            pipeline_yuv,
+            bind_group_layout_yuv,
+            y_texture: std::ptr::null_mut(),
+            uv_texture: std::ptr::null_mut(),
+            yuv_size: (0, 0),
         }
     }
 
@@ -589,6 +753,100 @@ impl Renderer {
         true
     }
 
+    /// Update persistent Y + UV textures with new plane data.
+    /// Allocates on first call; subsequent calls update in-place.
+    pub fn update_frame_yuv(&mut self, width: u32, height: u32, y_data: &[u8], uv_data: &[u8]) {
+        let uv_width = width / 2;
+
+        // Allocate or realloc Y texture if dimensions changed
+        if self.y_texture.is_null() || self.yuv_size != (width, height) {
+            if !self.y_texture.is_null() {
+                debug!("YUV textures reallocating: {}x{} -> {}x{}", self.yuv_size.0, self.yuv_size.1, width, height);
+                unsafe {
+                    drop(Box::from_raw(self.y_texture));
+                    drop(Box::from_raw(self.uv_texture));
+                }
+            }
+            let y_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("persistent-y-texture"),
+                size: Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let uv_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("persistent-uv-texture"),
+                size: Extent3d { width: uv_width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.y_texture = Box::into_raw(Box::new(y_tex));
+            self.uv_texture = Box::into_raw(Box::new(uv_tex));
+            self.yuv_size = (width, height);
+        }
+
+        // Upload Y plane
+        unsafe {
+            let y_tex = &*self.y_texture;
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: y_tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                y_data,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width), // 1 byte per pixel
+                    rows_per_image: Some(height),
+                },
+                Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+        }
+
+        // Upload UV plane (interleaved U,V at half horizontal resolution)
+        unsafe {
+            let uv_tex = &*self.uv_texture;
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: uv_tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                uv_data,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(uv_width * 2), // 2 bytes per pixel (U,V)
+                    rows_per_image: Some(height),
+                },
+                Extent3d { width: uv_width, height, depth_or_array_layers: 1 },
+            );
+        }
+    }
+
+    /// Create texture views from persistent Y and UV textures.
+    /// Returns None if no YUV frame has been uploaded yet.
+    pub fn frame_texture_view_yuv(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        if self.y_texture.is_null() || self.uv_texture.is_null() {
+            return None;
+        }
+        Some(unsafe {
+            (
+                (&*self.y_texture).create_view(&TextureViewDescriptor::default()),
+                (&*self.uv_texture).create_view(&TextureViewDescriptor::default()),
+            )
+        })
+    }
+
     /// Create a texture view from the persistent frame texture.
     /// Returns None if no frame has been uploaded yet.
     /// Safety: returned view must not outlive self (used within same render cycle).
@@ -607,6 +865,12 @@ impl Drop for Renderer {
             unsafe {
                 drop(Box::from_raw(self.frame_texture));
             }
+        }
+        if !self.y_texture.is_null() {
+            unsafe { drop(Box::from_raw(self.y_texture)); }
+        }
+        if !self.uv_texture.is_null() {
+            unsafe { drop(Box::from_raw(self.uv_texture)); }
         }
     }
 }

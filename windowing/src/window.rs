@@ -38,10 +38,13 @@ impl std::fmt::Display for DeviceStatus {
 }
 
 /// A frame received from the capture thread via the crossbeam channel.
+/// For YUYV sources, carries separate Y and UV planes for GPU-side conversion.
+/// For non-YUYV sources (mock/ffmpeg), `uv_plane` is empty and `y_plane` contains RGBA data.
 pub struct IncomingFrame {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    pub y_plane: Vec<u8>,
+    pub uv_plane: Vec<u8>,
 }
 
 pub enum WindowCommand {
@@ -69,7 +72,8 @@ pub struct WindowManager {
     /// Receiver for device state changes from the device monitor.
     device_state_receiver: Option<std::sync::mpsc::Receiver<DeviceStateRequest>>,
     /// Last rendered frame data — persisted so render() can re-draw it when no new frame arrives.
-    last_frame: Option<(u32, u32, Vec<u8>)>,
+    /// Tuple: (width, height, y_plane, uv_plane). Empty uv_plane signals RGBA fallback path.
+    last_frame: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
 }
 
 impl WindowManager {
@@ -162,8 +166,8 @@ impl WindowManager {
     /// Store an incoming frame for rendering on the next render cycle.
     /// Replaces any previously stored frame.
     pub fn handle_frame(&mut self, frame: IncomingFrame) {
-        debug!("Storing frame: {}x{} ({} bytes)", frame.width, frame.height, frame.data.len());
-        self.last_frame = Some((frame.width, frame.height, frame.data));
+        debug!("Storing frame: {}x{} (Y={} bytes, UV={} bytes)", frame.width, frame.height, frame.y_plane.len(), frame.uv_plane.len());
+        self.last_frame = Some((frame.width, frame.height, frame.y_plane, frame.uv_plane));
     }
 
     /// Check if there is a stored frame to render.
@@ -192,10 +196,13 @@ impl WindowManager {
     /// * `device_state_receiver` — A `std::sync::mpsc::Receiver<DeviceStateRequest>`
     ///   for receiving device state changes from the device monitor.
     pub fn run(mut self, frame_receiver: Receiver<IncomingFrame>, device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>) {
-        info!("Starting winit event loop");
+        info!("Starting winit event loop (Poll mode for continuous rendering)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
+        // Poll mode ensures about_to_wait fires continuously — required for real-time video rendering.
+        // On Wayland, Wait mode only wakes on window-system events, starving the render loop.
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         let proxy = event_loop.create_proxy();
         self.event_loop_proxy = Some(proxy.clone());
 
@@ -251,10 +258,12 @@ impl WindowAppHandler {
         width: u32,
         height: u32,
     ) -> Result<(), String> {
+        info!("Initializing renderer for {}x{} window", width, height);
         let window_attrs = self.wm.build_window_attrs();
         let window = event_loop
             .create_window(window_attrs)
             .map_err(|e| format!("Failed to create window: {}", e))?;
+        info!("Window created successfully");
         let window = Arc::new(window);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -318,18 +327,37 @@ impl WindowAppHandler {
         self.wm.overlay = Some(Overlay::default());
         self.wm.visible = true;
 
+        info!("Renderer initialized successfully — window visible, surface configured");
         Ok(())
     }
 
     fn render(&mut self) {
+        // Debug: log every 60th frame to track render loop activity without spamming
+        static FRAME_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let frame_num = FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if frame_num % 60 == 0 {
+            info!("Render cycle #{}", frame_num);
+        }
+
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
 
-            // Update persistent frame texture if new frame available.
-            // This uploads in-place (no GPU allocation) — texture is reused across frames.
-            if let Some((width, height, ref rgba_data)) = self.wm.last_frame {
-                renderer.update_frame_texture(width, height, rgba_data);
+            // Update persistent frame texture(s) if new frame available.
+            // YUV path: uv_plane non-empty → two-plane upload + GPU-side conversion.
+            // RGBA fallback: uv_plane empty → existing single-texture upload.
+            let use_yuv_path = if let Some((_, _, _, ref uv)) = self.wm.last_frame {
+                !uv.is_empty()
+            } else {
+                false
+            };
+
+            if let Some((width, height, ref y_data, ref uv_data)) = self.wm.last_frame {
+                if use_yuv_path {
+                    renderer.update_frame_yuv(width, height, y_data, uv_data);
+                } else {
+                    renderer.update_frame_texture(width, height, y_data);
+                }
             }
 
             // Get current surface texture
@@ -362,23 +390,54 @@ impl WindowAppHandler {
             );
 
             {
-                // Prepare video bind_group from persistent texture
-                let video_bind_group = renderer.frame_texture_view().map(|texture_view| {
-                    renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("video-bind-group"),
-                        layout: &renderer.bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&texture_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&renderer.sampler),
-                            },
-                        ],
+                // Prepare video bind_group — select path based on frame format
+                let video_bind_group = if use_yuv_path {
+                    // YUV two-plane path
+                    renderer.frame_texture_view_yuv().map(|(y_view, uv_view)| {
+                        let bind_group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("yuv-bind-group"),
+                            layout: &renderer.bind_group_layout_yuv,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&y_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&renderer.sampler_yuv),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Sampler(&renderer.sampler_yuv),
+                                },
+                            ],
+                        });
+                        (bind_group, &renderer.pipeline_yuv)
                     })
-                });
+                } else {
+                    // RGBA fallback path
+                    renderer.frame_texture_view().map(|texture_view| {
+                        let bind_group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("video-bind-group"),
+                            layout: &renderer.bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&texture_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(&renderer.sampler),
+                                },
+                            ],
+                        });
+                        (bind_group, &renderer.pipeline)
+                    })
+                };
 
                 let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("composite-pass"),
@@ -396,8 +455,8 @@ impl WindowAppHandler {
                 });
 
                 // Render video frame if available
-                if let Some(ref bind_group) = video_bind_group {
-                    render_pass.set_pipeline(&renderer.pipeline);
+                if let Some((ref bind_group, pipeline)) = video_bind_group {
+                    render_pass.set_pipeline(pipeline);
                     render_pass.set_bind_group(0, bind_group, &[]);
                     render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
                     render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
