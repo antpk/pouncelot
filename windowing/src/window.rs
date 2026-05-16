@@ -1,5 +1,6 @@
 /// Window management using winit + wgpu.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -74,6 +75,9 @@ pub struct WindowManager {
     /// Last rendered frame data — persisted so render() can re-draw it when no new frame arrives.
     /// Tuple: (width, height, y_plane, uv_plane). Empty uv_plane signals RGBA fallback path.
     last_frame: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
+    /// Atomic counter for frame drops from capture thread — read by render loop to show
+    /// instability indicator (yellow border) when drop rate is high.
+    drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl WindowManager {
@@ -93,6 +97,7 @@ impl WindowManager {
             frame_receiver: None,
             device_state_receiver: None,
             last_frame: None,
+            drop_counter: None,
         }
     }
 
@@ -137,6 +142,28 @@ impl WindowManager {
     pub fn latency_tracker(&self) -> &TriggerLatencyTracker { &self.latency_tracker }
     pub fn input_manager(&self) -> &InputManager { &self.input_manager }
     pub fn input_manager_mut(&mut self) -> &mut InputManager { &mut self.input_manager }
+
+    /// Set the drop counter shared with the capture thread.
+    /// The capture thread increments this when frames are dropped due to channel overflow.
+    pub fn set_drop_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.drop_counter = Some(counter);
+    }
+
+    /// Update overlay instability indicator based on recent frame drop rate.
+    /// Shows a yellow border when drops exceed threshold within the last second.
+    fn update_instability_indicator(&mut self) {
+        if let (Some(counter), Some(ref mut overlay)) = (&self.drop_counter, &mut self.overlay) {
+            // Read current drop count and reset for next measurement window
+            let drops = counter.swap(0, Ordering::Relaxed);
+            // Show yellow border when more than 5 frames dropped in the last second
+            // (at 60fps, this means >8% frame loss — clearly unstable)
+            if drops > 5 {
+                overlay.set_instability(true);
+            } else {
+                overlay.set_instability(false);
+            }
+        }
+    }
 
     pub fn show(&mut self) {
         if let Some(window) = &self.window { window.set_visible(true); self.visible = true; }
@@ -599,18 +626,21 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         }
 
         // Process any pending frames from the capture thread
-        // Collect frames first to avoid borrow conflicts
-        let mut frames: Vec<IncomingFrame> = Vec::new();
+        // Collect frames first to avoid borrow conflicts between
+        // receiver.try_recv() (immutable on frame_receiver) and
+        // handle_frame (mutable on self.wm)
+        let mut collected: Vec<IncomingFrame> = Vec::new();
         if let Some(ref receiver) = self.wm.frame_receiver {
             while let Ok(frame) = receiver.try_recv() {
-                frames.push(frame);
+                collected.push(frame);
             }
         }
-
-        // Store all collected frames (last one wins — most recent frame)
-        for frame in frames {
+        for frame in collected {
             self.wm.handle_frame(frame);
         }
+
+        // Update instability indicator based on recent frame drop rate
+        self.wm.update_instability_indicator();
 
         // Always render: composites video (if stored) + egui overlay in a single pass.
         // The last frame is preserved across cycles so the screen never goes black.

@@ -433,12 +433,21 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
     if video.format() == ffmpeg::format::Pixel::YUYV422 {
         let yuyv_stride = video.stride(0) as usize;
         let yuyv_plane_data = video.data(0);
-        let mut yuyv_packed = Vec::with_capacity((width * height * 3) as usize); // over-estimate
-        for row in 0..height as usize {
-            let row_start = row * yuyv_stride;
-            let copy_len = std::cmp::min(width as usize * 2, yuyv_plane_data.len().saturating_sub(row_start));
-            if copy_len > 0 {
-                yuyv_packed.extend_from_slice(&yuyv_plane_data[row_start..row_start + copy_len]);
+        // Use exact capacity — width * height * 2 bytes for YUYV422
+        let expected_size = (width as usize) * (height as usize) * 2;
+        let mut yuyv_packed = Vec::with_capacity(expected_size);
+
+        if yuyv_stride == width as usize * 2 {
+            // Contiguous layout — single bulk copy (no stride padding)
+            yuyv_packed.extend_from_slice(&yuyv_plane_data[..expected_size]);
+        } else {
+            // Strided layout — copy row by row
+            for row in 0..height as usize {
+                let row_start = row * yuyv_stride;
+                let copy_len = std::cmp::min(width as usize * 2, yuyv_plane_data.len().saturating_sub(row_start));
+                if copy_len > 0 {
+                    yuyv_packed.extend_from_slice(&yuyv_plane_data[row_start..row_start + copy_len]);
+                }
             }
         }
 

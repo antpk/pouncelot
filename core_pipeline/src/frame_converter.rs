@@ -398,19 +398,25 @@ pub fn split_yuyv422_to_planes(yuyv_data: &[u8], width: u32, height: u32) -> Opt
     let uv_width = width_u / 2;
     let uv_size = uv_width * height_u * 2; // interleaved U,V at half horizontal resolution
 
-    let mut y_plane = Vec::with_capacity(y_size);
-    let mut uv_plane = Vec::with_capacity(uv_size);
+    // Pre-allocate with zeroed data — indexed writes need len == capacity.
+    // with_capacity alone leaves len=0, so indexed access panics.
+    let mut y_plane = vec![0u8; y_size];
+    let mut uv_plane = vec![0u8; uv_size];
 
     // Unpack: every 4-byte group [Y0, U, Y1, V] → Y gets Y0,Y1; UV gets U,V
+    // Use indexed writes instead of push() — avoids bounds-check overhead.
+    // At 1920x1080 this replaces ~3M push calls with direct indexed access.
     for row in 0..height_u {
         let row_offset = row * width_u * 2;
-        for i in (0..width_u * 2).step_by(4) {
-            let base = row_offset + i;
-            if base + 3 < yuyv_data.len() {
-                y_plane.push(yuyv_data[base]);     // Y0
-                y_plane.push(yuyv_data[base + 2]); // Y1
-                uv_plane.push(yuyv_data[base + 1]); // U
-                uv_plane.push(yuyv_data[base + 3]); // V
+        let y_row_start = row * width_u;
+        let uv_row_start = row * uv_width * 2;
+        for col in (0..width_u).step_by(2) {
+            let src = row_offset + col * 2;
+            if src + 3 < yuyv_data.len() {
+                y_plane[y_row_start + col]     = yuyv_data[src];       // Y0
+                y_plane[y_row_start + col + 1] = yuyv_data[src + 2];   // Y1
+                uv_plane[uv_row_start + col]   = yuyv_data[src + 1];   // U
+                uv_plane[uv_row_start + col + 1] = yuyv_data[src + 3]; // V
             }
         }
     }

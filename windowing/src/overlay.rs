@@ -65,7 +65,7 @@ impl FeedbackColor {
 
 /// Overlay state for visual feedback.
 ///
-/// Manages feed flash, error overlay, pulse, and telemetry display.
+/// Manages feed flash, error overlay, pulse, telemetry, and instability indicator.
 /// All visual feedback is rendered via egui Area overlays on top of the video frame.
 pub struct Overlay {
     /// Error state (disconnected, reconnecting).
@@ -78,6 +78,8 @@ pub struct Overlay {
     pulse: Option<Pulse>,
     /// Telemetry strip state.
     telemetry: TelemetryStrip,
+    /// Instability indicator — yellow border when frame drops exceed threshold.
+    instability: bool,
 }
 
 impl Default for Overlay {
@@ -88,6 +90,7 @@ impl Default for Overlay {
             feed_flash: None,
             pulse: None,
             telemetry: TelemetryStrip::default(),
+            instability: false,
         }
     }
 }
@@ -125,6 +128,15 @@ impl Overlay {
     /// Record a telemetry event.
     pub fn record_telemetry(&mut self, label: &str, value: f64) {
         self.telemetry.record(label, value);
+    }
+
+    /// Set the instability indicator state.
+    /// When true, a yellow border is drawn around the window edge.
+    pub fn set_instability(&mut self, active: bool) {
+        if self.instability != active {
+            debug!("Overlay instability: {}", active);
+            self.instability = active;
+        }
     }
 
     /// Render the overlay using egui.
@@ -224,6 +236,22 @@ impl Overlay {
 
         // Telemetry strip (bottom-left)
         self.telemetry.render(ctx);
+
+        // Instability indicator — yellow border when frame drops exceed threshold
+        if self.instability {
+            egui::Area::new(egui::Id::new("instability-border"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_size(size);
+                    // Yellow border around the window edge (4px thick)
+                    ui.painter().rect_stroke(
+                        ui.max_rect(),
+                        0.0,
+                        (4.0, Color32::from_rgb(255, 255, 0)),
+                    );
+                });
+        }
     }
 
     /// Check if any visual feedback is active.

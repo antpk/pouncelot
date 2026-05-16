@@ -5,6 +5,7 @@
 /// like the Elgato HD60 X.
 
 use log::{debug, error, info};
+use ffmpeg_sys_next::{av_frame_unref, AVFrame};
 use project_x_types::PoolBuffer;
 use std::os::unix::io::RawFd;
 
@@ -417,7 +418,13 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         // Allocate a buffer from the pool
         let mut pool_buf = self.pool.acquire();
         let video = pool_buf.as_mut_video();
+        // Clear any existing buffers before re-allocating. The Video frames
+        // in the pool are reused via move semantics (never dropped), so we
+        // must explicitly free old FFmpeg buffers via av_frame_unref to
+        // prevent memory leaks (~4MB/frame would accumulate over time).
         unsafe {
+            let raw_ptr = video.as_ptr() as *mut AVFrame;
+            av_frame_unref(raw_ptr);
             video.alloc(
                 ffmpeg_next::format::pixel::Pixel::YUYV422,
                 self.width,

@@ -44,11 +44,9 @@ use core_pipeline::{
 };
 use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
-use std::collections::hash_map::DefaultHasher;
 use std::env;
-use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use windowing::WindowManager;
@@ -128,6 +126,7 @@ fn spawn_capture_thread(
     frame_tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
     app_config: device_manager::AppConfig,
     shutdown: Arc<AtomicBool>,
+    drop_counter: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
@@ -144,10 +143,9 @@ fn spawn_capture_thread(
         let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
         let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
         let mut send_count: u64 = 0;   // Increments only on successful channel sends
+        let mut drop_count: u64 = 0;   // Frames dropped due to channel overflow
         let mut errors: u64 = 0;
-        let mut last_frame_hash: u64 = 0; // Simple frame dedup fingerprint
-        let dedup_enabled = env::var("PROJECT_X_DEDUP").map(|v| v != "0").unwrap_or(true);
-        info!("Capture thread started (target FPS: {}, dedup={})", app_config.pipeline.fps, dedup_enabled);
+        info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
         loop {
             // Check shutdown flag each iteration — exit within ~1/fps of signal
@@ -168,49 +166,9 @@ fn spawn_capture_thread(
                         eprintln!("CaptureThread: frame {} ({}x{} Y={} bytes UV={} bytes)", capture_count, width, height, y_plane.len(), uv_plane.len());
                     }
 
-                    // Frame dedup: hash 4KB from 4 regions (top-left, top-right,
-                    // center, bottom) to detect changes anywhere in the frame.
-                    // Single-region sampling was too biased — uniform areas like
-                    // desktop backgrounds produced identical hashes across many frames.
-                    if dedup_enabled {
-                        let y_len = y_plane.len();
-                        let region_size = 1024; // 1KB per region
-
-                        let mut hasher = DefaultHasher::new();
-                        let width_bytes = width as usize; // Y plane is row-major, 1 byte/pixel
-
-                        // Helper: write a slice of the Y plane into the hasher
-                        macro_rules! h {
-                            ($off:expr) => {
-                                let end = std::cmp::min($off + region_size, y_len);
-                                hasher.write(&y_plane[$off..end]);
-                            };
-                        }
-
-                        // Top-left corner
-                        h!(0);
-                        // Top-right corner (shift by ~3/4 width in bytes)
-                        let tr_off = std::cmp::min(width_bytes - region_size, width_bytes * 3 / 4);
-                        h!(tr_off);
-                        // Center of frame
-                        h!((y_len / 2) - (region_size / 2));
-                        // Bottom-left corner
-                        h!(y_len - region_size);
-
-                        let current_hash = hasher.finish();
-
-                        // Skip duplicate frames (same content as last frame)
-                        if current_hash == last_frame_hash && send_count > 0 {
-                            if capture_count <= 10 {
-                                eprintln!("CaptureThread: dedup skip frame {} (hash={})", capture_count, current_hash);
-                            }
-                            debug!("Skipping duplicate frame {}", capture_count);
-                            continue;
-                        }
-                        last_frame_hash = current_hash;
-                    }
-
-                    // Send through the bounded channel (non-blocking: drop if full)
+                    // Send through the bounded channel (non-blocking: drop if full).
+                    // Latest-frame-wins semantics: oldest frames are naturally dropped
+                    // when the channel is full, ensuring we always deliver the most recent.
                     if frame_tx.try_send(windowing::IncomingFrame {
                         width,
                         height,
@@ -218,6 +176,8 @@ fn spawn_capture_thread(
                         uv_plane,
                     }).is_err() {
                         // Channel full — main thread is slow, drop this frame
+                        drop_count += 1;
+                        drop_counter.fetch_add(1, Ordering::Relaxed);
                         if capture_count <= 10 {
                             eprintln!("CaptureThread: channel full, dropping frame {}", capture_count);
                         }
@@ -225,7 +185,7 @@ fn spawn_capture_thread(
                     } else {
                         send_count += 1;
                         if send_count % 60 == 0 {
-                            debug!("Capture: {} frames sent", send_count);
+                            debug!("Capture: {} frames sent, {} dropped", send_count, drop_count);
                         }
                     }
                 }
@@ -366,7 +326,7 @@ fn main() {
 
     // Create window manager
     let window_config = to_windowing_config(&config.window);
-    let wm = WindowManager::new(window_config);
+    let mut wm = WindowManager::new(window_config);
 
     info!(
         "WindowManager created — {}x{}@({}, {}) decor={} on {}",
@@ -390,21 +350,31 @@ fn main() {
         monitor.config().poll_interval.as_millis()
     );
 
-    // Create crossbeam channel for frame transfer (bounded: capacity 2 = double buffering)
-    // If the main thread is slow, the capture thread drops frames instead of blocking.
-    let (frame_tx, frame_rx) = crossbeam::channel::bounded(2);
+    // Create crossbeam channel for frame transfer (bounded: capacity 5).
+    // Latest-frame-wins: oldest frames are dropped when full, always delivering
+    // the most recent. Capacity of 5 absorbs short bursts (~83ms at 60fps)
+    // before drops begin. If the main thread is slow, the capture thread
+    // drops frames instead of blocking.
+    let (frame_tx, frame_rx) = crossbeam::channel::bounded(5);
 
     // Shared shutdown flag — capture thread checks this each iteration.
     // Set during shutdown to request clean exit.
     let shutdown = Arc::new(AtomicBool::new(false));
 
+    // Shared frame drop counter — capture thread increments when frames are dropped,
+    // WindowManager reads it to show instability indicator (yellow border).
+    let drop_counter = Arc::new(AtomicU64::new(0));
+
     // Spawn capture thread — it will send frames through frame_tx
     // Clone config for the capture thread (devices + pipeline settings)
-    let capture_handle = spawn_capture_thread(frame_tx, config.clone(), shutdown.clone());
+    let capture_handle = spawn_capture_thread(frame_tx, config.clone(), shutdown.clone(), drop_counter.clone());
     info!(
-        "Capture thread spawned (target FPS: {}, channel capacity: 2)",
+        "Capture thread spawned (target FPS: {}, channel capacity: 5)",
         config.pipeline.fps
     );
+
+    // Set the drop counter on WindowManager before starting the event loop
+    wm.set_drop_counter(drop_counter);
 
     // Start the winit event loop
     // The WindowManager's run() method accepts the frame receiver
