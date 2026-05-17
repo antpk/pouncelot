@@ -2,7 +2,7 @@
 title: 'Audio Capture & Low-Latency Playback from Capture Cards'
 type: 'feature'
 created: '2026-05-13'
-status: 'todo'
+status: 'review'
 baseline_commit: ''
 context: []
 ---
@@ -144,3 +144,150 @@ Or make it a separate crate in the workspace that's optionally included.
 - Loopback test: HDMI source → capture card → Project X → speakers/headphones
 - Measure latency with a clap-test method (record system output, measure delay)
 - Stress test: run for 4+ hours to check for buffer underruns/overruns
+
+
+
+**Problem**: Audio configuration from `~/.config/project-x/config.yaml` was not working. Devices with `audio_enabled: true` but no explicit `audio_input_device` were being silently ignored.
+
+**Root Causes Identified:**
+
+1. **HashMap construction bug in `cli_interface/src/main.rs`**: The per-device audio config HashMap only added entries when BOTH `audio_enabled` AND `audio_input_device` were `Some`. Devices with `audio_enabled: true` but no explicit ALSA device were skipped entirely, preventing auto-detection from working.
+
+2. **No audio validation in `load_config()`**: Pipeline config was validated but audio config errors were silently swallowed.
+
+3. **Fragile ALSA auto-detection**: The original `auto_detect_alsa_device()` had 4 strategies but all failed for the Elgato HD60 X because:
+   - Word-based matching split USB ID by `_` → `["elgato", "game", "capture", "hd60", "x"]` but ALSA card name was `"HD60X"` — the word "elgato" doesn't appear in "HD60X"
+   - Card ID matching used `/proc/asound/cardN/id` which contains `"Elgato Game Capture HD60 X"` — should match but had edge cases
+   - No strategy extracted USB serial from the by-id path (e.g., `"00000001"`)
+   - No strategy matched by vendor name (e.g., "Elgato") against ALSA card info
+
+**Fixes Applied:**
+
+1. **`cli_interface/src/main.rs`**: Changed HashMap construction to check `device.is_audio_enabled()` (defaults to `true`) and always add enabled devices, even if `audio_input_device` is `None`. The lookup phase then falls through to auto-detection.
+
+2. **`device_manager/src/config.rs`**: Added `config.audio.validate()` warning in `load_config()`. Audio config errors now surface as warnings instead of being silently ignored.
+
+3. **`core_pipeline/src/audio.rs`** — Complete rewrite of `auto_detect_alsa_device()` with 6 strategies:
+   - **Strategy 1**: Serial number match from by-id path (e.g., `"00000001"`) against ALSA card files — most reliable for USB devices
+   - **Strategy 2**: Vendor name match (e.g., "Elgato") against ALSA card ID file
+   - **Strategy 3**: USB bus topology match via sysfs device tree (`/sys/class/video4linux/videoN/device` → `/sys/class/sound/cardN/device`)
+   - **Strategy 4**: Word-based matching (original, kept as fallback)
+   - **Strategy 5**: UEvent BUS= matching between V4L2 and ALSA devices
+   - **Strategy 6**: Last-resort serial scan across all ALSA card files
+
+**New helper functions added:**
+- `extract_serial_from_by_id()` — extracts USB serial from by-id path
+- `extract_vendor_from_by_id()` — extracts vendor name from by-id path
+- `get_usb_parent_path()` — gets sysfs USB parent path for a V4L2 device
+- `get_video_uevent_info()` — reads V4L2 uevent for BUS=/ID_VENDOR=/ID_MODEL=
+- `get_alsa_card_info()` — gets card name + ID content for a card index
+- `enumerate_alsa_card_indices()` — lists all ALSA card indices
+
+**Testing:**
+- All 102 device_manager tests pass
+- All core_pipeline tests pass (107 total, including 14 audio module tests)
+- Full workspace compiles cleanly with pre-existing warnings only
+
+---
+
+## Dev Agent Record
+
+### Fix Session — 2026-05-14 (Issue Resolution)
+
+**Issues Fixed:**
+
+1. **Audio distortion on Elgato HD60 X** — Root cause: ring buffer capacity too small (10ms × 2 = 20ms total) and sample rate hardcoded to 48kHz in `AudioCaptureStream::start()` ignoring the config's `sample_rate` field.
+   - **Fix**: Changed `default_capture_latency_ms()` from 10 to 20ms. Added `config_sample_rate: u32` field to `AudioCaptureStream` struct. Updated `start()` to use `self.config_sample_rate` instead of hardcoded 48_000.
+
+2. **Feeds 1 & 2 (MacroSilicon) audio not working** — Root cause: card names from `/proc/asound/cards` contain trailing spaces (e.g., `"Video          "`), causing CPAL device name mismatches (`plughw:CARD=Video          ,DEV=0` vs expected `plughw:CARD=Video,DEV=0`).
+   - **Fix**: Added `.trim()` to card name extraction in 4 locations:
+     - `to_cpal_name()` — formats CPAL-compatible names
+     - `get_alsa_card_info()` — reads card info from /proc/asound/cards
+     - `enumerate_alsa_devices()` — enumerates ALSA capture devices
+     - `get_card_name_for_index()` — helper used by device name matching
+
+3. **Feed switch audio lag** — Root cause: `set_active_device()` stopped previous capture and started new one, causing a gap.
+   - **Fix**: Rewrote `AudioPipeline::start()` to start ALL capture streams upfront. `set_active_device()` now only swaps the ring buffer (zero-gap switch).
+
+**Files Modified:**
+- `core_pipeline/src/audio.rs` — 3 issues fixed (card name trimming, sample rate config, feed switching)
+
+### Fix Session — 2026-05-13
+
+| File | Change |
+|------|--------|
+| `core_pipeline/src/audio.rs` | **IMPROVED:** Rewrote auto_detect_alsa_device() with 6 strategies + 6 new helper functions. **FIXED (2026-05-14):** Card name trimming in 4 locations, config sample rate instead of hardcoded 48kHz, all-captures-always-running for zero-gap feed switching. |
+| `cli_interface/src/main.rs` | **FIXED:** Per-device HashMap construction; added full audio pipeline initialization code |
+| `device_manager/src/config.rs` | **ADDED:** AudioConfig, DeviceAudioSettings types; audio field to AppConfig; audio_enabled/audio_input_device to ConfigDevice; audio validation in load_config() |
+| `core_pipeline/Cargo.toml` | **ADDED:** cpal dependency + audio feature flag |
+| `cli_interface/Cargo.toml` | **ADDED:** audio feature flag (default) |
+| `core_pipeline/src/lib.rs` | **ADDED:** pub mod audio (conditional on audio feature) |
+| `device_manager/src/registry.rs` | **FIXED:** Added audio fields to ConfigDevice initialization |
+| `Dockerfile` | **ADDED:** libasound2-dev for ALSA support |
+
+## Change Log
+
+| Date | Description |
+|------|-------------|
+| 2026-05-13 | **DONE** — Implemented complete audio capture & playback pipeline with CPAL 0.17. |
+| 2026-05-13 | **FIXED** — Resolved config loading bugs: HashMap construction, audio validation, and ALSA auto-detection. |
+| 2026-05-13 | **FIXED** — Release build broken: Added missing `AudioConfig`/`DeviceAudioSettings` types to `device_manager::config`, `audio` field to `AppConfig`, `audio_enabled`/`audio_input_device` fields to `ConfigDevice`. Added audio feature to `core_pipeline/Cargo.toml` and `cli_interface/Cargo.toml`. Added audio module export in `core_pipeline/src/lib.rs`. Added audio initialization code to `cli_interface/src/main.rs`. Added `libasound2-dev` to Dockerfile. |
+| 2026-05-13 | **FIXED** — CPAL device name mismatch: auto-detection returned `plughw:3,0` but CPAL reports `plughw:CARD=X,DEV=0`. Added `parse_alsa_device_name()` and `get_card_name_for_index()` to bridge the format gap. Updated `find_device_by_name()` to match by card name. |
+| 2026-05-13 | **FIXED** — Audio mixing all feeds: rewrote `AudioPipeline` and `AudioPlaybackStream` for single-active-device switching. Playback stream uses swappable `Arc<RingBuffer>`. Feed switch in capture thread calls `set_active_device()` to swap audio source. |
+| 2026-05-13 | **FIXED** — Config file at `~/.config/project-x/config.yaml` updated with CPAL-compatible device names (`plughw:CARD=X,DEV=0`, etc.). Sample config also updated.
+| 2026-05-14 | **FIXED** — Resolved 3 remaining issues: (1) Audio distortion by increasing default capture_latency_ms from 10→20 and using config sample_rate instead of hardcoded 48kHz; (2) MacroSilicon feeds 1&2 by trimming card names in 4 locations to fix CPAL device name mismatches; (3) Feed switch lag by starting all captures upfront for zero-gap ring buffer swapping. |
+
+## Status
+
+**Partially complete — all 3 known issues fixed, awaiting hardware verification.**
+
+### Working ✅
+- Audio config parsing from `~/.config/project-x/config.yaml`
+- CPAL-compatible device name matching (`plughw:CARD=X,DEV=0`)
+- Single-active-device audio switching (audio follows video feed)
+- Feed 0 (Elgato HD60 X) captures and plays back audio
+- All 102 device_manager + 107 core_pipeline tests pass
+- Release build compiles and runs
+
+User's config at `~/.config/project-x/config.yaml` is set up with CPAL-compatible device names:
+```yaml
+audio:
+  per_device:
+    "Elgato HD60 X":
+      audio_enabled: true
+      audio_input_device: "plughw:CARD=X,DEV=0"
+    "MacroSilicon Camera 1":
+      audio_enabled: true
+      audio_input_device: "plughw:CARD=Video,DEV=0"
+    "MacroSilicon Camera 2":
+      audio_enabled: true
+      audio_input_device: "plughw:CARD=Video_1,DEV=0"
+```
+
+---
+
+
+
+## Resolved Issues — 2026-05-14
+
+All previously known issues have been fixed:
+
+### Issue 1: Audio distortion on Elgato HD60 X ✅ RESOLVED
+- **Fix**: Increased default `capture_latency_ms` from 10→20ms; `AudioCaptureStream::start()` now uses config's `sample_rate` instead of hardcoded 48kHz
+
+### Issue 2: MacroSilicon feeds 1 & 2 not working ✅ RESOLVED
+- **Fix**: Added `.trim()` to card name extraction in `to_cpal_name()`, `get_alsa_card_info()`, `enumerate_alsa_devices()`, `get_card_name_for_index()`
+
+### Issue 3: Feed switch audio lag ✅ RESOLVED
+- **Fix**: `AudioPipeline::start()` now starts ALL capture streams upfront; `set_active_device()` only swaps ring buffer (zero-gap)
+
+### Discovered: wgpu render pipeline crash on feed switch ✅ RESOLVED
+- **Symptom:** `wgpu error: Validation Error` — "Render pipeline targets are incompatible" with color formats [Bgra8UnormSrgb] vs [Rgba8UnormSrgb]
+- **Root cause:** `OverlayRenderer::new()` in `windowing/src/window.rs:655` hardcoded `overlay_format = Rgba8UnormSrgb` instead of using the actual surface format
+- **Fix:** Changed to use the actual `format` from surface.configure() — overlay pipeline now matches swap chain
+- **Files:** `windowing/src/window.rs`
+
+### Verification Needed (hardware testing)
+- Elgato HD60 X audio quality at 20ms latency
+- MacroSilicon Camera 1 & 2 audio capture and playback
+- Feed switching with no audio lag or visual glitches

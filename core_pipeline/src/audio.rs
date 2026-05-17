@@ -1,0 +1,1430 @@
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use log::{debug, error, info, warn};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    #[serde(default = "default_audio_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+    #[serde(default = "default_channels")]
+    pub channels: u16,
+    #[serde(default = "default_capture_latency_ms")]
+    pub capture_latency_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_device: Option<String>,
+    #[serde(default)]
+    pub per_device: std::collections::HashMap<String, DeviceAudioConfig>,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_audio_enabled(),
+            sample_rate: default_sample_rate(),
+            channels: default_channels(),
+            capture_latency_ms: default_capture_latency_ms(),
+            output_device: None,
+            per_device: std::collections::HashMap::new(),
+        }
+    }
+}
+
+fn default_audio_enabled() -> bool { true }
+fn default_sample_rate() -> u32 { 48_000 }
+fn default_channels() -> u16 { 2 }
+fn default_capture_latency_ms() -> u32 { 20 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceAudioConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+}
+
+impl Default for DeviceAudioConfig {
+    fn default() -> Self {
+        Self {
+            audio_enabled: None,
+            audio_input_device: None,
+            sample_rate: None,
+        }
+    }
+}
+
+impl DeviceAudioConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.audio_enabled.unwrap_or(true)
+    }
+}
+
+/// Internal state protected by a single lock for simplicity.
+pub struct RingBufferInner {
+    buffer: Vec<i16>,
+    read_pos: usize,
+    write_pos: usize,
+    /// True when the buffer is full (write_pos == read_pos but data exists).
+    full: bool,
+}
+
+pub struct RingBuffer {
+    inner: Mutex<RingBufferInner>,
+    capacity: usize,
+}
+
+impl RingBuffer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(RingBufferInner {
+                buffer: vec![0i16; capacity],
+                read_pos: 0,
+                write_pos: 0,
+                full: false,
+            }),
+            capacity,
+        }
+    }
+
+    pub fn write(&self, samples: &[i16]) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let mut written = 0;
+
+        for sample in samples {
+            if inner.full {
+                inner.read_pos = (inner.read_pos + 1) % self.capacity;
+                inner.full = false;
+            }
+
+            let wp = inner.write_pos;
+            inner.buffer[wp] = *sample;
+            inner.write_pos = (wp + 1) % self.capacity;
+            written += 1;
+
+            if inner.write_pos == inner.read_pos {
+                inner.full = true;
+            }
+        }
+
+        written
+    }
+
+    pub fn read(&self, output: &mut [i16]) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let avail = Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full);
+
+        if avail == 0 {
+            output.iter_mut().for_each(|s| *s = 0);
+            return output.len();
+        }
+
+        let n = avail.min(output.len());
+        let rp = inner.read_pos;
+        for i in 0..n {
+            output[i] = inner.buffer[(rp + i) % self.capacity];
+        }
+        inner.read_pos = (rp + n) % self.capacity;
+        if inner.read_pos == inner.write_pos {
+            inner.full = false;
+        }
+        n
+    }
+
+    pub fn available(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full)
+    }
+
+    pub fn free_space(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        self.capacity - Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full)
+    }
+
+    #[inline]
+    fn calc_avail(read: usize, write: usize, capacity: usize, full: bool) -> usize {
+        if full {
+            capacity
+        } else if write >= read {
+            write - read
+        } else {
+            capacity - read + write
+        }
+    }
+
+    #[inline]
+    fn calc_free(read: usize, write: usize, capacity: usize, full: bool) -> usize {
+        if full {
+            0
+        } else {
+            capacity - Self::calc_avail(read, write, capacity, false)
+        }
+    }
+}
+
+// ============================================================
+// ALSA Audio Device Auto-Detection (Story 10.2)
+// ============================================================
+
+/// Extract USB bus/device info from a V4L2 video node path.
+fn extract_usb_id_from_video_path(video_path: &str) -> Option<String> {
+    if let Some(start) = video_path.find("usb-") {
+        let rest = &video_path[start..];
+        if let Some(end) = rest.find('/') {
+            return Some(rest[..end].to_string());
+        }
+        return Some(rest.to_string());
+    }
+    None
+}
+
+/// Get the USB bus topology string from a V4L2 video device's sysfs entry.
+fn get_usb_topology(video_path: &str) -> Option<String> {
+    if let Ok(target) = std::fs::read_link(video_path) {
+        if let Some(target_str) = target.to_str() {
+            return extract_usb_id_from_video_path(target_str);
+        }
+    }
+    let parts: Vec<&str> = video_path.split('/').collect();
+    if parts.len() >= 5 && parts[parts.len() - 2] == "video" {
+        if let Some(video_num) = parts[parts.len() - 1].strip_prefix("video") {
+            if let Ok(video_num) = video_num.parse::<u32>() {
+                let uevent_path = format!(
+                    "/sys/class/video4linux/video{}/device/uevent",
+                    video_num
+                );
+                if let Ok(content) = std::fs::read_to_string(&uevent_path) {
+                    for line in content.lines() {
+                        if line.starts_with("ID_BUS=") {
+                            return Some(line.trim_start_matches("ID_BUS=").to_string());
+                        }
+                        if line.starts_with("ID_MODEL=") {
+                            let model = line.trim_start_matches("ID_MODEL=");
+                            return Some(format!("usb-{}", model.replace(' ', "_")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enumerate ALSA capture devices and return a list of (card_name, card_index, device_index).
+fn enumerate_alsa_devices() -> Vec<(String, i32, i32)> {
+    let mut devices = Vec::new();
+
+    if let Ok(content) = std::fs::read_to_string("/proc/asound/cards") {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Ok(card_idx) = parts[0].trim().parse::<i32>() {
+                    let card_name = if line.contains('[') && line.contains(']') {
+                        line.split('[').nth(1)
+                            .and_then(|s| s.split(']').next())
+                            .unwrap_or("unknown")
+                            .trim()
+                            .to_string()
+                    } else {
+                        parts[2..].join(" ")
+                    };
+                    devices.push((card_name, card_idx, 0));
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/proc/asound/") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let card_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if let Ok(pcm_entries) = std::fs::read_dir(path.join("pcm")) {
+                    for pcm_entry in pcm_entries.flatten() {
+                        if let Some(pcm_str) = pcm_entry.file_name().to_str() {
+                            if pcm_str.ends_with('c') {
+                                if let Some(idx_str) = pcm_str.strip_suffix('c') {
+                                    if let Ok(subdev) = idx_str.parse::<i32>() {
+                                        devices.push((card_name.to_string(), card_idx_from_name(card_name), subdev));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    devices
+}
+
+fn card_idx_from_name(name: &str) -> i32 {
+    if let Ok(idx) = name.parse::<i32>() {
+        idx
+    } else {
+        name.chars().take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<i32>()
+            .unwrap_or(0)
+    }
+}
+
+/// Extract the USB serial number from a V4L2 by-id path.
+fn extract_serial_from_by_id(path: &str) -> Option<String> {
+    if let Some(video_dash) = path.find("-video-") {
+        let before_video = &path[..video_dash];
+        if let Some(last_underscore) = before_video.rfind('_') {
+            let tail = &before_video[last_underscore + 1..];
+            if tail.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty() {
+                return Some(tail.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract the USB vendor prefix from a by-id path.
+fn extract_vendor_from_by_id(path: &str) -> Option<String> {
+    if let Some(usb_start) = path.find("usb-") {
+        let rest = &path[usb_start + 4..];
+        if let Some(first_underscore) = rest.find('_') {
+            return Some(rest[..first_underscore].to_string());
+        }
+    }
+    None
+}
+
+/// Get the USB parent device path for a V4L2 video node from sysfs.
+fn get_usb_parent_path(video_path: &str) -> Option<String> {
+    let parts: Vec<&str> = video_path.split('/').collect();
+    if let Some(last) = parts.last() {
+        if let Some(video_num_str) = last.strip_prefix("video") {
+            if let Ok(video_num) = video_num_str.parse::<u32>() {
+                let sysfs_device = format!("/sys/class/video4linux/video{}/device", video_num);
+                if let Ok(target) = std::fs::read_link(&sysfs_device) {
+                    return Some(target.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Get V4L2 device uevent info for USB bus topology matching.
+fn get_video_uevent_info(video_path: &str) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = video_path.split('/').collect();
+    if let Some(last) = parts.last() {
+        if let Some(video_num_str) = last.strip_prefix("video") {
+            if let Ok(video_num) = video_num_str.parse::<u32>() {
+                let uevent_path = format!("/sys/class/video4linux/video{}/device/uevent", video_num);
+                if let Ok(content) = std::fs::read_to_string(&uevent_path) {
+                    let mut bus = String::new();
+                    let mut devname = String::new();
+                    let mut id_vendor = String::new();
+                    let mut id_model = String::new();
+
+                    for line in content.lines() {
+                        if line.starts_with("BUS=") {
+                            bus = line.trim_start_matches("BUS=").to_string();
+                        } else if line.starts_with("DEVNAME=") {
+                            devname = line.trim_start_matches("DEVNAME=").to_string();
+                        } else if line.starts_with("ID_VENDOR=") {
+                            id_vendor = line.trim_start_matches("ID_VENDOR=").to_lowercase();
+                        } else if line.starts_with("ID_MODEL=") {
+                            id_model = line.trim_start_matches("ID_MODEL=").to_lowercase();
+                        }
+                    }
+
+                    return Some((bus, devname, format!("{}:{}", id_vendor, id_model)));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Get ALSA card info for a given card index.
+fn get_alsa_card_info(card_idx: i32) -> Option<(i32, String, String)> {
+    let id_path = format!("/proc/asound/card{}/id", card_idx);
+    if let Ok(card_id) = std::fs::read_to_string(&id_path) {
+        let card_name = if let Ok(cards_content) = std::fs::read_to_string("/proc/asound/cards") {
+            for line in cards_content.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    if let Ok(idx) = parts[0].trim().parse::<i32>() {
+                        if idx == card_idx {
+                            if line.contains('[') && line.contains(']') {
+                                return Some((
+                                    card_idx,
+                                    line.split('[').nth(1)
+                                        .and_then(|s| s.split(']').next())
+                                        .unwrap_or("unknown")
+                                        .trim()
+                                        .to_string(),
+                                    card_id.trim().to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            String::new()
+        } else {
+            String::new()
+        };
+        Some((card_idx, card_name, card_id.trim().to_string()))
+    } else {
+        None
+    }
+}
+
+/// Enumerate all ALSA card indices that have an ID file.
+fn enumerate_alsa_card_indices() -> Vec<i32> {
+    let mut indices = Vec::new();
+    if let Ok(content) = std::fs::read_to_string("/proc/asound/cards") {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Ok(idx) = parts[0].trim().parse::<i32>() {
+                    indices.push(idx);
+                }
+            }
+        }
+    }
+    if let Ok(dirs) = std::fs::read_dir("/proc/asound/") {
+        for dir in dirs.flatten() {
+            let name_str = dir.file_name().to_string_lossy().into_owned();
+            if let Ok(idx) = name_str.parse::<i32>() {
+                if !indices.contains(&idx) {
+                    indices.push(idx);
+                }
+            }
+        }
+    }
+    indices.sort();
+    indices
+}
+
+/// Find the ALSA capture device that corresponds to a given V4L2 video node.
+/// Uses multiple matching strategies in order of reliability:
+/// 1. Serial number match (most reliable for USB devices)
+/// 2. Vendor name match against ALSA card ID file
+/// 3. USB bus topology match via sysfs device tree
+/// 4. Word-based matching against card name and ID file (original strategies)
+/// 5. UEvent BUS= matching between V4L2 and ALSA devices
+pub fn auto_detect_alsa_device(video_path: &str) -> Option<String> {
+    debug!("Auto-detecting ALSA device for video path: {}", video_path);
+
+    // Extract identifying information from the V4L2 path
+    let usb_id = match get_usb_topology(video_path) {
+        Some(id) => id,
+        None => extract_usb_id_from_video_path(video_path)?.to_string(),
+    };
+    let usb_lower = usb_id.to_lowercase();
+
+    // Extract serial and vendor from by-id path (most reliable identifiers)
+    let serial = extract_serial_from_by_id(video_path);
+    let vendor = extract_vendor_from_by_id(video_path);
+
+    // Get V4L2 device uevent info for bus topology matching
+    let v4l2_uevent = get_video_uevent_info(video_path);
+
+    // Enumerate all ALSA cards with their full information
+    let alsa_card_indices = enumerate_alsa_card_indices();
+    let alsa_cards: Vec<(i32, String, String)> = alsa_card_indices
+        .into_iter()
+        .filter_map(|idx| get_alsa_card_info(idx))
+        .collect();
+
+    debug!("Found {} ALSA cards to check", alsa_cards.len());
+
+    /// Helper: Format a CPAL-compatible ALSA device name from card info.
+    /// E.g., (3, "X") -> "plughw:CARD=X,DEV=0"
+    /// Card names from /proc/asound/cards may contain trailing spaces — always trim.
+    fn to_cpal_name(card_idx: i32, card_name: &str) -> String {
+        let trimmed = card_name.trim();
+        format!("plughw:CARD={},DEV=0", trimmed)
+    }
+
+    // Strategy 1: Serial number match (MOST RELIABLE for USB devices)
+    if let Some(ref serial) = serial {
+        debug!("Strategy 1: Trying serial match for '{}'", serial);
+        for (card_idx, card_name, card_id) in &alsa_cards {
+            let combined = format!("{} {}", card_name, card_id).to_lowercase();
+            if combined.contains(&serial.to_lowercase()) {
+                debug!("  -> Matched serial '{}' in card {} (id='{}')", serial, card_idx, card_id);
+                return Some(to_cpal_name(*card_idx, card_name));
+            }
+        }
+        // Also check /proc/asound/cardN/codec#* and other files
+        for (card_idx, card_name, _) in &alsa_cards {
+            let card_path = format!("/proc/asound/card{}", card_idx);
+            if let Ok(entries) = std::fs::read_dir(&card_path) {
+                for entry in entries.flatten() {
+                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                        if content.contains(serial) {
+                            debug!("  -> Matched serial '{}' in card {} files", serial, card_idx);
+                            return Some(to_cpal_name(*card_idx, card_name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Strategy 2: Vendor name match against ALSA card ID
+    if let Some(ref vendor) = vendor {
+        debug!("Strategy 2: Trying vendor match for '{}'", vendor);
+        for (card_idx, card_name, card_id) in &alsa_cards {
+            let combined = format!("{} {}", card_name, card_id).to_lowercase();
+            if combined.contains(&vendor.to_lowercase()) {
+                debug!("  -> Matched vendor '{}' in card {} (id='{}')", vendor, card_idx, card_id);
+                return Some(to_cpal_name(*card_idx, card_name));
+            }
+        }
+    }
+
+    // Strategy 3: USB bus topology match via sysfs device tree
+    if let Some((ref bus, _, ref id_vendor_model)) = v4l2_uevent {
+        debug!("Strategy 3: Trying USB bus topology (bus='{}', vendor_model='{}')", bus, id_vendor_model);
+
+        if let Some(ref usb_parent) = get_usb_parent_path(video_path) {
+            debug!("  V4L2 USB parent: {}", usb_parent);
+
+            for (card_idx, card_name, _) in &alsa_cards {
+                let card_sysfs = format!("/sys/class/sound/card{}/device", card_idx);
+                if let Ok(target) = std::fs::read_link(&card_sysfs) {
+                    let card_parent = target.to_string_lossy().to_string();
+                    if card_parent.contains(bus.as_str()) || usb_parent.contains(card_parent.as_str()) {
+                        debug!("  -> Matched USB parent for card {}", card_idx);
+                        return Some(to_cpal_name(*card_idx, card_name));
+                    }
+                }
+            }
+        }
+
+        // Also try matching by vendor:model from uevent
+        if !id_vendor_model.is_empty() && id_vendor_model != ":" {
+            for (card_idx, card_name, card_id) in &alsa_cards {
+                let card_id_lower = card_id.to_lowercase();
+                let uevent_vendor = id_vendor_model.split(':').next().unwrap_or("");
+                if !uevent_vendor.is_empty() && card_id_lower.contains(uevent_vendor) {
+                    debug!("  -> Matched uevent vendor '{}' in card {} id='{}'", uevent_vendor, card_idx, card_id);
+                    return Some(to_cpal_name(*card_idx, card_name));
+                }
+            }
+        }
+    }
+
+    // Strategy 4: Word-based matching (original strategies, kept as fallback)
+    debug!("Strategy 4: Trying word-based matching for '{}'", usb_id);
+
+    let usb_words: Vec<&str> = usb_lower.split('_').collect();
+    for (card_name, card_idx, device_idx) in &enumerate_alsa_devices() {
+        let card_lower = card_name.to_lowercase();
+        for word in &usb_words {
+            if word.len() > 3 && card_lower.contains(word) {
+                debug!("  -> Matched word '{}' in card name '{}'", word, card_name);
+                return Some(format!("plughw:CARD={},DEV={}", card_name, device_idx));
+            }
+        }
+    }
+
+    // 4b: Match USB ID words against ALSA card ID file
+    if let Ok(card_dirs) = std::fs::read_dir("/proc/asound/") {
+        for card_dir in card_dirs.flatten() {
+            let card_name_str = card_dir.file_name().to_string_lossy().to_string();
+            let id_path = card_dir.path().join("id");
+            if let Ok(card_id) = std::fs::read_to_string(&id_path) {
+                let card_id_lower = card_id.trim().to_lowercase();
+                for word in &usb_words {
+                    if word.len() > 3 && card_id_lower.contains(word) {
+                        if let Ok(idx) = card_name_str.parse::<i32>() {
+                            debug!("  -> Matched word '{}' in card ID file '{}'", word, card_id);
+                            return Some(format!("plughw:CARD={},DEV=0", idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Strategy 5: UEvent BUS= matching between V4L2 and ALSA devices
+    if let Some((ref bus, _, _)) = v4l2_uevent {
+        debug!("Strategy 5: Trying uevent BUS= match for '{}'", bus);
+        if !bus.is_empty() && bus != "usb" {
+            if let Ok(asound_dirs) = std::fs::read_dir("/proc/asound/") {
+                for asound_dir in asound_dirs.flatten() {
+                    let card_name_str = asound_dir.file_name().to_string_lossy().to_string();
+                    let dev_uevent = asound_dir.path().join("device/driver/uevent");
+                    if let Ok(card_uevent) = std::fs::read_to_string(&dev_uevent) {
+                        for line in card_uevent.lines() {
+                            if line.starts_with("BUS=") {
+                                let card_bus = line.trim_start_matches("BUS=");
+                                if bus == card_bus {
+                                    if let Ok(idx) = card_name_str.parse::<i32>() {
+                                        debug!("  -> Matched BUS= '{}'", bus);
+                                        return Some(format!("plughw:CARD={},DEV=0", idx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Strategy 6: Last resort — match by USB serial from by-id path
+    if let Some(ref serial) = serial {
+        debug!("Strategy 6: Trying last-resort serial match for '{}'", serial);
+        if let Ok(card_dirs) = std::fs::read_dir("/proc/asound/") {
+            for card_dir in card_dirs.flatten() {
+                let card_name_str = card_dir.file_name().to_string_lossy().to_string();
+                if let Ok(idx) = card_name_str.parse::<i32>() {
+                    let card_path = card_dir.path();
+                    if let Ok(entries) = std::fs::read_dir(&card_path) {
+                        for entry in entries.flatten() {
+                            if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                                if content.contains(serial) {
+                                    debug!("  -> Matched serial '{}' in card {} files", serial, idx);
+                                    return Some(format!("plughw:CARD={},DEV=0", idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    debug!("No ALSA device matched for video path: {}", video_path);
+    None
+}
+
+/// Parse an ALSA device name like "plughw:3,0" or "hw:CARD=X,DEV=0" and extract
+/// the card index (as integer) and card name (as string). Returns (card_idx, card_name).
+fn parse_alsa_device_name(name: &str) -> Option<(i32, String)> {
+    // Format: plughw:CARDINDEX,DEV or hw:CARD=NAME,DEV
+    if let Some(comma_pos) = name.find(',') {
+        let prefix = &name[..comma_pos];
+        // Try integer card index (e.g., "plughw:3")
+        if let Ok(idx) = prefix.trim().parse::<i32>() {
+            return Some((idx, String::new()));
+        }
+        // Try CARD=NAME format (e.g., "plughw:CARD=X")
+        if let Some(eq_pos) = prefix.find('=') {
+            let card_name = prefix[eq_pos + 1..].to_string();
+            return Some((-1, card_name));
+        }
+    }
+    None
+}
+
+/// Get the ALSA card name for a given card index by reading /proc/asound/cards.
+fn get_card_name_for_index(idx: i32) -> Option<String> {
+    if let Ok(content) = std::fs::read_to_string("/proc/asound/cards") {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Ok(card_idx) = parts[0].trim().parse::<i32>() {
+                    if card_idx == idx {
+                        if line.contains('[') && line.contains(']') {
+                            return Some(
+                                line.split('[').nth(1)
+                                    .and_then(|s| s.split(']').next())
+                                    .unwrap_or("unknown")
+                                    .trim()
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Helper: Find device by name (shared between capture/playback).
+/// Handles ALSA device name formats like "plughw:CARD=X,DEV=0" or plain card names.
+fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
+    // First try exact substring match (works for CPAL-format names like plughw:CARD=X,DEV=0)
+    for device in host.input_devices().map_err(|e| {
+        AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
+    })? {
+        if let Ok(n) = device.name() {
+            if n.contains(name) || name.contains(&n) {
+                return Ok(device);
+            }
+        }
+    }
+
+    // Try parsing as ALSA device and matching by card index/name
+    if let Some((card_idx, card_name)) = parse_alsa_device_name(name) {
+        for device in host.input_devices().map_err(|e| {
+            AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
+        })? {
+            if let Ok(n) = device.name() {
+                // Match by integer card index (e.g., plughw:3,0 -> match "CARD=X" where X is card 3's name)
+                if card_idx >= 0 {
+                    if let Some(expected_name) = get_card_name_for_index(card_idx) {
+                        if n.contains(&expected_name) || n.contains(&card_idx.to_string()) {
+                            return Ok(device);
+                        }
+                    }
+                    // Also match the raw card number in the device name
+                    if n.contains(&format!("{}", card_idx)) {
+                        return Ok(device);
+                    }
+                }
+                // Match by ALSA card name (e.g., CARD=X)
+                if !card_name.is_empty() && n.contains(&card_name) {
+                    return Ok(device);
+                }
+            }
+        }
+    }
+
+    Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+}
+
+fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
+    // First try exact substring match
+    for device in host.output_devices().map_err(|_| AudioError::NoPlaybackDevice)? {
+        if let Ok(n) = device.name() {
+            if n.contains(name) || name.contains(&n) {
+                return Ok(device);
+            }
+        }
+    }
+
+    // Try parsing as ALSA device and matching by card index/name
+    if let Some((card_idx, card_name)) = parse_alsa_device_name(name) {
+        for device in host.output_devices().map_err(|_| AudioError::NoPlaybackDevice)? {
+            if let Ok(n) = device.name() {
+                if card_idx >= 0 {
+                    if let Some(expected_name) = get_card_name_for_index(card_idx) {
+                        if n.contains(&expected_name) || n.contains(&card_idx.to_string()) {
+                            return Ok(device);
+                        }
+                    }
+                    if n.contains(&format!("{}", card_idx)) {
+                        return Ok(device);
+                    }
+                }
+                if !card_name.is_empty() && n.contains(&card_name) {
+                    return Ok(device);
+                }
+            }
+        }
+    }
+
+    Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+}
+
+/// Audio Error Types (Story 10.2)
+#[derive(Debug)]
+pub enum AudioError {
+    NoCaptureDevice(String),
+    NoPlaybackDevice,
+    BuildStreamError(cpal::BuildStreamError),
+    PlayStreamError(cpal::PlayStreamError),
+    StreamError(cpal::StreamError),
+    SampleFormatMismatch { capture: String, playback: String },
+    DeviceDisconnected(String),
+}
+
+impl std::fmt::Display for AudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AudioError::NoCaptureDevice(msg) => write!(f, "No capture device: {}", msg),
+            AudioError::NoPlaybackDevice => write!(f, "No playback device available"),
+            AudioError::BuildStreamError(e) => write!(f, "Failed to build stream: {}", e),
+            AudioError::PlayStreamError(e) => write!(f, "Failed to play stream: {}", e),
+            AudioError::StreamError(e) => write!(f, "Stream error: {}", e),
+            AudioError::SampleFormatMismatch { capture, playback } => {
+                write!(f, "Sample format mismatch: capture={}, playback={}", capture, playback)
+            }
+            AudioError::DeviceDisconnected(name) => write!(f, "Audio device disconnected: {}", name),
+        }
+    }
+}
+
+impl std::error::Error for AudioError {}
+
+/// Audio Capture Stream (Story 10.2)
+pub struct AudioCaptureStream {
+    card_name: String,
+    input_device_name: Option<String>,
+    stream: Mutex<Option<cpal::Stream>>,
+    ring_buffer: Arc<RingBuffer>,
+    active: Mutex<bool>,
+    /// Configured sample rate for this capture stream.
+    config_sample_rate: u32,
+}
+
+impl AudioCaptureStream {
+    pub fn new(
+        card_name: String,
+        input_device_name: Option<String>,
+        sample_rate: u32,
+        channels: u16,
+        latency_ms: u32,
+    ) -> Self {
+        let samples_per_ms = (sample_rate as f64 * channels as f64) / 1000.0;
+        let capacity = (samples_per_ms * latency_ms as f64 * 2.0) as usize;
+
+        Self {
+            card_name,
+            input_device_name,
+            stream: Mutex::new(None),
+            ring_buffer: Arc::new(RingBuffer::new(capacity)),
+            active: Mutex::new(false),
+            config_sample_rate: sample_rate,
+        }
+    }
+
+    pub fn ring_buffer(&self) -> Arc<RingBuffer> {
+        self.ring_buffer.clone()
+    }
+
+    pub fn start(&mut self) -> Result<(), AudioError> {
+        if *self.active.lock().unwrap() {
+            return Ok(());
+        }
+
+        let host = cpal::default_host();
+        let device = self.select_input_device(&host)?;
+        let sample_rate = self.config_sample_rate;
+        let channels = self.detect_channels(&device)?;
+
+        let config = self.find_config(&device, sample_rate, channels)?;
+
+        let ring_buffer = self.ring_buffer.clone();
+        let card_name_1 = self.card_name.clone();
+        let card_name_2 = self.card_name.clone();
+
+        let stream = device
+            .build_input_stream(
+                &config.into(),
+                move |data: &[i16], _: &_| {
+                    let _written = ring_buffer.write(data);
+                    debug!(
+                        "[audio-capture {}] captured {} samples",
+                        card_name_1, data.len()
+                    );
+                },
+                move |err| {
+                    error!("[audio-capture {}] stream error: {}", card_name_2, err);
+                },
+                None,
+            )
+            .map_err(AudioError::BuildStreamError)?;
+
+        stream.play().map_err(AudioError::PlayStreamError)?;
+
+        let mut s = self.stream.lock().unwrap();
+        *s = Some(stream);
+        let mut a = self.active.lock().unwrap();
+        *a = true;
+
+        info!(
+            "[audio-capture {}] started: device={:?}, rate={}Hz, channels={}",
+            self.card_name, self.input_device_name, sample_rate, channels
+        );
+
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), AudioError> {
+        let mut a = self.active.lock().unwrap();
+        if !*a {
+            return Ok(());
+        }
+
+        let stream = self.stream.lock().unwrap().take();
+        if let Some(s) = stream {
+            s.pause().ok();
+            drop(s);
+        }
+
+        *a = false;
+        info!("[audio-capture {}] stopped", self.card_name);
+        Ok(())
+    }
+
+    pub fn is_active(&self) -> bool {
+        *self.active.lock().unwrap()
+    }
+
+    fn select_input_device(&self, host: &cpal::Host) -> Result<cpal::Device, AudioError> {
+        if let Some(ref device_name) = self.input_device_name {
+            if let Ok(device) = find_device_by_name(host, device_name) {
+                return Ok(device);
+            }
+            warn!(
+                "[audio-capture {}] specified device '{}' not found, using default",
+                self.card_name, device_name
+            );
+        }
+
+        host.default_input_device()
+            .ok_or(AudioError::NoCaptureDevice(
+                "No input device available".to_string(),
+            ))
+    }
+
+    fn detect_channels(&self, device: &cpal::Device) -> Result<u16, AudioError> {
+        let configs: Vec<_> = device
+            .supported_input_configs()
+            .map_err(|e| {
+                AudioError::NoCaptureDevice(format!("Failed to get supported configs: {}", e))
+            })?
+            .collect();
+
+        if let Some(c) = configs.iter().find(|c| c.channels() == 2) {
+            return Ok(c.channels());
+        }
+        configs
+            .first()
+            .map(|c| c.channels())
+            .ok_or(AudioError::NoCaptureDevice(
+                "No supported input configurations".to_string(),
+            ))
+    }
+
+    fn find_config(
+        &self,
+        device: &cpal::Device,
+        target_sr: u32,
+        target_ch: u16,
+    ) -> Result<cpal::SupportedStreamConfig, AudioError> {
+        let configs: Vec<_> = device
+            .supported_input_configs()
+            .map_err(|e| {
+                AudioError::NoCaptureDevice(format!("Failed to get input configs: {}", e))
+            })?
+            .collect();
+
+        for cr in &configs {
+            if cr.channels() == target_ch {
+                let min = cr.min_sample_rate();
+                let max = cr.max_sample_rate();
+                if min <= target_sr && target_sr <= max {
+                    return Ok(cr.with_sample_rate(target_sr));
+                }
+            }
+        }
+        for cr in &configs {
+            let min = cr.min_sample_rate();
+            let max = cr.max_sample_rate();
+            if min <= target_sr && target_sr <= max {
+                return Ok(cr.with_sample_rate(target_sr));
+            }
+        }
+
+        Err(AudioError::NoCaptureDevice(
+            "No compatible input config found".to_string(),
+        ))
+    }
+}
+
+/// Audio Playback Stream (Story 10.2)
+/// Uses a single shared ring buffer that can be swapped when the active capture device changes.
+pub struct AudioPlaybackStream {
+    stream: Mutex<Option<cpal::Stream>>,
+    active: Mutex<bool>,
+    /// Shared ring buffer — swapped via set_ring_buffer() when active device changes.
+    ring_buffer: Arc<Mutex<Arc<RingBuffer>>>,
+    output_device_name: Option<String>,
+}
+
+impl AudioPlaybackStream {
+    pub fn new(output_device_name: Option<String>) -> Self {
+        // Start with an empty ring buffer (outputs silence until first capture starts)
+        let empty_rb = Arc::new(RingBuffer::new(960)); // 10ms at 48kHz stereo
+        Self {
+            stream: Mutex::new(None),
+            active: Mutex::new(false),
+            ring_buffer: Arc::new(Mutex::new(empty_rb)),
+            output_device_name,
+        }
+    }
+
+    /// Swap the ring buffer to a new capture device's buffer.
+    /// Call this when the active audio source changes (e.g., feed switch).
+    pub fn set_ring_buffer(&self, ring_buffer: Arc<RingBuffer>) {
+        let mut rb = self.ring_buffer.lock().unwrap();
+        *rb = ring_buffer;
+    }
+
+    pub fn start(&mut self) -> Result<(), AudioError> {
+        if *self.active.lock().unwrap() {
+            return Ok(());
+        }
+
+        let host = cpal::default_host();
+        let device = self.select_output_device(&host)?;
+        let sample_rate: u32 = 48_000;
+        let channels: u16 = 2;
+
+        let config = self.find_output_config(&device, sample_rate, channels)?;
+
+        // Clone the shared ring buffer reference for the callback
+        let ring_buffer = Arc::clone(&self.ring_buffer);
+
+        let stream = device
+            .build_output_stream(
+                &config.into(),
+                move |output: &mut [i16], _: &_| {
+                    // Read from the current active ring buffer (allows swapping)
+                    let rb = ring_buffer.lock().unwrap();
+                    rb.read(output);
+                },
+                move |err| {
+                    error!("[audio-playback] stream error: {}", err);
+                },
+                None,
+            )
+            .map_err(AudioError::BuildStreamError)?;
+
+        stream.play().map_err(AudioError::PlayStreamError)?;
+
+        let mut s = self.stream.lock().unwrap();
+        *s = Some(stream);
+        let mut a = self.active.lock().unwrap();
+        *a = true;
+
+        info!("[audio-playback] started: device={:?}", self.output_device_name);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), AudioError> {
+        let mut a = self.active.lock().unwrap();
+        if !*a {
+            return Ok(());
+        }
+
+        let stream = self.stream.lock().unwrap().take();
+        if let Some(s) = stream {
+            s.pause().ok();
+            drop(s);
+        }
+
+        *a = false;
+        info!("[audio-playback] stopped");
+        Ok(())
+    }
+
+    pub fn is_active(&self) -> bool {
+        *self.active.lock().unwrap()
+    }
+
+    fn select_output_device(&self, host: &cpal::Host) -> Result<cpal::Device, AudioError> {
+        if let Some(ref device_name) = self.output_device_name {
+            if let Ok(device) = find_output_device_by_name(host, device_name) {
+                return Ok(device);
+            }
+            warn!(
+                "[audio-playback] specified device '{}' not found, using default",
+                device_name
+            );
+        }
+
+        host.default_output_device()
+            .ok_or(AudioError::NoPlaybackDevice)
+    }
+
+    fn find_output_config(
+        &self,
+        device: &cpal::Device,
+        target_sr: u32,
+        target_ch: u16,
+    ) -> Result<cpal::SupportedStreamConfig, AudioError> {
+        let configs: Vec<_> = device
+            .supported_output_configs()
+            .map_err(|_| AudioError::NoPlaybackDevice)?
+            .collect();
+
+        for cr in &configs {
+            if cr.channels() == target_ch {
+                let min = cr.min_sample_rate();
+                let max = cr.max_sample_rate();
+                if min <= target_sr && target_sr <= max {
+                    return Ok(cr.with_sample_rate(target_sr));
+                }
+            }
+        }
+        for cr in &configs {
+            let min = cr.min_sample_rate();
+            let max = cr.max_sample_rate();
+            if min <= target_sr && target_sr <= max {
+                return Ok(cr.with_sample_rate(target_sr));
+            }
+        }
+
+        Err(AudioError::NoPlaybackDevice)
+    }
+}
+
+/// Audio Pipeline Manager (Story 10.2)
+/// Manages per-device audio captures with single-active-device switching.
+/// Only the audio from the active device flows to playback.
+pub struct AudioPipeline {
+    config: AudioConfig,
+    captures: std::collections::HashMap<String, AudioCaptureStream>,
+    playback: Option<AudioPlaybackStream>,
+    /// Name of the currently active capture device (None = no audio).
+    active_device: Option<String>,
+}
+
+impl AudioPipeline {
+    pub fn new(config: AudioConfig) -> Self {
+        Self {
+            config,
+            captures: std::collections::HashMap::new(),
+            playback: None,
+            active_device: None,
+        }
+    }
+
+    pub fn add_capture(
+        &mut self,
+        device_name: &str,
+        audio_input_device: Option<String>,
+    ) -> Result<(), AudioError> {
+        let device_audio = self.config.per_device.get(device_name);
+        let enabled = device_audio
+            .and_then(|d| d.audio_enabled)
+            .unwrap_or(self.config.enabled);
+
+        if !enabled {
+            debug!("[audio-pipeline] audio disabled for device '{}'", device_name);
+            return Ok(());
+        }
+
+        let sample_rate = device_audio
+            .and_then(|d| d.sample_rate)
+            .unwrap_or(self.config.sample_rate);
+
+        let capture = AudioCaptureStream::new(
+            device_name.to_string(),
+            audio_input_device.or_else(|| {
+                device_audio.and_then(|d| d.audio_input_device.clone())
+            }),
+            sample_rate,
+            self.config.channels,
+            self.config.capture_latency_ms,
+        );
+
+        self.captures.insert(device_name.to_string(), capture);
+        Ok(())
+    }
+
+    pub fn start(&mut self) -> Result<(), AudioError> {
+        if !self.config.enabled {
+            info!("[audio-pipeline] audio globally disabled");
+            return Ok(());
+        }
+
+        let mut playback = AudioPlaybackStream::new(self.config.output_device.clone());
+        playback.start()?;
+        self.playback = Some(playback);
+
+        // Start all capture streams upfront so feed switching is instant
+        // (no stop/start gap between captures).
+        for (name, capture) in self.captures.iter_mut() {
+            if let Err(e) = capture.start() {
+                warn!("[audio-pipeline] failed to start capture '{}': {}", name, e);
+            }
+        }
+
+        // Start playback with silence until the first feed switch.
+        let mut playback = AudioPlaybackStream::new(self.config.output_device.clone());
+        playback.start()?;
+        self.playback = Some(playback);
+
+        info!(
+            "[audio-pipeline] started, {} capture streams active",
+            self.captures.len()
+        );
+        Ok(())
+    }
+
+    /// Switch the active audio source to the specified device.
+    /// Only swaps the ring buffer — no stop/start gap. All captures stay running.
+    pub fn set_active_device(&mut self, device_name: &str) -> Result<(), AudioError> {
+        // If already active, do nothing
+        if self.active_device.as_deref() == Some(device_name) {
+            return Ok(());
+        }
+
+        // Swap the ring buffer so playback reads from this device (zero-gap switch).
+        if let Some(active_capture) = self.captures.get(device_name) {
+            if let Some(ref mut playback) = self.playback {
+                playback.set_ring_buffer(active_capture.ring_buffer());
+            }
+
+            info!("[audio-pipeline] switched active audio to '{}'", device_name);
+            self.active_device = Some(device_name.to_string());
+        } else {
+            warn!("[audio-pipeline] unknown device '{}' for audio switch", device_name);
+        }
+
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        for capture in self.captures.values_mut() {
+            let _ = capture.stop();
+        }
+
+        if let Some(ref mut playback) = self.playback {
+            let _ = playback.stop();
+        }
+
+        info!("[audio-pipeline] stopped");
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.playback.as_ref().map(|p| p.is_active()).unwrap_or(false)
+            || self.active_device.is_some()
+    }
+
+    pub fn capture_count(&self) -> usize {
+        self.captures.len()
+    }
+
+    /// Get the name of the currently active audio device.
+    pub fn active_device_name(&self) -> Option<&str> {
+        self.active_device.as_deref()
+    }
+
+    pub fn update_config(&mut self, new_config: AudioConfig) {
+        let was_enabled = self.config.enabled;
+        self.config = new_config;
+
+        if !self.config.enabled && was_enabled {
+            self.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_new_is_empty() {
+        let rb = RingBuffer::new(1024);
+        assert_eq!(rb.available(), 0);
+        assert_eq!(rb.free_space(), 1024);
+    }
+
+    #[test]
+    fn ring_buffer_write_and_read() {
+        let rb = RingBuffer::new(1024);
+        let samples: Vec<i16> = (0..512).map(|i| i as i16).collect();
+        let written = rb.write(&samples);
+        assert_eq!(written, 512);
+        assert_eq!(rb.available(), 512);
+
+        let mut output = vec![0i16; 512];
+        let read = rb.read(&mut output);
+        assert_eq!(read, 512);
+        assert_eq!(output, samples);
+    }
+
+    #[test]
+    fn ring_buffer_read_empty_produces_silence() {
+        let rb = RingBuffer::new(1024);
+        let mut output = vec![-1i16; 100];
+        let read = rb.read(&mut output);
+        assert_eq!(read, 100);
+        assert!(output.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn ring_buffer_fills_and_wraps() {
+        let rb = RingBuffer::new(256);
+        let samples: Vec<i16> = (0..512).map(|i| i as i16).collect();
+        let written = rb.write(&samples);
+        assert!(written <= 512);
+        assert_eq!(rb.available(), 256);
+
+        let mut output = vec![0i16; 256];
+        rb.read(&mut output);
+        assert_eq!(output.len(), 256);
+        assert_eq!(output[0], 256);
+    }
+
+    #[test]
+    fn ring_buffer_partial_read() {
+        let rb = RingBuffer::new(1024);
+        let samples: Vec<i16> = (0..256).map(|i| i as i16).collect();
+        rb.write(&samples);
+
+        let mut output = vec![0i16; 128];
+        let read = rb.read(&mut output);
+        assert_eq!(read, 128);
+        assert_eq!(rb.available(), 128);
+
+        let mut output2 = vec![0i16; 128];
+        let read2 = rb.read(&mut output2);
+        assert_eq!(read2, 128);
+        assert_eq!(rb.available(), 0);
+    }
+
+    #[test]
+    fn ring_buffer_multiple_writes_and_reads() {
+        let rb = RingBuffer::new(512);
+
+        let batch1: Vec<i16> = (0..100).map(|i| i as i16).collect();
+        rb.write(&batch1);
+
+        let batch2: Vec<i16> = (100..200).map(|i| i as i16).collect();
+        rb.write(&batch2);
+
+        let mut output = vec![0i16; 200];
+        let read = rb.read(&mut output);
+        assert_eq!(read, 200);
+        assert_eq!(&output[0..100], &batch1[..]);
+        assert_eq!(&output[100..200], &batch2[..]);
+    }
+
+    #[test]
+    fn audio_config_default_is_valid() {
+        let config = AudioConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.sample_rate, 48_000);
+        assert_eq!(config.channels, 2);
+        assert_eq!(config.capture_latency_ms, 20);
+    }
+
+    #[test]
+    fn audio_config_serde_roundtrip() {
+        let config = AudioConfig {
+            enabled: false,
+            sample_rate: 44_100,
+            channels: 1,
+            capture_latency_ms: 5,
+            output_device: Some("hw:0,0".to_string()),
+            per_device: std::collections::HashMap::new(),
+        };
+
+        let yaml = serde_yaml::to_string(&config).expect("serialize AudioConfig");
+        let deserialized: AudioConfig =
+            serde_yaml::from_str(&yaml).expect("deserialize AudioConfig");
+
+        assert!(!deserialized.enabled);
+        assert_eq!(deserialized.sample_rate, 44_100);
+        assert_eq!(deserialized.channels, 1);
+        assert_eq!(deserialized.capture_latency_ms, 5);
+        assert_eq!(deserialized.output_device, Some("hw:0,0".to_string()));
+    }
+
+    #[test]
+    fn audio_config_yaml_parse_partial() {
+        let yaml = r#"
+enabled: true
+sample_rate: 48000
+"#;
+
+        let config: AudioConfig =
+            serde_yaml::from_str(yaml).expect("parse AudioConfig from partial yaml");
+
+        assert!(config.enabled);
+        assert_eq!(config.sample_rate, 48_000);
+        assert_eq!(config.channels, 2);
+        assert_eq!(config.capture_latency_ms, 20);
+    }
+
+    #[test]
+    fn audio_config_per_device_override() {
+        let yaml = r#"
+enabled: true
+per_device:
+  "Elgato HD60 X":
+    audio_enabled: false
+  "MacroSilicon Camera 1":
+    audio_enabled: true
+    sample_rate: 44100
+"#;
+
+        let config: AudioConfig =
+            serde_yaml::from_str(yaml).expect("parse AudioConfig with per-device overrides");
+
+        assert!(config.enabled);
+        assert_eq!(config.per_device.len(), 2);
+
+        let elgato = config.per_device.get("Elgato HD60 X").unwrap();
+        assert!(!elgato.is_enabled());
+
+        let macrosilicon = config.per_device.get("MacroSilicon Camera 1").unwrap();
+        assert!(macrosilicon.is_enabled());
+        assert_eq!(macrosilicon.sample_rate, Some(44_100));
+    }
+
+    #[test]
+    fn device_audio_config_defaults() {
+        let config = DeviceAudioConfig::default();
+        assert!(config.is_enabled());
+    }
+
+    #[test]
+    fn device_audio_config_explicit_disable() {
+        let yaml = r#"
+audio_enabled: false
+"#;
+        let config: DeviceAudioConfig =
+            serde_yaml::from_str(yaml).expect("parse DeviceAudioConfig");
+        assert!(!config.is_enabled());
+    }
+
+    #[test]
+    fn audio_pipeline_new_with_disabled_config() {
+        let config = AudioConfig {
+            enabled: false,
+            ..AudioConfig::default()
+        };
+        let pipeline = AudioPipeline::new(config);
+        assert!(!pipeline.is_active());
+        assert_eq!(pipeline.capture_count(), 0);
+    }
+
+    #[test]
+    fn audio_pipeline_add_capture_without_start() {
+        let config = AudioConfig::default();
+        let mut pipeline = AudioPipeline::new(config);
+
+        let result = pipeline.add_capture("Test Device", None);
+        assert!(result.is_ok());
+        assert_eq!(pipeline.capture_count(), 1);
+        assert!(!pipeline.is_active());
+    }
+
+    #[test]
+    fn audio_pipeline_add_capture_disabled_device() {
+        let mut config = AudioConfig::default();
+        config.per_device.insert(
+            "Disabled Device".to_string(),
+            DeviceAudioConfig {
+                audio_enabled: Some(false),
+                ..DeviceAudioConfig::default()
+            },
+        );
+
+        let mut pipeline = AudioPipeline::new(config);
+        let result = pipeline.add_capture("Disabled Device", None);
+        assert!(result.is_ok());
+        assert_eq!(pipeline.capture_count(), 0);
+    }
+}

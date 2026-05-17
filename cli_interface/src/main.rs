@@ -128,6 +128,7 @@ fn spawn_capture_thread(
     _drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     feed_switch_rx: crossbeam::channel::Receiver<usize>,
+    #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
@@ -143,6 +144,18 @@ fn spawn_capture_thread(
         };
 
         info!("Capture thread initialized for feed {}", current_feed);
+
+        // Start audio for the initial feed
+        #[cfg(feature = "audio")]
+        if let Some(device_name) = app_config.devices.get(current_feed).map(|d| d.name.as_str()) {
+            if let Ok(mut audio) = audio_pipeline.lock() {
+                if let Err(e) = audio.set_active_device(device_name) {
+                    warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
+                } else {
+                    info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
+                }
+            }
+        }
 
         let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
         let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
@@ -161,6 +174,18 @@ fn spawn_capture_thread(
                             capture = new_capture;
                             current_feed = new_feed;
                             info!("Capture reinitialized for feed {}", current_feed);
+
+                            // Switch audio to match the new video feed
+                            #[cfg(feature = "audio")]
+                            if let Some(device_name) = app_config.devices.get(new_feed).map(|d| d.name.as_str()) {
+                                if let Ok(mut audio) = audio_pipeline.lock() {
+                                    if let Err(e) = audio.set_active_device(device_name) {
+                                        warn!("Failed to switch audio to '{}': {}", device_name, e);
+                                    } else {
+                                        debug!("Audio switched to '{}' (feed {})", device_name, new_feed);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             error!("Failed to switch to feed {}: {}", new_feed, e);
@@ -386,6 +411,111 @@ fn main() {
         }
     }
 
+    // Audio pipeline — created behind cfg(feature = "audio"), kept alive for the app duration.
+    #[cfg(feature = "audio")]
+    let mut audio_pipeline: Option<Arc<Mutex<core_pipeline::audio::AudioPipeline>>> = None;
+
+    #[cfg(feature = "audio")]
+    {
+        // Build per-device audio config and pre-register capture streams.
+        // The pipeline will start the first enabled device automatically,
+        // and switch audio when video feeds change via set_active_device().
+        let mut audio_config = core_pipeline::audio::AudioConfig {
+            enabled: config.audio.enabled,
+            sample_rate: config.audio.sample_rate,
+            channels: config.audio.channels,
+            capture_latency_ms: config.audio.capture_latency_ms,
+            output_device: config.audio.output_device.clone(),
+            per_device: std::collections::HashMap::new(),
+        };
+
+        for device in &config.devices {
+            let is_audio_enabled = device.is_audio_enabled();
+
+            if !is_audio_enabled {
+                debug!(
+                    "Audio disabled for device '{}' (config: audio_enabled=false)",
+                    device.name
+                );
+                continue;
+            }
+
+            // Resolve audio_input_device: explicit config > auto-detect > None
+            let input_dev = match device.audio_input_device.clone() {
+                Some(dev) => Some(dev),
+                None => {
+                    if let Some(mapping) = registry.resolve(&device.name) {
+                        let detect_path = mapping.video_node.as_deref()
+                            .or_else(|| Some(mapping.by_id_path.as_str()));
+
+                        if let Some(path) = detect_path {
+                            match core_pipeline::audio::auto_detect_alsa_device(path) {
+                                Some(alsa_dev) => {
+                                    info!(
+                                        "Auto-detected ALSA device for '{}': {} (via {})",
+                                        device.name, alsa_dev, path
+                                    );
+                                    Some(alsa_dev)
+                                }
+                                None => {
+                                    debug!(
+                                        "Could not auto-detect ALSA device for '{}' (path: {})",
+                                        device.name, path
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            audio_config.per_device.insert(
+                device.name.clone(),
+                core_pipeline::audio::DeviceAudioConfig {
+                    audio_enabled: Some(is_audio_enabled),
+                    audio_input_device: input_dev,
+                    sample_rate: None,
+                },
+            );
+        }
+
+        let mut pipeline = core_pipeline::audio::AudioPipeline::new(audio_config);
+
+        // Register capture streams for all enabled devices (they start lazily)
+        for device in &config.devices {
+            let per_device_audio = config.audio.per_device.get(&device.name);
+            let is_audio_enabled = per_device_audio
+                .and_then(|d| d.audio_enabled)
+                .unwrap_or(config.audio.enabled);
+
+            if !is_audio_enabled {
+                continue;
+            }
+
+            if let Err(e) = pipeline.add_capture(&device.name, None) {
+                warn!("Failed to register audio capture for '{}': {}", device.name, e);
+            }
+        }
+
+        // Start the pipeline (starts first enabled device + playback stream)
+        if let Err(e) = pipeline.start() {
+            warn!("Audio pipeline failed to start: {}", e);
+        } else if pipeline.capture_count() > 0 {
+            info!(
+                "Audio pipeline started: {} streams registered, active: {:?}",
+                pipeline.capture_count(),
+                pipeline.active_device_name()
+            );
+        }
+
+        audio_pipeline = Some(Arc::new(Mutex::new(pipeline)));
+    }
+
     // Create window manager
     let window_config = to_windowing_config(&config.window);
     // Get per-device settings from the first (active) device.
@@ -435,6 +565,13 @@ fn main() {
     };
     let device_count = config.devices.len();
     let mut wm = WindowManager::new(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count);
+
+    // Wire all device names to WindowManager for OSD display.
+    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
+    wm.set_device_names(device_names.clone());
+    if let Some(first_name) = device_names.first() {
+        info!("Initial device: '{}'", first_name);
+    }
 
     info!(
         "WindowManager created — {}x{}@({}, {}) decor={} on {}",
@@ -495,7 +632,10 @@ fn main() {
         drop_counter.clone(),
         redraw_proxy_holder,
         feed_switch_rx,
+        #[cfg(feature = "audio")]
+        audio_pipeline.as_ref().expect("audio pipeline should be initialized").clone(),
     );
+
     info!(
         "Capture thread spawned (target FPS: {}, channel capacity: 1)",
         config.pipeline.fps

@@ -1,3 +1,6 @@
+# IDE
+.idea/
+
 _bmad_venv/
 **/__pycache__/
 *.pyc

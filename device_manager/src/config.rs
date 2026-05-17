@@ -222,6 +222,15 @@ pub struct ConfigDevice {
     /// Valid range: [1, 120].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_fps: Option<u32>,
+    /// Enable audio capture for this device.
+    /// Audio is captured from the card's ALSA audio interface and
+    /// played back through the system default output device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_enabled: Option<bool>,
+    /// ALSA device name for audio capture from this card (e.g., "hw:3,0").
+    /// Auto-detected if omitted — matches the video device's ALSA sibling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_device: Option<String>,
 }
 
 impl ConfigDevice {
@@ -241,6 +250,8 @@ impl ConfigDevice {
                 height: 1080,
             }),
             target_fps: Some(60),
+            audio_enabled: None,
+            audio_input_device: None,
         }
     }
 
@@ -260,6 +271,17 @@ impl ConfigDevice {
     /// Get the preferred format for negotiation.
     pub fn preferred_format(&self) -> CaptureFormat {
         self.preferred_format.unwrap_or(CaptureFormat::NV12)
+    }
+
+    /// Whether audio capture is enabled for this device.
+    /// Defaults to true if not specified (audio enabled by default).
+    pub fn is_audio_enabled(&self) -> bool {
+        self.audio_enabled.unwrap_or(true)
+    }
+
+    /// Get the ALSA device name for audio capture from this card.
+    pub fn audio_input_device(&self) -> Option<&str> {
+        self.audio_input_device.as_deref()
     }
 }
 
@@ -397,6 +419,103 @@ pub struct State {
     pub active_feed: Option<usize>,
 }
 
+/// Audio configuration — re-exported from core_pipeline crate.
+///
+/// We define a local copy here for YAML deserialization purposes
+/// to avoid circular dependencies. The core_pipeline crate's AudioConfig
+/// is used at runtime when the `audio` feature is enabled.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioConfig {
+    /// Enable or disable all audio capture and playback.
+    #[serde(default = "default_audio_enabled")]
+    pub enabled: bool,
+
+    /// Target sample rate in Hz. Most capture cards output 48kHz.
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+
+    /// Number of audio channels (1 = mono, 2 = stereo).
+    #[serde(default = "default_channels")]
+    pub channels: u16,
+
+    /// Target capture latency in milliseconds.
+    #[serde(default = "default_capture_latency_ms")]
+    pub capture_latency_ms: u32,
+
+    /// ALSA device name for playback output. `None` = system default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_device: Option<String>,
+
+    /// Per-device audio settings, keyed by device name.
+    #[serde(default)]
+    pub per_device: std::collections::HashMap<String, DeviceAudioSettings>,
+}
+
+fn default_audio_enabled() -> bool {
+    true
+}
+fn default_sample_rate() -> u32 {
+    48_000
+}
+fn default_channels() -> u16 {
+    2
+}
+fn default_capture_latency_ms() -> u32 {
+    10
+}
+
+impl AudioConfig {
+    /// Validate the audio configuration values are within acceptable bounds.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        if !(2..=100).contains(&self.capture_latency_ms) {
+            errors.push(format!(
+                "capture_latency_ms must be in [2, 100], got {}",
+                self.capture_latency_ms
+            ));
+        }
+
+        if self.sample_rate < 8_000 || self.sample_rate > 192_000 {
+            errors.push(format!(
+                "sample_rate must be in [8000, 192000], got {}",
+                self.sample_rate
+            ));
+        }
+
+        if self.channels < 1 || self.channels > 8 {
+            errors.push(format!(
+                "channels must be in [1, 8], got {}",
+                self.channels
+            ));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Per-device audio settings in the unified config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceAudioSettings {
+    /// Enable audio capture for this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_enabled: Option<bool>,
+
+    /// ALSA device name for audio capture (e.g., "hw:3,0").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_device: Option<String>,
+
+    /// Override sample rate for this device (Hz).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+}
+
 /// Unified application configuration that aggregates all config sections.
 ///
 /// This is the root config type loaded from `~/.config/project-x/config.yaml`.
@@ -425,6 +544,10 @@ pub struct AppConfig {
     /// Video pipeline parameters.
     #[serde(default)]
     pub pipeline: PipelineConfig,
+
+    /// Audio capture and playback configuration (Story 10.2).
+    #[serde(default)]
+    pub audio: AudioConfig,
 
     /// Device monitor polling settings.
     #[serde(default)]
@@ -807,6 +930,11 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     // Validate pipeline config bounds
     if let Err(errors) = config.pipeline.validate() {
         return Err(ConfigError::ValidationError(errors));
+    }
+
+    // Validate audio config bounds (non-fatal — audio is optional)
+    if let Err(errors) = config.audio.validate() {
+        log::warn!("Audio config validation warnings: {}", errors.join(", "));
     }
 
     // Optional: warn if device paths don't exist

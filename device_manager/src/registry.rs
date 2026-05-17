@@ -50,6 +50,8 @@ impl DeviceRegistry {
                     preferred_format: None,
                     target_resolution: None,
                     target_fps: None,
+                    audio_enabled: None,
+                    audio_input_device: None,
                 })
                 .collect(),
         };

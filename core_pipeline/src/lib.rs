@@ -27,6 +27,9 @@ pub mod telemetry;
 #[cfg(feature = "telemetry")]
 pub mod benchmark;
 
+#[cfg(feature = "audio")]
+pub mod audio;
+
 pub use config::PipelineConfig;
 
 use buffer_pool::FramePool;

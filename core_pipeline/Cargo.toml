@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = []
+default = ["audio"]
+audio = ["dep:cpal"]
 telemetry = []
 
 [dependencies]
@@ -16,6 +17,7 @@ serde_json = "1.0"
 chrono = { version = "0.4.31", default-features = false, features = ["clock", "serde"] }
 libc = "0.2"
 log = "0.4"
+cpal = { version = "0.17", optional = true }
 
 [dev-dependencies]
 serde_yaml = "0.9"

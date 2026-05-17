@@ -20,7 +20,7 @@ clean:
 	rm -rf target/ *.AppImage
 
 clean-appimage:
-	rm -rf _appimage/ AppDir/ project-x-*-x86_64.AppImage
+	rm -rf target/ _appimage/ AppDir/ project-x-*-x86_64.AppImage
 
 appimage:
 	bash scripts/build-appimage.sh

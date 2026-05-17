@@ -94,6 +94,10 @@ pub struct WindowManager {
     cursor_hide_timeout_ms: u64,
     /// Last known mouse position (for egui event forwarding).
     last_mouse_pos: Option<(f32, f32)>,
+    /// Current device/capture card name (shown in OSD info bar).
+    device_name: String,
+    /// All configured device names indexed by feed number.
+    device_names: Vec<String>,
 }
 
 impl WindowManager {
@@ -123,6 +127,8 @@ impl WindowManager {
             last_edge_time: None,
             cursor_hide_timeout_ms: 500,
             last_mouse_pos: None,
+            device_name: String::new(),
+            device_names: Vec::new(),
         }
     }
 
@@ -134,6 +140,34 @@ impl WindowManager {
     pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<WindowCommand>) {
         self.event_loop_proxy = Some(proxy);
     }
+
+    /// Set all configured device names (indexed by feed number).
+    pub fn set_device_names(&mut self, names: Vec<String>) {
+        self.device_names = names;
+        // Update current device name if it matches an index
+        if self.active_feed < self.device_names.len() {
+            let name = &self.device_names[self.active_feed];
+            if self.device_name != *name {
+                debug!("Device name updated: '{}'", name);
+                self.device_name = name.clone();
+                if let Some(ref mut overlay) = self.overlay {
+                    overlay.show_osd();
+                }
+            }
+        }
+    }
+
+    /// Set the current device/capture card name for OSD display.
+    pub fn set_device_name(&mut self, name: &str) {
+        if self.device_name != name {
+            debug!("Device name updated: '{}'", name);
+            self.device_name = name.to_string();
+            if let Some(ref mut overlay) = self.overlay {
+                overlay.show_osd(); // briefly show OSD so user sees the new device
+            }
+        }
+    }
+
     pub fn config(&self) -> &WindowConfig { &self.config }
     pub fn device_status(&self) -> DeviceStatus { self.device_status }
 
@@ -162,6 +196,14 @@ impl WindowManager {
             let now = Instant::now();
             debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
             self.active_feed = device_index;
+            // Update device name for OSD if we have names configured
+            if device_index < self.device_names.len() {
+                let new_name = &self.device_names[device_index];
+                if self.device_name != *new_name {
+                    debug!("Device name changed on feed switch: '{}'", new_name);
+                    self.device_name = new_name.clone();
+                }
+            }
             self.latency_tracker.record_transition(now);
             // Flash feed ID in overlay (display as 1-based number)
             if let Some(ref mut overlay) = self.overlay {
@@ -233,7 +275,7 @@ impl WindowManager {
         debug!("Storing frame: {}x{} (Y={} bytes, UV={} bytes)", frame.width, frame.height, frame.y_plane.len(), frame.uv_plane.len());
         let is_yuyv = !frame.uv_plane.is_empty();
         if let Some(ref mut overlay) = self.overlay {
-            overlay.update_osd_info("", frame.width, frame.height, is_yuyv);
+            overlay.update_osd_info(&self.device_name, frame.width, frame.height, is_yuyv);
         }
         self.last_frame = Some((frame.width, frame.height, frame.y_plane, frame.uv_plane));
     }
@@ -311,6 +353,9 @@ struct OverlayRenderer {
     device: wgpu::Device,
     /// Queue (for writing buffer data)
     queue: wgpu::Queue,
+    /// Surface format — pipeline must match actual swap chain texture format.
+    /// Can change after a compositor switch / display reconfiguration.
+    surface_format: wgpu::TextureFormat,
 }
 
 impl OverlayRenderer {
@@ -440,14 +485,92 @@ impl OverlayRenderer {
             bind_group_layout,
             device,
             queue,
+            surface_format,
         }
+    }
+
+    /// Ensure the overlay pipeline matches the actual swap chain texture format.
+    /// Recreates the pipeline if the format changed (e.g., after compositor switch).
+    fn ensure_pipeline(&mut self, view_format: wgpu::TextureFormat) {
+        if self.surface_format == view_format {
+            return;
+        }
+        debug!("Overlay pipeline format mismatch: expected {:?}, got {:?} — recreating", self.surface_format, view_format);
+        self.surface_format = view_format;
+
+        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("overlay-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overlay-ppl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        self.pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 2 * std::mem::size_of::<f32>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: view_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
     }
 
     /// Draw a colored rectangle at the given screen position with size.
     /// pos/size are in pixels. Takes ownership of encoder and returns it.
-    fn draw_rect(&self, mut encoder: wgpu::CommandEncoder,
+    fn draw_rect(&mut self, mut encoder: wgpu::CommandEncoder,
+                 surface_format: wgpu::TextureFormat,
                  view: &wgpu::TextureView,
                  pos: (f32, f32), size: (f32, f32), color: [f32; 4], screen_size: (f32, f32)) -> wgpu::CommandEncoder {
+        // Ensure overlay pipeline matches actual swap chain texture format.
+        // This handles compositor switches / display reconfigurations.
+        self.ensure_pipeline(surface_format);
+
         let x = pos.0 / screen_size.0;
         let y = pos.1 / screen_size.1;
         let w = size.0 / screen_size.0;
@@ -597,6 +720,7 @@ impl WindowAppHandler {
             height,
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -608,9 +732,8 @@ impl WindowAppHandler {
         );
 
         // Create simple wgpu overlay renderer (draws colored rects on top of video).
-        // Use Rgba8UnormSrgb — this matches the actual swapchain texture format
-        // regardless of what surface format we requested. Using a mismatched format
-        // causes WGPU validation errors (Rgb10a2Unorm vs Rgba8UnormSrgb).
+        // Use a fallback format — the pipeline will be recreated at render time
+        // if the actual swap chain texture format differs (handles compositor switches).
         let overlay_format = wgpu::TextureFormat::Rgba8UnormSrgb;
         self.overlay_renderer = Some(OverlayRenderer::new(&renderer.device, &renderer.queue, overlay_format));
 
@@ -663,11 +786,29 @@ impl WindowAppHandler {
             // Otherwise just present the existing surface to maintain vsync.
             if self.frame_dirty {
                 // Phase 2: Process egui keyboard events + render overlay with our wgpu renderer.
-                let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
+                // Forward mouse position from winit → egui so interactive elements can respond.
+                let mut raw_input = egui::RawInput::default();
+                if let Some((mx, my)) = self.wm.last_mouse_pos {
+                    raw_input.events.push(egui::Event::MouseMoved(egui::vec2(mx, my)));
+                }
+                let full_output = self.egui_ctx.run(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         overlay.render(ctx);
                     }
                 });
+
+                // Render edge zone indicators (cyan lines along active edges).
+                // Done separately from overlay.render() to avoid borrow conflicts
+                // with the wgpu render pass encoder.
+                if !self.wm.input_manager.active_edges().is_empty() {
+                    let viewport = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(size.width as f32, size.height as f32),
+                    );
+                    if let Some(ref overlay) = self.wm.overlay {
+                        overlay.render_active_edges(&self.egui_ctx, viewport, self.wm.input_manager.active_edges());
+                    }
+                }
 
                 // Tessellate egui shapes and render with our own wgpu pipeline.
                 // (egui-wgpu uses an incompatible Rgb10a2Unorm pipeline — we use the actual surface format.)
@@ -748,6 +889,7 @@ impl WindowAppHandler {
                             let bar_h = 48.0;
                             encoder = overlay.draw_rect(
                                 encoder,
+                                surface_texture.texture.format(),
                                 &output_view,
                                 (sw - bar_w, 4.0),
                                 (bar_w, bar_h),
@@ -764,6 +906,7 @@ impl WindowAppHandler {
                             };
                             encoder = overlay.draw_rect(
                                 encoder,
+                                surface_texture.texture.format(),
                                 &output_view,
                                 (sw - bar_w + 8.0, 8.0),
                                 (12.0, 12.0),
@@ -994,7 +1137,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::Destroyed => { event_loop.exit(); }
-            // Forward mouse events for edge detection and cursor visibility.
+            // Forward mouse events for edge detection, cursor visibility, and egui.
             WindowEvent::CursorMoved { device_id: _, position } => {
                 let window_size = if let Some(ref window) = self.wm.window {
                     let s = window.inner_size();
@@ -1015,6 +1158,49 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
                 // Store for egui forwarding
                 self.wm.last_mouse_pos = Some((position.x as f32, position.y as f32));
+            }
+            WindowEvent::MouseInput { device_id: _, state, button, .. } => {
+                let pos = self.wm.last_mouse_pos.unwrap_or((0.0, 0.0));
+                let button_map = match button {
+                    winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
+                    winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
+                    winit::event::MouseButton::Middle => Some(egui::PointerButton::Middle),
+                    _ => None,
+                };
+                if let Some(egui_button) = button_map {
+                    let pressed = matches!(state, winit::event::ElementState::Pressed);
+                    self.egui_ctx.input_mut(|input| {
+                        input.events.push(egui::Event::PointerButton {
+                            pos: egui::pos2(pos.0, pos.1),
+                            button: egui_button,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        });
+                    });
+                }
+            }
+            WindowEvent::MouseWheel { device_id: _, delta, .. } => {
+                let mut x = 0.0;
+                let mut y = 0.0;
+                match delta {
+                    winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
+                        // Approximate line scroll as ~40px per line
+                        x = dx * 40.0;
+                        y = dy * 40.0;
+                    }
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                        x = pos.x as f32;
+                        y = pos.y as f32;
+                    }
+                }
+                self.egui_ctx.input_mut(|input| {
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(x, y),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                });
             }
             _ => {}
         }

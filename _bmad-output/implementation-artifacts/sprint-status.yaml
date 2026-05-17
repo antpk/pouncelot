@@ -1,5 +1,5 @@
 # generated: 2026-05-04
-# last_updated: 2026-05-13T16:30:00Z
+# last_updated: 2026-05-14T00:00:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -35,7 +35,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-04
-last_updated: 2026-05-13T16:30:00Z
+last_updated: 2026-05-14T00:00:00Z
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -114,6 +114,6 @@ development_status:
   # Epic 10: Quality & UX Improvements
   epic-10: in-progress
   10-0-mjpeg-source-quality-investigation: done
-  10-1-ui-overlay-mouse-interaction-and-edge-detection: review
-  10-2-audio-capture-and-low-latency-playback: ready-for-dev
+  10-1-ui-overlay-mouse-interaction-and-edge-detection: done
+  10-2-audio-capture-and-low-latency-playback: review
   epic-10-retrospective: optional
