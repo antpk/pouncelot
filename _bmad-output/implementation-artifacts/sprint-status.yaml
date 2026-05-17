@@ -1,5 +1,5 @@
 # generated: 2026-05-04
-# last_updated: 2026-05-12T10:00:00Z
+# last_updated: 2026-05-13T14:00:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -35,9 +35,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-04
-last_updated: 2026-05-12T10:00:00Z
-# Story 7.1 AppImage built successfully (59MB ELF). AC-4/AC-7 deferred pending FUSE availability. Review fixes applied: shipped tools in tools/, removed GTK deps, arch detection, error handling.
-# Story 9.3 MJPEG decode fallback implemented — MjpegDecoder struct using ffmpeg-next API, auto-detects resolution from JPEG headers, outputs YUV420P.
+last_updated: 2026-05-13T15:00:00Z
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -78,35 +76,44 @@ development_status:
   epic-5-retrospective: optional
 
   # Epic 6: End-to-End Application Integration
-  epic-6: in-progress
+  epic-6: done
   6-0-spike-wgpu-frame-rendering: done
   6-1-application-entry-point-configuration: done
-  6-2-gpu-accelerated-frame-pipeline: done ✅ Code review passed — all findings resolved
-  6-3-visual-feedback-integration: done ✅ egui overlay wired — all ACs satisfied
-  6-4-input-handling-graceful-shutdown: done ✅ Code review passed — all findings accepted as trade-offs
+  6-2-gpu-accelerated-frame-pipeline: done
+  6-3-visual-feedback-integration: done
+  6-4-input-handling-graceful-shutdown: done
   epic-6-retrospective: optional
 
   # Epic 7: Distributable Build Pipeline
-  epic-7: in-progress
+  epic-7: done
   7-1-appimage-build-target: done
-  7-2-release-ci: review
+  7-2-release-ci: done
   epic-7-retrospective: optional
 
   # Epic 8: Performance Optimization
-  epic-8: in-progress
-  8-0-performance-audit-baseline: done ✅ Baseline captured: 58.5 FPS, p50=3.42ms, p95=4.36ms, zero backpressure, zero redraw spikes
+  epic-8: done
+  8-0-performance-audit-baseline: done
   8-1-cache-swscale-context: done
   8-2-direct-rgba-output-via-swscale: done
   8-3-reuse-ffmpeg-video-frames: done
   8-4-remove-hot-path-io: done
-  8-5-pre-alloc-rgb-to-rgba-buffer: backlog
+  8-5-pre-alloc-rgb-to-rgba-buffer: done
   8-6-cache-wgpu-bind-groups: done
   8-7-pool-yuyv-split-buffers: done
   8-8-audit-orphaned-frame-notify-receiver: done
+  epic-8-retrospective: optional
 
   # Epic 9: Capture Format Negotiation & Per-Device Config
-  epic-9: in-progress
-  9.0-v4l2-format-enumeration-and-negotiation: done
-  9.1-per-device-config-schema-update: done
-  9.2-nv12-capture-and-gpu-pipeline-wiring: review
-  9.3-mjpeg-decode-fallback-for-macrosilicon: review
+  epic-9: done
+  9-0-v4l2-format-enumeration-and-negotiation: done
+  9-1-per-device-config-schema-update: done
+  9-2-nv12-capture-and-gpu-pipeline-wiring: done
+  9-3-mjpeg-decode-fallback-for-macrosilicon: done
+  epic-9-retrospective: optional
+
+  # Epic 10: Quality & UX Improvements
+  epic-10: in-progress
+  10-0-mjpeg-source-quality-investigation: review
+  10-1-ui-overlay-mouse-interaction-and-edge-detection: ready-for-dev
+  10-2-audio-capture-and-low-latency-playback: ready-for-dev
+  epic-10-retrospective: optional

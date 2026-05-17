@@ -4,7 +4,7 @@
 **ID:** 2.3
 **Key:** 2-3-latency-benchmarking-telemetry
 **Title:** Latency Benchmarking & Telemetry
-**Status:** ready-for-validation
+**Status:** done
 
 **Description:**
 Implement the mechanism to measure input-to-photon latency and output it via telemetry. The system must be able to report current latency (ms) via stdout and validate the ≤ 15ms end-to-end latency target through a benchmarking tool.

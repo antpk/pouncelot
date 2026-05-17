@@ -4,7 +4,7 @@
 **ID:** 4.2
 **Key:** 4-2-direct-access-navigation
 **Title:** Direct-Access Navigation
-**Status:** in-progress (Task 7 complete)
+**Status:** done
 
 **Description:**
 Implement the direct-access input layer that enables near-instantaneous navigation between video feeds using numeric key triggers (`[0-9]`), mouse edge detection for ghost sidebar emergence, and keyboard cycling commands. The system must respond to triggers within the sub-15ms latency threshold, providing the "Zero-Logic" UX paradigm defined in the PRD. This bridges the windowing layer (4.1) to the video pipeline (2.x) by connecting user input to feed switching. The story fulfills PRD FR7 (direct-access numeric keys), FR8 (cycling commands), and FR9 (mouse-triggered navigation), as well as the "Instantaneous Pivot" UX pattern from the interaction roadmap.

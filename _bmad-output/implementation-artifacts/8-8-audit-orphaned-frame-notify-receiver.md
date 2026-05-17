@@ -4,7 +4,7 @@
 **ID:** 8.8
 **Key:** 8-8-audit-orphaned-frame-notify-receiver
 **Title:** Audit orphaned frame_notify_receiver — trace and clean up unused channel receiver
-**Status:** review
+**Status:** done
 
 **Description:**
 The `WindowManager` stores a `frame_notify_receiver: Option<std::sync::mpsc::Receiver<()>>` that is:

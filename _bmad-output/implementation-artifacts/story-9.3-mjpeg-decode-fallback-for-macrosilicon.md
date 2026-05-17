@@ -2,7 +2,7 @@
 title: 'MJPEG Decode Fallback for MacroSilicon Cards'
 type: 'feature'
 created: '2026-05-12'
-status: 'review'
+status: 'done'
 baseline_commit: ''
 context: []
 ---

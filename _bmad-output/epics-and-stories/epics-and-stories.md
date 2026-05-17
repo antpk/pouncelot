@@ -130,3 +130,37 @@
 
 ### Story 8.8: Audit Orphaned frame_notify_receiver
 **Description:** Trace the lifecycle of `frame_notify_rx` stored in `WindowManager`. It is passed as a parameter but never read from any event handler. Either wire it properly or remove it.
+
+---
+
+## Epic 10: Quality & UX Improvements
+*Goal: Fix captured video quality issues, restore UI overlay interactivity, and add audio passthrough from capture cards.*
+
+### Story 10.0: MJPEG Source Quality Investigation
+**Description:** Diagnose and fix the poor visual quality of MJPG-captured video from MacroSilicon capture cards. Investigate whether the issue is in the FFmpeg MJPEG decoder, stride/padding calculations, pixel format mismatch, or the NV12 fallback path. Implement the appropriate fix.
+**Acceptance Criteria:**
+- MJPG source renders with comparable or better quality than NV12 fallback
+- Root cause identified and documented in code comments
+- Debug logging added for stride/size diagnostics on future MJPG issues
+- No regression in NV12 or YUYV capture paths
+
+### Story 10.1: UI Overlay Mouse Interaction & Edge Detection
+**Description:** Fix the broken UI overlay interaction — cursor auto-hidden by winit, edge detection not wired to any UI behavior, and mouse events not forwarded to egui. Ensure the cursor is visible when entering the window and that edge proximity triggers appropriate UI feedback.
+**Acceptance Criteria:**
+- Mouse cursor is visible when entering the window (not auto-hidden by winit)
+- Cursor visibility can be toggled: visible at edges, hidden in center (configurable)
+- `WindowEvent::MouseMoved` and `WindowEvent::MouseInput` events are forwarded to egui context
+- Edge detection actively influences UI behavior (cursor visibility or edge indicator)
+- Works correctly on both X11 and Wayland
+
+### Story 10.2: Audio Capture & Low-Latency Playback
+**Description:** Add audio capture from capture cards (Elgato HD60 X, MacroSilicon USB3) and playback to the default system output device. No A/V sync required — audio runs independently. Target ≤ 20ms end-to-end latency. Config-driven enable/disable per device.
+**Acceptance Criteria:**
+- Audio captured from capture cards that expose audio
+- Audio plays back through the default system output device
+- End-to-end latency ≤ 20ms
+- Audio can be enabled/disabled per-device via config
+- No audio when `audio_enabled: false` or no audio device detected
+- Graceful handling of capture card disconnect
+- Works on Linux (ALSA and/or PipeWire backends)
+- No regression to video-only capture paths

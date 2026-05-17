@@ -4,7 +4,7 @@
 **ID:** 3.1
 **Key:** 3-1-persistent-device-mapping
 **Title:** Persistent Device Mapping
-**Status:** ready-for-implementation
+**Status:** done
 
 **Description:**
 Implement logic to map human-readable device names (e.g., "Main Capture Card", "Backup Cam") to their actual `/dev/videoX` paths using persistent device identifiers. This ensures device paths survive reboots, cable swaps, and device enumeration order changes — critical for a broadcast tool that needs to "just work" on startup.

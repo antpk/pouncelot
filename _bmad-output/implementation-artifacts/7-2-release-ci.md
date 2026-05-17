@@ -4,7 +4,7 @@
 **ID:** 7.2
 **Key:** 7-2-release-ci
 **Title:** Release CI — Automated AppImage Build on Push
-**Status:** review
+**Status:** done
 
 **Description:**
 Set up a CI pipeline (GitHub Actions or container-based) that builds the AppImage automatically on push to main. The built AppImage is uploaded as a release artifact, making it available for download without any manual build steps.
