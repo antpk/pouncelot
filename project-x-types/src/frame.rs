@@ -183,11 +183,15 @@ impl PoolBuffer {
     /// When dropped, the frame is NOT returned to any pool — it is lost.
     /// Useful for non-pool code paths (e.g., FfmpegProvider returning frames).
     pub fn from_video(id: u32, frame: Video) -> Self {
+        // Pre-size the buffers Vec so Drop can safely write back to buffers[id].
+        // The frame will be overwritten (lost) on drop — that's intentional,
+        // since standalone PoolBuffers are not tied to a real pool.
+        let buf = FrameHandle::new(id, frame);
         Self {
             id,
-            buffer: Some(FrameHandle::new(id, frame)),
+            buffer: Some(buf),
             pool: Arc::new(Mutex::new(PoolInner {
-                buffers: Vec::new(),
+                buffers: vec![None; (id + 1) as usize],
                 available: Vec::new(),
             })),
         }

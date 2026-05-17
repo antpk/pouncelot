@@ -18,16 +18,23 @@
 - **Significant Decisions**: Stop and seek user input when faced with significant architectural choices, major refactors, changes to project structure, or decisions that require human preference/judgment.
 
 ### Containerized Development & Testing
-- **Environment Constraint**: The local development environment has linker issues (e.g., `cannot find crtbeginS.o`). **Always use containerized builds and tests — never run `cargo` directly on the host.**
+- **Environment Constraint**: The local development environment has linker issues (e.g., `cannot find crtbeginS.o`, missing system headers, broken Homebrew rust sysroot). **Always use containerized builds and tests — never run `cargo` directly on the host.**
 - **Makefile Targets** (defined in the project-root `Makefile`):
-    - `make build` — Builds the container image (`podman build -t project-x-build .`)
-    - `make test` — Runs `cargo test` inside the container image
+    - `make build` — Builds the Podman container image (`podman build -t project-x-build .`) from `Dockerfile`
+    - `make check` — Runs `cargo check --all` inside the container (fast compile validation)
+    - `make test` — Runs `cargo test --all` inside the container with Xvfb for headless GUI testing
     - `make dev-test ARGS="..."` — Runs `cargo test` inside the container with host device mounts (`/dev/video0`) for hardware-access testing
-- **Container Image**: Uses `rust:1.82-slim-bookworm` with FFmpeg/system dependencies pre-installed.
+    - `make clean` — Removes container image and local target/
+- **Container Image** (Dockerfile):
+    - Base: `rust:1.95-slim-trixie`
+    - Installs: FFmpeg dev libs, pkg-config, OpenSSL, Wayland, X11/XCB, EGL/GLES2, libglib, xkbcommon, xvfb, clang/libclang
+    - No source copy — the Dockerfile mounts the project via `-v $(PWD):/app:Z` at runtime
 - **When to use which**:
-    - `make build` → after any source or `Cargo.toml` changes, before testing
+    - `make build` → after any source or `Cargo.toml` changes, before testing (also pulls/passes through cache)
+    - `make check` → fast compile validation before committing
     - `make test` → for general test runs and CI
     - `make dev-test ARGS="test_name"` → when tests need access to real hardware (e.g., V4L2 video devices)
+- **Podman vs Docker**: Project uses Podman (rootless). If Podman is not available, the Dockerfile works with Docker identically.
 
 ### Configuration File
 - **Location**: `~/.config/project-x/config.yaml`

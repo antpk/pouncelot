@@ -1,0 +1,8 @@
+[build]
+# Use the system gcc as linker, avoiding the broken Homebrew rust sysroot
+target-dir = "target"
+
+[target.x86_64-unknown-linux-gnu]
+linker = "gcc"
+ar = "ar"
+rustflags = ["-C", "link-self-contained=no"]

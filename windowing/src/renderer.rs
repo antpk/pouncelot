@@ -175,10 +175,9 @@ impl Renderer {
     pub fn new(window: Arc<winit::window::Window>, width: u32, height: u32) -> Self {
         debug!("Initializing wgpu Renderer for {}x{} window", width, height);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
+        // Use environment-based config without display handle (GLES fallback)
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        let instance = wgpu::Instance::new(desc);
 
         let surface = instance
             .create_surface(window.clone())
@@ -202,8 +201,10 @@ impl Renderer {
                         label: Some("project-x-renderer"),
                         required_features: wgpu::Features::empty(),
                         required_limits: wgpu::Limits::default(),
+                        experimental_features: Default::default(),
+                        memory_hints: Default::default(),
+                        trace: wgpu::Trace::Off,
                     },
-                    None,
                 )
                 .await
         })
@@ -356,8 +357,8 @@ impl Renderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("renderer-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -377,7 +378,7 @@ impl Renderer {
             layout: Some(&pipeline_layout),
             vertex: VertexState {
                 module: &shader,
-                entry_point: "vs_main",
+                entry_point: Some("vs_main"),
                 buffers: &[VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -398,7 +399,7 @@ impl Renderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -415,7 +416,8 @@ impl Renderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
 
         // --- YUV two-plane shader pipeline ---
@@ -467,8 +469,8 @@ impl Renderer {
 
         let pipeline_layout_yuv = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuv-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout_yuv],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout_yuv)],
+            immediate_size: 0,
         });
 
         let pipeline_yuv = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -476,7 +478,7 @@ impl Renderer {
             layout: Some(&pipeline_layout_yuv),
             vertex: VertexState {
                 module: &yuv_shader,
-                entry_point: "vs_main",
+                entry_point: Some("vs_main"),
                 buffers: &[VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -497,7 +499,7 @@ impl Renderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &yuv_shader,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -514,7 +516,8 @@ impl Renderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
 
         debug!("wgpu Renderer initialized successfully");
@@ -556,14 +559,14 @@ impl Renderer {
         rgba_bytes: &[u8],
     ) {
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
                 origin: Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             rgba_bytes,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -608,14 +611,14 @@ impl Renderer {
         });
 
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
                 origin: Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             rgba_bytes,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -654,14 +657,14 @@ impl Renderer {
         });
 
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
                 origin: Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             rgba_bytes,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -701,9 +704,20 @@ impl Renderer {
         });
 
         let surface_texture = match self.surface.get_current_texture() {
-            Ok(ft) => ft,
-            Err(e) => {
-                error!("Failed to get current surface texture: {:?}", e);
+            wgpu::CurrentSurfaceTexture::Success(ft) => ft,
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+                self.resize(self.config.width, self.config.height);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                error!("Surface lost");
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                error!("Surface validation error");
                 return;
             }
         };
@@ -728,14 +742,16 @@ impl Renderer {
                         load: LoadOp::Clear(wgpu::Color::BLACK),
                         store: StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_bind_group(0, &bind_group, &[]);
+            render_pass.set_bind_group(0, None, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint16);
             render_pass.draw_indexed(0..self.index_count as u32, 0, 0..1);
@@ -805,14 +821,14 @@ impl Renderer {
         unsafe {
             let tex = &*self.frame_texture;
             self.queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: tex,
                     mip_level: 0,
                     origin: Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 rgba_bytes,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(width * 4),
                     rows_per_image: Some(height),
@@ -868,9 +884,20 @@ impl Renderer {
         };
 
         let surface_texture = match self.surface.get_current_texture() {
-            Ok(ft) => ft,
-            Err(e) => {
-                error!("Failed to get current surface texture: {:?}", e);
+            wgpu::CurrentSurfaceTexture::Success(ft) => ft,
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded => return false,
+            wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+                self.resize(self.config.width, self.config.height);
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                error!("Surface lost");
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                error!("Surface validation error");
                 return false;
             }
         };
@@ -894,14 +921,16 @@ impl Renderer {
                         load: LoadOp::Clear(wgpu::Color::BLACK),
                         store: StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_bind_group(0, &bind_group, &[]);
+            render_pass.set_bind_group(0, None, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint16);
             render_pass.draw_indexed(0..self.index_count as u32, 0, 0..1);
@@ -957,9 +986,20 @@ impl Renderer {
         };
 
         let surface_texture = match self.surface.get_current_texture() {
-            Ok(ft) => ft,
-            Err(e) => {
-                error!("Failed to get current surface texture: {:?}", e);
+            wgpu::CurrentSurfaceTexture::Success(ft) => ft,
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded => return false,
+            wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+                self.resize(self.config.width, self.config.height);
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                error!("Surface lost");
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                error!("Surface validation error");
                 return false;
             }
         };
@@ -983,14 +1023,16 @@ impl Renderer {
                         load: LoadOp::Clear(wgpu::Color::BLACK),
                         store: StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             render_pass.set_pipeline(&self.pipeline_yuv);
-            render_pass.set_bind_group(0, bind_group, &[]);
+            render_pass.set_bind_group(0, None, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint16);
             render_pass.draw_indexed(0..self.index_count as u32, 0, 0..1);
@@ -1051,20 +1093,20 @@ impl Renderer {
             self.yuv_size = (width, height);
         }
 
-        // Upload Y plane
+        // Upload Y plane (R8Unorm = 1 byte per pixel).
         unsafe {
             let y_tex = &*self.y_texture;
             self.queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: y_tex,
                     mip_level: 0,
                     origin: Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 y_data,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(width), // 1 byte per pixel
+                    bytes_per_row: Some(width),
                     rows_per_image: Some(height),
                 },
                 Extent3d {
@@ -1075,20 +1117,20 @@ impl Renderer {
             );
         }
 
-        // Upload UV plane (interleaved U,V at half horizontal resolution)
+        // Upload UV plane (Rg8Unorm = 2 bytes per pixel at half horizontal resolution)
         unsafe {
             let uv_tex = &*self.uv_texture;
             self.queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: uv_tex,
                     mip_level: 0,
                     origin: Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 uv_data,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(uv_width * 2), // 2 bytes per pixel (U,V)
+                    bytes_per_row: Some(uv_width * 2),
                     rows_per_image: Some(height),
                 },
                 Extent3d {

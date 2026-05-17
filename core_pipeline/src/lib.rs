@@ -1,6 +1,7 @@
 use ffmpeg_next as ffmpeg;
 use ffmpeg::format::input;
 use ffmpeg::media::Type;
+use log::debug;
 
 /// Initialize FFmpeg device support (V4L2, etc.).
 /// Must be called once before any capture device is opened.
@@ -33,6 +34,12 @@ use project_x_types::PoolBuffer;
 
 pub trait VideoCaptureProvider {
     fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error>;
+
+    /// Fast path for NV12 V4L2 capture — returns width, height, raw Y + expanded UV planes
+    /// without allocating a Video frame. Returns None if not available.
+    fn next_frame_raw_nv12(&mut self) -> Option<Result<(u32, u32, Vec<u8>, Vec<u8>), String>> {
+        None
+    }
 }
 
 struct FfmpegProvider {
@@ -153,7 +160,8 @@ impl VideoCapture {
     /// This is the preferred method for USB capture devices like the Elgato HD60 X.
     pub fn new_v4l2<S: AsRef<str>>(path: S) -> Result<Self, String> {
         let pool = FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY);
-        let provider = v4l2_capture::V4l2CaptureProvider::new(path.as_ref(), pool.clone())?;
+        let target = v4l2_capture::TargetSpec { width: 1920, height: 1080, fps: 60 };
+        let provider = v4l2_capture::V4l2CaptureProvider::new(path.as_ref(), pool.clone(), target)?;
         
         Ok(Self {
             provider: Box::new(provider),
@@ -309,6 +317,34 @@ pub fn extract_yuv420p(video: &ffmpeg::frame::Video, converter: &mut VideoConver
         return None;
     }
 
+    // Handle NV12 4:2:0 semi-planar format (Elgato HD60 X default)
+    if format == ffmpeg::format::Pixel::NV12 {
+        log::debug!("Converting NV12 → YUV420P via swscale");
+        let y_size = width as usize * height as usize;
+        let uv_size = (width as usize / 2) * (height as usize / 2);
+        // NV12: Y plane (full res) + interleaved UV plane (half res)
+        let y_plane = video.data(0);
+        let uv_plane = video.data(1);
+        if y_plane.len() < y_size || uv_plane.len() < uv_size * 2 {
+            log::warn!("NV12 frame data too small: Y={} UV={} (need {}+)",
+                y_plane.len(), uv_plane.len(), y_size + uv_size * 2);
+            return None;
+        }
+        // Split interleaved UV into separate U and V planes
+        let mut u_plane = vec![0u8; uv_size];
+        let mut v_plane = vec![0u8; uv_size];
+        for i in 0..uv_size {
+            u_plane[i] = uv_plane[i * 2];
+            v_plane[i] = uv_plane[i * 2 + 1];
+        }
+        // Build YUV420P buffer: Y + U + V
+        let mut yuv = vec![0u8; y_size + uv_size + uv_size];
+        yuv[..y_size].copy_from_slice(&y_plane[..y_size]);
+        yuv[y_size..y_size + uv_size].copy_from_slice(&u_plane);
+        yuv[y_size + uv_size..].copy_from_slice(&v_plane);
+        return Some(yuv);
+    }
+
     // Handle YUYV 4:2:2 format (common for USB capture devices like Elgato)
     if format == ffmpeg::format::Pixel::YUYV422 {
         log::debug!("Converting YUYV422 → YUV420P via swscale");
@@ -435,7 +471,25 @@ pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32
 /// `Ok(Some((width, height, y_plane, uv_plane)))` on success,
 /// `Ok(None)` on EOF, or `Err(String)` on error.
 pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u32, u32, Vec<u8>, Vec<u8>)>, String> {
+    // Try fast path for NV12 V4L2 capture — skips Video frame allocation entirely.
+    let t_start = std::time::Instant::now();
+    if let Some(result) = capture.provider.next_frame_raw_nv12() {
+        match result {
+            Ok((width, height, y_plane, uv_plane)) => {
+                let elapsed = t_start.elapsed();
+                debug!("NV12 fast path: Y={}B UV_expanded={}B {}x{} ({:.2}ms)",
+                    y_plane.len(), uv_plane.len(), width, height,
+                    elapsed.as_secs_f64() * 1000.0);
+                return Ok(Some((width, height, y_plane, uv_plane)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Fallback: use Video frame path (for ffmpeg/mock captures)
+    let t_start = std::time::Instant::now();
     let buf = capture.next_frame().map_err(|e| e.to_string())?;
+    let t_dqbuf = t_start.elapsed();
 
     let buf = buf.ok_or_else(|| "Capture ended (EOF)".to_string())?;
 
@@ -445,6 +499,67 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
 
     if width == 0 || height == 0 {
         return Ok(None);
+    }
+
+    // Debug: log the actual pixel format delivered by FFmpeg
+    let fmt = video.format();
+    debug!("capture_and_split_planes (fallback): format={:?}, {}x{}", fmt, width, height);
+
+    // NV12 → split into Y + UV planes for GPU-side YUV→RGB conversion.
+    if fmt == ffmpeg::format::Pixel::NV12 {
+        let t_extract_start = std::time::Instant::now();
+        let y_stride = video.stride(0) as usize;
+        let y_plane_data = video.data(0);
+        let uv_stride = video.stride(1) as usize;
+        let uv_plane_data = video.data(1);
+
+        // Build contiguous Y plane — single bulk copy when stride matches width.
+        let y_size = width as usize * height as usize;
+        let mut y_plane = Vec::with_capacity(y_size);
+        if y_stride == width as usize {
+            y_plane.extend_from_slice(&y_plane_data[..y_size]);
+        } else {
+            for row in 0..height as usize {
+                let row_start = row * y_stride;
+                let copy_len = std::cmp::min(width as usize, y_plane_data.len().saturating_sub(row_start));
+                if copy_len > 0 {
+                    y_plane.extend_from_slice(&y_plane_data[row_start..row_start + copy_len]);
+                }
+            }
+        }
+
+        // NV12 UV plane: height/2 rows × width bytes (interleaved UV pairs).
+        let uv_in_rows = height as usize / 2;
+        let uv_out_rows = height as usize;
+        let uv_row_bytes = width as usize;
+        let mut uv_plane = Vec::with_capacity(uv_out_rows * uv_row_bytes);
+        if uv_stride == uv_row_bytes {
+            let total_uv_in = uv_in_rows * uv_row_bytes;
+            let uv_data = &uv_plane_data[..total_uv_in.min(uv_plane_data.len())];
+            for row in 0..uv_in_rows {
+                let offset = row * uv_row_bytes;
+                let chunk = &uv_data[offset..offset + uv_row_bytes];
+                uv_plane.extend_from_slice(chunk);
+                uv_plane.extend_from_slice(chunk);
+            }
+        } else {
+            for row in 0..uv_in_rows {
+                let row_start = row * uv_stride;
+                let copy_len = std::cmp::min(uv_row_bytes, uv_plane_data.len().saturating_sub(row_start));
+                if copy_len > 0 {
+                    let chunk = &uv_plane_data[row_start..row_start + copy_len];
+                    uv_plane.extend_from_slice(chunk);
+                    uv_plane.extend_from_slice(chunk);
+                }
+            }
+        }
+
+        let t_extract = t_extract_start.elapsed();
+        debug!("NV12 → GPU YUV (fallback): Y={}B UV_expanded={}B (dqbuf={:.2}ms extract={:.2}ms)",
+            y_plane.len(), uv_plane.len(),
+            t_dqbuf.as_secs_f64() * 1000.0,
+            t_extract.as_secs_f64() * 1000.0);
+        return Ok(Some((width, height, y_plane, uv_plane)));
     }
 
     // Fast path: YUYV422 → split planes directly (no swscale)
@@ -474,12 +589,14 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
         // (no allocator pressure) since the data is immediately moved to the renderer.
         match capture.yuv_plane_pool.split_yuyv422_to_planes(&yuyv_packed, width, height) {
             Some((y_slice, uv_slice)) => {
+                debug!("YUYV planes: Y={} bytes, UV={} bytes (full-res split)", y_slice.len(), uv_slice.len());
                 Ok(Some((width, height, y_slice.to_vec(), uv_slice.to_vec())))
             }
             None => Err("Failed to split YUYV planes".to_string()),
         }
     } else {
-        // Fallback: non-YUYV source → direct YUV→RGBA via swscale (single-pass)
+        // Fallback: non-YUYV/non-NV12 source → direct YUV→RGBA via swscale (single-pass)
+        log::warn!("Fallback path for format {:?} — will use CPU swscale", fmt);
         let yuv_data = match extract_yuv420p(video, &mut capture.converter) {
             Some(data) => data,
             None => return Err("Failed to extract YUV data from frame".to_string()),

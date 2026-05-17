@@ -1,5 +1,5 @@
 # generated: 2026-05-04
-# last_updated: 2026-05-04T21:30:00Z
+# last_updated: 2026-05-12T09:30:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -102,3 +102,9 @@ development_status:
   8-6-cache-wgpu-bind-groups: done
   8-7-pool-yuyv-split-buffers: done
   8-8-audit-orphaned-frame-notify-receiver: done
+
+  # Epic 9: Capture Format Negotiation & Per-Device Config
+  epic-9: in-progress
+  9.0-v4l2-format-enumeration-and-negotiation: done
+  9.1-per-device-config-schema-update: done
+  9.2-nv12-capture-and-gpu-pipeline-wiring: review

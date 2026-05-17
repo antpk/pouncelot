@@ -14,13 +14,35 @@
 # Map human-readable device names to V4L2 capture devices.
 # Uses /dev/v4l/by-id/ symlinks for robustness across reboots.
 # The video_node is optional — if omitted, by_id is used directly.
+#
+# Optional per-device capture settings (Story 9.1):
+#   - preferred_format: "nv12" | "yuyv" | "mjpeg" (default: nv12)
+#   - target_resolution: "WxH" (e.g., "2560x1440", default: 1920x1080)
+#   - target_fps: 1-120 (default: 60)
+# All are optional — omit to use negotiation defaults.
 devices:
+  - name: "Elgato HD60 X"
+    by_id: "/dev/v4l/by-id/usb-Elgato_Game_Capture_HD60_X_00000001-video-index0"
+    preferred_format: nv12
+    target_resolution: "2560x1440"
+    target_fps: 60
+    yuv_color_range: limited
+
+  - name: "MacroSilicon Camera 1"
+    by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3_Video_23456789-video-index0"
+    target_resolution: "1920x1080"
+    target_fps: 60
+
+  - name: "MacroSilicon Camera 2"
+    by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3_Video_12345678-video-index0"
+    target_resolution: "2560x1440"
+    target_fps: 30
+
+  # Legacy device (no per-device capture settings — uses negotiation defaults):
   - name: "Main Capture Card"
     by_id: "/dev/v4l/by-id/usb-Elgato_Game_Key_12345678-video-if00"
     video_node: "/dev/video0"
-  - name: "Secondary Camera"
-    by_id: "/dev/v4l/by-id/usb-Logitech_Webcam_87654321-video-if00"
-    video_node: "/dev/video1"
+
   # Add more devices as needed...
 
 # ============================================================

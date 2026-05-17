@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, FontId, Pos2, Vec2};
+use egui::{Align2, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2};
 use log::debug;
 
 /// Error state for the overlay.
@@ -157,7 +157,7 @@ impl Overlay {
             if show_error {
                 let text = format!("{}", self.error_state);
                 let font_id = FontId::monospace(24.0);
-                let galley = ctx.fonts(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
+                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
                 let text_size = galley.rect.size();
                 let text_pos = Pos2::new(
                     (size.x - text_size.x) / 2.0,
@@ -179,7 +179,8 @@ impl Overlay {
                         ui.painter().rect_stroke(
                             ui.max_rect(),
                             0.0,
-                            (8.0, Color32::from_rgb(255, 0, 0)),
+                            Stroke::new(8.0, Color32::from_rgb(255, 0, 0)),
+                            StrokeKind::Middle,
                         );
                         // Centered error text
                         ui.painter().text(
@@ -198,7 +199,7 @@ impl Overlay {
             if flash.start.elapsed() < Duration::from_millis(500) {
                 let text = format!("Feed {}", flash.feed);
                 let font_id = FontId::monospace(32.0);
-                let galley = ctx.fonts(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
+                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
                 let text_size = galley.rect.size();
                 let text_pos = Pos2::new(
                     (size.x - text_size.x) / 2.0,
@@ -248,7 +249,8 @@ impl Overlay {
                     ui.painter().rect_stroke(
                         ui.max_rect(),
                         0.0,
-                        (4.0, Color32::from_rgb(255, 255, 0)),
+                        Stroke::new(4.0, Color32::from_rgb(255, 255, 0)),
+                        StrokeKind::Middle,
                     );
                 });
         }

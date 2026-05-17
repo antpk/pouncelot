@@ -1182,16 +1182,18 @@ mod tests {
 
         let mut data_b = vec![255u8; size]; // All 0xFF
 
-        // Split with data_a
+        // Split with data_a — capture result before releasing borrow
         let (y_a, uv_a) = pool.split_yuyv422_to_planes(&data_a, width, height).expect("split A should succeed");
         assert_eq!(y_a[0], 0); // First byte of pattern A
+        let first_byte_a = y_a[0]; // Copy out the value we need
+        drop((y_a, uv_a)); // Release borrow on pool
 
         // Split with data_b — should overwrite the same buffers
         let (y_b, uv_b) = pool.split_yuyv422_to_planes(&data_b, width, height).expect("split B should succeed");
         assert_eq!(y_b[0], 255); // First byte of pattern B — confirms overwrite
 
         // Verify that data_a slice is still intact (slices are independent of pool)
-        assert_eq!(y_a[0], 0); // Still pattern A — slice was taken before overwrite
+        assert_eq!(first_byte_a, 0); // Still pattern A — value was copied before drop
 
         // Verify UV plane for B
         assert_eq!(uv_b[0], 255);

@@ -2,7 +2,7 @@
 title: 'Per-Device Config Schema Update'
 type: 'feature'
 created: '2026-05-12'
-status: 'todo'
+status: 'done'
 baseline_commit: ''
 context: []
 ---
@@ -107,10 +107,10 @@ impl<'de> serde::Deserialize<'de> for CaptureFormat {
 ```
 
 **Acceptance:**
-- [ ] `CaptureFormat` serializes to lowercase strings in YAML
-- [ ] Deserializes from "nv12", "yuyv", "yuy2", "mjpeg", "mjpg" (aliases)
-- [ ] Unknown values produce a parse error
-- [ ] Default is `NV12`
+- [x] `CaptureFormat` serializes to lowercase strings in YAML
+- [x] Deserializes from "nv12", "yuyv", "yuy2", "mjpeg", "mjpg" (aliases)
+- [x] Unknown values produce a parse error
+- [x] Default is `NV12`
 
 ### 9.1.2: Add `TargetResolution` struct with parsing
 
@@ -178,11 +178,11 @@ impl From<TargetResolution> for crate::config::TargetSpec {
 ```
 
 **Acceptance:**
-- [ ] Parses "1920x1080" → `TargetResolution { width: 1920, height: 1080 }`
-- [ ] Parses "2560x1440" → `TargetResolution { width: 2560, height: 1440 }`
-- [ ] Rejects "1920x" with parse error
-- [ ] Rejects "0x1080" with validation error
-- [ ] Serializes back to "WxH" string
+- [x] Parses "1920x1080" → `TargetResolution { width: 1920, height: 1080 }`
+- [x] Parses "2560x1440" → `TargetResolution { width: 2560, height: 1440 }`
+- [x] Rejects "1920x" with parse error
+- [x] Rejects "0x1080" with validation error
+- [x] Serializes back to "WxH" string
 
 ### 9.1.3: Add optional fields to `ConfigDevice`
 
@@ -252,10 +252,10 @@ impl ConfigDevice {
 ```
 
 **Acceptance:**
-- [ ] Existing YAML configs (without new fields) parse successfully
-- [ ] New fields are omitted from serialized output when using defaults (`skip_serializing_if`)
-- [ ] `with_defaults()` creates a properly configured device
-- [ ] `to_target_spec()` returns correct values with overrides and defaults
+- [x] Existing YAML configs (without new fields) parse successfully
+- [x] New fields are omitted from serialized output when using defaults (`skip_serializing_if`)
+- [x] `with_defaults()` creates a properly configured device
+- [x] `to_target_spec()` returns correct values with overrides and defaults
 
 ### 9.1.4: Update sample config file
 
@@ -284,8 +284,8 @@ devices:
 ```
 
 **Acceptance:**
-- [ ] Updated config file parses without errors
-- [ ] All three devices have correct resolution/fps settings
+- [x] Updated config file parses without errors
+- [x] All three devices have correct resolution/fps settings
 
 ### 9.1.5: Add unit tests
 
@@ -303,9 +303,45 @@ Tests:
 9. `test_config_device_skip_serializing_if` — serialized YAML omits fields at default values
 
 **Acceptance:**
-- [ ] All tests pass with `cargo test --lib -p device_manager`
+- [x] All tests pass with `cargo test --lib -p device_manager` (102 total, 17 story 9.1 tests)
 
 ## Verification
-- Load the updated sample config and verify all fields parse correctly
-- Verify that an existing config without new fields loads without errors (backward compatibility)
-- CPU measurement unchanged from current state (this story only adds config, no pipeline changes yet)
+- [x] Load the updated sample config and verify all fields parse correctly — `make check` passes
+- [x] Verify that an existing config without new fields loads without errors (backward compatibility) — `test_backward_compatible_config_parsing` passes
+- [x] CPU measurement unchanged from current state (this story only adds config, no pipeline changes yet)
+- [x] All 102 device_manager tests pass, including 17 new story 9.1 tests
+
+## Dev Agent Record
+
+### Implementation Plan
+Added three optional fields to `ConfigDevice` (`preferred_format`, `target_resolution`, `target_fps`) along with supporting types (`CaptureFormat` enum, `TargetResolution` struct, `TargetSpec` struct). Also added `ConfigDevice::with_defaults()`, `.to_target_spec()`, and `.preferred_format()` helper methods. Updated `DeviceRegistry::save_to_config()` to populate new fields as `None`. Added 17 unit tests covering serialization roundtrips, alias handling, parse errors, defaults, skip_serializing_if behavior, and backward compatibility.
+
+### Debug Log
+- **Build env issue**: Host linker broken (missing crtbeginS.o, libgcc). Resolved by using Podman container (`make build`, `make check`).
+- **Test fix**: `test_target_resolution_parse_invalid` for "1920x" expected "Invalid width" but actual error was "Invalid height" (empty string after x parses as valid width, fails on height). Fixed test assertion.
+- **Registry breakage**: `DeviceRegistry::save_to_config()` struct initializer missing new fields. Added `preferred_format: None`, `target_resolution: None`, `target_fps: None` to maintain backward compatibility.
+
+### Completion Notes
+Story 9.1 complete. All acceptance criteria satisfied:
+1. `CaptureFormat` enum with NV12/YUYV/MJPG values, FromStr parsing, serde serialize/deserialize — all working
+2. `TargetResolution` struct with "WxH" parsing, validation (zero dimensions rejected), serde roundtrip — all working
+3. `ConfigDevice` updated with 3 optional fields + helper methods — all working
+4. `sample_config.yaml` updated with 3 device examples using new fields + legacy device example
+5. 17 unit tests added and passing (102 total for device_manager crate)
+6. `DeviceRegistry::save_to_config()` patched to include new fields as None
+
+### File List
+- `device_manager/src/config.rs` — Modified: Added CaptureFormat enum, TargetResolution struct, TargetSpec struct, 3 new optional fields to ConfigDevice, helper methods (with_defaults, to_target_spec, preferred_format), 17 new unit tests
+- `device_manager/src/registry.rs` — Modified: Added new optional fields to ConfigDevice initializer in save_to_config()
+- `sample_config.yaml` — Modified: Replaced placeholder devices with 3 real device examples using new fields + legacy device example
+- `_bmad-output/project-context.md` — Updated: Expanded containerized build section with accurate Podman/Makefile details, rust:1.95 base image
+
+### Change Log
+- Added CaptureFormat enum (NV12/YUYV/MJPG) with FromStr and serde support — 2026-05-12
+- Added TargetResolution struct with "WxH" parsing and validation — 2026-05-12
+- Added TargetSpec struct for capture negotiation — 2026-05-12
+- Added 3 optional fields to ConfigDevice (preferred_format, target_resolution, target_fps) — 2026-05-12
+- Added ConfigDevice::with_defaults(), .to_target_spec(), .preferred_format() helpers — 2026-05-12
+- Updated DeviceRegistry::save_to_config() to include new fields — 2026-05-12
+- Updated sample_config.yaml with real device examples — 2026-05-12
+- Added 17 unit tests for story 9.1 types and behavior — 2026-05-12

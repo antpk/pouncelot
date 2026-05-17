@@ -1,6 +1,137 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+// ============================================================
+// Capture Format Negotiation Types (Story 9.1)
+// ============================================================
+
+/// Preferred video capture format for a device.
+///
+/// Ordered by preference: NV12 (lowest CPU, hardware-accelerated) >
+/// YUYV (uncompressed, moderate CPU) > MJPG (compressed, decode overhead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureFormat {
+    /// NV12 — semi-planar YUV 4:2:0. Lowest CPU overhead, best for
+    /// hardware-accelerated capture cards like the Elgato HD60 X.
+    #[default]
+    NV12,
+    /// YUYV — packed YUV 4:2:2. Moderate CPU overhead, widely supported.
+    YUYV,
+    /// MJPG — Motion JPEG compressed. Requires CPU decode but lowest
+    /// USB bandwidth. Fallback when NV12/YUYV aren't available.
+    MJPG,
+}
+
+impl std::str::FromStr for CaptureFormat {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "nv12" => Ok(CaptureFormat::NV12),
+            "yuyv" | "yuy2" => Ok(CaptureFormat::YUYV),
+            "mjpeg" | "mjpg" => Ok(CaptureFormat::MJPG),
+            _ => Err(format!(
+                "Unknown capture format: {}. Use nv12, yuyv, or mjpeg.",
+                s
+            )),
+        }
+    }
+}
+
+impl serde::Serialize for CaptureFormat {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let name = match self {
+            CaptureFormat::NV12 => "nv12",
+            CaptureFormat::YUYV => "yuyv",
+            CaptureFormat::MJPG => "mjpeg",
+        };
+        serializer.serialize_str(name)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CaptureFormat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Target resolution specification in "WxH" format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetResolution {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::str::FromStr for TargetResolution {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = s.split('x').collect();
+        if parts.len() != 2 {
+            return Err(format!(
+                "Invalid resolution format '{}'. Expected 'WxH' (e.g., '1920x1080')",
+                s
+            ));
+        }
+        let width = parts[0].parse::<u32>().map_err(|_| {
+            format!("Invalid width in resolution '{}': '{}'", s, parts[0])
+        })?;
+        let height = parts[1].parse::<u32>().map_err(|_| {
+            format!("Invalid height in resolution '{}': '{}'", s, parts[1])
+        })?;
+        if width == 0 || height == 0 {
+            return Err(format!("Resolution cannot have zero dimensions: {}", s));
+        }
+        Ok(TargetResolution { width, height })
+    }
+}
+
+impl serde::Serialize for TargetResolution {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&format!("{}x{}", self.width, self.height))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TargetResolution {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Target specification for capture negotiation.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl From<TargetResolution> for TargetSpec {
+    fn from(res: TargetResolution) -> Self {
+        TargetSpec {
+            width: res.width,
+            height: res.height,
+            fps: 60, // default fps
+        }
+    }
+}
+
+// ============================================================
+// YUV Color Range (unchanged)
+// ============================================================
+
 /// YUV color range for GPU shader conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,6 +201,55 @@ pub struct ConfigDevice {
     /// `limited`: device sends limited-range BT.709 (Y: 16-235, UV: 16-240).
     #[serde(default)]
     pub yuv_color_range: YuvColorRange,
+    /// Preferred capture format. Defaults to NV12.
+    /// Falls back to YUYV or MJPG if the device doesn't support it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_format: Option<CaptureFormat>,
+    /// Target resolution in "WxH" format (e.g., "2560x1440").
+    /// Defaults to 1920×1080 if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_resolution: Option<TargetResolution>,
+    /// Target frames per second. Defaults to 60 if not specified.
+    /// Valid range: [1, 120].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_fps: Option<u32>,
+}
+
+impl ConfigDevice {
+    /// Build a default config device from just the by_id path.
+    /// All capture-specific fields use sensible defaults.
+    pub fn with_defaults(name: &str, by_id: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            by_id: by_id.to_string(),
+            video_node: None,
+            yuv_color_range: YuvColorRange::default(),
+            preferred_format: Some(CaptureFormat::NV12),
+            target_resolution: Some(TargetResolution {
+                width: 1920,
+                height: 1080,
+            }),
+            target_fps: Some(60),
+        }
+    }
+
+    /// Convert this config device into a TargetSpec for format negotiation.
+    pub fn to_target_spec(&self) -> TargetSpec {
+        let res = self
+            .target_resolution
+            .unwrap_or(TargetResolution { width: 1920, height: 1080 });
+        let fps = self.target_fps.unwrap_or(60);
+        TargetSpec {
+            width: res.width,
+            height: res.height,
+            fps,
+        }
+    }
+
+    /// Get the preferred format for negotiation.
+    pub fn preferred_format(&self) -> CaptureFormat {
+        self.preferred_format.unwrap_or(CaptureFormat::NV12)
+    }
 }
 
 // ============================================================
@@ -1299,5 +1479,293 @@ window:
         save_state(path, 999).unwrap();
         let loaded = load_state(path);
         assert_eq!(loaded, Some(999));
+    }
+}
+
+// ============================================================
+// Story 9.1: Per-Device Config Schema Update Tests
+// ============================================================
+
+#[cfg(test)]
+mod story_9_1_tests {
+    use super::*;
+
+    // ---- CaptureFormat tests ----
+
+    #[test]
+    fn test_capture_format_serde_roundtrip() {
+        let fmt = CaptureFormat::NV12;
+        let yaml = serde_yaml::to_string(&fmt).unwrap();
+        assert_eq!(yaml.trim(), "nv12");
+        let deserialized: CaptureFormat = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(deserialized, CaptureFormat::NV12);
+    }
+
+    #[test]
+    fn test_capture_format_aliases() {
+        // yuy2 -> YUYV
+        let yaml_yuyv = "yuyv";
+        let result: CaptureFormat = serde_yaml::from_str(yaml_yuyv).unwrap();
+        assert_eq!(result, CaptureFormat::YUYV);
+
+        // yuy2 alias
+        let yaml_yuy2 = "yuy2";
+        let result: CaptureFormat = serde_yaml::from_str(yaml_yuy2).unwrap();
+        assert_eq!(result, CaptureFormat::YUYV);
+
+        // mjpeg -> MJPG
+        let yaml_mjpeg = "mjpeg";
+        let result: CaptureFormat = serde_yaml::from_str(yaml_mjpeg).unwrap();
+        assert_eq!(result, CaptureFormat::MJPG);
+
+        // mjpg alias
+        let yaml_mjpg = "mjpg";
+        let result: CaptureFormat = serde_yaml::from_str(yaml_mjpg).unwrap();
+        assert_eq!(result, CaptureFormat::MJPG);
+    }
+
+    #[test]
+    fn test_capture_format_unknown_error() {
+        let result: Result<CaptureFormat, _> = serde_yaml::from_str("h264");
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("Unknown capture format"));
+    }
+
+    #[test]
+    fn test_capture_format_default_is_nv12() {
+        let default_fmt = CaptureFormat::default();
+        assert_eq!(default_fmt, CaptureFormat::NV12);
+    }
+
+    // ---- TargetResolution tests ----
+
+    #[test]
+    fn test_target_resolution_parse_valid() {
+        let res: TargetResolution = "1920x1080".parse().unwrap();
+        assert_eq!(res.width, 1920);
+        assert_eq!(res.height, 1080);
+
+        let res: TargetResolution = "2560x1440".parse().unwrap();
+        assert_eq!(res.width, 2560);
+        assert_eq!(res.height, 1440);
+
+        let res: TargetResolution = "3840x2160".parse().unwrap();
+        assert_eq!(res.width, 3840);
+        assert_eq!(res.height, 2160);
+    }
+
+    #[test]
+    fn test_target_resolution_parse_invalid() {
+        // Missing height (empty string after x)
+        let result: Result<TargetResolution, _> = "1920x".parse();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Invalid height"));
+
+        // Non-numeric
+        let result: Result<TargetResolution, _> = "abc".parse();
+        assert!(result.is_err());
+
+        // Zero dimensions
+        let result: Result<TargetResolution, _> = "0x0".parse();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("zero dimensions"));
+
+        let result: Result<TargetResolution, _> = "1920x0".parse();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("zero dimensions"));
+    }
+
+    #[test]
+    fn test_target_resolution_serializes_back() {
+        let res = TargetResolution { width: 1920, height: 1080 };
+        let yaml = serde_yaml::to_string(&res).unwrap();
+        assert_eq!(yaml.trim(), "1920x1080");
+    }
+
+    // ---- ConfigDevice tests ----
+
+    #[test]
+    fn test_config_device_defaults() {
+        let device = ConfigDevice::with_defaults("Test Card", "/dev/v4l/by-id/test");
+        assert_eq!(device.name, "Test Card");
+        assert_eq!(
+            device.by_id,
+            "/dev/v4l/by-id/test"
+        );
+        assert!(device.video_node.is_none());
+        assert_eq!(device.preferred_format, Some(CaptureFormat::NV12));
+        assert_eq!(
+            device.target_resolution,
+            Some(TargetResolution {
+                width: 1920,
+                height: 1080
+            })
+        );
+        assert_eq!(device.target_fps, Some(60));
+    }
+
+    #[test]
+    fn test_config_device_to_target_spec_with_overrides() {
+        let device = ConfigDevice {
+            name: "Test".to_string(),
+            by_id: "/dev/v4l/by-id/test".to_string(),
+            video_node: None,
+            yuv_color_range: YuvColorRange::default(),
+            preferred_format: Some(CaptureFormat::MJPG),
+            target_resolution: Some(TargetResolution {
+                width: 2560,
+                height: 1440,
+            }),
+            target_fps: Some(30),
+        };
+        let spec = device.to_target_spec();
+        assert_eq!(spec.width, 2560);
+        assert_eq!(spec.height, 1440);
+        assert_eq!(spec.fps, 30);
+    }
+
+    #[test]
+    fn test_config_device_to_target_spec_with_defaults() {
+        let device = ConfigDevice {
+            name: "Test".to_string(),
+            by_id: "/dev/v4l/by-id/test".to_string(),
+            video_node: None,
+            yuv_color_range: YuvColorRange::default(),
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+        };
+        let spec = device.to_target_spec();
+        assert_eq!(spec.width, 1920);
+        assert_eq!(spec.height, 1080);
+        assert_eq!(spec.fps, 60);
+    }
+
+    #[test]
+    fn test_config_device_preferred_format_defaults() {
+        let device = ConfigDevice {
+            name: "Test".to_string(),
+            by_id: "/dev/v4l/by-id/test".to_string(),
+            video_node: None,
+            yuv_color_range: YuvColorRange::default(),
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+        };
+        assert_eq!(device.preferred_format(), CaptureFormat::NV12);
+    }
+
+    #[test]
+    fn test_config_device_yaml_partial_fields() {
+        let yaml = r#"
+name: "Test Device"
+by_id: "/dev/v4l/by-id/test"
+target_resolution: "2560x1440"
+target_fps: 30
+"#;
+        let device: ConfigDevice = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(device.name, "Test Device");
+        assert_eq!(
+            device.target_resolution,
+            Some(TargetResolution {
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(device.target_fps, Some(30));
+        // Defaults should apply
+        assert_eq!(device.preferred_format, None);
+        assert_eq!(device.yuv_color_range, YuvColorRange::default());
+    }
+
+    #[test]
+    fn test_config_device_skip_serializing_if() {
+        let device = ConfigDevice {
+            name: "Test".to_string(),
+            by_id: "/dev/v4l/by-id/test".to_string(),
+            video_node: None,
+            yuv_color_range: YuvColorRange::default(),
+            preferred_format: None, // at default
+            target_resolution: None, // at default
+            target_fps: None,        // at default
+        };
+        let yaml = serde_yaml::to_string(&device).unwrap();
+        // Optional fields at default should be omitted
+        assert!(!yaml.contains("preferred_format"));
+        assert!(!yaml.contains("target_resolution"));
+        assert!(!yaml.contains("target_fps"));
+    }
+
+    #[test]
+    fn test_config_device_yaml_with_all_new_fields() {
+        let yaml = r#"
+name: "Elgato HD60 X"
+by_id: "/dev/v4l/by-id/usb-Elgato_HD60X-video-index0"
+yuv_color_range: limited
+preferred_format: nv12
+target_resolution: "2560x1440"
+target_fps: 60
+"#;
+        let device: ConfigDevice = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(device.name, "Elgato HD60 X");
+        assert_eq!(device.preferred_format, Some(CaptureFormat::NV12));
+        assert_eq!(
+            device.target_resolution,
+            Some(TargetResolution {
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(device.target_fps, Some(60));
+        assert_eq!(device.yuv_color_range, YuvColorRange::Limited);
+    }
+
+    #[test]
+    fn test_backward_compatible_config_parsing() {
+        // Existing YAML without new fields should parse successfully
+        let yaml = r#"
+name: "Legacy Device"
+by_id: "/dev/v4l/by-id/usb-Legacy_video-index0"
+video_node: "/dev/video1"
+yuv_color_range: full
+"#;
+        let device: ConfigDevice = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(device.name, "Legacy Device");
+        assert_eq!(device.video_node, Some("/dev/video1".to_string()));
+        // New fields should be None (using defaults)
+        assert!(device.preferred_format.is_none());
+        assert!(device.target_resolution.is_none());
+        assert!(device.target_fps.is_none());
+    }
+
+    #[test]
+    fn test_target_spec_from_target_resolution() {
+        let res = TargetResolution {
+            width: 3840,
+            height: 2160,
+        };
+        let spec: TargetSpec = res.into();
+        assert_eq!(spec.width, 3840);
+        assert_eq!(spec.height, 2160);
+        assert_eq!(spec.fps, 60); // default fps from conversion
+    }
+
+    #[test]
+    fn test_capture_format_all_values() {
+        // NV12
+        let nv12_yaml = "nv12";
+        let nv12: CaptureFormat = serde_yaml::from_str(nv12_yaml).unwrap();
+        assert_eq!(nv12, CaptureFormat::NV12);
+
+        // YUYV
+        let yuyv_yaml = "yuyv";
+        let yuyv: CaptureFormat = serde_yaml::from_str(yuyv_yaml).unwrap();
+        assert_eq!(yuyv, CaptureFormat::YUYV);
+
+        // MJPG
+        let mjpeg_yaml = "mjpeg";
+        let mjpeg: CaptureFormat = serde_yaml::from_str(mjpeg_yaml).unwrap();
+        assert_eq!(mjpeg, CaptureFormat::MJPG);
     }
 }

@@ -247,26 +247,6 @@ impl WindowManager {
         // Make the proxy available to the capture thread via the shared holder.
         *redraw_proxy_holder.lock().unwrap() = Some(proxy.clone());
 
-        // Register SIGINT handler — sends Shutdown command via proxy
-        {
-            let proxy = proxy.clone();
-            let _source = glib::unix_signal_add(libc::SIGINT as i32, move || {
-                debug!("SIGINT received — scheduling shutdown");
-                let _ = proxy.send_event(WindowCommand::Shutdown);
-                glib::ControlFlow::Continue
-            });
-        }
-
-        // Register SIGTERM handler — identical to SIGINT
-        {
-            let proxy = proxy.clone();
-            let _source = glib::unix_signal_add(libc::SIGTERM as i32, move || {
-                debug!("SIGTERM received — scheduling shutdown");
-                let _ = proxy.send_event(WindowCommand::Shutdown);
-                glib::ControlFlow::Continue
-            });
-        }
-
         let mut handler = WindowAppHandler::new(self);
         event_loop.run_app(&mut handler).expect("Event loop failed");
         info!("Event loop exited");
@@ -309,12 +289,11 @@ impl WindowAppHandler {
             .create_window(window_attrs)
             .map_err(|e| format!("Failed to create window: {}", e))?;
         info!("Window created successfully");
-        let window = Arc::new(window);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
+        // Create instance - use env-based config (display handle tricky with Arc)
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        let instance = wgpu::Instance::new(desc);
+        let window = Arc::new(window);
 
         let surface = instance.create_surface(window.clone())
         .map_err(|e| format!("Failed to create wgpu surface: {}", e))?;
@@ -325,17 +304,19 @@ impl WindowAppHandler {
                 compatible_surface: Some(&surface),
                 ..Default::default()
             }).await
-        }).ok_or("Failed to request wgpu adapter")?;
+        }).map_err(|_| "Failed to request wgpu adapter")?;
 
         let (device, queue) = futures::executor::block_on(async {
-            adapter.request_device(
-                &wgpu::DeviceDescriptor {
+            adapter
+                .request_device(&wgpu::DeviceDescriptor {
                     label: Some("project-x-window"),
                     required_features: wgpu::Features::empty(),
                     required_limits: wgpu::Limits::default(),
-                },
-                None,
-            ).await
+                    experimental_features: Default::default(),
+                    memory_hints: Default::default(),
+                    trace: wgpu::Trace::Off,
+                })
+                .await
         }).map_err(|e| format!("Failed to request wgpu device: {}", e))?;
 
         let caps = surface.get_capabilities(&adapter);
@@ -364,8 +345,11 @@ impl WindowAppHandler {
         self.egui_renderer = Some(egui_wgpu::Renderer::new(
             &renderer.device,
             format,
-            None, // no depth/stencil
-            1,    // msaa samples
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                ..Default::default()
+            },
         ));
 
         self.wm.window = Some(window);
@@ -395,6 +379,8 @@ impl WindowAppHandler {
                 false
             };
 
+            // Phase 1: Texture upload timing
+            let t_upload = std::time::Instant::now();
             if let Some((width, height, ref y_data, ref uv_data)) = self.wm.last_frame {
                 if use_yuv_path {
                     renderer.update_frame_yuv(width, height, y_data, uv_data);
@@ -402,19 +388,20 @@ impl WindowAppHandler {
                     renderer.update_frame_texture(width, height, y_data);
                 }
             }
+            let upload_elapsed = t_upload.elapsed();
 
-            // Get current surface texture
+            // Acquire surface texture ONCE per frame — must present before next acquire.
             let surface_texture = match renderer.surface.get_current_texture() {
-                Ok(t) => t,
-                Err(_) => return,
+                wgpu::CurrentSurfaceTexture::Success(t) => t,
+                _ => return,
             };
-
             let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
             // Only do full render work if we have a new frame or the overlay changed.
             // Otherwise just present the existing surface to maintain vsync.
             if self.frame_dirty {
-                // Run egui overlay
+                // Phase 2: Egui overlay timing
+                let t_egui = std::time::Instant::now();
                 let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         overlay.render(ctx);
@@ -423,6 +410,7 @@ impl WindowAppHandler {
 
                 // Tessellate egui shapes into primitives
                 let primitives = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
+                let egui_elapsed = t_egui.elapsed();
 
                 // Create screen descriptor for egui
                 let screen_descriptor = egui_wgpu::ScreenDescriptor {
@@ -430,59 +418,129 @@ impl WindowAppHandler {
                     pixels_per_point: self.egui_ctx.pixels_per_point(),
                 };
 
-                // Encode render commands (video + egui in same pass)
-                let mut encoder = renderer.device.create_command_encoder(
-                    &wgpu::CommandEncoderDescriptor { label: Some("frame-encoder") },
-                );
+                // Phase 3: Render encoding timing
+                let t_encode = std::time::Instant::now();
+
+                // Encode ALL work into a single command buffer:
+                //   pass 1: video frame (YUV or RGBA)
+                //   pass 2: egui overlay (if enabled)
+                let mut encoders: Vec<wgpu::CommandBuffer> = Vec::new();
 
                 {
-                    // Prepare video bind_group — select path based on frame format.
-                    // Uses pre-created bind groups from renderer — no per-frame allocation.
-                    let video_bind_group: Option<(&wgpu::BindGroup, &wgpu::RenderPipeline)> = if use_yuv_path {
-                        renderer.yuv_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline_yuv))
-                    } else {
-                        renderer.video_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline))
-                    };
-
-                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("composite-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &output_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
+                    let mut encoder = renderer.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some("frame-encoder") },
+                    );
 
                     // Render video frame if available
-                    if let Some((ref bind_group, pipeline)) = video_bind_group {
-                        render_pass.set_pipeline(pipeline);
-                        render_pass.set_bind_group(0, bind_group, &[]);
+                    if use_yuv_path {
+                        if let Some(bg) = &renderer.yuv_bind_group {
+                            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("yuv-pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &output_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            render_pass.set_pipeline(&renderer.pipeline_yuv);
+                            render_pass.set_bind_group(0, bg, &[]);
+                            render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
+                            render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                            render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
+                        }
+                    } else if let Some(bg) = &renderer.video_bind_group {
+                        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("rgba-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &output_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        render_pass.set_pipeline(&renderer.pipeline);
+                        render_pass.set_bind_group(0, bg, &[]);
                         render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
                         render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                         render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
                     }
 
-                    // Render egui overlay into the same render pass
-                    if let Some(ref mut egui_renderer) = self.egui_renderer {
-                        let _ = egui_renderer.render(
-                            &mut render_pass,
+                    encoders.push(encoder.finish());
+                }
+
+                // Render egui overlay into the SAME surface texture (LoadOp::Load to preserve video)
+                if let Some(ref mut egui_renderer) = self.egui_renderer {
+                    let mut encoder2 = renderer.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some("egui-encoder") },
+                    );
+                    {
+                        let mut render_pass = encoder2.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("egui-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &output_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+
+                        let static_pass: &mut wgpu::RenderPass<'static> =
+                            unsafe { std::mem::transmute(&mut render_pass) };
+                        egui_renderer.render(
+                            static_pass,
                             &primitives,
                             &screen_descriptor,
                         );
                     }
+                    encoders.push(encoder2.finish());
                 }
 
-                renderer.queue.submit(std::iter::once(encoder.finish()));
+                // Phase 4: Submit + present timing
+                let encode_elapsed = t_encode.elapsed();
+                let t_submit = std::time::Instant::now();
+                renderer.queue.submit(encoders.into_iter());
+                surface_texture.present();
+                let submit_elapsed = t_submit.elapsed();
+
+                // Periodic detailed timing log (every 30 frames)
+                if FRAME_COUNTER.load(Ordering::Relaxed) % 30 == 0 {
+                    debug!("RenderFrame: {:.2}ms total (upload={:.2}ms egui={:.2}ms encode={:.2}ms submit+present={:.2}ms) {}x{} YUV={}",
+                        (encode_elapsed + submit_elapsed).as_secs_f64() * 1000.0,
+                        upload_elapsed.as_secs_f64() * 1000.0,
+                        egui_elapsed.as_secs_f64() * 1000.0,
+                        encode_elapsed.as_secs_f64() * 1000.0,
+                        submit_elapsed.as_secs_f64() * 1000.0,
+                        size.width, size.height,
+                        if use_yuv_path { "YUV" } else { "RGBA" });
+                }
             } else {
                 // No new frame — just present the existing surface (vsync only, minimal GPU work)
+                surface_texture.present();
             }
-            surface_texture.present();
+            // Single present call — matches the single get_current_texture() above.
+            // (handled above inside if/else)
         }
     }
 
@@ -536,7 +594,15 @@ impl WindowAppHandler {
 
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
         if let winit::keyboard::Key::Character(ch) = &event.logical_key {
+            // 'q' to shutdown
             if ch.as_str() == "q" {
+                if let Some(proxy) = &self.wm.event_loop_proxy {
+                    let _ = proxy.send_event(WindowCommand::Shutdown);
+                }
+                return;
+            }
+            // Ctrl+C to shutdown (when window has focus)
+            if ch.as_str() == "c" && self.wm.input_manager.modifiers().control_key() {
                 if let Some(proxy) = &self.wm.event_loop_proxy {
                     let _ = proxy.send_event(WindowCommand::Shutdown);
                 }
@@ -603,9 +669,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     ) {
         match &event {
             WindowEvent::CloseRequested => {
-                if let Some(window) = &self.wm.window {
-                    window.set_visible(false);
-                    self.wm.visible = false;
+                // User clicked the close button — exit cleanly.
+                debug!("CloseRequested — shutting down");
+                if let Some(proxy) = &self.wm.event_loop_proxy {
+                    let _ = proxy.send_event(WindowCommand::Shutdown);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -719,3 +786,5 @@ impl WindowManager {
         attrs
     }
 }
+
+
