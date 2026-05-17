@@ -17,31 +17,53 @@
 #
 # Optional per-device capture settings (Story 9.1):
 #   - preferred_format: "nv12" | "yuyv" | "mjpeg" (default: nv12)
-#   - target_resolution: "WxH" (e.g., "2560x1440", default: 1920x1080)
+#   - target_resolution: "WxH" or { width: W, height: H }
+#     e.g. "2560x1440" or { width: 2560, height: 1440 } (default: 1920x1080)
 #   - target_fps: 1-120 (default: 60)
-# All are optional — omit to use negotiation defaults.
+#
+# Optional V4L2 hardware control overrides:
+#   - brightness: 0-255 (device native range, typically 127 = neutral)
+#   - contrast: 0-255 (device native range, typically 127 = neutral)
+#   - saturation: 0-255 (device native range, typically 127 = neutral)
+#   - hue: 0-255 (device native range, typically 127 = neutral)
+# Controls are applied after format negotiation, before streaming starts.
+# Omit or set to null to skip a control. Useful for matching OBS defaults.
 devices:
   - name: "Elgato HD60 X"
     by_id: "/dev/v4l/by-id/usb-Elgato_Game_Capture_HD60_X_00000001-video-index0"
     preferred_format: nv12
-    target_resolution: "2560x1440"
+    target_resolution: { width: 2560, height: 1440 }
     target_fps: 60
     yuv_color_range: limited
+    # Match OBS default V4L2 hardware control values (all 127 = neutral).
+    controls:
+      brightness: 127
+      contrast: 127
+      saturation: 127
+      hue: 127
 
   - name: "MacroSilicon Camera 1"
     by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3_Video_23456789-video-index0"
-    target_resolution: "1920x1080"
+    target_resolution: { width: 1920, height: 1080 }
     target_fps: 60
 
   - name: "MacroSilicon Camera 2"
     by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3_Video_12345678-video-index0"
-    target_resolution: "2560x1440"
+    target_resolution: { width: 2560, height: 1440 }
     target_fps: 30
 
   # Legacy device (no per-device capture settings — uses negotiation defaults):
   - name: "Main Capture Card"
     by_id: "/dev/v4l/by-id/usb-Elgato_Game_Key_12345678-video-if00"
     video_node: "/dev/video0"
+
+  # Example: partial controls (only override brightness and contrast)
+  # - name: "My Capture Card"
+  #   by_id: "/dev/v4l/by-id/..."
+  #   controls:
+  #     brightness: 130
+  #     contrast: 125
+  #     saturation: null  # skip this control
 
   # Add more devices as needed...
 

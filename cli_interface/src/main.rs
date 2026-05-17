@@ -42,6 +42,7 @@ use core_pipeline::{
     benchmark_yuv420_to_rgb24,
     VideoCapture,
 };
+use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
 use std::env;
@@ -103,8 +104,41 @@ fn create_capture_for_feed(app_config: &device_manager::AppConfig, feed_index: u
         "Creating capture from feed {} — device: {} ({})",
         feed_index, device.name, video_node
     );
-    debug!("create_capture_for_feed: calling new_auto for {}", video_node);
-    VideoCapture::new_auto(video_node)
+
+    // Build target spec from config (or use defaults)
+    let target = if let Some(res) = &device.target_resolution {
+        V4l2TargetSpec { width: res.width, height: res.height, fps: 60 }
+    } else {
+        V4l2TargetSpec { width: 1920, height: 1080, fps: 60 }
+    };
+
+    // Build V4L2 controls from config (or use defaults)
+    let controls = if let Some(ctrls) = &device.controls {
+        debug!("Device '{}' has V4L2 controls: brightness={:?} contrast={:?}",
+            device.name, ctrls.brightness, ctrls.contrast);
+        V4l2Controls {
+            brightness: ctrls.brightness,
+            contrast: ctrls.contrast,
+            saturation: ctrls.saturation,
+            hue: ctrls.hue,
+        }
+    } else {
+        debug!("Device '{}' has no V4L2 controls in config",
+            device.name);
+        Default::default()
+    };
+
+    // Try V4L2 first with full config, fall back to auto-detection
+    match VideoCapture::new_v4l2_with_config(video_node, target, controls) {
+        Ok(capture) => {
+            info!("V4L2 capture initialized successfully");
+            Ok(capture)
+        }
+        Err(e) => {
+            warn!("V4L2 init failed, falling back: {}", e);
+            VideoCapture::new_auto(video_node)
+        }
+    }
 }
 
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends

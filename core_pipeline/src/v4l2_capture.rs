@@ -218,11 +218,81 @@ mod ioctl {
     }
 
     // ================================================================
+    // V4L2 control IDs — from linux/videodev2.h
+    // ================================================================
+    pub const V4L2_CID_BASE: u32 = 0x00980900;
+    pub const V4L2_CID_BRIGHTNESS: u32 = V4L2_CID_BASE + 0;
+    pub const V4L2_CID_CONTRAST: u32 = V4L2_CID_BASE + 1;
+    pub const V4L2_CID_SATURATION: u32 = V4L2_CID_BASE + 2;
+    pub const V4L2_CID_HUE: u32 = V4L2_CID_BASE + 3;
+
+    // ================================================================
     // Format enumeration ioctl numbers — x86_64 Linux
     // ================================================================
     pub const VIDIOC_ENUM_FMT: u64 = 0xc0105602;   // _IOWR('V', 2, struct v4l2_fmtdesc)
     pub const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc018560a; // _IOWR('V', 10, struct v4l2_frmsizeenum)
     pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = 0xc018560b; // _IOWR('V', 11, struct v4l2_frmivalenum)
+
+    // ================================================================
+    // V4L2 control ioctls — x86_64 Linux
+    // VIDIOC_QUERYCTRL=0x800C5601, VIDIOC_G_CTRL=0x800C560F,
+    // VIDIOC_S_CTRL=0x400C560A
+    // ================================================================
+    pub const VIDIOC_QUERYCTRL: u64 = 0x800c5601;  // _IORW ('V', 1, 64)
+    pub const VIDIOC_G_CTRL: u64  = 0x800c560f;    // _IOWR ('V', 15, 64)
+    pub const VIDIOC_S_CTRL: u64  = 0x400c560a;    // _IOW   ('V', 12, 64)
+
+    // EXT_CTRLS ioctls — used by UVC devices like Elgato HD60 X
+    pub const V4L2_CTRL_CLASS_USER: u32 = 0x00009800;
+    pub const V4L2_CTRL_CLASS_UVC: u32 = 0x00990000;
+    pub const VIDIOC_G_EXT_CTRLS: u64 = 0xc01c562f; // _IOWR('V', 47, 32)
+    pub const VIDIOC_S_EXT_CTRLS: u64 = 0xc01c5631; // _IOWR('V', 49, 32)
+    pub const VIDIOC_TRY_EXT_CTRLS: u64 = 0xc01c5633; // _IOWR('V', 51, 32)
+
+    /// v4l2_queryctrl — 64 bytes (type[4] + base[4] + id[4] + type[4] + name[32] + minimum[4] + maximum[4] + step[4] + default[4])
+    #[repr(C)]
+    pub struct v4l2_queryctrl {
+        pub base: u32,
+        pub id: u32,
+        pub ty: u32,
+        pub name: [u8; 32],
+        pub minimum: i32,
+        pub maximum: i32,
+        pub step: i32,
+        pub default_value: i32,
+    }
+
+    /// v4l2_control — 8 bytes (id[4] + value[4])
+    #[repr(C)]
+    pub struct v4l2_control {
+        pub id: u32,
+        pub value: i32,
+    }
+
+    // ================================================================
+    // V4L2 EXT_CTRLS structs — for UVC devices that don't support
+    // standard VIDIOC_G/S_CTRL ioctls (e.g., Elgato HD60 X)
+    // ================================================================
+
+    /// v4l2_ext_control — 48 bytes on x86_64
+    #[repr(C)]
+    pub struct v4l2_ext_control {
+        pub id: u32,
+        pub reserved: [u32; 2],
+        pub size: u32,
+        pub __reserved: [u8; 36],
+        pub value: i32,
+    }
+
+    /// v4l2_ext_controls — 32 bytes on x86_64
+    #[repr(C)]
+    pub struct v4l2_ext_controls {
+        pub ctrl_class: u32,
+        pub count: u32,
+        pub error_idx: u32,
+        pub __reserved: u32,
+        pub controls: *mut v4l2_ext_control,
+    }
 
     // ================================================================
     // ioctl helper — uses syscall directly to avoid libc variadic-arg issues
@@ -239,8 +309,130 @@ mod ioctl {
 use ioctl::*;
 
 // ================================================================
-// Public data types for format enumeration and negotiation
+// V4L2 control helpers — uses EXT_CTRLS for UVC devices
+// (Elgato HD60 X requires VIDIOC_G/S_EXT_CTRLS, not G/S_CTRL)
 // ================================================================
+
+/// Get current value of a single V4L2 control using EXT_CTRLS.
+pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
+    let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
+    ext_ctrl.id = control_id;
+
+    let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
+    ext_ctrls.ctrl_class = V4L2_CTRL_CLASS_UVC;  // Elgato uses UVC class, not user class
+    ext_ctrls.count = 1;
+    ext_ctrls.controls = &mut ext_ctrl;
+
+    if unsafe {
+        v4l2_ioctl(fd, VIDIOC_G_EXT_CTRLS, &mut ext_ctrls as *mut _ as *mut libc::c_void)
+    } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("VIDIOC_G_EXT_CTRLS 0x{:08X}: {}", control_id, err));
+    }
+
+    Ok(ext_ctrl.value)
+}
+
+/// Set a V4L2 control value using EXT_CTRLS.
+pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, String> {
+    let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
+    ext_ctrl.id = control_id;
+    ext_ctrl.value = value;
+
+    let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
+    ext_ctrls.ctrl_class = V4L2_CTRL_CLASS_UVC;  // Elgato uses UVC class, not user class
+    ext_ctrls.count = 1;
+    ext_ctrls.controls = &mut ext_ctrl;
+
+    if unsafe {
+        v4l2_ioctl(fd, VIDIOC_S_EXT_CTRLS, &mut ext_ctrls as *mut _ as *mut libc::c_void)
+    } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("VIDIOC_S_EXT_CTRLS 0x{:08X}: {}", control_id, err));
+    }
+
+    Ok(ext_ctrl.value)
+}
+
+/// Set a V4L2 control using v4l2-ctl subprocess (fallback for devices like Elgato
+/// that don't expose controls via standard V4L2 ioctls).
+pub fn set_control_via_v4l2_ctl(device_path: &str, control_name: &str, value: i32) -> Result<(), String> {
+    let output = std::process::Command::new("v4l2-ctl")
+        .args(["--device", device_path, "--set-ctrl", &format!("{}={}", control_name, value)])
+        .output()
+        .map_err(|e| format!("Failed to run v4l2-ctl: {}", e))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("v4l2-ctl failed for {}: {}", control_name, stderr.trim()))
+    }
+}
+
+/// Apply V4L2 hardware control overrides to the device.
+/// Logs each control that is queried and set.
+/// Uses EXT_CTRLS first, falls back to v4l2-ctl subprocess for Elgato devices.
+pub fn apply_controls(
+    fd: RawFd,
+    device_path: &str,
+    controls: &V4l2Controls,
+) -> Result<(), String> {
+    eprintln!("V4L2 controls: brightness={:?} contrast={:?} saturation={:?} hue={:?}",
+        controls.brightness, controls.contrast, controls.saturation, controls.hue);
+    let mut any_set = false;
+    if controls.brightness.is_some() || controls.contrast.is_some()
+        || controls.saturation.is_some() || controls.hue.is_some()
+    {
+        any_set = true;
+    }
+    if !any_set {
+        debug!("No V4L2 control overrides to apply");
+        return Ok(());
+    }
+    let ctrl_map: [(u32, &str, Option<&i32>); 4] = [
+        (V4L2_CID_BRIGHTNESS, "brightness", controls.brightness.as_ref()),
+        (V4L2_CID_CONTRAST, "contrast", controls.contrast.as_ref()),
+        (V4L2_CID_SATURATION, "saturation", controls.saturation.as_ref()),
+        (V4L2_CID_HUE, "hue", controls.hue.as_ref()),
+    ];
+
+    for (id, name, override_val) in &ctrl_map {
+        // Try EXT_CTRLS first, then fall back to v4l2-ctl subprocess
+        if let Some(&val) = override_val {
+            // Attempt via EXT_CTRLS ioctl
+            match set_ext_control(fd, *id, val) {
+                Ok(_) => {
+                    info!("V4L2 {} set via EXT_CTRLS: {}", name, val);
+                    eprintln!("V4L2 {} set via EXT_CTRLS: {}", name, val);
+                    continue;
+                }
+                Err(e) => {
+                    debug!("EXT_CTRLS failed for '{}': {}, trying v4l2-ctl...", name, e);
+                }
+            }
+
+            // Fallback: use v4l2-ctl subprocess (works for Elgato HD60 X)
+            match set_control_via_v4l2_ctl(device_path, name, val) {
+                Ok(()) => {
+                    info!("V4L2 {} set via v4l2-ctl: {}", name, val);
+                    eprintln!("V4L2 {} set via v4l2-ctl: {} -> {}", name, "default", val);
+                }
+                Err(e) => {
+                    warn!("Failed to set V4L2 '{}': {}", name, e);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ================================================================
+// Public data types for format enumeration and negotiation
+// ===============================================================
 
 /// Represents a format supported by a V4L2 device.
 #[derive(Debug, Clone)]
@@ -305,6 +497,28 @@ pub struct TargetSpec {
     pub width: u32,
     pub height: u32,
     pub fps: u32, // target fps (exact match preferred, nearest accepted)
+}
+
+/// V4L2 device hardware control overrides.
+/// Applied after format negotiation, before streaming starts.
+#[derive(Debug, Clone, Default)]
+pub struct V4l2Controls {
+    pub brightness: Option<i32>,
+    pub contrast: Option<i32>,
+    pub saturation: Option<i32>,
+    pub hue: Option<i32>,
+}
+
+/// Query result for a single V4L2 control.
+#[derive(Debug, Clone)]
+pub struct V4l2ControlInfo {
+    pub id: u32,
+    pub name: String,
+    pub minimum: i32,
+    pub maximum: i32,
+    pub step: i32,
+    pub default_value: i32,
+    pub current_value: i32,
 }
 
 /// Result of format negotiation.
@@ -1028,8 +1242,14 @@ impl V4l2CaptureProvider {
     /// Create a new V4L2 capture provider with format negotiation.
     ///
     /// Opens the device, enumerates supported formats, negotiates the best
-    /// format matching the target spec, and configures the driver accordingly.
-    pub fn new(device_path: &str, pool: FramePool, target: TargetSpec) -> Result<Self, String> {
+    /// format matching the target spec, applies V4L2 hardware controls,
+    /// and configures the driver accordingly.
+    pub fn new(
+        device_path: &str,
+        pool: FramePool,
+        target: TargetSpec,
+        controls: V4l2Controls,
+    ) -> Result<Self, String> {
         eprintln!("V4L2CaptureProvider::new called for {}", device_path);
         info!("Opening V4L2 device: {}", device_path);
 
@@ -1431,6 +1651,11 @@ impl V4l2CaptureProvider {
             }
         }
         eprintln!("V4L2 init: all buffers queued");
+
+        // Apply V4L2 hardware controls (brightness, contrast, etc.)
+        if let Err(e) = apply_controls(fd, device_path, &controls) {
+            warn!("V4L2 control setup failed (non-fatal): {}", e);
+        }
 
         // Start streaming
         let type_val: u32 = V4L2_BUF_TYPE_VIDEO_CAPTURE;

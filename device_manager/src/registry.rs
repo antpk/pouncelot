@@ -52,6 +52,7 @@ impl DeviceRegistry {
                     target_fps: None,
                     audio_enabled: None,
                     audio_input_device: None,
+                    controls: None,
                 })
                 .collect(),
         };

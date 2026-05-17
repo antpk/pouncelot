@@ -164,8 +164,33 @@ impl VideoCapture {
     pub fn new_v4l2<S: AsRef<str>>(path: S) -> Result<Self, String> {
         let pool = FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY);
         let target = v4l2_capture::TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let provider = v4l2_capture::V4l2CaptureProvider::new(path.as_ref(), pool.clone(), target)?;
-        
+        let provider = v4l2_capture::V4l2CaptureProvider::new(
+            path.as_ref(), pool.clone(), target, Default::default(),
+        )?;
+
+        Ok(Self {
+            provider: Box::new(provider),
+            pool,
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
+            fps: 0,
+            latency_target_ms: 0,
+            #[cfg(feature = "telemetry")]
+            telemetry: telemetry::LatencyLogger::new(),
+        })
+    }
+
+    /// Create a VideoCapture with full V4L2 control configuration.
+    pub fn new_v4l2_with_config<S: AsRef<str>>(
+        path: S,
+        target: v4l2_capture::TargetSpec,
+        controls: v4l2_capture::V4l2Controls,
+    ) -> Result<Self, String> {
+        let pool = FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY);
+        let provider = v4l2_capture::V4l2CaptureProvider::new(
+            path.as_ref(), pool.clone(), target, controls,
+        )?;
+
         Ok(Self {
             provider: Box::new(provider),
             pool,

@@ -105,8 +105,26 @@ impl<'de> serde::Deserialize<'de> for TargetResolution {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum ResolutionInput {
+            /// String format: "2560x1440"
+            StringFormat(String),
+            /// Map format: { width: 2560, height: 1440 }
+            MapFormat { width: u32, height: u32 },
+        }
+
+        match ResolutionInput::deserialize(deserializer)? {
+            ResolutionInput::StringFormat(s) => s.parse().map_err(serde::de::Error::custom),
+            ResolutionInput::MapFormat { width, height } => {
+                if width == 0 || height == 0 {
+                    return Err(serde::de::Error::custom(
+                        "width and height must be greater than 0",
+                    ));
+                }
+                Ok(TargetResolution { width, height })
+            }
+        }
     }
 }
 
@@ -189,6 +207,23 @@ pub struct ConfigFile {
     pub devices: Vec<ConfigDevice>,
 }
 
+/// V4L2 hardware control overrides for a capture device.
+/// Values are in the device's native range (typically 0-255 for Elgato).
+/// Set to `None` to skip that control.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V4l2Controls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hue: Option<i32>,
+}
+
+
+
 /// Single device entry in the YAML config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDevice {
@@ -231,6 +266,11 @@ pub struct ConfigDevice {
     /// Auto-detected if omitted — matches the video device's ALSA sibling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_input_device: Option<String>,
+    /// V4L2 hardware control overrides. Applied to the capture device
+    /// before streaming starts. Values are in the device's native range
+    /// (typically 0-255 for Elgato devices). Set to `null` to skip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controls: Option<V4l2Controls>,
 }
 
 impl ConfigDevice {
@@ -252,6 +292,7 @@ impl ConfigDevice {
             target_fps: Some(60),
             audio_enabled: None,
             audio_input_device: None,
+            controls: None,
         }
     }
 
