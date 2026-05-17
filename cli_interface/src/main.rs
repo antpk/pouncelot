@@ -158,6 +158,7 @@ fn spawn_capture_thread(
             let frame_start = std::time::Instant::now();
 
             // Capture a frame and split YUYV into planes for GPU-side conversion
+            let t0 = frame_start;
             match core_pipeline::capture_and_split_planes(&mut capture) {
                 Ok(Some((width, height, y_plane, uv_plane))) => {
                     capture_count += 1;
@@ -216,6 +217,9 @@ fn spawn_capture_thread(
 
             // Maintain target FPS (account for processing time)
             let elapsed = frame_start.elapsed();
+            if capture_count % 60 == 0 {
+                eprintln!("CaptureThread: frame {} took {}ms (target {}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
+            }
             if elapsed < frame_interval {
                 std::thread::sleep(frame_interval - elapsed);
             }

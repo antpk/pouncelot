@@ -41,6 +41,7 @@ impl std::fmt::Display for DeviceStatus {
 /// A frame received from the capture thread via the crossbeam channel.
 /// For YUYV sources, carries separate Y and UV planes for GPU-side conversion.
 /// For non-YUYV sources (mock/ffmpeg), `uv_plane` is empty and `y_plane` contains RGBA data.
+#[derive(Clone)]
 pub struct IncomingFrame {
     pub width: u32,
     pub height: u32,
@@ -280,6 +281,9 @@ struct WindowAppHandler {
     egui_renderer: Option<egui_wgpu::Renderer>,
     /// wgpu surface format (for egui renderer).
     surface_format: wgpu::TextureFormat,
+    /// Track whether we have a new frame to render — skip render pass if nothing changed.
+    /// This avoids submitting GPU commands when the video frame hasn't changed.
+    frame_dirty: bool,
 }
 
 impl WindowAppHandler {
@@ -287,6 +291,7 @@ impl WindowAppHandler {
         Self {
             wm,
             egui_ctx: egui::Context::default(),
+            frame_dirty: false,
             egui_renderer: None,
             surface_format: wgpu::TextureFormat::Bgra8UnormSrgb,
         }
@@ -373,16 +378,14 @@ impl WindowAppHandler {
     }
 
     fn render(&mut self) {
-        // Debug: log every 60th frame to track render loop activity without spamming
         static FRAME_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let frame_num = FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if frame_num % 60 == 0 {
-            info!("Render cycle #{}", frame_num);
-        }
 
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
+
+            let t_render_start = std::time::Instant::now();
 
             // Update persistent frame texture(s) if new frame available.
             // YUV path: uv_plane non-empty → two-plane upload + GPU-side conversion.
@@ -409,71 +412,84 @@ impl WindowAppHandler {
 
             let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-            // Run egui overlay
-            let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
-                if let Some(ref overlay) = self.wm.overlay {
-                    overlay.render(ctx);
-                }
-            });
-
-            // Tessellate egui shapes into primitives
-            let primitives = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
-
-            // Create screen descriptor for egui
-            let screen_descriptor = egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [size.width, size.height],
-                pixels_per_point: self.egui_ctx.pixels_per_point(),
-            };
-
-            // Encode render commands (video + egui in same pass)
-            let mut encoder = renderer.device.create_command_encoder(
-                &wgpu::CommandEncoderDescriptor { label: Some("frame-encoder") },
-            );
-
-            {
-                // Prepare video bind_group — select path based on frame format.
-                // Uses pre-created bind groups from renderer — no per-frame allocation.
-                let video_bind_group: Option<(&wgpu::BindGroup, &wgpu::RenderPipeline)> = if use_yuv_path {
-                    renderer.yuv_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline_yuv))
-                } else {
-                    renderer.video_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline))
-                };
-
-                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("composite-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &output_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
+            // Only do full render work if we have a new frame or the overlay changed.
+            // Otherwise just present the existing surface to maintain vsync.
+            let elapsed = t_render_start.elapsed();
+            if frame_num % 60 == 0 {
+                eprintln!("RenderCycle #{:3}: {:.2}ms (dirty={})", frame_num, elapsed.as_secs_f64() * 1000.0, self.frame_dirty);
+            }
+            if !self.frame_dirty {
+                eprintln!("RenderSkip: frame #{frame_num}, skipping GPU work (no new frame)");
+            }
+            if self.frame_dirty {
+                // Run egui overlay
+                let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
+                    if let Some(ref overlay) = self.wm.overlay {
+                        overlay.render(ctx);
+                    }
                 });
 
-                // Render video frame if available
-                if let Some((ref bind_group, pipeline)) = video_bind_group {
-                    render_pass.set_pipeline(pipeline);
-                    render_pass.set_bind_group(0, bind_group, &[]);
-                    render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
-                    render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                    render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
+                // Tessellate egui shapes into primitives
+                let primitives = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
+
+                // Create screen descriptor for egui
+                let screen_descriptor = egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [size.width, size.height],
+                    pixels_per_point: self.egui_ctx.pixels_per_point(),
+                };
+
+                // Encode render commands (video + egui in same pass)
+                let mut encoder = renderer.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor { label: Some("frame-encoder") },
+                );
+
+                {
+                    // Prepare video bind_group — select path based on frame format.
+                    // Uses pre-created bind groups from renderer — no per-frame allocation.
+                    let video_bind_group: Option<(&wgpu::BindGroup, &wgpu::RenderPipeline)> = if use_yuv_path {
+                        renderer.yuv_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline_yuv))
+                    } else {
+                        renderer.video_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline))
+                    };
+
+                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("composite-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &output_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+
+                    // Render video frame if available
+                    if let Some((ref bind_group, pipeline)) = video_bind_group {
+                        render_pass.set_pipeline(pipeline);
+                        render_pass.set_bind_group(0, bind_group, &[]);
+                        render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
+                        render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                        render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
+                    }
+
+                    // Render egui overlay into the same render pass
+                    if let Some(ref mut egui_renderer) = self.egui_renderer {
+                        let _ = egui_renderer.render(
+                            &mut render_pass,
+                            &primitives,
+                            &screen_descriptor,
+                        );
+                    }
                 }
 
-                // Render egui overlay into the same render pass
-                if let Some(ref mut egui_renderer) = self.egui_renderer {
-                    let _ = egui_renderer.render(
-                        &mut render_pass,
-                        &primitives,
-                        &screen_descriptor,
-                    );
-                }
+                renderer.queue.submit(std::iter::once(encoder.finish()));
+            } else {
+                // No new frame — just present the existing surface (vsync only, minimal GPU work)
             }
-
-            renderer.queue.submit(std::iter::once(encoder.finish()));
             surface_texture.present();
         }
     }
@@ -494,9 +510,11 @@ impl WindowAppHandler {
                         collected.push(frame);
                     }
                 }
-                for frame in collected {
-                    self.wm.handle_frame(frame);
+                for frame in &collected {
+                    self.wm.handle_frame(frame.clone());
                 }
+                // Mark dirty only if we actually received frames
+                self.frame_dirty = !collected.is_empty();
                 // Render immediately — don't wait for next about_to_wait
                 self.render();
             }
@@ -587,9 +605,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                         collected.push(frame);
                     }
                 }
-                for frame in collected {
-                    self.wm.handle_frame(frame);
+                for frame in &collected {
+                    self.wm.handle_frame(frame.clone());
                 }
+                // Mark dirty only if we actually received frames
+                self.frame_dirty = !collected.is_empty();
                 self.render();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
@@ -616,9 +636,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // With Wait mode, this only fires when the event loop wakes up.
-        // Frame draining + rendering is handled in handle_window_command(RedrawRequested)
-        // or WindowEvent::RedrawRequested — no need to duplicate here.
+        // With Wait mode, this fires when the event loop wakes up.
+        // Frame draining is handled in RedrawRequested handlers.
 
         // Process device state changes from the monitor channel
         let mut device_requests: Vec<DeviceStateRequest> = Vec::new();
@@ -634,6 +653,19 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
+
+        // On Wayland, ControlFlow::Wait may not properly sleep if the compositor
+        // doesn't support idle notification. Add a tiny yield when no frames pending.
+        // Check if channel is empty — if so, yield to prevent spinning.
+        // If frames ARE pending, they'll be processed on the next RedrawRequested.
+        let has_pending = self.wm.frame_receiver.as_ref().map_or(false, |rx| {
+            // try_recv returns Err(Empty) if channel is empty
+            matches!(rx.try_recv(), Err(crossbeam::channel::TryRecvError::Empty))
+        });
+        if has_pending {
+            // Channel might have frames — yield briefly to let capture thread send
+            std::thread::yield_now();
+        }
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}

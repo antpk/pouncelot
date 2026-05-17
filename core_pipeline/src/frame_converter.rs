@@ -376,6 +376,7 @@ pub fn convert_yuyv422_to_yuv420p(yuyv_data: &[u8], width: u32, height: u32) -> 
 ///
 /// `(y_plane, uv_plane)` on success, or `None` if input is invalid.
 pub fn split_yuyv422_to_planes(yuyv_data: &[u8], width: u32, height: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+    let t0 = std::time::Instant::now();
     let width_u = width as usize;
     let height_u = height as usize;
     let expected_size = width_u * height_u * 2;
@@ -419,6 +420,16 @@ pub fn split_yuyv422_to_planes(yuyv_data: &[u8], width: u32, height: u32) -> Opt
                 uv_plane[uv_row_start + col + 1] = yuyv_data[src + 3]; // V
             }
         }
+    }
+
+    let elapsed = t0.elapsed();
+    let frame_num = std::sync::atomic::AtomicU64::new(0);
+    static SPLIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = SPLIT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if count % 60 == 0 {
+        eprintln!("SplitYUYV: {}x{} took {}ms (Y={}B UV={}B)",
+            width, height, elapsed.as_secs_f64() * 1000.0,
+            y_plane.len(), uv_plane.len());
     }
 
     debug!(
