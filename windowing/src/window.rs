@@ -734,7 +734,8 @@ impl WindowAppHandler {
         // Create simple wgpu overlay renderer (draws colored rects on top of video).
         // Use a fallback format — the pipeline will be recreated at render time
         // if the actual swap chain texture format differs (handles compositor switches).
-        let overlay_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        // Linear (no auto-gamma) — overlay UI elements are solid colors, no sRGB needed
+        let overlay_format = wgpu::TextureFormat::Rgba8Unorm;
         self.overlay_renderer = Some(OverlayRenderer::new(&renderer.device, &renderer.queue, overlay_format));
 
         self.wm.window = Some(window);

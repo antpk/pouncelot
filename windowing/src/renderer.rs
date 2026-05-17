@@ -311,12 +311,33 @@ impl Renderer {
         contrast: f32,
     ) -> Self {
         let caps = surface.get_capabilities(&adapter);
+
+        // Prefer sRGB format for the swapchain (standard for displays), but also
+        // advertise the linear format in view_formats so wgpu can handle implicit
+        // conversions correctly between render target and presentation.
         let format = caps
             .formats
             .iter()
             .find(|f| f.is_srgb())
             .copied()
             .unwrap_or(caps.formats[0]);
+
+        // Advertise the linear (non-sRGB) variant so wgpu knows to convert
+        // linear→sRGB on present. Must match surface format's channel layout —
+        // only sRGB-ness can differ per wgpu validation rules.
+        let view_formats = if format.is_srgb() {
+            // Find the non-sRGB equivalent of this format.
+            // wgpu requires view_formats to have the same channel layout,
+            // only differing in sRGB-ness.
+            let non_srgb = match format {
+                wgpu::TextureFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8Unorm,
+                _ => format, // fallback — shouldn't happen for known sRGB formats
+            };
+            vec![non_srgb]
+        } else {
+            vec![]
+        };
 
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
@@ -325,7 +346,7 @@ impl Renderer {
             height,
             present_mode: PresentMode::Fifo,
             alpha_mode: CompositeAlphaMode::Auto,
-            view_formats: vec![],
+            view_formats,
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
@@ -621,6 +642,9 @@ impl Renderer {
     pub fn create_texture_rgba(&self, width: u32, height: u32, rgba_bytes: &[u8]) -> wgpu::Texture {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame-texture-rgba"),
+            // Linear (no auto-gamma) — video data from YUV→RGB is already in linear space
+            // Writing to sRGB would apply a second gamma, making everything too bright.
+            format: wgpu::TextureFormat::Rgba8Unorm,
             size: Extent3d {
                 width,
                 height,
@@ -629,7 +653,6 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -667,6 +690,9 @@ impl Renderer {
     pub fn create_texture(&mut self, width: u32, height: u32, rgba_bytes: &[u8]) -> wgpu::Texture {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame-texture"),
+            // Linear (no auto-gamma) — video data from YUV→RGB is already in linear space
+            // Writing to sRGB would apply a second gamma, making everything too bright.
+            format: wgpu::TextureFormat::Rgba8Unorm,
             size: Extent3d {
                 width,
                 height,
@@ -675,7 +701,6 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -819,6 +844,9 @@ impl Renderer {
             }
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("persistent-frame-texture"),
+                // Linear (no auto-gamma) — video data from YUV→RGB is already in linear space
+                // Writing to sRGB would apply a second gamma, making everything too bright.
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 size: Extent3d {
                     width,
                     height,
@@ -827,7 +855,6 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
                 view_formats: &[],
             });

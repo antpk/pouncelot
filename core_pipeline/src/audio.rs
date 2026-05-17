@@ -82,6 +82,8 @@ pub struct RingBuffer {
 
 impl RingBuffer {
     pub fn new(capacity: usize) -> Self {
+        // Enforce minimum capacity to prevent panic on zero-capacity (e.g., latency_ms=0).
+        let capacity = capacity.max(64);
         Self {
             inner: Mutex::new(RingBufferInner {
                 buffer: vec![0i16; capacity],
@@ -163,7 +165,8 @@ impl RingBuffer {
         if full {
             0
         } else {
-            capacity - Self::calc_avail(read, write, capacity, false)
+            // Pass `full` through to calc_avail for correct accounting.
+            capacity - Self::calc_avail(read, write, capacity, full)
         }
     }
 }
@@ -615,14 +618,20 @@ fn parse_alsa_device_name(name: &str) -> Option<(i32, String)> {
     // Format: plughw:CARDINDEX,DEV or hw:CARD=NAME,DEV
     if let Some(comma_pos) = name.find(',') {
         let prefix = &name[..comma_pos];
-        // Try integer card index (e.g., "plughw:3")
-        if let Ok(idx) = prefix.trim().parse::<i32>() {
-            return Some((idx, String::new()));
-        }
-        // Try CARD=NAME format (e.g., "plughw:CARD=X")
+        // Try CARD=NAME format first (e.g., "plughw:CARD=X")
         if let Some(eq_pos) = prefix.find('=') {
             let card_name = prefix[eq_pos + 1..].to_string();
             return Some((-1, card_name));
+        }
+        // Try integer card index after colon (e.g., "plughw:3")
+        if let Some(colon_pos) = prefix.find(':') {
+            if let Ok(idx) = prefix[colon_pos + 1..].trim().parse::<i32>() {
+                return Some((idx, String::new()));
+            }
+        }
+        // Fallback: try parsing the whole prefix as an integer
+        if let Ok(idx) = prefix.trim().parse::<i32>() {
+            return Some((idx, String::new()));
         }
     }
     None
@@ -766,7 +775,7 @@ pub struct AudioCaptureStream {
     input_device_name: Option<String>,
     stream: Mutex<Option<cpal::Stream>>,
     ring_buffer: Arc<RingBuffer>,
-    active: Mutex<bool>,
+    active: Arc<Mutex<bool>>,
     /// Configured sample rate for this capture stream.
     config_sample_rate: u32,
 }
@@ -787,7 +796,7 @@ impl AudioCaptureStream {
             input_device_name,
             stream: Mutex::new(None),
             ring_buffer: Arc::new(RingBuffer::new(capacity)),
-            active: Mutex::new(false),
+            active: Arc::new(Mutex::new(false)),
             config_sample_rate: sample_rate,
         }
     }
@@ -811,6 +820,8 @@ impl AudioCaptureStream {
         let ring_buffer = self.ring_buffer.clone();
         let card_name_1 = self.card_name.clone();
         let card_name_2 = self.card_name.clone();
+        // Share the active flag with the error callback for disconnect detection.
+        let active_err = Arc::clone(&self.active);
 
         let stream = device
             .build_input_stream(
@@ -824,6 +835,10 @@ impl AudioCaptureStream {
                 },
                 move |err| {
                     error!("[audio-capture {}] stream error: {}", card_name_2, err);
+                    // Mark capture as inactive so the pipeline knows the device
+                    // has disconnected and can alert the user.
+                    let mut a = active_err.lock().unwrap();
+                    *a = false;
                 },
                 None,
             )
@@ -833,8 +848,10 @@ impl AudioCaptureStream {
 
         let mut s = self.stream.lock().unwrap();
         *s = Some(stream);
-        let mut a = self.active.lock().unwrap();
-        *a = true;
+        {
+            let mut a = self.active.lock().unwrap();
+            *a = true;
+        }
 
         info!(
             "[audio-capture {}] started: device={:?}, rate={}Hz, channels={}",
@@ -941,7 +958,7 @@ impl AudioCaptureStream {
 /// Uses a single shared ring buffer that can be swapped when the active capture device changes.
 pub struct AudioPlaybackStream {
     stream: Mutex<Option<cpal::Stream>>,
-    active: Mutex<bool>,
+    active: Arc<Mutex<bool>>,
     /// Shared ring buffer — swapped via set_ring_buffer() when active device changes.
     ring_buffer: Arc<Mutex<Arc<RingBuffer>>>,
     output_device_name: Option<String>,
@@ -953,7 +970,7 @@ impl AudioPlaybackStream {
         let empty_rb = Arc::new(RingBuffer::new(960)); // 10ms at 48kHz stereo
         Self {
             stream: Mutex::new(None),
-            active: Mutex::new(false),
+            active: Arc::new(Mutex::new(false)),
             ring_buffer: Arc::new(Mutex::new(empty_rb)),
             output_device_name,
         }
@@ -1000,8 +1017,10 @@ impl AudioPlaybackStream {
 
         let mut s = self.stream.lock().unwrap();
         *s = Some(stream);
-        let mut a = self.active.lock().unwrap();
-        *a = true;
+        {
+            let mut a = self.active.lock().unwrap();
+            *a = true;
+        }
 
         info!("[audio-playback] started: device={:?}", self.output_device_name);
         Ok(())
@@ -1135,6 +1154,7 @@ impl AudioPipeline {
             return Ok(());
         }
 
+        // Start playback stream (feeds silence until first capture data arrives).
         let mut playback = AudioPlaybackStream::new(self.config.output_device.clone());
         playback.start()?;
         self.playback = Some(playback);
@@ -1146,11 +1166,6 @@ impl AudioPipeline {
                 warn!("[audio-pipeline] failed to start capture '{}': {}", name, e);
             }
         }
-
-        // Start playback with silence until the first feed switch.
-        let mut playback = AudioPlaybackStream::new(self.config.output_device.clone());
-        playback.start()?;
-        self.playback = Some(playback);
 
         info!(
             "[audio-pipeline] started, {} capture streams active",
@@ -1177,6 +1192,7 @@ impl AudioPipeline {
             self.active_device = Some(device_name.to_string());
         } else {
             warn!("[audio-pipeline] unknown device '{}' for audio switch", device_name);
+            return Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", device_name)));
         }
 
         Ok(())

@@ -176,7 +176,7 @@ pub fn default_config_path() -> PathBuf {
 ///
 /// Creates `~/.config/project-x/` (or the resolved path's directory)
 /// if it doesn't already exist.
-pub fn ensure_config_dir(path: &PathBuf) -> Result<(), std::io::Error> {
+pub fn ensure_config_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -462,7 +462,9 @@ fn default_channels() -> u16 {
     2
 }
 fn default_capture_latency_ms() -> u32 {
-    10
+    // Synced with core_pipeline::audio::default_capture_latency_ms() to prevent
+    // the YAML config from silently overriding the safer default.
+    20
 }
 
 impl AudioConfig {

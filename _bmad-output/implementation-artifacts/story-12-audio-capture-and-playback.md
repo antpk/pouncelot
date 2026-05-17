@@ -2,7 +2,7 @@
 title: 'Audio Capture & Low-Latency Playback from Capture Cards'
 type: 'feature'
 created: '2026-05-13'
-status: 'review'
+status: done
 baseline_commit: ''
 context: []
 ---
@@ -291,3 +291,20 @@ All previously known issues have been fixed:
 - Elgato HD60 X audio quality at 20ms latency
 - MacroSilicon Camera 1 & 2 audio capture and playback
 - Feed switching with no audio lag or visual glitches
+
+## Code Review — 2026-05-14
+
+Adversarial review (Blind Hunter, Edge Case Hunter, Acceptance Auditor, Performance Auditor) found and fixed:
+
+| Severity | Issue | Fix |
+|----------|-------|-----|
+| CRITICAL | Double `AudioPlaybackStream` creation in `start()` | Removed duplicate, single creation after all captures registered |
+| MAJOR | `calc_free()` ignored `full` flag → wrong free_space() accounting | Pass `full` through to `calc_avail()` |
+| MAJOR | `set_active_device()` always returned Ok even on unknown device | Returns `Err(AudioError::NoCaptureDevice)` when not found |
+| MAJOR | `parse_alsa_device_name()` can't parse `plughw:3,0` | Extract integer after colon: `prefix[colon_pos+1..].parse()` |
+| MAJOR | Ring buffer panics on zero capacity (latency_ms=0) | Enforce `capacity.max(64)` in `new()` |
+| MAJOR | Default latency mismatch (20ms vs 10ms) | Synced device_manager default to 20ms |
+| MAJOR | No disconnect detection in stream error callback | Error callback now sets `active=false` via shared `Arc<Mutex<bool>>` |
+| MINOR | `ensure_config_dir()` takes `&PathBuf` | Changed to idiomatic `&Path` |
+
+Commit: `6e70a50` (initial) + follow-up fix commit

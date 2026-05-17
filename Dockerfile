@@ -30,4 +30,11 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
+# Persistent volumes for Cargo dependency cache.
+# Mounted from named volumes (managed via the Makefile) to avoid
+# re-downloading dependencies on every run.
+# Note: /app/target is NOT a volume — it lives on the host filesystem
+# via the $(PWD):/app bind mount in the Makefile.
+VOLUME ["/usr/local/cargo/registry", "/usr/local/cargo/git"]
+
 # No COPY needed — source is always mounted via -v in Makefile

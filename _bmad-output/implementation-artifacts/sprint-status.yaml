@@ -115,5 +115,5 @@ development_status:
   epic-10: in-progress
   10-0-mjpeg-source-quality-investigation: done
   10-1-ui-overlay-mouse-interaction-and-edge-detection: done
-  10-2-audio-capture-and-low-latency-playback: review
+  10-2-audio-capture-and-low-latency-playback: done
   epic-10-retrospective: optional
