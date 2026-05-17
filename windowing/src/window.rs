@@ -73,9 +73,6 @@ pub struct WindowManager {
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
     /// Receiver for frames from the capture thread.
     frame_receiver: Option<Receiver<IncomingFrame>>,
-    /// Frame arrival notification — event loop polls this in about_to_wait.
-    /// When notified, it means a new frame is available in the frame channel.
-    frame_notify_receiver: Option<std::sync::mpsc::Receiver<()>>,
     device_state_receiver: Option<std::sync::mpsc::Receiver<DeviceStateRequest>>,
     /// Last rendered frame data — persisted so render() can re-draw it when no new frame arrives.
     /// Tuple: (width, height, y_plane, uv_plane). Empty uv_plane signals RGBA fallback path.
@@ -100,7 +97,6 @@ impl WindowManager {
             active_feed: 0,
             visible: false,
             event_loop_proxy: None,
-            frame_notify_receiver: None,
             frame_receiver: None,
             device_state_receiver: None,
             last_frame: None,
@@ -236,12 +232,10 @@ impl WindowManager {
         frame_receiver: Receiver<IncomingFrame>,
         device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>,
         redraw_proxy_holder: std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>,
-        frame_notify_receiver: std::sync::mpsc::Receiver<()>,
     ) {
         info!("Starting winit event loop (WaitUntil mode — timeout-based idle)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
-        self.frame_notify_receiver = Some(frame_notify_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
         // Use WaitUntil with a ~16ms timeout (one frame interval at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically

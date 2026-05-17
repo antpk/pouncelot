@@ -1,4 +1,4 @@
-.PHONY: build test dev-test check clean clean-appimage appimage dist
+.PHONY: build test dev-test check clean clean-appimage appimage dist release
 
 build:
 	podman build -t project-x-build .
@@ -26,3 +26,10 @@ appimage:
 	bash scripts/build-appimage.sh
 
 dist: appimage  # appimage already ensures container image exists
+
+release:
+	@if ! podman inspect project-x-build >/dev/null 2>&1; then \
+		echo "Container image not found, building..."; \
+		$(MAKE) build; \
+	fi
+	podman run --rm -v $(PWD):/app:Z project-x-build cargo build --release

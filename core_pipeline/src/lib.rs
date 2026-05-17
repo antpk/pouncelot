@@ -17,7 +17,8 @@ pub mod frame_converter;
 pub mod v4l2_capture;
 
 pub use frame_converter::benchmark_yuv420_to_rgb24;
-pub use frame_converter::split_yuyv422_to_planes;
+pub use frame_converter::YuvPlanePool;
+pub use frame_converter::VideoConverter;
 
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
@@ -65,6 +66,10 @@ impl VideoCaptureProvider for FfmpegProvider {
 pub struct VideoCapture {
     provider: Box<dyn VideoCaptureProvider>,
     pool: FramePool,
+    /// Cached swscale context — avoids per-frame allocation.
+    converter: frame_converter::VideoConverter,
+    /// Pre-allocated Y/UV buffer pool for YUYV plane splitting — eliminates per-frame heap alloc churn.
+    yuv_plane_pool: frame_converter::YuvPlanePool,
     /// Target frames per second (for telemetry/monitoring).
     fps: u32,
     /// Target latency in milliseconds (for telemetry/monitoring).
@@ -100,6 +105,8 @@ impl VideoCapture {
                 stream_index,
             }),
             pool: FramePool::new(pool_capacity),
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
@@ -132,6 +139,8 @@ impl VideoCapture {
                 stream_index,
             }),
             pool: FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY),
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
@@ -149,6 +158,8 @@ impl VideoCapture {
         Ok(Self {
             provider: Box::new(provider),
             pool,
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
@@ -173,6 +184,8 @@ impl VideoCapture {
         Self {
             provider: Box::new(mock_capture::MockVideoCapture::new(max_frames)),
             pool: FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY),
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
@@ -185,6 +198,8 @@ impl VideoCapture {
         Self {
             provider: Box::new(mock_capture::MockVideoCapture::new(max_frames)),
             pool: FramePool::new(pool_capacity),
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
@@ -223,6 +238,8 @@ impl VideoCapture {
                 stream_index,
             }),
             pool: FramePool::new(config.buffer_count as usize),
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: config.fps,
             latency_target_ms: config.latency_target_ms,
             #[cfg(feature = "telemetry")]
@@ -276,13 +293,14 @@ impl VideoCapture {
 ///
 /// # Arguments
 ///
-/// * `video` — An ffmpeg Video frame (must be YUV420P format).
+/// * `video` — An ffmpeg Video frame.
+/// * `converter` — Cached swscale context for YUYV→YUV420P conversion.
 ///
 /// # Returns
 ///
 /// A `Vec<u8>` containing the contiguous YUV420P data, or `None` if extraction fails
 /// (including format mismatch).
-pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
+pub fn extract_yuv420p(video: &ffmpeg::frame::Video, converter: &mut VideoConverter) -> Option<Vec<u8>> {
     let format = video.format();
     let width = video.width() as u32;
     let height = video.height() as u32;
@@ -305,7 +323,7 @@ pub fn extract_yuv420p(video: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
                 yuyv_data.extend_from_slice(&yuyv_plane[row_start..row_start + copy_len]);
             }
         }
-        return frame_converter::convert_yuyv422_to_yuv420p(&yuyv_data, width, height);
+        return converter.convert_yuyv422_to_yuv420p(&yuyv_data, width, height);
     }
 
     // Handle YUV420P format (direct extraction)
@@ -394,10 +412,10 @@ pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32
         return Ok(None);
     }
 
-    let yuv_data = extract_yuv420p(video)
+    let yuv_data = extract_yuv420p(video, &mut capture.converter)
         .ok_or_else(|| "Failed to extract YUV420P data from frame".to_string())?;
 
-    let rgb = frame_converter::convert_yuv420_to_rgb24(&yuv_data, width, height)
+    let rgb = capture.converter.convert_yuv420_to_rgb24(&yuv_data, width, height)
         .ok_or_else(|| "YUV→RGB conversion failed".to_string())?;
 
     Ok(Some((width, height, rgb)))
@@ -451,25 +469,27 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
             }
         }
 
-        match split_yuyv422_to_planes(&yuyv_packed, width, height) {
-            Some((y_plane, uv_plane)) => Ok(Some((width, height, y_plane, uv_plane))),
+        // Use pooled buffers — pre-allocated, filled in-place, then cloned for channel send.
+        // The pool eliminates per-frame heap allocation churn; cloning is a single memcpy
+        // (no allocator pressure) since the data is immediately moved to the renderer.
+        match capture.yuv_plane_pool.split_yuyv422_to_planes(&yuyv_packed, width, height) {
+            Some((y_slice, uv_slice)) => {
+                Ok(Some((width, height, y_slice.to_vec(), uv_slice.to_vec())))
+            }
             None => Err("Failed to split YUYV planes".to_string()),
         }
     } else {
-        // Fallback: non-YUYV source → use existing conversion path on already-captured frame
-        let yuv_data = match extract_yuv420p(video) {
+        // Fallback: non-YUYV source → direct YUV→RGBA via swscale (single-pass)
+        let yuv_data = match extract_yuv420p(video, &mut capture.converter) {
             Some(data) => data,
             None => return Err("Failed to extract YUV data from frame".to_string()),
         };
-        let rgb_data = match frame_converter::convert_yuv420_to_rgb24(&yuv_data, width, height) {
+        // Use swscale RGBA output directly — eliminates RGB→RGBA double conversion
+        let rgba_data = match capture.converter.convert_yuv420_to_rgba8(&yuv_data, width, height) {
             Some(data) => data,
-            None => return Err("YUV→RGB conversion failed".to_string()),
+            None => return Err("YUV→RGBA conversion failed".to_string()),
         };
         // Return RGBA data in y_plane slot; uv_plane empty signals RGBA fallback
-        let rgba_data: Vec<u8> = rgb_data
-            .chunks_exact(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-            .collect();
         Ok(Some((width, height, rgba_data, Vec::new())))
     }
 }

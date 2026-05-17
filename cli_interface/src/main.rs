@@ -127,7 +127,6 @@ fn spawn_capture_thread(
     app_config: device_manager::AppConfig,
     shutdown: Arc<AtomicBool>,
     _drop_counter: Arc<AtomicU64>,
-    frame_notify_tx: std::sync::mpsc::Sender<()>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -190,28 +189,21 @@ fn spawn_capture_thread(
                             let phase_b_elapsed = t_phase_b.elapsed();
                             let has_backpressure = phase_b_elapsed.as_secs_f64() * 1000.0 > 1.0;
 
-                            // Phase C: Event loop notification
-                            let t_phase_c = std::time::Instant::now();
-
-                            // Signal the event loop that a new frame is available.
-                            let _ = frame_notify_tx.send(());
                             // Wake the event loop to process this frame immediately.
                             if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
                                 let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
                             }
 
-                            let phase_c_elapsed = t_phase_c.elapsed();
-                            let total_frame_time = phase_a_elapsed + phase_b_elapsed + phase_c_elapsed;
+                            let total_frame_time = phase_a_elapsed + phase_b_elapsed;
 
                             // Periodic detailed timing log (every 60 frames)
                             if capture_count % 60 == 0 {
                                 debug!(
-                                    "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms notify={:.2}ms) {}x{} Y={}B UV={}B",
+                                    "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms) {}x{} Y={}B UV={}B",
                                     capture_count,
                                     total_frame_time.as_secs_f64() * 1000.0,
                                     phase_a_elapsed.as_secs_f64() * 1000.0,
                                     phase_b_elapsed.as_secs_f64() * 1000.0,
-                                    phase_c_elapsed.as_secs_f64() * 1000.0,
                                     width, height,
                                     y_len, uv_len
                                 );
@@ -422,10 +414,6 @@ fn main() {
     // WindowManager reads it to show instability indicator (yellow border).
     let drop_counter = Arc::new(AtomicU64::new(0));
 
-    // Frame arrival notification — separate from the frame channel.
-    // This is a zero-capacity channel that only signals "there's work to do".
-    let (frame_notify_tx, frame_notify_rx) = std::sync::mpsc::channel::<()>();
-
     // Shared proxy holder — WindowManager sets it before starting the event loop.
     // Capture thread uses it to wake the event loop when a new frame arrives.
     let redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
@@ -439,7 +427,6 @@ fn main() {
         config.clone(),
         shutdown.clone(),
         drop_counter.clone(),
-        frame_notify_tx,
         redraw_proxy_holder,
     );
     info!(
@@ -454,7 +441,7 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    wm.run(frame_rx, device_state_rx, redraw_proxy_clone, frame_notify_rx);
+    wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
 
     // Shutdown sequence — execute in reverse dependency order
     info!("Shutting down...");

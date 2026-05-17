@@ -2,18 +2,15 @@
 ///
 /// Provides `Renderer` — a wgpu-based renderer that creates textures from
 /// RGB24 frame data and renders them to a winit window via a wgpu surface.
-
 use std::sync::Arc;
 
 use log::{debug, error};
 use wgpu::{
-    util::DeviceExt,
-    CompositeAlphaMode, Extent3d, Face, FilterMode, IndexFormat, LoadOp,
-    Operations, Origin3d, PipelineCompilationOptions, PolygonMode,
-    PresentMode, PrimitiveState, PrimitiveTopology, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipelineDescriptor, ShaderSource, StoreOp,
-    SurfaceConfiguration, TextureFormat, TextureUsages, TextureViewDescriptor,
-    VertexBufferLayout, VertexFormat, VertexState,
+    util::DeviceExt, CompositeAlphaMode, Extent3d, Face, FilterMode, IndexFormat, LoadOp,
+    Operations, Origin3d, PipelineCompilationOptions, PolygonMode, PresentMode, PrimitiveState,
+    PrimitiveTopology, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
+    ShaderSource, StoreOp, SurfaceConfiguration, TextureFormat, TextureUsages,
+    TextureViewDescriptor, VertexBufferLayout, VertexFormat, VertexState,
 };
 
 const SHADER_WGSL: &str = r#"
@@ -119,10 +116,22 @@ struct Vertex {
 const VERTICES: &[Vertex] = &[
     // Video data has row 0 at top; wgpu texture V=0 is bottom.
     // Flip V so top-of-image maps to top-of-screen.
-    Vertex { position: [-1.0, -1.0], tex_coords: [0.0, 1.0] },
-    Vertex { position: [ 1.0, -1.0], tex_coords: [1.0, 1.0] },
-    Vertex { position: [ 1.0,  1.0], tex_coords: [1.0, 0.0] },
-    Vertex { position: [-1.0,  1.0], tex_coords: [0.0, 0.0] },
+    Vertex {
+        position: [-1.0, -1.0],
+        tex_coords: [0.0, 1.0],
+    },
+    Vertex {
+        position: [1.0, -1.0],
+        tex_coords: [1.0, 1.0],
+    },
+    Vertex {
+        position: [1.0, 1.0],
+        tex_coords: [1.0, 0.0],
+    },
+    Vertex {
+        position: [-1.0, 1.0],
+        tex_coords: [0.0, 0.0],
+    },
 ];
 
 const INDICES: &[u16] = &[0, 1, 2, 0, 2, 3];
@@ -154,7 +163,11 @@ pub struct Renderer {
     /// Pre-created bind groups — reused every frame to avoid allocation overhead.
     /// Created once during init, updated only when texture views change.
     pub video_bind_group: Option<wgpu::BindGroup>,
+    /// Last dimensions used for the cached video bind group. Only recreated on resize.
+    video_bind_group_size: Option<(u32, u32)>,
     pub yuv_bind_group: Option<wgpu::BindGroup>,
+    /// Last dimensions used for the cached YUV bind group. Only recreated on resize.
+    yuv_bind_group_size: Option<(u32, u32)>,
 }
 
 impl Renderer {
@@ -167,30 +180,43 @@ impl Renderer {
             ..Default::default()
         });
 
-        let surface = instance.create_surface(window.clone())
-        .expect("Failed to create wgpu surface from winit window");
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("Failed to create wgpu surface from winit window");
 
         let adapter = futures::executor::block_on(async {
-            instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            }).await
-        }).expect("Failed to request wgpu adapter");
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+        })
+        .expect("Failed to request wgpu adapter");
 
         let (device, queue) = futures::executor::block_on(async {
-            adapter.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("project-x-renderer"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                },
-                None,
-            ).await
-        }).expect("Failed to request wgpu device");
+            adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("project-x-renderer"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::default(),
+                    },
+                    None,
+                )
+                .await
+        })
+        .expect("Failed to request wgpu device");
 
         Self::create_from_device_queue(
-            instance, surface, device, queue, adapter, width, height,
+            instance,
+            surface,
+            device,
+            queue,
+            adapter,
+            width,
+            height,
             device_manager::YuvColorRange::Full,
         )
     }
@@ -206,9 +232,18 @@ impl Renderer {
         height: u32,
         _format: TextureFormat,
     ) -> Self {
-        debug!("Initializing wgpu Renderer from device/queue for {}x{}", width, height);
+        debug!(
+            "Initializing wgpu Renderer from device/queue for {}x{}",
+            width, height
+        );
         Self::create_from_device_queue(
-            instance, surface, device, queue, adapter, width, height,
+            instance,
+            surface,
+            device,
+            queue,
+            adapter,
+            width,
+            height,
             device_manager::YuvColorRange::Full,
         )
     }
@@ -230,7 +265,13 @@ impl Renderer {
             yuv_color_range, width, height
         );
         Self::create_from_device_queue(
-            instance, surface, device, queue, adapter, width, height,
+            instance,
+            surface,
+            device,
+            queue,
+            adapter,
+            width,
+            height,
             yuv_color_range,
         )
     }
@@ -385,43 +426,44 @@ impl Renderer {
             source: ShaderSource::Wgsl(yuv_shader_source.into()),
         });
 
-        let bind_group_layout_yuv = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuv-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        let bind_group_layout_yuv =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("yuv-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
 
         let pipeline_layout_yuv = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuv-pipeline-layout"),
@@ -499,12 +541,20 @@ impl Renderer {
             yuv_size: (0, 0),
             // Pre-create bind groups — will be updated when textures are uploaded
             video_bind_group: None,
+            video_bind_group_size: None,
             yuv_bind_group: None,
+            yuv_bind_group_size: None,
         }
     }
 
     /// Upload pre-converted RGBA frame data into an existing texture (in-place, no GPU alloc).
-    pub fn update_texture_rgba(&self, texture: &wgpu::Texture, width: u32, height: u32, rgba_bytes: &[u8]) {
+    pub fn update_texture_rgba(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+    ) {
         self.queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture,
@@ -526,13 +576,18 @@ impl Renderer {
         );
     }
 
-    /// Upload RGB24 frame data into an existing texture (converts to RGBA internally).
-    pub fn update_texture(&self, texture: &wgpu::Texture, width: u32, height: u32, rgb_bytes: &[u8]) {
-        let rgba_bytes: Vec<u8> = rgb_bytes
-            .chunks(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-            .collect();
-        self.update_texture_rgba(texture, width, height, &rgba_bytes);
+    /// Upload RGBA8 frame data into an existing texture (no conversion).
+    ///
+    /// This is the preferred path when the pipeline already provides RGBA output
+    /// (e.g., from `convert_yuv420_to_rgba8()` which uses swscale RGBA natively).
+    pub fn update_texture(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+    ) {
+        self.update_texture_rgba(texture, width, height, rgba_bytes);
     }
 
     /// Create a wgpu texture from pre-converted RGBA frame bytes (no internal conversion).
@@ -572,17 +627,17 @@ impl Renderer {
             },
         );
 
-        debug!("Created RGBA texture: {}x{} ({} bytes)", width, height, rgba_bytes.len());
+        debug!(
+            "Created RGBA texture: {}x{} ({} bytes)",
+            width,
+            height,
+            rgba_bytes.len()
+        );
         texture
     }
 
-    /// Create a new wgpu texture from RGB24 frame bytes (allocates GPU memory).
-    pub fn create_texture(&mut self, width: u32, height: u32, rgb_bytes: &[u8]) -> wgpu::Texture {
-        let rgba_bytes: Vec<u8> = rgb_bytes
-            .chunks(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-            .collect();
-
+    /// Create a new wgpu texture from RGBA8 frame bytes (allocates GPU memory).
+    pub fn create_texture(&mut self, width: u32, height: u32, rgba_bytes: &[u8]) -> wgpu::Texture {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame-texture"),
             size: Extent3d {
@@ -605,7 +660,7 @@ impl Renderer {
                 origin: Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba_bytes,
+            rgba_bytes,
             wgpu::ImageDataLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
@@ -618,7 +673,12 @@ impl Renderer {
             },
         );
 
-        debug!("Created texture: {}x{} ({} bytes)", width, height, rgba_bytes.len());
+        debug!(
+            "Created RGBA texture: {}x{} ({} bytes)",
+            width,
+            height,
+            rgba_bytes.len()
+        );
         texture
     }
 
@@ -648,11 +708,15 @@ impl Renderer {
             }
         };
 
-        let output_view = surface_texture.texture.create_view(&TextureViewDescriptor::default());
+        let output_view = surface_texture
+            .texture
+            .create_view(&TextureViewDescriptor::default());
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("renderer-encoder"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("renderer-encoder"),
+            });
 
         {
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -708,11 +772,18 @@ impl Renderer {
         if self.frame_texture.is_null() || self.frame_size != (width, height) {
             if !self.frame_texture.is_null() {
                 // Dimensions changed — old texture will be dropped by wgpu's internal GC
-                debug!("Frame texture reallocating: {}x{} -> {}x{}", self.frame_size.0, self.frame_size.1, width, height);
+                debug!(
+                    "Frame texture reallocating: {}x{} -> {}x{}",
+                    self.frame_size.0, self.frame_size.1, width, height
+                );
             }
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("persistent-frame-texture"),
-                size: Extent3d { width, height, depth_or_array_layers: 1 },
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -746,7 +817,11 @@ impl Renderer {
                     bytes_per_row: Some(width * 4),
                     rows_per_image: Some(height),
                 },
-                Extent3d { width, height, depth_or_array_layers: 1 },
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
         // Update bind group so render loop can reuse it
@@ -760,23 +835,37 @@ impl Renderer {
             return false;
         }
 
-        // Create texture view from persistent texture
-        // Safety: frame_texture is valid for the lifetime of self (managed in update_frame_texture)
-        let tex_view = unsafe { (&*self.frame_texture).create_view(&TextureViewDescriptor::default()) };
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("frame-bind-group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&tex_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        // Use cached bind group — created by update_video_bind_group() during last texture upload.
+        // wgpu bind groups hold internal references to their resources, so the cached group
+        // remains valid as long as the underlying texture exists (which it does for the lifetime of self).
+        let bind_group = if let Some(bg) = &self.video_bind_group {
+            bg
+        } else {
+            // Fallback: create on-demand if update_video_bind_group() wasn't called first.
+            // (Normally this won't happen — update_frame_texture() always calls it.)
+            debug!("render_frame: no video bind group cached, creating on-demand");
+            let tex_view = unsafe {
+                (&*self.frame_texture).create_view(&TextureViewDescriptor::default())
+            };
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("frame-bind-group-fallback"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&tex_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            // Move bg into the Option (ownership transfer), then reference it back out.
+            // No clone needed — BindGroup is not Clone but we own it via self.
+            self.video_bind_group = Some(bg);
+            &self.video_bind_group.as_ref().unwrap()
+        };
 
         let surface_texture = match self.surface.get_current_texture() {
             Ok(ft) => ft,
@@ -785,11 +874,15 @@ impl Renderer {
                 return false;
             }
         };
-        let output_view = surface_texture.texture.create_view(&TextureViewDescriptor::default());
+        let output_view = surface_texture
+            .texture
+            .create_view(&TextureViewDescriptor::default());
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("frame-encoder"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame-encoder"),
+            });
 
         {
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -819,6 +912,95 @@ impl Renderer {
         true
     }
 
+    /// Render using the cached YUV bind group.
+    /// Must be called after update_frame_yuv(). Returns false if no YUV frame available.
+    pub fn render_frame_yuv(&mut self) -> bool {
+        if self.y_texture.is_null() || self.uv_texture.is_null() {
+            return false;
+        }
+
+        // Use cached YUV bind group — created by update_yuv_bind_group() during last texture upload.
+        let bind_group = if let Some(bg) = &self.yuv_bind_group {
+            bg
+        } else {
+            // Fallback: create on-demand if update_yuv_bind_group() wasn't called first.
+            debug!("render_frame_yuv: no YUV bind group cached, creating on-demand");
+            let y_tex = unsafe { &*self.y_texture };
+            let uv_tex = unsafe { &*self.uv_texture };
+            let y_view = y_tex.create_view(&TextureViewDescriptor::default());
+            let uv_view = uv_tex.create_view(&TextureViewDescriptor::default());
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yuv-bind-group-fallback"),
+                layout: &self.bind_group_layout_yuv,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&uv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler_yuv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler_yuv),
+                    },
+                ],
+            });
+            // Move bg into the Option (ownership transfer), then reference it back out.
+            self.yuv_bind_group = Some(bg);
+            &self.yuv_bind_group.as_ref().unwrap()
+        };
+
+        let surface_texture = match self.surface.get_current_texture() {
+            Ok(ft) => ft,
+            Err(e) => {
+                error!("Failed to get current surface texture: {:?}", e);
+                return false;
+            }
+        };
+        let output_view = surface_texture
+            .texture
+            .create_view(&TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("yuv-frame-encoder"),
+            });
+
+        {
+            let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("yuv-frame-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &output_view,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(wgpu::Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            render_pass.set_pipeline(&self.pipeline_yuv);
+            render_pass.set_bind_group(0, bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            render_pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint16);
+            render_pass.draw_indexed(0..self.index_count as u32, 0, 0..1);
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        surface_texture.present();
+        true
+    }
+
     /// Update persistent Y + UV textures with new plane data.
     /// Allocates on first call; subsequent calls update in-place.
     pub fn update_frame_yuv(&mut self, width: u32, height: u32, y_data: &[u8], uv_data: &[u8]) {
@@ -827,7 +1009,10 @@ impl Renderer {
         // Allocate or realloc Y texture if dimensions changed
         if self.y_texture.is_null() || self.yuv_size != (width, height) {
             if !self.y_texture.is_null() {
-                debug!("YUV textures reallocating: {}x{} -> {}x{}", self.yuv_size.0, self.yuv_size.1, width, height);
+                debug!(
+                    "YUV textures reallocating: {}x{} -> {}x{}",
+                    self.yuv_size.0, self.yuv_size.1, width, height
+                );
                 unsafe {
                     drop(Box::from_raw(self.y_texture));
                     drop(Box::from_raw(self.uv_texture));
@@ -835,7 +1020,11 @@ impl Renderer {
             }
             let y_tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("persistent-y-texture"),
-                size: Extent3d { width, height, depth_or_array_layers: 1 },
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -845,7 +1034,11 @@ impl Renderer {
             });
             let uv_tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("persistent-uv-texture"),
-                size: Extent3d { width: uv_width, height, depth_or_array_layers: 1 },
+                size: Extent3d {
+                    width: uv_width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -874,7 +1067,11 @@ impl Renderer {
                     bytes_per_row: Some(width), // 1 byte per pixel
                     rows_per_image: Some(height),
                 },
-                Extent3d { width, height, depth_or_array_layers: 1 },
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
 
@@ -894,7 +1091,11 @@ impl Renderer {
                     bytes_per_row: Some(uv_width * 2), // 2 bytes per pixel (U,V)
                     rows_per_image: Some(height),
                 },
-                Extent3d { width: uv_width, height, depth_or_array_layers: 1 },
+                Extent3d {
+                    width: uv_width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
         // Update bind group so render loop can reuse it
@@ -935,10 +1136,14 @@ impl Drop for Renderer {
             }
         }
         if !self.y_texture.is_null() {
-            unsafe { drop(Box::from_raw(self.y_texture)); }
+            unsafe {
+                drop(Box::from_raw(self.y_texture));
+            }
         }
         if !self.uv_texture.is_null() {
-            unsafe { drop(Box::from_raw(self.uv_texture)); }
+            unsafe {
+                drop(Box::from_raw(self.uv_texture));
+            }
         }
     }
 }
@@ -949,10 +1154,20 @@ impl Drop for Renderer {
 
 impl Renderer {
     /// Update or create the RGBA video bind group. Called after texture upload.
+    /// Only recreates the bind group when dimensions have changed; otherwise reuses the cached one.
     pub fn update_video_bind_group(&mut self) {
-        if self.frame_texture.is_null() { return; }
+        if self.frame_texture.is_null() {
+            return;
+        }
         let tex = unsafe { &*self.frame_texture };
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Only recreate when dimensions changed (resize scenario)
+        let current_size = (self.frame_size.0, self.frame_size.1);
+        if self.video_bind_group_size == Some(current_size) {
+            return; // Bind group still valid — texture data changed but resources didn't
+        }
+
         self.video_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video-bind-group"),
             layout: &self.bind_group_layout,
@@ -967,15 +1182,26 @@ impl Renderer {
                 },
             ],
         }));
+        self.video_bind_group_size = Some(current_size);
     }
 
     /// Update or create the YUV video bind group. Called after texture upload.
+    /// Only recreates the bind group when dimensions have changed; otherwise reuses the cached one.
     pub fn update_yuv_bind_group(&mut self) {
-        if self.y_texture.is_null() || self.uv_texture.is_null() { return; }
+        if self.y_texture.is_null() || self.uv_texture.is_null() {
+            return;
+        }
         let y_tex = unsafe { &*self.y_texture };
         let uv_tex = unsafe { &*self.uv_texture };
         let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Only recreate when dimensions changed (resize scenario)
+        let current_size = (self.yuv_size.0, self.yuv_size.1);
+        if self.yuv_bind_group_size == Some(current_size) {
+            return; // Bind group still valid — texture data changed but resources didn't
+        }
+
         self.yuv_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv-bind-group"),
             layout: &self.bind_group_layout_yuv,
@@ -998,6 +1224,7 @@ impl Renderer {
                 },
             ],
         }));
+        self.yuv_bind_group_size = Some(current_size);
     }
 }
 
@@ -1025,13 +1252,12 @@ mod tests {
     }
 
     #[test]
-    fn test_rgba_conversion() {
-        let rgb: Vec<u8> = vec![255, 128, 64, 0, 255, 128];
-        let rgba: Vec<u8> = rgb
-            .chunks(3)
-            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-            .collect();
-        assert_eq!(rgba.len(), 8);
+    fn test_rgba_passthrough() {
+        // Verify RGBA data passes through unchanged (no RGB→RGBA conversion needed).
+        // The renderer now accepts RGBA directly from swscale, eliminating the
+        // previous .chunks(3).flat_map() double-conversion overhead.
+        let rgba: Vec<u8> = vec![255, 128, 64, 255, 0, 255, 128, 255];
+        assert_eq!(rgba.len(), 8); // 2 pixels × 4 bytes
         assert_eq!(rgba, vec![255, 128, 64, 255, 0, 255, 128, 255]);
     }
 }

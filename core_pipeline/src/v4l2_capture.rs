@@ -405,7 +405,7 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         let data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
 
         if count < 5 || count % 60 == 0 {
-            eprintln!("V4L2 frame {}: captured {} bytes buf_idx={} ({}x{})", count, data.len(), buf_idx, self.width, self.height);
+            debug!("V4L2 frame {}: captured {} bytes buf_idx={} ({}x{})", count, data.len(), buf_idx, self.width, self.height);
         }
 
         debug!(
