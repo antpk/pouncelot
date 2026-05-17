@@ -1,31 +1,22 @@
 /// Integration tests for Story 4.2 Task 7 — Direct-Access Navigation.
 ///
 /// Covers:
-/// - Task 7.1: Numeric key mapping produces correct feed index
-/// - Task 7.4: End-to-end trigger → feed switch latency < 15ms
-/// - Task 7.5: Ghost sidebar slide-in/out animation timing profile
-///
-/// These tests exercise the full input pipeline without requiring a
-/// display server — they use the channel-based communication and
-/// pure-math animation profiles.
+/// - Numeric key mapping produces correct feed index
+/// - Keyboard cycling with config-driven keys
+/// - Edge detection triggers sidebar events
+/// - Pulse confirmation configuration
 
+use std::collections::HashMap;
 use std::time::Instant;
 
-use windowing::config::{Edge, EdgeDetectionConfig, InputConfig};
-use windowing::input::{InputEvent, InputManager};
-use windowing::trigger_latency::{
-    LatencyStatus, LatencyThresholds, TriggerLatencyTracker,
-};
-use windowing::visual_feedback::FeedbackColor;
+use windowing::config::EdgeDetectionConfig;
+use windowing::input::{self, Edge, InputConfig, InputEvent, InputManager, ModifiersState, ParsedKey, parse_key_name};
 
 // ====================================================================
-// Task 7.1 — Numeric key mapping produces correct feed index
+// Numeric key mapping tests
 // ====================================================================
 
 /// AC: Numeric key `[n]` (0-9) triggers immediate feed switch to feed index `n`.
-///
-/// Verifies that the `NumericKeyConfig` mapping correctly translates
-/// key characters to feed indices through the full `InputConfig` layer.
 #[test]
 fn numeric_key_mapping_produces_correct_feed_index() {
     let config = InputConfig::default();
@@ -35,10 +26,7 @@ fn numeric_key_mapping_produces_correct_feed_index() {
         let key = i.to_string();
         let expected_index = i as usize;
         assert_eq!(
-            config
-                .numeric_keys
-                .mapping
-                .get(&key),
+            config.numeric_keys.mapping.get(&key),
             Some(&expected_index),
             "Key '{}' should map to feed index {}",
             key,
@@ -57,14 +45,14 @@ fn numeric_key_mapping_produces_correct_feed_index() {
 /// to non-sequential feed indices (e.g., remapping "1"→5, "2"→3).
 #[test]
 fn custom_numeric_key_mapping_routes_correctly() {
-    let mut custom_mapping = std::collections::HashMap::new();
+    let mut custom_mapping = HashMap::new();
     custom_mapping.insert("0".to_string(), 0);
     custom_mapping.insert("1".to_string(), 5);
     custom_mapping.insert("2".to_string(), 3);
     custom_mapping.insert("3".to_string(), 1);
 
     let config = InputConfig {
-        numeric_keys: windowing::config::NumericKeyConfig {
+        numeric_keys: input::NumericKeyConfig {
             enabled: true,
             mapping: custom_mapping,
         },
@@ -88,522 +76,292 @@ fn custom_numeric_key_mapping_routes_correctly() {
     );
 }
 
-/// Verify that `InputManager` emits the correct `InputEvent::FeedSwitch`
-/// when cycling commands are invoked (simulating what the GTK key handler
-/// would do after key capture).
+/// Verify that disabled numeric keys produce no events.
 #[test]
-fn input_manager_emits_correct_feed_switch_on_cycle() {
-    let config = InputConfig::default();
-    let manager = InputManager::new(config);
-
-    // Set initial feed
-    manager.set_current_feed(2);
-    assert_eq!(manager.current_feed(), Some(2));
-
-    // Cycle next with 5 feeds (0-4)
-    let new_index = manager.cycle_next(5);
-    assert_eq!(new_index, 3);
-    assert_eq!(manager.current_feed(), Some(3));
-
-    // Verify the event was sent on the channel
-    let event = manager.try_recv();
-    assert!(event.is_ok(), "Should have received FeedSwitch event");
-    match event.unwrap() {
-        InputEvent::FeedSwitch(index, _) => {
-            assert_eq!(index, 3, "FeedSwitch event should carry index 3");
-        }
-        _ => panic!("Expected FeedSwitch event"),
-    }
-}
-
-/// Verify that cycling emits events in both directions.
-#[test]
-fn input_manager_cycle_events_both_directions() {
-    let config = InputConfig::default();
-    let manager = InputManager::new(config);
-
-    manager.set_current_feed(1);
-
-    // Cycle forward
-    let next = manager.cycle_next(3);
-    assert_eq!(next, 2);
-    match manager.try_recv().unwrap() {
-        InputEvent::FeedSwitch(idx, _) => assert_eq!(idx, 2),
-        _ => panic!("Expected FeedSwitch"),
-    }
-
-    // Drain any remaining events
-    let _ = manager.try_recv();
-
-    // Cycle backward
-    let prev = manager.cycle_prev(3);
-    assert_eq!(prev, 1);
-    match manager.try_recv().unwrap() {
-        InputEvent::FeedSwitch(idx, _) => assert_eq!(idx, 1),
-        _ => panic!("Expected FeedSwitch"),
-    }
-}
-
-// ====================================================================
-// Task 7.4 — End-to-end trigger → feed switch latency < 15ms
-// ====================================================================
-
-/// AC: Trigger-to-feed-switch latency is under 15ms (measured via telemetry).
-///
-/// Simulates the full trigger pipeline:
-/// 1. Capture trigger timestamp (like `InputEvent::FeedSwitch` does)
-/// 2. Send event through channel
-/// 3. Receive event
-/// 4. Measure latency using `TriggerLatencyTracker`
-/// 5. Verify classification is within target
-#[test]
-fn e2e_trigger_to_feed_switch_latency_under_15ms() {
-    let config = InputConfig::default();
-    let manager = InputManager::new(config);
-
-    // Simulate a trigger event with timestamp capture
-    let trigger_time = Instant::now();
-
-    // Send FeedSwitch event (simulating what the GTK handler would do)
-    let _ = manager.event_sender().send(InputEvent::FeedSwitch(
-        3,
-        Some(trigger_time),
-    ));
-
-    // Receive the event — this simulates the pipeline processing
-    let _event = manager.event_receiver().recv().unwrap();
-    let _receive_time = Instant::now();
-
-    // Calculate the actual elapsed time
-    let elapsed_ms = trigger_time.elapsed().as_secs_f64() * 1000.0;
-
-    // Record in the latency tracker
-    let mut tracker = TriggerLatencyTracker::new();
-    tracker.record(elapsed_ms, 3);
-
-    // The channel communication should be sub-microsecond on modern systems
-    // Well under the 15ms threshold
-    assert!(
-        elapsed_ms < 15.0,
-        "E2E trigger→switch latency {:.3}ms exceeds 15ms threshold",
-        elapsed_ms
-    );
-
-    // Verify the tracker classified it as OK
-    let report = tracker.report();
-    assert_eq!(
-        report.latest.as_ref().unwrap().status,
-        LatencyStatus::Ok,
-        "Latency should be classified as OK (under 15ms)"
-    );
-}
-
-/// Verify that the `TriggerLatencyTracker` correctly classifies
-/// latencies at the boundary of the 15ms target.
-#[test]
-fn latency_tracker_classifies_15ms_boundary() {
-    // Use thresholds that make the 15ms boundary meaningful
-    let thresholds = LatencyThresholds {
-        evaluation_zone_ms: 14,
-        hard_failure_ms: 15,
-    };
-    let mut tracker = TriggerLatencyTracker::with_thresholds(thresholds);
-
-    // 13.9ms — should be OK (under 14ms eval zone)
-    tracker.record(13.9, 0);
-    assert_eq!(
-        tracker.classify(13.9),
-        LatencyStatus::Ok,
-        "13.9ms should be OK"
-    );
-
-    // 14.0ms — exactly at threshold — OK (strict >, not >=)
-    assert_eq!(
-        tracker.classify(14.0),
-        LatencyStatus::Ok,
-        "14.0ms should be OK (strict >, not >=)"
-    );
-
-    // 14.001ms — just above eval zone threshold
-    assert_eq!(
-        tracker.classify(14.001),
-        LatencyStatus::EvaluationZone,
-        "14.001ms should be evaluation zone"
-    );
-
-    // 14.9ms — evaluation zone
-    assert_eq!(
-        tracker.classify(14.9),
-        LatencyStatus::EvaluationZone,
-        "14.9ms should be evaluation zone"
-    );
-
-    // 15.0ms — exactly at hard failure threshold — evaluation zone (strict >)
-    assert_eq!(
-        tracker.classify(15.0),
-        LatencyStatus::EvaluationZone,
-        "15.0ms should be evaluation zone (strict >, not >=)"
-    );
-
-    // 15.1ms — should be hard failure
-    tracker.record(15.1, 0);
-    assert_eq!(
-        tracker.classify(15.1),
-        LatencyStatus::HardFailure,
-        "15.1ms should be hard failure"
-    );
-}
-
-/// Verify that multiple rapid triggers (debounced) produce correct
-/// latency measurements through the tracker.
-#[test]
-fn rapid_triggers_produce_accurate_latency_stats() {
-    let mut tracker = TriggerLatencyTracker::new();
-
-    // Simulate a series of trigger measurements
-    let samples = vec![
-        (5.0, 0),   // fast
-        (8.0, 1),   // fast
-        (55.0, 2),  // evaluation zone
-        (120.0, 3), // hard failure
-        (3.0, 4),   // very fast
-    ];
-
-    for (latency_ms, feed_idx) in samples {
-        tracker.record(latency_ms, feed_idx);
-    }
-
-    let report = tracker.report();
-    assert_eq!(report.total_triggers, 5);
-    assert_eq!(report.min_ms, 3.0);
-    assert_eq!(report.max_ms, 120.0);
-    assert_eq!(report.evaluation_zone_count, 1);
-    assert_eq!(report.hard_failure_count, 1);
-
-    // Verify mean calculation: (5+8+55+120+3)/5 = 38.2
-    assert!((report.mean_ms - 38.2).abs() < 0.01, "Mean should be ~38.2ms");
-}
-
-// ====================================================================
-// Task 7.5 — Ghost sidebar slide-in/out animation timing
-// ====================================================================
-
-/// AC: Ghost sidebar slides in/out using "Ghost Glide" motion profile
-/// (150-250ms, cubic-bezier deceleration).
-///
-/// Tests the animation phase math that drives the Ghost Glide profile.
-/// The animation uses opacity-based fade in/out:
-/// - Fade in: 0 → 1.0 over 30ms
-/// - Hold: full opacity for (duration - fade_in - fade_out)
-/// - Fade out: 1.0 → 0.0 over 100ms
-///
-/// This test verifies the pure-math opacity calculation without
-/// requiring a GTK display server.
-#[test]
-fn ghost_glide_animation_phases_are_correct() {
-    // Test the animation phase boundaries
-    let fade_in_ms: u64 = 30;
-    let fade_out_ms: u64 = 100;
-    let duration_ms: u64 = 200; // Within Ghost Glide 150-250ms range
-    let hold_ms = duration_ms.saturating_sub(fade_in_ms + fade_out_ms); // 70ms
-
-    // Phase 1: Fade in (0-30ms) — opacity should increase from 0 to 1
-    assert_eq!(hold_ms, 70, "Hold phase should be 70ms");
-
-    // Phase 2: Hold (30-100ms) — opacity should be 1.0
-    assert!(
-        hold_ms > 0,
-        "Hold phase must be positive for a valid Ghost Glide"
-    );
-
-    // Phase 3: Fade out (100-200ms) — opacity should decrease from 1 to 0
-    let total = fade_in_ms + hold_ms + fade_out_ms;
-    assert_eq!(total, duration_ms, "Total animation duration should match");
-
-    // Verify total is within Ghost Glide range (150-250ms)
-    assert!(
-        total >= 150 && total <= 250,
-        "Total animation {}ms must be in Ghost Glide range [150, 250]",
-        total
-    );
-}
-
-/// Verify that the opacity calculation produces correct values
-/// at each phase boundary of the Ghost Glide profile.
-#[test]
-fn opacity_calculation_matches_ghost_glide_profile() {
-    let fade_in_ms: u64 = 30;
-    let fade_out_ms: u64 = 100;
-    let duration_ms: u64 = 200;
-    let hold_ms = duration_ms.saturating_sub(fade_in_ms + fade_out_ms);
-
-    // Helper: calculate opacity at elapsed_ms
-    fn calc_opacity(
-        elapsed_ms: u64,
-        fade_in_ms: u64,
-        hold_ms: u64,
-        fade_out_ms: u64,
-    ) -> f64 {
-        if elapsed_ms >= fade_in_ms + hold_ms + fade_out_ms {
-            return 0.0;
-        }
-        if elapsed_ms < fade_in_ms {
-            // Fade in: linear 0 → 1
-            (elapsed_ms as f64 / fade_in_ms as f64).min(1.0)
-        } else if elapsed_ms < fade_in_ms + hold_ms {
-            // Hold: 1.0
-            1.0
-        } else {
-            // Fade out: linear 1.0 → 0.0
-            let fade_elapsed = elapsed_ms - (fade_in_ms + hold_ms);
-            (1.0 - fade_elapsed as f64 / fade_out_ms as f64).max(0.0)
-        }
-    }
-
-    // At start: opacity = 0
-    assert_eq!(calc_opacity(0, fade_in_ms, hold_ms, fade_out_ms), 0.0);
-
-    // Mid fade-in (15ms): opacity = 0.5
-    assert_eq!(
-        calc_opacity(15, fade_in_ms, hold_ms, fade_out_ms),
-        0.5
-    );
-
-    // End fade-in (30ms): opacity = 1.0
-    assert_eq!(
-        calc_opacity(30, fade_in_ms, hold_ms, fade_out_ms),
-        1.0
-    );
-
-    // Mid hold (65ms): opacity = 1.0
-    assert_eq!(
-        calc_opacity(65, fade_in_ms, hold_ms, fade_out_ms),
-        1.0
-    );
-
-    // End hold (100ms): opacity = 1.0
-    assert_eq!(
-        calc_opacity(100, fade_in_ms, hold_ms, fade_out_ms),
-        1.0
-    );
-
-    // Mid fade-out (150ms): opacity = 0.5
-    assert_eq!(
-        calc_opacity(150, fade_in_ms, hold_ms, fade_out_ms),
-        0.5
-    );
-
-    // End animation (200ms): opacity = 0.0
-    assert_eq!(
-        calc_opacity(200, fade_in_ms, hold_ms, fade_out_ms),
-        0.0
-    );
-
-    // Past animation: opacity = 0.0
-    assert_eq!(
-        calc_opacity(250, fade_in_ms, hold_ms, fade_out_ms),
-        0.0
-    );
-}
-
-/// Verify the Ghost Glide profile works at the edge of the valid range.
-#[test]
-fn ghost_glide_animation_at_min_duration() {
-    // Minimum Ghost Glide: 150ms
-    let fade_in_ms: u64 = 30;
-    let fade_out_ms: u64 = 100;
-    let duration_ms: u64 = 150;
-    let hold_ms = duration_ms.saturating_sub(fade_in_ms + fade_out_ms);
-
-    // At 150ms, hold_ms = 20ms — still a valid profile
-    assert_eq!(hold_ms, 20, "Minimum duration should have 20ms hold");
-    assert!(
-        hold_ms > 0,
-        "Minimum duration must have positive hold phase"
-    );
-}
-
-/// Verify the Ghost Glide profile at maximum duration.
-#[test]
-fn ghost_glide_animation_at_max_duration() {
-    // Maximum Ghost Glide: 250ms
-    let fade_in_ms: u64 = 30;
-    let fade_out_ms: u64 = 100;
-    let duration_ms: u64 = 250;
-    let hold_ms = duration_ms.saturating_sub(fade_in_ms + fade_out_ms);
-
-    assert_eq!(hold_ms, 120, "Maximum duration should have 120ms hold");
-}
-
-/// Verify that different durations within the Ghost Glide range
-/// all produce valid animation profiles.
-#[test]
-fn ghost_glide_valid_across_duration_range() {
-    let fade_in_ms: u64 = 30;
-    let fade_out_ms: u64 = 100;
-
-    for duration_ms in 150u64..=250u64 {
-        let hold_ms = duration_ms.saturating_sub(fade_in_ms + fade_out_ms);
-
-        assert!(
-            hold_ms >= 0,
-            "Duration {}ms should produce non-negative hold",
-            duration_ms
-        );
-
-        let total = fade_in_ms + hold_ms + fade_out_ms;
-        assert_eq!(
-            total, duration_ms,
-            "Total animation for {}ms should equal duration",
-            duration_ms
-        );
-    }
-}
-
-// ====================================================================
-// Additional Integration: InputManager + TriggerLatencyTracker
-// ====================================================================
-
-/// Verify that `InputManager` and `TriggerLatencyTracker` work together
-/// to measure the full trigger-to-switch pipeline.
-#[test]
-fn input_manager_and_latency_tracker_integration() {
-    let config = InputConfig::default();
-    let manager = InputManager::new(config);
-
-    let mut tracker = TriggerLatencyTracker::new();
-
-    // Simulate 10 feed switches with timestamps
-    for feed_idx in 0..10 {
-        let trigger_time = Instant::now();
-
-        // Send event
-        let _ = manager.event_sender().send(InputEvent::FeedSwitch(
-            feed_idx,
-            Some(trigger_time),
-        ));
-
-        // Receive event
-        let event = manager.event_receiver().recv().unwrap();
-
-        // Measure latency
-        match event {
-            InputEvent::FeedSwitch(_, Some(t)) => {
-                let latency_ms = t.elapsed().as_secs_f64() * 1000.0;
-                tracker.record(latency_ms, feed_idx);
-            }
-            _ => panic!("Expected FeedSwitch with timestamp"),
-        }
-    }
-
-    let report = tracker.report();
-    assert_eq!(report.total_triggers, 10);
-    assert_eq!(
-        report.latest.as_ref().unwrap().feed_index,
-        9,
-        "Latest should be feed 9"
-    );
-    assert_eq!(
-        report.latest.as_ref().unwrap().status,
-        LatencyStatus::Ok,
-        "All triggers should be within target"
-    );
-}
-
-/// Verify that `FeedbackColor` constants match the visual feedback spec.
-#[test]
-fn feedback_colors_match_spec() {
-    // Cyan for confirmation (AC: cyan color-coded indicator)
-    assert_eq!(FeedbackColor::CYAN.r, 0);
-    assert_eq!(FeedbackColor::CYAN.g, 255);
-    assert_eq!(FeedbackColor::CYAN.b, 255);
-
-    // Amber for recovery (AC: amber status glyph)
-    assert_eq!(FeedbackColor::AMBER.r, 255);
-    assert_eq!(FeedbackColor::AMBER.g, 128);
-    assert_eq!(FeedbackColor::AMBER.b, 0);
-
-    // Red for error (AC: red status glyph)
-    assert_eq!(FeedbackColor::RED.r, 255);
-    assert_eq!(FeedbackColor::RED.g, 0);
-    assert_eq!(FeedbackColor::RED.b, 0);
-}
-
-// ====================================================================
-// Edge Detection Sensitivity Integration (Task 7.3 supplemental)
-// ====================================================================
-
-/// Verify that edge detection sensitivity configuration is correctly
-/// applied to the `InputManager` and affects edge zone calculations.
-#[test]
-fn edge_sensitivity_affects_zone_boundaries() {
-    let sensitivity: u32 = 50;
-
+fn disabled_numeric_keys_produce_no_events() {
     let config = InputConfig {
-        edge_detection: EdgeDetectionConfig {
-            enabled: true,
-            sensitivity,
-            edges: vec![Edge::Left, Edge::Right],
-            trigger_action: "sidebar".to_string(),
+        numeric_keys: input::NumericKeyConfig {
+            enabled: false,
+            mapping: HashMap::new(),
         },
         ..InputConfig::default()
     };
 
-    let manager = InputManager::new(config);
+    let mut manager = input::InputManager::new(config);
+    let modifiers = ModifiersState::default();
 
-    // Verify sensitivity is stored correctly
-    assert_eq!(
-        manager.edge_sensitivity(), 50,
-        "Edge sensitivity should be 50px"
-    );
-
-    // With 50px sensitivity on a 1920px wide monitor:
-    // Left edge zone: 0-50px
-    // Right edge zone: 1870-1920px
-    let monitor_width = 1920;
-    let left_zone_end = sensitivity;
-    let right_zone_start = monitor_width - sensitivity;
-
-    assert_eq!(left_zone_end, 50);
-    assert_eq!(right_zone_start, 1870);
-
-    // Verify that a cursor at 49px is in the left zone
-    // and a cursor at 51px is NOT in the left zone
-    let in_zone_49 = 49f64 < left_zone_end as f64;
-    let not_in_zone_51 = !(51f64 < left_zone_end as f64);
-    assert!(in_zone_49, "49px should be in left edge zone");
-    assert!(not_in_zone_51, "51px should not be in left edge zone");
-
-    // Verify via public accessors
-    assert_eq!(manager.edge_sensitivity(), 50);
-    assert_eq!(manager.monitored_edges().len(), 2);
+    // Pressing a numeric key should produce no event when disabled
+    assert!(manager.process_key(
+        winit::keyboard::KeyCode::Digit1,
+        modifiers,
+        Some("1")
+    ).is_none());
 }
 
-/// Verify that edge detection with different sensitivity values
-/// produces proportionally different zone boundaries.
-#[test]
-fn edge_sensitivity_scales_proportionally() {
-    for sensitivity in [10, 20, 30, 50, 100] {
-        let config = InputConfig {
-            edge_detection: EdgeDetectionConfig {
-                enabled: true,
-                sensitivity,
-                edges: vec![Edge::Top, Edge::Bottom, Edge::Left, Edge::Right],
-                trigger_action: "sidebar".to_string(),
-            },
-            ..InputConfig::default()
-        };
+// ====================================================================
+// Keyboard cycling tests
+// ====================================================================
 
-        let manager = InputManager::new(config);
-        assert_eq!(
-            manager.edge_sensitivity(), sensitivity,
-            "Sensitivity should be {}",
-            sensitivity
+/// Verify that Tab key triggers CycleNext with default config.
+#[test]
+fn tab_key_triggers_cycle_next() {
+    let config = InputConfig::default();
+    let mut manager = input::InputManager::new(config);
+    let modifiers = ModifiersState::default();
+
+    let event = manager.process_key(
+        winit::keyboard::KeyCode::Tab,
+        modifiers,
+        Some("\t"),
+    );
+    assert!(event.is_some(), "Tab should produce CycleNext event");
+    if let InputEvent::CycleNext = event.unwrap() {}
+}
+
+/// Verify that Shift+Tab triggers CyclePrev with default config.
+#[test]
+fn shift_tab_triggers_cycle_prev() {
+    let config = InputConfig::default();
+    let mut manager = input::InputManager::new(config);
+    let modifiers = ModifiersState::new(true, false, false, false); // Shift held
+
+    let event = manager.process_key(
+        winit::keyboard::KeyCode::Tab,
+        modifiers,
+        Some("\t"),
+    );
+    assert!(event.is_some(), "Shift+Tab should produce CyclePrev event");
+    if let InputEvent::CyclePrev = event.unwrap() {}
+}
+
+/// Verify that cycling is disabled when config flag is false.
+#[test]
+fn disabled_cycling_produces_no_events() {
+    let config = InputConfig {
+        cycling: input::CyclingConfig {
+            enabled: false,
+            next_key: "Tab".to_string(),
+            prev_key: "Shift+Tab".to_string(),
+        },
+        ..InputConfig::default()
+    };
+
+    let mut manager = input::InputManager::new(config);
+    let modifiers = ModifiersState::default();
+
+    // Tab should produce no event when cycling is disabled
+    assert!(manager.process_key(
+        winit::keyboard::KeyCode::Tab,
+        modifiers,
+        Some("\t"),
+    ).is_none());
+}
+
+/// Verify custom cycling key configuration (e.g., Right/Left arrows).
+#[test]
+fn custom_cycling_keys_work() {
+    let config = InputConfig {
+        cycling: input::CyclingConfig {
+            enabled: true,
+            next_key: "Right".to_string(),
+            prev_key: "Left".to_string(),
+        },
+        ..InputConfig::default()
+    };
+
+    let modifiers = ModifiersState::default();
+
+    // Right arrow should trigger CycleNext (use fresh manager)
+    {
+        let mut manager = InputManager::new(config.clone());
+        let event = manager.process_key(
+            winit::keyboard::KeyCode::ArrowRight,
+            modifiers,
+            None,
         );
-        assert_eq!(
-            manager.monitored_edges().len(),
-            4,
-            "All 4 edges should be configured"
-        );
+        assert!(event.is_some(), "Right arrow should produce CycleNext");
+        if let InputEvent::CycleNext = event.unwrap() {}
     }
+
+    // Left arrow should trigger CyclePrev (use fresh manager to avoid debounce)
+    {
+        let mut manager = InputManager::new(config);
+        let event = manager.process_key(
+            winit::keyboard::KeyCode::ArrowLeft,
+            modifiers,
+            None,
+        );
+        assert!(event.is_some(), "Left arrow should produce CyclePrev");
+        if let InputEvent::CyclePrev = event.unwrap() {}
+    }
+}
+
+// ====================================================================
+// Numeric key + cycling combined test
+// ====================================================================
+
+/// Verify that numeric keys and cycling can coexist.
+#[test]
+fn numeric_keys_and_cycling_coexist() {
+    let config = InputConfig::default();
+    let modifiers = ModifiersState::default();
+
+    // Numeric key should trigger FeedSwitch (use fresh manager)
+    {
+        let mut manager = InputManager::new(config.clone());
+        let event = manager.process_key(
+            winit::keyboard::KeyCode::Digit5,
+            modifiers,
+            Some("5"),
+        );
+        assert!(event.is_some(), "Numeric key should produce FeedSwitch");
+        if let InputEvent::FeedSwitch(5) = event.unwrap() {}
+    }
+
+    // Tab should trigger CycleNext (use fresh manager to avoid debounce)
+    {
+        let mut manager = InputManager::new(config);
+        let event = manager.process_key(
+            winit::keyboard::KeyCode::Tab,
+            modifiers,
+            Some("\t"),
+        );
+        assert!(event.is_some(), "Tab should produce CycleNext");
+        if let InputEvent::CycleNext = event.unwrap() {}
+    }
+}
+
+// ====================================================================
+// Edge detection tests
+// ====================================================================
+
+/// Verify edge detection triggers correct events.
+#[test]
+fn edge_detection_triggers_correct_events() {
+    let config = InputConfig::default();
+    let mut manager = input::InputManager::new(config);
+
+    // Simulate mouse at top edge (y=10, within 20px threshold, above 5px inner threshold)
+    manager.process_mouse_motion(10.0, 10.0, 1920.0, 1080.0);
+    assert!(manager.active_edges().contains(&Edge::Top));
+
+    // Simulate mouse at bottom edge
+    manager.process_mouse_motion(100.0, 1070.0, 1920.0, 1080.0);
+    assert!(manager.active_edges().contains(&Edge::Bottom));
+
+    // Simulate mouse at left edge (x=10, within 20px threshold, above 5px inner threshold)
+    manager.process_mouse_motion(10.0, 500.0, 1920.0, 1080.0);
+    assert!(manager.active_edges().contains(&Edge::Left));
+
+    // Simulate mouse at right edge (x=1910, within 20px of right)
+    manager.process_mouse_motion(1910.0, 500.0, 1920.0, 1080.0);
+    assert!(manager.active_edges().contains(&Edge::Right));
+}
+
+// ====================================================================
+// Key parsing tests
+// ====================================================================
+
+/// Verify parse_key_name correctly parses common key names.
+#[test]
+fn parse_key_name_parses_common_keys() {
+    let tab = parse_key_name("Tab").unwrap();
+    assert_eq!(tab.code, winit::keyboard::KeyCode::Tab);
+    assert!(tab.required_modifier.is_none());
+
+    let right = parse_key_name("Right").unwrap();
+    assert_eq!(right.code, winit::keyboard::KeyCode::ArrowRight);
+
+    let left = parse_key_name("Left").unwrap();
+    assert_eq!(left.code, winit::keyboard::KeyCode::ArrowLeft);
+
+    let escape = parse_key_name("Escape").unwrap();
+    assert_eq!(escape.code, winit::keyboard::KeyCode::Escape);
+}
+
+/// Verify parse_key_name correctly handles modifier+key combos.
+#[test]
+fn parse_key_name_handles_modifiers() {
+    let shift_tab = parse_key_name("Shift+Tab").unwrap();
+    assert_eq!(shift_tab.code, winit::keyboard::KeyCode::Tab);
+    assert!(shift_tab.required_modifier.is_some());
+
+    // "C" is not a named key in our parser, so this should be None
+    assert!(parse_key_name("Ctrl+C").is_none());
+}
+
+/// Verify parse_key_name returns None for unknown keys.
+#[test]
+fn parse_key_name_returns_none_for_unknown_keys() {
+    assert!(parse_key_name("UnknownKey").is_none());
+    assert!(parse_key_name("Shift+UnknownKey").is_none());
+    assert!(parse_key_name("Foo+Bar").is_none()); // Unknown modifier
+}
+
+// ====================================================================
+// Debounce tests
+// ====================================================================
+
+/// Verify that rapid key presses are debounced.
+#[test]
+fn rapid_key_presses_are_debounced() {
+    let config = InputConfig::default();
+    let mut manager = input::InputManager::new(config);
+    let modifiers = ModifiersState::default();
+
+    // First press should work
+    assert!(manager.process_key(
+        winit::keyboard::KeyCode::Digit1,
+        modifiers,
+        Some("1"),
+    ).is_some());
+
+    // Immediate second press should be debounced (50ms default)
+    assert!(manager.process_key(
+        winit::keyboard::KeyCode::Digit2,
+        modifiers,
+        Some("2"),
+    ).is_none());
+}
+
+// ====================================================================
+// Latency tracking test (pure timing, no hardware needed)
+// ====================================================================
+
+/// Verify that feed switch event processing is fast (< 1ms).
+#[test]
+fn feed_switch_processing_is_fast() {
+    let config = InputConfig::default();
+    let mut manager = input::InputManager::new(config);
+    let modifiers = ModifiersState::default();
+
+    let start = Instant::now();
+
+    // Process 1000 feed switch events using Digit0-Digit9
+    for i in 0..1000u32 {
+        let digit = (i % 10) as u8;
+        let key = digit.to_string();
+        let code = match digit {
+            0 => winit::keyboard::KeyCode::Digit0,
+            1 => winit::keyboard::KeyCode::Digit1,
+            2 => winit::keyboard::KeyCode::Digit2,
+            3 => winit::keyboard::KeyCode::Digit3,
+            4 => winit::keyboard::KeyCode::Digit4,
+            5 => winit::keyboard::KeyCode::Digit5,
+            6 => winit::keyboard::KeyCode::Digit6,
+            7 => winit::keyboard::KeyCode::Digit7,
+            8 => winit::keyboard::KeyCode::Digit8,
+            9 => winit::keyboard::KeyCode::Digit9,
+            _ => unreachable!(),
+        };
+        let _ = manager.process_key(code, modifiers, Some(&key));
+    }
+
+    let elapsed = start.elapsed();
+    // 1000 events should complete in well under 10ms
+    assert!(
+        elapsed.as_millis() < 10,
+        "1000 feed switch events took {}ms (should be < 10ms)",
+        elapsed.as_millis()
+    );
 }

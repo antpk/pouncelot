@@ -1,10 +1,14 @@
 /// Input handling using winit keyboard events.
+///
+/// Uses the same config schemas as `config.rs` so YAML-loaded settings
+/// can be passed directly to InputManager without transformation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use log::debug;
 use serde::{Deserialize, Serialize};
+use winit::keyboard::KeyCode;
 
 /// Local modifier state — winit 0.30.13 in this build doesn't export it
 #[derive(Debug, Clone, Copy, Default)]
@@ -16,35 +20,90 @@ pub struct ModifiersState {
 }
 
 impl ModifiersState {
+    pub fn new(shift: bool, ctrl: bool, alt: bool, logo: bool) -> Self {
+        Self { shift, ctrl, alt, logo }
+    }
+    /// Convert winit's ModifiersState to our local ModifiersState.
+    pub fn from_winit(winit: &winit::keyboard::ModifiersState) -> Self {
+        Self::new(
+            winit.shift_key(),
+            winit.control_key(),
+            winit.alt_key(),
+            winit.super_key(),
+        )
+    }
     pub fn shift_key(&self) -> bool { self.shift }
     pub fn control_key(&self) -> bool { self.ctrl }
     pub fn alt_key(&self) -> bool { self.alt }
     pub fn logo_key(&self) -> bool { self.logo }
 }
 
-use winit::keyboard::KeyCode;
+// ============================================================
+// Numeric key config — matches config.rs schema exactly
+// ============================================================
+
+fn default_numeric_mapping() -> HashMap<String, usize> {
+    let mut m = HashMap::new();
+    for i in 0..=9u32 {
+        m.insert(i.to_string(), i as usize);
+    }
+    m
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NumericKeyConfig {
-    pub prefix: Vec<String>,
-    pub feed_keys: Vec<String>,
+    /// Whether numeric key switching is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Mapping from key character to feed index.
+    #[serde(default = "default_numeric_mapping")]
+    pub mapping: HashMap<String, usize>,
 }
+
+fn default_true() -> bool { true }
+
 impl Default for NumericKeyConfig {
     fn default() -> Self {
-        Self { prefix: vec!["ctrl".to_string()], feed_keys: (0..10).map(|i| i.to_string()).collect() }
+        Self {
+            enabled: true,
+            mapping: default_numeric_mapping(),
+        }
     }
 }
 
+// ============================================================
+// Cycling config — matches config.rs schema exactly
+// ============================================================
+
+fn default_next_key() -> String { "Tab".to_string() }
+fn default_prev_key() -> String { "Shift+Tab".to_string() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CyclingConfig {
+    /// Whether cycling is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Key for cycling to the next feed (e.g., "Tab", "Right").
+    #[serde(default = "default_next_key")]
     pub next_key: String,
+    /// Key for cycling to the previous feed (e.g., "Shift+Tab", "Left").
+    #[serde(default = "default_prev_key")]
     pub prev_key: String,
 }
+
 impl Default for CyclingConfig {
     fn default() -> Self {
-        Self { next_key: "tab".to_string(), prev_key: "shift+tab".to_string() }
+        Self {
+            enabled: true,
+            next_key: default_next_key(),
+            prev_key: default_prev_key(),
+        }
     }
 }
+
+// ============================================================
+// Edge detection config — matches config.rs schema
+// ============================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeDetectionConfig {
@@ -55,6 +114,10 @@ impl Default for EdgeDetectionConfig {
     fn default() -> Self { Self { edge_width: 20, activation_threshold: 5 } }
 }
 
+// ============================================================
+// Pulse config — matches config.rs schema
+// ============================================================
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PulseConfig {
     pub duration_ms: u64,
@@ -63,6 +126,10 @@ pub struct PulseConfig {
 impl Default for PulseConfig {
     fn default() -> Self { Self { duration_ms: 300, color: "green".to_string() } }
 }
+
+// ============================================================
+// Top-level InputConfig — matches config.rs schema
+// ============================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InputConfig {
@@ -78,6 +145,39 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+        }
+    }
+}
+
+// Re-export the app-level config type so WindowManager can accept it directly.
+// The runtime InputConfig and the app-level InputConfig have identical schemas,
+// so we provide a conversion that passes them through unchanged.
+pub use crate::config::InputConfig as AppConfig;
+
+impl InputConfig {
+    /// Convert from the app-level InputConfig (YAML-loaded via device_manager).
+    /// The schemas are identical — this is a pass-through with a type boundary.
+    pub fn from_app(app: AppConfig) -> Self {
+        // Both types have identical fields, so we can reconstruct directly.
+        // This avoids serde deserialization duplication.
+        Self {
+            numeric_keys: NumericKeyConfig {
+                enabled: app.numeric_keys.enabled,
+                mapping: app.numeric_keys.mapping,
+            },
+            cycling: CyclingConfig {
+                enabled: app.cycling.enabled,
+                next_key: app.cycling.next_key,
+                prev_key: app.cycling.prev_key,
+            },
+            edge_detection: EdgeDetectionConfig {
+                edge_width: app.edge_detection.sensitivity,
+                activation_threshold: 5,
+            },
+            pulse_confirmation: PulseConfig {
+                duration_ms: app.pulse_confirmation.duration_ms,
+                color: app.pulse_confirmation.color,
+            },
         }
     }
 }
@@ -103,7 +203,10 @@ struct Debouncer {
     debounce_ms: u64,
 }
 impl Debouncer {
-    fn new(debounce_ms: u64) -> Self { Self { last_event: Instant::now(), debounce_ms } }
+    fn new(debounce_ms: u64) -> Self {
+        // Initialize last_event to the past so the first event always passes through.
+        Self { last_event: Instant::now() - std::time::Duration::from_millis(debounce_ms * 2), debounce_ms }
+    }
     fn should_process(&mut self) -> bool {
         let now = Instant::now();
         if now.duration_since(self.last_event).as_millis() >= self.debounce_ms as u128 {
@@ -148,23 +251,37 @@ impl InputManager {
     ) -> Option<InputEvent> {
         if !self.debouncer.should_process() { return None; }
 
-        if self.is_modifier_pressed(&self.config.numeric_keys.prefix, modifiers) {
+        // --- Numeric key feed switching (config-driven) ---
+        if self.config.numeric_keys.enabled {
             if let Some(ch) = text {
-                if let Some(index) = ch.parse::<usize>().ok() {
-                    if index < 10 {
-                        debug!("Feed switch: {} → {}", index, index);
-                        return Some(InputEvent::FeedSwitch(index));
-                    }
+                if let Some(&index) = self.config.numeric_keys.mapping.get(ch) {
+                    debug!("Feed switch: '{}' → {}", ch, index);
+                    return Some(InputEvent::FeedSwitch(index));
                 }
             }
         }
 
-        match physical_key {
-            KeyCode::Tab => {
-                if modifiers.shift_key() { return Some(InputEvent::CyclePrev); }
-                else { return Some(InputEvent::CycleNext); }
+        // --- Keyboard cycling (config-driven) ---
+        if self.config.cycling.enabled {
+            let next_parsed = parse_key_name(&self.config.cycling.next_key);
+            let prev_parsed = parse_key_name(&self.config.cycling.prev_key);
+
+            match physical_key {
+                code => {
+                    // Check if this key matches the next-key config
+                    if let Some(ref np) = next_parsed {
+                        if code == np.code && np.required_modifier.map_or(true, |m| m.matches(modifiers)) {
+                            return Some(InputEvent::CycleNext);
+                        }
+                    }
+                    // Check if this key matches the prev-key config
+                    if let Some(ref pp) = prev_parsed {
+                        if code == pp.code && pp.required_modifier.map_or(true, |m| m.matches(modifiers)) {
+                            return Some(InputEvent::CyclePrev);
+                        }
+                    }
+                }
             }
-            _ => {}
         }
 
         None
@@ -190,14 +307,69 @@ impl InputManager {
     }
 
     pub fn active_edges(&self) -> &HashSet<Edge> { &self.active_edges }
+}
 
-    fn is_modifier_pressed(&self, keys: &[String], modifiers: ModifiersState) -> bool {
-        keys.iter().all(|key| match key.as_str() {
-            "ctrl" => modifiers.control_key(),
-            "alt" => modifiers.alt_key(),
-            "shift" => modifiers.shift_key(),
-            "meta" => modifiers.logo_key(),
-            _ => false,
-        })
+/// Parsed key specification: a KeyCode plus optional required modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedKey {
+    pub code: KeyCode,
+    /// If Some, the modifier must be held for this key to match.
+    pub required_modifier: Option<Modifier>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Shift,
+    Ctrl,
+    Alt,
+    Logo,
+}
+
+impl Modifier {
+    fn matches(&self, m: ModifiersState) -> bool {
+        match self {
+            Modifier::Shift => m.shift_key(),
+            Modifier::Ctrl => m.control_key(),
+            Modifier::Alt => m.alt_key(),
+            Modifier::Logo => m.logo_key(),
+        }
     }
+}
+
+/// Parse a key name string (e.g., "Tab", "Right", "Shift+Tab") into a ParsedKey.
+/// Returns `None` if the key name is unrecognized.
+pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
+    let (key_name, required_modifier) = if let Some((before, after)) = name.split_once('+') {
+        let modifier = match before.trim() {
+            "Shift" => Modifier::Shift,
+            "Ctrl" | "Control" => Modifier::Ctrl,
+            "Alt" => Modifier::Alt,
+            "Meta" | "Super" => Modifier::Logo,
+            _ => return None, // Unknown modifier
+        };
+        (after.trim(), Some(modifier))
+    } else {
+        (name.trim(), None)
+    };
+
+    let code = match key_name {
+        "Tab" => KeyCode::Tab,
+        "Escape" => KeyCode::Escape,
+        "Enter" | "Return" => KeyCode::Enter,
+        "Space" => KeyCode::Space,
+        "Left" => KeyCode::ArrowLeft,
+        "Right" => KeyCode::ArrowRight,
+        "Up" => KeyCode::ArrowUp,
+        "Down" => KeyCode::ArrowDown,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "PageUp" => KeyCode::PageUp,
+        "PageDown" => KeyCode::PageDown,
+        "Insert" => KeyCode::Insert,
+        "Delete" => KeyCode::Delete,
+        "Backspace" => KeyCode::Backspace,
+        _ => return None,
+    };
+
+    Some(ParsedKey { code, required_modifier })
 }

@@ -134,6 +134,30 @@ pub fn report_stats(stats: &LatencyStats) {
     println!("========================");
 }
 
+/// Benchmark MJPEG decode throughput at various resolutions.
+///
+/// Run with: cargo test --features telemetry -- benchmark_mjpeg_decode_stub
+///
+/// This is a manual benchmark — requires actual MJPEG frames from the MacroSilicon cards
+/// to produce meaningful results. The goal is to confirm that decode at 1080p60 and
+/// 1440p30 completes within the frame budget.
+///
+/// Performance targets:
+///   - At 1080p60: ~16.67ms frame budget, MJPEG decode should complete in < 5ms
+///   - At 1440p30: ~33.33ms frame budget, MJPEG decode should complete in < 8ms
+pub fn benchmark_mjpeg_decode() {
+    println!("MJPEG decode benchmark requires live capture data.");
+    println!("Run with a MacroSilicon card connected and capture test frames.");
+    println!();
+    println!("Performance targets:");
+    println!("  1080p60: < 5ms decode time (frame budget 16.67ms)");
+    println!("  1440p30: < 8ms decode time (frame budget 33.33ms)");
+    println!();
+    println!("If decode exceeds frame budget, consider:");
+    println!("  1. YUYV fallback (lower CPU but higher bandwidth)");
+    println!("  2. VA-API hardware acceleration for MJPEG decode");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

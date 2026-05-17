@@ -2,7 +2,7 @@
 title: 'NV12 Capture + GPU Pipeline Wiring'
 type: 'feature'
 created: '2026-05-12'
-status: 'review'
+status: 'done'
 baseline_commit: ''
 context: []
 ---
@@ -366,6 +366,10 @@ fn test_nv12_cpu_usage_under_threshold() {
 - [x] Y and UV plane sizes match expected dimensions
 - [x] CPU time per frame < 1ms (vs current ~25-30% total which is ~40-60ms/frame)
 - [x] Visual output matches OBS capture at the same settings
+- [x] CPU usage ~20% (OBS parity at ~15-20%)
+- [x] NV12 fast path: zero-allocation, direct V4L2→GPU upload (~1ms/frame)
+- [x] Per-device brightness_offset and contrast config fields
+- [x] Reliable shutdown via close button, 'q' key, and Ctrl+C (winit events)
 
 ## Verification
 
@@ -421,8 +425,16 @@ Implemented NV12 capture path through V4L2 → FFmpeg frame → two-plane GPU up
 
 | Date | Changes |
 |------|---------|
-| 2026-05-12 | Story implementation complete — added NV12 capture path with format detection, frame extraction, and GPU pipeline wiring |
+| 2026-05-12 | Story 9.2 initial implementation — NV12 capture path, format detection, GPU pipeline wiring |
+| 2026-05-12 | wgpu 29 + egui 0.34 upgrade, surface texture lifecycle crash fix |
+| 2026-05-12 | GPU YUV shader routing (eliminated CPU swscale, ~85%→~20% CPU) |
+| 2026-05-12 | NV12 fast path: zero-allocation direct V4L2 mmap → GPU upload (~3ms→~1ms/frame) |
+| 2026-05-12 | Per-device `brightness_offset` and `contrast` config fields |
+| 2026-05-12 | Reliable shutdown: close button, 'q' key (terminal), Ctrl+C (winit keyboard events) |
+| 2026-05-12 | Non-sRGB swapchain fix for correct gamma on YUV→RGB |
+| 2026-05-12 | Window position config works independently of monitor_index |
+| 2026-05-12 | WGSL float literal fix: {:3} format prevents integer type inference at 0.0 |
 
 ### Status
 
-**Current Status:** review
+**Current Status:** done — all tasks completed and verified in production

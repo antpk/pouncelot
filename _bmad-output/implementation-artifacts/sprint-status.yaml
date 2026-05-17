@@ -1,5 +1,5 @@
 # generated: 2026-05-04
-# last_updated: 2026-05-12T09:30:00Z
+# last_updated: 2026-05-12T10:00:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -35,8 +35,9 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-04
-last_updated: 2026-05-12T09:30:00Z
+last_updated: 2026-05-12T10:00:00Z
 # Story 7.1 AppImage built successfully (59MB ELF). AC-4/AC-7 deferred pending FUSE availability. Review fixes applied: shipped tools in tools/, removed GTK deps, arch detection, error handling.
+# Story 9.3 MJPEG decode fallback implemented — MjpegDecoder struct using ffmpeg-next API, auto-detects resolution from JPEG headers, outputs YUV420P.
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -108,3 +109,4 @@ development_status:
   9.0-v4l2-format-enumeration-and-negotiation: done
   9.1-per-device-config-schema-update: done
   9.2-nv12-capture-and-gpu-pipeline-wiring: review
+  9.3-mjpeg-decode-fallback-for-macrosilicon: review

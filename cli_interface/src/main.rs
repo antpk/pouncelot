@@ -86,26 +86,25 @@ fn use_mock_capture() -> bool {
 }
 
 /// Create a VideoCapture from the config or mock.
-fn create_capture(app_config: &device_manager::AppConfig) -> Result<VideoCapture, String> {
-    debug!("create_capture called");
+/// Create a VideoCapture for a specific device index (feed).
+/// This is the primary function used by both initial capture and feed switching.
+fn create_capture_for_feed(app_config: &device_manager::AppConfig, feed_index: usize) -> Result<VideoCapture, String> {
+    debug!("create_capture_for_feed called for feed {}", feed_index);
     if use_mock_capture() {
         info!("Using mock capture (PROJECT_X_MOCK set)");
-        Ok(VideoCapture::new_mock(10000))
-    } else if let Some(first_device) = app_config.devices.first() {
-        let video_node = first_device
-            .video_node
-            .as_deref()
-            .unwrap_or(&first_device.by_id);
-        info!(
-            "Creating capture from device: {} ({})",
-            first_device.name, video_node
-        );
-        debug!("create_capture: calling new_auto for {}", video_node);
-        VideoCapture::new_auto(video_node)
-    } else {
-        warn!("No devices configured in config — using mock capture");
-        Ok(VideoCapture::new_mock(10000))
+        return Ok(VideoCapture::new_mock(10000));
     }
+
+    let device = app_config.devices.get(feed_index)
+        .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
+
+    let video_node = device.video_node.as_deref().unwrap_or(&device.by_id);
+    info!(
+        "Creating capture from feed {} — device: {} ({})",
+        feed_index, device.name, video_node
+    );
+    debug!("create_capture_for_feed: calling new_auto for {}", video_node);
+    VideoCapture::new_auto(video_node)
 }
 
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
@@ -128,18 +127,22 @@ fn spawn_capture_thread(
     shutdown: Arc<AtomicBool>,
     _drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    feed_switch_rx: crossbeam::channel::Receiver<usize>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
         // Create the capture source using the full app config
-        let mut capture = match create_capture(&app_config) {
+        let mut current_feed = 0;
+        let mut capture = match create_capture_for_feed(&app_config, current_feed) {
             Ok(c) => c,
             Err(e) => {
                 error!("Failed to create capture: {}", e);
                 return;
             }
         };
+
+        info!("Capture thread initialized for feed {}", current_feed);
 
         let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
         let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
@@ -149,6 +152,23 @@ fn spawn_capture_thread(
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
         loop {
+            // Check for feed switch commands (non-blocking — check between frames)
+            while let Ok(new_feed) = feed_switch_rx.try_recv() {
+                if new_feed != current_feed && new_feed < app_config.devices.len() {
+                    info!("Feed switch requested: {} → {}", current_feed, new_feed);
+                    match create_capture_for_feed(&app_config, new_feed) {
+                        Ok(new_capture) => {
+                            capture = new_capture;
+                            current_feed = new_feed;
+                            info!("Capture reinitialized for feed {}", current_feed);
+                        }
+                        Err(e) => {
+                            error!("Failed to switch to feed {}: {}", new_feed, e);
+                        }
+                    }
+                }
+            }
+
             // Check shutdown flag each iteration — exit within ~1/fps of signal
             if shutdown.load(Ordering::Relaxed) {
                 info!("Capture thread: shutdown requested, exiting");
@@ -368,14 +388,53 @@ fn main() {
 
     // Create window manager
     let window_config = to_windowing_config(&config.window);
-    // Get YUV color range from the first (active) device — per-device setting.
-    // Falls back to Full if no devices configured or field not set.
+    // Get per-device settings from the first (active) device.
     let yuv_color_range = config
         .devices
         .first()
         .map(|d| d.yuv_color_range)
         .unwrap_or(device_manager::YuvColorRange::Full);
-    let mut wm = WindowManager::new(window_config, yuv_color_range);
+    let brightness_offset = config
+        .devices
+        .first()
+        .and_then(|d| d.brightness_offset)
+        .unwrap_or(0.0);
+    let contrast = config
+        .devices
+        .first()
+        .and_then(|d| d.contrast)
+        .unwrap_or(1.0);
+    // Convert device_manager::InputConfig to windowing::config::InputConfig
+    // (they have identical structure but are distinct types)
+    let input_config = windowing::config::InputConfig {
+        numeric_keys: windowing::config::NumericKeyConfig {
+            enabled: config.input.numeric_keys.enabled,
+            mapping: config.input.numeric_keys.mapping.clone(),
+        },
+        cycling: windowing::config::CyclingConfig {
+            enabled: config.input.cycling.enabled,
+            next_key: config.input.cycling.next_key.clone(),
+            prev_key: config.input.cycling.prev_key.clone(),
+        },
+        edge_detection: windowing::config::EdgeDetectionConfig {
+            enabled: config.input.edge_detection.enabled,
+            sensitivity: config.input.edge_detection.sensitivity,
+            edges: config.input.edge_detection.edges.iter().map(|e| match e {
+                device_manager::Edge::Top => windowing::config::Edge::Top,
+                device_manager::Edge::Bottom => windowing::config::Edge::Bottom,
+                device_manager::Edge::Left => windowing::config::Edge::Left,
+                device_manager::Edge::Right => windowing::config::Edge::Right,
+            }).collect(),
+            trigger_action: config.input.edge_detection.trigger_action.clone(),
+        },
+        pulse_confirmation: windowing::config::PulseConfig {
+            enabled: config.input.pulse_confirmation.enabled,
+            duration_ms: config.input.pulse_confirmation.duration_ms,
+            color: config.input.pulse_confirmation.color.clone(),
+        },
+    };
+    let device_count = config.devices.len();
+    let mut wm = WindowManager::new(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count);
 
     info!(
         "WindowManager created — {}x{}@({}, {}) decor={} on {}",
@@ -420,6 +479,13 @@ fn main() {
         Arc::new(Mutex::new(None));
     let redraw_proxy_clone = redraw_proxy_holder.clone();
 
+    // Feed switch channel — WindowManager sends feed index changes to the capture thread.
+    // Bounded channel with capacity 16 to handle rapid key presses without dropping commands.
+    let (feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(16);
+
+    // Wire feed switch sender to WindowManager so it can notify the capture thread
+    wm.set_feed_switch_tx(feed_switch_tx);
+
     // Spawn capture thread — it will send frames through frame_tx
     // Clone config for the capture thread (devices + pipeline settings)
     let capture_handle = spawn_capture_thread(
@@ -428,6 +494,7 @@ fn main() {
         shutdown.clone(),
         drop_counter.clone(),
         redraw_proxy_holder,
+        feed_switch_rx,
     );
     info!(
         "Capture thread spawned (target FPS: {}, channel capacity: 1)",

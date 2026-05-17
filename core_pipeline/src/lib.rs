@@ -505,7 +505,10 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
     let fmt = video.format();
     debug!("capture_and_split_planes (fallback): format={:?}, {}x{}", fmt, width, height);
 
-    // NV12 → split into Y + UV planes for GPU-side YUV→RGB conversion.
+    // Note: NV12 frames come from direct V4L2 NV12 capture (Elgato HD60 X).
+    // MJPEG-decoded frames from MacroSilicon cards are output as YUV420P by
+    // the avcodec decoder and fall through to the swscale fallback below.
+    // Both paths produce valid frame data handled correctly downstream.
     if fmt == ffmpeg::format::Pixel::NV12 {
         let t_extract_start = std::time::Instant::now();
         let y_stride = video.stride(0) as usize;

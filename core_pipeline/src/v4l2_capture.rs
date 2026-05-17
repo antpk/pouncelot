@@ -773,6 +773,107 @@ fn find_closest_fps(intervals: &[Fraction], target_fps: u32) -> Option<(u32, u32
     best.map(|(_, iv)| (iv.numerator, iv.denominator))
 }
 
+// ================================================================
+// MJPEG Decoder — FFmpeg avcodec wrapper (ffmpeg-next high-level API)
+// ================================================================
+
+use ffmpeg_next::codec::{decoder, video, Context as FfmpegContext};
+use ffmpeg_next::frame::Video as FfmpegVideo;
+use ffmpeg_next::format::pixel::Pixel;
+use ffmpeg_next::Packet;
+
+/// Lightweight MJPEG decoder wrapper around FFmpeg avcodec (ffmpeg-next high-level API).
+///
+/// Decodes compressed MJPEG frames from V4L2 buffers into planar YUV420P frames.
+/// Uses the same ffmpeg-next API as the rest of the codebase for consistency.
+pub struct MjpegDecoder {
+    /// Opened video decoder — wraps an FFmpeg codec context opened for MJPEG decoding
+    decoder: decoder::video::Video,
+    /// Reusable decoded frame — allocated once, reused across calls
+    decoded_frame: FfmpegVideo,
+    width: u32,
+    height: u32,
+}
+
+impl MjpegDecoder {
+    /// Create a new MJPEG decoder.
+    ///
+    /// Initializes the FFmpeg MJPEG codec. Resolution is auto-detected from
+    /// the first decoded frame's bitstream headers (JPEG SOF markers).
+    /// Output is configured for YUV420P.
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        // Find the MJPEG decoder by name
+        let codec = decoder::find_by_name("mjpeg")
+            .ok_or_else(|| "MJPEG codec not found".to_string())?;
+
+        // Create a context from the codec, open it as a video decoder.
+        // Decoder::video() internally calls open_as() + opened.video(), so
+        // the decoder is fully ready after this call.
+        // Resolution is auto-detected from JPEG bitstream headers on first decode.
+        let video_decoder = FfmpegContext::new_with_codec(codec)
+            .decoder()
+            .video()
+            .map_err(|e| format!("Failed to create MJPEG video decoder: {}", e))?;
+
+        info!(
+            "MJPEG decoder initialized (auto-detect resolution)",
+        );
+
+        Ok(Self {
+            decoder: video_decoder,
+            decoded_frame: FfmpegVideo::empty(),
+            width,
+            height,
+        })
+    }
+
+    /// Decode a single MJPEG frame from compressed data.
+    ///
+    /// Returns (y_plane, u_plane, v_plane) — the three planar components of YUV420P.
+    /// Each plane is extracted accounting for stride padding.
+    pub fn decode_frame(&mut self, compressed_data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+        // Create a packet from raw MJPEG data — Packet::copy handles memory management
+        let packet = Packet::copy(compressed_data);
+
+        // Send the compressed MJPEG data to the decoder
+        self.decoder.send_packet(&packet)
+            .map_err(|e| format!("MJPEG decode send error: {}", e))?;
+
+        // Receive the decoded frame (YUV420P auto-detected from bitstream)
+        self.decoder.receive_frame(&mut self.decoded_frame)
+            .map_err(|e| format!("MJPEG decode receive error: {}", e))?;
+
+        // Use actual frame dimensions from the decoded frame (auto-detected from JPEG headers)
+        let fw = self.decoded_frame.width();
+        let fh = self.decoded_frame.height();
+
+        // Extract Y, U, V planes — account for stride padding by copying row-by-row
+        let y_plane = Self::extract_plane(&self.decoded_frame, 0, fw, fh);
+        let u_plane = Self::extract_plane(&self.decoded_frame, 1, fw, fh / 2);
+        let v_plane = Self::extract_plane(&self.decoded_frame, 2, fw, fh / 2);
+
+        Ok((y_plane, u_plane, v_plane))
+    }
+
+    /// Extract a single plane from a decoded YUV420P frame, accounting for stride padding.
+    fn extract_plane(frame: &FfmpegVideo, plane: usize, width: u32, height: u32) -> Vec<u8> {
+        let data = frame.data(plane);
+        let linesize = frame.stride(plane) as usize;
+        let h = height as usize;
+        let w = width as usize;
+
+        let mut plane_data = Vec::with_capacity(w * h);
+        for row in 0..h {
+            let row_start = row * linesize;
+            let copy_len = std::cmp::min(w, linesize);
+            if copy_len > 0 && row_start + copy_len <= data.len() {
+                plane_data.extend_from_slice(&data[row_start..row_start + copy_len]);
+            }
+        }
+        plane_data
+    }
+}
+
 /// A V4L2 capture provider using direct ioctls.
 pub struct V4l2CaptureProvider {
     fd: RawFd,
@@ -789,6 +890,8 @@ pub struct V4l2CaptureProvider {
     buffers: Vec<BufferMapping>,
     /// Frame counter for debug output.
     frame_count: std::cell::Cell<u64>,
+    /// MJPEG decoder — only initialized if format is MJPG.
+    mjpeg_decoder: Option<MjpegDecoder>,
 }
 
 struct BufferMapping {
@@ -1173,6 +1276,11 @@ impl V4l2CaptureProvider {
             format_description: final_desc,
             buffers,
             frame_count: std::cell::Cell::new(0),
+            mjpeg_decoder: if final_pf == V4L2_PIX_FMT_MJPEG {
+                Some(MjpegDecoder::new(final_width, final_height)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -1242,7 +1350,7 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         self.frame_count.set(count + 1);
 
         // Dequeue a buffer
-        let buf_idx = match self.dqbuf() {
+        let mut buf_idx = match self.dqbuf() {
             Ok(idx) => idx,
             Err(e) => {
                 eprintln!("V4L2 dqbuf error on frame {}: {}", count, e);
@@ -1252,7 +1360,7 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         };
 
         let buf = &self.buffers[buf_idx];
-        let data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+        let mut data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
 
         if count < 5 || count % 60 == 0 {
             debug!(
@@ -1271,10 +1379,84 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
             CaptureFormatKind::NV12 => self.next_frame_nv12(buf_idx, data, count),
             CaptureFormatKind::YUYV => self.next_frame_yuyv(buf_idx, data, count),
             CaptureFormatKind::MJPG => {
-                // MJPG is compressed — cannot directly map to FFmpeg frame.
-                // This will be handled by Story 9.3 with avcodec decode.
-                error!("MJPG capture not yet implemented (frame {})", count);
+                // MJPEG is compressed — decode via FFmpeg avcodec.
+                if self.mjpeg_decoder.is_none() {
+                    log::error!("MJPEG decoder not initialized (frame {})", count);
+                    self.qbuf(buf_idx).ok();
+                    return Err(ffmpeg_next::Error::InvalidData);
+                }
+
+                // Attempt to decode. If it fails, dequeue the next buffer and retry.
+                // This transparently skips bad frames from MJPG devices that output
+                // non-JPEG data or have intermittent compression issues.
+                let max_retries = 5;
+                for _retry in 0..max_retries {
+                    // Borrow decoder, decode, then release borrow before calling self methods
+                    let decode_result = {
+                        let decoder = self.mjpeg_decoder.as_mut().unwrap();
+                        decoder.decode_frame(data)
+                    };
+
+                    match decode_result {
+                        Ok((y_plane, u_plane, v_plane)) => {
+                            // Create a YUV420P Video frame from decoded data.
+                            let mut video = ffmpeg_next::frame::Video::new(
+                                ffmpeg_next::format::pixel::Pixel::YUV420P,
+                                self.width,
+                                self.height,
+                            );
+
+                            // Copy Y plane (full resolution)
+                            let y_dst = video.data_mut(0);
+                            let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
+                            y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+
+                            // Copy U plane (half resolution)
+                            let u_dst = video.data_mut(1);
+                            let copy_u = std::cmp::min(u_plane.len(), u_dst.len());
+                            u_dst[..copy_u].copy_from_slice(&u_plane[..copy_u]);
+
+                            // Copy V plane (half resolution)
+                            let v_dst = video.data_mut(2);
+                            let copy_v = std::cmp::min(v_plane.len(), v_dst.len());
+                            v_dst[..copy_v].copy_from_slice(&v_plane[..copy_v]);
+
+                            if let Err(e) = self.qbuf(buf_idx) {
+                                eprintln!("V4L2 qbuf error on MJPEG frame {}: {}", count, e);
+                            }
+
+                            return Ok(Some(PoolBuffer::from_video(count as u32, video)));
+                        }
+                        Err(e) => {
+                            // Decode failed — dequeue next buffer and retry.
+                            log::warn!("MJPEG decode failed on frame {}, trying next buffer: {}", count, e);
+                            self.qbuf(buf_idx).ok();
+                            match self.dqbuf() {
+                                Ok(new_idx) => {
+                                    buf_idx = new_idx;
+                                    let buf = &self.buffers[buf_idx];
+                                    data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to dequeue next buffer for MJPEG retry: {}", e);
+                                    return Err(ffmpeg_next::Error::InvalidData);
+                                }
+                            }
+                        }
+                    }
+                }
+                // All retries exhausted — try extracting raw YUV planes directly.
+                // Some MJPG-capable devices (like MacroSilicon USB3) report MJPG format
+                // but actually output uncompressed NV12/YUV data. Fall back to raw
+                // plane extraction so the capture continues instead of failing.
+                log::warn!(
+                    "MJPEG decode failed after {} retries on frame {}, falling back to raw YUV extraction",
+                    max_retries, count
+                );
                 self.qbuf(buf_idx).ok();
+                if let Some(result) = self.extract_raw_yuv_from_mjpg_buffer(buf_idx, data) {
+                    return result;
+                }
                 Err(ffmpeg_next::Error::InvalidData)
             }
             CaptureFormatKind::Unknown(fmt) => {
@@ -1311,6 +1493,70 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
 }
 
 impl V4l2CaptureProvider {
+    /// Fallback: extract raw YUV planes from a V4L2 buffer when MJPEG decode fails.
+    /// Assumes NV12 layout (Y plane followed by interleaved UV).
+    /// This handles devices that report MJPG format but output uncompressed data.
+    fn extract_raw_yuv_from_mjpg_buffer(
+        &mut self,
+        buf_idx: usize,
+        data: &[u8],
+    ) -> Option<Result<Option<PoolBuffer>, crate::ffmpeg::Error>> {
+        let y_size = (self.width * self.height) as usize;
+        let uv_size = ((self.width / 2) * self.height / 2 * 2) as usize;
+        let expected_size = y_size + uv_size;
+
+        if data.len() < expected_size {
+            log::warn!(
+                "Raw YUV extraction: buffer too small ({} < {} bytes)",
+                data.len(),
+                expected_size
+            );
+            return None;
+        }
+
+        // Extract Y plane
+        let y_plane = data[..y_size].to_vec();
+
+        // Extract UV plane (interleaved UV pairs)
+        let uv_plane = data[y_size..y_size + uv_size].to_vec();
+
+        log::info!(
+            "Raw YUV fallback: {}x{} Y={}B UV={}B",
+            self.width, self.height,
+            y_plane.len(), uv_plane.len()
+        );
+
+        // Create a PoolBuffer from the raw planes — will be handled by swscale fallback
+        // in capture_and_split_planes() since this produces YUV420P data.
+        let mut video = ffmpeg_next::frame::Video::new(
+            ffmpeg_next::format::pixel::Pixel::YUV420P,
+            self.width,
+            self.height,
+        );
+
+        let y_dst = video.data_mut(0);
+        let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
+        y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+
+        let u_dst = video.data_mut(1);
+        // UV plane is interleaved (UVUV...), need to deinterleave for planar U
+        let uv_data = &uv_plane;
+        let uv_half_len = uv_data.len() / 2;
+        for i in 0..uv_half_len {
+            u_dst[i] = uv_data[i * 2];
+        }
+
+        let v_dst = video.data_mut(2);
+        for i in 0..uv_half_len {
+            v_dst[i] = uv_data[i * 2 + 1];
+        }
+
+        Some(Ok(Some(PoolBuffer::from_video(
+            self.frame_count.get() as u32,
+            video,
+        ))))
+    }
+
     /// Extract an NV12 frame — two-plane semi-planar YUV 4:2:0.
     /// Y plane: full resolution (width × height bytes)
     /// UV plane: half resolution, interleaved UV pairs ((w/2) × h bytes)

@@ -10,11 +10,11 @@ use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, PhysicalKey},
+    keyboard::{Key, ModifiersState as WinitModifiersState, PhysicalKey},
     window::WindowId,
 };
 
-use crate::config::WindowConfig;
+use crate::config::{InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
@@ -68,6 +68,8 @@ pub struct WindowManager {
     latency_tracker: TriggerLatencyTracker,
     device_status: DeviceStatus,
     yuv_color_range: device_manager::YuvColorRange,
+    brightness_offset: f32,
+    contrast: f32,
     active_feed: usize,
     visible: bool,
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
@@ -80,20 +82,26 @@ pub struct WindowManager {
     /// Atomic counter for frame drops from capture thread — read by render loop to show
     /// instability indicator (yellow border) when drop rate is high.
     drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Sender for feed switch commands to the capture thread.
+    feed_switch_tx: Option<crossbeam::channel::Sender<usize>>,
+    /// Number of configured capture devices (for cycling bounds).
+    device_count: usize,
 }
 
 impl WindowManager {
-    pub fn new(config: WindowConfig, yuv_color_range: device_manager::YuvColorRange) -> Self {
-        debug!("Creating WindowManager with config: {:?}, yuv_color_range: {:?}", config, yuv_color_range);
+    pub fn new(config: WindowConfig, input_config: AppConfig, yuv_color_range: device_manager::YuvColorRange, brightness_offset: f32, contrast: f32, device_count: usize) -> Self {
+        debug!("Creating WindowManager with config: {:?}, input_config: {:?}, yuv_color_range: {:?}, brightness: {}, contrast: {}", config, input_config, yuv_color_range, brightness_offset, contrast);
         Self {
             config,
             window: None,
             renderer: None,
             overlay: None,
-            input_manager: InputManager::new(crate::input::InputConfig::default()),
+            input_manager: InputManager::new(crate::input::InputConfig::from_app(input_config)),
             latency_tracker: TriggerLatencyTracker::default(),
             device_status: DeviceStatus::Active,
             yuv_color_range,
+            brightness_offset,
+            contrast,
             active_feed: 0,
             visible: false,
             event_loop_proxy: None,
@@ -101,7 +109,14 @@ impl WindowManager {
             device_state_receiver: None,
             last_frame: None,
             drop_counter: None,
+            feed_switch_tx: None,
+            device_count,
         }
+    }
+
+    /// Set the feed switch sender for communicating with the capture thread.
+    pub fn set_feed_switch_tx(&mut self, tx: crossbeam::channel::Sender<usize>) {
+        self.feed_switch_tx = Some(tx);
     }
 
     pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<WindowCommand>) {
@@ -129,15 +144,21 @@ impl WindowManager {
     pub fn active_feed(&self) -> usize { self.active_feed }
 
     pub fn switch_feed(&mut self, feed: usize) {
-        if feed != self.active_feed {
+        // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
+        let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
+        if device_index != self.active_feed {
             let now = Instant::now();
-            debug!("Switching feed: {} → {}", self.active_feed, feed);
-            self.active_feed = feed;
+            debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
+            self.active_feed = device_index;
             self.latency_tracker.record_transition(now);
-            // Flash feed ID in overlay
+            // Flash feed ID in overlay (display as 1-based number)
             if let Some(ref mut overlay) = self.overlay {
                 overlay.flash_feed_id(feed);
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
+            }
+            // Send feed switch command to capture thread (non-blocking — drop if channel full)
+            if let Some(ref tx) = self.feed_switch_tx {
+                let _ = tx.try_send(device_index);
             }
         }
     }
@@ -253,16 +274,238 @@ impl WindowManager {
     }
 }
 
+/// Simple wgpu-based overlay renderer that draws colored rectangles on top of video.
+/// Avoids egui-wgpu's incompatible Rgb10a2Unorm pipeline by using our own shader + pipeline
+/// with the actual surface format. Shows feed info, status indicators as solid-colored rects.
+struct OverlayRenderer {
+    /// Shader: simple solid color with optional alpha (no texture sampling)
+    shader: wgpu::ShaderModule,
+    /// Render pipeline
+    pipeline: wgpu::RenderPipeline,
+    /// Vertex buffer — quad vertices in screen space (x, y in pixels)
+    vertex_buffer: wgpu::Buffer,
+    /// Index buffer
+    index_buffer: wgpu::Buffer,
+    /// Number of indices per quad
+    index_count: usize,
+    /// Bind group layout for color uniform
+    bind_group_layout: wgpu::BindGroupLayout,
+    /// Device (for creating temporary buffers)
+    device: wgpu::Device,
+    /// Queue (for writing buffer data)
+    queue: wgpu::Queue,
+}
+
+impl OverlayRenderer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat) -> Self {
+        let device = device.clone();
+        let queue = queue.clone();
+        // Single quad: 4 vertices in screen space (pixels, y-down)
+        let vertices: &[f32] = &[
+            0.0, 0.0,   // top-left
+            1.0, 0.0,   // top-right
+            0.0, 1.0,   // bottom-left
+            1.0, 1.0,   // bottom-right
+        ];
+        let indices: &[u16] = &[0, 1, 2, 1, 3, 2];
+
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-vertex-buffer"),
+            size: (vertices.len() * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(vertices));
+
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-index-buffer"),
+            size: (indices.len() * std::mem::size_of::<u16>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(r#"
+                struct VertexInput {
+                    @location(0) pos: vec2<f32>,  // screen-space (0..1)
+                }
+                struct VertexOutput {
+                    @builtin(position) clip_pos: vec4<f32>,
+                    @location(0) frag_color: vec4<f32>,
+                }
+                @vertex
+                fn vs(input: VertexInput) -> VertexOutput {
+                    var out: VertexOutput;
+                    // Convert from screen-space (0..1, y-down) to clip-space (-1..1, y-up)
+                    let screen = input.pos * 2.0 - 1.0;
+                    out.clip_pos = vec4<f32>(screen.x, -screen.y, 0.0, 1.0);
+                    out.frag_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+                    return out;
+                }
+                @group(0) @binding(0) var<uniform> color: vec4<f32>;
+                @fragment
+                fn fs(@location(0) frag_color: vec4<f32>) -> @location(0) vec4<f32> {
+                    return color;
+                }
+            "#)),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("overlay-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overlay-ppl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 2 * std::mem::size_of::<f32>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
+
+        Self {
+            shader,
+            pipeline,
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len(),
+            bind_group_layout,
+            device,
+            queue,
+        }
+    }
+
+    /// Draw a colored rectangle at the given screen position with size.
+    /// pos/size are in pixels. Takes ownership of encoder and returns it.
+    fn draw_rect(&self, mut encoder: wgpu::CommandEncoder,
+                 view: &wgpu::TextureView,
+                 pos: (f32, f32), size: (f32, f32), color: [f32; 4], screen_size: (f32, f32)) -> wgpu::CommandEncoder {
+        let x = pos.0 / screen_size.0;
+        let y = pos.1 / screen_size.1;
+        let w = size.0 / screen_size.0;
+        let h = size.1 / screen_size.1;
+
+        // Transform vertices to clip space for this specific rect
+        let quad_verts: &[f32] = &[
+            x, y,           // top-left
+            x + w, y,       // top-right
+            x, y + h,       // bottom-left
+            x + w, y + h,   // bottom-right
+        ];
+
+        let color_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-color-uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&color_buf, 0, bytemuck::cast_slice(&color));
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay-bg"),
+            layout: &self.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &color_buf,
+                    offset: 0,
+                    size: None,
+                }),
+            }],
+        });
+
+        // Create a temp vertex buffer with transformed positions
+        let vb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-tmp-vert"),
+            size: (quad_verts.len() * 4) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&vb, 0, bytemuck::cast_slice(quad_verts));
+
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overlay-rect"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(&self.pipeline);
+            rp.set_bind_group(0, &bg, &[]);
+            rp.set_vertex_buffer(0, vb.slice(..));
+            rp.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            rp.draw_indexed(0..self.index_count as u32, 0, 0..1);
+            // rp dropped here, releasing borrow on encoder
+        }
+        encoder
+    }
+}
+
 struct WindowAppHandler {
     wm: WindowManager,
-    /// egui context for overlay rendering.
+    /// egui context for processing keyboard events (Tab cycling, number keys).
     egui_ctx: egui::Context,
-    /// egui-wgpu renderer for converting egui paint jobs to wgpu commands.
-    egui_renderer: Option<egui_wgpu::Renderer>,
-    /// wgpu surface format (for egui renderer).
-    surface_format: wgpu::TextureFormat,
+    /// Simple wgpu overlay renderer (draws textured quad on top of video).
+    overlay_renderer: Option<OverlayRenderer>,
     /// Track whether we have a new frame to render — skip render pass if nothing changed.
-    /// This avoids submitting GPU commands when the video frame hasn't changed.
     frame_dirty: bool,
 }
 
@@ -271,9 +514,8 @@ impl WindowAppHandler {
         Self {
             wm,
             egui_ctx: egui::Context::default(),
+            overlay_renderer: None,
             frame_dirty: false,
-            egui_renderer: None,
-            surface_format: wgpu::TextureFormat::Bgra8UnormSrgb,
         }
     }
 
@@ -320,7 +562,13 @@ impl WindowAppHandler {
         }).map_err(|e| format!("Failed to request wgpu device: {}", e))?;
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.iter().find(|f| f.is_srgb()).copied().unwrap_or(caps.formats[0]);
+        // Use non-sRGB format to avoid double gamma correction —
+        // YUV→RGB shader produces linear RGB, and OBS also renders
+        // linear RGB without sRGB swapchain gamma.
+        let format = caps.formats.iter()
+            .find(|f| !f.is_srgb())
+            .copied()
+            .unwrap_or(caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -336,21 +584,15 @@ impl WindowAppHandler {
 
         let renderer = Renderer::new_with_device_queue_and_yuv_range(
             instance, surface, device, queue, adapter, width, height, format,
-            self.wm.yuv_color_range,
+            self.wm.yuv_color_range, self.wm.brightness_offset, self.wm.contrast,
         );
 
-        // Create egui renderer before moving renderer into WindowManager
-        // egui-wgpu 0.28 takes &Device, format, depth_stencil_format, msaa_samples
-        self.surface_format = format;
-        self.egui_renderer = Some(egui_wgpu::Renderer::new(
-            &renderer.device,
-            format,
-            egui_wgpu::RendererOptions {
-                msaa_samples: 1,
-                depth_stencil_format: None,
-                ..Default::default()
-            },
-        ));
+        // Create simple wgpu overlay renderer (draws colored rects on top of video).
+        // Use Rgba8UnormSrgb — this matches the actual swapchain texture format
+        // regardless of what surface format we requested. Using a mismatched format
+        // causes WGPU validation errors (Rgb10a2Unorm vs Rgba8UnormSrgb).
+        let overlay_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        self.overlay_renderer = Some(OverlayRenderer::new(&renderer.device, &renderer.queue, overlay_format));
 
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
@@ -400,23 +642,16 @@ impl WindowAppHandler {
             // Only do full render work if we have a new frame or the overlay changed.
             // Otherwise just present the existing surface to maintain vsync.
             if self.frame_dirty {
-                // Phase 2: Egui overlay timing
-                let t_egui = std::time::Instant::now();
+                // Phase 2: Process egui keyboard events + render overlay with our wgpu renderer.
                 let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         overlay.render(ctx);
                     }
                 });
 
-                // Tessellate egui shapes into primitives
+                // Tessellate egui shapes and render with our own wgpu pipeline.
+                // (egui-wgpu uses an incompatible Rgb10a2Unorm pipeline — we use the actual surface format.)
                 let primitives = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
-                let egui_elapsed = t_egui.elapsed();
-
-                // Create screen descriptor for egui
-                let screen_descriptor = egui_wgpu::ScreenDescriptor {
-                    size_in_pixels: [size.width, size.height],
-                    pixels_per_point: self.egui_ctx.pixels_per_point(),
-                };
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -480,41 +715,46 @@ impl WindowAppHandler {
                         render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
                     }
 
-                    encoders.push(encoder.finish());
-                }
+                    // Render overlay on top of video frame.
+                    // We use Option::take() to temporarily remove the renderer,
+                    // avoiding borrow conflicts when moving encoder into draw_rect().
+                    if let Some(mut overlay) = self.overlay_renderer.take() {
+                        let sw = size.width as f32;
+                        let sh = size.height as f32;
 
-                // Render egui overlay into the SAME surface texture (LoadOp::Load to preserve video)
-                if let Some(ref mut egui_renderer) = self.egui_renderer {
-                    let mut encoder2 = renderer.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor { label: Some("egui-encoder") },
-                    );
-                    {
-                        let mut render_pass = encoder2.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("egui-pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &output_view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                                depth_slice: None,
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-
-                        let static_pass: &mut wgpu::RenderPass<'static> =
-                            unsafe { std::mem::transmute(&mut render_pass) };
-                        egui_renderer.render(
-                            static_pass,
-                            &primitives,
-                            &screen_descriptor,
+                        // Draw feed info bar (top-right, semi-transparent dark)
+                        let bar_w = 280.0;
+                        let bar_h = 48.0;
+                        encoder = overlay.draw_rect(
+                            encoder,
+                            &output_view,
+                            (sw - bar_w, 4.0),
+                            (bar_w, bar_h),
+                            [0.0, 0.0, 0.0, 0.5],
+                            (sw, sh),
                         );
+
+                        // Draw status indicator (top-right corner dot)
+                        let has_frame = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
+                        let dot_color = if has_frame {
+                            [0.0, 1.0, 0.0, 1.0]  // green
+                        } else {
+                            [1.0, 0.0, 0.0, 1.0]  // red
+                        };
+                        encoder = overlay.draw_rect(
+                            encoder,
+                            &output_view,
+                            (sw - bar_w + 8.0, 8.0),
+                            (12.0, 12.0),
+                            dot_color,
+                            (sw, sh),
+                        );
+
+                        // Put it back
+                        self.overlay_renderer = Some(overlay);
                     }
-                    encoders.push(encoder2.finish());
+
+                    encoders.push(encoder.finish());
                 }
 
                 // Phase 4: Submit + present timing
@@ -526,10 +766,9 @@ impl WindowAppHandler {
 
                 // Periodic detailed timing log (every 30 frames)
                 if FRAME_COUNTER.load(Ordering::Relaxed) % 30 == 0 {
-                    debug!("RenderFrame: {:.2}ms total (upload={:.2}ms egui={:.2}ms encode={:.2}ms submit+present={:.2}ms) {}x{} YUV={}",
+                    debug!("RenderFrame: {:.2}ms total (upload={:.2}ms encode={:.2}ms submit+present={:.2}ms) {}x{} YUV={}",
                         (encode_elapsed + submit_elapsed).as_secs_f64() * 1000.0,
                         upload_elapsed.as_secs_f64() * 1000.0,
-                        egui_elapsed.as_secs_f64() * 1000.0,
                         encode_elapsed.as_secs_f64() * 1000.0,
                         submit_elapsed.as_secs_f64() * 1000.0,
                         size.width, size.height,
@@ -616,6 +855,8 @@ impl WindowAppHandler {
         };
 
         if let Some(code) = physical_key {
+            // Get the current modifier state from the input manager
+            // (updated by ModifiersChanged events above)
             let modifiers = self.wm.input_manager.modifiers();
             let text = match &event.logical_key {
                 Key::Character(ch) => Some(ch.as_str()),
@@ -625,15 +866,24 @@ impl WindowAppHandler {
                 if let Some(proxy) = &self.wm.event_loop_proxy {
                     match input_event {
                         InputEvent::FeedSwitch(index) => {
+                            // index is already a user-facing feed number (1-based)
                             let _ = proxy.send_event(WindowCommand::SwitchFeed(index));
                         }
                         InputEvent::CycleNext => {
-                            let next = (self.wm.active_feed + 1) % 10;
-                            let _ = proxy.send_event(WindowCommand::SwitchFeed(next));
+                            // Cycle next device index, convert to 1-based feed number
+                            let next_dev = (self.wm.active_feed + 1) % self.wm.device_count;
+                            let next_feed = next_dev + 1; // Convert to 1-based
+                            let _ = proxy.send_event(WindowCommand::SwitchFeed(next_feed));
                         }
                         InputEvent::CyclePrev => {
-                            let prev = if self.wm.active_feed == 0 { 9 } else { self.wm.active_feed - 1 };
-                            let _ = proxy.send_event(WindowCommand::SwitchFeed(prev));
+                            // Cycle prev device index, convert to 1-based feed number
+                            let prev_dev = if self.wm.active_feed == 0 {
+                                self.wm.device_count - 1
+                            } else {
+                                self.wm.active_feed - 1
+                            };
+                            let prev_feed = prev_dev + 1; // Convert to 1-based
+                            let _ = proxy.send_event(WindowCommand::SwitchFeed(prev_feed));
                         }
                         _ => {}
                     }
@@ -711,8 +961,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 self.handle_keyboard_input(&event);
             }
-            WindowEvent::ModifiersChanged(_) => {
-                // Modifiers state not directly accessible in this winit build
+            WindowEvent::ModifiersChanged(modifiers) => {
+                // Update input manager's modifier state from winit's Modifiers event
+                let winit_mods = modifiers.state();
+                self.wm.input_manager_mut().update_modifiers(crate::input::ModifiersState::from_winit(&winit_mods));
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.wm.renderer {
@@ -775,12 +1027,12 @@ impl WindowManager {
             ));
         }
 
-        if let Some(_monitor_idx) = self.config.monitor_index {
-            if self.config.x >= 0 && self.config.y >= 0 {
-                attrs = attrs.with_position(winit::dpi::Position::Physical(
-                    winit::dpi::PhysicalPosition::new(self.config.x, self.config.y),
-                ));
-            }
+        // Apply window position if x/y are set (non-negative).
+        // monitor_index is a separate setting — positioning works independently.
+        if self.config.x >= 0 && self.config.y >= 0 {
+            attrs = attrs.with_position(winit::dpi::Position::Physical(
+                winit::dpi::PhysicalPosition::new(self.config.x, self.config.y),
+            ));
         }
 
         attrs

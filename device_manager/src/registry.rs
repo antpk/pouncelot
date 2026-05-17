@@ -45,6 +45,8 @@ impl DeviceRegistry {
                     by_id: m.by_id_path,
                     video_node: m.video_node,
                     yuv_color_range: YuvColorRange::Full,
+                    brightness_offset: None,
+                    contrast: None,
                     preferred_format: None,
                     target_resolution: None,
                     target_fps: None,

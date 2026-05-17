@@ -201,6 +201,15 @@ pub struct ConfigDevice {
     /// `limited`: device sends limited-range BT.709 (Y: 16-235, UV: 16-240).
     #[serde(default)]
     pub yuv_color_range: YuvColorRange,
+    /// Brightness offset applied to the YUV→RGB conversion, in range [-1.0, 1.0].
+    /// Negative values darken, positive values brighten. Defaults to 0.0 (no change).
+    /// Useful for fine-tuning output brightness to match reference software like OBS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness_offset: Option<f32>,
+    /// Contrast multiplier applied to the YUV→RGB conversion, in range [0.0, 4.0].
+    /// 1.0 = no change, > 1.0 = more contrast, < 1.0 = less contrast. Defaults to 1.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f32>,
     /// Preferred capture format. Defaults to NV12.
     /// Falls back to YUYV or MJPG if the device doesn't support it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +233,8 @@ impl ConfigDevice {
             by_id: by_id.to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
+            brightness_offset: None,
+            contrast: None,
             preferred_format: Some(CaptureFormat::NV12),
             target_resolution: Some(TargetResolution {
                 width: 1920,
@@ -1612,6 +1623,8 @@ mod story_9_1_tests {
             by_id: "/dev/v4l/by-id/test".to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
+            brightness_offset: None,
+            contrast: None,
             preferred_format: Some(CaptureFormat::MJPG),
             target_resolution: Some(TargetResolution {
                 width: 2560,
@@ -1632,6 +1645,8 @@ mod story_9_1_tests {
             by_id: "/dev/v4l/by-id/test".to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
+            brightness_offset: None,
+            contrast: None,
             preferred_format: None,
             target_resolution: None,
             target_fps: None,
@@ -1649,6 +1664,8 @@ mod story_9_1_tests {
             by_id: "/dev/v4l/by-id/test".to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
+            brightness_offset: None,
+            contrast: None,
             preferred_format: None,
             target_resolution: None,
             target_fps: None,
@@ -1686,6 +1703,8 @@ target_fps: 30
             by_id: "/dev/v4l/by-id/test".to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
+            brightness_offset: None,
+            contrast: None,
             preferred_format: None, // at default
             target_resolution: None, // at default
             target_fps: None,        // at default

@@ -40,7 +40,14 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 ///
 /// For `Full` range: use raw normalized values directly (0-255 data).
 /// For `Limited` range: apply limited→full remapping (16-235/16-240 → 0-255).
-fn generate_yuv_shader(yuv_color_range: device_manager::YuvColorRange) -> String {
+fn generate_yuv_shader(
+    yuv_color_range: device_manager::YuvColorRange,
+    brightness_offset: f32,
+    contrast: f32,
+) -> String {
+    // Clamp values to safe ranges.
+    let contrast_scale = contrast.clamp(0.0, 4.0);
+    let brightness_add = brightness_offset;
     // Always sample the Y texture first — y_raw is defined here.
     let y_sample = "    let y_raw = textureSample(y_tex, y_sampler, uv).r;\n";
 
@@ -94,10 +101,14 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     // Sample UV plane from Rg8Unorm texture.
 {uv_sample}{uv_convert}
 
-    // BT.709 YUV → RGB (full-range output)
-    let r = y + 1.5748 * v;
-    let g = y - 0.1873 * u - 0.4681 * v;
-    let b = y + 1.8556 * u;
+    // BT.709 YUV → RGB (full-range output), then apply per-device brightness.
+    // Per-device brightness and contrast adjustment.
+    // Contrast: scale around midpoint 0.5. Brightness: additive offset.
+    let contrast_scale = {contrast_scale:.3};
+    let brightness_add = {brightness_add:.3};
+    let r = (contrast_scale * (y + 1.5748 * v - 0.5) + 0.5) + brightness_add;
+    let g = (contrast_scale * (y - 0.1873 * u - 0.4681 * v - 0.5) + 0.5) + brightness_add;
+    let b = (contrast_scale * (y + 1.8556 * u - 0.5) + 0.5) + brightness_add;
 
     return vec4<f32>(r, g, b, 1.0);
 }}
@@ -163,6 +174,8 @@ pub struct Renderer {
     /// Pre-created bind groups — reused every frame to avoid allocation overhead.
     /// Created once during init, updated only when texture views change.
     pub video_bind_group: Option<wgpu::BindGroup>,
+    /// Brightness offset applied to YUV→RGB conversion (clamped to [-1.0, 1.0]).
+    brightness_offset: f32,
     /// Last dimensions used for the cached video bind group. Only recreated on resize.
     video_bind_group_size: Option<(u32, u32)>,
     pub yuv_bind_group: Option<wgpu::BindGroup>,
@@ -219,6 +232,8 @@ impl Renderer {
             width,
             height,
             device_manager::YuvColorRange::Full,
+            0.0,
+            1.0,
         )
     }
 
@@ -246,6 +261,8 @@ impl Renderer {
             width,
             height,
             device_manager::YuvColorRange::Full,
+            0.0,
+            1.0,
         )
     }
 
@@ -260,10 +277,12 @@ impl Renderer {
         height: u32,
         _format: TextureFormat,
         yuv_color_range: device_manager::YuvColorRange,
+        brightness_offset: f32,
+        contrast: f32,
     ) -> Self {
         debug!(
-            "Initializing wgpu Renderer (yuv_range={:?}) for {}x{}",
-            yuv_color_range, width, height
+            "Initializing wgpu Renderer (yuv_range={:?}, brightness={:.2}, contrast={:.2}) for {}x{}",
+            yuv_color_range, brightness_offset, contrast, width, height
         );
         Self::create_from_device_queue(
             instance,
@@ -274,6 +293,8 @@ impl Renderer {
             width,
             height,
             yuv_color_range,
+            brightness_offset,
+            contrast,
         )
     }
 
@@ -286,6 +307,8 @@ impl Renderer {
         width: u32,
         height: u32,
         yuv_color_range: device_manager::YuvColorRange,
+        brightness_offset: f32,
+        contrast: f32,
     ) -> Self {
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -421,8 +444,8 @@ impl Renderer {
         });
 
         // --- YUV two-plane shader pipeline ---
-        let yuv_shader_source = generate_yuv_shader(yuv_color_range);
-        debug!("YUV shader (color range: {:?})", yuv_color_range);
+        let yuv_shader_source = generate_yuv_shader(yuv_color_range, brightness_offset, contrast);
+        debug!("YUV shader (color range: {:?}, brightness: {}, contrast: {})", yuv_color_range, brightness_offset, contrast);
         let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuv-shader"),
             source: ShaderSource::Wgsl(yuv_shader_source.into()),
@@ -547,6 +570,7 @@ impl Renderer {
             video_bind_group_size: None,
             yuv_bind_group: None,
             yuv_bind_group_size: None,
+            brightness_offset,
         }
     }
 
