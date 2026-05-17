@@ -7,6 +7,24 @@
 
 use serde::{Deserialize, Serialize};
 
+/// YUV color range for the GPU fragment shader conversion.
+///
+/// Controls whether the capture device sends limited-range (16-235/16-240)
+/// or full-range (0-255) YUV data. The shader applies the appropriate
+/// remapping to convert to full-range RGB for display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YuvColorRange {
+    /// Full-range (0-255): no conversion needed.
+    /// Use for capture devices that send full-range data.
+    #[default]
+    Full,
+    /// Limited-range (Y: 16-235, UV: 16-240):
+    /// shader applies limited→full remapping.
+    /// Use for standard BT.709 video (broadcast TV range).
+    Limited,
+}
+
 /// Configuration for the video capture pipeline.
 ///
 /// Controls frame rate, buffer pool capacity, and latency targets.

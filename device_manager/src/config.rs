@@ -1,6 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// YUV color range for GPU shader conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YuvColorRange {
+    /// Full-range (0-255): no conversion needed.
+    #[default]
+    Full,
+    /// Limited-range (Y: 16-235, UV: 16-240):
+    /// shader applies limited→full remapping.
+    Limited,
+}
+
 /// The default path for the device configuration file.
 pub const DEFAULT_CONFIG_PATH: &str = "~/.config/project-x/config.yaml";
 
@@ -53,6 +65,11 @@ pub struct ConfigDevice {
     pub by_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_node: Option<String>,
+    /// YUV color range for this capture device.
+    /// `full` (default): device sends full-range YUV (0-255).
+    /// `limited`: device sends limited-range BT.709 (Y: 16-235, UV: 16-240).
+    #[serde(default)]
+    pub yuv_color_range: YuvColorRange,
 }
 
 // ============================================================

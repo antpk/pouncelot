@@ -12,7 +12,7 @@ pub mod renderer;
 pub mod overlay;
 
 pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
-pub use window::{WindowManager, IncomingFrame};
+pub use window::{WindowManager, IncomingFrame, WindowCommand};
 pub use input::{InputManager, InputEvent, CycleDirection};
 pub use trigger_latency::{
     LatencyThresholds, LatencyStatus, TriggerLatencyTracker, TriggerLatencyReport,

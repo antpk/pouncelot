@@ -54,6 +54,7 @@ pub enum WindowCommand {
     SwitchFeed(usize),
     Hide,
     Show,
+    RedrawRequested,
     Shutdown,
 }
 
@@ -65,6 +66,7 @@ pub struct WindowManager {
     input_manager: InputManager,
     latency_tracker: TriggerLatencyTracker,
     device_status: DeviceStatus,
+    yuv_color_range: device_manager::YuvColorRange,
     active_feed: usize,
     visible: bool,
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
@@ -81,8 +83,8 @@ pub struct WindowManager {
 }
 
 impl WindowManager {
-    pub fn new(config: WindowConfig) -> Self {
-        debug!("Creating WindowManager with config: {:?}", config);
+    pub fn new(config: WindowConfig, yuv_color_range: device_manager::YuvColorRange) -> Self {
+        debug!("Creating WindowManager with config: {:?}, yuv_color_range: {:?}", config, yuv_color_range);
         Self {
             config,
             window: None,
@@ -91,6 +93,7 @@ impl WindowManager {
             input_manager: InputManager::new(crate::input::InputConfig::default()),
             latency_tracker: TriggerLatencyTracker::default(),
             device_status: DeviceStatus::Active,
+            yuv_color_range,
             active_feed: 0,
             visible: false,
             event_loop_proxy: None,
@@ -222,16 +225,26 @@ impl WindowManager {
     ///   receiving frames from the capture thread.
     /// * `device_state_receiver` — A `std::sync::mpsc::Receiver<DeviceStateRequest>`
     ///   for receiving device state changes from the device monitor.
-    pub fn run(mut self, frame_receiver: Receiver<IncomingFrame>, device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>) {
-        info!("Starting winit event loop (Poll mode for continuous rendering)");
+    /// * `redraw_proxy_holder` — Shared holder for the EventLoopProxy, set before
+    ///   the event loop starts so the capture thread can use it to wake the loop.
+    pub fn run(
+        mut self,
+        frame_receiver: Receiver<IncomingFrame>,
+        device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>,
+        redraw_proxy_holder: std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>,
+    ) {
+        info!("Starting winit event loop (Wait mode — redraw-triggered rendering)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
-        // Poll mode ensures about_to_wait fires continuously — required for real-time video rendering.
-        // On Wayland, Wait mode only wakes on window-system events, starving the render loop.
-        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        // Wait mode: the event loop sleeps until an event arrives (redraw request,
+        // window event, etc.). The capture thread wakes it via RedrawRequested.
+        // This eliminates the 30%+ CPU cost of busy-polling while maintaining
+        // sub-frame-latency rendering when frames are available.
         let proxy = event_loop.create_proxy();
         self.event_loop_proxy = Some(proxy.clone());
+        // Make the proxy available to the capture thread via the shared holder.
+        *redraw_proxy_holder.lock().unwrap() = Some(proxy.clone());
 
         // Register SIGINT handler — sends Shutdown command via proxy
         {
@@ -335,8 +348,9 @@ impl WindowAppHandler {
         };
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new_with_device_queue(
+        let renderer = Renderer::new_with_device_queue_and_yuv_range(
             instance, surface, device, queue, adapter, width, height, format,
+            self.wm.yuv_color_range,
         );
 
         // Create egui renderer before moving renderer into WindowManager
@@ -417,53 +431,12 @@ impl WindowAppHandler {
             );
 
             {
-                // Prepare video bind_group — select path based on frame format
-                let video_bind_group = if use_yuv_path {
-                    // YUV two-plane path
-                    renderer.frame_texture_view_yuv().map(|(y_view, uv_view)| {
-                        let bind_group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("yuv-bind-group"),
-                            layout: &renderer.bind_group_layout_yuv,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&y_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(&uv_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::Sampler(&renderer.sampler_yuv),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::Sampler(&renderer.sampler_yuv),
-                                },
-                            ],
-                        });
-                        (bind_group, &renderer.pipeline_yuv)
-                    })
+                // Prepare video bind_group — select path based on frame format.
+                // Uses pre-created bind groups from renderer — no per-frame allocation.
+                let video_bind_group: Option<(&wgpu::BindGroup, &wgpu::RenderPipeline)> = if use_yuv_path {
+                    renderer.yuv_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline_yuv))
                 } else {
-                    // RGBA fallback path
-                    renderer.frame_texture_view().map(|texture_view| {
-                        let bind_group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("video-bind-group"),
-                            layout: &renderer.bind_group_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(&renderer.sampler),
-                                },
-                            ],
-                        });
-                        (bind_group, &renderer.pipeline)
-                    })
+                    renderer.video_bind_group.as_ref().map(|bg| (bg, &renderer.pipeline))
                 };
 
                 let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -512,6 +485,21 @@ impl WindowAppHandler {
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }
+            // RedrawRequested: capture thread woke us up — process frames and render
+            WindowCommand::RedrawRequested => {
+                // Collect frames first to avoid borrow conflict between try_recv() and handle_frame()
+                let mut collected: Vec<IncomingFrame> = Vec::new();
+                if let Some(ref receiver) = self.wm.frame_receiver {
+                    while let Ok(frame) = receiver.try_recv() {
+                        collected.push(frame);
+                    }
+                }
+                for frame in collected {
+                    self.wm.handle_frame(frame);
+                }
+                // Render immediately — don't wait for next about_to_wait
+                self.render();
+            }
             // Shutdown handled in user_event() — no-op here to avoid double-exit
             WindowCommand::Shutdown => {}
         }
@@ -563,7 +551,6 @@ impl WindowAppHandler {
 impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Guard against double-initialization on window resume (minimize/restore).
-        // The renderer is already created during the first `resumed` event.
         if self.wm.renderer.is_some() {
             debug!("Renderer already initialized, skipping resumed init");
             return;
@@ -571,12 +558,17 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         let (width, height) = (self.wm.config.width, self.wm.config.height);
         if self.init_renderer(event_loop, width, height).is_err() {
             error!("Failed to initialize renderer");
+            return;
+        }
+        // Request an initial redraw so the window isn't blank on startup.
+        if let Some(window) = &self.wm.window {
+            window.request_redraw();
         }
     }
 
     fn window_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         _window_id: WindowId,
         event: WindowEvent,
     ) {
@@ -586,6 +578,19 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     window.set_visible(false);
                     self.wm.visible = false;
                 }
+            }
+            WindowEvent::RedrawRequested => {
+                // Frame arrived — collect frames first to avoid borrow conflict
+                let mut collected: Vec<IncomingFrame> = Vec::new();
+                if let Some(ref receiver) = self.wm.frame_receiver {
+                    while let Ok(frame) = receiver.try_recv() {
+                        collected.push(frame);
+                    }
+                }
+                for frame in collected {
+                    self.wm.handle_frame(frame);
+                }
+                self.render();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 self.handle_keyboard_input(&event);
@@ -598,7 +603,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     renderer.resize(size.width, size.height);
                 }
             }
-            WindowEvent::Destroyed => { _event_loop.exit(); }
+            WindowEvent::Destroyed => { event_loop.exit(); }
             _ => {}
         }
     }
@@ -611,8 +616,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // With Wait mode, this only fires when the event loop wakes up.
+        // Frame draining + rendering is handled in handle_window_command(RedrawRequested)
+        // or WindowEvent::RedrawRequested — no need to duplicate here.
+
         // Process device state changes from the monitor channel
-        // Collect requests first to avoid borrow conflicts
         let mut device_requests: Vec<DeviceStateRequest> = Vec::new();
         if let Some(ref receiver) = self.wm.device_state_receiver {
             while let Ok(request) = receiver.try_recv() {
@@ -620,31 +628,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 device_requests.push(request);
             }
         }
-        // Now process collected requests (no borrow conflict)
         for request in device_requests {
             self.wm.set_device_status(request.new_status);
         }
 
-        // Process any pending frames from the capture thread
-        // Collect frames first to avoid borrow conflicts between
-        // receiver.try_recv() (immutable on frame_receiver) and
-        // handle_frame (mutable on self.wm)
-        let mut collected: Vec<IncomingFrame> = Vec::new();
-        if let Some(ref receiver) = self.wm.frame_receiver {
-            while let Ok(frame) = receiver.try_recv() {
-                collected.push(frame);
-            }
-        }
-        for frame in collected {
-            self.wm.handle_frame(frame);
-        }
-
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
-
-        // Always render: composites video (if stored) + egui overlay in a single pass.
-        // The last frame is preserved across cycles so the screen never goes black.
-        self.render();
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}

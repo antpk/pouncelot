@@ -39,21 +39,50 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// YUV two-plane shader — samples Y and UV textures separately,
-/// applies BT.709 YUV→RGB matrix conversion on GPU.
-const SHADER_YUV_WGSL: &str = r#"
-struct VSOut {
+/// Generate the YUV two-plane WGSL shader source based on the color range setting.
+///
+/// For `Full` range: use raw normalized values directly (0-255 data).
+/// For `Limited` range: apply limited→full remapping (16-235/16-240 → 0-255).
+fn generate_yuv_shader(yuv_color_range: device_manager::YuvColorRange) -> String {
+    // Always sample the Y texture first — y_raw is defined here.
+    let y_sample = "    let y_raw = textureSample(y_tex, y_sampler, uv).r;\n";
+
+    // Then apply the conversion based on color range.
+    let y_convert = match yuv_color_range {
+        device_manager::YuvColorRange::Full => {
+            "// Full-range: use raw normalized value [0, 1]\n    let y = y_raw;"
+        }
+        device_manager::YuvColorRange::Limited => {
+            "// Limited-range (16-235) → full-range [0, 1]\n    let y = y_raw * (255.0 / 219.0) - (16.0 / 219.0);"
+        }
+    };
+
+    // Always sample the UV texture first.
+    let uv_sample = "    let uv_sampled = textureSample(uv_tex, uv_sampler, uv);\n";
+
+    // Then apply the conversion based on color range.
+    let uv_convert = match yuv_color_range {
+        device_manager::YuvColorRange::Full => {
+            "// Full-range chroma: center at 0 for BT.709 matrix\n    let u = uv_sampled.r - 0.5;\n    let v = uv_sampled.g - 0.5;"
+        }
+        device_manager::YuvColorRange::Limited => {
+            "// Limited-range chroma (16-240) → full-range, then center at 0\n    let u = uv_sampled.r * (255.0 / 224.0) - (16.0 / 224.0) - 0.5;\n    let v = uv_sampled.g * (255.0 / 224.0) - (16.0 / 224.0) - 0.5;"
+        }
+    };
+
+    format!(
+        r#"struct VSOut {{
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-}
+}}
 
 @vertex
 fn vs_main(
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
-) -> VSOut {
+) -> VSOut {{
     return VSOut(vec4<f32>(pos, 0.0, 1.0), uv);
-}
+}}
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var uv_tex: texture_2d<f32>;
@@ -61,18 +90,12 @@ fn vs_main(
 @group(0) @binding(3) var uv_sampler: sampler;
 
 @fragment
-fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    // Y from R8Unorm texture: camera sends limited-range (16-235).
-    // Convert to full range [0, 1] for BT.709 matrix.
-    // Formula: y_full = y_limited * 255/219 - 16/219
-    let y_raw = textureSample(y_tex, y_sampler, uv).r;
-    let y = y_raw * (255.0 / 219.0) - (16.0 / 219.0);
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    // Sample Y plane from R8Unorm texture.
+{y_sample}{y_convert}
 
-    // UV from Rg8Unorm: camera sends limited-range chroma (16-240).
-    // Convert to full range, then center at 0 for the matrix.
-    let uv_sampled = textureSample(uv_tex, uv_sampler, uv);
-    let u = uv_sampled.r * (255.0 / 224.0) - (16.0 / 224.0) - 0.5;
-    let v = uv_sampled.g * (255.0 / 224.0) - (16.0 / 224.0) - 0.5;
+    // Sample UV plane from Rg8Unorm texture.
+{uv_sample}{uv_convert}
 
     // BT.709 YUV → RGB (full-range output)
     let r = y + 1.5748 * v;
@@ -80,9 +103,12 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let b = y + 1.8556 * u;
 
     return vec4<f32>(r, g, b, 1.0);
+}}
+"#,
+    )
 }
-"#;
 
+// Note: SHADER_YUV_WGSL constant removed — shader is now generated dynamically via generate_yuv_shader()
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -125,6 +151,10 @@ pub struct Renderer {
     y_texture: *mut wgpu::Texture,
     uv_texture: *mut wgpu::Texture,
     yuv_size: (u32, u32),
+    /// Pre-created bind groups — reused every frame to avoid allocation overhead.
+    /// Created once during init, updated only when texture views change.
+    pub video_bind_group: Option<wgpu::BindGroup>,
+    pub yuv_bind_group: Option<wgpu::BindGroup>,
 }
 
 impl Renderer {
@@ -159,7 +189,10 @@ impl Renderer {
             ).await
         }).expect("Failed to request wgpu device");
 
-        Self::create_from_device_queue(instance, surface, device, queue, adapter, width, height)
+        Self::create_from_device_queue(
+            instance, surface, device, queue, adapter, width, height,
+            device_manager::YuvColorRange::Full,
+        )
     }
 
     /// Create a `Renderer` from existing wgpu device, queue, and adapter.
@@ -174,7 +207,32 @@ impl Renderer {
         _format: TextureFormat,
     ) -> Self {
         debug!("Initializing wgpu Renderer from device/queue for {}x{}", width, height);
-        Self::create_from_device_queue(instance, surface, device, queue, adapter, width, height)
+        Self::create_from_device_queue(
+            instance, surface, device, queue, adapter, width, height,
+            device_manager::YuvColorRange::Full,
+        )
+    }
+
+    /// Create a `Renderer` with a specific YUV color range setting.
+    pub fn new_with_device_queue_and_yuv_range(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter: wgpu::Adapter,
+        width: u32,
+        height: u32,
+        _format: TextureFormat,
+        yuv_color_range: device_manager::YuvColorRange,
+    ) -> Self {
+        debug!(
+            "Initializing wgpu Renderer (yuv_range={:?}) for {}x{}",
+            yuv_color_range, width, height
+        );
+        Self::create_from_device_queue(
+            instance, surface, device, queue, adapter, width, height,
+            yuv_color_range,
+        )
     }
 
     fn create_from_device_queue(
@@ -185,6 +243,7 @@ impl Renderer {
         adapter: wgpu::Adapter,
         width: u32,
         height: u32,
+        yuv_color_range: device_manager::YuvColorRange,
     ) -> Self {
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -319,9 +378,11 @@ impl Renderer {
         });
 
         // --- YUV two-plane shader pipeline ---
+        let yuv_shader_source = generate_yuv_shader(yuv_color_range);
+        debug!("YUV shader (color range: {:?})", yuv_color_range);
         let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuv-shader"),
-            source: ShaderSource::Wgsl(SHADER_YUV_WGSL.into()),
+            source: ShaderSource::Wgsl(yuv_shader_source.into()),
         });
 
         let bind_group_layout_yuv = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -436,6 +497,9 @@ impl Renderer {
             y_texture: std::ptr::null_mut(),
             uv_texture: std::ptr::null_mut(),
             yuv_size: (0, 0),
+            // Pre-create bind groups — will be updated when textures are uploaded
+            video_bind_group: None,
+            yuv_bind_group: None,
         }
     }
 
@@ -685,6 +749,8 @@ impl Renderer {
                 Extent3d { width, height, depth_or_array_layers: 1 },
             );
         }
+        // Update bind group so render loop can reuse it
+        self.update_video_bind_group();
     }
 
     /// Render the persistent frame texture to the surface.
@@ -831,6 +897,8 @@ impl Renderer {
                 Extent3d { width: uv_width, height, depth_or_array_layers: 1 },
             );
         }
+        // Update bind group so render loop can reuse it
+        self.update_yuv_bind_group();
     }
 
     /// Create texture views from persistent Y and UV textures.
@@ -872,6 +940,64 @@ impl Drop for Renderer {
         if !self.uv_texture.is_null() {
             unsafe { drop(Box::from_raw(self.uv_texture)); }
         }
+    }
+}
+
+// ================================================================
+// Bind Group Management — pre-created once, reused every frame
+// ================================================================
+
+impl Renderer {
+    /// Update or create the RGBA video bind group. Called after texture upload.
+    pub fn update_video_bind_group(&mut self) {
+        if self.frame_texture.is_null() { return; }
+        let tex = unsafe { &*self.frame_texture };
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.video_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("video-bind-group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        }));
+    }
+
+    /// Update or create the YUV video bind group. Called after texture upload.
+    pub fn update_yuv_bind_group(&mut self) {
+        if self.y_texture.is_null() || self.uv_texture.is_null() { return; }
+        let y_tex = unsafe { &*self.y_texture };
+        let uv_tex = unsafe { &*self.uv_texture };
+        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.yuv_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv-bind-group"),
+            layout: &self.bind_group_layout_yuv,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler_yuv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler_yuv),
+                },
+            ],
+        }));
     }
 }
 

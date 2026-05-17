@@ -1,4 +1,4 @@
-use crate::config::{ConfigDevice, ConfigFile};
+use crate::config::{ConfigDevice, ConfigFile, YuvColorRange};
 use crate::device::DeviceMapping;
 use crate::discovery::enumerate_devices;
 
@@ -44,6 +44,7 @@ impl DeviceRegistry {
                     name: m.name,
                     by_id: m.by_id_path,
                     video_node: m.video_node,
+                    yuv_color_range: YuvColorRange::Full,
                 })
                 .collect(),
         };

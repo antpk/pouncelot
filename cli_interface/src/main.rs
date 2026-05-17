@@ -47,7 +47,7 @@ use log::{debug, error, info, warn};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windowing::WindowManager;
 
@@ -126,7 +126,8 @@ fn spawn_capture_thread(
     frame_tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
     app_config: device_manager::AppConfig,
     shutdown: Arc<AtomicBool>,
-    drop_counter: Arc<AtomicU64>,
+    _drop_counter: Arc<AtomicU64>,
+    redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
@@ -143,7 +144,7 @@ fn spawn_capture_thread(
         let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
         let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
         let mut send_count: u64 = 0;   // Increments only on successful channel sends
-        let mut drop_count: u64 = 0;   // Frames dropped due to channel overflow
+        // No drop tracking needed — blocking send() waits for consumer, never drops
         let mut errors: u64 = 0;
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
@@ -166,26 +167,32 @@ fn spawn_capture_thread(
                         eprintln!("CaptureThread: frame {} ({}x{} Y={} bytes UV={} bytes)", capture_count, width, height, y_plane.len(), uv_plane.len());
                     }
 
-                    // Send through the bounded channel (non-blocking: drop if full).
-                    // Latest-frame-wins semantics: oldest frames are naturally dropped
-                    // when the channel is full, ensuring we always deliver the most recent.
-                    if frame_tx.try_send(windowing::IncomingFrame {
+                    // Send through the bounded channel (capacity 1).
+                    // If the channel is full (renderer hasn't consumed the previous
+                    // frame yet), block until it's ready. This provides natural
+                    // backpressure — capture waits for render, preventing memory
+                    // buildup and ensuring we always present the latest frame.
+                    match frame_tx.send(windowing::IncomingFrame {
                         width,
                         height,
                         y_plane,
                         uv_plane,
-                    }).is_err() {
-                        // Channel full — main thread is slow, drop this frame
-                        drop_count += 1;
-                        drop_counter.fetch_add(1, Ordering::Relaxed);
-                        if capture_count <= 10 {
-                            eprintln!("CaptureThread: channel full, dropping frame {}", capture_count);
+                    }) {
+                        Ok(_) => {
+                            send_count += 1;
+                            // Wake the event loop so it processes this frame immediately.
+                            // This replaces the busy Poll mode with event-driven rendering.
+                            if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
+                                let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
+                            }
+                            if send_count % 60 == 0 {
+                                debug!("Capture: {} frames sent (backpressure: blocking send)", send_count);
+                            }
                         }
-                        debug!("Channel full, dropping frame {} (main thread busy)", capture_count);
-                    } else {
-                        send_count += 1;
-                        if send_count % 60 == 0 {
-                            debug!("Capture: {} frames sent, {} dropped", send_count, drop_count);
+                        Err(e) => {
+                            // Channel disconnected — renderer has shut down
+                            error!("Frame channel closed: {}", e);
+                            break;
                         }
                     }
                 }
@@ -326,7 +333,14 @@ fn main() {
 
     // Create window manager
     let window_config = to_windowing_config(&config.window);
-    let mut wm = WindowManager::new(window_config);
+    // Get YUV color range from the first (active) device — per-device setting.
+    // Falls back to Full if no devices configured or field not set.
+    let yuv_color_range = config
+        .devices
+        .first()
+        .map(|d| d.yuv_color_range)
+        .unwrap_or(device_manager::YuvColorRange::Full);
+    let mut wm = WindowManager::new(window_config, yuv_color_range);
 
     info!(
         "WindowManager created — {}x{}@({}, {}) decor={} on {}",
@@ -350,12 +364,12 @@ fn main() {
         monitor.config().poll_interval.as_millis()
     );
 
-    // Create crossbeam channel for frame transfer (bounded: capacity 5).
-    // Latest-frame-wins: oldest frames are dropped when full, always delivering
-    // the most recent. Capacity of 5 absorbs short bursts (~83ms at 60fps)
-    // before drops begin. If the main thread is slow, the capture thread
-    // drops frames instead of blocking.
-    let (frame_tx, frame_rx) = crossbeam::channel::bounded(5);
+    // Create crossbeam channel for frame transfer (bounded: capacity 1).
+    // Single-slot backpressure: only the latest frame is kept. If the
+    // renderer can't keep up at 60fps, the capture thread blocks until
+    // the next frame slot is available. This prevents memory buildup
+    // and ensures we always present the most recent frame.
+    let (frame_tx, frame_rx) = crossbeam::channel::bounded(1);
 
     // Shared shutdown flag — capture thread checks this each iteration.
     // Set during shutdown to request clean exit.
@@ -365,11 +379,24 @@ fn main() {
     // WindowManager reads it to show instability indicator (yellow border).
     let drop_counter = Arc::new(AtomicU64::new(0));
 
+    // Shared proxy holder — WindowManager sets it before starting the event loop,
+    // capture thread reads it to wake the loop. Uses Mutex because the proxy
+    // is written by main thread and read by capture thread.
+    let redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
+        Arc::new(Mutex::new(None));
+    let redraw_proxy_clone = redraw_proxy_holder.clone();
+
     // Spawn capture thread — it will send frames through frame_tx
     // Clone config for the capture thread (devices + pipeline settings)
-    let capture_handle = spawn_capture_thread(frame_tx, config.clone(), shutdown.clone(), drop_counter.clone());
+    let capture_handle = spawn_capture_thread(
+        frame_tx,
+        config.clone(),
+        shutdown.clone(),
+        drop_counter.clone(),
+        redraw_proxy_holder,
+    );
     info!(
-        "Capture thread spawned (target FPS: {}, channel capacity: 5)",
+        "Capture thread spawned (target FPS: {}, channel capacity: 1)",
         config.pipeline.fps
     );
 
@@ -380,7 +407,7 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    wm.run(frame_rx, device_state_rx);
+    wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
 
     // Shutdown sequence — execute in reverse dependency order
     info!("Shutting down...");
