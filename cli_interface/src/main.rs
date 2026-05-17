@@ -87,7 +87,7 @@ fn use_mock_capture() -> bool {
 
 /// Create a VideoCapture from the config or mock.
 fn create_capture(app_config: &device_manager::AppConfig) -> Result<VideoCapture, String> {
-    eprintln!("create_capture called");
+    debug!("create_capture called");
     if use_mock_capture() {
         info!("Using mock capture (PROJECT_X_MOCK set)");
         Ok(VideoCapture::new_mock(10000))
@@ -100,7 +100,7 @@ fn create_capture(app_config: &device_manager::AppConfig) -> Result<VideoCapture
             "Creating capture from device: {} ({})",
             first_device.name, video_node
         );
-        eprintln!("create_capture: calling new_auto for {}", video_node);
+        debug!("create_capture: calling new_auto for {}", video_node);
         VideoCapture::new_auto(video_node)
     } else {
         warn!("No devices configured in config — using mock capture");
@@ -127,6 +127,7 @@ fn spawn_capture_thread(
     app_config: device_manager::AppConfig,
     shutdown: Arc<AtomicBool>,
     _drop_counter: Arc<AtomicU64>,
+    frame_notify_tx: std::sync::mpsc::Sender<()>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -157,16 +158,20 @@ fn spawn_capture_thread(
 
             let frame_start = std::time::Instant::now();
 
-            // Capture a frame and split YUYV into planes for GPU-side conversion
-            let t0 = frame_start;
+            // Phase A: Capture + split planes
+            let t_phase_a = std::time::Instant::now();
             match core_pipeline::capture_and_split_planes(&mut capture) {
                 Ok(Some((width, height, y_plane, uv_plane))) => {
                     capture_count += 1;
 
-                    // DEBUG: trace conversion pipeline
-                    if capture_count <= 5 || capture_count % 60 == 0 {
-                        eprintln!("CaptureThread: frame {} ({}x{} Y={} bytes UV={} bytes)", capture_count, width, height, y_plane.len(), uv_plane.len());
-                    }
+                    let phase_a_elapsed = t_phase_a.elapsed();
+
+                    // Capture plane sizes before moving into the channel send.
+                    let y_len = y_plane.len();
+                    let uv_len = uv_plane.len();
+
+                    // Phase B: Channel send (blocking — provides backpressure)
+                    let t_phase_b = std::time::Instant::now();
 
                     // Send through the bounded channel (capacity 1).
                     // If the channel is full (renderer hasn't consumed the previous
@@ -181,11 +186,46 @@ fn spawn_capture_thread(
                     }) {
                         Ok(_) => {
                             send_count += 1;
-                            // Wake the event loop so it processes this frame immediately.
-                            // This replaces the busy Poll mode with event-driven rendering.
+
+                            let phase_b_elapsed = t_phase_b.elapsed();
+                            let has_backpressure = phase_b_elapsed.as_secs_f64() * 1000.0 > 1.0;
+
+                            // Phase C: Event loop notification
+                            let t_phase_c = std::time::Instant::now();
+
+                            // Signal the event loop that a new frame is available.
+                            let _ = frame_notify_tx.send(());
+                            // Wake the event loop to process this frame immediately.
                             if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
                                 let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
                             }
+
+                            let phase_c_elapsed = t_phase_c.elapsed();
+                            let total_frame_time = phase_a_elapsed + phase_b_elapsed + phase_c_elapsed;
+
+                            // Periodic detailed timing log (every 60 frames)
+                            if capture_count % 60 == 0 {
+                                debug!(
+                                    "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms notify={:.2}ms) {}x{} Y={}B UV={}B",
+                                    capture_count,
+                                    total_frame_time.as_secs_f64() * 1000.0,
+                                    phase_a_elapsed.as_secs_f64() * 1000.0,
+                                    phase_b_elapsed.as_secs_f64() * 1000.0,
+                                    phase_c_elapsed.as_secs_f64() * 1000.0,
+                                    width, height,
+                                    y_len, uv_len
+                                );
+                            }
+
+                            // Log backpressure events (send took > 1ms — consumer is slow)
+                            if has_backpressure {
+                                debug!(
+                                    "CaptureBackpressure: frame #{} send blocked {:.2}ms",
+                                    capture_count,
+                                    phase_b_elapsed.as_secs_f64() * 1000.0
+                                );
+                            }
+
                             if send_count % 60 == 0 {
                                 debug!("Capture: {} frames sent (backpressure: blocking send)", send_count);
                             }
@@ -204,8 +244,7 @@ fn spawn_capture_thread(
                 }
                 Err(e) => {
                     errors += 1;
-                    eprintln!("CaptureThread ERROR ({}): {}", errors, e);
-                    error!("Capture error ({}): {}", errors, e);
+                    error!("CaptureThread ERROR (#{}): {}", errors, e);
                     if errors > 10 {
                         warn!("Too many consecutive errors, stopping capture thread");
                         break;
@@ -218,7 +257,7 @@ fn spawn_capture_thread(
             // Maintain target FPS (account for processing time)
             let elapsed = frame_start.elapsed();
             if capture_count % 60 == 0 {
-                eprintln!("CaptureThread: frame {} took {}ms (target {}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
+                debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
             }
             if elapsed < frame_interval {
                 std::thread::sleep(frame_interval - elapsed);
@@ -383,9 +422,12 @@ fn main() {
     // WindowManager reads it to show instability indicator (yellow border).
     let drop_counter = Arc::new(AtomicU64::new(0));
 
-    // Shared proxy holder — WindowManager sets it before starting the event loop,
-    // capture thread reads it to wake the loop. Uses Mutex because the proxy
-    // is written by main thread and read by capture thread.
+    // Frame arrival notification — separate from the frame channel.
+    // This is a zero-capacity channel that only signals "there's work to do".
+    let (frame_notify_tx, frame_notify_rx) = std::sync::mpsc::channel::<()>();
+
+    // Shared proxy holder — WindowManager sets it before starting the event loop.
+    // Capture thread uses it to wake the event loop when a new frame arrives.
     let redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
         Arc::new(Mutex::new(None));
     let redraw_proxy_clone = redraw_proxy_holder.clone();
@@ -397,6 +439,7 @@ fn main() {
         config.clone(),
         shutdown.clone(),
         drop_counter.clone(),
+        frame_notify_tx,
         redraw_proxy_holder,
     );
     info!(
@@ -411,7 +454,7 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
+    wm.run(frame_rx, device_state_rx, redraw_proxy_clone, frame_notify_rx);
 
     // Shutdown sequence — execute in reverse dependency order
     info!("Shutting down...");

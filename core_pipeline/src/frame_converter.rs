@@ -75,6 +75,9 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
         return None;
     }
 
+    // Phase 1: Frame allocation + data copy
+    let t_phase1 = std::time::Instant::now();
+
     // Create a source Video frame from the YUV420P data
     let mut src_frame = Video::empty();
     // alloc is unsafe and returns () — format must match
@@ -128,6 +131,11 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
         }
     }
 
+    let phase1_elapsed = t_phase1.elapsed();
+
+    // Phase 2: swscale context creation
+    let t_phase2 = std::time::Instant::now();
+
     // Create destination frame for RGB24 output
     let mut dst_frame = Video::empty();
     unsafe {
@@ -155,6 +163,11 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
         }
     };
 
+    let phase2_elapsed = t_phase2.elapsed();
+
+    // Phase 3: sws_scale execution
+    let t_phase3 = std::time::Instant::now();
+
     // Perform the scale/convert operation
     if let Err(e) = context.run(&src_frame, &mut dst_frame) {
         error!(
@@ -163,6 +176,11 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
         );
         return None;
     }
+
+    let phase3_elapsed = t_phase3.elapsed();
+
+    // Phase 4: Result extraction
+    let t_phase4 = std::time::Instant::now();
 
     // Extract RGB24 data from the destination frame
     let rgb_stride = dst_frame.stride(0) as usize;
@@ -174,6 +192,25 @@ pub fn convert_yuv420_to_rgb24(yuv_data: &[u8], width: u32, height: u32) -> Opti
     for row in 0..height as usize {
         let row_start = row * rgb_stride;
         result.extend_from_slice(&rgb_data[row_start..row_start + width as usize * 3]);
+    }
+
+    let phase4_elapsed = t_phase4.elapsed();
+    let total_elapsed = phase1_elapsed + phase2_elapsed + phase3_elapsed + phase4_elapsed;
+
+    // Periodic detailed timing log (every 60 frames) — uses log::debug! to avoid I/O skew.
+    static CONVERSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conv_count = CONVERSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if conv_count % 60 == 0 {
+        debug!(
+            "YUV420P→RGB24: {}x{} total={:.2}ms (copy={:.2}ms ctx={:.2}ms scale={:.2}ms extract={:.2}ms, {} bytes)",
+            width, height,
+            total_elapsed.as_secs_f64() * 1000.0,
+            phase1_elapsed.as_secs_f64() * 1000.0,
+            phase2_elapsed.as_secs_f64() * 1000.0,
+            phase3_elapsed.as_secs_f64() * 1000.0,
+            phase4_elapsed.as_secs_f64() * 1000.0,
+            result.len()
+        );
     }
 
     debug!(
@@ -423,13 +460,15 @@ pub fn split_yuyv422_to_planes(yuyv_data: &[u8], width: u32, height: u32) -> Opt
     }
 
     let elapsed = t0.elapsed();
-    let frame_num = std::sync::atomic::AtomicU64::new(0);
+    // Periodic timing log (every 60 frames) — uses log::debug! to avoid I/O skew.
     static SPLIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = SPLIT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if count % 60 == 0 {
-        eprintln!("SplitYUYV: {}x{} took {}ms (Y={}B UV={}B)",
+        debug!(
+            "SplitYUYV: {}x{} took {:.2}ms (Y={}B UV={}B)",
             width, height, elapsed.as_secs_f64() * 1000.0,
-            y_plane.len(), uv_plane.len());
+            y_plane.len(), uv_plane.len()
+        );
     }
 
     debug!(

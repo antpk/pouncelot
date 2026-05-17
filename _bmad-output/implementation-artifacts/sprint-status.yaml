@@ -35,7 +35,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-04
-last_updated: 2026-05-05T18:30:00Z
+last_updated: 2026-05-12T08:30:00Z
 # Story 7.1 AppImage built successfully (59MB ELF). AC-4/AC-7 deferred pending FUSE availability. Review fixes applied: shipped tools in tools/, removed GTK deps, arch detection, error handling.
 project: test2
 project_key: NOKEY
@@ -90,3 +90,15 @@ development_status:
   7-1-appimage-build-target: done
   7-2-release-ci: review
   epic-7-retrospective: optional
+
+  # Epic 8: Performance Optimization
+  epic-8: in-progress
+  8-0-performance-audit-baseline: done ✅ Baseline captured: 58.5 FPS, p50=3.42ms, p95=4.36ms, zero backpressure, zero redraw spikes
+  8-1-cache-swscale-context: backlog
+  8-2-direct-rgba-output-via-swscale: backlog
+  8-3-reuse-ffmpeg-video-frames: backlog
+  8-4-remove-hot-path-io: backlog
+  8-5-pre-alloc-rgb-to-rgba-buffer: backlog
+  8-6-cache-wgpu-bind-groups: backlog
+  8-7-pool-yuyv-split-buffers: backlog
+  8-8-audit-orphaned-frame-notify-receiver: backlog

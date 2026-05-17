@@ -73,7 +73,9 @@ pub struct WindowManager {
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
     /// Receiver for frames from the capture thread.
     frame_receiver: Option<Receiver<IncomingFrame>>,
-    /// Receiver for device state changes from the device monitor.
+    /// Frame arrival notification — event loop polls this in about_to_wait.
+    /// When notified, it means a new frame is available in the frame channel.
+    frame_notify_receiver: Option<std::sync::mpsc::Receiver<()>>,
     device_state_receiver: Option<std::sync::mpsc::Receiver<DeviceStateRequest>>,
     /// Last rendered frame data — persisted so render() can re-draw it when no new frame arrives.
     /// Tuple: (width, height, y_plane, uv_plane). Empty uv_plane signals RGBA fallback path.
@@ -98,6 +100,7 @@ impl WindowManager {
             active_feed: 0,
             visible: false,
             event_loop_proxy: None,
+            frame_notify_receiver: None,
             frame_receiver: None,
             device_state_receiver: None,
             last_frame: None,
@@ -233,15 +236,18 @@ impl WindowManager {
         frame_receiver: Receiver<IncomingFrame>,
         device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>,
         redraw_proxy_holder: std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>,
+        frame_notify_receiver: std::sync::mpsc::Receiver<()>,
     ) {
-        info!("Starting winit event loop (Wait mode — redraw-triggered rendering)");
+        info!("Starting winit event loop (WaitUntil mode — timeout-based idle)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
+        self.frame_notify_receiver = Some(frame_notify_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
-        // Wait mode: the event loop sleeps until an event arrives (redraw request,
-        // window event, etc.). The capture thread wakes it via RedrawRequested.
-        // This eliminates the 30%+ CPU cost of busy-polling while maintaining
-        // sub-frame-latency rendering when frames are available.
+        // Use WaitUntil with a ~16ms timeout (one frame interval at 60fps).
+        // This ensures the event loop sleeps when idle but wakes periodically
+        // to check for pending frames. Combined with request_redraw() from
+        // the capture thread, this gives responsive rendering without spinning.
+        // See: https://github.com/rust-windowing/winit/issues/1610
         let proxy = event_loop.create_proxy();
         self.event_loop_proxy = Some(proxy.clone());
         // Make the proxy available to the capture thread via the shared holder.
@@ -378,14 +384,13 @@ impl WindowAppHandler {
     }
 
     fn render(&mut self) {
-        static FRAME_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let frame_num = FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // Module-level frame counter — incremented for metrics; actual logging done in callers.
+        static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let _ = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
-
-            let t_render_start = std::time::Instant::now();
 
             // Update persistent frame texture(s) if new frame available.
             // YUV path: uv_plane non-empty → two-plane upload + GPU-side conversion.
@@ -414,13 +419,6 @@ impl WindowAppHandler {
 
             // Only do full render work if we have a new frame or the overlay changed.
             // Otherwise just present the existing surface to maintain vsync.
-            let elapsed = t_render_start.elapsed();
-            if frame_num % 60 == 0 {
-                eprintln!("RenderCycle #{:3}: {:.2}ms (dirty={})", frame_num, elapsed.as_secs_f64() * 1000.0, self.frame_dirty);
-            }
-            if !self.frame_dirty {
-                eprintln!("RenderSkip: frame #{frame_num}, skipping GPU work (no new frame)");
-            }
             if self.frame_dirty {
                 // Run egui overlay
                 let full_output = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
@@ -503,6 +501,8 @@ impl WindowAppHandler {
             WindowCommand::Show => { self.wm.show(); }
             // RedrawRequested: capture thread woke us up — process frames and render
             WindowCommand::RedrawRequested => {
+                let redraw_start = std::time::Instant::now();
+
                 // Collect frames first to avoid borrow conflict between try_recv() and handle_frame()
                 let mut collected: Vec<IncomingFrame> = Vec::new();
                 if let Some(ref receiver) = self.wm.frame_receiver {
@@ -510,13 +510,30 @@ impl WindowAppHandler {
                         collected.push(frame);
                     }
                 }
+
+                // Instrument: time handle_frame phase
+                let t_handle_start = std::time::Instant::now();
                 for frame in &collected {
                     self.wm.handle_frame(frame.clone());
                 }
+                let handle_elapsed = t_handle_start.elapsed();
+
                 // Mark dirty only if we actually received frames
                 self.frame_dirty = !collected.is_empty();
+
                 // Render immediately — don't wait for next about_to_wait
                 self.render();
+
+                let redraw_elapsed = redraw_start.elapsed();
+                if redraw_elapsed.as_secs_f64() * 1000.0 > 14.0 {
+                    debug!(
+                        "RedrawCycle: {:.2}ms (handle={:.2}ms, dirty={}), {} frames collected",
+                        redraw_elapsed.as_secs_f64() * 1000.0,
+                        handle_elapsed.as_secs_f64() * 1000.0,
+                        self.frame_dirty,
+                        collected.len()
+                    );
+                }
             }
             // Shutdown handled in user_event() — no-op here to avoid double-exit
             WindowCommand::Shutdown => {}
@@ -598,6 +615,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::RedrawRequested => {
+                let redraw_start = std::time::Instant::now();
+
                 // Frame arrived — collect frames first to avoid borrow conflict
                 let mut collected: Vec<IncomingFrame> = Vec::new();
                 if let Some(ref receiver) = self.wm.frame_receiver {
@@ -605,12 +624,28 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                         collected.push(frame);
                     }
                 }
+
+                // Instrument: time handle_frame phase
+                let t_handle_start = std::time::Instant::now();
                 for frame in &collected {
                     self.wm.handle_frame(frame.clone());
                 }
+                let handle_elapsed = t_handle_start.elapsed();
+
                 // Mark dirty only if we actually received frames
                 self.frame_dirty = !collected.is_empty();
                 self.render();
+
+                let redraw_elapsed = redraw_start.elapsed();
+                if redraw_elapsed.as_secs_f64() * 1000.0 > 14.0 {
+                    debug!(
+                        "RedrawCycle: {:.2}ms (handle={:.2}ms, dirty={}), {} frames collected",
+                        redraw_elapsed.as_secs_f64() * 1000.0,
+                        handle_elapsed.as_secs_f64() * 1000.0,
+                        self.frame_dirty,
+                        collected.len()
+                    );
+                }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 self.handle_keyboard_input(&event);
@@ -635,8 +670,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // With Wait mode, this fires when the event loop wakes up.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // With WaitUntil mode, this fires when the event loop wakes up.
         // Frame draining is handled in RedrawRequested handlers.
 
         // Process device state changes from the monitor channel
@@ -654,18 +689,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
 
-        // On Wayland, ControlFlow::Wait may not properly sleep if the compositor
-        // doesn't support idle notification. Add a tiny yield when no frames pending.
-        // Check if channel is empty — if so, yield to prevent spinning.
-        // If frames ARE pending, they'll be processed on the next RedrawRequested.
-        let has_pending = self.wm.frame_receiver.as_ref().map_or(false, |rx| {
-            // try_recv returns Err(Empty) if channel is empty
-            matches!(rx.try_recv(), Err(crossbeam::channel::TryRecvError::Empty))
-        });
-        if has_pending {
-            // Channel might have frames — yield briefly to let capture thread send
-            std::thread::yield_now();
-        }
+        // Set the next wake-up time to ~16ms from now (one frame at 60fps).
+        // This ensures the event loop sleeps when idle but wakes periodically
+        // to check for pending frames. If a redraw is requested via the proxy,
+        // it will wake immediately.
+        let next_wake = std::time::Instant::now() + std::time::Duration::from_millis(16);
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_wake));
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}

@@ -9,3 +9,4 @@ target/
 
 # AppImage build tools (downloaded, not source)
 tools/
+baseline-log.txt

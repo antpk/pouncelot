@@ -98,3 +98,35 @@
 **Description:** Ensure the current active feed ID is saved to the configuration or a state file so it persists across restarts.
 **Acceptance Criteria:**
 - Closing and reopening the app restores the last active feed.
+
+---
+
+## Epic 8: Performance Optimization
+*Goal: Reduce CPU load from ~25-28% by eliminating per-frame allocation churn, caching heavy allocations, and removing hot-path I/O.*
+
+### Story 8.0: Performance Audit Baseline
+**Description:** Instrument the hot path with precise timing, establish baseline CPU metrics, and remove existing eprintln debug statements. Prerequisite for all other performance stories.
+
+### Story 8.1: Cache FFmpeg swscale Context
+**Description:** Replace per-frame `Context::get()` calls with a cached context in a `VideoConverter` struct. Recreate only when dimensions or pixel format changes. Highest impact optimization (~150-300 µs/frame saved).
+
+### Story 8.2: Direct RGBA Output via swscale
+**Description:** Refactor `convert_yuv420_to_rgba8()` to use swscale's native `AV_PIX_FMT_RGBA` output, eliminating the double pass (YUV→RGB24→RGBA). Single swscale call produces RGBA directly.
+
+### Story 8.3: Reuse FFmpeg Video Frames
+**Description:** Pre-allocate source and destination FFmpeg frames in `VideoConverter`, reuse across calls. Eliminates 4 allocations + 4 deallocations per frame conversion.
+
+### Story 8.4: Remove Hot-Path I/O
+**Description:** Remove all `eprintln!` statements from the render loop, capture thread, and frame converter. Replace with `log::debug!()` gated by feature flags. Eliminates synchronous stdio flush overhead.
+
+### Story 8.5: Pre-alloc RGB→RGBA Buffer
+**Description:** Introduce a reusable buffer for RGB→RGBA conversion, eliminating per-frame `Vec` allocation in the hot path.
+
+### Story 8.6: Cache wgpu Bind Groups
+**Description:** Create wgpu bind groups once during texture upload, reuse across render passes. Recreate only when underlying resources change.
+
+### Story 8.7: Pool YUYV Split Buffers
+**Description:** Pre-allocate Y and UV plane buffers in a `YuvPlanePool`, eliminating ~3.1MB/frame of heap allocation at 1080p.
+
+### Story 8.8: Audit Orphaned frame_notify_receiver
+**Description:** Trace the lifecycle of `frame_notify_rx` stored in `WindowManager`. It is passed as a parameter but never read from any event handler. Either wire it properly or remove it.
