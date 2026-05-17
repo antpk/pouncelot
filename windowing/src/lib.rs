@@ -20,7 +20,7 @@ pub use trigger_latency::{
 };
 pub use window::DeviceStatus;
 pub use state_saver::StateSaver;
-pub use overlay::{Overlay, ErrorState, FeedbackColor, FeedbackEvent};
+pub use overlay::{Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
 
 // Device event telemetry
 #[derive(Debug, Clone, PartialEq, Eq)]

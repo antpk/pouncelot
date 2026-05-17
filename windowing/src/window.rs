@@ -86,6 +86,14 @@ pub struct WindowManager {
     feed_switch_tx: Option<crossbeam::channel::Sender<usize>>,
     /// Number of configured capture devices (for cycling bounds).
     device_count: usize,
+    /// Whether the cursor is currently visible.
+    cursor_visible: bool,
+    /// Time when the cursor was last in an edge zone.
+    last_edge_time: Option<Instant>,
+    /// Cursor hide timeout — cursor hides after this duration without edge proximity.
+    cursor_hide_timeout_ms: u64,
+    /// Last known mouse position (for egui event forwarding).
+    last_mouse_pos: Option<(f32, f32)>,
 }
 
 impl WindowManager {
@@ -111,6 +119,10 @@ impl WindowManager {
             drop_counter: None,
             feed_switch_tx: None,
             device_count,
+            cursor_visible: true,
+            last_edge_time: None,
+            cursor_hide_timeout_ms: 500,
+            last_mouse_pos: None,
         }
     }
 
@@ -155,6 +167,7 @@ impl WindowManager {
             if let Some(ref mut overlay) = self.overlay {
                 overlay.flash_feed_id(feed);
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
+                overlay.show_osd();
             }
             // Send feed switch command to capture thread (non-blocking — drop if channel full)
             if let Some(ref tx) = self.feed_switch_tx {
@@ -218,6 +231,10 @@ impl WindowManager {
     /// Replaces any previously stored frame.
     pub fn handle_frame(&mut self, frame: IncomingFrame) {
         debug!("Storing frame: {}x{} (Y={} bytes, UV={} bytes)", frame.width, frame.height, frame.y_plane.len(), frame.uv_plane.len());
+        let is_yuyv = !frame.uv_plane.is_empty();
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.update_osd_info("", frame.width, frame.height, is_yuyv);
+        }
         self.last_frame = Some((frame.width, frame.height, frame.y_plane, frame.uv_plane));
     }
 
@@ -532,6 +549,9 @@ impl WindowAppHandler {
             .map_err(|e| format!("Failed to create window: {}", e))?;
         info!("Window created successfully");
 
+        // Explicitly show the cursor. On Wayland, decorationless windows often hide it by default.
+        window.set_cursor_visible(true);
+
         // Create instance - use env-based config (display handle tricky with Arc)
         let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         let instance = wgpu::Instance::new(desc);
@@ -722,33 +742,35 @@ impl WindowAppHandler {
                         let sw = size.width as f32;
                         let sh = size.height as f32;
 
-                        // Draw feed info bar (top-right, semi-transparent dark)
-                        let bar_w = 280.0;
-                        let bar_h = 48.0;
-                        encoder = overlay.draw_rect(
-                            encoder,
-                            &output_view,
-                            (sw - bar_w, 4.0),
-                            (bar_w, bar_h),
-                            [0.0, 0.0, 0.0, 0.5],
-                            (sw, sh),
-                        );
+                        // Draw feed info bar (top-right, semi-transparent dark) — only when OSD is visible.
+                        if self.wm.overlay.as_ref().map_or(false, |o| o.is_osd_visible()) {
+                            let bar_w = 280.0;
+                            let bar_h = 48.0;
+                            encoder = overlay.draw_rect(
+                                encoder,
+                                &output_view,
+                                (sw - bar_w, 4.0),
+                                (bar_w, bar_h),
+                                [0.0, 0.0, 0.0, 0.5],
+                                (sw, sh),
+                            );
 
-                        // Draw status indicator (top-right corner dot)
-                        let has_frame = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
-                        let dot_color = if has_frame {
-                            [0.0, 1.0, 0.0, 1.0]  // green
-                        } else {
-                            [1.0, 0.0, 0.0, 1.0]  // red
-                        };
-                        encoder = overlay.draw_rect(
-                            encoder,
-                            &output_view,
-                            (sw - bar_w + 8.0, 8.0),
-                            (12.0, 12.0),
-                            dot_color,
-                            (sw, sh),
-                        );
+                            // Draw status indicator (top-right corner dot)
+                            let has_frame = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
+                            let dot_color = if has_frame {
+                                [0.0, 1.0, 0.0, 1.0]  // green
+                            } else {
+                                [1.0, 0.0, 0.0, 1.0]  // red
+                            };
+                            encoder = overlay.draw_rect(
+                                encoder,
+                                &output_view,
+                                (sw - bar_w + 8.0, 8.0),
+                                (12.0, 12.0),
+                                dot_color,
+                                (sw, sh),
+                            );
+                        }
 
                         // Put it back
                         self.overlay_renderer = Some(overlay);
@@ -972,6 +994,28 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::Destroyed => { event_loop.exit(); }
+            // Forward mouse events for edge detection and cursor visibility.
+            WindowEvent::CursorMoved { device_id: _, position } => {
+                let window_size = if let Some(ref window) = self.wm.window {
+                    let s = window.inner_size();
+                    (s.width as f64, s.height as f64)
+                } else {
+                    (1920.0, 1080.0)
+                };
+                // Edge detection
+                self.wm.input_manager_mut().process_mouse_motion(position.x, position.y, window_size.0, window_size.1);
+                if self.wm.update_cursor_visibility() {
+                    self.wm.apply_cursor_visibility();
+                }
+                // Show OSD when cursor enters edge zone
+                if !self.wm.input_manager.active_edges().is_empty() {
+                    if let Some(ref mut overlay) = self.wm.overlay {
+                        overlay.show_osd();
+                    }
+                }
+                // Store for egui forwarding
+                self.wm.last_mouse_pos = Some((position.x as f32, position.y as f32));
+            }
             _ => {}
         }
     }
@@ -1014,6 +1058,33 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 }
 
 impl WindowManager {
+    /// Update cursor visibility based on edge detection state.
+    fn update_cursor_visibility(&mut self) -> bool {
+        let edges = self.input_manager.active_edges();
+        let was_visible = self.cursor_visible;
+        if !edges.is_empty() {
+            self.cursor_visible = true;
+            self.last_edge_time = Some(Instant::now());
+        } else if self.cursor_hide_timeout_ms > 0 {
+            match self.last_edge_time {
+                Some(last_edge) => {
+                    if last_edge.elapsed().as_millis() >= self.cursor_hide_timeout_ms as u128 {
+                        self.cursor_visible = false;
+                    }
+                }
+                None => {}
+            }
+        }
+        was_visible != self.cursor_visible
+    }
+
+    /// Apply cursor visibility to the winit window.
+    fn apply_cursor_visibility(&mut self) {
+        if let Some(ref window) = self.window {
+            window.set_cursor_visible(self.cursor_visible);
+        }
+    }
+
     fn build_window_attrs(&self) -> winit::window::WindowAttributes {
         let mut attrs = winit::window::WindowAttributes::default()
             .with_title(&self.config.title)

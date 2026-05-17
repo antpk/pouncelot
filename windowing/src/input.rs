@@ -373,3 +373,101 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
 
     Some(ParsedKey { code, required_modifier })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_edge_detection_top_edge() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse at top edge (within 20px)
+        mgr.process_mouse_motion(100.0, 15.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Top));
+        assert_eq!(mgr.active_edges().len(), 1);
+    }
+
+    #[test]
+    fn test_edge_detection_bottom_edge() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse at bottom edge (within 20px of 1080)
+        mgr.process_mouse_motion(100.0, 1065.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Bottom));
+        assert_eq!(mgr.active_edges().len(), 1);
+    }
+
+    #[test]
+    fn test_edge_detection_left_edge() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse at left edge (within 20px)
+        mgr.process_mouse_motion(15.0, 540.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Left));
+        assert_eq!(mgr.active_edges().len(), 1);
+    }
+
+    #[test]
+    fn test_edge_detection_right_edge() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse at right edge (within 20px of 1920)
+        mgr.process_mouse_motion(1905.0, 540.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Right));
+        assert_eq!(mgr.active_edges().len(), 1);
+    }
+
+    #[test]
+    fn test_edge_detection_multiple_edges() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse in top-left corner
+        mgr.process_mouse_motion(10.0, 10.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Top));
+        assert!(mgr.active_edges().contains(&Edge::Left));
+        assert_eq!(mgr.active_edges().len(), 2);
+    }
+
+    #[test]
+    fn test_edge_detection_center_no_active() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse in center of window (far from all edges)
+        mgr.process_mouse_motion(960.0, 540.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().is_empty());
+    }
+
+    #[test]
+    fn test_edge_detection_threshold_exclusion() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse within threshold zone (y < 5) — should NOT trigger edge detection
+        // activation_threshold defaults to 5, so y=3 is below the threshold
+        mgr.process_mouse_motion(100.0, 3.0, 1920.0, 1080.0);
+        assert!(!mgr.active_edges().contains(&Edge::Top));
+    }
+
+    #[test]
+    fn test_edge_detection_threshold_inclusion() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Mouse within edge zone but above threshold (y=10, threshold=5)
+        mgr.process_mouse_motion(100.0, 10.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Top));
+    }
+
+    #[test]
+    fn test_edge_detection_leaves_when_moving_center() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // Start at top edge
+        mgr.process_mouse_motion(100.0, 15.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Top));
+        // Move to center — edge should be cleared
+        mgr.process_mouse_motion(960.0, 540.0, 1920.0, 1080.0);
+        assert!(!mgr.active_edges().contains(&Edge::Top));
+    }
+
+    #[test]
+    fn test_edge_detection_custom_sensitivity() {
+        let mut config = InputConfig::default();
+        config.edge_detection.edge_width = 50;
+        let mut mgr = InputManager::new(config);
+        // With 50px sensitivity, y=40 should trigger top edge
+        mgr.process_mouse_motion(100.0, 40.0, 1920.0, 1080.0);
+        assert!(mgr.active_edges().contains(&Edge::Top));
+    }
+}

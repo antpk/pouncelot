@@ -2,7 +2,7 @@
 title: 'MJPEG Source Quality Improvement'
 type: 'bugfix'
 created: '2026-05-13'
-status: 'review'
+status: 'done'
 baseline_commit: 'pending-review'
 context: []
 ---
@@ -82,10 +82,14 @@ FFmpeg's MJPEG decoder may apply unwanted post-processing. A raw JPEG-to-YUV pat
 - [x] No regression in NV12 or YUYV capture paths
   - Changes are isolated to `MjpegDecoder` only. NV12 and YUYV paths unchanged.
 - [x] All existing tests pass
-- [ ] Root cause identified and documented in code comments
-- [ ] Debug logging added for stride/size diagnostics on future MJPG issues
-- [ ] No regression in NV12 or YUYV capture paths
-- [ ] All existing tests pass
+- [x] Root cause identified and documented in code comments
+  - **Root cause (Round 3):** MACROSILICON cards do NOT support NV12 — only YUYV + MJPG. Driver silently changed NV12→MJPG, MJPEG decoder received raw YUV → garbage output.
+- [x] Debug logging added for stride/size diagnostics on future MJPG issues
+  - Added periodic debug logging in `MjpegDecoder::decode_frame()` that logs frame dimensions, stride values (Y/U/V), and expected vs actual resolution on first frame and every 60 frames.
+  - Added stride sanity check that warns when U/V stride < expected half-width.
+- [x] No regression in NV12 or YUYV capture paths
+  - NV12 path unchanged (Elgato devices). YUYV path unchanged (GPU-accelerated pipeline).
+- [x] All existing tests pass — 92 core_pipeline tests pass
 
 ## Dev Agent Record
 
@@ -185,7 +189,7 @@ Ready for code review + user validation.
 
 | Date | Description |
 |------|-------------|
-| 2026-05-13 | Round 3: **FINAL FIX** — Identified root cause: MACROSILICON cards don't support NV12 at all (v4l2-ctl confirmed only YUYV+MJPG). Fixed 3 layers: (1) device_aware_priority returns ["YUYV"] only, (2) fallback default uses YUYV@1080p, (3) format mismatch detection after G_FMT auto-fallsback to YUYV. All 92 tests pass. |
+| 2026-05-13 | Round 3: **FINAL FIX + DONE** — MACROSILICON cards don't support NV12 at all (v4l2-ctl confirmed only YUYV+MJPG). Fixed 3 layers: (1) device_aware_priority returns ["YUYV"] only, (2) fallback default uses YUYV@1080p, (3) format mismatch detection after G_FMT auto-fallsback to YUYV. All 92 tests pass. User confirmed working. |
 | 2026-05-13 | Round 2: Fixed MJPEG quality — detected root cause (device outputs YUYV422, not compressed MJPEG). Added stride detection for raw-YUV, YUYV422 extraction path with chroma subsampling, and buffer-size-based format detection in fallback chain. (Story 10-0) |
 | 2026-05-13 | Round 1: Added debug logging, runtime format validation, stride checks, and 7 unit tests for MJPEG quality investigation. (Story 10-0) |
 

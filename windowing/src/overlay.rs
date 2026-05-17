@@ -3,6 +3,7 @@
 /// Uses egui Area widgets for rendering on top of the wgpu video surface.
 /// Compatible with egui 0.28 + wgpu 0.20.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2};
@@ -63,10 +64,44 @@ impl FeedbackColor {
     }
 }
 
+/// How long the persistent OSD (feed info bar + status dot) stays visible after last trigger.
+const OSD_TIMEOUT_MS: u64 = 3000;
+
+/// OSD capture information displayed in the top-right info bar.
+#[derive(Debug, Clone, Default)]
+pub struct OsdInfo {
+    /// Device/capture card name.
+    pub device_name: String,
+    /// Capture resolution.
+    pub width: u32,
+    pub height: u32,
+    /// Pixel format (YUYV or RGBA).
+    pub format: String,
+}
+
+impl OsdInfo {
+    fn display_string(&self) -> String {
+        if self.device_name.is_empty() && self.width == 0 {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        if !self.device_name.is_empty() {
+            parts.push(self.device_name.clone());
+        }
+        if self.width > 0 && self.height > 0 {
+            parts.push(format!("{}x{}", self.width, self.height));
+        }
+        if !self.format.is_empty() {
+            parts.push(self.format.clone());
+        }
+        parts.join("  •  ")
+    }
+}
+
 /// Overlay state for visual feedback.
 ///
-/// Manages feed flash, error overlay, pulse, telemetry, and instability indicator.
-/// All visual feedback is rendered via egui Area overlays on top of the video frame.
+/// Manages feed flash, error overlay, pulse, telemetry, instability indicator,
+/// and a persistent OSD that fades out after inactivity.
 pub struct Overlay {
     /// Error state (disconnected, reconnecting).
     error_state: ErrorState,
@@ -80,6 +115,11 @@ pub struct Overlay {
     telemetry: TelemetryStrip,
     /// Instability indicator — yellow border when frame drops exceed threshold.
     instability: bool,
+    /// When the persistent OSD (feed bar + status dot) should stop being drawn.
+    /// None = always hidden; Some(t) = draw until time t passes.
+    osd_visible_until: Option<Instant>,
+    /// Current capture info shown in the OSD info bar.
+    osd_info: OsdInfo,
 }
 
 impl Default for Overlay {
@@ -91,6 +131,8 @@ impl Default for Overlay {
             pulse: None,
             telemetry: TelemetryStrip::default(),
             instability: false,
+            osd_visible_until: None, // OSD hidden by default
+            osd_info: OsdInfo::default(),
         }
     }
 }
@@ -137,6 +179,45 @@ impl Overlay {
             debug!("Overlay instability: {}", active);
             self.instability = active;
         }
+    }
+
+    /// Show the persistent OSD (feed info bar + status dot) for a brief period.
+    /// This is called when a feed switch or other user action occurs.
+    pub fn show_osd(&mut self) {
+        let new_until = Instant::now() + Duration::from_millis(OSD_TIMEOUT_MS);
+        debug!("OSD show_osd: setting visible until {:?}", new_until);
+        self.osd_visible_until = Some(new_until);
+    }
+
+    /// Check if the persistent OSD should currently be drawn.
+    pub fn is_osd_visible(&self) -> bool {
+        let result = match self.osd_visible_until {
+            Some(until) => {
+                let remaining = until.elapsed();
+                let visible = remaining < Duration::from_millis(OSD_TIMEOUT_MS);
+                if visible { debug!("OSD is_osd_visible=true ({}ms elapsed)", remaining.as_millis()); }
+                visible
+            }
+            None => false,
+        };
+        result
+    }
+
+    /// Update the OSD capture information.
+    /// Call this whenever feed resolution or device changes.
+    pub fn update_osd_info(&mut self, device_name: &str, width: u32, height: u32, is_yuyv: bool) {
+        let format = if is_yuyv { "YUYV" } else { "RGBA" };
+        self.osd_info = OsdInfo {
+            device_name: device_name.to_string(),
+            width,
+            height,
+            format: format.to_string(),
+        };
+    }
+
+    /// Get the formatted OSD info string for rendering.
+    pub fn get_osd_display_string(&self) -> String {
+        self.osd_info.display_string()
     }
 
     /// Render the overlay using egui.
@@ -254,6 +335,94 @@ impl Overlay {
                     );
                 });
         }
+
+        // Persistent OSD info bar (device name, resolution, format)
+        // Drawn as egui text on top of the wgpu dark background rect.
+        if self.is_osd_visible() {
+            let display_text = self.get_osd_display_string();
+            debug!("OSD render: visible={}, text='{}', device='{}', {}x{}, format={}",
+                self.is_osd_visible(), display_text,
+                self.osd_info.device_name, self.osd_info.width, self.osd_info.height, self.osd_info.format);
+            if !display_text.is_empty() {
+                let bar_w = 280.0;
+                let bar_h = 48.0;
+                let font_id = FontId::monospace(13.0);
+                let text_color = Color32::from_rgb(220, 220, 220);
+
+                egui::Area::new(egui::Id::new("osd-info-bar"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(size);
+                        let text_rect = egui::Rect::from_min_size(
+                            Pos2::new(viewport.max.x - bar_w - 4.0, 8.0),
+                            Vec2::new(bar_w - 12.0, bar_h - 4.0),
+                        );
+                        ui.painter().text(
+                            text_rect.min + Vec2::new(6.0, 2.0),
+                            Align2::LEFT_TOP,
+                            &display_text,
+                            font_id,
+                            text_color,
+                        );
+                    });
+            }
+        }
+
+        // Note: Edge zone indicators are rendered separately by WindowManager
+        // via Overlay::render_active_edges() to avoid borrow conflicts.
+    }
+
+    /// Render edge zone indicators given active edges and window size.
+    pub fn render_active_edges(
+        &self,
+        ctx: &egui::Context,
+        viewport: egui::Rect,
+        active_edges: &HashSet<crate::input::Edge>,
+    ) {
+        if active_edges.is_empty() {
+            return;
+        }
+
+        let edge_color = Color32::from_rgba_premultiplied(0, 255, 255, 60); // Semi-transparent cyan
+        let line_thickness = 2.0;
+
+        egui::Area::new(egui::Id::new("edge-indicators"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_size(viewport.size());
+                let rect = ui.max_rect();
+
+                if active_edges.contains(&crate::input::Edge::Top) {
+                    ui.painter().hline(
+                        egui::Rangef::new(rect.left(), rect.right()),
+                        rect.top() + line_thickness,
+                        Stroke::new(line_thickness, edge_color),
+                    );
+                }
+                if active_edges.contains(&crate::input::Edge::Bottom) {
+                    ui.painter().hline(
+                        egui::Rangef::new(rect.left(), rect.right()),
+                        rect.bottom() - line_thickness,
+                        Stroke::new(line_thickness, edge_color),
+                    );
+                }
+                if active_edges.contains(&crate::input::Edge::Left) {
+                    ui.painter().vline(
+                        rect.left() + line_thickness,
+                        egui::Rangef::new(rect.top(), rect.bottom()),
+                        Stroke::new(line_thickness, edge_color),
+                    );
+                }
+                if active_edges.contains(&crate::input::Edge::Right) {
+                    ui.painter().vline(
+                        rect.right() - line_thickness,
+                        egui::Rangef::new(rect.top(), rect.bottom()),
+                        Stroke::new(line_thickness, edge_color),
+                    );
+                }
+            });
     }
 
     /// Check if any visual feedback is active.
