@@ -1,5 +1,5 @@
 # generated: 2026-05-19T11:55:34.923Z
-# last_updated: 2026-05-19T12:30:00Z
+# last_updated: 2026-05-19T13:30:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -121,9 +121,9 @@ development_status:
   # Epic 11: Reliability & Usability — Critical Fixes (Review-Driven)
   epic-11: in-progress
   11-0-fix-osd-rendering: done
-  11-1-add-graceful-exit-mechanism: ready-for-dev
-  11-2-config-scaffolding-on-first-run: ready-for-dev
-  11-3-add-list-devices-cli-flag: ready-for-dev
+  11-1-add-graceful-exit-mechanism: done
+  11-2-config-scaffolding-on-first-run: done
+  11-3-add-list-devices-cli-flag: done
   11-4-complete-telemetry-implementation: backlog
   11-5-add-ci-testing-pipeline: backlog
   11-6-fix-benchmark-infrastructure: backlog
@@ -141,6 +141,6 @@ development_status:
   12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: backlog
   12-2-consolidate-audio-module-error-handling: backlog
   12-3-fix-frameconverter-panic-leak: backlog
-  12-4-implement-frame-dedup-prevention: backlog
+  11-2-config-scaffolding-on-first-run: done
   12-5-reduce-double-locking-latency-spikes: backlog
   epic-12-retrospective: optional

@@ -40,6 +40,7 @@
 
 use core_pipeline::{
     benchmark_yuv420_to_rgb24,
+    cli_discovery,
     VideoCapture,
 };
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
@@ -79,6 +80,124 @@ fn to_windowing_config(config: &device_manager::WindowConfig) -> windowing::Wind
         transparent: config.transparent,
         resizable: config.resizable,
     }
+}
+
+/// Embed sample config as a const string so it works even when the binary
+/// is run as an AppImage or from any working directory.
+const SAMPLE_CONFIG: &str = r#"# Project X — Sample Configuration
+#
+# Location: ~/.config/project-x/config.yaml
+#
+# This file controls all operational parameters for Project X.
+# Changes take effect on next startup — no recompilation needed.
+#
+# All fields have sensible defaults. Only override what you need.
+# Missing fields fall back to defaults automatically.
+
+# ============================================================
+# Device Mappings
+# ============================================================
+# Map human-readable device names to V4L2 capture devices.
+# Uses /dev/v4l/by-id/ symlinks for robustness across reboots.
+# The video_node is optional — if omitted, by_id is used directly.
+
+devices:
+  # List your capture devices here. Find device paths with:
+  #   /usr/bin/ls -la /dev/v4l/by-id/
+  # Or use --list-devices after Story 11.3 is implemented.
+  #
+  # Required fields: name, by_id (video_node is optional — falls back to by_id).
+  # Uncomment and fill in one or more entries:
+  # - name: "My Capture Device"
+  #   by_id: "/dev/v4l/by-id/usb-XXXX-video-index0"
+  #   target_resolution: { width: 1920, height: 1080 }
+  #   target_fps: 60
+  
+
+# Window Configuration
+window:
+  title: ""
+  width: 1920
+  height: 1080
+  x: 0
+  y: 0
+  monitor_index: null
+  decorationless: true
+  transparent: false
+  resizable: false
+
+# Input / Navigation Configuration
+input:
+  numeric_keys:
+    enabled: true
+    mapping:
+      "0": 0
+      "1": 1
+      "2": 2
+      "3": 3
+      "4": 4
+      "5": 5
+      "6": 6
+      "7": 7
+      "8": 8
+      "9": 9
+  cycling:
+    enabled: true
+    next_key: "Tab"
+    prev_key: "Shift+Tab"
+  edge_detection:
+    enabled: true
+    sensitivity: 20
+    edges: [top, bottom, left, right]
+    trigger_action: "sidebar"
+  pulse_confirmation:
+    enabled: true
+    duration_ms: 300
+    color: "cyan"
+
+# Video Pipeline Configuration
+pipeline:
+  fps: 60
+  buffer_count: 4
+  latency_target_ms: 15
+
+# Device Monitor Configuration
+monitor:
+  poll_interval_ms: 2000
+  reconnect_wait_ms: 500
+  auto_rebind: true
+"#;
+
+/// Generate a sample config file on first run when none exists.
+///
+/// Uses atomic write (temp file + rename) to prevent crash-corrupted
+/// configs from becoming unrecoverable on restart.
+fn generate_sample_config(config_path: &Path) -> Result<(), String> {
+    // Guard against bare filenames like "config.yaml" with no parent dir.
+    let parent = config_path.parent().ok_or_else(|| {
+        format!(
+            "Config path has no parent directory: {} (set PROJECT_X_CONFIG to an absolute path)",
+            config_path.display()
+        )
+    })?;
+
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create config directory {}: {}", parent.display(), e))?;
+
+    // Atomic write: write to a temp file in the same directory, then rename.
+    // This prevents crash-corrupted configs and avoids TOCTOU issues with
+    // partial writes being parsed on restart.
+    let tmp_name = format!(".{}.tmp", config_path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("config")));
+    let tmp_path = parent.join(tmp_name);
+
+    std::fs::write(&tmp_path, SAMPLE_CONFIG)
+        .map_err(|e| format!("Failed to write temporary config: {}", e))?;
+    std::fs::rename(&tmp_path, config_path)
+        .map_err(|e| format!("Failed to install config file {}: {}", config_path.display(), e))?;
+
+    Ok(())
 }
 
 /// Determine whether to use mock capture (for testing without hardware).
@@ -381,6 +500,16 @@ fn main() {
     env_logger::init();
     info!("Project X — GPU-Accelerated Frame Pipeline");
 
+    // Early CLI flag check: --list-devices (before any config loading)
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list-devices") {
+        info!("Listing V4L2 devices (--list-devices flag detected)");
+        let devices = cli_discovery::enumerate_v4l2_devices();
+        let output = cli_discovery::format_devices_for_output(&devices);
+        print!("{}", output);
+        std::process::exit(0);
+    }
+
     // Register V4L2 device support — required before opening any V4L2 devices
     core_pipeline::init_ffmpeg();
     info!("V4L2 device support registered");
@@ -393,6 +522,27 @@ fn main() {
     if let Err(e) = ensure_config_dir(&config_path) {
         eprintln!("Failed to create config directory: {}", e);
         std::process::exit(1);
+    }
+
+    // First-run check: if no config exists, generate a sample and exit.
+    // The user edits the sample with their device paths, then restarts.
+    if !config_path.exists() {
+        match generate_sample_config(&config_path) {
+            Ok(()) => {
+                info!("First run — generated sample config at: {}", config_path.display());
+                eprintln!("Welcome to Project X!");
+                eprintln!("No configuration found. Created a sample config at:");
+                eprintln!("  {}", config_path.display());
+                eprintln!();
+                eprintln!("Please edit this file with your actual capture device paths,");
+                eprintln!("then restart the application.");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Failed to create sample config: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
 
     // Load configuration

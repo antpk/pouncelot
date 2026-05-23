@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
 use log::{debug, error, info};
@@ -647,6 +647,8 @@ struct WindowAppHandler {
     overlay_renderer: Option<OverlayRenderer>,
     /// Track whether we have a new frame to render — skip render pass if nothing changed.
     frame_dirty: bool,
+    /// Timestamp of the last 'Q' key press — used for double-tap quit (within 500ms).
+    last_q_press: Instant,
 }
 
 impl WindowAppHandler {
@@ -656,6 +658,7 @@ impl WindowAppHandler {
             egui_ctx: egui::Context::default(),
             overlay_renderer: None,
             frame_dirty: false,
+            last_q_press: Instant::now() - Duration::from_secs(10), // Ensure first 'q' is never a double-tap
         }
     }
 
@@ -1015,12 +1018,33 @@ impl WindowAppHandler {
     }
 
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
+        // Only process key presses — ignore releases and auto-repeat.
+        // Without this guard, KEYUP fires ~0ms after KEYDOWN and triggers
+        // false-positive double-tap checks (0ms < 500ms).
+        if event.state != winit::event::ElementState::Pressed {
+            return;
+        }
+
+        // Don't intercept keys when egui wants keyboard input.
+        if self.egui_ctx.wants_keyboard_input() {
+            return;
+        }
+
+        // Graceful exit via Escape key — primary quit method
         if let winit::keyboard::Key::Character(ch) = &event.logical_key {
-            // 'q' to shutdown
-            if ch.as_str() == "q" {
-                if let Some(proxy) = &self.wm.event_loop_proxy {
-                    let _ = proxy.send_event(WindowCommand::Shutdown);
+            // Double-tap 'Q' within 500ms → shutdown (backup quit method)
+            // Case-insensitive so Shift+Q also works.
+            if ch.eq_ignore_ascii_case("q") {
+                let now = Instant::now();
+                if now.duration_since(self.last_q_press) < Duration::from_millis(500) {
+                    info!("Double-tap Q detected — triggering graceful shutdown");
+                    if let Some(proxy) = &self.wm.event_loop_proxy {
+                        let _ = proxy.send_event(WindowCommand::Shutdown);
+                    }
+                    return;
                 }
+                self.last_q_press = now;
+                debug!("Single Q press — waiting for double-tap (500ms window)");
                 return;
             }
             // Ctrl+C to shutdown (when window has focus)
@@ -1030,6 +1054,15 @@ impl WindowAppHandler {
                 }
                 return;
             }
+        }
+
+        // Escape key → graceful shutdown (primary quit method)
+        if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::Escape)) {
+            info!("Escape key pressed — triggering graceful shutdown");
+            if let Some(proxy) = &self.wm.event_loop_proxy {
+                let _ = proxy.send_event(WindowCommand::Shutdown);
+            }
+            return;
         }
 
         let physical_key = match event.physical_key {

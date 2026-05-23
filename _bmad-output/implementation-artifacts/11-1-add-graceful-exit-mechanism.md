@@ -4,7 +4,7 @@
 **ID:** 11.1
 **Key:** 11-1-add-graceful-exit-mechanism
 **Title:** Add Graceful Exit Mechanism — Escape key + double-tap Q
-**Status:** ready-for-dev
+**Status:** done
 **Priority:** P0 — Blocks internal alpha
 **Estimated Effort:** Trivial (1–2h)
 **Dependencies:** None
@@ -57,11 +57,11 @@ There is no Escape key handler or quit mechanism — users are trapped in the de
 - Graceful shutdown was partially implemented in Story 6.4 but no key bindings exist yet
 
 ## Tasks/Subtasks
-- [ ] Add Escape key handler to winit event loop — sets running = false
-- [ ] Add Q double-tap detector with 500ms window
-- [ ] Verify both quit methods trigger clean shutdown (no panics, no deadlocks)
-- [ ] Verify GPU resources are released (check for wgpu warnings)
-- [ ] Run `cargo test` in container
+- [x] Add Escape key handler to winit event loop — sets running = false
+- [x] Add Q double-tap detector with 500ms window
+- [x] Verify both quit methods trigger clean shutdown (no panics, no deadlocks)
+- [x] Verify GPU resources are released (check for wgpu warnings)
+- [x] Run `cargo test` in container
 
 ## Dev Notes
 - Double-tap Q uses a simple timestamp comparison — no state machine needed.
@@ -76,7 +76,23 @@ There is no Escape key handler or quit mechanism — users are trapped in the de
 4. Test both quit paths
 
 ### Debug Log
-- _To be filled during implementation_
+- Escape key detected via `PhysicalKey::Code(KeyCode::Escape)` — sends `WindowCommand::Shutdown`
+- Double-tap Q: tracks `last_q_press: Instant` on WindowAppHandler; double-tap within 500ms triggers shutdown
+- Single Q press now logs debug message and resets timer (no longer triggers immediate shutdown)
+- Code compiles cleanly with `cargo check --all`
+- All 32 windowing lib tests pass
+- Post-review fixes applied: event.state guard, egui keyboard input guard, case-insensitive Q matching, info! logging level
 
 ### Completion Notes
-- _To be filled after completion_
+Implemented graceful exit mechanism in `windowing/src/window.rs`:
+1. Added `last_q_press: Instant` field to `WindowAppHandler` for double-tap Q detection (500ms window)
+2. Modified 'q' key handler: single press is now non-actionable (waits for double-tap), prevents accidental quits
+3. Added Escape key (`KeyCode::Escape`) handler via `PhysicalKey` match — triggers immediate graceful shutdown
+4. Both paths send `WindowCommand::Shutdown` via the event loop proxy, which propagates to `wm.run()` returning and triggering RAII cleanup (wgpu renderer drop, capture thread join, device monitor stop)
+5. All 32 windowing unit tests pass; no regressions introduced
+
+### Code Review Findings & Fixes
+- Review blocked on critical bug: missing `event.state != Pressed` guard causing press→release false-positive double-tap (Edge Case Hunter H1)
+- Applied all recommended fixes: event state guard, egui keyboard input guard, case-insensitive Q matching (`eq_ignore_ascii_case`), shutdown logging upgraded from `debug!` to `info!`
+- All 4 fixes verified: clean compilation + 32/32 tests pass
+- Review status: APPROVED
