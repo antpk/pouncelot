@@ -220,6 +220,36 @@ impl Overlay {
         self.osd_info.display_string()
     }
 
+    // --- Getters for OSD state (used by window renderer for colored-rect overlays) ---
+
+    /// Check if there is an active feed flash overlay.
+    pub fn has_feed_flash(&self) -> bool {
+        match self.feed_flash {
+            Some(ref flash) => flash.start.elapsed() < Duration::from_millis(500),
+            None => false,
+        }
+    }
+
+    /// Get the current error state (returns None if expired).
+    pub fn get_error_state(&self) -> ErrorState {
+        if let Some(ref ts) = self.error_timestamp {
+            if ts.elapsed() < Duration::from_secs(5) {
+                return self.error_state;
+            }
+        }
+        ErrorState::None
+    }
+
+    /// Check if telemetry data is available (entries have been recorded).
+    pub fn has_telemetry(&self) -> bool {
+        !self.telemetry.entries.is_empty() && self.telemetry.last_update.elapsed() < Duration::from_secs(1)
+    }
+
+    /// Check if the instability indicator (yellow border) should be drawn.
+    pub fn get_instability(&self) -> bool {
+        self.instability
+    }
+
     /// Render the overlay using egui.
     ///
     /// Draws error overlay, feed flash, pulse, and telemetry strip

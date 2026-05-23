@@ -311,6 +311,12 @@ fn scan_and_notify(
 
     for device_name in registry.device_names() {
         let current_state = if let Some(mapping) = registry.resolve(device_name) {
+            log::info!(
+                "MONITOR: scanning {} -> by_id exists={}, path={}",
+                device_name,
+                std::path::PathBuf::from(&mapping.by_id_path).exists(),
+                mapping.by_id_path
+            );
             mapping.state()
         } else {
             DeviceState::Unknown

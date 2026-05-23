@@ -1,5 +1,5 @@
-# generated: 2026-05-04
-# last_updated: 2026-05-14T00:00:00Z
+# generated: 2026-05-19T11:55:34.923Z
+# last_updated: 2026-05-19T12:30:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
@@ -34,8 +34,8 @@
 # - Developer typically creates next story after previous one is 'done' to incorporate learnings
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
-generated: 2026-05-04
-last_updated: 2026-05-14T00:00:00Z
+generated: 2026-05-19T11:55:34.923Z
+last_updated: 2026-05-19T12:30:00Z
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -45,7 +45,7 @@ development_status:
   # Epic 1: Foundation & Workspace Setup
   epic-1: done
   1-1-workspace-initialization: done
-  1-2-basic-ci-cd-build-pipeline: done
+  1-2-basic-cicd-build-pipeline: done
   epic-1-retrospective: optional
 
   # Epic 2: The High-Speed Pipeline
@@ -112,8 +112,35 @@ development_status:
   epic-9-retrospective: optional
 
   # Epic 10: Quality & UX Improvements
-  epic-10: in-progress
+  epic-10: done
   10-0-mjpeg-source-quality-investigation: done
   10-1-ui-overlay-mouse-interaction-and-edge-detection: done
   10-2-audio-capture-and-low-latency-playback: done
   epic-10-retrospective: optional
+
+  # Epic 11: Reliability & Usability — Critical Fixes (Review-Driven)
+  epic-11: in-progress
+  11-0-fix-osd-rendering: done
+  11-1-add-graceful-exit-mechanism: ready-for-dev
+  11-2-config-scaffolding-on-first-run: ready-for-dev
+  11-3-add-list-devices-cli-flag: ready-for-dev
+  11-4-complete-telemetry-implementation: backlog
+  11-5-add-ci-testing-pipeline: backlog
+  11-6-fix-benchmark-infrastructure: backlog
+  11-7-fix-v4l2-g-control-ioctl-number: backlog
+  11-8-fix-frameconverter-panic-leak: backlog
+  11-9-update-documentation: backlog
+  11-10-create-hardware-compatibility-matrix: backlog
+  11-11-add-crash-recovery-for-unattended-operation: backlog
+  11-12-competitive-analysis-and-roadmap: backlog
+  epic-11-retrospective: optional
+
+  # Epic 12: Correctness, Performance & Maintainability Hardening
+  epic-12: backlog
+  12-0-eliminate-double-locking-in-bufferpool: backlog
+  12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: backlog
+  12-2-consolidate-audio-module-error-handling: backlog
+  12-3-fix-frameconverter-panic-leak: backlog
+  12-4-implement-frame-dedup-prevention: backlog
+  12-5-reduce-double-locking-latency-spikes: backlog
+  epic-12-retrospective: optional

@@ -877,46 +877,63 @@ impl WindowAppHandler {
                         render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
                     }
 
-                    // Render overlay on top of video frame.
-                    // We use Option::take() to temporarily remove the renderer,
-                    // avoiding borrow conflicts when moving encoder into draw_rect().
+                    // Render overlay on top of video frame using OverlayRenderer pipeline.
+                    let has_frame_data = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
                     if let Some(mut overlay) = self.overlay_renderer.take() {
                         let sw = size.width as f32;
                         let sh = size.height as f32;
 
-                        // Draw feed info bar (top-right, semi-transparent dark) — only when OSD is visible.
+                        // 1. Feed info bar (top-right, semi-transparent dark bar).
                         if self.wm.overlay.as_ref().map_or(false, |o| o.is_osd_visible()) {
-                            let bar_w = 280.0;
-                            let bar_h = 48.0;
                             encoder = overlay.draw_rect(
-                                encoder,
-                                surface_texture.texture.format(),
-                                &output_view,
-                                (sw - bar_w, 4.0),
-                                (bar_w, bar_h),
-                                [0.0, 0.0, 0.0, 0.5],
-                                (sw, sh),
-                            );
-
-                            // Draw status indicator (top-right corner dot)
-                            let has_frame = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
-                            let dot_color = if has_frame {
+                                encoder, surface_texture.texture.format(), &output_view,
+                                (sw - 280.0, 4.0), (280.0, 48.0), [0.0, 0.0, 0.0, 0.5], (sw, sh));
+                            let dot_color = if has_frame_data {
                                 [0.0, 1.0, 0.0, 1.0]  // green
                             } else {
                                 [1.0, 0.0, 0.0, 1.0]  // red
                             };
                             encoder = overlay.draw_rect(
-                                encoder,
-                                surface_texture.texture.format(),
-                                &output_view,
-                                (sw - bar_w + 8.0, 8.0),
-                                (12.0, 12.0),
-                                dot_color,
-                                (sw, sh),
-                            );
+                                encoder, surface_texture.texture.format(), &output_view,
+                                (sw - 272.0, 8.0), (12.0, 12.0), dot_color, (sw, sh));
                         }
 
-                        // Put it back
+                        // 2. Feed switch flash — centered semi-transparent white rectangle.
+                        if self.wm.overlay.as_ref().map_or(false, |o| o.has_feed_flash()) {
+                            encoder = overlay.draw_rect(
+                                encoder, surface_texture.texture.format(), &output_view,
+                                (sw * 0.3, sh * 0.3), (sw * 0.4, sh * 0.4), [1.0, 1.0, 1.0, 0.15], (sw, sh));
+                        }
+
+                        // 3. Error overlay — dark fill + red border on edges.
+                        if self.wm.overlay.as_ref().map_or(false, |o| o.get_error_state() != crate::overlay::ErrorState::None) {
+                            info!("OVERLAY: error overlay active (state={:?})", self.wm.overlay.as_ref().unwrap().get_error_state());
+                            encoder = overlay.draw_rect(
+                                encoder, surface_texture.texture.format(), &output_view,
+                                (0.0, 0.0), (sw, sh), [0.0, 0.0, 0.0, 0.5], (sw, sh));
+                            let border = 4.0;
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (sw, border), [1.0, 0.0, 0.0, 0.8], (sw, sh));
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (border, sh), [1.0, 0.0, 0.0, 0.8], (sw, sh));
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (sw - border, 0.0), (border, sh), [1.0, 0.0, 0.0, 0.8], (sw, sh));
+                        }
+
+                        // 4. Telemetry strip — left-side dark bar when telemetry is active.
+                        if self.wm.overlay.as_ref().map_or(false, |o| o.has_telemetry()) {
+                            encoder = overlay.draw_rect(
+                                encoder, surface_texture.texture.format(), &output_view,
+                                (0.0, sh - 120.0), (60.0, 120.0), [0.0, 0.0, 0.0, 0.5], (sw, sh));
+                        }
+
+                        // 5. Instability indicator — yellow border on all edges.
+                        if self.wm.overlay.as_ref().map_or(false, |o| o.get_instability()) {
+                            let border = 4.0;
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (sw, border), [1.0, 1.0, 0.0, 0.8], (sw, sh));
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (border, sh), [1.0, 1.0, 0.0, 0.8], (sw, sh));
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (sw - border, 0.0), (border, sh), [1.0, 1.0, 0.0, 0.8], (sw, sh));
+                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, sh - border), (sw, border), [1.0, 1.0, 0.0, 0.8], (sw, sh));
+                        }
+
+                        // Put the renderer back.
                         self.overlay_renderer = Some(overlay);
                     }
 
@@ -1222,7 +1239,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         let mut device_requests: Vec<DeviceStateRequest> = Vec::new();
         if let Some(ref receiver) = self.wm.device_state_receiver {
             while let Ok(request) = receiver.try_recv() {
-                debug!("Device state change: {} -> {:?}", request.device_name, request.new_status);
+                info!("Device state change: {} -> {:?}", request.device_name, request.new_status);
                 device_requests.push(request);
             }
         }

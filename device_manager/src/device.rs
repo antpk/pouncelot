@@ -28,32 +28,60 @@ pub struct DeviceMapping {
 impl DeviceMapping {
     /// Check if the underlying device is connected.
     pub fn state(&self) -> DeviceState {
-        // First check the by_id symlink itself
-        if !PathBuf::from(&self.by_id_path).exists() {
-            // If by_id doesn't exist, check if video_node exists as fallback
-            if let Some(ref node) = self.video_node {
-                if PathBuf::from(node).exists() {
-                    return DeviceState::Connected;
+        // Try to get the video node path (real device, not symlink).
+        let target_path = if let Some(node) = self.video_node.as_deref() {
+            if PathBuf::from(node).exists() {
+                Some(node.to_string())
+            } else { None }
+        } else {
+            // Fallback: resolve the by_id symlink to find the real device node.
+            fs::read_link(&self.by_id_path)
+                .ok()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+
+        match target_path {
+            None => DeviceState::Disconnected,
+            Some(ref node) => {
+                // File existence alone is not enough: stale /dev/videoN can linger
+                // after USB disconnect. Open the device to probe it — a dead device
+                // will fail with ENXIO or ENODEV.
+                match std::fs::File::open(node) {
+                    Ok(_) => {
+                        log::info!("MONITOR: {} -> OPEN OK (connected)", node);
+                        DeviceState::Connected
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        log::debug!("MONITOR: {} -> FILE_NOT_FOUND (disconnected)", node);
+                        DeviceState::Disconnected
+                    }
+                    Err(ref e) => {
+                        // ENXIO = device gone, EBUSY = device in use, etc.
+                        log::info!(
+                            "MONITOR: {} -> OPEN error {:?} ({}={})",
+                            node,
+                            e.kind(),
+                            e.raw_os_error().unwrap_or(-1),
+                            match e.raw_os_error() {
+                                Some(libc::ENXIO) => "device gone/stale",
+                                Some(libc::EBUSY) => "device in use (still connected)",
+                                Some(e) => "unknown error",
+                                None => "other error",
+                            }
+                        );
+                        // ENXIO = gone/stale. High errno values also suggest disconnected.
+                        let disconnected = matches!(e.raw_os_error(), Some(libc::ENXIO))
+                            || (e.raw_os_error().map(|e| e > 100).unwrap_or(false));
+                        if disconnected {
+                            DeviceState::Disconnected
+                        } else {
+                            DeviceState::Connected
+                        }
+                    }
                 }
             }
-            return DeviceState::Disconnected;
         }
-
-        // Check video node
-        if let Some(ref node) = self.video_node {
-            if PathBuf::from(node).exists() {
-                return DeviceState::Connected;
-            }
-        }
-
-        // Try to resolve the symlink to find the actual device node
-        if let Ok(target) = fs::read_link(&self.by_id_path) {
-            if target.exists() {
-                return DeviceState::Connected;
-            }
-        }
-
-        DeviceState::Disconnected
     }
 
     /// Get the effective device path (video_node if set, else by_id_path).
