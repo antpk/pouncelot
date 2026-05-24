@@ -57,3 +57,8 @@
 **[Review][Defer] ensure_frames partial failure leaves converter in inconsistent state** — If src.alloc() succeeds but dst.alloc() panics/fails, the converter is left with one allocated and one None frame. Violates the invariant that both frames are either allocated or both deallocated. Low practical risk (OOM during frame alloc is extremely rare). Pre-existing issue.
 
 **[Review][Defer] No sustained-operation leak test under panic=abort mode** — The FrameGuard pattern cannot prevent frame loss under `panic="abort"` since abort panics don't run Drop. The bounds-checking defense is sound in theory but untested for real-world corrupted/MJPEG failure scenarios. Should be tested with continuous capture + hardware disconnect stress. Pre-existing requirement gap from Epic 11 spec.
+
+## Deferred from: code review of story 12-0 (2026-05-21)
+
+- **try_acquire() race condition** (pre-existing bug): The old two-lock pattern in `try_acquire()` could panic under concurrent access if another thread released the same buffer ID between Lock#1 release and Lock#2 acquisition. FIXED by this change — single lock scope makes pop-and-take atomic.
+- **release_inner() gap** (pre-existing bug): Between setting `buffers[id]` and pushing to `available`, there was a theoretical interleaving window where concurrent acquire could find inconsistent state. FIXED by this change — all 3 ops now under single lock.

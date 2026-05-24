@@ -10,8 +10,11 @@ Capture from V4L2 devices (capture cards, webcams), process frames via FFmpeg wi
 - [What It Does](#what-it-does)
 - [Architecture](#architecture)
 - [Installation & Building](#installation--building)
+- [Running as a Systemd Service](#running-as-a-systemd-service)
 - [Configuration](#configuration)
 - [Usage](#usage)
+- [Hardware Compatibility](#hardware-compatibility)
+- [Known Issues](#known-issues)
 - [Development](#development)
 - [Project Structure](#project-structure)
 - [Troubleshooting](#troubleshooting)
@@ -144,6 +147,92 @@ make dist
 
 This produces `project-x-0.1.0-x86_64.AppImage` in the project root. The build uses `linuxdeploy` and `appimagetool` from the `tools/` directory.
 
+### Running as a Systemd Service
+
+For unattended monitoring scenarios, Project X can run as a system service managed by systemd. A ready-to-use unit file is provided at `scripts/project-x.service`.
+
+#### Installation Steps
+
+```bash
+# 1. Copy the binary and config to the installation directory
+sudo mkdir -p /opt/project-x
+cp target/release/project-x /opt/project-x/
+cp sample_config.yaml /opt/project-x/config.yaml
+
+# 2. Copy the systemd unit file
+sudo cp scripts/project-x.service /etc/systemd/system/project-x@.service
+# Note the @ — this is a template unit for multi-instance support
+
+# 3. Reload systemd to pick up the new unit
+sudo systemctl daemon-reload
+```
+
+#### Starting the Service
+
+```bash
+# Start as the current user (uses %i = username from the instance name)
+sudo systemctl start project-x-$(whoami).service
+
+# Enable auto-start on boot
+sudo systemctl enable project-x-$(whoami).service
+
+# Check status
+sudo systemctl status project-x-$(whoami).service
+```
+
+#### Configuration
+
+The unit file uses these key parameters (edit `/etc/systemd/system/project-x@.service` to change):
+
+| Parameter | Default | Description |
+|---|---|---|
+| `Restart` | `on-failure` | Restart on non-zero exit or signal termination |
+| `RestartSec` | `5s` | Delay before restart |
+| `StartLimitBurst` | `5` | Max restarts in the interval window |
+| `StartLimitIntervalSec` | `60s` | Time window for burst limit |
+
+**Preventing infinite restart loops:** `StartLimitBurst=5` with `StartLimitIntervalSec=60` means systemd gives up after 5 restart attempts within 60 seconds. Adjust these values based on your needs:
+- Increase `RestartSec` for longer delays between retries (e.g., `30s`)
+- Decrease `StartLimitBurst` to fail faster
+- Set `Restart=always` for unconditional restarts (not recommended — use `on-failure` instead)
+
+#### Log Access
+
+```bash
+# View live logs
+sudo journalctl -u project-x-$(whoami).service -f
+
+# View last 100 lines
+sudo journalctl -u project-x-$(whoami).service -n 100
+
+# View since a specific time
+sudo journalctl -u project-x-$(whoami).service --since "1 hour ago"
+```
+
+#### Alternative Supervisors
+
+If you're not using systemd, Project X works with any process supervisor:
+
+**supervisord** (Python-based):
+```ini
+[program:project-x]
+command=/opt/project-x/project-x
+directory=/opt/project-x
+autostart=true
+autorestart=true
+startretries=5
+stderr_logfile=/var/log/project-x/err.log
+stdout_logfile=/var/log/project-x/out.log
+```
+
+**s6-overlay:**
+```bash
+# Add a s6-service directory with:
+# s6-svscan → s6-fdholder→ project-x (with appropriate timeouts and restart policies)
+```
+
+> **Note:** For multi-instance setups (monitoring different device sets), use the template unit with different instance names: `project-x-user1.service`, `project-x-user2.service`, etc. Each instance uses its own config file under `/opt/project-x/`.
+
 ---
 
 ## Configuration
@@ -160,19 +249,38 @@ Map human-readable names to V4L2 capture devices. Uses `/dev/v4l/by-id/` symlink
 
 ```yaml
 devices:
-  - name: "Main Capture Card"
-    by_id: "/dev/v4l/by-id/usb-Elgato_Game_Key_12345678-video-if00"
-    video_node: "/dev/video0"       # Optional — if omitted, by_id is used directly
-  - name: "Secondary Camera"
-    by_id: "/dev/v4l/by-id/usb-Logitech_Webcam_87654321-video-if00"
-    video_node: "/dev/video1"
+  - name: "Elgato HD60 X"
+    by_id: "/dev/v4l/by-id/usb-Elgato_Game_Capture_HD60_X_00000001-video-index0"
+    video_node: "/dev/video0"           # Optional — if omitted, by_id is used directly
+    preferred_format: nv12              # nv12 | yuyv | mjpeg (default: nv12)
+    target_resolution: { width: 2560, height: 1440 }  # Or "2560x1440" (default: 1920x1080)
+    target_fps: 60                      # Valid range: 1–120 (default: 60)
+    yuv_color_range: limited            # full | limited (default: full)
+    brightness_offset: 0.0              # Video brightness tweak, -1.0 to 1.0 (default: 0.0)
+    contrast: 1.0                       # Video contrast multiplier, 0.0–4.0 (default: 1.0)
+    audio_enabled: true                 # Enable per-device audio capture (default: true)
+    # audio_input_device: "hw:3,0"     # ALSA device name — auto-detected if omitted
+    controls:                           # V4L2 hardware control overrides (device native range, typically 0–255)
+      brightness: null                  # Set to null or omit to skip
+      contrast: null
+      saturation: null
+      hue: null
 ```
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | Yes | Human-readable device name |
-| `by_id` | string | Yes | V4L2 by-id symlink path |
-| `video_node` | string | No | Direct video node path (fallback) |
+| `by_id` | string | Yes | V4L2 by-id symlink path (preferred over raw `/dev/videoN`) |
+| `video_node` | string | No | Direct video node path (fallback — rarely needed) |
+| `preferred_format` | enum | No | Capture format: `nv12` (lowest CPU), `yuyv`, or `mjpeg` (default: nv12) |
+| `target_resolution` | string/object | No | Resolution in "WxH" format or map `{ width, height }` (default: 1920×1080) |
+| `target_fps` | int | No | Target frames per second, 1–120 (default: 60) |
+| `yuv_color_range` | enum | No | Color range for GPU shader conversion: `full` (default) or `limited` (BT.709) |
+| `brightness_offset` | float | No | Video brightness adjustment in YUV→RGB conversion, -1.0 to 1.0 (default: 0.0) |
+| `contrast` | float | No | Video contrast multiplier for YUV→RGB conversion, 0.0–4.0 (default: 1.0) |
+| `audio_enabled` | bool | No | Enable audio capture from this device's ALSA interface (default: true) |
+| `audio_input_device` | string | No | ALSA device name for audio capture — auto-detected if omitted |
+| `controls` | object | No | V4L2 hardware control overrides (`brightness`, `contrast`, `saturation`, `hue`). Set to null/omit to skip. Applied before streaming starts.
 
 #### `window` — Window Configuration
 
@@ -249,6 +357,17 @@ monitor:
   auto_rebind: true         # Automatically update device paths on reconnect
 ```
 
+#### `audio` — Global Audio Settings (optional)
+
+Audio capture is per-device (see `audio_enabled` in devices). This section controls global audio behavior.
+
+```yaml
+audio:
+  enabled: true             # Enable audio globally (default: true)
+  output_device: "default"  # ALSA output device name
+  volume: 1.0               # Master volume multiplier, 0.0–2.0 (default: 1.0)
+```
+
 ### Getting Started with Configuration
 
 ```bash
@@ -258,6 +377,65 @@ cp sample_config.yaml ~/.config/project-x/config.yaml
 # 2. Edit it — update device paths, window size, etc.
 #    Only change what you need; everything else uses defaults.
 ```
+
+---
+
+## Hardware Compatibility
+
+### Supported Devices
+
+The table below covers all capture devices formally tested with project-x. "Verified" means the device was tested end-to-end (capture → decode → convert → render) and confirmed working at the listed specifications.
+
+| Device | Connection | Best Format | 1440p @ 60fps | 1080p @ 60fps | Audio Support |
+|---|---|---|---|---|---|
+| **Elgato HD60 X** | USB 3.0 (HDMI capture card) | **NV12** ✅ | 1440p@60 (NV12) | 1080p@120 (NV12) | Yes (ALSA) |
+| **MacroSilicon USB3 Camera #1** | USB 3.0 (webcam) | YUYV / MJPG | 1440p@30 (YUYV) | 1080p@60 (YUYV) | Yes (ALSA) |
+| **MacroSilicon USB3 Camera #2** | USB 3.0 (webcam) | YUYV / MJPG | 1440p@30 (YUYV) | 1080p@60 (YUYV) | Yes (ALSA) |
+| **Elgato Game Key** | USB 3.0 (HDMI capture card) | YUYV / MJPG | See note below | See note below | Yes (ALSA) |
+
+### Format Guide
+
+The `preferred_format` config field controls how the device is opened and decoded:
+
+| Format | CPU Cost | Quality | Best For |
+|---|---|---|---|
+| **NV12** | Lowest | Excellent | Elgato HD60 X, devices that natively output NV12 |
+| **YUYV** | Medium | Good | MacroSilicon cameras at standard resolutions |
+| **MJPEG** | Highest (per-frame decode) | Best (lossy source) | When YUYV is unavailable or quality is insufficient |
+
+**Recommendation:** Always prefer `nv12` when the device supports it — it produces a single raw frame with minimal CPU overhead. Use `mjpeg` only as a fallback when the device doesn't offer NV12 or YUYV at the desired resolution/framerate.
+
+### Known Limitations
+
+| Device | Limitation | Details |
+|---|---|---|
+| **Elgato HD60 X** | None reported | Fully verified across all tested resolutions and framerates. |
+| **MacroSilicon Cameras** | NV12 unavailable at 1440p | These cameras only output YUYV or MJPEG at 1440p — they do not support NV12 at this resolution. Use `preferred_format: yuyv` or `mjpeg`. |
+| **MacroSilicon Cameras** | Resolution/framerate tradeoff | At 1080p, up to 60fps is achievable with YUYV. Above 60fps, MJPEG decode cost increases noticeably. |
+| **Elgato Game Key** | Format varies by mode | Supports both YUYV and MJPEG — the best format depends on whether you're capturing at 1080p/60 or higher framerates. If MJPG fallback triggers per-frame decoding overhead, prefer YUYV at lower framerates. |
+
+All MacroSilicon-based devices may benefit from MJPEG fallback if YUYV negotiation fails. The pipeline automatically falls back to the next supported format when the preferred format is unavailable.
+
+### How to Find Your Device
+
+1. **List V4L2 devices:**
+   ```bash
+   project-x --list-devices
+   ```
+   This prints all detected V4L2 video nodes with their `/dev/v4l/by-id/` symlink paths, names, and supported formats.
+
+2. **Check available video nodes manually:**
+   ```bash
+   ls -la /dev/v4l/by-id/
+   ```
+   Use these `by-id` symlinks in your config — they stay consistent across reboots even when raw `/dev/videoN` nodes reorder (common with hot-plugged USB devices).
+
+3. **Configure the device:** Copy its `by_id` path into `~/.config/project-x/config.yaml` under `devices[].by_id` and set `preferred_format` to your choice from the table above.
+
+> **Tip:** If your capture card doesn't appear in the list, verify:
+> - The device is connected and powered (HDMI source is active)
+> - You're in the `video` group: `sudo usermod -aG video $USER`
+> - The `/dev/v4l/by-id/` symlink exists for your device
 
 ---
 
@@ -318,6 +496,42 @@ podman run --rm -v $(PWD):/app:Z -v /dev/v4l:/dev/v4l:Z project-x-build cargo ru
 | `Tab` | Cycle to next feed |
 | `Shift+Tab` | Cycle to previous feed |
 | Mouse at screen edge | Trigger edge detection action (sidebar) |
+| `Escape` | Graceful exit (quit application) — primary quit method |
+| Double-tap `Q` | Graceful exit (quit application) within 500ms window — backup quit method |
+
+---
+
+## Known Issues
+
+The following issues are known at the time of this release. Fixes are tracked as stories in Epic 12.
+
+### Device Disconnect Detection
+
+**Status:** In progress (tracked in Epic 12)
+
+The system does not always reliably detect sudden device disconnects (e.g., unplugging a capture card mid-stream). This can cause the pipeline to hang or drop into an error state. The application will continue running but may show blank frames.
+
+**Workaround:** Monitor the OSD latency indicator — if it turns yellow (frame instability), reconnect the device manually. Future work includes automatic reconnection and graceful degradation.
+
+### Wayland Raw Pointer Risk
+
+**Status:** In progress (Story 12.1)
+
+The renderer stores `frame_texture` as a raw pointer (`*mut wgpu::Texture`). On Wayland compositors, when the device is lost and recreated (e.g., compositor switch), the Drop implementation may recreate the allocator from a dangling pointer — this is undefined behavior.
+
+**Impact:** Rare on X11; only occurs when switching away from and back to a Wayland compositor. No reported crashes in testing but the risk exists.
+
+**Workaround:** Stay on one compositor session (do not switch between X11/Wayland or between Wayland compositors without restarting the app).
+
+### Audio Module `.unwrap()` Count
+
+**Status:** In progress (Story 12.2)
+
+The audio module contains 26 `.unwrap()` calls. A panic in the audio callback (e.g., from a mutex poison) can crash the entire application, since the main thread uses `unwrap_or_else(|e| e.into_inner())` pattern but some paths still unwrap.
+
+**Impact:** If the audio hardware becomes unavailable or unresponsive mid-stream, the app may crash. The `audio` feature is optional — you can run without audio by disabling it at build time.
+
+**Workaround:** Run without audio: disable the `audio` feature during compilation (`--no-default-features`), or ensure all capture cards have a working ALSA audio interface.
 
 ---
 

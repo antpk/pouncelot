@@ -100,18 +100,13 @@ impl BufferPool {
     /// Returns a `PoolBuffer` that wraps the frame. When dropped,
     /// the buffer is automatically released back to the pool.
     pub fn acquire(&self) -> PoolBuffer {
-        let id = self
-            .inner
-            .lock()
-            .unwrap()
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner
             .available
             .pop()
             .expect("acquire: pool exhausted (invariant violated)");
 
-        let buffer = self
-            .inner
-            .lock()
-            .unwrap()
+        let buffer = inner
             .buffers[id as usize]
             .take()
             .expect("acquire: slot empty (invariant violated)");
@@ -125,14 +120,9 @@ impl BufferPool {
 
     /// Non-blocking variant. Returns `None` if the pool is exhausted.
     pub fn try_acquire(&self) -> Option<PoolBuffer> {
-        let id = self.inner.lock().unwrap().available.pop()?;
-        let buffer = self
-            .inner
-            .lock()
-            .unwrap()
-            .buffers[id as usize]
-            .take()
-            .expect("try_acquire: slot empty");
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.available.pop()?;
+        let buffer = inner.buffers[id as usize].take().expect("try_acquire: slot empty");
         Some(PoolBuffer {
             id,
             buffer: Some(buffer),
@@ -143,15 +133,10 @@ impl BufferPool {
     /// Release a buffer back to the pool.
     #[allow(dead_code)]
     fn release_inner(&self, id: u32, frame: Video) {
-        debug_assert!(
-            id < self.inner.lock().unwrap().buffers.len() as u32,
-            "release: invalid buffer id"
-        );
-        self.inner
-            .lock()
-            .unwrap()
-            .buffers[id as usize] = Some(FrameHandle::new(id, frame));
-        self.inner.lock().unwrap().available.push(id);
+        let mut inner = self.inner.lock().unwrap();
+        debug_assert!(id < inner.buffers.len() as u32, "release: invalid buffer id");
+        inner.buffers[id as usize] = Some(FrameHandle::new(id, frame));
+        inner.available.push(id);
     }
 }
 
@@ -219,10 +204,11 @@ impl Drop for PoolBuffer {
         if let Some(buffer) = self.buffer.take() {
             let id = buffer.id;
             let frame = buffer.frame;
-            // Acquire a fresh lock to release — we're dropping so
-            // the pool must outlive us (enforced by use of Arc).
-            self.pool.lock().unwrap().buffers[id as usize] = Some(FrameHandle::new(id, frame));
-            self.pool.lock().unwrap().available.push(id);
+            // Single lock acquisition to release both buffer and availability.
+            // Pool outlive is enforced by Arc lifetime — Drop runs after pool is gone.
+            let mut pool_inner = self.pool.lock().unwrap();
+            pool_inner.buffers[id as usize] = Some(FrameHandle::new(id, frame));
+            pool_inner.available.push(id);
         }
     }
 }

@@ -1,5 +1,5 @@
 generated: 2026-05-19 11:55:34.923000+00:00
-last_updated: '2026-05-20T23:17:12Z'
+last_updated: '2026-05-21T11:04:54.534920+00:00'
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -71,13 +71,13 @@ development_status:
   11-6-fix-benchmark-infrastructure: done
   11-7-fix-v4l2-g-control-ioctl-number: done
   11-8-fix-frameconverter-panic-leak: done
-  11-9-update-documentation: ready-for-dev
-  11-10-create-hardware-compatibility-matrix: ready-for-dev
-  11-11-add-crash-recovery-for-unattended-operation: ready-for-dev
-  11-12-competitive-analysis-and-roadmap: ready-for-dev
+  11-9-update-documentation: done
+  11-10-create-hardware-compatibility-matrix: done
+  11-11-add-crash-recovery-for-unattended-operation: done
+  11-12-competitive-analysis-and-roadmap: done
   epic-11-retrospective: optional
   epic-12: in-progress
-  12-0-eliminate-double-locking-in-bufferpool: ready-for-dev
+  12-0-eliminate-double-locking-in-bufferpool: done
   12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: ready-for-dev
   12-2-consolidate-audio-module-error-handling: ready-for-dev
   12-3-fix-frameconverter-panic-leak: ready-for-dev

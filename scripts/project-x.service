@@ -1,0 +1,21 @@
+[Unit]
+Description=Project-X Video Monitor
+After=network.target graphical.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/project-x
+ExecStart=/opt/project-x/project-x
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=5
+StartLimitIntervalSec=60
+StandardOutput=journal
+StandardError=journal
+# Ensure environment variables are passed through (e.g., PROJECT_X_CONFIG, DISPLAY)
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
