@@ -1,0 +1,720 @@
+//! # Project X Configuration Types
+//!
+//! Canonical definitions for all configuration types used across the Project X workspace.
+//! Each crate re-exports the types it needs rather than defining local copies.
+
+use serde::{Deserialize, Serialize};
+
+// ============================================================
+// CaptureFormat
+// ============================================================
+
+/// Preferred video capture format for a device.
+///
+/// Ordered by preference: NV12 (lowest CPU, hardware-accelerated) >
+/// YUYV (uncompressed, moderate CPU) > MJPG (compressed, decode overhead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureFormat {
+    /// NV12 — semi-planar YUV 4:2:0. Lowest CPU overhead, best for
+    /// hardware-accelerated capture cards like the Elgato HD60 X.
+    #[default]
+    NV12,
+    /// YUYV — packed YUV 4:2:2. Moderate CPU overhead, widely supported.
+    YUYV,
+    /// MJPG — Motion JPEG compressed. Requires CPU decode but lowest
+    /// USB bandwidth. Fallback when NV12/YUYV aren't available.
+    MJPG,
+}
+
+impl std::str::FromStr for CaptureFormat {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "nv12" => Ok(CaptureFormat::NV12),
+            "yuyv" | "yuy2" => Ok(CaptureFormat::YUYV),
+            "mjpeg" | "mjpg" => Ok(CaptureFormat::MJPG),
+            _ => Err(format!(
+                "Unknown capture format: {}. Use nv12, yuyv, or mjpeg.",
+                s
+            )),
+        }
+    }
+}
+
+impl serde::Serialize for CaptureFormat {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let name = match self {
+            CaptureFormat::NV12 => "nv12",
+            CaptureFormat::YUYV => "yuyv",
+            CaptureFormat::MJPG => "mjpeg",
+        };
+        serializer.serialize_str(name)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CaptureFormat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+// ============================================================
+// TargetResolution
+// ============================================================
+
+/// Target resolution specification in "WxH" format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetResolution {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::str::FromStr for TargetResolution {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = s.split('x').collect();
+        if parts.len() != 2 {
+            return Err(format!(
+                "Invalid resolution format '{}'. Expected 'WxH' (e.g., '1920x1080')",
+                s
+            ));
+        }
+        let width = parts[0].parse::<u32>().map_err(|_| {
+            format!("Invalid width in resolution '{}': '{}'", s, parts[0])
+        })?;
+        let height = parts[1].parse::<u32>().map_err(|_| {
+            format!("Invalid height in resolution '{}': '{}'", s, parts[1])
+        })?;
+        if width == 0 || height == 0 {
+            return Err(format!("Resolution cannot have zero dimensions: {}", s));
+        }
+        Ok(TargetResolution { width, height })
+    }
+}
+
+impl serde::Serialize for TargetResolution {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&format!("{}x{}", self.width, self.height))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TargetResolution {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum ResolutionInput {
+            StringFormat(String),
+            MapFormat { width: u32, height: u32 },
+        }
+
+        match ResolutionInput::deserialize(deserializer)? {
+            ResolutionInput::StringFormat(s) => s.parse().map_err(serde::de::Error::custom),
+            ResolutionInput::MapFormat { width, height } => {
+                if width == 0 || height == 0 {
+                    return Err(serde::de::Error::custom(
+                        "width and height must be greater than 0",
+                    ));
+                }
+                Ok(TargetResolution { width, height })
+            }
+        }
+    }
+}
+
+/// Target specification for capture negotiation.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl From<TargetResolution> for TargetSpec {
+    fn from(res: TargetResolution) -> Self {
+        TargetSpec {
+            width: res.width,
+            height: res.height,
+            fps: 60,
+        }
+    }
+}
+
+// ============================================================
+// YuvColorRange
+// ============================================================
+
+/// YUV color range for GPU shader conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YuvColorRange {
+    /// Full-range (0-255): no conversion needed.
+    #[default]
+    Full,
+    /// Limited-range (Y: 16-235, UV: 16-240).
+    Limited,
+}
+
+// ============================================================
+// ConfigFile
+// ============================================================
+
+/// YAML configuration file schema (legacy — device-only).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigFile {
+    pub devices: Vec<ConfigDevice>,
+}
+
+// ============================================================
+// V4l2Controls
+// ============================================================
+
+/// V4L2 hardware control overrides for a capture device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V4l2Controls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hue: Option<i32>,
+}
+
+// ============================================================
+// ConfigDevice
+// ============================================================
+
+/// Single device entry in the YAML config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigDevice {
+    pub name: String,
+    pub by_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_node: Option<String>,
+    #[serde(default)]
+    pub yuv_color_range: YuvColorRange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness_offset: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_format: Option<CaptureFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_resolution: Option<TargetResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controls: Option<V4l2Controls>,
+}
+
+impl ConfigDevice {
+    pub fn with_defaults(name: &str, by_id: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            by_id: by_id.to_string(),
+            video_node: None,
+            yuv_color_range: YuvColorRange::default(),
+            brightness_offset: None,
+            contrast: None,
+            preferred_format: Some(CaptureFormat::NV12),
+            target_resolution: Some(TargetResolution {
+                width: 1920,
+                height: 1080,
+            }),
+            target_fps: Some(60),
+            audio_enabled: None,
+            audio_input_device: None,
+            controls: None,
+        }
+    }
+
+    pub fn to_target_spec(&self) -> TargetSpec {
+        let res = self.target_resolution.unwrap_or(TargetResolution {
+            width: 1920,
+            height: 1080,
+        });
+        let fps = self.target_fps.unwrap_or(60);
+        TargetSpec {
+            width: res.width,
+            height: res.height,
+            fps,
+        }
+    }
+
+    pub fn preferred_format(&self) -> CaptureFormat {
+        self.preferred_format.unwrap_or(CaptureFormat::NV12)
+    }
+
+    pub fn is_audio_enabled(&self) -> bool {
+        self.audio_enabled.unwrap_or(true)
+    }
+
+    pub fn audio_input_device(&self) -> Option<&str> {
+        self.audio_input_device.as_deref()
+    }
+}
+
+// ============================================================
+// PipelineConfig
+// ============================================================
+
+/// Configuration for the video capture pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PipelineConfig {
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_buffer_count")]
+    pub buffer_count: u32,
+    #[serde(default = "default_latency_target_ms")]
+    pub latency_target_ms: u32,
+}
+
+fn default_fps() -> u32 { 60 }
+fn default_buffer_count() -> u32 { 4 }
+fn default_latency_target_ms() -> u32 { 15 }
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            fps: default_fps(),
+            buffer_count: default_buffer_count(),
+            latency_target_ms: default_latency_target_ms(),
+        }
+    }
+}
+
+impl PipelineConfig {
+    /// Validate the pipeline configuration values are within acceptable bounds.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if !(1..=120).contains(&self.fps) {
+            errors.push(format!("fps must be in [1, 120], got {}", self.fps));
+        }
+        if !(1..=64).contains(&self.buffer_count) {
+            errors.push(format!(
+                "buffer_count must be in [1, 64], got {}",
+                self.buffer_count
+            ));
+        }
+        if !(1..=100).contains(&self.latency_target_ms) {
+            errors.push(format!(
+                "latency_target_ms must be in [1, 100], got {}",
+                self.latency_target_ms
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+// ============================================================
+// AudioConfig
+// ============================================================
+
+/// Audio configuration for capture and playback.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioConfig {
+    #[serde(default = "default_audio_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+    #[serde(default = "default_channels")]
+    pub channels: u16,
+    #[serde(default = "default_capture_latency_ms")]
+    pub capture_latency_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_device: Option<String>,
+    #[serde(default)]
+    pub per_device: std::collections::HashMap<String, DeviceAudioSettings>,
+}
+
+fn default_audio_enabled() -> bool { true }
+fn default_sample_rate() -> u32 { 48_000 }
+fn default_channels() -> u16 { 2 }
+fn default_capture_latency_ms() -> u32 { 20 }
+
+impl AudioConfig {
+    /// Validate the audio configuration values are within acceptable bounds.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if !(2..=100).contains(&self.capture_latency_ms) {
+            errors.push(format!(
+                "capture_latency_ms must be in [2, 100], got {}",
+                self.capture_latency_ms
+            ));
+        }
+        if self.sample_rate < 8_000 || self.sample_rate > 192_000 {
+            errors.push(format!(
+                "sample_rate must be in [8000, 192000], got {}",
+                self.sample_rate
+            ));
+        }
+        if self.channels < 1 || self.channels > 8 {
+            errors.push(format!(
+                "channels must be in [1, 8], got {}",
+                self.channels
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+// ============================================================
+// DeviceAudioSettings
+// ============================================================
+
+/// Per-device audio settings in the unified config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceAudioSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+}
+
+// ============================================================
+// MonitorConfig
+// ============================================================
+
+/// Device monitor polling configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MonitorConfig {
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+}
+
+fn default_poll_interval_ms() -> u64 { 1000 }
+
+// ============================================================
+// State
+// ============================================================
+
+/// Persisted application state.
+#[derive(Debug, Copy, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_feed: Option<usize>,
+}
+
+// ============================================================
+// WindowConfig
+// ============================================================
+
+/// Configuration for creating a window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowConfig {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_window_width")]
+    pub width: u32,
+    #[serde(default = "default_window_height")]
+    pub height: u32,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub monitor_index: Option<u32>,
+    #[serde(default = "default_decorationless")]
+    pub decorationless: bool,
+    #[serde(default)]
+    pub transparent: bool,
+    #[serde(default)]
+    pub resizable: bool,
+}
+
+fn default_window_width() -> u32 { 1920 }
+fn default_window_height() -> u32 { 1080 }
+fn default_decorationless() -> bool { true }
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            width: default_window_width(),
+            height: default_window_height(),
+            x: 0,
+            y: 0,
+            monitor_index: None,
+            decorationless: default_decorationless(),
+            transparent: false,
+            resizable: false,
+        }
+    }
+}
+
+// ============================================================
+// MonitorInfo
+// ============================================================
+
+/// Information about an available display monitor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub name: String,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub x: i32,
+    pub y: i32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn backend_name() -> &'static str {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var("WAYLAND_DISPLAY").is_ok() {
+                "wayland"
+            } else if std::env::var("DISPLAY").is_ok() {
+                "x11"
+            } else {
+                "headless"
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "native"
+        }
+    }
+    pub fn is_wayland() -> bool { Self::backend_name() == "wayland" }
+    pub fn is_x11() -> bool { Self::backend_name() == "x11" }
+}
+
+// ============================================================
+// Edge
+// ============================================================
+
+/// Which monitor edges can trigger the ghost sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Edge::Top
+    }
+}
+
+impl std::fmt::Display for Edge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Edge::Top => write!(f, "top"),
+            Edge::Bottom => write!(f, "bottom"),
+            Edge::Left => write!(f, "left"),
+            Edge::Right => write!(f, "right"),
+        }
+    }
+}
+
+// ============================================================
+// NumericKeyConfig
+// ============================================================
+
+/// Configuration for numeric key feed switching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NumericKeyConfig {
+    #[serde(default = "default_bool_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mapping: std::collections::HashMap<String, usize>,
+}
+
+fn default_bool_true() -> bool { true }
+
+impl Default for NumericKeyConfig {
+    fn default() -> Self {
+        let mut m = std::collections::HashMap::new();
+        for i in 0..=9u32 {
+            m.insert(i.to_string(), i as usize);
+        }
+        Self {
+            enabled: true,
+            mapping: m,
+        }
+    }
+}
+
+// ============================================================
+// CyclingConfig
+// ============================================================
+
+/// Configuration for keyboard cycling commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CyclingConfig {
+    #[serde(default = "default_bool_true")]
+    pub enabled: bool,
+    #[serde(default = "default_next_key")]
+    pub next_key: String,
+    #[serde(default = "default_prev_key")]
+    pub prev_key: String,
+}
+
+fn default_next_key() -> String { "Tab".to_string() }
+fn default_prev_key() -> String { "Shift+Tab".to_string() }
+
+impl Default for CyclingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            next_key: default_next_key(),
+            prev_key: default_prev_key(),
+        }
+    }
+}
+
+// ============================================================
+// EdgeDetectionConfig
+// ============================================================
+
+/// Configuration for mouse edge detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeDetectionConfig {
+    #[serde(default = "default_bool_true")]
+    pub enabled: bool,
+    #[serde(default = "default_edge_sensitivity")]
+    pub sensitivity: u32,
+    #[serde(default = "default_edges")]
+    pub edges: Vec<Edge>,
+    #[serde(default = "default_trigger_action")]
+    pub trigger_action: String,
+}
+
+fn default_edge_sensitivity() -> u32 { 20 }
+fn default_edges() -> Vec<Edge> { vec![Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] }
+fn default_trigger_action() -> String { "sidebar".to_string() }
+
+impl Default for EdgeDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sensitivity: default_edge_sensitivity(),
+            edges: default_edges(),
+            trigger_action: default_trigger_action(),
+        }
+    }
+}
+
+// ============================================================
+// PulseConfig
+// ============================================================
+
+/// Configuration for the pulse confirmation indicator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PulseConfig {
+    #[serde(default = "default_bool_true")]
+    pub enabled: bool,
+    #[serde(default = "default_pulse_duration")]
+    pub duration_ms: u64,
+    #[serde(default = "default_pulse_color")]
+    pub color: String,
+}
+
+fn default_pulse_duration() -> u64 { 300 }
+fn default_pulse_color() -> String { "cyan".to_string() }
+
+impl Default for PulseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_ms: default_pulse_duration(),
+            color: default_pulse_color(),
+        }
+    }
+}
+
+// ============================================================
+// InputConfig
+// ============================================================
+
+/// Complete input configuration for direct-access navigation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputConfig {
+    #[serde(default)]
+    pub numeric_keys: NumericKeyConfig,
+    #[serde(default)]
+    pub cycling: CyclingConfig,
+    #[serde(default)]
+    pub edge_detection: EdgeDetectionConfig,
+    #[serde(default)]
+    pub pulse_confirmation: PulseConfig,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            numeric_keys: NumericKeyConfig::default(),
+            cycling: CyclingConfig::default(),
+            edge_detection: EdgeDetectionConfig::default(),
+            pulse_confirmation: PulseConfig::default(),
+        }
+    }
+}
+
+// ============================================================
+// AppConfig
+// ============================================================
+
+/// Unified application configuration that aggregates all config sections.
+///
+/// This is the root config type loaded from `~/.config/project-x/config.yaml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub devices: Vec<ConfigDevice>,
+    #[serde(default)]
+    pub window: WindowConfig,
+    #[serde(default)]
+    pub input: InputConfig,
+    #[serde(default)]
+    pub pipeline: PipelineConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
+    #[serde(default)]
+    pub monitor: MonitorConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<State>,
+}

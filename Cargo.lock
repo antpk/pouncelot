@@ -408,6 +408,7 @@ dependencies = [
  "dirs",
  "env_logger",
  "log",
+ "project-x-config",
  "serde",
  "serde_json",
  "tempfile",
@@ -510,6 +511,7 @@ dependencies = [
  "ffmpeg-sys-next",
  "libc",
  "log",
+ "project-x-config",
  "project-x-types",
  "serde",
  "serde_json",
@@ -641,6 +643,7 @@ dependencies = [
  "dirs",
  "libc",
  "log",
+ "project-x-config",
  "serde",
  "serde_yaml_ng",
  "tempfile",
@@ -2212,6 +2215,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "project-x-config"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_yaml_ng",
+]
+
+[[package]]
 name = "project-x-types"
 version = "0.1.0"
 dependencies = [
@@ -3349,6 +3361,7 @@ dependencies = [
  "futures",
  "glib",
  "log",
+ "project-x-config",
  "serde",
  "serde_yaml_ng",
  "tempfile",

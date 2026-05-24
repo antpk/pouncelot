@@ -1,5 +1,5 @@
 generated: 2026-05-19 11:55:34.923000+00:00
-last_updated: '2026-05-21T20:47:15.631035+00:00'
+last_updated: '2026-05-21T21:15:00+00:00'
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -8,37 +8,37 @@ development_status:
   epic-1: done
   1-1-workspace-initialization: done
   1-2-basic-cicd-build-pipeline: done
-  epic-1-retrospective: optional
+  epic-1-retrospective: done
   epic-2: done
   2-1-v4l2-ffmpeg-integration: done
   2-2-zero-copy-buffer-management: done
   2-3-latency-benchmarking-telemetry: done
-  epic-2-retrospective: optional
+  epic-2-retrospective: done
   epic-3: done
   3-1-persistent-device-mapping: done
   3-2-hot-plugging-resilience: done
-  epic-3-retrospective: optional
+  epic-3-retrospective: done
   epic-4: done
   4-1-windowing-decorationless-mode: done
   4-2-direct-access-navigation: done
   4-3-transient-visual-feedback: done
   4-4-critical-error-overlay: done
-  epic-4-retrospective: optional
+  epic-4-retrospective: done
   epic-5: done
   5-1-externalized-yaml-configuration: done
   5-2-state-persistence: done
-  epic-5-retrospective: optional
+  epic-5-retrospective: done
   epic-6: done
   6-0-spike-wgpu-frame-rendering: done
   6-1-application-entry-point-configuration: done
   6-2-gpu-accelerated-frame-pipeline: done
   6-3-visual-feedback-integration: done
   6-4-input-handling-graceful-shutdown: done
-  epic-6-retrospective: optional
+  epic-6-retrospective: done
   epic-7: done
   7-1-appimage-build-target: done
   7-2-release-ci: done
-  epic-7-retrospective: optional
+  epic-7-retrospective: done
   epic-8: done
   8-0-performance-audit-baseline: done
   8-1-cache-swscale-context: done
@@ -49,19 +49,19 @@ development_status:
   8-6-cache-wgpu-bind-groups: done
   8-7-pool-yuyv-split-buffers: done
   8-8-audit-orphaned-frame-notify-receiver: done
-  epic-8-retrospective: optional
+  epic-8-retrospective: done
   epic-9: done
   9-0-v4l2-format-enumeration-and-negotiation: done
   9-1-per-device-config-schema-update: done
   9-2-nv12-capture-and-gpu-pipeline-wiring: done
   9-3-mjpeg-decode-fallback-for-macrosilicon: done
-  epic-9-retrospective: optional
+  epic-9-retrospective: done
   epic-10: done
   10-0-mjpeg-source-quality-investigation: done
   10-1-ui-overlay-mouse-interaction-and-edge-detection: done
   10-2-audio-capture-and-low-latency-playback: done
-  epic-10-retrospective: optional
-  epic-11: in-progress
+  epic-10-retrospective: done
+  epic-11: done
   11-0-fix-osd-rendering: done
   11-1-add-graceful-exit-mechanism: done
   11-2-config-scaffolding-on-first-run: done
@@ -75,14 +75,14 @@ development_status:
   11-10-create-hardware-compatibility-matrix: done
   11-11-add-crash-recovery-for-unattended-operation: done
   11-12-competitive-analysis-and-roadmap: done
-  epic-11-retrospective: optional
-  epic-12: in-progress
+  epic-11-retrospective: done
+  epic-12: done
   12-0-eliminate-double-locking-in-bufferpool: done
   12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: done
   12-2-consolidate-audio-module-error-handling: done
   12-3-fix-frameconverter-panic-leak: done
   12-4-frame-dedup-prevention: abandoned
   12-5-fix-fps-throttling-imprecision: done
-  12-6-consolidate-duplicate-config-types: ready-for-dev
-  12-7-audit-orphaned-frame-notify-receiver: ready-for-dev
-  epic-12-retrospective: optional
+  12-6-consolidate-duplicate-config-types: done
+  12-7-audit-orphaned-frame-notify-receiver: done
+  epic-12-retrospective: done

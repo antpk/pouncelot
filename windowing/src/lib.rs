@@ -12,7 +12,9 @@ pub mod renderer;
 pub mod overlay;
 pub mod telemetry;
 
-pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
+// Re-export all config types from the canonical crate.
+pub use project_x_config::InputConfig;
+pub use config::{Edge, MonitorInfo, WindowConfig};
 pub use window::{WindowManager, IncomingFrame, WindowCommand};
 pub use input::{InputManager, InputEvent, CycleDirection};
 pub use trigger_latency::{

@@ -4,6 +4,7 @@ members = [
     "core_pipeline",
     "cli_interface",
     "device_manager",
+    "project-x-config",
     "project-x-types",
     "windowing",
 ]

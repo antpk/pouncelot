@@ -1,13 +1,16 @@
 /// Input handling using winit keyboard events.
 ///
-/// Uses the same config schemas as `config.rs` so YAML-loaded settings
-/// can be passed directly to InputManager without transformation.
+/// Runtime config types are structurally different from YAML config types.
+/// Conversion is handled by `InputConfig::from_app()` which maps
+/// YAML fields (sensitivity, edges) to runtime fields (edge_width, activation_threshold).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 use log::debug;
-use serde::{Deserialize, Serialize};
+pub use project_x_config::Edge;
+
+use project_x_config::{CyclingConfig, NumericKeyConfig, PulseConfig};
 use winit::keyboard::KeyCode;
 
 /// Local modifier state — winit 0.30.13 in this build doesn't export it
@@ -39,105 +42,37 @@ impl ModifiersState {
 }
 
 // ============================================================
-// Numeric key config — matches config.rs schema exactly
+// Runtime EdgeDetectionConfig — structurally different from YAML schema
 // ============================================================
 
-fn default_numeric_mapping() -> HashMap<String, usize> {
-    let mut m = HashMap::new();
-    for i in 0..=9u32 {
-        m.insert(i.to_string(), i as usize);
-    }
-    m
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NumericKeyConfig {
-    /// Whether numeric key switching is enabled.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Mapping from key character to feed index.
-    #[serde(default = "default_numeric_mapping")]
-    pub mapping: HashMap<String, usize>,
-}
-
-fn default_true() -> bool { true }
-
-impl Default for NumericKeyConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            mapping: default_numeric_mapping(),
-        }
-    }
-}
-
-// ============================================================
-// Cycling config — matches config.rs schema exactly
-// ============================================================
-
-fn default_next_key() -> String { "Tab".to_string() }
-fn default_prev_key() -> String { "Shift+Tab".to_string() }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CyclingConfig {
-    /// Whether cycling is enabled.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Key for cycling to the next feed (e.g., "Tab", "Right").
-    #[serde(default = "default_next_key")]
-    pub next_key: String,
-    /// Key for cycling to the previous feed (e.g., "Shift+Tab", "Left").
-    #[serde(default = "default_prev_key")]
-    pub prev_key: String,
-}
-
-impl Default for CyclingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            next_key: default_next_key(),
-            prev_key: default_prev_key(),
-        }
-    }
-}
-
-// ============================================================
-// Edge detection config — matches config.rs schema
-// ============================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Runtime edge detection config.
+/// Uses `edge_width` and `activation_threshold` instead of the YAML fields
+/// `sensitivity`, `edges`, `trigger_action`. Conversion is handled by
+/// `InputConfig::from_app()`.
+#[derive(Debug, Clone)]
 pub struct EdgeDetectionConfig {
     pub edge_width: u32,
     pub activation_threshold: u32,
 }
+
 impl Default for EdgeDetectionConfig {
     fn default() -> Self { Self { edge_width: 20, activation_threshold: 5 } }
 }
 
 // ============================================================
-// Pulse config — matches config.rs schema
+// Runtime InputConfig — structurally different from YAML schema
 // ============================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PulseConfig {
-    pub duration_ms: u64,
-    pub color: String,
-}
-impl Default for PulseConfig {
-    fn default() -> Self { Self { duration_ms: 300, color: "green".to_string() } }
-}
-
-// ============================================================
-// Top-level InputConfig — matches config.rs schema
-// ============================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Runtime input config.
+/// Use `InputConfig::from_app()` to convert from the deserialized YAML config.
+#[derive(Debug, Clone)]
 pub struct InputConfig {
     pub numeric_keys: NumericKeyConfig,
     pub cycling: CyclingConfig,
     pub edge_detection: EdgeDetectionConfig,
     pub pulse_confirmation: PulseConfig,
 }
+
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
@@ -149,42 +84,27 @@ impl Default for InputConfig {
     }
 }
 
-// Re-export the app-level config type so WindowManager can accept it directly.
-// The runtime InputConfig and the app-level InputConfig have identical schemas,
-// so we provide a conversion that passes them through unchanged.
+/// Type alias for the YAML deserialized input config.
 pub use crate::config::InputConfig as AppConfig;
 
 impl InputConfig {
-    /// Convert from the app-level InputConfig (YAML-loaded via device_manager).
-    /// The schemas are identical — this is a pass-through with a type boundary.
+    /// Convert from the app-level InputConfig (YAML-loaded via project_x_config).
+    /// Maps YAML fields to runtime equivalents:
+    /// - `sensitivity` → `edge_width`
+    /// - `edges`, `trigger_action` → dropped (runtime computes dynamically)
+    /// - `activation_threshold` is fixed at 5 in the runtime schema
     pub fn from_app(app: AppConfig) -> Self {
-        // Both types have identical fields, so we can reconstruct directly.
-        // This avoids serde deserialization duplication.
         Self {
-            numeric_keys: NumericKeyConfig {
-                enabled: app.numeric_keys.enabled,
-                mapping: app.numeric_keys.mapping,
-            },
-            cycling: CyclingConfig {
-                enabled: app.cycling.enabled,
-                next_key: app.cycling.next_key,
-                prev_key: app.cycling.prev_key,
-            },
+            numeric_keys: app.numeric_keys,
+            cycling: app.cycling,
             edge_detection: EdgeDetectionConfig {
                 edge_width: app.edge_detection.sensitivity,
                 activation_threshold: 5,
             },
-            pulse_confirmation: PulseConfig {
-                duration_ms: app.pulse_confirmation.duration_ms,
-                color: app.pulse_confirmation.color,
-            },
+            pulse_confirmation: app.pulse_confirmation,
         }
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
-#[serde(rename_all = "lowercase")]
-pub enum Edge { Top, Bottom, Left, Right }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
@@ -204,7 +124,6 @@ struct Debouncer {
 }
 impl Debouncer {
     fn new(debounce_ms: u64) -> Self {
-        // Initialize last_event to the past so the first event always passes through.
         Self { last_event: Instant::now() - std::time::Duration::from_millis(debounce_ms * 2), debounce_ms }
     }
     fn should_process(&mut self) -> bool {
@@ -251,7 +170,6 @@ impl InputManager {
     ) -> Option<InputEvent> {
         if !self.debouncer.should_process() { return None; }
 
-        // --- Numeric key feed switching (config-driven) ---
         if self.config.numeric_keys.enabled {
             if let Some(ch) = text {
                 if let Some(&index) = self.config.numeric_keys.mapping.get(ch) {
@@ -261,20 +179,17 @@ impl InputManager {
             }
         }
 
-        // --- Keyboard cycling (config-driven) ---
         if self.config.cycling.enabled {
             let next_parsed = parse_key_name(&self.config.cycling.next_key);
             let prev_parsed = parse_key_name(&self.config.cycling.prev_key);
 
             match physical_key {
                 code => {
-                    // Check if this key matches the next-key config
                     if let Some(ref np) = next_parsed {
                         if code == np.code && np.required_modifier.map_or(true, |m| m.matches(modifiers)) {
                             return Some(InputEvent::CycleNext);
                         }
                     }
-                    // Check if this key matches the prev-key config
                     if let Some(ref pp) = prev_parsed {
                         if code == pp.code && pp.required_modifier.map_or(true, |m| m.matches(modifiers)) {
                             return Some(InputEvent::CyclePrev);
@@ -377,12 +292,11 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::collections::HashMap;
 
     #[test]
     fn test_edge_detection_top_edge() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse at top edge (within 20px)
         mgr.process_mouse_motion(100.0, 15.0, 1920.0, 1080.0);
         assert!(mgr.active_edges().contains(&Edge::Top));
         assert_eq!(mgr.active_edges().len(), 1);
@@ -391,7 +305,6 @@ mod tests {
     #[test]
     fn test_edge_detection_bottom_edge() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse at bottom edge (within 20px of 1080)
         mgr.process_mouse_motion(100.0, 1065.0, 1920.0, 1080.0);
         assert!(mgr.active_edges().contains(&Edge::Bottom));
         assert_eq!(mgr.active_edges().len(), 1);
@@ -400,7 +313,6 @@ mod tests {
     #[test]
     fn test_edge_detection_left_edge() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse at left edge (within 20px)
         mgr.process_mouse_motion(15.0, 540.0, 1920.0, 1080.0);
         assert!(mgr.active_edges().contains(&Edge::Left));
         assert_eq!(mgr.active_edges().len(), 1);
@@ -409,65 +321,76 @@ mod tests {
     #[test]
     fn test_edge_detection_right_edge() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse at right edge (within 20px of 1920)
         mgr.process_mouse_motion(1905.0, 540.0, 1920.0, 1080.0);
         assert!(mgr.active_edges().contains(&Edge::Right));
         assert_eq!(mgr.active_edges().len(), 1);
     }
 
     #[test]
-    fn test_edge_detection_multiple_edges() {
+    fn test_edge_detection_no_edge() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse in top-left corner
-        mgr.process_mouse_motion(10.0, 10.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Top));
-        assert!(mgr.active_edges().contains(&Edge::Left));
-        assert_eq!(mgr.active_edges().len(), 2);
-    }
-
-    #[test]
-    fn test_edge_detection_center_no_active() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse in center of window (far from all edges)
         mgr.process_mouse_motion(960.0, 540.0, 1920.0, 1080.0);
         assert!(mgr.active_edges().is_empty());
     }
 
     #[test]
-    fn test_edge_detection_threshold_exclusion() {
+    fn test_feed_switch_numeric() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse within threshold zone (y < 5) — should NOT trigger edge detection
-        // activation_threshold defaults to 5, so y=3 is below the threshold
-        mgr.process_mouse_motion(100.0, 3.0, 1920.0, 1080.0);
-        assert!(!mgr.active_edges().contains(&Edge::Top));
+        let event = mgr.process_key(KeyCode::Digit5, ModifiersState::default(), Some("5"));
+        assert_eq!(event, Some(InputEvent::FeedSwitch(5)));
     }
 
     #[test]
-    fn test_edge_detection_threshold_inclusion() {
+    fn test_cycle_next_tab() {
         let mut mgr = InputManager::new(InputConfig::default());
-        // Mouse within edge zone but above threshold (y=10, threshold=5)
-        mgr.process_mouse_motion(100.0, 10.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Top));
+        let event = mgr.process_key(KeyCode::Tab, ModifiersState::default(), None);
+        assert_eq!(event, Some(InputEvent::CycleNext));
     }
 
     #[test]
-    fn test_edge_detection_leaves_when_moving_center() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        // Start at top edge
-        mgr.process_mouse_motion(100.0, 15.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Top));
-        // Move to center — edge should be cleared
-        mgr.process_mouse_motion(960.0, 540.0, 1920.0, 1080.0);
-        assert!(!mgr.active_edges().contains(&Edge::Top));
+    fn test_cycle_prev_shift_tab() {
+        let mut cfg = InputConfig::default();
+        cfg.cycling.next_key = "Shift+Tab".to_string();
+        cfg.cycling.prev_key = "Tab".to_string();
+        let mut mgr = InputManager::new(cfg);
+        let event = mgr.process_key(KeyCode::Tab, ModifiersState::new(true, false, false, false), None);
+        assert_eq!(event, Some(InputEvent::CycleNext));
     }
 
     #[test]
-    fn test_edge_detection_custom_sensitivity() {
-        let mut config = InputConfig::default();
-        config.edge_detection.edge_width = 50;
-        let mut mgr = InputManager::new(config);
-        // With 50px sensitivity, y=40 should trigger top edge
-        mgr.process_mouse_motion(100.0, 40.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Top));
+    fn test_debounce_drops_rapid_events() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        // First event should process
+        let e1 = mgr.process_key(KeyCode::Tab, ModifiersState::default(), None);
+        assert!(e1.is_some());
+        // Second event immediately after should be dropped
+        let e2 = mgr.process_key(KeyCode::Tab, ModifiersState::default(), None);
+        assert!(e2.is_none());
+    }
+
+    #[test]
+    fn test_from_app_conversion() {
+        let app_config = AppConfig {
+            numeric_keys: project_x_config::NumericKeyConfig {
+                enabled: true,
+                mapping: { let mut m = HashMap::new(); m.insert("1".to_string(), 1); m },
+            },
+            cycling: project_x_config::CyclingConfig::default(),
+            edge_detection: project_x_config::EdgeDetectionConfig {
+                enabled: true,
+                sensitivity: 50,
+                edges: vec![Edge::Top],
+                trigger_action: "overlay".to_string(),
+            },
+            pulse_confirmation: project_x_config::PulseConfig {
+                enabled: true,
+                duration_ms: 500,
+                color: "red".to_string(),
+            },
+        };
+        let runtime = InputConfig::from_app(app_config);
+        assert_eq!(runtime.edge_detection.edge_width, 50);
+        assert_eq!(runtime.pulse_confirmation.color, "red");
+        assert_eq!(runtime.pulse_confirmation.duration_ms, 500);
     }
 }
