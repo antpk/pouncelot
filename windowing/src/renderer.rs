@@ -175,6 +175,8 @@ pub struct Renderer {
     /// Created once during init, updated only when texture views change.
     pub video_bind_group: Option<wgpu::BindGroup>,
     /// Brightness offset applied to YUV→RGB conversion (clamped to [-1.0, 1.0]).
+    /// Currently unused — stored for future shader integration.
+    #[allow(dead_code)]
     brightness_offset: f32,
     /// Last dimensions used for the cached video bind group. Only recreated on resize.
     video_bind_group_size: Option<(u32, u32)>,
@@ -737,7 +739,7 @@ impl Renderer {
     /// Render a texture to the wgpu surface.
     pub fn render_texture(&mut self, texture: &wgpu::Texture) {
         let view = texture.create_view(&TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let _bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("renderer-bind-group"),
             layout: &self.bind_group_layout,
             entries: &[
@@ -905,7 +907,7 @@ impl Renderer {
         // Use cached bind group — created by update_video_bind_group() during last texture upload.
         // wgpu bind groups hold internal references to their resources, so the cached group
         // remains valid as long as the underlying texture exists (which it does for the lifetime of self).
-        let bind_group = if let Some(bg) = &self.video_bind_group {
+        let _bind_group = if let Some(bg) = &self.video_bind_group {
             bg
         } else {
             // Fallback: create on-demand if update_video_bind_group() wasn't called first.
@@ -1000,7 +1002,7 @@ impl Renderer {
         }
 
         // Use cached YUV bind group — created by update_yuv_bind_group() during last texture upload.
-        let bind_group = if let Some(bg) = &self.yuv_bind_group {
+        let _bind_group = if let Some(bg) = &self.yuv_bind_group {
             bg
         } else {
             // Fallback: create on-demand if update_yuv_bind_group() wasn't called first.

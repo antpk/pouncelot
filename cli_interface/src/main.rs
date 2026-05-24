@@ -597,6 +597,7 @@ fn main() {
 
     // Audio pipeline — created behind cfg(feature = "audio"), kept alive for the app duration.
     #[cfg(feature = "audio")]
+    #[allow(unused_assignments)]
     let mut audio_pipeline: Option<Arc<Mutex<core_pipeline::audio::AudioPipeline>>> = None;
 
     #[cfg(feature = "audio")]

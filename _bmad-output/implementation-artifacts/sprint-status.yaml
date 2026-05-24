@@ -1,9 +1,9 @@
 # generated: 2026-05-19T11:55:34.923Z
-# last_updated: 2026-05-19T13:30:00Z
+# last_updated: 2026-05-20T01:00:00Z
 # project: test2
 # project_key: NOKEY
 # tracking_system: file-system
-# story_location: {project-root}/_bmad-output/implementation-artifacts
+# story_location: "{project-root}/_bmad-output/implementation-artifacts"
 
 # STATUS DEFINITIONS:
 # ==================
@@ -35,33 +35,33 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 
 generated: 2026-05-19T11:55:34.923Z
-last_updated: 2026-05-19T12:30:00Z
+last_updated: 2026-05-20T00:00:00Z
 project: test2
 project_key: NOKEY
 tracking_system: file-system
 story_location: "{project-root}/_bmad-output/implementation-artifacts"
 
 development_status:
-  # Epic 1: Foundation & Workspace Setup
+  # Epic 1: Foundation & Workspace Setup (DONE per sprint-plan.md)
   epic-1: done
   1-1-workspace-initialization: done
   1-2-basic-cicd-build-pipeline: done
   epic-1-retrospective: optional
 
-  # Epic 2: The High-Speed Pipeline
+  # Epic 2: The High-Speed Pipeline (DONE per sprint-plan.md)
   epic-2: done
   2-1-v4l2-ffmpeg-integration: done
   2-2-zero-copy-buffer-management: done
   2-3-latency-benchmarking-telemetry: done
   epic-2-retrospective: optional
 
-  # Epic 3: Hardware Management & Lifecycle
+  # Epic 3: Hardware Management & Lifecycle (DONE per sprint-plan.md)
   epic-3: done
   3-1-persistent-device-mapping: done
   3-2-hot-plugging-resilience: done
   epic-3-retrospective: optional
 
-  # Epic 4: The "Zero-Logic" Interface
+  # Epic 4: The "Zero-Logic" Interface (DONE per sprint-plan.md)
   epic-4: done
   4-1-windowing-decorationless-mode: done
   4-2-direct-access-navigation: done
@@ -69,13 +69,13 @@ development_status:
   4-4-critical-error-overlay: done
   epic-4-retrospective: optional
 
-  # Epic 5: Configuration & Portability
+  # Epic 5: Configuration & Portability (DONE per sprint-plan.md)
   epic-5: done
   5-1-externalized-yaml-configuration: done
   5-2-state-persistence: done
   epic-5-retrospective: optional
 
-  # Epic 6: End-to-End Application Integration
+  # Epic 6: End-to-End Application Integration (DONE per sprint-plan.md)
   epic-6: done
   6-0-spike-wgpu-frame-rendering: done
   6-1-application-entry-point-configuration: done
@@ -84,13 +84,13 @@ development_status:
   6-4-input-handling-graceful-shutdown: done
   epic-6-retrospective: optional
 
-  # Epic 7: Distributable Build Pipeline
+  # Epic 7: Distributable Build Pipeline (DONE per sprint-plan.md)
   epic-7: done
   7-1-appimage-build-target: done
   7-2-release-ci: done
   epic-7-retrospective: optional
 
-  # Epic 8: Performance Optimization
+  # Epic 8: Performance Optimization (DONE per sprint-plan.md)
   epic-8: done
   8-0-performance-audit-baseline: done
   8-1-cache-swscale-context: done
@@ -103,7 +103,7 @@ development_status:
   8-8-audit-orphaned-frame-notify-receiver: done
   epic-8-retrospective: optional
 
-  # Epic 9: Capture Format Negotiation & Per-Device Config
+  # Epic 9: Capture Format Negotiation & Per-Device Config (DONE per sprint-plan.md)
   epic-9: done
   9-0-v4l2-format-enumeration-and-negotiation: done
   9-1-per-device-config-schema-update: done
@@ -111,7 +111,7 @@ development_status:
   9-3-mjpeg-decode-fallback-for-macrosilicon: done
   epic-9-retrospective: optional
 
-  # Epic 10: Quality & UX Improvements
+  # Epic 10: Quality & UX Improvements (DONE per sprint-plan.md)
   epic-10: done
   10-0-mjpeg-source-quality-investigation: done
   10-1-ui-overlay-mouse-interaction-and-edge-detection: done
@@ -119,16 +119,17 @@ development_status:
   epic-10-retrospective: optional
 
   # Epic 11: Reliability & Usability — Critical Fixes (Review-Driven)
+  # 4/13 stories done, 9 remaining per sprint-plan.md (marked todo)
   epic-11: in-progress
   11-0-fix-osd-rendering: done
   11-1-add-graceful-exit-mechanism: done
   11-2-config-scaffolding-on-first-run: done
   11-3-add-list-devices-cli-flag: done
-  11-4-complete-telemetry-implementation: backlog
-  11-5-add-ci-testing-pipeline: backlog
-  11-6-fix-benchmark-infrastructure: backlog
-  11-7-fix-v4l2-g-control-ioctl-number: backlog
-  11-8-fix-frameconverter-panic-leak: backlog
+  11-4-complete-telemetry-implementation: ready-for-dev
+  11-5-add-ci-testing-pipeline: ready-for-dev
+  11-6-fix-benchmark-infrastructure: ready-for-dev
+  11-7-fix-v4l2-g-control-ioctl-number: ready-for-dev
+  11-8-fix-frameconverter-panic-leak: ready-for-dev
   11-9-update-documentation: backlog
   11-10-create-hardware-compatibility-matrix: backlog
   11-11-add-crash-recovery-for-unattended-operation: backlog
@@ -136,11 +137,14 @@ development_status:
   epic-11-retrospective: optional
 
   # Epic 12: Correctness, Performance & Maintainability Hardening
+  # All stories are todo per sprint-plan.md
   epic-12: backlog
   12-0-eliminate-double-locking-in-bufferpool: backlog
   12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: backlog
   12-2-consolidate-audio-module-error-handling: backlog
   12-3-fix-frameconverter-panic-leak: backlog
-  11-2-config-scaffolding-on-first-run: done
-  12-5-reduce-double-locking-latency-spikes: backlog
+  12-4-frame-dedup-prevention: backlog
+  12-5-fix-fps-throttling-imprecision: backlog
+  12-6-consolidate-duplicate-config-types: backlog
+  12-7-audit-orphaned-frame-notify-receiver: backlog
   epic-12-retrospective: optional

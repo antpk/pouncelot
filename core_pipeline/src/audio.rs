@@ -160,15 +160,7 @@ impl RingBuffer {
         }
     }
 
-    #[inline]
-    fn calc_free(read: usize, write: usize, capacity: usize, full: bool) -> usize {
-        if full {
-            0
-        } else {
-            // Pass `full` through to calc_avail for correct accounting.
-            capacity - Self::calc_avail(read, write, capacity, full)
-        }
-    }
+
 }
 
 // ============================================================
@@ -451,7 +443,7 @@ pub fn auto_detect_alsa_device(video_path: &str) -> Option<String> {
     /// Helper: Format a CPAL-compatible ALSA device name from card info.
     /// E.g., (3, "X") -> "plughw:CARD=X,DEV=0"
     /// Card names from /proc/asound/cards may contain trailing spaces — always trim.
-    fn to_cpal_name(card_idx: i32, card_name: &str) -> String {
+    fn to_cpal_name(_card_idx: i32, card_name: &str) -> String {
         let trimmed = card_name.trim();
         format!("plughw:CARD={},DEV=0", trimmed)
     }
@@ -530,7 +522,7 @@ pub fn auto_detect_alsa_device(video_path: &str) -> Option<String> {
     debug!("Strategy 4: Trying word-based matching for '{}'", usb_id);
 
     let usb_words: Vec<&str> = usb_lower.split('_').collect();
-    for (card_name, card_idx, device_idx) in &enumerate_alsa_devices() {
+    for (card_name, _card_idx, device_idx) in &enumerate_alsa_devices() {
         let card_lower = card_name.to_lowercase();
         for word in &usb_words {
             if word.len() > 3 && card_lower.contains(word) {
@@ -669,8 +661,9 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
     for device in host.input_devices().map_err(|e| {
         AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
     })? {
-        if let Ok(n) = device.name() {
-            if n.contains(name) || name.contains(&n) {
+        if let Ok(desc) = device.description() {
+            let desc_str = desc.to_string();
+            if desc_str.contains(name) || name.contains(&desc_str) {
                 return Ok(device);
             }
         }
@@ -681,21 +674,22 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
         for device in host.input_devices().map_err(|e| {
             AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
         })? {
-            if let Ok(n) = device.name() {
+            if let Ok(desc) = device.description() {
+                let desc_str = desc.to_string();
                 // Match by integer card index (e.g., plughw:3,0 -> match "CARD=X" where X is card 3's name)
                 if card_idx >= 0 {
                     if let Some(expected_name) = get_card_name_for_index(card_idx) {
-                        if n.contains(&expected_name) || n.contains(&card_idx.to_string()) {
+                        if desc_str.contains(&expected_name) || desc_str.contains(&card_idx.to_string()) {
                             return Ok(device);
                         }
                     }
                     // Also match the raw card number in the device name
-                    if n.contains(&format!("{}", card_idx)) {
+                    if desc_str.contains(&format!("{}", card_idx)) {
                         return Ok(device);
                     }
                 }
                 // Match by ALSA card name (e.g., CARD=X)
-                if !card_name.is_empty() && n.contains(&card_name) {
+                if !card_name.is_empty() && desc_str.contains(&card_name) {
                     return Ok(device);
                 }
             }
@@ -708,8 +702,9 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
 fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
     // First try exact substring match
     for device in host.output_devices().map_err(|_| AudioError::NoPlaybackDevice)? {
-        if let Ok(n) = device.name() {
-            if n.contains(name) || name.contains(&n) {
+        if let Ok(desc) = device.description() {
+            let desc_str = desc.to_string();
+            if desc_str.contains(name) || name.contains(&desc_str) {
                 return Ok(device);
             }
         }
@@ -718,18 +713,19 @@ fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Dev
     // Try parsing as ALSA device and matching by card index/name
     if let Some((card_idx, card_name)) = parse_alsa_device_name(name) {
         for device in host.output_devices().map_err(|_| AudioError::NoPlaybackDevice)? {
-            if let Ok(n) = device.name() {
+            if let Ok(desc) = device.description() {
+                let desc_str = desc.to_string();
                 if card_idx >= 0 {
                     if let Some(expected_name) = get_card_name_for_index(card_idx) {
-                        if n.contains(&expected_name) || n.contains(&card_idx.to_string()) {
+                        if desc_str.contains(&expected_name) || desc_str.contains(&card_idx.to_string()) {
                             return Ok(device);
                         }
                     }
-                    if n.contains(&format!("{}", card_idx)) {
+                    if desc_str.contains(&format!("{}", card_idx)) {
                         return Ok(device);
                     }
                 }
-                if !card_name.is_empty() && n.contains(&card_name) {
+                if !card_name.is_empty() && desc_str.contains(&card_name) {
                     return Ok(device);
                 }
             }

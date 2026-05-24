@@ -444,6 +444,7 @@ fn discover_via_v4l2_ctl() -> Vec<DiscoveredDevice> {
 }
 
 /// Fallback: scan /dev/video* when v4l2-ctl unavailable.
+#[allow(dead_code)]
 fn discover_v4l2_device_paths() -> Vec<String> {
     let mut paths = Vec::new();
     for i in 0..=15 {

@@ -66,7 +66,7 @@ impl DeviceMapping {
                             match e.raw_os_error() {
                                 Some(libc::ENXIO) => "device gone/stale",
                                 Some(libc::EBUSY) => "device in use (still connected)",
-                                Some(e) => "unknown error",
+                                Some(_) => "unknown error",
                                 None => "other error",
                             }
                         );

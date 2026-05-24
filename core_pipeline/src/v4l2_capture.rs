@@ -99,7 +99,6 @@ mod ioctl {
     // Standard V4L2 constants
     // ================================================================
     pub const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x00000001;
-    pub const V4L2_CAP_STREAMING: u32 = 0x20000000;
     pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
     pub const V4L2_MEMORY_MMAP: u32 = 1;
     pub const V4L2_PIX_FMT_YUYV: u32 = 0x56595559; // 'YUYV'
@@ -121,7 +120,6 @@ mod ioctl {
     pub const VIDIOC_QBUF: u64   = 0xc058560f;    // _IOWR ('V', 15,  88)
     pub const VIDIOC_DQBUF: u64  = 0xc0585611;    // _IOWR ('V', 17,  88)
     pub const VIDIOC_STREAMON: u64 = 0x40045612;  // _IOW  ('V', 18,   4)
-    pub const VIDIOC_STREAMOFF: u64 = 0x40045613; // _IOW  ('V', 19,   4)
 
     // ================================================================
     // Format enumeration structs — match kernel <linux/videodev2.h>
@@ -233,41 +231,12 @@ mod ioctl {
     pub const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc018560a; // _IOWR('V', 10, struct v4l2_frmsizeenum)
     pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = 0xc018560b; // _IOWR('V', 11, struct v4l2_frmivalenum)
 
-    // ================================================================
-    // V4L2 control ioctls — x86_64 Linux
-    // VIDIOC_QUERYCTRL=0x800C5601, VIDIOC_G_CTRL=0x800C560F,
-    // VIDIOC_S_CTRL=0x400C560A
-    // ================================================================
-    pub const VIDIOC_QUERYCTRL: u64 = 0x800c5601;  // _IORW ('V', 1, 64)
-    pub const VIDIOC_G_CTRL: u64  = 0x800c560f;    // _IOWR ('V', 15, 64)
-    pub const VIDIOC_S_CTRL: u64  = 0x400c560a;    // _IOW   ('V', 12, 64)
-
     // EXT_CTRLS ioctls — used by UVC devices like Elgato HD60 X
-    pub const V4L2_CTRL_CLASS_USER: u32 = 0x00009800;
     pub const V4L2_CTRL_CLASS_UVC: u32 = 0x00990000;
     pub const VIDIOC_G_EXT_CTRLS: u64 = 0xc01c562f; // _IOWR('V', 47, 32)
     pub const VIDIOC_S_EXT_CTRLS: u64 = 0xc01c5631; // _IOWR('V', 49, 32)
-    pub const VIDIOC_TRY_EXT_CTRLS: u64 = 0xc01c5633; // _IOWR('V', 51, 32)
 
-    /// v4l2_queryctrl — 64 bytes (type[4] + base[4] + id[4] + type[4] + name[32] + minimum[4] + maximum[4] + step[4] + default[4])
-    #[repr(C)]
-    pub struct v4l2_queryctrl {
-        pub base: u32,
-        pub id: u32,
-        pub ty: u32,
-        pub name: [u8; 32],
-        pub minimum: i32,
-        pub maximum: i32,
-        pub step: i32,
-        pub default_value: i32,
-    }
 
-    /// v4l2_control — 8 bytes (id[4] + value[4])
-    #[repr(C)]
-    pub struct v4l2_control {
-        pub id: u32,
-        pub value: i32,
-    }
 
     // ================================================================
     // V4L2 EXT_CTRLS structs — for UVC devices that don't support
@@ -1017,7 +986,7 @@ fn find_closest_fps(intervals: &[Fraction], target_fps: u32) -> Option<(u32, u32
 // MJPEG Decoder — FFmpeg avcodec wrapper (ffmpeg-next high-level API)
 // ================================================================
 
-use ffmpeg_next::codec::{decoder, video, Context as FfmpegContext};
+use ffmpeg_next::codec::{decoder, Context as FfmpegContext};
 use ffmpeg_next::frame::Video as FfmpegVideo;
 use ffmpeg_next::format::pixel::Pixel;
 use ffmpeg_next::Packet;
@@ -1147,7 +1116,7 @@ impl MjpegDecoder {
         //
         // Detection: if U or V stride >= full width, the decoded frame is garbage — return
         // error so the caller falls back to raw YUV extraction from the V4L2 buffer.
-        let y_stride = self.decoded_frame.stride(0) as usize;
+        let _y_stride = self.decoded_frame.stride(0) as usize;
         let u_stride = self.decoded_frame.stride(1) as usize;
         let v_stride = self.decoded_frame.stride(2) as usize;
         let expected_u_w = (fw / 2) as usize;
@@ -1209,10 +1178,12 @@ pub struct V4l2CaptureProvider {
     width: u32,
     height: u32,
     /// Negotiated pixel format (e.g., NV12, YUYV).
+    #[allow(dead_code)]
     pixelformat: u32,
     /// High-level capture format kind.
     format_kind: CaptureFormatKind,
     /// Human-readable description of the negotiated format.
+    #[allow(dead_code)]
     format_description: String,
     /// Memory-mapped buffers.
     buffers: Vec<BufferMapping>,
@@ -1452,7 +1423,7 @@ impl V4l2CaptureProvider {
 
             // Retry with YUYV at the same resolution
             pix.pixelformat = V4L2_PIX_FMT_YUYV;
-            let yuyv_desc = format!("YUYV (fallback from {})", negotiated.description);
+            let _yuyv_desc = format!("YUYV (fallback from {})", negotiated.description);
             info!("Falling back to YUYV {}x{} for '{}'",
                   negotiated.width, negotiated.height, card);
 
@@ -1801,6 +1772,7 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                 // with MacroSilicon USB3 cards), the first decode failure will detect
                 // wrong U/V strides and return an error. We skip retries in this case
                 // since all buffers will contain the same uncompressed data.
+                #[allow(unused_assignments)]
                 let mut mjpeg_detected = false;
                 let max_retries = 5;
                 for _retry in 0..max_retries {
@@ -1853,7 +1825,10 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                                      skipping retries, falling back to uncompressed extraction.",
                                     count
                                 );
-                                mjpeg_detected = true;
+                                #[allow(unused_assignments)]
+                                {
+                                    mjpeg_detected = true;
+                                }
                                 self.qbuf(buf_idx).ok();
                                 break; // Exit retry loop immediately
                             }

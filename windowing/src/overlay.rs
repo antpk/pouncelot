@@ -255,7 +255,7 @@ impl Overlay {
     /// Draws error overlay, feed flash, pulse, and telemetry strip
     /// using egui Area widgets for proper layering.
     pub fn render(&self, ctx: &egui::Context) {
-        let viewport = ctx.screen_rect();
+        let viewport = ctx.content_rect();
         let size = viewport.size();
 
         // Error overlay (centered, semi-transparent with red border)
@@ -525,7 +525,7 @@ impl TelemetryStrip {
             return;
         }
 
-        let viewport = ctx.screen_rect();
+        let viewport = ctx.content_rect();
         let _strip_height = 24.0;
 
         egui::Area::new(egui::Id::new("telemetry-strip"))

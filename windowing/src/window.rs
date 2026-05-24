@@ -10,7 +10,7 @@ use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, ModifiersState as WinitModifiersState, PhysicalKey},
+    keyboard::{Key, PhysicalKey},
     window::WindowId,
 };
 
@@ -341,7 +341,8 @@ struct OverlayRenderer {
     shader: wgpu::ShaderModule,
     /// Render pipeline
     pipeline: wgpu::RenderPipeline,
-    /// Vertex buffer — quad vertices in screen space (x, y in pixels)
+    /// Vertex buffer — currently unused; overlay renders via temp buffers.
+    #[allow(dead_code)]
     vertex_buffer: wgpu::Buffer,
     /// Index buffer
     index_buffer: wgpu::Buffer,
@@ -795,7 +796,7 @@ impl WindowAppHandler {
                 if let Some((mx, my)) = self.wm.last_mouse_pos {
                     raw_input.events.push(egui::Event::MouseMoved(egui::vec2(mx, my)));
                 }
-                let full_output = self.egui_ctx.run(raw_input, |ctx| {
+                let _full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         overlay.render(ctx);
                     }
@@ -816,7 +817,7 @@ impl WindowAppHandler {
 
                 // Tessellate egui shapes and render with our own wgpu pipeline.
                 // (egui-wgpu uses an incompatible Rgb10a2Unorm pipeline — we use the actual surface format.)
-                let primitives = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
+                // Tessellation not used — we render egui shapes via custom renderer (Phase 3).
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -1026,7 +1027,7 @@ impl WindowAppHandler {
         }
 
         // Don't intercept keys when egui wants keyboard input.
-        if self.egui_ctx.wants_keyboard_input() {
+        if self.egui_ctx.egui_wants_keyboard_input() {
             return;
         }
 
@@ -1231,7 +1232,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
+                #[allow(unused_assignments)]
                 let mut x = 0.0;
+                #[allow(unused_assignments)]
                 let mut y = 0.0;
                 match delta {
                     winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
