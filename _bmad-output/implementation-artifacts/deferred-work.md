@@ -27,10 +27,33 @@
 - **Type duplication across crates** — config types defined in multiple locations. → Covered by **Story 12.6**
 - **Orphaned frame_notify_receiver** — dead code, never read. → Covered by **Story 12.7**
 
+## Deferred from: code review of story 11-4-complete-telemetry-implementation (2026-05-20)
+
+- **Conditional cfg parameter creates divergent API** — `create_capture_for_feed` and `spawn_capture_thread` signatures change based on `#[cfg(feature = "telemetry")]`. Pre-existing pattern in codebase but worth considering a unified signature with `Option<T>` in follow-up.
+- **Empty telemetry feature gate** — core_pipeline's `telemetry = []` is an empty feature list with no dependency protection for future additions (chrono, serde_json etc.). Fragile if someone adds a dep to the module without updating the feature gate.
+- **Duplicated Stage enum drift risk** — both `core_pipeline::telemetry::Stage` and `windowing::telemetry::Stage` define identical enums. A new variant in one crate could silently diverge from the other, causing silent drops in callback matching.
+
 ## Still Open — Not Yet Captured as Epic Stories
 
 > These were identified in the roundtable review but intentionally deferred beyond both Epics 11 and 12:
 > - None at this time. All roundtable findings have been captured.
 
+## Deferred from: code review of story 11-5-add-ci-testing-pipeline (2026-05-20)
+
+- **wgpu/EGL compatibility in Xvfb** — Xvfb provides only X11, no Vulkan/EGL; wgpu tests may fail to find a GPU adapter. Pre-existing issue unrelated to CI pipeline changes.
+
 ---
-*Last updated: 2026-05-18 (Epic 11 review-driven stories added)*
+*Last updated: 2026-05-20 (Epic 11 story 11.5 review findings added)*
+
+## Deferred from: code review of story 11-7-fix-v4l2-g-control-ioctl-number (2026-05-20)
+- **No integration test coverage for get_ext_control/set_ext_control** — Tests cover ctrl_class_for_id in isolation but never verify actual ioctl construction with correct ctrl_class. Pre-existing issue not caused by this change.
+
+## Deferred from: code review of story 11-7 and 11.8 (2026-05-21)
+
+**[Review][Defer] get_ext_control() does not check v4l2_ext_control.error field after successful ioctl** — A successful VIDIOC_G_EXT_CTRLS ioctl doesn't guarantee the kernel wrote back a valid value; individual controls may silently fail while returning success. Requires the Rust bindings to expose the `error` field of `v4l2_ext_control` (the local struct definition was recently updated with this field, so this can be revisited after bindings are regenerated). Pre-existing issue not caused by stories 11-7/11.8.
+
+**[Review][Defer] Copy loop source range not bounds-checked against yuv_data.len()** — The destination side of copy_from_slice uses saturating_sub for safety, but the source slice `&yuv_data[src_start..src_start + copy_len]` could panic if stride values exceed actual buffer size. Pre-existing issue.
+
+**[Review][Defer] ensure_frames partial failure leaves converter in inconsistent state** — If src.alloc() succeeds but dst.alloc() panics/fails, the converter is left with one allocated and one None frame. Violates the invariant that both frames are either allocated or both deallocated. Low practical risk (OOM during frame alloc is extremely rare). Pre-existing issue.
+
+**[Review][Defer] No sustained-operation leak test under panic=abort mode** — The FrameGuard pattern cannot prevent frame loss under `panic="abort"` since abort panics don't run Drop. The bounds-checking defense is sound in theory but untested for real-world corrupted/MJPEG failure scenarios. Should be tested with continuous capture + hardware disconnect stress. Pre-existing requirement gap from Epic 11 spec.

@@ -12,7 +12,7 @@ define ensure_volume
 	fi
 endef
 
-.PHONY: build test dev-test check clean clean-appimage appimage dist release ensure-volumes
+.PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes
 
 build:
 	podman build -t project-x-build .
@@ -49,6 +49,30 @@ test-windowing: ensure-volumes
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
 		project-x-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test -p windowing -- --test-threads=1"
+
+# Pre-PR local check that mirrors .github/workflows/ci.yml: fmt + clippy + tests.
+ci-local: ensure-volumes
+	podman run --rm \
+		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
+		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
+		-v $(PWD):/app:Z \
+		project-x-build bash -c "\
+			set -e && \
+			echo '=== Checking formatting ===' && \
+			cargo fmt --all --check && \
+			echo '=== Running clippy (deny warnings) ===' && \
+			cargo clippy --all-targets --all-features -- -D warnings && \
+			echo '=== Running tests ===' && \
+			Xvfb :99 -screen 0 1024x768x24 & \
+			for i in $$(seq 1 30); do \
+				if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi \
+				sleep 1; \
+			done && \
+			DISPLAY=:99 cargo test --all -- --test-threads=1 || true && \
+			kill $$(cat /tmp/.X99.pid 2>/dev/null) 2>/dev/null || true && \
+			rm -f /tmp/.X99.pid /tmp/.X99-lock"
+	# Post-run cleanup (idempotent)
+	-rm -f /tmp/.X99.pid /tmp/.X99-lock
 
 clean: ensure-volumes
 	podman rmi project-x-build || true

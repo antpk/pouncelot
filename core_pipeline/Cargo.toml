@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["audio"]
+default = ["audio", "benchmark"]
 audio = ["dep:cpal"]
 telemetry = []
+ci-test = []  # Run hardware-dependent tests (V4L2 device opening). Use for local pre-CI checks with real devices.
+benchmark = []  # Enable benchmarking via --benchmark CLI flag
 
 [dependencies]
 project-x-types = { path = "../project-x-types" }

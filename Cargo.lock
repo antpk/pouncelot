@@ -405,6 +405,7 @@ dependencies = [
  "core_pipeline",
  "crossbeam",
  "device_manager",
+ "dirs",
  "env_logger",
  "log",
  "serde",

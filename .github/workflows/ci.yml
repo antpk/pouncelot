@@ -1,0 +1,59 @@
+name: CI — Test, Clippy, Fmt
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-lint:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      # TODO (AC-4): Enable branch protection on 'main' requiring the 'Test & Lint (test-and-lint)' check to block merges.
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config xvfb \
+            libavcodec-dev libavformat-dev libavutil-dev \
+            libswscale-dev libv4l-dev libwayland-dev libx11-dev \
+            libgtk-4-dev libsoup-3.0-dev
+
+      - name: Set up Rust toolchain
+        uses: actions/setup-rust@v4
+        with:
+          cache: true
+          rust-version: stable
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run tests (headless via Xvfb)
+        run: |
+          # Start Xvfb and wait for display to be ready
+          Xvfb :99 -screen 0 1024x768x24 &
+          for i in $(seq 1 30); do
+            if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          # Verify Xvfb started successfully
+          if ! xdpyinfo -display :99 >/dev/null 2>&1; then
+            echo 'ERROR: Xvfb failed to start' >&2
+            exit 1
+          fi
+          DISPLAY=:99 cargo test --all --test-threads=1

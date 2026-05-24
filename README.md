@@ -283,6 +283,33 @@ PROJECT_X_MOCK=1 podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bi
 | `PROJECT_X_CONFIG` | Path to custom config file | `PROJECT_X_CONFIG=./my-config.yaml` |
 | `PROJECT_X_MOCK` | Enable mock capture (no hardware) | `PROJECT_X_MOCK=1` |
 
+### Benchmark Mode
+
+Run a latency benchmark to measure pipeline throughput. The benchmark runs in either mock mode (`PROJECT_X_MOCK=1`) or real hardware mode, collecting end-to-end latency samples and reporting P50/P95/P99 percentiles.
+
+```bash
+# Mock capture (headless — no hardware needed)
+PROJECT_X_MOCK=1 podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x -- --benchmark
+
+# With custom FPS and duration
+PROJECT_X_MOCK=1 podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x -- --benchmark --fps 60 --duration 5.0
+
+# Real hardware capture (requires /dev/video0 mounted)
+podman run --rm -v $(PWD):/app:Z -v /dev/v4l:/dev/v4l:Z project-x-build cargo run --bin project-x -- --benchmark
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--benchmark` | — | Run benchmark mode (exits after results) |
+| `--fps <N>` | `30` | Target frame rate for frame budget |
+| `--duration <s>` | `5.0` | Total benchmark duration in seconds |
+
+**Output:**
+- **stdout:** Human-readable table with percentile statistics
+- **stderr:** Machine-parseable JSON for CI automation (contains `min_ms`, `max_ms`, `mean_ms`, `p50_ms`, `p95_ms`, `p99_ms`, `target_met`)
+
+**Exit codes:** `0` = target met (p99 ≤ 15ms), `1` = target not met or benchmark failed.
+
 ### Keyboard Controls
 
 | Key | Action |
@@ -330,6 +357,7 @@ make test-windowing
 | Feature | Description |
 |---|---|
 | `telemetry` | Enable telemetry in `core_pipeline` and `cli_interface` |
+| `benchmark` (default) | Enable the `--benchmark` CLI flag for latency measurement |
 
 ```bash
 # Build with telemetry enabled

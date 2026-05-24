@@ -44,7 +44,7 @@ use core_pipeline::{
     VideoCapture,
 };
 #[cfg(feature = "telemetry")]
-use core_pipeline::telemetry::LatencyLogger;
+use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
@@ -210,6 +210,7 @@ fn use_mock_capture() -> bool {
 /// Create a VideoCapture from the config or mock.
 /// Create a VideoCapture for a specific device index (feed).
 /// This is the primary function used by both initial capture and feed switching.
+#[allow(unused_mut)]
 fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
@@ -534,6 +535,62 @@ fn main() {
         std::process::exit(0);
     }
 
+    // Early CLI flag check: --benchmark (before any config loading)
+    if args.iter().any(|a| a == "--benchmark") {
+        info!("Running pipeline latency benchmark (--benchmark flag detected)");
+
+        #[cfg(feature = "benchmark")]
+        {
+            let use_mock = use_mock_capture();
+            let target_fps: u32 = args
+                .iter()
+                .position(|a| a == "--fps")
+                .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
+                .unwrap_or(30);
+            let duration: f64 = args
+                .iter()
+                .position(|a| a == "--duration")
+                .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
+                .unwrap_or(5.0);
+            if target_fps == 0 {
+                eprintln!("Error: --fps must be positive");
+                std::process::exit(1);
+            }
+            if duration <= 0.0 {
+                eprintln!("Error: --duration must be positive");
+                std::process::exit(1);
+            }
+
+            match core_pipeline::benchmark::run_real_benchmark(duration, target_fps, use_mock) {
+                Ok(result) => {
+                    // Human-readable table to stdout
+                    result.print_table();
+                    // JSON for CI automation to stderr
+                    result.print_json();
+
+                    if !core_pipeline::validate_target(&result.stats) {
+                        std::process::exit(1);
+                    }
+
+                    // Benchmark succeeded — exit before normal application startup
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    error!("Benchmark failed: {}", e);
+                    eprintln!("Benchmark error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        #[cfg(not(feature = "benchmark"))]
+        {
+            warn!("Benchmarking not enabled. Build with --features benchmark to run benchmarks.");
+            eprintln!("Error: benchmark feature required for benchmarking.");
+            eprintln!("Rebuild with: cargo build --features benchmark");
+        }
+    }
+
     // Register V4L2 device support — required before opening any V4L2 devices
     core_pipeline::init_ffmpeg();
     info!("V4L2 device support registered");
@@ -832,26 +889,101 @@ fn main() {
     // Wire feed switch sender to WindowManager so it can notify the capture thread
     wm.set_feed_switch_tx(feed_switch_tx);
 
-    // Telemetry: create shared logger and set up PipelineEnd recording callback (FR14)
+    // Telemetry: create shared logger (FR14)
     #[cfg(feature = "telemetry")]
     let telemetry_logger: Arc<Mutex<LatencyLogger>> = Arc::new(Mutex::new(LatencyLogger::new()));
 
     #[cfg(feature = "telemetry")]
     {
-        // Set up PipelineEnd recorder callback for WindowManager (runs before present)
+        // Set up PipelineEnd recorder callback for WindowManager (runs before present).
+        // Uses frame_id-aware recording for cross-thread correlation.
         let logger_clone = telemetry_logger.clone();
         wm.set_telemetry_recorder(Some(Box::new(
-            move |stage: windowing::telemetry::Stage, timestamp: std::time::Instant| {
+            move |stage: windowing::telemetry::Stage,
+                  _frame_id: u64,
+                  timestamp: std::time::Instant| {
                 match stage {
                     windowing::telemetry::Stage::PipelineEnd => {
-                        let mut logger = logger_clone.lock().unwrap();
-                        use core_pipeline::telemetry::Stage as CaptureStage;
-                        logger.record(CaptureStage::PipelineEnd, timestamp);
+                        // Graceful degradation on poisoned lock — don't crash the pipeline
+                        let mut logger = logger_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        logger.record_with_frame_id(TelemetryStage::PipelineEnd, _frame_id, timestamp);
                     }
                     _ => {}
                 }
             },
         )));
+    }
+
+    // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
+    // Runs every ~10 seconds with CAS-based dedup to avoid double-flush.
+    // Also calls compact() after each flush to prevent unbounded HashMap growth.
+    #[cfg(feature = "telemetry")]
+    {
+        use std::sync::{atomic::AtomicU64, Arc};
+        let logger_clone = telemetry_logger.clone();
+
+        // CAS counter — initialized with current time to avoid first-run spam.
+        let last_report = Arc::new(AtomicU64::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        ));
+
+        std::thread::Builder::new()
+            .name("telemetry-reporter".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+                let mut next_flush = std::time::Instant::now() + Duration::from_secs(10);
+
+                loop {
+                    // Sleep until next scheduled flush time
+                    let sleep_duration = next_flush.saturating_duration_since(std::time::Instant::now());
+                    if !sleep_duration.is_zero() {
+                        std::thread::sleep(sleep_duration);
+                    }
+
+                    // CAS-based dedup: only one thread gets to flush per 10s window.
+                    // Initialized with current time avoids first-run spam. Clock jumps
+                    // handled because we init last_report with the actual time at startup.
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    if last_report.compare_exchange_weak(
+                        now_ms.saturating_sub(10_000),
+                        now_ms,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ).is_ok() {
+                        // Acquire the logger and flush to both stdout and file
+                        if let Ok(mut logger) = logger_clone.lock() {
+                            // Stdout flush (parseable format for benchmarking)
+                            logger.report_to_stdout();
+
+                            // File flush (JSONL for post-hoc analysis)
+                            let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
+                                Some(p) => p.into_os_string().into_string().unwrap_or_else(
+                                    |_| String::from("~/.config/project-x/telemetry.jsonl"),
+                                ),
+                                None => String::from("~/.config/project-x/telemetry.jsonl"),
+                            };
+                            if let Err(e) = logger.flush_to_file(&path) {
+                                eprintln!("telemetry: file flush failed: {}", e);
+                            }
+
+                            // Compact to prevent unbounded HashMap growth
+                            logger.compact();
+                        }
+                    }
+
+                    // Schedule next flush (drift-corrected)
+                    next_flush += Duration::from_secs(10);
+                }
+            })
+            .expect("Failed to spawn telemetry reporter thread");
     }
 
     // Spawn capture thread — it will send frames through frame_tx

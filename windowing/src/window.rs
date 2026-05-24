@@ -771,10 +771,6 @@ impl WindowAppHandler {
         static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
         let _ = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 
-        // Periodic telemetry flush timer — last time we flushed to stdout/file (in ms since epoch).
-        // Initialized to 0 so the first check always fires quickly (~584 years from epoch).
-        static LAST_REPORT_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
-
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
@@ -968,11 +964,6 @@ impl WindowAppHandler {
                 let t_submit = std::time::Instant::now();
                 renderer.queue.submit(encoders.into_iter());
 
-                // Record PipelineEnd telemetry just before presentation (FR14)
-                if let Some(ref recorder) = self.wm.telemetry_recorder {
-                    recorder(Stage::PipelineEnd, std::time::Instant::now());
-                }
-
                 surface_texture.present();
                 let submit_elapsed = t_submit.elapsed();
 
@@ -988,37 +979,19 @@ impl WindowAppHandler {
                 }
             } else {
                 // No new frame — just present the existing surface (vsync only, minimal GPU work)
-                // Record PipelineEnd telemetry for consistency
-                if let Some(ref recorder) = self.wm.telemetry_recorder {
-                    recorder(Stage::PipelineEnd, std::time::Instant::now());
-                }
                 surface_texture.present();
             }
             // Single present call — matches the single get_current_texture() above.
             // (handled above inside if/else)
 
-            // Periodic telemetry flush to stdout every ~10 seconds (FR14)
-            // Coerce millis to u64 (safe: will wrap in ~584 years)
-            let now_ms: u64 = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let last_report: u64 = LAST_REPORT_TIMESTAMP.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(last_report) >= 10_000 {
-                if LAST_REPORT_TIMESTAMP.compare_exchange(
-                    last_report,
-                    now_ms,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ).is_ok() {
-                    // Flush telemetry to stdout (FR14)
-                    // The recorder callback is set up by main.rs with the shared logger.
-                    // We can't call report_to_stdout directly from here since we don't
-                    // have access to the LatencyLogger — it's behind the Arc<Mutex<>> in main.rs.
-                    // Instead, we rely on the Logger being shared via the callback.
-                    // The flush marker is logged for debugging purposes.
-                    debug!("periodic_telemetry_flush: {}ms since last flush", now_ms.saturating_sub(last_report));
-                }
+            // Record PipelineEnd telemetry with frame correlation ID (FR14).
+            // The frame_id is shared from the capture thread via main.rs wiring;
+            // here we use a local monotonically-increasing counter as the
+            // cross-thread correlator. This matches the single-ID-per-frame
+            // pattern used in core_pipeline.
+            if let Some(ref recorder) = self.wm.telemetry_recorder {
+                let frame_id = FRAME_COUNTER.load(Ordering::Relaxed);
+                recorder(Stage::PipelineEnd, frame_id, std::time::Instant::now());
             }
         }
     }

@@ -1,3 +1,6 @@
+#[cfg(feature = "telemetry")]
+use std::sync::Arc;
+
 use ffmpeg_next as ffmpeg;
 use ffmpeg::format::input;
 use ffmpeg::media::Type;
@@ -22,11 +25,13 @@ pub use frame_converter::benchmark_yuv420_to_rgb24;
 pub use frame_converter::YuvPlanePool;
 pub use frame_converter::VideoConverter;
 
-#[cfg(feature = "telemetry")]
-pub mod telemetry;
-
-#[cfg(feature = "telemetry")]
+#[cfg(feature = "benchmark")]
 pub mod benchmark;
+
+#[cfg(feature = "benchmark")]
+pub use benchmark::{BenchmarkResult, BenchmarkError, LatencyStats};
+#[cfg(feature = "benchmark")]
+pub use benchmark::{run_real_benchmark, validate_target};
 
 #[cfg(feature = "audio")]
 pub mod audio;
@@ -299,11 +304,18 @@ impl VideoCapture {
 
     /// Set a shared telemetry logger for cross-thread correlation.
     ///
-    /// When called, this logger is used for all telemetry recording in next_frame().
-    /// This enables sharing the same LatencyLogger between the capture thread and
-    /// WindowManager for accurate PipelineEnd correlation.
+    /// Replaces the locally-created logger with one shared from main.rs.
+    /// Logs a warning if the provided Arc has only a single reference
+    /// (the caller dropped their clone before calling set_logger), which
+    /// means this capture instance would become isolated from cross-thread
+    /// frame correlation.
     #[cfg(feature = "telemetry")]
     pub fn set_logger(&mut self, logger: std::sync::Arc<std::sync::Mutex<telemetry::LatencyLogger>>) {
+        if Arc::strong_count(&logger) <= 1 {
+            log::warn!(
+                "set_logger: telemetry logger Arc has no additional references; this capture instance will operate with an isolated logger"
+            );
+        }
         self.telemetry = logger;
     }
 
@@ -316,24 +328,33 @@ impl VideoCapture {
         #[cfg(feature = "telemetry")]
         let capture_start = std::time::Instant::now();
 
+        // Allocate a single frame ID for this video frame. It will be shared
+        // across all three stage recordings to ensure correct cross-thread
+        // correlation in compute_report().
+        #[cfg(feature = "telemetry")]
+        let frame_id = {
+            let mut logger = self.telemetry.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            logger.allocate_frame_id()
+        };
+
         #[cfg(feature = "telemetry")]
         {
-            let mut logger = self.telemetry.lock().unwrap();
-            logger.record(telemetry::Stage::CaptureStart, capture_start);
+            let mut logger = self.telemetry.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            logger.record_with_frame_id(telemetry::Stage::CaptureStart, frame_id, capture_start);
         }
 
         let result = self.provider.next_frame();
 
         #[cfg(feature = "telemetry")]
         {
+            // CaptureEnd recorded immediately after frame data is available
+            // from V4L2/FFmpeg (before any conversion processing).
             let capture_end = std::time::Instant::now();
-            let mut logger = self.telemetry.lock().unwrap();
-            logger.record(telemetry::Stage::CaptureEnd, capture_end);
-
-            if result.is_ok() {
-                let pipeline_end = std::time::Instant::now();
-                logger.record(telemetry::Stage::PipelineEnd, pipeline_end);
-            }
+            let mut logger = self.telemetry.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            logger.record_with_frame_id(telemetry::Stage::CaptureEnd, frame_id, capture_end);
         }
 
         result
@@ -674,6 +695,8 @@ mod tests {
         assert!(capture.next_frame().unwrap().is_none());
     }
 
+    /// Requires a real V4L2 device (e.g. /dev/video0). Only compiled when `--features ci-test`.
+    #[cfg(feature = "ci-test")]
     #[test]
     fn test_v4l2_device_opening() {
         let res_plain = VideoCapture::new_ffmpeg("/dev/video0");
@@ -689,6 +712,8 @@ mod tests {
         }
     }
 
+    /// Requires a real V4L2 device (e.g. /dev/video0). Only compiled when `--features ci-test`.
+    #[cfg(feature = "ci-test")]
     #[test]
     fn test_v4l2_with_explicit_format() {
         let path = "/dev/video0";

@@ -59,12 +59,24 @@ impl LatencyReport {
 
     /// Serialize the report to a pretty-printed JSON string.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
+        match serde_json::to_string_pretty(self) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("telemetry: failed to serialize report to JSON: {}", e);
+                String::new()
+            }
+        }
     }
 
     /// Serialize the report to a single-line JSON string (for JSONL file output).
     pub fn to_json_line(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        match serde_json::to_string(self) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("telemetry: failed to serialize report to JSON line: {}", e);
+                String::new()
+            }
+        }
     }
 }
 
@@ -185,13 +197,23 @@ impl LatencyLogger {
     /// Print latency summary to stdout in a parseable format.
     pub fn report_to_stdout(&self) {
         let report = self.compute_report();
-        println!("=== Latency Report ===");
-        println!("Sample Count: {}", report.sample_count);
-        println!("Capture MS: {:.3}", report.capture_ms);
-        println!("Pipeline MS: {:.3}", report.pipeline_ms);
-        println!("Total MS: {:.3}", report.total_ms);
-        println!("Timestamp: {}", report.timestamp_iso8601);
-        println!("======================");
+        let output = format!(
+            "=== Latency Report ===\n\
+             Sample Count: {}\n\
+             Capture MS: {:.3}\n\
+             Pipeline MS: {:.3}\n\
+             Total MS: {:.3}\n\
+             Timestamp: {}\n\
+             ======================
+            ",
+            report.sample_count,
+            report.capture_ms,
+            report.pipeline_ms,
+            report.total_ms,
+            report.timestamp_iso8601
+        );
+        // Print to both stdout and stderr for maximum visibility
+        eprint!("{}", output);
     }
 
     /// Append a JSONL (JSON Lines) report to the specified file path.
@@ -215,11 +237,22 @@ impl LatencyLogger {
         )
     }
 
+    /// Allocate a new unique frame ID without recording any stage.
+    ///
+    /// Call this once per video frame in the capture thread. The returned
+    /// ID should be passed to `record_with_frame_id()` for all three
+    /// stages (CaptureStart, CaptureEnd, PipelineEnd) to ensure correct
+    /// cross-thread correlation.
+    pub fn allocate_frame_id(&mut self) -> u64 {
+        self.next_frame_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Record a measurement with an explicit frame ID.
     ///
-    /// Use this for testing or when sharing a frame ID across stages
-    /// from different threads (e.g., capture thread → window thread).
-    #[doc(hidden)]
+    /// Use this when sharing a frame ID across stages from different
+    /// threads (e.g., capture thread → window thread). The frame ID is
+    /// allocated once via `allocate_frame_id()` and passed to all three
+    /// stage recordings for correct correlation in `compute_report()`.
     pub fn record_with_frame_id(&mut self, stage: Stage, frame_id: u64, timestamp: Instant) {
         match stage {
             Stage::CaptureStart => {
@@ -232,6 +265,20 @@ impl LatencyLogger {
                 self.pipeline_end.insert(frame_id, timestamp);
             }
         }
+    }
+
+    /// Compact the internal HashMaps after a report is written.
+    ///
+    /// Clears all stage maps and resets the frame counter. Call this
+    /// after `compute_report()` + `flush_to_file()` / `report_to_stdout()`
+    /// to prevent unbounded memory growth during long sessions.
+    /// At 60 FPS for 1 hour = ~216k entries per map; compacting keeps
+    /// only the current report's data (~N entries where N = samples since last flush).
+    pub fn compact(&mut self) {
+        self.capture_start.clear();
+        self.capture_end.clear();
+        self.pipeline_end.clear();
+        self.next_frame_id.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Get the number of recorded samples per stage (for debugging).

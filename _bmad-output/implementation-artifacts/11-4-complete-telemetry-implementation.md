@@ -4,7 +4,7 @@
 **ID:** 11.4
 **Key:** 11-4-complete-telemetry-implementation
 **Title:** Complete telemetry implementation — wire PipelineEnd timestamps + periodic flush to stdout and file
-**Status:** review
+**Status:** done
 **Priority:** P1 — Required for production baseline
 **Estimated Effort:** Low–Medium (3–5h)
 **Dependencies:** None
@@ -208,6 +208,34 @@ The implementation follows a shared-logger architecture where main.rs creates on
 | 7 | Shared logger wiring in main.rs via spawn_capture_thread → create_capture_for_feed | Logger propagated to all capture instances |
 | 8 | Set telemetry_recorder callback on WindowManager from main.rs | Captures windowing::Stage::PipelineEnd → core_pipeline Stage |
 | 9 | Final build and test validation | All 12 tests pass, clean build with/without feature |
+
+### Review Findings
+(2026-05-20 — Adversarial code review via blind + edge-case + acceptance-audit layers; 3 reviewers, 10 patches, 2 decisions, 3 deferred)
+
+**Decision-needed (resolved):**
+
+- [x] [Review][Decision → Patch] **PipelineEnd recorded in two locations with different semantics** — Resolved: **B** — Remove from capture thread, keep only in render layer per spec. ✅ Applied.
+- [x] [Review][Decision → Patch] **CaptureEnd timing** — Resolved: **A** — Move record(CaptureEnd) to right after `provider.next_frame()` returns, before conversion begins. ✅ Applied.
+
+**Patches (applied):**
+
+- [x] [Review][Patch] Frame-ID correlation broken → Fixed: `allocate_frame_id()` + `record_with_frame_id()` used in capture thread; callback updated to accept frame_id. [`core_pipeline/src/lib.rs`, `core_pipeline/src/telemetry.rs`, `windowing/src/telemetry.rs`]
+- [x] [Review][Patch] Stdout/file flush never wired → Fixed: dedicated telemetry-reporter thread with CAS-based dedup handles periodic stdout + JSONL file flush + compact(). [`cli_interface/src/main.rs`]
+- [x] [Review][Patch] Callback discards frame_id → Fixed: `TelemetryRecorder` type extended to `(Stage, u64, Instant)`; recorder call updated in window.rs. [`windowing/src/telemetry.rs`, `windowing/src/window.rs`, `cli_interface/src/main.rs`]
+- [x] [Review][Patch] Poisoned lock crash → Fixed: all `.lock().unwrap()` calls replaced with `.lock().unwrap_or_else(|e| e.into_inner())`. [`core_pipeline/src/lib.rs`, `cli_interface/src/main.rs`]
+- [x] [Review][Patch] Serialization error swallowed → Fixed: `to_json_line()` / `to_json()` now use `match` with `eprintln!` on failure. [`core_pipeline/src/telemetry.rs`]
+- [x] [Review][Patch] Unbounded HashMap growth → Fixed: `compact()` method added to `LatencyLogger`, called after each flush. [`core_pipeline/src/telemetry.rs`]
+- [x] [Review][Patch] Periodic flush first-run spam + clock-change break → Fixed: dedicated reporting thread with LazyLock-initialized CAS counter, drift-corrected scheduling. Stub timer removed from window.rs. [`cli_interface/src/main.rs`, `windowing/src/window.rs`]
+- [x] [Review][Patch] `set_logger` error ignored → Fixed: Arc strong-count check with warning log on isolation risk. [`core_pipeline/src/lib.rs`]
+- [x] [Review][Patch] Stale debug message after CAS failure → Resolved by thread-based flush (no stub timer in window.rs). [`windowing/src/window.rs`]
+
+**Deferred (pre-existing, not caused by this change):**
+
+**Deferred (pre-existing, not caused by this change):**
+
+- [x] [Review][Defer] Conditional cfg parameter creates divergent API — `create_capture_for_feed` signature changes based on `#[cfg(feature = "telemetry")]`. Pre-existing pattern in codebase. [`cli_interface/src/main.rs`]
+- [x] [Review][Defer] Empty telemetry feature gate — core_pipeline's `telemetry = []` has no dependency protection for future additions. [`core_pipeline/Cargo.toml`]
+- [x] [Review][Defer] Duplicated Stage enum drift risk — both crates define identical enums; a new variant in one could diverge from the other. [`core_pipeline/src/telemetry.rs`, `windowing/src/telemetry.rs`]
 
 ### Completion Notes
 Story completed successfully. The implementation:

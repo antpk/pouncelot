@@ -231,7 +231,10 @@ mod ioctl {
     pub const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc018560a; // _IOWR('V', 10, struct v4l2_frmsizeenum)
     pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = 0xc018560b; // _IOWR('V', 11, struct v4l2_frmivalenum)
 
-    // EXT_CTRLS ioctls — used by UVC devices like Elgato HD60 X
+    /// Standard user-class controls (brightness, contrast, saturation, hue).
+    /// Equals V4L2_CID_BASE - 1 in <linux/videodev2.h>.
+    pub const V4L2_CTRL_CLASS_USER: u32 = 0x00980000;
+    /// UVC-specific extensions (bitrate, power line frequency, etc.)
     pub const V4L2_CTRL_CLASS_UVC: u32 = 0x00990000;
     pub const VIDIOC_G_EXT_CTRLS: u64 = 0xc01c562f; // _IOWR('V', 47, 32)
     pub const VIDIOC_S_EXT_CTRLS: u64 = 0xc01c5631; // _IOWR('V', 49, 32)
@@ -251,6 +254,8 @@ mod ioctl {
         pub size: u32,
         pub __reserved: [u8; 36],
         pub value: i32,
+        pub error: i32,   // Kernel reports per-control errors (ENOTTY, EINVAL, etc.)
+        pub value64: u64, // 64-bit value for large controls
     }
 
     /// v4l2_ext_controls — 32 bytes on x86_64
@@ -282,13 +287,33 @@ use ioctl::*;
 // (Elgato HD60 X requires VIDIOC_G/S_EXT_CTRLS, not G/S_CTRL)
 // ================================================================
 
+/// Determine the correct V4L2 ctrl_class for a given control ID.
+///
+/// Extracts the upper 16 bits of the control ID and compares against known
+/// class ranges. Returns `V4L2_CTRL_CLASS_UVC` for unknown IDs since these
+/// devices are UVC capture cards — vendor extensions live in the UVC namespace.
+pub fn ctrl_class_for_id(control_id: u32) -> u32 {
+    // User class: upper 16 bits == 0x0098 → 0x00980000–0x0098FFFF
+    if (control_id >> 16) == (V4L2_CTRL_CLASS_USER >> 16) {
+        V4L2_CTRL_CLASS_USER
+    }
+    // UVC class: 0x00990000 to 0x0099ffff
+    else if (control_id >> 16) == (V4L2_CTRL_CLASS_UVC >> 16) {
+        V4L2_CTRL_CLASS_UVC
+    }
+    // Default to UVC class for these capture devices
+    else {
+        V4L2_CTRL_CLASS_UVC
+    }
+}
+
 /// Get current value of a single V4L2 control using EXT_CTRLS.
 pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
     ext_ctrl.id = control_id;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
-    ext_ctrls.ctrl_class = V4L2_CTRL_CLASS_UVC;  // Elgato uses UVC class, not user class
+    ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
     ext_ctrls.controls = &mut ext_ctrl;
 
@@ -298,6 +323,22 @@ pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     {
         let err = std::io::Error::last_os_error();
         return Err(format!("VIDIOC_G_EXT_CTRLS 0x{:08X}: {}", control_id, err));
+    }
+
+    // Check the individual control error field — a successful ioctl doesn't guarantee
+    // the kernel wrote back a valid value (it may have silently ignored this control).
+    if ext_ctrl.error != 0 {
+        return Err(format!(
+            "VIDIOC_G_EXT_CTRLS 0x{:08X}: kernel reported error {} ({})",
+            control_id,
+            ext_ctrl.error,
+            match ext_ctrl.error {
+                1 => "Invalid argument",
+                2 => "Access denied (admin only)",
+                3 => "Out of range",
+                _ => "Unknown kernel error",
+            }
+        ));
     }
 
     Ok(ext_ctrl.value)
@@ -310,7 +351,7 @@ pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, St
     ext_ctrl.value = value;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
-    ext_ctrls.ctrl_class = V4L2_CTRL_CLASS_UVC;  // Elgato uses UVC class, not user class
+    ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
     ext_ctrls.controls = &mut ext_ctrl;
 
@@ -349,7 +390,7 @@ pub fn apply_controls(
     device_path: &str,
     controls: &V4l2Controls,
 ) -> Result<(), String> {
-    eprintln!("V4L2 controls: brightness={:?} contrast={:?} saturation={:?} hue={:?}",
+    debug!("Applying V4L2 controls: brightness={:?} contrast={:?} saturation={:?} hue={:?}",
         controls.brightness, controls.contrast, controls.saturation, controls.hue);
     let mut any_set = false;
     if controls.brightness.is_some() || controls.contrast.is_some()
@@ -375,7 +416,7 @@ pub fn apply_controls(
             match set_ext_control(fd, *id, val) {
                 Ok(_) => {
                     info!("V4L2 {} set via EXT_CTRLS: {}", name, val);
-                    eprintln!("V4L2 {} set via EXT_CTRLS: {}", name, val);
+
                     continue;
                 }
                 Err(e) => {
@@ -386,8 +427,7 @@ pub fn apply_controls(
             // Fallback: use v4l2-ctl subprocess (works for Elgato HD60 X)
             match set_control_via_v4l2_ctl(device_path, name, val) {
                 Ok(()) => {
-                    info!("V4L2 {} set via v4l2-ctl: {}", name, val);
-                    eprintln!("V4L2 {} set via v4l2-ctl: {} -> {}", name, "default", val);
+                    info!("V4L2 {} set via v4l2-ctl: {} -> {}", name, "default", val);
                 }
                 Err(e) => {
                     warn!("Failed to set V4L2 '{}': {}", name, e);
@@ -3093,4 +3133,87 @@ mod tests {
         assert_eq!(result.pixelformat, V4L2_PIX_FMT_YUYV);
         assert_ne!(result.pixelformat, V4L2_PIX_FMT_MJPEG);
     }
+
+    // ---- Task 11.7: ctrl_class_for_id tests ----
+
+    #[test]
+    fn test_ctrl_class_for_user_brightness() {
+        // V4L2_CID_BRIGHTNESS = 0x00980900 — user class
+        assert_eq!(ctrl_class_for_id(V4L2_CID_BRIGHTNESS), V4L2_CTRL_CLASS_USER);
+    }
+
+    #[test]
+    fn test_ctrl_class_for_user_contrast() {
+        // V4L2_CID_CONTRAST = 0x00980901 — user class
+        assert_eq!(ctrl_class_for_id(V4L2_CID_CONTRAST), V4L2_CTRL_CLASS_USER);
+    }
+
+    #[test]
+    fn test_ctrl_class_for_user_saturation() {
+        // V4L2_CID_SATURATION = 0x00980902 — user class
+        assert_eq!(ctrl_class_for_id(V4L2_CID_SATURATION), V4L2_CTRL_CLASS_USER);
+    }
+
+    #[test]
+    fn test_ctrl_class_for_user_hue() {
+        // V4L2_CID_HUE = 0x00980903 — user class
+        assert_eq!(ctrl_class_for_id(V4L2_CID_HUE), V4L2_CTRL_CLASS_USER);
+    }
+
+    #[test]
+    fn test_ctrl_class_for_any_user_range() {
+        // Any control ID with upper 16 bits == 0x0098 (USER class)
+        assert_eq!(ctrl_class_for_id(0x00980A00), V4L2_CTRL_CLASS_USER);
+        assert_eq!(ctrl_class_for_id(0x0098FFFF), V4L2_CTRL_CLASS_USER);
+    }
+
+    #[test]
+    fn test_ctrl_class_for_uvc_power_line() {
+        // UVC class controls (0x00990xxx) → UVC class
+        // V4L2_CID_UVC_POWER_LINE_FREQUENCY = 0x00990001
+        assert_eq!(ctrl_class_for_id(0x00990001), V4L2_CTRL_CLASS_UVC);
+    }
+
+    #[test]
+    fn test_ctrl_class_for_any_uvc_range() {
+        // Any control ID with top 16 bits == 0x00990000 → UVC class
+        assert_eq!(ctrl_class_for_id(0x00990A00), V4L2_CTRL_CLASS_UVC);
+        assert_eq!(ctrl_class_for_id(0x0099FFFF), V4L2_CTRL_CLASS_UVC);
+    }
+
+    #[test]
+    fn test_ctrl_class_unknown_defaults_to_uvc() {
+        // Unknown control IDs (vendor-specific, other classes) default to UVC
+        // since these devices are UVC capture cards and vendor extensions live in UVC namespace.
+        assert_eq!(ctrl_class_for_id(0xDEAD0000), V4L2_CTRL_CLASS_UVC);
+        assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
+    }
+
+    #[test]
+    fn test_ctrl_class_vendor_default_to_uvc() {
+        // Vendor-specific control IDs (e.g., 0x009AXXXX, FM_RX 0x0097XXXX) default to UVC.
+        assert_eq!(ctrl_class_for_id(0x009A1234), V4L2_CTRL_CLASS_UVC);
+        assert_eq!(ctrl_class_for_id(0x00970001), V4L2_CTRL_CLASS_UVC);
+    }
+
+    #[test]
+    fn test_ctrl_class_boundary_exact_user_base() {
+        // The literal V4L2_CTRL_CLASS_USER value itself should return USER class
+        assert_eq!(ctrl_class_for_id(V4L2_CTRL_CLASS_USER), V4L2_CTRL_CLASS_USER);
+        // Sub-user-range ID (FM_RX is 0x97, just below USER)
+        assert_eq!(ctrl_class_for_id(0x0097FFFF), V4L2_CTRL_CLASS_UVC);
+    }
+
+    #[test]
+    fn test_ctrl_class_boundary_exact_uvc_base() {
+        // The literal V4L2_CTRL_CLASS_UVC value itself should return UVC class
+        assert_eq!(ctrl_class_for_id(V4L2_CTRL_CLASS_UVC), V4L2_CTRL_CLASS_UVC);
+    }
+
+    #[test]
+    fn test_ctrl_class_zero_id() {
+        // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
+        assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
+    }
+
 }

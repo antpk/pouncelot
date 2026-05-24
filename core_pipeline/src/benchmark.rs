@@ -1,25 +1,37 @@
-/// Benchmarking harness for latency measurement.
+/// Benchmarking harness for real end-to-end pipeline latency measurement.
 ///
-/// This module provides a benchmark harness that runs the capture loop
-/// for a configurable duration and reports latency statistics.
+/// This module measures actual frame capture → conversion → processing latency,
+/// either via the real V4L2/FFmpeg capture pipeline or synthetic frames from
+/// `MockCaptureSource` (for headless testing with `PROJECT_X_MOCK=1`).
 
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
+
+pub use crate::mock_capture::{MockCaptureError, MockCaptureSource};
+
+// Re-export for backward compatibility.
+pub use crate::frame_converter::VideoConverter;
 
 /// Latency statistics with percentile reporting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatencyStats {
     /// Minimum latency in milliseconds.
+    #[serde(rename = "min_ms")]
     pub min: f64,
     /// Maximum latency in milliseconds.
+    #[serde(rename = "max_ms")]
     pub max: f64,
     /// Mean latency in milliseconds.
+    #[serde(rename = "mean_ms")]
     pub mean: f64,
     /// Median (p50) latency in milliseconds.
+    #[serde(rename = "p50_ms")]
     pub p50: f64,
     /// p95 latency in milliseconds.
+    #[serde(rename = "p95_ms")]
     pub p95: f64,
     /// p99 latency in milliseconds.
+    #[serde(rename = "p99_ms")]
     pub p99: f64,
     /// Number of samples.
     pub sample_count: usize,
@@ -39,44 +51,263 @@ impl Default for LatencyStats {
     }
 }
 
-/// Run a benchmark for the specified duration and target FPS.
-///
-/// This function simulates running the capture loop for N seconds at the target FPS,
-/// collecting latency samples and computing statistics.
-///
-/// # Arguments
-/// * `duration_secs` — Duration of the benchmark in seconds.
-/// * `fps` — Target frames per second.
-///
-/// # Returns
-/// `LatencyStats` with computed latency statistics.
-pub fn run_benchmark(duration_secs: u64, fps: u32) -> LatencyStats {
-    let _target_interval = std::time::Duration::from_secs(1) / fps as u32;
-    let total_samples = duration_secs * (fps as u64);
-
-    let mut latencies: Vec<f64> = Vec::with_capacity(total_samples as usize);
-
-    // Simulate capture loop with realistic latency characteristics
-    // In a real implementation, this would hook into the actual capture pipeline
-    for _ in 0..total_samples {
-        let start = Instant::now();
-
-        // Simulate frame capture latency (0.5-5ms for V4L2/FFmpeg)
-        let capture_delay = std::time::Duration::from_micros(500 + (start.elapsed().as_micros() % 4500) as u64);
-        std::thread::sleep(capture_delay);
-
-        // Simulate pipeline processing latency (1-10ms)
-        let pipeline_delay = std::time::Duration::from_micros(1000 + (start.elapsed().as_micros() % 9000) as u64);
-        std::thread::sleep(pipeline_delay);
-
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0; // Convert to ms
-        latencies.push(elapsed);
-    }
-
-    compute_stats(&latencies)
+/// Result of a benchmark run, including both summary stats and mode metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkResult {
+    /// Latency statistics.
+    pub stats: LatencyStats,
+    /// Whether mock capture was used.
+    pub mode: String,
+    /// Target frames per second.
+    pub fps: u32,
+    /// Total benchmark duration in seconds.
+    pub duration_secs: f64,
+    /// Whether the ≤15ms p99 target was met (derived field for CI automation).
+    pub target_met: bool,
 }
 
-/// Compute latency statistics from a list of latency values.
+impl BenchmarkResult {
+    /// Convert to human-readable table output for stdout.
+    pub fn print_table(&self) {
+        println!("\n=== Pipeline Latency Benchmark ===");
+        println!(
+            "Duration: {:.1}s | Target FPS: {} | Mode: {}",
+            self.duration_secs, self.fps, self.mode
+        );
+        let frame_budget = if self.fps > 0 { 1000.0 / self.fps as f64 } else { f64::INFINITY };
+        println!("Frame budget: {:.2}ms", frame_budget);
+        println!();
+        println!(
+            "{:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "Metric (ms)", "Min", "Max", "Mean", "P50", "P95", "P99"
+        );
+        println!(
+            "{:<12} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2}",
+            "",
+            self.stats.min, self.stats.max, self.stats.mean, self.stats.p50, self.stats.p95, self.stats.p99
+        );
+        println!("Samples: {}", self.stats.sample_count);
+        let target_met = validate_target(&self.stats);
+        println!("Target (≤15ms p99): {}", if target_met { "✅ PASS" } else { "❌ FAIL" });
+        println!("=================================");
+    }
+
+    /// Output benchmark results as machine-parseable JSON to stderr.
+    pub fn print_json(&self) {
+        match serde_json::to_string_pretty(self) {
+            Ok(json) => eprintln!("{}", json),
+            Err(e) => log::error!("Benchmark serialization failed: {}", e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real pipeline measurement
+// ---------------------------------------------------------------------------
+
+/// Run a real end-to-end benchmark by feeding frames through the capture pipeline.
+///
+/// Uses actual frame capture → conversion → processing latency measurements.
+/// When `use_mock` is true, synthetic frames from `MockCaptureSource` replace
+/// V4L2 capture for headless testing.
+///
+/// # Arguments
+/// * `duration_secs` — Total benchmark duration in seconds.
+/// * `fps` — Target frame rate (used to compute frame budget).
+/// * `use_mock` — If true, use synthetic frames instead of hardware capture.
+///
+/// # Returns
+/// `BenchmarkResult` with latency stats and mode metadata, or an error if
+/// real hardware capture fails.
+pub fn run_real_benchmark(duration_secs: f64, fps: u32, use_mock: bool) -> Result<BenchmarkResult, BenchmarkError> {
+    if duration_secs <= 0.0 || fps == 0 {
+        return Err(BenchmarkError::Capture(
+            "duration and fps must both be positive".to_string(),
+        ));
+    }
+
+    let total_frames = (duration_secs * fps as f64).max(1.0) as usize;
+
+    let mut latencies: Vec<f64> = Vec::with_capacity(total_frames);
+    let mut converter = VideoConverter::new();
+
+    if use_mock {
+        run_mock_benchmark(total_frames, fps, &mut converter, &mut latencies)?;
+    } else {
+        // Real hardware path — try to open the first available capture device.
+        // If no device is available, fall back to mock mode with a warning.
+        match try_open_real_capture() {
+            Some(mut capture) => {
+                run_hardware_benchmark(total_frames, &mut capture, &mut latencies)?;
+            }
+            None => {
+                log::warn!(
+                    "No real capture device found — falling back to mock mode. \
+                     Set PROJECT_X_MOCK=1 explicitly to suppress this warning."
+                );
+                run_mock_benchmark(total_frames, fps, &mut converter, &mut latencies)?;
+            }
+        }
+    }
+
+    let elapsed = duration_secs.max(0.0);
+    let stats = compute_stats(&latencies);
+    let target_met = validate_target(&stats);
+    Ok(BenchmarkResult {
+        stats,
+        mode: if use_mock {
+            "mock".to_string()
+        } else if latencies.len() < total_frames * 2 / 3 {
+            "hardware (partial)".to_string()
+        } else {
+            "hardware".to_string()
+        },
+        fps,
+        duration_secs: elapsed,
+        target_met,
+    })
+}
+
+/// Open a real capture device for benchmarking.
+/// Tries V4L2 devices under /dev/v4l/by-id/ first (sorted by name),
+/// then falls back to /dev/video0 via FFmpeg.
+fn try_open_real_capture() -> Option<crate::VideoCapture> {
+    // Collect and sort V4L2 device paths for deterministic discovery
+    let mut v4l_devices: Vec<std::path::PathBuf> = Vec::new();
+    let v4l_path = std::path::Path::new("/dev/v4l/by-id");
+    if v4l_path.exists() {
+        if let Ok(entries) = std::fs::read_dir(v4l_path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    v4l_devices.push(path);
+                }
+            }
+        }
+    }
+
+    // Try sorted V4L2 devices first (prefer deterministic ordering)
+    v4l_devices.sort();
+    for path in &v4l_devices {
+        log::info!("Benchmark trying V4L2 device: {}", path.display());
+        if let Some(path_str) = path.to_str() {
+            match crate::VideoCapture::new_v4l2(path_str) {
+                Ok(capture) => {
+                    log::info!("Benchmark: V4L2 capture opened successfully");
+                    return Some(capture);
+                }
+                Err(e) => {
+                    log::debug!("V4L2 device {} failed: {}", path.display(), e);
+                }
+            }
+        }
+    }
+
+    // Fall back to /dev/video0 via FFmpeg
+    if std::path::Path::new("/dev/video0").exists() {
+        log::info!("Benchmark trying FFmpeg on /dev/video0");
+        match crate::VideoCapture::new_ffmpeg("/dev/video0") {
+            Ok(capture) => {
+                log::info!("Benchmark: FFmpeg capture opened successfully");
+                return Some(capture);
+            }
+            Err(e) => {
+                log::debug!("FFmpeg /dev/video0 failed: {}", e);
+            }
+        }
+    }
+
+    None
+}
+
+/// Run benchmark using mock synthetic frames.
+fn run_mock_benchmark(
+    total_frames: usize,
+    fps: u32,
+    converter: &mut VideoConverter,
+    latencies: &mut Vec<f64>,
+) -> Result<(), BenchmarkError> {
+    // Use a reasonable default resolution for mock frames (1080p)
+    let mut source = MockCaptureSource::new(fps, 1920, 1080);
+
+    // Calculate frame interval from the target fps
+    let target_interval = std::time::Duration::from_secs_f64(1.0 / fps as f64);
+
+    for frame_id in 0..total_frames {
+        let capture_start = Instant::now();
+
+        // Step 1: Generate synthetic YUV420P frame (measures generation overhead)
+        let frame_data = source.next_frame().map_err(BenchmarkError::MockCapture)?;
+        let width = source.width();
+        let height = source.height();
+        let capture_end = Instant::now();
+
+        // Step 2: Convert YUV420P → RGBA8 (measures actual conversion latency)
+        let convert_start = Instant::now();
+        let rgba_opt = converter.convert_yuv420_to_rgba8(&frame_data, width, height);
+        if rgba_opt.is_some() {
+            let convert_end = Instant::now();
+
+            // Record end-to-end latency for this frame
+            let e2e_latency = capture_end.duration_since(capture_start).as_secs_f64() * 1000.0
+                + convert_end.duration_since(convert_start).as_secs_f64() * 1000.0;
+            latencies.push(e2e_latency);
+
+            // Frame-ID alignment tracking (for debugging index-correlation bugs)
+            let captured_id = source.frame_count() - 1;
+            assert_eq!(captured_id as usize, frame_id, "Frame-ID mismatch at index {}", frame_id);
+        } else {
+            log::warn!("Frame {} mock conversion returned None", frame_id);
+            latencies.push(capture_end.duration_since(capture_start).as_secs_f64() * 1000.0);
+        }
+
+        // Respect frame budget — sleep only if we're ahead of schedule.
+        // Use checked_sub to guard against floating-point edge cases.
+        let elapsed = capture_end.duration_since(capture_start);
+        if let Some(sleep_dur) = target_interval.checked_sub(elapsed) {
+            std::thread::sleep(sleep_dur);
+        }
+    }
+
+    Ok(())
+}
+
+/// Run benchmark using real hardware capture.
+/// Measures end-to-end capture pipeline latency (V4L2/FFmpeg capture + plane extraction).
+/// Conversion latency is measured separately via `benchmark_yuv420_to_rgb24()`.
+fn run_hardware_benchmark(
+    total_frames: usize,
+    capture: &mut crate::VideoCapture,
+    latencies: &mut Vec<f64>,
+) -> Result<(), BenchmarkError> {
+    for _ in 0..total_frames {
+        let capture_start = Instant::now();
+
+        // Capture + split planes — measures the full capture pipeline I/O latency.
+        match crate::capture_and_split_planes(capture) {
+            Ok(Some(_)) => {
+                let capture_end = Instant::now();
+                let e2e_latency = capture_end.duration_since(capture_start).as_secs_f64() * 1000.0;
+                latencies.push(e2e_latency);
+            }
+            Ok(None) => {
+                log::warn!("Real capture returned EOF during benchmark at frame {}", latencies.len());
+                break;
+            }
+            Err(e) => {
+                return Err(BenchmarkError::Capture(format!(
+                    "Frame capture failed at frame {}: {}",
+                    latencies.len(),
+                    e
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Compute latency statistics from a list of latency values in milliseconds.
 fn compute_stats(latencies: &[f64]) -> LatencyStats {
     if latencies.is_empty() {
         return LatencyStats::default();
@@ -104,7 +335,7 @@ fn compute_stats(latencies: &[f64]) -> LatencyStats {
     }
 }
 
-/// Compute a percentile value from a sorted list.
+/// Compute a percentile value from a sorted list using linear interpolation.
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -115,12 +346,12 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[index]
 }
 
-/// Validate against the <= 15ms target using p99 latency.
+/// Validate against the <= 15ms p99 target.
 pub fn validate_target(stats: &LatencyStats) -> bool {
     stats.p99 <= 15.0
 }
 
-/// Report benchmark results to stdout.
+/// Legacy report function for backward compatibility.
 pub fn report_stats(stats: &LatencyStats) {
     println!("=== Benchmark Results ===");
     println!("Samples: {}", stats.sample_count);
@@ -130,8 +361,21 @@ pub fn report_stats(stats: &LatencyStats) {
     println!("P50 MS: {:.3}", stats.p50);
     println!("P95 MS: {:.3}", stats.p95);
     println!("P99 MS: {:.3}", stats.p99);
-    println!("Target (<=15ms): {}", if validate_target(stats) { "PASS" } else { "FAIL" });
+    println!("Target (≤15ms): {}", if validate_target(stats) { "PASS" } else { "FAIL" });
     println!("========================");
+}
+
+/// Legacy compatibility wrapper — now delegates to run_real_benchmark in mock mode.
+pub fn run_benchmark(duration_secs: u64, fps: u32) -> LatencyStats {
+    // Deprecated: uses mock mode to measure real conversion latency without hardware.
+    let result = run_real_benchmark(duration_secs as f64, fps, true);
+    match result {
+        Ok(r) => r.stats,
+        Err(e) => {
+            log::error!("Benchmark failed: {}", e);
+            LatencyStats::default()
+        }
+    }
 }
 
 /// Benchmark MJPEG decode throughput at various resolutions.
@@ -156,6 +400,37 @@ pub fn benchmark_mjpeg_decode() {
     println!("If decode exceeds frame budget, consider:");
     println!("  1. YUYV fallback (lower CPU but higher bandwidth)");
     println!("  2. VA-API hardware acceleration for MJPEG decode");
+}
+
+// ---------------------------------------------------------------------------
+// Error types
+// ---------------------------------------------------------------------------
+
+/// Errors that can occur during benchmark execution.
+#[derive(Debug)]
+pub enum BenchmarkError {
+    /// Mock capture source error.
+    MockCapture(MockCaptureError),
+    /// Real hardware capture error.
+    Capture(String),
+}
+
+impl std::fmt::Display for BenchmarkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BenchmarkError::MockCapture(e) => write!(f, "Mock capture error: {}", e),
+            BenchmarkError::Capture(msg) => write!(f, "Capture error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for BenchmarkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BenchmarkError::MockCapture(e) => Some(e),
+            BenchmarkError::Capture(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -263,7 +538,53 @@ mod tests {
         assert_eq!(stats.sample_count, 100);
         assert_eq!(stats.min, 10.0);
         assert_eq!(stats.max, 100.0);
-        // p99 should be 100.0 since it's the max value
         assert_eq!(stats.p99, 100.0);
+    }
+
+    #[test]
+    fn test_mock_capture_source_generates_frames() {
+        let mut source = MockCaptureSource::new(30, 64, 32);
+        for _ in 0..5 {
+            let frame = source.next_frame().unwrap();
+            assert!(!frame.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_benchmark_result_serialization() {
+        let stats = LatencyStats {
+            min: 4.2,
+            max: 23.1,
+            mean: 8.7,
+            p50: 7.9,
+            p95: 12.4,
+            p99: 14.8,
+            sample_count: 150,
+        };
+        let result = BenchmarkResult {
+            stats: stats.clone(),
+            mode: "mock".to_string(),
+            fps: 30,
+            duration_secs: 5.0,
+            target_met: true, // p99=14.8 <= 15.0
+        };
+
+        let json = serde_json::to_string(&result).expect("Should serialize");
+        assert!(json.contains("\"min_ms\":4.2"), "Expected min_ms field, got: {json}");
+        assert!(json.contains("\"mode\":\"mock\""));
+
+        // Round-trip
+        let deserialized: BenchmarkResult = serde_json::from_str(&json).expect("Should deserialize");
+        assert_eq!(deserialized.stats.sample_count, stats.sample_count);
+        assert_eq!(deserialized.fps, 30);
+    }
+
+    #[test]
+    fn test_benchmark_error_display() {
+        let err = BenchmarkError::MockCapture(MockCaptureError::InvalidDimensions("w=0".to_string()));
+        assert!(format!("{}", err).contains("Mock capture error"));
+
+        let err2 = BenchmarkError::Capture("device busy".to_string());
+        assert!(format!("{}", err2).contains("Capture error"));
     }
 }

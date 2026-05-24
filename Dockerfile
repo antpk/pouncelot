@@ -26,7 +26,14 @@ RUN apt-get update && apt-get install -y \
     xvfb \
     clang \
     libclang-dev \
+    libgtk-4-dev \
+    libsoup-3.0-dev \
+    libv4l-dev \
+    libx11-dev \
     && rm -rf /var/lib/apt/lists/*
+
+# Install clippy and rustfmt for CI linting and formatting checks
+RUN rustup component add clippy rustfmt
 
 WORKDIR /app
 

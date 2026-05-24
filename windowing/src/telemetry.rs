@@ -17,5 +17,9 @@ pub enum Stage {
 }
 
 /// Callback signature for recording telemetry measurements from WindowManager.
-/// Called just before surface_texture.present() to record PipelineEnd timestamps.
-pub type TelemetryRecorder = Box<dyn Fn(Stage, Instant) + Send>;
+///
+/// The `frame_id` parameter is a monotonically increasing identifier allocated
+/// once per video frame in the capture thread. Passing it through to all three
+/// stage recordings (CaptureStart, CaptureEnd, PipelineEnd) ensures correct
+/// cross-thread correlation in `compute_report()`.
+pub type TelemetryRecorder = Box<dyn Fn(Stage, u64, Instant) + Send>;
