@@ -967,7 +967,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     let content = std::fs::read_to_string(&resolved)
         .map_err(|e| ConfigError::IoError(e.to_string()))?;
 
-    let config: AppConfig = serde_yaml::from_str(&content)
+    let config: AppConfig = serde_yaml_ng::from_str(&content)
         .map_err(|e| ConfigError::ParseError(e.to_string()))?;
 
     // Validate pipeline config bounds
@@ -1038,7 +1038,7 @@ pub fn load_state(path: &str) -> Option<usize> {
     }
 
     let content = std::fs::read_to_string(&resolved).ok()?;
-    let state: State = serde_yaml::from_str(&content).ok()?;
+    let state: State = serde_yaml_ng::from_str(&content).ok()?;
     state.active_feed
 }
 
@@ -1068,7 +1068,7 @@ pub fn save_state(path: &str, active_feed: usize) -> Result<(), ConfigError> {
         active_feed: Some(active_feed),
     };
 
-    let yaml = serde_yaml::to_string(&state)
+    let yaml = serde_yaml_ng::to_string(&state)
         .map_err(|e| ConfigError::ParseError(e.to_string()))?;
 
     std::fs::write(&resolved, &yaml)
@@ -1175,8 +1175,8 @@ mod tests {
             reconnect_wait_ms: 250,
             auto_rebind: false,
         };
-        let yaml = serde_yaml::to_string(&config).unwrap();
-        let deserialized: MonitorConfig = serde_yaml::from_str(&yaml).unwrap();
+        let yaml = serde_yaml_ng::to_string(&config).unwrap();
+        let deserialized: MonitorConfig = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(deserialized.poll_interval_ms, 1000);
         assert_eq!(deserialized.reconnect_wait_ms, 250);
         assert!(!deserialized.auto_rebind);
@@ -1229,8 +1229,8 @@ mod tests {
             transparent: true,
             resizable: true,
         };
-        let yaml = serde_yaml::to_string(&config).unwrap();
-        let deserialized: WindowConfig = serde_yaml::from_str(&yaml).unwrap();
+        let yaml = serde_yaml_ng::to_string(&config).unwrap();
+        let deserialized: WindowConfig = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(deserialized.title, "Test");
         assert_eq!(deserialized.width, 3840);
         assert_eq!(deserialized.height, 2160);
@@ -1284,7 +1284,7 @@ pulse_confirmation:
   duration_ms: 500
   color: cyan
 "#;
-        let config: InputConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: InputConfig = serde_yaml_ng::from_str(yaml).unwrap();
         assert!(config.numeric_keys.enabled);
         assert_eq!(config.cycling.next_key, "Right");
         assert_eq!(config.cycling.prev_key, "Left");
@@ -1309,7 +1309,7 @@ pulse_confirmation:
         struct TestConfig {
             edges: Vec<Edge>,
         }
-        let config: TestConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: TestConfig = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(config.edges.len(), 4);
         assert!(config.edges.contains(&Edge::Top));
         assert!(config.edges.contains(&Edge::Bottom));
@@ -1371,7 +1371,7 @@ monitor:
   reconnect_wait_ms: 500
   auto_rebind: true
 "#;
-        let config: AppConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
 
         assert_eq!(config.devices.len(), 2);
         assert_eq!(config.devices[0].name, "Main Capture Card");
@@ -1387,7 +1387,7 @@ monitor:
 pipeline:
   fps: 30
 "#;
-        let config: AppConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(config.pipeline.fps, 30);
         assert_eq!(config.pipeline.buffer_count, 4); // default
         assert_eq!(config.pipeline.latency_target_ms, 15); // default
@@ -1512,7 +1512,7 @@ windwow:
   width: 1920
 "#;
         // "windwow" is a typo of "window" — should be rejected
-        let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<AppConfig, _> = serde_yaml_ng::from_str(yaml);
         assert!(result.is_err(), "Expected parse error for unknown field 'windwow'");
     }
 
@@ -1523,7 +1523,7 @@ devices: []
 window:
   width: 1920
 "#;
-        let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<AppConfig, _> = serde_yaml_ng::from_str(yaml);
         assert!(result.is_ok(), "Expected valid config to parse successfully");
         let config = result.unwrap();
         assert_eq!(config.window.width, 1920);
@@ -1538,7 +1538,7 @@ window:
   titl: "Test"
 "#;
         // "titl" is a typo of "title" — should be rejected
-        let result: Result<AppConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<AppConfig, _> = serde_yaml_ng::from_str(yaml);
         assert!(result.is_err(), "Expected parse error for unknown field 'titl'");
     }
 
@@ -1554,16 +1554,16 @@ window:
     #[test]
     fn state_serde_roundtrip() {
         let state = State { active_feed: Some(3) };
-        let yaml = serde_yaml::to_string(&state).unwrap();
+        let yaml = serde_yaml_ng::to_string(&state).unwrap();
         assert!(yaml.contains("active_feed: 3"));
-        let deserialized: State = serde_yaml::from_str(&yaml).unwrap();
+        let deserialized: State = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(deserialized.active_feed, Some(3));
     }
 
     #[test]
     fn state_serde_serializes_none_as_absent() {
         let state = State { active_feed: None };
-        let yaml = serde_yaml::to_string(&state).unwrap();
+        let yaml = serde_yaml_ng::to_string(&state).unwrap();
         // skip_serializing_if should omit the field entirely
         assert!(!yaml.contains("active_feed"));
     }
@@ -1677,9 +1677,9 @@ mod story_9_1_tests {
     #[test]
     fn test_capture_format_serde_roundtrip() {
         let fmt = CaptureFormat::NV12;
-        let yaml = serde_yaml::to_string(&fmt).unwrap();
+        let yaml = serde_yaml_ng::to_string(&fmt).unwrap();
         assert_eq!(yaml.trim(), "nv12");
-        let deserialized: CaptureFormat = serde_yaml::from_str(&yaml).unwrap();
+        let deserialized: CaptureFormat = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(deserialized, CaptureFormat::NV12);
     }
 
@@ -1687,28 +1687,28 @@ mod story_9_1_tests {
     fn test_capture_format_aliases() {
         // yuy2 -> YUYV
         let yaml_yuyv = "yuyv";
-        let result: CaptureFormat = serde_yaml::from_str(yaml_yuyv).unwrap();
+        let result: CaptureFormat = serde_yaml_ng::from_str(yaml_yuyv).unwrap();
         assert_eq!(result, CaptureFormat::YUYV);
 
         // yuy2 alias
         let yaml_yuy2 = "yuy2";
-        let result: CaptureFormat = serde_yaml::from_str(yaml_yuy2).unwrap();
+        let result: CaptureFormat = serde_yaml_ng::from_str(yaml_yuy2).unwrap();
         assert_eq!(result, CaptureFormat::YUYV);
 
         // mjpeg -> MJPG
         let yaml_mjpeg = "mjpeg";
-        let result: CaptureFormat = serde_yaml::from_str(yaml_mjpeg).unwrap();
+        let result: CaptureFormat = serde_yaml_ng::from_str(yaml_mjpeg).unwrap();
         assert_eq!(result, CaptureFormat::MJPG);
 
         // mjpg alias
         let yaml_mjpg = "mjpg";
-        let result: CaptureFormat = serde_yaml::from_str(yaml_mjpg).unwrap();
+        let result: CaptureFormat = serde_yaml_ng::from_str(yaml_mjpg).unwrap();
         assert_eq!(result, CaptureFormat::MJPG);
     }
 
     #[test]
     fn test_capture_format_unknown_error() {
-        let result: Result<CaptureFormat, _> = serde_yaml::from_str("h264");
+        let result: Result<CaptureFormat, _> = serde_yaml_ng::from_str("h264");
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("Unknown capture format"));
@@ -1761,7 +1761,7 @@ mod story_9_1_tests {
     #[test]
     fn test_target_resolution_serializes_back() {
         let res = TargetResolution { width: 1920, height: 1080 };
-        let yaml = serde_yaml::to_string(&res).unwrap();
+        let yaml = serde_yaml_ng::to_string(&res).unwrap();
         assert_eq!(yaml.trim(), "1920x1080");
     }
 
@@ -1852,7 +1852,7 @@ by_id: "/dev/v4l/by-id/test"
 target_resolution: "2560x1440"
 target_fps: 30
 "#;
-        let device: ConfigDevice = serde_yaml::from_str(yaml).unwrap();
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(device.name, "Test Device");
         assert_eq!(
             device.target_resolution,
@@ -1880,7 +1880,7 @@ target_fps: 30
             target_resolution: None, // at default
             target_fps: None,        // at default
         };
-        let yaml = serde_yaml::to_string(&device).unwrap();
+        let yaml = serde_yaml_ng::to_string(&device).unwrap();
         // Optional fields at default should be omitted
         assert!(!yaml.contains("preferred_format"));
         assert!(!yaml.contains("target_resolution"));
@@ -1897,7 +1897,7 @@ preferred_format: nv12
 target_resolution: "2560x1440"
 target_fps: 60
 "#;
-        let device: ConfigDevice = serde_yaml::from_str(yaml).unwrap();
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(device.name, "Elgato HD60 X");
         assert_eq!(device.preferred_format, Some(CaptureFormat::NV12));
         assert_eq!(
@@ -1920,7 +1920,7 @@ by_id: "/dev/v4l/by-id/usb-Legacy_video-index0"
 video_node: "/dev/video1"
 yuv_color_range: full
 "#;
-        let device: ConfigDevice = serde_yaml::from_str(yaml).unwrap();
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(device.name, "Legacy Device");
         assert_eq!(device.video_node, Some("/dev/video1".to_string()));
         // New fields should be None (using defaults)
@@ -1945,17 +1945,17 @@ yuv_color_range: full
     fn test_capture_format_all_values() {
         // NV12
         let nv12_yaml = "nv12";
-        let nv12: CaptureFormat = serde_yaml::from_str(nv12_yaml).unwrap();
+        let nv12: CaptureFormat = serde_yaml_ng::from_str(nv12_yaml).unwrap();
         assert_eq!(nv12, CaptureFormat::NV12);
 
         // YUYV
         let yuyv_yaml = "yuyv";
-        let yuyv: CaptureFormat = serde_yaml::from_str(yuyv_yaml).unwrap();
+        let yuyv: CaptureFormat = serde_yaml_ng::from_str(yuyv_yaml).unwrap();
         assert_eq!(yuyv, CaptureFormat::YUYV);
 
         // MJPG
         let mjpeg_yaml = "mjpeg";
-        let mjpeg: CaptureFormat = serde_yaml::from_str(mjpeg_yaml).unwrap();
+        let mjpeg: CaptureFormat = serde_yaml_ng::from_str(mjpeg_yaml).unwrap();
         assert_eq!(mjpeg, CaptureFormat::MJPG);
     }
 }

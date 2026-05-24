@@ -143,9 +143,9 @@ mod tests {
             latency_target_ms: 5,
         };
 
-        let yaml = serde_yaml::to_string(&config).expect("serialize PipelineConfig");
+        let yaml = serde_yaml_ng::to_string(&config).expect("serialize PipelineConfig");
         let deserialized: PipelineConfig =
-            serde_yaml::from_str(&yaml).expect("deserialize PipelineConfig");
+            serde_yaml_ng::from_str(&yaml).expect("deserialize PipelineConfig");
 
         assert_eq!(deserialized.fps, config.fps);
         assert_eq!(deserialized.buffer_count, config.buffer_count);
@@ -161,7 +161,7 @@ latency_target_ms: 20
 "#;
 
         let config: PipelineConfig =
-            serde_yaml::from_str(yaml).expect("parse PipelineConfig from yaml");
+            serde_yaml_ng::from_str(yaml).expect("parse PipelineConfig from yaml");
 
         assert_eq!(config.fps, 30);
         assert_eq!(config.buffer_count, 8);
@@ -175,7 +175,7 @@ fps: 24
 "#;
 
         let config: PipelineConfig =
-            serde_yaml::from_str(yaml).expect("parse PipelineConfig with partial yaml");
+            serde_yaml_ng::from_str(yaml).expect("parse PipelineConfig with partial yaml");
 
         assert_eq!(config.fps, 24);
         assert_eq!(config.buffer_count, 4); // default

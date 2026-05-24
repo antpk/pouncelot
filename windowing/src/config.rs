@@ -320,9 +320,9 @@ mod tests {
             resizable: true,
         };
 
-        let yaml = serde_yaml::to_string(&config).expect("serialize WindowConfig");
+        let yaml = serde_yaml_ng::to_string(&config).expect("serialize WindowConfig");
         let deserialized: WindowConfig =
-            serde_yaml::from_str(&yaml).expect("deserialize WindowConfig");
+            serde_yaml_ng::from_str(&yaml).expect("deserialize WindowConfig");
 
         assert_eq!(deserialized.title, config.title);
         assert_eq!(deserialized.width, config.width);
@@ -436,9 +436,9 @@ mod tests {
     #[test]
     fn input_config_serde_roundtrip() {
         let config = InputConfig::default();
-        let yaml = serde_yaml::to_string(&config).expect("serialize InputConfig");
+        let yaml = serde_yaml_ng::to_string(&config).expect("serialize InputConfig");
         let deserialized: InputConfig =
-            serde_yaml::from_str(&yaml).expect("deserialize InputConfig");
+            serde_yaml_ng::from_str(&yaml).expect("deserialize InputConfig");
 
         assert_eq!(
             deserialized.numeric_keys.enabled,
@@ -500,7 +500,7 @@ pulse_confirmation:
   color: cyan
 "#;
 
-        let config: InputConfig = serde_yaml::from_str(yaml).expect("parse InputConfig from yaml");
+        let config: InputConfig = serde_yaml_ng::from_str(yaml).expect("parse InputConfig from yaml");
 
         assert!(config.numeric_keys.enabled);
         assert_eq!(config.numeric_keys.mapping.len(), 10);

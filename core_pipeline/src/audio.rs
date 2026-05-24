@@ -1332,9 +1332,9 @@ mod tests {
             per_device: std::collections::HashMap::new(),
         };
 
-        let yaml = serde_yaml::to_string(&config).expect("serialize AudioConfig");
+        let yaml = serde_yaml_ng::to_string(&config).expect("serialize AudioConfig");
         let deserialized: AudioConfig =
-            serde_yaml::from_str(&yaml).expect("deserialize AudioConfig");
+            serde_yaml_ng::from_str(&yaml).expect("deserialize AudioConfig");
 
         assert!(!deserialized.enabled);
         assert_eq!(deserialized.sample_rate, 44_100);
@@ -1351,7 +1351,7 @@ sample_rate: 48000
 "#;
 
         let config: AudioConfig =
-            serde_yaml::from_str(yaml).expect("parse AudioConfig from partial yaml");
+            serde_yaml_ng::from_str(yaml).expect("parse AudioConfig from partial yaml");
 
         assert!(config.enabled);
         assert_eq!(config.sample_rate, 48_000);
@@ -1372,7 +1372,7 @@ per_device:
 "#;
 
         let config: AudioConfig =
-            serde_yaml::from_str(yaml).expect("parse AudioConfig with per-device overrides");
+            serde_yaml_ng::from_str(yaml).expect("parse AudioConfig with per-device overrides");
 
         assert!(config.enabled);
         assert_eq!(config.per_device.len(), 2);
@@ -1397,7 +1397,7 @@ per_device:
 audio_enabled: false
 "#;
         let config: DeviceAudioConfig =
-            serde_yaml::from_str(yaml).expect("parse DeviceAudioConfig");
+            serde_yaml_ng::from_str(yaml).expect("parse DeviceAudioConfig");
         assert!(!config.is_enabled());
     }
 

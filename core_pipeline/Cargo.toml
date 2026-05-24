@@ -11,13 +11,13 @@ telemetry = []
 [dependencies]
 project-x-types = { path = "../project-x-types" }
 ffmpeg-next = "8.1"
-ffmpeg-sys-next = { version = "8.1", features = ["avdevice", "swscale"] }
+ffmpeg-sys-next = { version = "8.1", features = ["avdevice"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-chrono = { version = "0.4.31", default-features = false, features = ["clock", "serde"] }
+chrono = { version = "0.4.44", default-features = false, features = ["clock"] }
 libc = "0.2"
 log = "0.4"
 cpal = { version = "0.17", optional = true }
 
 [dev-dependencies]
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"

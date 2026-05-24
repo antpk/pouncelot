@@ -8,20 +8,14 @@ description = "winit-based windowing layer for Project X — decorationless, pos
 winit = { version = "0.30", features = ["x11", "wayland"] }
 wgpu = "29"
 egui = "0.34"
-egui-winit = "0.34"
-ab_glyph = "0.2"
-image = { version = "0.25", features = ["png"] }
 bytemuck = { version = "1", features = ["derive"] }
-raw-window-handle = "0.6"
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 futures = "0.3"
-serde_json = "1.0"
-glib = "0.20"
+glib = "0.22"
 device_manager = { path = "../device_manager" }
 crossbeam = "0.8"
-libc = "0.2"
 
 [dev-dependencies]
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"
 tempfile = "3"

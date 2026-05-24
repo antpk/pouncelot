@@ -25,7 +25,7 @@ impl DeviceRegistry {
         let mut registry = Self::new();
 
         let content = fs::read_to_string(path)?;
-        let config: ConfigFile = serde_yaml::from_str(&content)?;
+        let config: ConfigFile = serde_yaml_ng::from_str(&content)?;
 
         for device in config.devices {
             registry.register_internal(device.name, device.by_id, device.video_node)?;
@@ -57,7 +57,7 @@ impl DeviceRegistry {
                 .collect(),
         };
 
-        let content = serde_yaml::to_string(&config)?;
+        let content = serde_yaml_ng::to_string(&config)?;
         fs::write(path, content)?;
 
         Ok(())

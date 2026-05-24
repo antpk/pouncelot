@@ -2,12 +2,12 @@ use std::time::Instant;
 
 use wgpu::{
     util::DeviceExt, AddressMode, Color,
-    CommandEncoderDescriptor, CompositeAlphaMode, Extent3d, Face, FilterMode, IndexFormat,
-    LoadOp, MultisampleState, Operations, Origin3d, PipelineCompilationOptions, PolygonMode,
+    CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Extent3d, Face,
+    FilterMode, IndexFormat, LoadOp, MultisampleState, Operations, Origin3d, PipelineCompilationOptions, PolygonMode,
     PrimitiveState, PrimitiveTopology, PresentMode, RenderPassColorAttachment,
     RenderPassDescriptor, RenderPipelineDescriptor, RequestAdapterOptions, ShaderSource,
-    StoreOp, SurfaceConfiguration, TextureFormat, TextureUsages, TextureViewDescriptor,
-    VertexBufferLayout, VertexFormat, VertexState,
+    StoreOp, SurfaceConfiguration, TextureFormat,
+    TextureUsages, TextureViewDescriptor, VertexBufferLayout, VertexFormat, VertexState,
 };
 use winit::{
     application::ApplicationHandler,
@@ -152,19 +152,28 @@ impl State {
         let window_ptr = Box::into_raw(Box::new(window));
         let window_ref = unsafe { &*window_ptr };
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY, ..Default::default()
-        });
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
         let surface = instance.create_surface(window_ref).unwrap();
         let adapter = instance.request_adapter(&RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface), ..Default::default()
         }).await.unwrap();
 
-        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("spike"), required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
-        }, None).await.unwrap();
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("spike"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+                    experimental_features: Default::default(),
+                    memory_hints: Default::default(),
+                    trace: wgpu::Trace::Off,
+                },
+            )
+            .await
+            .unwrap();
         let device = std::sync::Arc::new(device);
         let queue = std::sync::Arc::new(queue);
 
@@ -220,9 +229,9 @@ impl State {
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, view_formats: &[],
         });
         queue.write_texture(
-            wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &data,
-            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
             Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
         );
 
@@ -238,12 +247,13 @@ impl State {
             label: Some("shader"), source: ShaderSource::Wgsl(SHADER_WGSL.into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[],
+            label: Some("pl"), bind_group_layouts: &[Some(&bgl)],
+            immediate_size: Default::default(),
         });
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("pipeline"), layout: Some(&pl),
             vertex: VertexState {
-                module: &shader, entry_point: "vs_main",
+                module: &shader, entry_point: Some("vs_main"),
                 buffers: &[VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -255,7 +265,7 @@ impl State {
                 compilation_options: PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: "fs_main",
+                module: &shader, entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format, blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
@@ -267,7 +277,10 @@ impl State {
                 cull_mode: Some(Face::Back), polygon_mode: PolygonMode::Fill,
                 ..Default::default()
             },
-            depth_stencil: None, multisample: MultisampleState::default(), multiview: None,
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
         });
 
         self.window = Some(unsafe { *Box::from_raw(window_ptr) });
@@ -307,9 +320,9 @@ impl State {
             let px: [u8; 4] = [r, g, b, 255];
             let data: Vec<u8> = std::iter::repeat(px).take((WIDTH * HEIGHT) as usize).flatten().collect();
             queue.write_texture(
-                wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 &data,
-                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
                 Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
             );
             let view = tex.create_view(&TextureViewDescriptor::default());
@@ -324,9 +337,9 @@ impl State {
         }
         if let (Some(queue), Some(tex), Some(pattern)) = (&self.queue, &self.frame_tex, &self.cached_pattern) {
             queue.write_texture(
-                wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 pattern,
-                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
                 Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
             );
             let view = tex.create_view(&TextureViewDescriptor::default());
@@ -345,8 +358,8 @@ impl State {
         let ib = self.ib.as_ref().unwrap();
 
         let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(e) => { eprintln!("Surface error: {:?}", e); return t0.elapsed().as_secs_f64() * 1000.0; }
+            CurrentSurfaceTexture::Success(f) => f,
+            _ => return t0.elapsed().as_secs_f64() * 1000.0,
         };
         let view = frame.texture.create_view(&TextureViewDescriptor::default());
         let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("enc") });
@@ -356,9 +369,12 @@ impl State {
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &view, resolve_target: None,
                     ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
-                })],
-                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
-            });
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None, occlusion_query_set: None,
+                    multiview_mask: None,
+                });
             p.set_pipeline(pipeline);
             p.set_bind_group(0, bg, &[]);
             p.set_vertex_buffer(0, vb.slice(..));
@@ -381,8 +397,7 @@ impl ApplicationHandler for App {
                 .with_inner_size(winit::dpi::LogicalSize::new(WIDTH as f64, HEIGHT as f64))
         ).unwrap();
         let mut s = State::new();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(s.init(window));
+        futures::executor::block_on(s.init(window));
         self.state = Some(s);
     }
 
