@@ -10,6 +10,7 @@ pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
 pub mod overlay;
+pub mod telemetry;
 
 pub use config::{MonitorInfo, WindowConfig, InputConfig, Edge};
 pub use window::{WindowManager, IncomingFrame, WindowCommand};

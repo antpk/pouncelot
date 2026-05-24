@@ -85,8 +85,11 @@ pub struct VideoCapture {
     fps: u32,
     /// Target latency in milliseconds (for telemetry/monitoring).
     latency_target_ms: u32,
+    /// Shared telemetry logger — if Some(), used for all frame recording.
+    /// When None, a new logger is created locally. Main.rs can set this
+    /// to share one logger across capture and windowing threads.
     #[cfg(feature = "telemetry")]
-    telemetry: telemetry::LatencyLogger,
+    telemetry: std::sync::Arc<std::sync::Mutex<telemetry::LatencyLogger>>,
 }
 
 impl VideoCapture {
@@ -121,7 +124,7 @@ impl VideoCapture {
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -155,7 +158,7 @@ impl VideoCapture {
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -177,7 +180,7 @@ impl VideoCapture {
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -200,7 +203,7 @@ impl VideoCapture {
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -226,7 +229,7 @@ impl VideoCapture {
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         }
     }
 
@@ -240,7 +243,7 @@ impl VideoCapture {
             fps: 0,
             latency_target_ms: 0,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         }
     }
 
@@ -280,7 +283,7 @@ impl VideoCapture {
             fps: config.fps,
             latency_target_ms: config.latency_target_ms,
             #[cfg(feature = "telemetry")]
-            telemetry: telemetry::LatencyLogger::new(),
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -294,6 +297,16 @@ impl VideoCapture {
         self.fps
     }
 
+    /// Set a shared telemetry logger for cross-thread correlation.
+    ///
+    /// When called, this logger is used for all telemetry recording in next_frame().
+    /// This enables sharing the same LatencyLogger between the capture thread and
+    /// WindowManager for accurate PipelineEnd correlation.
+    #[cfg(feature = "telemetry")]
+    pub fn set_logger(&mut self, logger: std::sync::Arc<std::sync::Mutex<telemetry::LatencyLogger>>) {
+        self.telemetry = logger;
+    }
+
     /// Get the target latency in milliseconds configured for this capture.
     pub fn latency_target_ms(&self) -> u32 {
         self.latency_target_ms
@@ -304,18 +317,22 @@ impl VideoCapture {
         let capture_start = std::time::Instant::now();
 
         #[cfg(feature = "telemetry")]
-        self.telemetry.record(telemetry::Stage::CaptureStart, capture_start);
+        {
+            let mut logger = self.telemetry.lock().unwrap();
+            logger.record(telemetry::Stage::CaptureStart, capture_start);
+        }
 
         let result = self.provider.next_frame();
 
         #[cfg(feature = "telemetry")]
         {
             let capture_end = std::time::Instant::now();
-            self.telemetry.record(telemetry::Stage::CaptureEnd, capture_end);
+            let mut logger = self.telemetry.lock().unwrap();
+            logger.record(telemetry::Stage::CaptureEnd, capture_end);
 
             if result.is_ok() {
                 let pipeline_end = std::time::Instant::now();
-                self.telemetry.record(telemetry::Stage::PipelineEnd, pipeline_end);
+                logger.record(telemetry::Stage::PipelineEnd, pipeline_end);
             }
         }
 

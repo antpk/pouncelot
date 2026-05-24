@@ -1,44 +1,137 @@
-# Project Context
+---
+project_name: 'test2'
+user_name: 'Ant'
+date: '2026-05-20'
+sections_completed:
+  ['technology_stack', 'language_specific_rules', 'framework_specific_rules', 'testing_rules', 'code_quality_style_rules', 'development_workflow_rules', 'critical_dont_miss_rules']
+existing_patterns_found: 8
+status: complete
+rule_count: 30
+optimized_for_llm: true
+---
 
-## AI Agent Rules
+# Project Context for AI Agents
 
-### Python Environment Management
-- **Mandatory Virtual Environment**: All Python-based agent tools and scripts must execute within a dedicated virtual environment located at `_bmad_venv/`.
-- **No Global Installs**: Never install Python packages into the system Python. 
-- **Execution Pattern**: Always use the explicit path to the venv interpreter for installations and executions (e.g., `./_bmad_venv/bin/python -m pip install ...` or `./_bmad_venv/bin/python script.py`).
-- **Dependency Isolation**: The `_bmad_venv/` is strictly for BMad agent utilit1y tools and must not be used for the actual product development.
+_This file contains critical rules and patterns that AI agents must follow when implementing code in this project. Focus on unobvious details that agents might otherwise miss._
 
-### Documentation & Artifacts
-- **Output Location**: Project artifacts (PRDs, Architecture, Stories) are stored in `_bmad-output/`.
-- **Version Control**: All `.md` files within `_bmad-output/` should be tracked by Git to preserve the history of engineering decisions.
-- **Volatility**: Only volatile/generated files (like `.venv/`, `__pycache__`, or temporary logs) should be ignored.
+---
 
-### Autonomy vs. Consultation
-- **Autonomous Analysis**: Do not pause or request permission for routine investigative actions, such as reading files, searching the codebase, or performing technical research to gather context. Proceed with these tasks automatically.
-- **Significant Decisions**: Stop and seek user input when faced with significant architectural choices, major refactors, changes to project structure, or decisions that require human preference/judgment.
+## Technology Stack & Versions
 
-### Containerized Development & Testing
-- **Environment Constraint**: The local development environment has linker issues (e.g., `cannot find crtbeginS.o`, missing system headers, broken Homebrew rust sysroot). **Always use containerized builds and tests — never run `cargo` directly on the host.**
-- **Makefile Targets** (defined in the project-root `Makefile`):
-    - `make build` — Builds the Podman container image (`podman build -t project-x-build .`) from `Dockerfile`
-    - `make check` — Runs `cargo check --all` inside the container (fast compile validation)
-    - `make test` — Runs `cargo test --all` inside the container with Xvfb for headless GUI testing
-    - `make dev-test ARGS="..."` — Runs `cargo test` inside the container with host device mounts (`/dev/video0`) for hardware-access testing
-    - `make clean` — Removes container image and local target/
-- **Container Image** (Dockerfile):
-    - Base: `rust:1.95-slim-trixie`
-    - Installs: FFmpeg dev libs, pkg-config, OpenSSL, Wayland, X11/XCB, EGL/GLES2, libglib, xkbcommon, xvfb, clang/libclang
-    - No source copy — the Dockerfile mounts the project via `-v $(PWD):/app:Z` at runtime
-- **When to use which**:
-    - `make build` → after any source or `Cargo.toml` changes, before testing (also pulls/passes through cache)
-    - `make check` → fast compile validation before committing
-    - `make test` → for general test runs and CI
-    - `make dev-test ARGS="test_name"` → when tests need access to real hardware (e.g., V4L2 video devices)
-- **Podman vs Docker**: Project uses Podman (rootless). If Podman is not available, the Dockerfile works with Docker identically.
+### Language & Runtime
+- **Rust 2021 Edition** — workspace resolver `2`
+- No explicit `rust-toolchain.toml`; Rust version is pinned by the container base image (`rust:1.95-slim-trixie`)
 
-### Configuration File
-- **Location**: `~/.config/project-x/config.yaml`
-- **Sample**: `sample_config.yaml` (project root) — copy to config location and customize
-- **Format**: YAML with `serde` validation. All fields have defaults — only override what you need.
-- **Structure**: `devices`, `window`, `input`, `pipeline`, `monitor` sections
-- **Loading**: `device_manager::load_config()` or `device_manager::load_default_config()`
+### Workspace Members (Cargo workspace at project root)
+| Crate | Purpose |
+|---|---|
+| `project-x-types` | Shared type definitions, re-exports FFmpeg types |
+| `device_manager` | V4L2 device enumeration, config loading, hot-plug monitoring |
+| `core_pipeline` | Video capture → decode → convert → frame pipeline |
+| `windowing` | winit + wgpu + egui decorationless windowing layer |
+| `cli_interface` | Binary crate (`project-x`), application entry point, wiring of all crates |
+
+### Key Dependencies (with versions)
+- **FFmpeg** (`ffmpeg-next 8.1`, `ffmpeg-sys-next 8.1` with `avdevice`) — video capture/decode
+- **wgpu 29** — GPU rendering; winit 0.30 (X11 + Wayland features); egui 0.34 overlay
+- **serde 1.0 + serde_json 1.0 + serde_yaml_ng 0.10** — YAML + JSON serialization
+- **cpal 0.17** (optional `audio` feature) — audio capture/playback
+- **crossbeam 0.8** — lock-free channels for frame passing; chrono 0.4.44 — timestamps
+- **log 0.4 + env_logger 0.11** — structured logging; glib 0.22 — GLib/V4L2 introspection
+- **bytemuck 1**, **futures 0.3**, **dirs 6**
+
+### Release Profile (`[profile.release]`)
+`lto = true`, `codegen-units = 1`, `panic = "abort"` (no unwind, no backtraces on panic)
+
+---
+
+## Critical Implementation Rules
+
+### Language-Specific Rules (Rust)
+- **No root-level `src/`**: Each crate owns its own `src/lib.rs` (or `src/main.rs`). Always create files under the correct crate's `src/`.
+- **New crates require three edits**: Add to root `Cargo.toml` `[workspace] members`, create `{crate}/Cargo.toml`, create `{crate}/src/lib.rs`.
+- **No `rust-toolchain.toml`**: Version pinned by Docker image. Never install a different toolchain on host — use `podman run ... cargo +<toolchain>` inside container if needed.
+- **`panic = "abort"`**: Avoid panics in hot paths; use `Result` instead. Panics produce no backtrace at runtime.
+- **LTO single codegen**: Full builds are slow. Use `make check` for fast iteration, not full builds.
+
+### Framework-Specific Rules
+
+**FFmpeg Video Pipeline:**
+- Always use `ffmpeg-next` bindings — never call `ffmpeg` CLI from code.
+- `ffmpeg-sys-next` requires the `avdevice` feature for camera capture.
+- Frame format negotiation in `core_pipeline` — always check pixel format compatibility before converting.
+- Zero-copy buffer strategy: re-use pre-allocated buffers; never allocate per-frame outside the pool.
+
+**wgpu Rendering:**
+- wgpu 29 with explicit bind groups and render passes. Bind groups must be cached/pooled (see Story 8-6).
+- Single full-screen quad render — no scene graph, no multiple textures per frame.
+- Frame conversion (NV12/YUYV/MJPEG → RGB) via FFmpeg swscale; result uploaded to wgpu texture.
+
+**winit Windowing:**
+- Decorationless windows (`decorations(false)`). No title bar, no borders.
+- Cross-platform: both X11 and Wayland features enabled.
+- Event loop drives the frame pipeline — no separate render thread.
+
+**egui Overlay:**
+- egui 0.34 renders on top of wgpu swapchain in a separate pass after the frame quad.
+- Keep UI minimal and stateless — runs every frame (immediate mode).
+- Mouse edge detection is custom logic, not egui's built-in docking/panels.
+
+### Testing Rules
+- **Containerized only**: Never run `cargo test` on host. Always use `make test`.
+- **Single-threaded tests**: Always `--test-threads=1`. Parallelism is unsafe with shared windowing state.
+- **Headless GUI testing**: Tests creating windows require Xvfb (`DISPLAY=:99`). Initialize with `env_logger::init()`.
+- **Hardware access**: Use `make dev-test ARGS="test_name"` for real camera tests (`/dev/video0` mount). Never mock hardware.
+- **Crate-scoped tests**: `make test-windowing` for windowing-only tests (`cargo test -p windowing`).
+
+### Code Quality & Style Rules
+- **No custom rustfmt/clippy configs**: Use default Rust toolchain behavior unless explicitly requested.
+- **Flat module structure**: One file per module in `{crate}/src/*.rs`. No nested directories.
+- **Logging**: Use `log` crate in libraries. Initialize `env_logger::init()` at `main()`. Never use `println!`/`eprintln!` from library crates.
+- **No `.unwrap()` in production**: Use `?` operator or explicit `match`/`if let`.
+- **Feature-gate all optional deps**: Code using `cpal` must be behind `#[cfg(feature = "audio")]`. Same for telemetry.
+
+### Development Workflow Rules
+- **All tool interaction through Makefile targets**: Never run raw `cargo`, `rustc`, or `podman` commands directly on host.
+- **Cargo volumes persist**: `project-x-cargo-registry` and `project-x-cargo-git` survive container restarts. First run downloads deps; subsequent runs are fast.
+- **No CI pipeline yet**: Do not assume CI gates exist. The `scripts/ci-build-appimage.sh` is for AppImage builds only, not full CI.
+- **AppImage distribution**: `make appimage` → `{project-root}/project-x-*-x86_64.AppImage`. Use `make clean-appimage` separately from build cleanup.
+- **Spike crates are disposable**: `spike-wgpu/` is throwaway experimental code — do not depend on it from production crates.
+
+### Critical Don't-Miss Rules
+
+**Anti-Patterns to Avoid:**
+- Never run Rust tools directly on host — broken linker sysroot. Always use Makefile targets.
+- Never add dependencies to root `Cargo.toml` without creating a workspace member crate.
+- Never call `.unwrap()` on FFmpeg operations (device opening, format negotiation, frame decoding) — these must propagate errors with `?`.
+
+**Common Edge Cases:**
+- V4L2 device paths in `/dev/v4l/by-id/` may reorder between boots with hot-plugged USB devices. Always use `by_id` symlinks, not raw `/dev/videoN` nodes.
+- MJPEG decoding on MacroSilicon cameras needs a fallback — NV12 may not be available. Negotiate format capability first.
+- The `audio` feature is optional but enabled by default in `core_pipeline`. Disabling it requires gating all `cpal` imports behind `#[cfg(feature = "audio")]`.
+
+**Performance Gotchas:**
+- Frame pipeline runs synchronously on winit event loop — blocking operations (slow decoding, disk I/O) cause dropped frames and UI stutter. Keep hot path non-blocking.
+- LTO + single codegen-unit means full release builds are very slow. Use `make check` for iteration; only `--release` for final testing/release.
+
+**Configuration Gotchas:**
+- Config changes require application restart — no live reload. Document this for any new config options.
+- Missing config fields fall back to defaults silently. Agents must never assume a field exists without checking its default path.
+
+---
+
+## Usage Guidelines
+
+**For AI Agents:**
+- Read this file before implementing any code
+- Follow ALL rules exactly as documented
+- When in doubt, prefer the more restrictive option
+- Update this file if new patterns emerge during implementation
+
+**For Humans:**
+- Keep this file lean and focused on agent needs
+- Update when technology stack changes or new critical patterns emerge
+- Review quarterly for outdated rules
+- Remove rules that become obvious over time
+
+Last Updated: 2026-05-20

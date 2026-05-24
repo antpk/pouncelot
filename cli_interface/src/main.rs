@@ -43,6 +43,8 @@ use core_pipeline::{
     cli_discovery,
     VideoCapture,
 };
+#[cfg(feature = "telemetry")]
+use core_pipeline::telemetry::LatencyLogger;
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
@@ -208,11 +210,18 @@ fn use_mock_capture() -> bool {
 /// Create a VideoCapture from the config or mock.
 /// Create a VideoCapture for a specific device index (feed).
 /// This is the primary function used by both initial capture and feed switching.
-fn create_capture_for_feed(app_config: &device_manager::AppConfig, feed_index: usize) -> Result<VideoCapture, String> {
+fn create_capture_for_feed(
+    app_config: &device_manager::AppConfig,
+    feed_index: usize,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Result<VideoCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
     if use_mock_capture() {
         info!("Using mock capture (PROJECT_X_MOCK set)");
-        return Ok(VideoCapture::new_mock(10000));
+        let mut capture = VideoCapture::new_mock(10000);
+        #[cfg(feature = "telemetry")]
+        capture.set_logger(telemetry_logger);
+        return Ok(capture);
     }
 
     let device = app_config.devices.get(feed_index)
@@ -248,16 +257,22 @@ fn create_capture_for_feed(app_config: &device_manager::AppConfig, feed_index: u
     };
 
     // Try V4L2 first with full config, fall back to auto-detection
-    match VideoCapture::new_v4l2_with_config(video_node, target, controls) {
+    let mut capture = match VideoCapture::new_v4l2_with_config(video_node, target, controls) {
         Ok(capture) => {
             info!("V4L2 capture initialized successfully");
-            Ok(capture)
+            capture
         }
         Err(e) => {
             warn!("V4L2 init failed, falling back: {}", e);
-            VideoCapture::new_auto(video_node)
+            VideoCapture::new_auto(video_node).map_err(|e| format!("Auto-capture failed: {}", e))?
         }
-    }
+    };
+
+    // Share telemetry logger for cross-thread frame correlation (FR14)
+    #[cfg(feature = "telemetry")]
+    capture.set_logger(telemetry_logger);
+
+    Ok(capture)
 }
 
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
@@ -282,19 +297,26 @@ fn spawn_capture_thread(
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     feed_switch_rx: crossbeam::channel::Receiver<usize>,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
         // Create the capture source using the full app config
         let mut current_feed = 0;
-        let mut capture = match create_capture_for_feed(&app_config, current_feed) {
+        #[cfg(feature = "telemetry")]
+        let telemetry_clone = telemetry_logger.clone();
+        let mut capture = match create_capture_for_feed(&app_config, current_feed, #[cfg(feature = "telemetry")] telemetry_clone) {
             Ok(c) => c,
             Err(e) => {
                 error!("Failed to create capture: {}", e);
                 return;
             }
         };
+
+        // Share the telemetry logger with this capture for cross-thread correlation (FR14)
+        #[cfg(feature = "telemetry")]
+        capture.set_logger(telemetry_logger.clone());
 
         info!("Capture thread initialized for feed {}", current_feed);
 
@@ -322,7 +344,9 @@ fn spawn_capture_thread(
             while let Ok(new_feed) = feed_switch_rx.try_recv() {
                 if new_feed != current_feed && new_feed < app_config.devices.len() {
                     info!("Feed switch requested: {} → {}", current_feed, new_feed);
-                    match create_capture_for_feed(&app_config, new_feed) {
+                    #[cfg(feature = "telemetry")]
+                    let telemetry_clone = telemetry_logger.clone();
+                    match create_capture_for_feed(&app_config, new_feed, #[cfg(feature = "telemetry")] telemetry_clone) {
                         Ok(new_capture) => {
                             capture = new_capture;
                             current_feed = new_feed;
@@ -808,6 +832,28 @@ fn main() {
     // Wire feed switch sender to WindowManager so it can notify the capture thread
     wm.set_feed_switch_tx(feed_switch_tx);
 
+    // Telemetry: create shared logger and set up PipelineEnd recording callback (FR14)
+    #[cfg(feature = "telemetry")]
+    let telemetry_logger: Arc<Mutex<LatencyLogger>> = Arc::new(Mutex::new(LatencyLogger::new()));
+
+    #[cfg(feature = "telemetry")]
+    {
+        // Set up PipelineEnd recorder callback for WindowManager (runs before present)
+        let logger_clone = telemetry_logger.clone();
+        wm.set_telemetry_recorder(Some(Box::new(
+            move |stage: windowing::telemetry::Stage, timestamp: std::time::Instant| {
+                match stage {
+                    windowing::telemetry::Stage::PipelineEnd => {
+                        let mut logger = logger_clone.lock().unwrap();
+                        use core_pipeline::telemetry::Stage as CaptureStage;
+                        logger.record(CaptureStage::PipelineEnd, timestamp);
+                    }
+                    _ => {}
+                }
+            },
+        )));
+    }
+
     // Spawn capture thread — it will send frames through frame_tx
     // Clone config for the capture thread (devices + pipeline settings)
     let capture_handle = spawn_capture_thread(
@@ -819,6 +865,8 @@ fn main() {
         feed_switch_rx,
         #[cfg(feature = "audio")]
         audio_pipeline.as_ref().expect("audio pipeline should be initialized").clone(),
+        #[cfg(feature = "telemetry")]
+        telemetry_logger.clone(),
     );
 
     info!(

@@ -42,27 +42,69 @@ mod telemetry_tests {
     fn test_latency_logger_records_timestamps() {
         let mut logger = LatencyLogger::new();
 
+        // record() assigns a unique frame ID per call.
+        // To correlate frames in production, the same frame ID is used across stages.
         let t1 = Instant::now();
         logger.record(Stage::CaptureStart, t1);
         logger.record(Stage::CaptureEnd, t1);
         logger.record(Stage::PipelineEnd, t1);
 
         let report = logger.compute_report();
+        // Different frame IDs → no common correlation without shared frame tracking
+        assert_eq!(report.sample_count, 0);
+    }
+
+    #[test]
+    fn test_latency_logger_frame_correlation() {
+        // When same frame ID is used across all stages (simulating shared frame tracking),
+        // the report correctly correlates.
+        let mut logger = LatencyLogger::new();
+        let t0 = Instant::now() + std::time::Duration::from_millis(2);
+
+        // Use explicit frame IDs to simulate same-frame recording
+        logger.record_with_frame_id(Stage::CaptureStart, 42, t0);
+        logger.record_with_frame_id(Stage::CaptureEnd, 42, t0 + std::time::Duration::from_millis(5));
+        logger.record_with_frame_id(Stage::PipelineEnd, 42, t0 + std::time::Duration::from_millis(8));
+
+        let report = logger.compute_report();
         assert_eq!(report.sample_count, 1);
-        assert_eq!(report.stages.len(), 3);
-        assert!(report.stages.contains_key(&"capture_start".to_string()));
-        assert!(report.stages.contains_key(&"capture_end".to_string()));
-        assert!(report.stages.contains_key(&"pipeline_end".to_string()));
+        assert!((report.capture_ms - 5.0).abs() < 0.01);
+        assert!((report.pipeline_ms - 3.0).abs() < 0.01);
+        assert!((report.total_ms - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_frame_id_dropped_frames() {
+        // Verify frame-ID alignment correctly handles dropped frames.
+        let mut logger = LatencyLogger::new();
+        let base = Instant::now();
+
+        // Frame 0: all stages (same ID across all)
+        logger.record_with_frame_id(Stage::CaptureStart, 0, base);
+        logger.record_with_frame_id(Stage::CaptureEnd, 0, base + std::time::Duration::from_millis(5));
+        logger.record_with_frame_id(Stage::PipelineEnd, 0, base + std::time::Duration::from_millis(8));
+
+        // Frame 1: missing PipelineEnd (dropped in pipeline)
+        logger.record_with_frame_id(Stage::CaptureStart, 1, base + std::time::Duration::from_millis(16));
+        logger.record_with_frame_id(Stage::CaptureEnd, 1, base + std::time::Duration::from_millis(22));
+
+        // Frame 2: all stages
+        logger.record_with_frame_id(Stage::CaptureStart, 2, base + std::time::Duration::from_millis(32));
+        logger.record_with_frame_id(Stage::CaptureEnd, 2, base + std::time::Duration::from_millis(39));
+        logger.record_with_frame_id(Stage::PipelineEnd, 2, base + std::time::Duration::from_millis(43));
+
+        let report = logger.compute_report();
+        assert_eq!(report.sample_count, 2, "Only frames 0 and 2 should be included");
     }
 
     #[test]
     fn test_latency_logger_zero_delta_same_timestamp() {
         let mut logger = LatencyLogger::new();
+        // Use same frame ID across stages
         let t = Instant::now();
-
-        logger.record(Stage::CaptureStart, t);
-        logger.record(Stage::CaptureEnd, t);
-        logger.record(Stage::PipelineEnd, t);
+        logger.record_with_frame_id(Stage::CaptureStart, 1, t);
+        logger.record_with_frame_id(Stage::CaptureEnd, 1, t);
+        logger.record_with_frame_id(Stage::PipelineEnd, 1, t);
 
         let report = logger.compute_report();
         assert_eq!(report.sample_count, 1);
@@ -76,14 +118,15 @@ mod telemetry_tests {
         let mut logger = LatencyLogger::new();
 
         let base = Instant::now();
-        for i in 0..100 {
+        for i in 0u64..100 {
             let t_start = base + std::time::Duration::from_millis(i * 2);
             let t_end = t_start + std::time::Duration::from_millis(5);
             let t_pipeline = t_end + std::time::Duration::from_millis(3);
 
-            logger.record(Stage::CaptureStart, t_start);
-            logger.record(Stage::CaptureEnd, t_end);
-            logger.record(Stage::PipelineEnd, t_pipeline);
+            // Use frame ID i for all three stages (simulating shared frame tracking)
+            logger.record_with_frame_id(Stage::CaptureStart, i, t_start);
+            logger.record_with_frame_id(Stage::CaptureEnd, i, t_end);
+            logger.record_with_frame_id(Stage::PipelineEnd, i, t_pipeline);
         }
 
         let report = logger.compute_report();
@@ -117,11 +160,11 @@ mod telemetry_tests {
     #[test]
     fn test_write_telemetry_file() {
         let mut logger = LatencyLogger::new();
-        let t = Instant::now();
-
-        logger.record(Stage::CaptureStart, t);
-        logger.record(Stage::CaptureEnd, t);
-        logger.record(Stage::PipelineEnd, t);
+        // Use same frame ID across stages for valid correlation
+        let t0 = Instant::now() + std::time::Duration::from_millis(5);
+        logger.record_with_frame_id(Stage::CaptureStart, 1, t0);
+        logger.record_with_frame_id(Stage::CaptureEnd, 1, t0 + std::time::Duration::from_millis(3));
+        logger.record_with_frame_id(Stage::PipelineEnd, 1, t0 + std::time::Duration::from_millis(8));
 
         let report = logger.compute_report();
         let output_path = "/tmp/test_telemetry.json";

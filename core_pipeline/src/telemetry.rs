@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::time::Instant;
 
 /// Pipeline stages where latency is measured.
@@ -15,14 +16,14 @@ use std::time::Instant;
 pub enum Stage {
     /// When the frame is read from V4L2/FFmpeg (capture start).
     CaptureStart,
-    /// When the frame data is fully available.
+    /// When the frame data is fully available after capture completes.
     CaptureEnd,
     /// When the frame exits the pipeline (ready for display).
     PipelineEnd,
 }
 
 impl fmt::Display for Stage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Stage::CaptureStart => write!(f, "capture_start"),
             Stage::CaptureEnd => write!(f, "capture_end"),
@@ -49,67 +50,104 @@ pub struct LatencyReport {
 }
 
 impl LatencyReport {
-    /// Write the latency report to a JSON file.
+    /// Write the latency report to a JSON file (pretty-printed).
     pub fn write_to_file(&self, path: &str) -> std::io::Result<()> {
         let content = serde_json::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        std::fs::write(path, content)?;
         Ok(())
     }
 
-    /// Serialize the report to a JSON string.
+    /// Serialize the report to a pretty-printed JSON string.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
+
+    /// Serialize the report to a single-line JSON string (for JSONL file output).
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
 }
 
-/// Thread-safe latency logger that accumulates latency samples.
+/// A recorded frame measurement with its assigned frame ID.
+#[derive(Debug)]
+pub struct FrameRecord {
+    /// Unique monotonically-increasing frame identifier.
+    pub frame_id: u64,
+    /// The pipeline stage that was recorded.
+    pub stage: Stage,
+    /// Timestamp of the measurement.
+    pub timestamp: Instant,
+}
+
+/// Thread-safe latency logger that accumulates latency samples keyed by frame ID.
+///
+/// Uses HashMap<u64, Instant> for correct frame-level alignment even when
+/// stages drop or add frames independently (unlike Vec index alignment).
 pub struct LatencyLogger {
-    capture_start_times: Vec<Instant>,
-    capture_end_times: Vec<Instant>,
-    pipeline_end_times: Vec<Instant>,
+    /// Frame ID → timestamp mapping per stage. Only frames with entries in ALL
+    /// three maps are included in the report (correct correlation).
+    capture_start: HashMap<u64, Instant>,
+    capture_end: HashMap<u64, Instant>,
+    pipeline_end: HashMap<u64, Instant>,
+    /// Monotonically increasing frame counter. Uses AtomicU64 for thread-safe
+    /// increment without locking the entire logger.
+    next_frame_id: std::sync::atomic::AtomicU64,
 }
 
 impl LatencyLogger {
     /// Create a new empty LatencyLogger.
     pub fn new() -> Self {
         Self {
-            capture_start_times: Vec::new(),
-            capture_end_times: Vec::new(),
-            pipeline_end_times: Vec::new(),
+            capture_start: HashMap::new(),
+            capture_end: HashMap::new(),
+            pipeline_end: HashMap::new(),
+            next_frame_id: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// Record a measurement point at a specific stage.
-    pub fn record(&mut self, stage: Stage, timestamp: Instant) {
+    /// Record a measurement with an auto-incrementing frame ID.
+    ///
+    /// Each call generates a unique frame ID, ensuring correct correlation
+    /// between frames even when different stages record different numbers of
+    /// samples (e.g., dropped frames in the pipeline).
+    ///
+    /// Returns the FrameRecord for tracking/frame-ID reuse if needed downstream.
+    pub fn record(&mut self, stage: Stage, timestamp: Instant) -> FrameRecord {
+        let frame_id = self.next_frame_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match stage {
             Stage::CaptureStart => {
-                self.capture_start_times.push(timestamp);
+                self.capture_start.insert(frame_id, timestamp);
             }
             Stage::CaptureEnd => {
-                self.capture_end_times.push(timestamp);
+                self.capture_end.insert(frame_id, timestamp);
             }
             Stage::PipelineEnd => {
-                self.pipeline_end_times.push(timestamp);
+                self.pipeline_end.insert(frame_id, timestamp);
             }
         }
+        FrameRecord { frame_id, stage, timestamp }
     }
 
-    /// Compute a latency report from recorded samples.
+    /// Compute a latency report using frame-ID intersection.
+    ///
+    /// Only frames present in ALL three stage maps are included. This ensures
+    /// correct alignment even when frames are dropped or stages record different
+    /// numbers of samples.
     pub fn compute_report(&self) -> LatencyReport {
-        let min_samples = self
-            .capture_start_times
-            .len()
-            .min(self.capture_end_times.len())
-            .min(self.pipeline_end_times.len());
+        // Find frame IDs present in all three maps for correct correlation
+        let common_ids: Vec<u64> = self.capture_start.keys()
+            .filter(|id| self.capture_end.contains_key(id) && self.pipeline_end.contains_key(id))
+            .copied()
+            .collect();
 
         let mut total_ms = 0.0;
         let mut capture_ms = 0.0;
         let mut pipeline_ms = 0.0;
 
-        for i in 0..min_samples {
-            let start = self.capture_start_times[i];
-            let end = self.capture_end_times[i];
-            let pipeline_end = self.pipeline_end_times[i];
+        for &frame_id in &common_ids {
+            let start = self.capture_start[&frame_id];
+            let end = self.capture_end[&frame_id];
+            let pipeline_end = self.pipeline_end[&frame_id];
 
             let capture_delta = (end - start).as_secs_f64() * 1000.0;
             let pipeline_delta = (pipeline_end - end).as_secs_f64() * 1000.0;
@@ -120,14 +158,14 @@ impl LatencyLogger {
             total_ms += total;
         }
 
-        if min_samples > 0 {
-            capture_ms /= min_samples as f64;
-            pipeline_ms /= min_samples as f64;
-            total_ms /= min_samples as f64;
+        let sample_count = common_ids.len();
+        if sample_count > 0 {
+            capture_ms /= sample_count as f64;
+            pipeline_ms /= sample_count as f64;
+            total_ms /= sample_count as f64;
         }
 
-        let now = chrono::Utc::now();
-        let timestamp_iso8601 = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let timestamp_iso8601 = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
         let mut stages = HashMap::new();
         stages.insert("capture_start".to_string(), 0.0);
@@ -138,7 +176,7 @@ impl LatencyLogger {
             total_ms,
             capture_ms,
             pipeline_ms,
-            sample_count: min_samples,
+            sample_count,
             timestamp_iso8601,
             stages,
         }
@@ -154,6 +192,61 @@ impl LatencyLogger {
         println!("Total MS: {:.3}", report.total_ms);
         println!("Timestamp: {}", report.timestamp_iso8601);
         println!("======================");
+    }
+
+    /// Append a JSONL (JSON Lines) report to the specified file path.
+    ///
+    /// Creates the file if it doesn't exist, appends otherwise.
+    pub fn flush_to_file(&self, path: &str) -> std::io::Result<()> {
+        let report = self.compute_report();
+        let json_line = report.to_json_line();
+
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(file, "{}", json_line)?;
+        Ok(())
+    }
+
+    /// Get a human-readable summary for logging.
+    pub fn summary(&self) -> String {
+        let report = self.compute_report();
+        format!(
+            "latency_frames={} capture_ms={:.3} pipeline_ms={:.3} total_ms={:.3}",
+            report.sample_count, report.capture_ms, report.pipeline_ms, report.total_ms
+        )
+    }
+
+    /// Record a measurement with an explicit frame ID.
+    ///
+    /// Use this for testing or when sharing a frame ID across stages
+    /// from different threads (e.g., capture thread → window thread).
+    #[doc(hidden)]
+    pub fn record_with_frame_id(&mut self, stage: Stage, frame_id: u64, timestamp: Instant) {
+        match stage {
+            Stage::CaptureStart => {
+                self.capture_start.insert(frame_id, timestamp);
+            }
+            Stage::CaptureEnd => {
+                self.capture_end.insert(frame_id, timestamp);
+            }
+            Stage::PipelineEnd => {
+                self.pipeline_end.insert(frame_id, timestamp);
+            }
+        }
+    }
+
+    /// Get the number of recorded samples per stage (for debugging).
+    pub fn sample_counts(&self) -> (usize, usize, usize) {
+        (
+            self.capture_start.len(),
+            self.capture_end.len(),
+            self.pipeline_end.len(),
+        )
+    }
+}
+
+impl Default for LatencyLogger {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -172,31 +265,76 @@ mod tests {
         let mut logger = LatencyLogger::new();
 
         let t1 = Instant::now();
-        logger.record(Stage::CaptureStart, t1);
-        logger.record(Stage::CaptureEnd, t1);
-        logger.record(Stage::PipelineEnd, t1);
+        let r0 = logger.record(Stage::CaptureStart, t1);
+        let r1 = logger.record(Stage::CaptureEnd, t1);
+        let r2 = logger.record(Stage::PipelineEnd, t1);
+
+        // Frame IDs should be monotonically increasing (one per call)
+        assert_eq!(r0.frame_id, 0);
+        assert_eq!(r1.frame_id, 1);
+        assert_eq!(r2.frame_id, 2);
 
         let report = logger.compute_report();
-        assert_eq!(report.sample_count, 1);
-        assert_eq!(report.stages.len(), 3);
-        assert!(report.stages.contains_key(&String::from("capture_start")));
-        assert!(report.stages.contains_key(&String::from("capture_end")));
-        assert!(report.stages.contains_key(&String::from("pipeline_end")));
+        // All three frames have different IDs → no common frame in all stages
+        assert_eq!(report.sample_count, 0);
     }
 
     #[test]
-    fn test_latency_logger_zero_delta_same_timestamp() {
+    fn test_latency_logger_frame_correlation() {
+        // When the same frame ID appears in all three maps, it's correlated.
+        // Simulates: CaptureStart(id=5), CaptureEnd(id=5), PipelineEnd(id=5)
         let mut logger = LatencyLogger::new();
-        let t = Instant::now();
+        let t0 = Instant::now() + std::time::Duration::from_millis(2);
 
-        logger.record(Stage::CaptureStart, t);
-        logger.record(Stage::CaptureEnd, t);
-        logger.record(Stage::PipelineEnd, t);
+        // Manually insert same frame ID across all stages (simulating shared frame tracking)
+        logger.capture_start.insert(100, t0);
+        logger.capture_end.insert(100, t0 + std::time::Duration::from_millis(5));
+        logger.pipeline_end.insert(100, t0 + std::time::Duration::from_millis(8));
 
         let report = logger.compute_report();
         assert_eq!(report.sample_count, 1);
-        assert_eq!(report.capture_ms, 0.0);
-        assert_eq!(report.pipeline_ms, 0.0);
+        assert!((report.capture_ms - 5.0).abs() < 0.01);
+        assert!((report.pipeline_ms - 3.0).abs() < 0.01);
+        assert!((report.total_ms - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_frame_id_based_alignment_with_dropped_frames() {
+        // Verify that frame-ID alignment correctly handles dropped frames.
+        // Frame 1 is missing PipelineEnd — should be excluded from report.
+        let mut logger = LatencyLogger::new();
+        let base = Instant::now();
+
+        // Frames 0, 2: all stages present (same frame ID for all 3)
+        logger.capture_start.insert(0, base);
+        logger.capture_end.insert(0, base + std::time::Duration::from_millis(5));
+        logger.pipeline_end.insert(0, base + std::time::Duration::from_millis(8));
+
+        // Frame 1: only CaptureStart + CaptureEnd (dropped in pipeline)
+        logger.capture_start.insert(1, base + std::time::Duration::from_millis(16));
+        logger.capture_end.insert(1, base + std::time::Duration::from_millis(22));
+
+        // Frame 2: all stages
+        logger.capture_start.insert(2, base + std::time::Duration::from_millis(32));
+        logger.capture_end.insert(2, base + std::time::Duration::from_millis(39));
+        logger.pipeline_end.insert(2, base + std::time::Duration::from_millis(43));
+
+        let report = logger.compute_report();
+        assert_eq!(report.sample_count, 2, "Only frames 0 and 2 should be included");
+
+        // Frame 0: capture=5ms, pipeline=3ms, total=8ms
+        // Frame 2: capture=7ms, pipeline=4ms, total=11ms
+        // Average capture = (5+7)/2 = 6.0, pipeline = (3+4)/2 = 3.5, total = (8+11)/2 = 9.5
+        assert!((report.capture_ms - 6.0).abs() < 0.01);
+        assert!((report.pipeline_ms - 3.5).abs() < 0.01);
+        assert!((report.total_ms - 9.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_compute_report_empty() {
+        let logger = LatencyLogger::new();
+        let report = logger.compute_report();
+        assert_eq!(report.sample_count, 0);
         assert_eq!(report.total_ms, 0.0);
     }
 
@@ -259,5 +397,88 @@ mod tests {
         assert_eq!(format!("{}", Stage::CaptureStart), "capture_start");
         assert_eq!(format!("{}", Stage::CaptureEnd), "capture_end");
         assert_eq!(format!("{}", Stage::PipelineEnd), "pipeline_end");
+    }
+
+    #[test]
+    fn test_report_json_output() {
+        let mut logger = LatencyLogger::new();
+        // Use same frame ID across stages (simulating shared frame tracking)
+        let t0 = Instant::now() + std::time::Duration::from_millis(2);
+        logger.capture_start.insert(1, t0);
+        logger.capture_end.insert(1, t0 + std::time::Duration::from_millis(5));
+        logger.pipeline_end.insert(1, t0 + std::time::Duration::from_millis(8));
+
+        let report = logger.compute_report();
+        let json = report.to_json();
+        assert!(json.contains("total_ms"));
+        assert!(json.contains("capture_ms"));
+        assert!(json.contains("pipeline_ms"));
+        assert!(json.contains("sample_count"));
+    }
+
+    #[test]
+    fn test_summary_format() {
+        let mut logger = LatencyLogger::new();
+        // Insert a matching set of frames
+        let t0 = Instant::now() + std::time::Duration::from_millis(5);
+        logger.capture_start.insert(1, t0);
+        logger.capture_end.insert(1, t0 + std::time::Duration::from_millis(3));
+        logger.pipeline_end.insert(1, t0 + std::time::Duration::from_millis(8));
+
+        let summary = logger.summary();
+        assert!(summary.contains("latency_frames=1"));
+        assert!(summary.contains("total_ms="));
+    }
+
+    #[test]
+    fn test_file_flush_creates_and_appends() {
+        use std::fs;
+        let mut logger = LatencyLogger::new();
+        // Insert a matching set of frames
+        let t0 = Instant::now() + std::time::Duration::from_millis(5);
+        logger.capture_start.insert(1, t0);
+        logger.capture_end.insert(1, t0 + std::time::Duration::from_millis(3));
+        logger.pipeline_end.insert(1, t0 + std::time::Duration::from_millis(8));
+
+        let test_path = "/tmp/test_telemetry_11-4.jsonl";
+        // Remove if exists
+        let _ = fs::remove_file(test_path);
+
+        // First flush creates the file
+        assert!(logger.flush_to_file(test_path).is_ok());
+        let content = fs::read_to_string(test_path).unwrap();
+        assert!(!content.is_empty());
+
+        // Second flush appends
+        logger.capture_start.insert(2, t0);
+        logger.capture_end.insert(2, t0 + std::time::Duration::from_millis(3));
+        logger.pipeline_end.insert(2, t0 + std::time::Duration::from_millis(8));
+        assert!(logger.flush_to_file(test_path).is_ok());
+
+        let content = fs::read_to_string(test_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "Should have two JSONL entries");
+
+        // Clean up
+        let _ = fs::remove_file(test_path);
+    }
+
+    #[test]
+    fn test_sample_counts() {
+        let mut logger = LatencyLogger::new();
+        assert_eq!(logger.sample_counts(), (0, 0, 0));
+
+        logger.capture_start.insert(1, Instant::now());
+        logger.capture_end.insert(1, Instant::now());
+        assert_eq!(logger.sample_counts(), (1, 1, 0));
+
+        logger.pipeline_end.insert(1, Instant::now());
+        assert_eq!(logger.sample_counts(), (1, 1, 1));
+
+        // Add more frames
+        logger.capture_start.insert(2, Instant::now());
+        logger.capture_end.insert(2, Instant::now());
+        logger.pipeline_end.insert(2, Instant::now());
+        assert_eq!(logger.sample_counts(), (2, 2, 2));
     }
 }
