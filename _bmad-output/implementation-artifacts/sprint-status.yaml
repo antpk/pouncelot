@@ -1,5 +1,5 @@
 generated: 2026-05-19 11:55:34.923000+00:00
-last_updated: '2026-05-21T11:04:54.534920+00:00'
+last_updated: '2026-05-21T20:47:15.631035+00:00'
 project: test2
 project_key: NOKEY
 tracking_system: file-system
@@ -78,11 +78,11 @@ development_status:
   epic-11-retrospective: optional
   epic-12: in-progress
   12-0-eliminate-double-locking-in-bufferpool: done
-  12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: ready-for-dev
-  12-2-consolidate-audio-module-error-handling: ready-for-dev
-  12-3-fix-frameconverter-panic-leak: ready-for-dev
-  12-4-frame-dedup-prevention: ready-for-dev
-  12-5-fix-fps-throttling-imprecision: ready-for-dev
+  12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: done
+  12-2-consolidate-audio-module-error-handling: done
+  12-3-fix-frameconverter-panic-leak: done
+  12-4-frame-dedup-prevention: abandoned
+  12-5-fix-fps-throttling-imprecision: done
   12-6-consolidate-duplicate-config-types: ready-for-dev
   12-7-audit-orphaned-frame-notify-receiver: ready-for-dev
   epic-12-retrospective: optional

@@ -162,14 +162,14 @@ pub struct Renderer {
     pub index_buffer: wgpu::Buffer,
     pub index_count: usize,
     /// Persistent frame texture — allocated once, updated in-place every frame.
-    /// Stored as raw pointer to break borrow-checker chain when creating views.
-    frame_texture: *mut wgpu::Texture,
+    /// Owned by Renderer; replaced via Option patterns on reallocation (no raw pointers).
+    frame_texture: Option<wgpu::Texture>,
     frame_size: (u32, u32),
     // YUV two-plane rendering
     pub pipeline_yuv: wgpu::RenderPipeline,
     pub bind_group_layout_yuv: wgpu::BindGroupLayout,
-    y_texture: *mut wgpu::Texture,
-    uv_texture: *mut wgpu::Texture,
+    y_texture: Option<wgpu::Texture>,
+    uv_texture: Option<wgpu::Texture>,
     yuv_size: (u32, u32),
     /// Pre-created bind groups — reused every frame to avoid allocation overhead.
     /// Created once during init, updated only when texture views change.
@@ -581,12 +581,12 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             index_count: INDICES.len(),
-            frame_texture: std::ptr::null_mut(),
+            frame_texture: None,
             frame_size: (0, 0),
             pipeline_yuv,
             bind_group_layout_yuv,
-            y_texture: std::ptr::null_mut(),
-            uv_texture: std::ptr::null_mut(),
+            y_texture: None,
+            uv_texture: None,
             yuv_size: (0, 0),
             // Pre-create bind groups — will be updated when textures are uploaded
             video_bind_group: None,
@@ -836,9 +836,9 @@ impl Renderer {
     /// Allocates the texture on first call; subsequent calls update in-place.
     pub fn update_frame_texture(&mut self, width: u32, height: u32, rgba_bytes: &[u8]) {
         // Allocate or realloc if dimensions changed
-        if self.frame_texture.is_null() || self.frame_size != (width, height) {
-            if !self.frame_texture.is_null() {
-                // Dimensions changed — old texture will be dropped by wgpu's internal GC
+        let needs_realloc = self.frame_texture.is_none() || self.frame_size != (width, height);
+        if needs_realloc {
+            if self.frame_texture.is_some() {
                 debug!(
                     "Frame texture reallocating: {}x{} -> {}x{}",
                     self.frame_size.0, self.frame_size.1, width, height
@@ -860,39 +860,32 @@ impl Renderer {
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
                 view_formats: &[],
             });
-            // Store as raw pointer to avoid borrow-checker issues when creating views
-            unsafe {
-                if !self.frame_texture.is_null() {
-                    drop(Box::from_raw(self.frame_texture));
-                }
-            }
-            self.frame_texture = Box::into_raw(Box::new(texture));
+            // Option replaces old texture via take() — safe, no UB
+            self.frame_texture = Some(texture);
             self.frame_size = (width, height);
         }
 
         // Upload data into existing texture (in-place, no GPU allocation)
-        unsafe {
-            let tex = &*self.frame_texture;
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                rgba_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        let tex = self.frame_texture.as_ref().expect("texture should exist after update");
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
         // Update bind group so render loop can reuse it
         self.update_video_bind_group();
     }
@@ -900,10 +893,6 @@ impl Renderer {
     /// Render the persistent frame texture to the surface.
     /// Must be called after update_frame_texture(). Returns false if no frame available.
     pub fn render_frame(&mut self) -> bool {
-        if self.frame_texture.is_null() {
-            return false;
-        }
-
         // Use cached bind group — created by update_video_bind_group() during last texture upload.
         // wgpu bind groups hold internal references to their resources, so the cached group
         // remains valid as long as the underlying texture exists (which it does for the lifetime of self).
@@ -913,9 +902,11 @@ impl Renderer {
             // Fallback: create on-demand if update_video_bind_group() wasn't called first.
             // (Normally this won't happen — update_frame_texture() always calls it.)
             debug!("render_frame: no video bind group cached, creating on-demand");
-            let tex_view = unsafe {
-                (&*self.frame_texture).create_view(&TextureViewDescriptor::default())
-            };
+            let tex_view = self
+                .frame_texture
+                .as_ref()
+                .expect("frame_texture must exist for render")
+                .create_view(&TextureViewDescriptor::default());
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("frame-bind-group-fallback"),
                 layout: &self.bind_group_layout,
@@ -997,7 +988,7 @@ impl Renderer {
     /// Render using the cached YUV bind group.
     /// Must be called after update_frame_yuv(). Returns false if no YUV frame available.
     pub fn render_frame_yuv(&mut self) -> bool {
-        if self.y_texture.is_null() || self.uv_texture.is_null() {
+        if self.y_texture.is_none() || self.uv_texture.is_none() {
             return false;
         }
 
@@ -1007,8 +998,8 @@ impl Renderer {
         } else {
             // Fallback: create on-demand if update_yuv_bind_group() wasn't called first.
             debug!("render_frame_yuv: no YUV bind group cached, creating on-demand");
-            let y_tex = unsafe { &*self.y_texture };
-            let uv_tex = unsafe { &*self.uv_texture };
+            let y_tex = self.y_texture.as_ref().expect("y_texture must exist");
+            let uv_tex = self.uv_texture.as_ref().expect("uv_texture must exist");
             let y_view = y_tex.create_view(&TextureViewDescriptor::default());
             let uv_view = uv_tex.create_view(&TextureViewDescriptor::default());
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1102,16 +1093,13 @@ impl Renderer {
         let uv_width = width / 2;
 
         // Allocate or realloc Y texture if dimensions changed
-        if self.y_texture.is_null() || self.yuv_size != (width, height) {
-            if !self.y_texture.is_null() {
+        let needs_realloc = self.y_texture.is_none() || self.yuv_size != (width, height);
+        if needs_realloc {
+            if self.y_texture.is_some() {
                 debug!(
                     "YUV textures reallocating: {}x{} -> {}x{}",
                     self.yuv_size.0, self.yuv_size.1, width, height
                 );
-                unsafe {
-                    drop(Box::from_raw(self.y_texture));
-                    drop(Box::from_raw(self.uv_texture));
-                }
             }
             let y_tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("persistent-y-texture"),
@@ -1141,58 +1129,55 @@ impl Renderer {
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
                 view_formats: &[],
             });
-            self.y_texture = Box::into_raw(Box::new(y_tex));
-            self.uv_texture = Box::into_raw(Box::new(uv_tex));
+            // Option replaces old textures via take() — safe, no UB
+            self.y_texture = Some(y_tex);
+            self.uv_texture = Some(uv_tex);
             self.yuv_size = (width, height);
         }
 
         // Upload Y plane (R8Unorm = 1 byte per pixel).
-        unsafe {
-            let y_tex = &*self.y_texture;
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: y_tex,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                y_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width),
-                    rows_per_image: Some(height),
-                },
-                Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        let y_tex = self.y_texture.as_ref().expect("y_texture must exist");
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: y_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            y_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
 
         // Upload UV plane (Rg8Unorm = 2 bytes per pixel at half horizontal resolution)
-        unsafe {
-            let uv_tex = &*self.uv_texture;
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: uv_tex,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                uv_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(uv_width * 2),
-                    rows_per_image: Some(height),
-                },
-                Extent3d {
-                    width: uv_width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        let uv_tex = self.uv_texture.as_ref().expect("uv_texture must exist");
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: uv_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            uv_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(uv_width * 2),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width: uv_width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
         // Update bind group so render loop can reuse it
         self.update_yuv_bind_group();
     }
@@ -1200,48 +1185,24 @@ impl Renderer {
     /// Create texture views from persistent Y and UV textures.
     /// Returns None if no YUV frame has been uploaded yet.
     pub fn frame_texture_view_yuv(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
-        if self.y_texture.is_null() || self.uv_texture.is_null() {
-            return None;
-        }
-        Some(unsafe {
-            (
-                (&*self.y_texture).create_view(&TextureViewDescriptor::default()),
-                (&*self.uv_texture).create_view(&TextureViewDescriptor::default()),
-            )
-        })
+        let y_tex = self.y_texture.as_ref()?;
+        let uv_tex = self.uv_texture.as_ref()?;
+        Some((
+            y_tex.create_view(&TextureViewDescriptor::default()),
+            uv_tex.create_view(&TextureViewDescriptor::default()),
+        ))
     }
 
     /// Create a texture view from the persistent frame texture.
     /// Returns None if no frame has been uploaded yet.
-    /// Safety: returned view must not outlive self (used within same render cycle).
     pub fn frame_texture_view(&self) -> Option<wgpu::TextureView> {
-        if self.frame_texture.is_null() {
-            return None;
-        }
-        // Safety: frame_texture is managed by self and valid for lifetime of self
-        Some(unsafe { (&*self.frame_texture).create_view(&TextureViewDescriptor::default()) })
+        self.frame_texture.as_ref().map(|tex| tex.create_view(&TextureViewDescriptor::default()))
     }
 }
 
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        if !self.frame_texture.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.frame_texture));
-            }
-        }
-        if !self.y_texture.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.y_texture));
-            }
-        }
-        if !self.uv_texture.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.uv_texture));
-            }
-        }
-    }
-}
+// NOTE: Drop impl intentionally removed — Option<wgpu::Texture> is
+// automatically dropped when Renderer is dropped. The previous unsafe
+// Box::from_raw() cleanup has been replaced by safe ownership semantics.
 
 // ================================================================
 // Bind Group Management — pre-created once, reused every frame
@@ -1251,10 +1212,10 @@ impl Renderer {
     /// Update or create the RGBA video bind group. Called after texture upload.
     /// Only recreates the bind group when dimensions have changed; otherwise reuses the cached one.
     pub fn update_video_bind_group(&mut self) {
-        if self.frame_texture.is_null() {
-            return;
-        }
-        let tex = unsafe { &*self.frame_texture };
+        let tex = match self.frame_texture.as_ref() {
+            Some(tex) => tex,
+            None => return, // No texture yet
+        };
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Only recreate when dimensions changed (resize scenario)
@@ -1283,11 +1244,14 @@ impl Renderer {
     /// Update or create the YUV video bind group. Called after texture upload.
     /// Only recreates the bind group when dimensions have changed; otherwise reuses the cached one.
     pub fn update_yuv_bind_group(&mut self) {
-        if self.y_texture.is_null() || self.uv_texture.is_null() {
-            return;
-        }
-        let y_tex = unsafe { &*self.y_texture };
-        let uv_tex = unsafe { &*self.uv_texture };
+        let y_tex = match self.y_texture.as_ref() {
+            Some(tex) => tex,
+            None => return, // No texture yet
+        };
+        let uv_tex = match self.uv_texture.as_ref() {
+            Some(tex) => tex,
+            None => return, // No texture yet
+        };
         let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
 

@@ -62,3 +62,15 @@
 
 - **try_acquire() race condition** (pre-existing bug): The old two-lock pattern in `try_acquire()` could panic under concurrent access if another thread released the same buffer ID between Lock#1 release and Lock#2 acquisition. FIXED by this change — single lock scope makes pop-and-take atomic.
 - **release_inner() gap** (pre-existing bug): Between setting `buffers[id]` and pushing to `available`, there was a theoretical interleaving window where concurrent acquire could find inconsistent state. FIXED by this change — all 3 ops now under single lock.
+
+## Deferred from: code review of story 12-3-fix-frameconverter-panic-leak (2026-05-21)
+- `FrameGuard::drop` empty body — could use doc comment explaining why `mem::forget` is used (Blind Hunter finding: "Empty Drop vs spec language")
+- No test for double-take / double-restore (defense-in-depth) — Rust borrow checker prevents actual misuse but no unit test exercises this path (Blind Hunter BUG-7 + Edge Case Hunter #3)
+- Frame stride underflow in YUYV422 copy — could panic on rare FFmpeg configs where stride < expected buffer size (Edge Case Hunter #6)
+- Integer overflow risk on 32-bit targets with large dimensions in `convert_yuyv422_to_yuv420p` (Edge Case Hunter #7)
+- Memory waste from oversized frames after error path — 9999×9999 conversion allocates ~300MB that persists for subsequent small conversions (Edge Case Hunter #8)
+
+## Deferred from: code review of story 12-5-fix-fps-throttling-imprecision (2026-05-21)
+- **`errors > 10` count never resets on success** — pre-existing bug; single error early in thread lifetime counts toward the 11-error death threshold for all future errors. Should reset `errors = 0` on successful capture.
+- **fps=1 edge case** — at 1fps target interval is 1000ms; a single fast frame gives ~950ms of sleep credit which is meaningless for real-time video pacing. Tests only cover 30/60/120fps.
+- **Sub-ms precision loss at non-standard frame rates** — `Duration::from_secs_f64(1/fps)` truncates nanosecond remainder on every cycle; over 10,000 frames this accumulates into measurable timing bias. Inherent to Duration approach but worth documenting.

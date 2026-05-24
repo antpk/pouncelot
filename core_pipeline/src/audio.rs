@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use log::{debug, error, info, warn};
@@ -81,6 +81,25 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
+    /// Lock the inner state, recovering from mutex poison (logs and recovers).
+    /// On recovery, resets indices to discard any in-flight data that may be
+    /// corrupted by the panic that caused the poison.
+    #[inline]
+    fn lock_safe(&self) -> std::sync::MutexGuard<'_, RingBufferInner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                warn!("[ring-buffer] mutex poisoned — recovering (discard in-flight data)");
+                let mut g = poisoned.into_inner();
+                // Discard any unwritten/partially-written data to prevent
+                // stale index corruption from propagating into audio output.
+                g.read_pos = g.write_pos;
+                g.full = false;
+                g
+            }
+        }
+    }
+
     pub fn new(capacity: usize) -> Self {
         // Enforce minimum capacity to prevent panic on zero-capacity (e.g., latency_ms=0).
         let capacity = capacity.max(64);
@@ -96,7 +115,7 @@ impl RingBuffer {
     }
 
     pub fn write(&self, samples: &[i16]) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_safe();
         let mut written = 0;
 
         for sample in samples {
@@ -119,7 +138,7 @@ impl RingBuffer {
     }
 
     pub fn read(&self, output: &mut [i16]) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_safe();
         let avail = Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full);
 
         if avail == 0 {
@@ -140,12 +159,12 @@ impl RingBuffer {
     }
 
     pub fn available(&self) -> usize {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_safe();
         Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full)
     }
 
     pub fn free_space(&self) -> usize {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_safe();
         self.capacity - Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full)
     }
 
@@ -802,8 +821,26 @@ impl AudioCaptureStream {
     }
 
     pub fn start(&mut self) -> Result<(), AudioError> {
-        if *self.active.lock().unwrap() {
+        let is_active = match self.active.lock() {
+            Ok(g) => *g,
+            Err(_) => {
+                warn!("[audio-capture {}] active mutex poisoned — attempting restart", self.card_name);
+                false
+            }
+        };
+        if is_active {
             return Ok(());
+        }
+
+        // Guard against TOCTOU: another thread may have called stop() or start()
+        // between the is_active check above and now. If a stream already exists,
+        // don't create a second one on the same device.
+        {
+            let existing = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if existing.is_some() {
+                warn!("[audio-capture {}] another thread already started — skipping", self.card_name);
+                return Ok(());
+            }
         }
 
         let host = cpal::default_host();
@@ -830,11 +867,12 @@ impl AudioCaptureStream {
                     );
                 },
                 move |err| {
-                    error!("[audio-capture {}] stream error: {}", card_name_2, err);
-                    // Mark capture as inactive so the pipeline knows the device
-                    // has disconnected and can alert the user.
-                    let mut a = active_err.lock().unwrap();
-                    *a = false;
+                    // catch_unwind prevents callback panics from poisoning mutexes further
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        error!("[audio-capture {}] stream error: {}", card_name_2, err);
+                        let mut a = active_err.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *a = false;
+                    }));
                 },
                 None,
             )
@@ -842,10 +880,10 @@ impl AudioCaptureStream {
 
         stream.play().map_err(AudioError::PlayStreamError)?;
 
-        let mut s = self.stream.lock().unwrap();
+        let mut s = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *s = Some(stream);
         {
-            let mut a = self.active.lock().unwrap();
+            let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *a = true;
         }
 
@@ -858,12 +896,12 @@ impl AudioCaptureStream {
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
-        let mut a = self.active.lock().unwrap();
+        let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !*a {
             return Ok(());
         }
 
-        let stream = self.stream.lock().unwrap().take();
+        let stream = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(s) = stream {
             s.pause().ok();
             drop(s);
@@ -875,7 +913,10 @@ impl AudioCaptureStream {
     }
 
     pub fn is_active(&self) -> bool {
-        *self.active.lock().unwrap()
+        match self.active.lock() {
+            Ok(g) => *g,
+            Err(_) => false, // poisoned — treat as inactive
+        }
     }
 
     fn select_input_device(&self, host: &cpal::Host) -> Result<cpal::Device, AudioError> {
@@ -956,7 +997,9 @@ pub struct AudioPlaybackStream {
     stream: Mutex<Option<cpal::Stream>>,
     active: Arc<Mutex<bool>>,
     /// Shared ring buffer — swapped via set_ring_buffer() when active device changes.
-    ring_buffer: Arc<Mutex<Arc<RingBuffer>>>,
+    /// Uses RwLock so the playback callback can read without blocking (single mutex
+    /// acquisition instead of two-level lock). Swaps use write lock.
+    ring_buffer: Arc<RwLock<Arc<RingBuffer>>>,
     output_device_name: Option<String>,
 }
 
@@ -967,7 +1010,7 @@ impl AudioPlaybackStream {
         Self {
             stream: Mutex::new(None),
             active: Arc::new(Mutex::new(false)),
-            ring_buffer: Arc::new(Mutex::new(empty_rb)),
+            ring_buffer: Arc::new(RwLock::new(empty_rb)),
             output_device_name,
         }
     }
@@ -975,13 +1018,30 @@ impl AudioPlaybackStream {
     /// Swap the ring buffer to a new capture device's buffer.
     /// Call this when the active audio source changes (e.g., feed switch).
     pub fn set_ring_buffer(&self, ring_buffer: Arc<RingBuffer>) {
-        let mut rb = self.ring_buffer.lock().unwrap();
+        // Write lock for swapping — blocks only other writers, not readers (callbacks)
+        let mut rb = self.ring_buffer.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         *rb = ring_buffer;
     }
 
     pub fn start(&mut self) -> Result<(), AudioError> {
-        if *self.active.lock().unwrap() {
+        let is_active = match self.active.lock() {
+            Ok(g) => *g,
+            Err(_) => {
+                warn!("[audio-playback] active mutex poisoned — attempting restart");
+                false
+            }
+        };
+        if is_active {
             return Ok(());
+        }
+
+        // Guard against TOCTOU — prevent double streams on same device.
+        {
+            let existing = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if existing.is_some() {
+                warn!("[audio-playback] another thread already started — skipping");
+                return Ok(());
+            }
         }
 
         let host = cpal::default_host();
@@ -991,19 +1051,37 @@ impl AudioPlaybackStream {
 
         let config = self.find_output_config(&device, sample_rate, channels)?;
 
-        // Clone the shared ring buffer reference for the callback
+        // Clone references for closure capture
         let ring_buffer = Arc::clone(&self.ring_buffer);
+        let active_err = Arc::clone(&self.active);
+        let output_name = self.output_device_name.clone();
 
         let stream = device
             .build_output_stream(
                 &config.into(),
                 move |output: &mut [i16], _: &_| {
-                    // Read from the current active ring buffer (allows swapping)
-                    let rb = ring_buffer.lock().unwrap();
-                    rb.read(output);
+                    // catch_unwind + single RwLock read (no double-locking vs set_ring_buffer)
+                    // On panic, zero-fill output to prevent stale audio artifacts
+                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let rb = ring_buffer.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rb.read(output);
+                    }));
+                    if ok.is_err() {
+                        error!("[audio-playback] callback panicked — outputting silence");
+                        for sample in output.iter_mut() {
+                            *sample = 0;
+                        }
+                    }
                 },
                 move |err| {
-                    error!("[audio-playback] stream error: {}", err);
+                    // catch_unwind + active=false mirrors input callback protection
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        error!("[audio-playback] stream error: {}", err);
+                        // Mark inactive so the pipeline knows playback has stopped
+                        if let Ok(mut a) = active_err.lock() {
+                            *a = false;
+                        }
+                    }));
                 },
                 None,
             )
@@ -1011,24 +1089,24 @@ impl AudioPlaybackStream {
 
         stream.play().map_err(AudioError::PlayStreamError)?;
 
-        let mut s = self.stream.lock().unwrap();
+        let mut s = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *s = Some(stream);
         {
-            let mut a = self.active.lock().unwrap();
+            let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *a = true;
         }
 
-        info!("[audio-playback] started: device={:?}", self.output_device_name);
+        info!("[audio-playback] started: device={:?}", output_name);
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
-        let mut a = self.active.lock().unwrap();
+        let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !*a {
             return Ok(());
         }
 
-        let stream = self.stream.lock().unwrap().take();
+        let stream = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(s) = stream {
             s.pause().ok();
             drop(s);
@@ -1040,7 +1118,10 @@ impl AudioPlaybackStream {
     }
 
     pub fn is_active(&self) -> bool {
-        *self.active.lock().unwrap()
+        match self.active.lock() {
+            Ok(g) => *g,
+            Err(_) => false, // poisoned — treat as inactive
+        }
     }
 
     fn select_output_device(&self, host: &cpal::Host) -> Result<cpal::Device, AudioError> {
