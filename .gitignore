@@ -13,3 +13,7 @@ target/
 # AppImage build tools (downloaded, not source)
 tools/
 baseline-log.txt
+
+# Debug output
+out.log
+render_issue/
