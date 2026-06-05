@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
@@ -58,6 +58,8 @@ pub enum WindowCommand {
     Show,
     RedrawRequested,
     Shutdown,
+    /// Take a screenshot of the current frame and save as PNG
+    Screenshot(String),
 }
 
 pub struct WindowManager {
@@ -77,10 +79,10 @@ pub struct WindowManager {
     /// Receiver for frames from the capture thread.
     frame_receiver: Option<Receiver<IncomingFrame>>,
     device_state_receiver: Option<std::sync::mpsc::Receiver<DeviceStateRequest>>,
-    /// Last rendered frame data — persisted so render() can re-draw it when no new frame arrives.
+    /// Last rendered frame data - persisted so render() can re-draw it when no new frame arrives.
     /// Tuple: (width, height, y_plane, uv_plane). Empty uv_plane signals RGBA fallback path.
     last_frame: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
-    /// Atomic counter for frame drops from capture thread — read by render loop to show
+    /// Atomic counter for frame drops from capture thread - read by render loop to show
     /// instability indicator (yellow border) when drop rate is high.
     drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Sender for feed switch commands to the capture thread.
@@ -91,7 +93,7 @@ pub struct WindowManager {
     cursor_visible: bool,
     /// Time when the cursor was last in an edge zone.
     last_edge_time: Option<Instant>,
-    /// Cursor hide timeout — cursor hides after this duration without edge proximity.
+    /// Cursor hide timeout - cursor hides after this duration without edge proximity.
     cursor_hide_timeout_ms: u64,
     /// Last known mouse position (for egui event forwarding).
     last_mouse_pos: Option<(f32, f32)>,
@@ -99,7 +101,11 @@ pub struct WindowManager {
     device_name: String,
     /// All configured device names indexed by feed number.
     device_names: Vec<String>,
-    /// Optional telemetry recorder callback — set by main.rs when telemetry is enabled.
+    /// Per-device YUV color matrices — index matches device_names.
+    device_matrices: Vec<device_manager::YuvColorMatrix>,
+    /// Per-device YUV color ranges — index matches device_names (for range detection comparison).
+    device_ranges: Vec<device_manager::YuvColorRange>,
+    /// Optional telemetry recorder callback - set by main.rs when telemetry is enabled.
     /// Called before surface_texture.present() to record PipelineEnd timestamps.
     telemetry_recorder: Option<TelemetryRecorder>,
 }
@@ -123,6 +129,8 @@ impl WindowManager {
             event_loop_proxy: None,
             frame_receiver: None,
             device_state_receiver: None,
+            device_matrices: Vec::new(),
+            device_ranges: Vec::new(),
             last_frame: None,
             drop_counter: None,
             feed_switch_tx: None,
@@ -160,6 +168,16 @@ impl WindowManager {
                 }
             }
         }
+    }
+
+    /// Set per-device YUV color matrices (indexed by feed number).
+    pub fn set_device_matrices(&mut self, matrices: Vec<device_manager::YuvColorMatrix>) {
+        self.device_matrices = matrices;
+    }
+
+    /// Set per-device YUV color ranges (indexed by feed number).
+    pub fn set_device_ranges(&mut self, ranges: Vec<device_manager::YuvColorRange>) {
+        self.device_ranges = ranges;
     }
 
     /// Set the current device/capture card name for OSD display.
@@ -201,12 +219,21 @@ impl WindowManager {
             let now = Instant::now();
             debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
             self.active_feed = device_index;
-            // Update device name for OSD if we have names configured
+            // Update device name and YUV matrix for OSD if we have names configured
             if device_index < self.device_names.len() {
                 let new_name = &self.device_names[device_index];
                 if self.device_name != *new_name {
                     debug!("Device name changed on feed switch: '{}'", new_name);
                     self.device_name = new_name.clone();
+                }
+            }
+            // Switch YUV color matrix AND range for the target feed (if renderer is ready)
+            if device_index < self.device_matrices.len() && device_index < self.device_ranges.len() {
+                if let Some(ref mut renderer) = self.renderer {
+                    renderer.set_active_settings(
+                        self.device_matrices[device_index],
+                        self.device_ranges[device_index],
+                    );
                 }
             }
             self.latency_tracker.record_transition(now);
@@ -216,7 +243,7 @@ impl WindowManager {
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
                 overlay.show_osd();
             }
-            // Send feed switch command to capture thread (non-blocking — drop if channel full)
+            // Send feed switch command to capture thread (non-blocking - drop if channel full)
             if let Some(ref tx) = self.feed_switch_tx {
                 let _ = tx.try_send(device_index);
             }
@@ -250,7 +277,7 @@ impl WindowManager {
             // Read current drop count and reset for next measurement window
             let drops = counter.swap(0, Ordering::Relaxed);
             // Show yellow border when more than 5 frames dropped in the last second
-            // (at 60fps, this means >8% frame loss — clearly unstable)
+            // (at 60fps, this means >8% frame loss - clearly unstable)
             if drops > 5 {
                 overlay.set_instability(true);
             } else {
@@ -292,6 +319,42 @@ impl WindowManager {
         if let Some(ref mut overlay) = self.overlay {
             overlay.update_osd_info(&self.device_name, frame.width, frame.height, is_yuyv);
         }
+
+        // Use config-specified YUV color range — no auto-detection.
+        // Auto-detection was unreliable because FFmpeg's NV12 decode remaps
+        // limited-range data to full-range bytes before we can analyze them,
+        // causing false positive Full detections on standard HDMI content.
+        if !frame.y_plane.is_empty() && frame.uv_plane.len() >= 2 {
+            let idx = self.active_feed;
+            let range = self.device_ranges.get(idx)
+                .copied()
+                .unwrap_or(self.yuv_color_range);
+            let matrix = self.device_matrices.get(idx)
+                .copied()
+                .unwrap_or(device_manager::YuvColorMatrix::Bt709);
+
+            // Log Y plane stats once for manual diagnostics if needed.
+            // Look for: very narrow span (< 10) suggests corrupt/blank data;
+            // typical desktop content should have span > 50.
+            if !frame.y_plane.is_empty() && frame.y_plane.len() >= 64 {
+                let mut min_y: u32 = 255;
+                let mut max_y: u32 = 0;
+                for i in (0..std::cmp::min(frame.y_plane.len(), 1024)).step_by(16) {
+                    min_y = min_y.min(frame.y_plane[i] as u32);
+                    max_y = max_y.max(frame.y_plane[i] as u32);
+                }
+                debug!(
+                    "Y plane stats [feed {}, range={:?}]: Y=[{:?}, {:?}] span={}",
+                    idx, range, min_y, max_y, max_y.saturating_sub(min_y)
+                );
+            }
+
+            // Ensure renderer pipeline matches config.
+            if let Some(ref mut renderer) = self.renderer {
+                renderer.set_active_settings(matrix, range);
+            }
+        }
+
         self.last_frame = Some((frame.width, frame.height, frame.y_plane, frame.uv_plane));
     }
 
@@ -316,11 +379,11 @@ impl WindowManager {
     ///
     /// # Arguments
     ///
-    /// * `frame_receiver` — A `crossbeam::channel::Receiver<IncomingFrame>` for
+    /// * `frame_receiver` - A `crossbeam::channel::Receiver<IncomingFrame>` for
     ///   receiving frames from the capture thread.
-    /// * `device_state_receiver` — A `std::sync::mpsc::Receiver<DeviceStateRequest>`
+    /// * `device_state_receiver` - A `std::sync::mpsc::Receiver<DeviceStateRequest>`
     ///   for receiving device state changes from the device monitor.
-    /// * `redraw_proxy_holder` — Shared holder for the EventLoopProxy, set before
+    /// * `redraw_proxy_holder` - Shared holder for the EventLoopProxy, set before
     ///   the event loop starts so the capture thread can use it to wake the loop.
     pub fn run(
         mut self,
@@ -328,7 +391,7 @@ impl WindowManager {
         device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>,
         redraw_proxy_holder: std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>,
     ) {
-        info!("Starting winit event loop (WaitUntil mode — timeout-based idle)");
+        info!("Starting winit event loop (WaitUntil mode - timeout-based idle)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
         let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
@@ -341,6 +404,8 @@ impl WindowManager {
         self.event_loop_proxy = Some(proxy.clone());
         // Make the proxy available to the capture thread via the shared holder.
         *redraw_proxy_holder.lock().unwrap() = Some(proxy.clone());
+        // Also expose to the global signal handler (for graceful `kill` shutdown).
+        *super::SIGNAL_PROXY.lock().unwrap() = Some(proxy.clone());
 
         let mut handler = WindowAppHandler::new(self);
         event_loop.run_app(&mut handler).expect("Event loop failed");
@@ -356,7 +421,7 @@ struct OverlayRenderer {
     shader: wgpu::ShaderModule,
     /// Render pipeline
     pipeline: wgpu::RenderPipeline,
-    /// Vertex buffer — currently unused; overlay renders via temp buffers.
+    /// Vertex buffer - currently unused; overlay renders via temp buffers.
     #[allow(dead_code)]
     vertex_buffer: wgpu::Buffer,
     /// Index buffer
@@ -369,7 +434,7 @@ struct OverlayRenderer {
     device: wgpu::Device,
     /// Queue (for writing buffer data)
     queue: wgpu::Queue,
-    /// Surface format — pipeline must match actual swap chain texture format.
+    /// Surface format - pipeline must match actual swap chain texture format.
     /// Can change after a compositor switch / display reconfiguration.
     surface_format: wgpu::TextureFormat,
 }
@@ -508,10 +573,15 @@ impl OverlayRenderer {
     /// Ensure the overlay pipeline matches the actual swap chain texture format.
     /// Recreates the pipeline if the format changed (e.g., after compositor switch).
     fn ensure_pipeline(&mut self, view_format: wgpu::TextureFormat) {
-        if self.surface_format == view_format {
+        // Only recreate if the actual pixel format and sRGB flag match.
+        // The overlay pipeline is created with Rgba8Unorm (linear), but
+        // swap chain textures can be Rgba8UnormSrgb - these are NOT
+        // render-pass-compatible even though memory layout is identical.
+        let needs_recreate = self.surface_format != view_format;
+        if !needs_recreate {
             return;
         }
-        debug!("Overlay pipeline format mismatch: expected {:?}, got {:?} — recreating", self.surface_format, view_format);
+        debug!("Overlay pipeline format mismatch: expected {:?}, got {:?} - recreating", self.surface_format, view_format);
         self.surface_format = view_format;
 
         let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -661,9 +731,9 @@ struct WindowAppHandler {
     egui_ctx: egui::Context,
     /// Simple wgpu overlay renderer (draws textured quad on top of video).
     overlay_renderer: Option<OverlayRenderer>,
-    /// Track whether we have a new frame to render — skip render pass if nothing changed.
+    /// Track whether we have a new frame to render - skip render pass if nothing changed.
     frame_dirty: bool,
-    /// Timestamp of the last 'Q' key press — used for double-tap quit (within 500ms).
+    /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
     last_q_press: Instant,
 }
 
@@ -724,7 +794,7 @@ impl WindowAppHandler {
         }).map_err(|e| format!("Failed to request wgpu device: {}", e))?;
 
         let caps = surface.get_capabilities(&adapter);
-        // Use non-sRGB format to avoid double gamma correction —
+        // Use non-sRGB format to avoid double gamma correction -
         // YUV→RGB shader produces linear RGB, and OBS also renders
         // linear RGB without sRGB swapchain gamma.
         let format = caps.formats.iter()
@@ -739,7 +809,7 @@ impl WindowAppHandler {
             height,
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            
+
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -751,9 +821,9 @@ impl WindowAppHandler {
         );
 
         // Create simple wgpu overlay renderer (draws colored rects on top of video).
-        // Use a fallback format — the pipeline will be recreated at render time
+        // Use a fallback format - the pipeline will be recreated at render time
         // if the actual swap chain texture format differs (handles compositor switches).
-        // Linear (no auto-gamma) — overlay UI elements are solid colors, no sRGB needed
+        // Linear (no auto-gamma) - overlay UI elements are solid colors, no sRGB needed
         let overlay_format = wgpu::TextureFormat::Rgba8Unorm;
         self.overlay_renderer = Some(OverlayRenderer::new(&renderer.device, &renderer.queue, overlay_format));
 
@@ -762,12 +832,12 @@ impl WindowAppHandler {
         self.wm.overlay = Some(Overlay::default());
         self.wm.visible = true;
 
-        info!("Renderer initialized successfully — window visible, surface configured");
+        info!("Renderer initialized successfully - window visible, surface configured");
         Ok(())
     }
 
     fn render(&mut self) {
-        // Module-level frame counter — incremented for metrics; actual logging done in callers.
+        // Module-level frame counter - incremented for metrics; actual logging done in callers.
         static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
         let _ = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -795,7 +865,7 @@ impl WindowAppHandler {
             }
             let upload_elapsed = t_upload.elapsed();
 
-            // Acquire surface texture ONCE per frame — must present before next acquire.
+            // Acquire surface texture ONCE per frame - must present before next acquire.
             let surface_texture = match renderer.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t) => t,
                 _ => return,
@@ -831,8 +901,8 @@ impl WindowAppHandler {
                 }
 
                 // Tessellate egui shapes and render with our own wgpu pipeline.
-                // (egui-wgpu uses an incompatible Rgb10a2Unorm pipeline — we use the actual surface format.)
-                // Tessellation not used — we render egui shapes via custom renderer (Phase 3).
+                // (egui-wgpu uses an incompatible Rgb10a2Unorm pipeline - we use the actual surface format.)
+                // Tessellation not used - we render egui shapes via custom renderer (Phase 3).
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -866,7 +936,7 @@ impl WindowAppHandler {
                                 occlusion_query_set: None,
                                 multiview_mask: None,
                             });
-                            render_pass.set_pipeline(&renderer.pipeline_yuv);
+                            render_pass.set_pipeline(renderer.active_pipeline());
                             render_pass.set_bind_group(0, bg, &[]);
                             render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
                             render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
@@ -917,14 +987,14 @@ impl WindowAppHandler {
                                 (sw - 272.0, 8.0), (12.0, 12.0), dot_color, (sw, sh));
                         }
 
-                        // 2. Feed switch flash — centered semi-transparent white rectangle.
+                        // 2. Feed switch flash - centered semi-transparent white rectangle.
                         if self.wm.overlay.as_ref().map_or(false, |o| o.has_feed_flash()) {
                             encoder = overlay.draw_rect(
                                 encoder, surface_texture.texture.format(), &output_view,
                                 (sw * 0.3, sh * 0.3), (sw * 0.4, sh * 0.4), [1.0, 1.0, 1.0, 0.15], (sw, sh));
                         }
 
-                        // 3. Error overlay — dark fill + red border on edges.
+                        // 3. Error overlay - dark fill + red border on edges.
                         if self.wm.overlay.as_ref().map_or(false, |o| o.get_error_state() != crate::overlay::ErrorState::None) {
                             info!("OVERLAY: error overlay active (state={:?})", self.wm.overlay.as_ref().unwrap().get_error_state());
                             encoder = overlay.draw_rect(
@@ -936,14 +1006,14 @@ impl WindowAppHandler {
                             encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (sw - border, 0.0), (border, sh), [1.0, 0.0, 0.0, 0.8], (sw, sh));
                         }
 
-                        // 4. Telemetry strip — left-side dark bar when telemetry is active.
+                        // 4. Telemetry strip - left-side dark bar when telemetry is active.
                         if self.wm.overlay.as_ref().map_or(false, |o| o.has_telemetry()) {
                             encoder = overlay.draw_rect(
                                 encoder, surface_texture.texture.format(), &output_view,
                                 (0.0, sh - 120.0), (60.0, 120.0), [0.0, 0.0, 0.0, 0.5], (sw, sh));
                         }
 
-                        // 5. Instability indicator — yellow border on all edges.
+                        // 5. Instability indicator - yellow border on all edges.
                         if self.wm.overlay.as_ref().map_or(false, |o| o.get_instability()) {
                             let border = 4.0;
                             encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (sw, border), [1.0, 1.0, 0.0, 0.8], (sw, sh));
@@ -978,10 +1048,10 @@ impl WindowAppHandler {
                         if use_yuv_path { "YUV" } else { "RGBA" });
                 }
             } else {
-                // No new frame — just present the existing surface (vsync only, minimal GPU work)
+                // No new frame - just present the existing surface (vsync only, minimal GPU work)
                 surface_texture.present();
             }
-            // Single present call — matches the single get_current_texture() above.
+            // Single present call - matches the single get_current_texture() above.
             // (handled above inside if/else)
 
             // Record PipelineEnd telemetry with frame correlation ID (FR14).
@@ -1003,7 +1073,7 @@ impl WindowAppHandler {
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }
-            // RedrawRequested: capture thread woke us up — process frames and render
+            // RedrawRequested: capture thread woke us up - process frames and render
             WindowCommand::RedrawRequested => {
                 let redraw_start = std::time::Instant::now();
 
@@ -1025,7 +1095,7 @@ impl WindowAppHandler {
                 // Mark dirty only if we actually received frames
                 self.frame_dirty = !collected.is_empty();
 
-                // Render immediately — don't wait for next about_to_wait
+                // Render immediately - don't wait for next about_to_wait
                 self.render();
 
                 let redraw_elapsed = redraw_start.elapsed();
@@ -1039,13 +1109,16 @@ impl WindowAppHandler {
                     );
                 }
             }
-            // Shutdown handled in user_event() — no-op here to avoid double-exit
+            // Shutdown handled in user_event() - no-op here to avoid double-exit
             WindowCommand::Shutdown => {}
+            WindowCommand::Screenshot(path) => {
+                self.wm.take_screenshot(&path);
+            }
         }
     }
 
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
-        // Only process key presses — ignore releases and auto-repeat.
+        // Only process key presses - ignore releases and auto-repeat.
         // Without this guard, KEYUP fires ~0ms after KEYDOWN and triggers
         // false-positive double-tap checks (0ms < 500ms).
         if event.state != winit::event::ElementState::Pressed {
@@ -1057,21 +1130,21 @@ impl WindowAppHandler {
             return;
         }
 
-        // Graceful exit via Escape key — primary quit method
+        // Graceful exit via Escape key - primary quit method
         if let winit::keyboard::Key::Character(ch) = &event.logical_key {
             // Double-tap 'Q' within 500ms → shutdown (backup quit method)
             // Case-insensitive so Shift+Q also works.
             if ch.eq_ignore_ascii_case("q") {
                 let now = Instant::now();
                 if now.duration_since(self.last_q_press) < Duration::from_millis(500) {
-                    info!("Double-tap Q detected — triggering graceful shutdown");
+                    info!("Double-tap Q detected - triggering graceful shutdown");
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         let _ = proxy.send_event(WindowCommand::Shutdown);
                     }
                     return;
                 }
                 self.last_q_press = now;
-                debug!("Single Q press — waiting for double-tap (500ms window)");
+                debug!("Single Q press - waiting for double-tap (500ms window)");
                 return;
             }
             // Ctrl+C to shutdown (when window has focus)
@@ -1085,7 +1158,7 @@ impl WindowAppHandler {
 
         // Escape key → graceful shutdown (primary quit method)
         if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::Escape)) {
-            info!("Escape key pressed — triggering graceful shutdown");
+            info!("Escape key pressed - triggering graceful shutdown");
             if let Some(proxy) = &self.wm.event_loop_proxy {
                 let _ = proxy.send_event(WindowCommand::Shutdown);
             }
@@ -1101,6 +1174,33 @@ impl WindowAppHandler {
             // Get the current modifier state from the input manager
             // (updated by ModifiersChanged events above)
             let modifiers = self.wm.input_manager.modifiers();
+
+            // Check for Ctrl+S shortcut → screenshot
+            if code == winit::keyboard::KeyCode::KeyS && modifiers.control_key() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let dir = self.wm.config
+                    .screenshot_directory
+                    .as_deref()
+                    .map(|d| {
+                        if d.starts_with("~/") {
+                            std::env::home_dir()
+                                .map(|h| format!("{}{}", h.display(), &d[1..]))
+                                .unwrap_or_else(|| d.to_string())
+                        } else {
+                            d.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "/tmp".to_string());
+                let path = format!("{}/project-x-screenshot-{}.png", dir, ts);
+                info!("Screenshot triggered (Ctrl+S) → {}", path);
+                if let Some(proxy) = &self.wm.event_loop_proxy {
+                    let _ = proxy.send_event(WindowCommand::Screenshot(path));
+                }
+                return;
+            }
             let text = match &event.logical_key {
                 Key::Character(ch) => Some(ch.as_str()),
                 _ => None,
@@ -1127,6 +1227,9 @@ impl WindowAppHandler {
                             };
                             let prev_feed = prev_dev + 1; // Convert to 1-based
                             let _ = proxy.send_event(WindowCommand::SwitchFeed(prev_feed));
+                        }
+                        InputEvent::Screenshot(path) => {
+                            let _ = proxy.send_event(WindowCommand::Screenshot(path));
                         }
                         _ => {}
                     }
@@ -1162,8 +1265,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     ) {
         match &event {
             WindowEvent::CloseRequested => {
-                // User clicked the close button — exit cleanly.
-                debug!("CloseRequested — shutting down");
+                // User clicked the close button - exit cleanly.
+                debug!("CloseRequested - shutting down");
                 if let Some(proxy) = &self.wm.event_loop_proxy {
                     let _ = proxy.send_event(WindowCommand::Shutdown);
                 }
@@ -1171,7 +1274,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::RedrawRequested => {
                 let redraw_start = std::time::Instant::now();
 
-                // Frame arrived — collect frames first to avoid borrow conflict
+                // Frame arrived - collect frames first to avoid borrow conflict
                 let mut collected: Vec<IncomingFrame> = Vec::new();
                 if let Some(ref receiver) = self.wm.frame_receiver {
                     while let Ok(frame) = receiver.try_recv() {
@@ -1351,6 +1454,20 @@ impl WindowManager {
         }
     }
 
+    /// Capture the current rendered frame and save as PPM (Portable Pixmap).
+    /// Uses wgpu buffer readback from the last YUV frame data.
+    pub fn take_screenshot(&mut self, path: &str) {
+        info!("Taking screenshot to {}", path);
+
+        if let Some(ref mut renderer) = self.renderer {
+            if let Err(e) = renderer.capture_frame_ppm(path) {
+                warn!("Screenshot failed: {}", e);
+            }
+        } else {
+            warn!("No renderer available for screenshot");
+        }
+    }
+
     fn build_window_attrs(&self) -> winit::window::WindowAttributes {
         let mut attrs = winit::window::WindowAttributes::default()
             .with_title(&self.config.title)
@@ -1365,7 +1482,7 @@ impl WindowManager {
         }
 
         // Apply window position if x/y are set (non-negative).
-        // monitor_index is a separate setting — positioning works independently.
+        // monitor_index is a separate setting - positioning works independently.
         if self.config.x >= 0 && self.config.y >= 0 {
             attrs = attrs.with_position(winit::dpi::Position::Physical(
                 winit::dpi::PhysicalPosition::new(self.config.x, self.config.y),

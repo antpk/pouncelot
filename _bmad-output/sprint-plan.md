@@ -42,27 +42,27 @@
 | 10.0 | MJPEG Source Quality Investigation | done | High |
 | 10.1 | UI Overlay Mouse Interaction & Edge Detection | done | High |
 | 10.2 | Audio Capture & Low-Latency Playback | done | Medium |
-| 11.0 | Fix OSD Rendering — egui shapes never submitted to GPU (P0) | todo | P0 |
-| 11.1 | Add Graceful Exit Mechanism: Escape + double-tap Q (P0) | todo | P0 |
-| 11.2 | Config Scaffolding on First Run (P0) | todo | P0 |
-| 11.3 | Add --list-devices CLI Flag (P0) | todo | P0 |
-| 11.4 | Complete Telemetry Implementation: wire PipelineEnd + periodic flush (FR14) (P1) | todo | P1 |
-| 11.5 | Add CI Testing Pipeline: cargo test + clippy + fmt (P1) | todo | P1 |
-| 11.6 | Fix Benchmark Infrastructure: measure real throughput, not sleep() (P1) | todo | P1 |
-| 11.7 | Fix V4L2 G_CTRL IOCTL Number: wrong bitmask produces ENOTTY (P1) | todo | P1 |
-| 11.8 | Fix FrameConverter Panic Leak: .take()/.replace() loses frames on panic (P1) | todo | P1 |
-| 11.9 | Update Documentation: config schema, keyboard controls, known issues (P1) | todo | P1 |
-| 11.10 | Create Hardware Compatibility Matrix (P2) | todo | P2 |
-| 11.11 | Add Crash Recovery for Unattended Operation via systemd service (P2) | todo | P2 |
-| 11.12 | Competitive Analysis: Project X vs OBS latency and resource overhead (P2) | todo | P2 |
-| 12.0 | Eliminate Double-Locking in BufferPool: hot path latency spike (~5-10µs) (P1) | todo | P1 |
-| 12.1 | Replace Raw Pointers in Renderer: UB on Wayland device loss (P1) | todo | P1 |
-| 12.2 | Consolidate Audio Error Handling: 26 unwraps → graceful recovery (P2) | todo | P2 |
-| 12.3 | Fix FrameConverter Panic Leak: .take()/.replace() loses frames on panic (P1) | todo | P1 |
-| 12.4 | Implement Frame Dedup Prevention: FFmpeg returning duplicate frames (P2) | todo | P2 |
-| 12.5 | Fix FPS Throttling Imprecision: timer granularity variance (P3) | todo | P3 |
-| 12.6 | Consolidate Duplicate Config Types: maintenance burden across crates (P3) | todo | P3 |
-| 12.7 | Audit Orphaned frame_notify_receiver: dead code removal (P3) | todo | P3 |
+| 11.0 | Fix OSD Rendering — egui shapes never submitted to GPU (P0) | done | P0 |
+| 11.1 | Add Graceful Exit Mechanism: Escape + double-tap Q (P0) | done | P0 |
+| 11.2 | Config Scaffolding on First Run (P0) | done | P0 |
+| 11.3 | Add --list-devices CLI Flag (P0) | done | P0 |
+| 11.4 | Complete Telemetry Implementation: wire PipelineEnd + periodic flush (FR14) (P1) | done | P1 |
+| 11.5 | Add CI Testing Pipeline: cargo test + clippy + fmt (P1) | done | P1 |
+| 11.6 | Fix Benchmark Infrastructure: measure real throughput, not sleep() (P1) | done | P1 |
+| 11.7 | Fix V4L2 G_CTRL IOCTL Number: wrong bitmask produces ENOTTY (P1) | done | P1 |
+| 11.8 | Fix FrameConverter Panic Leak: .take()/.replace() loses frames on panic (P1) | done | P1 |
+| 11.9 | Update Documentation: config schema, keyboard controls, known issues (P1) | done | P1 |
+| 11.10 | Create Hardware Compatibility Matrix (P2) | done | P2 |
+| 11.11 | Add Crash Recovery for Unattended Operation via systemd service (P2) | done | P2 |
+| 11.12 | Competitive Analysis: Project X vs OBS latency and resource overhead (P2) | done | P2 |
+| 12.0 | Eliminate Double-Locking in BufferPool: hot path latency spike (~5-10µs) (P1) | done | P1 |
+| 12.1 | Replace Raw Pointers in Renderer: UB on Wayland device loss (P1) | done | P1 |
+| 12.2 | Consolidate Audio Error Handling: 26 unwraps → graceful recovery (P2) | done | P2 |
+| 12.3 | Fix FrameConverter Panic Leak: .take()/.replace() loses frames on panic (P1) | done | P1 |
+| 12.4 | Implement Frame Dedup Prevention: FFmpeg returning duplicate frames (P2) | abandoned | P2 |
+| 12.5 | Fix FPS Throttling Imprecision: timer granularity variance (P3) | done | P3 |
+| 12.6 | Consolidate Duplicate Config Types: maintenance burden across crates (P3) | done | P3 |
+| 12.7 | Audit Orphaned frame_notify_receiver: dead code removal (P3) | done | P3 |
 
 ---
 **Epic 11:** Review-driven critical fixes from May 2026 roundtable. Covers P0 blockers (OSD rendering, exit mechanism, config scaffolding, device discovery), P1 reliability items (telemetry wiring, CI testing, benchmark fix, V4L2 ioctl fix, frame leak fix, documentation), and P2 hardening (compatibility matrix, crash recovery, competitive analysis).

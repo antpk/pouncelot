@@ -49,6 +49,7 @@ use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
 use std::env;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,6 +82,7 @@ fn to_windowing_config(config: &device_manager::WindowConfig) -> windowing::Wind
         decorationless: config.decorationless,
         transparent: config.transparent,
         resizable: config.resizable,
+        screenshot_directory: config.screenshot_directory.clone(),
     }
 }
 
@@ -201,6 +203,8 @@ fn generate_sample_config(config_path: &Path) -> Result<(), String> {
 
     Ok(())
 }
+
+
 
 /// Determine whether to use mock capture (for testing without hardware).
 fn use_mock_capture() -> bool {
@@ -818,6 +822,13 @@ fn main() {
         .first()
         .map(|d| d.yuv_color_range)
         .unwrap_or(device_manager::YuvColorRange::Full);
+    // Load per-device YUV color matrices for dynamic shader switching.
+    let device_matrices: Vec<device_manager::YuvColorMatrix> = config
+        .devices
+        .iter()
+        .map(|d| d.yuv_color_matrix)
+        .collect();
+    info!("YUV conversion: range={:?}, matrices=[{:?}]", yuv_color_range, device_matrices);
     let brightness_offset = config
         .devices
         .first()
@@ -860,9 +871,16 @@ fn main() {
     let device_count = config.devices.len();
     let mut wm = WindowManager::new(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count);
 
-    // Wire all device names to WindowManager for OSD display.
+    // Wire all device names, matrices, and ranges to WindowManager.
     let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
     wm.set_device_names(device_names.clone());
+    wm.set_device_matrices(device_matrices);
+    let device_ranges: Vec<device_manager::YuvColorRange> = config
+        .devices
+        .iter()
+        .map(|d| d.yuv_color_range)
+        .collect();
+    wm.set_device_ranges(device_ranges);
     if let Some(first_name) = device_names.first() {
         info!("Initial device: '{}'", first_name);
     }
@@ -883,7 +901,7 @@ fn main() {
     // Wire device monitor callback to WindowManager via channel
     let (callback, device_state_rx) = windowing::wire_device_monitor();
     monitor.on_state_change(callback);
-    monitor.start();
+    let monitor_handle = monitor.start();
     info!(
         "Device monitor started (poll_interval={}ms)",
         monitor.config().poll_interval.as_millis()
@@ -1021,7 +1039,7 @@ fn main() {
         config.clone(),
         shutdown.clone(),
         drop_counter.clone(),
-        redraw_proxy_holder,
+        redraw_proxy_holder.clone(),
         feed_switch_rx,
         #[cfg(feature = "audio")]
         audio_pipeline.as_ref().expect("audio pipeline should be initialized").clone(),
@@ -1034,8 +1052,106 @@ fn main() {
         config.pipeline.fps
     );
 
+    // Spawn stdin command handler thread
+    {
+        let proxy_clone = redraw_proxy_holder.clone();
+        std::thread::Builder::new()
+            .name("stdin-cmd".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    let line = match line {
+                        Ok(l) => l,
+                        Err(_) => break,
+                    };
+                    let parts: Vec<&str> = line.trim().split_whitespace().collect();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    match parts[0] {
+                        "screenshot" | "ss" => {
+                            let path = if parts.len() > 1 {
+                                parts[1].to_string()
+                            } else {
+                                let ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0);
+                                format!("/tmp/project-x-screenshot-{}.png", ts)
+                            };
+                            info!("stdin: screenshot → {}", path);
+                            if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
+                                let _ = proxy.send_event(windowing::WindowCommand::Screenshot(path));
+                            }
+                        }
+                        "feed" | "f" => {
+                            if parts.len() > 1 {
+                                if let Ok(feed_num) = parts[1].parse::<usize>() {
+                                    info!("stdin: switch to feed {}", feed_num);
+                                    // Directly send via WM's event_loop_proxy
+                                    // The WindowCommand::SwitchFeed will be processed by the window app handler
+                                    if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
+                                        let _ = proxy.send_event(windowing::WindowCommand::SwitchFeed(feed_num));
+                                    }
+                                } else {
+                                    eprintln!("Invalid feed number: {}", parts[1]);
+                                }
+                            } else {
+                                eprintln!("Usage: feed <number>");
+                            }
+                        }
+                        "quit" | "exit" | "q" => {
+                            info!("stdin: quit requested");
+                            if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
+                                let _ = proxy.send_event(windowing::WindowCommand::Shutdown);
+                            }
+                            break;
+                        }
+                        "help" | "h" => {
+                            println!("Commands:");
+                            println!("  screenshot [path] — capture current frame as PNG");
+                            println!("  feed <number>     — switch to a different feed");
+                            println!("  quit              — exit the application");
+                        }
+                        other => {
+                            eprintln!("Unknown command: {}. Type 'help' for usage.", other);
+                        }
+                    }
+                }
+            })
+            .expect("Failed to spawn stdin handler thread");
+    }
+
+    info!("Stdin command handler started. Type 'help' for commands.");
+
     // Set the drop counter on WindowManager before starting the event loop
     wm.set_drop_counter(drop_counter);
+
+    // Register SIGINT/SIGTERM handler so `kill` can gracefully stop the app.
+    // The signal handler wakes up the winit event loop via Shutdown command,
+    // and sets the shutdown flag so the capture thread exits cleanly.
+    // Register SIGINT/SIGTERM via signal-hook's background-thread approach.
+    let proxy_holder = windowing::SIGNAL_PROXY.clone();
+    std::thread::spawn(move || {
+        let mut signals = signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+        ]).expect("Failed to create signal handler");
+        for sig in signals.forever() {
+            if sig == signal_hook::consts::SIGTERM || sig == signal_hook::consts::SIGINT {
+                info!("Signal {} received, sending Shutdown event", sig);
+                if let Some(proxy) = &*proxy_holder.lock().unwrap() {
+                    if proxy.send_event(windowing::WindowCommand::Shutdown).is_ok() {
+                        info!("Shutdown event sent to winit event loop");
+                    } else {
+                        error!("Failed to send Shutdown event (event loop may have exited)");
+                    }
+                } else {
+                    error!("SIGNAL_PROXY is empty — signal received before event loop started");
+                }
+            }
+        }
+    });
 
     // Start the winit event loop
     // The WindowManager's run() method accepts the frame receiver
@@ -1050,8 +1166,22 @@ fn main() {
     shutdown.store(true, Ordering::Relaxed);
     info!("Shutdown flag set — waiting for capture thread");
 
+    // Give the capture thread time to notice the flag and exit.
+    // It checks every ~16ms (at 60fps), so wait up to 500ms.
+    for _ in 0..50 {
+        if !capture_handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        } else {
+            break;
+        }
+    }
+
     // 2. Stop the device monitor
     monitor.stop();
+    // Wait for the monitor thread to exit cleanly.
+    if let Err(e) = monitor_handle.stop_and_join() {
+        error!("Monitor thread panicked: {:?}", e);
+    }
     info!("Device monitor stopped");
 
     // 3. Join the capture thread (should exit quickly after shutdown flag)
@@ -1060,11 +1190,60 @@ fn main() {
     }
     info!("Capture thread joined");
 
-    // 4. WindowManager::run() has already returned, which means:
+    // 4. Device monitor is already stopped (monitor.stop() was called above).
+    info!("Device monitor stopped");
+
+    // 5. Kill any remaining project-x processes (including orphaned children).
+    let my_pid = std::process::id();
+    if let Ok(output) = std::process::Command::new("pgrep")
+        .args(["-f", "project-x"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid != my_pid {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                }
+            }
+        }
+    }
+
+    // 6. WindowManager::run() has already returned, which means:
     //    - The GTK window has been destroyed (via WindowCommand::Shutdown or CloseRequested)
     //    - The event loop has exited
     //    - All GTK resources are freed
 
+    // At-exit: kill any remaining project-x processes left behind.
+    let my_pid = std::process::id();
+    if let Ok(output) = std::process::Command::new("pgrep")
+        .args(["-f", "project-x"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid != my_pid && pid != std::process::id() {
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+                }
+            }
+        }
+    }
+
+    // At-exit: aggressively clean up any remaining project-x processes.
+    // This handles the case where kill/SIGTERM killed the process before
+    // we could finish the shutdown sequence, leaving orphaned threads behind.
+    let my_pid = std::process::id();
+    if let Ok(output) = std::process::Command::new("pgrep")
+        .args(["-f", "project-x"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid != my_pid {
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+                }
+            }
+        }
+    }
     info!("Shutdown complete (exit code 0)");
 }
 
@@ -1362,6 +1541,7 @@ mod tests {
             decorationless: true,
             transparent: false,
             resizable: false,
+            screenshot_directory: None,
         };
         let _wm = windowing::WindowManager::new(
             config,

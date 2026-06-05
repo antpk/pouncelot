@@ -2292,6 +2292,13 @@ impl V4l2CaptureProvider {
         let copy_len = std::cmp::min(data.len(), yuyv_plane.len());
         yuyv_plane[..copy_len].copy_from_slice(&data[..copy_len]);
 
+        // Log raw first 16 bytes of YUYV422 data for diagnostics (Y0,U,Y1,V,...).
+        // This verifies the V4L2 capture delivers actual color content.
+        if count < 5 && copy_len >= 16 {
+            debug!("V4L2 YUYV raw first 16 bytes [{}x{}]: {:?}",
+                self.width, self.height, &data[..16]);
+        }
+
         if count < 5 || count % 60 == 0 {
             debug!(
                 "YUYV frame {}: {} bytes ({}x{})",

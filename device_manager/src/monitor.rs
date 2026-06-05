@@ -166,8 +166,6 @@ impl DeviceMonitor {
             thread: None,
         };
 
-        let _ = _handle; // Consumed to avoid warnings
-
         let thread = std::thread::spawn(move || {
             let mut state_map = last_known_states.lock().unwrap();
 

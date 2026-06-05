@@ -1,5 +1,16 @@
 # Epic 12: Correctness, Performance & Maintainability Hardening
 
+## Metadata
+
+| Field | Value |
+|-------|-------|
+| **Status** | Complete — 7 Delivered, 1 Abandoned |
+| **Review Date** | 2026-07-04 |
+| **Review Groups** | A, B, C (8 stories reviewed) |
+| **Retrospective** | Completed (`epic-12-retrospective.md`) |
+| **Last Verified** | 2026-07-04 by subagent review pass |
+| **Review Files** | `review-story-12-group-a.md`, `review-story-12-group-b.md`, `review-story-12-group-c.md` |
+
 ## Goal
 Address deep technical issues identified in the May 2026 roundtable review that affect correctness, latency reliability, crash resilience, and long-term maintainability. These items were intentionally deferred from Epic 11 because they don't block first-run usability but do block production readiness.
 

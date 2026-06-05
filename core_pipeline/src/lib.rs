@@ -638,6 +638,21 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
         let yuyv_plane_data = video.data(0);
         // Use exact capacity — width * height * 2 bytes for YUYV422
         let expected_size = (width as usize) * (height as usize) * 2;
+        
+        // Log detailed sampling of raw YUYV422 data to detect stride/padding issues.
+        if yuyv_plane_data.len() >= 64 {
+            // Sample the first row at specific pixel positions
+            let sample_offsets = [0, 8, 16, 32, 64, 128, 256];
+            for off in sample_offsets.iter().filter(|&&o| o * 4 + 3 < yuyv_plane_data.len()) {
+                debug!("YUYV row0@byte{}: Y={},U={},Y={},V={}",
+                    off,
+                    yuyv_plane_data[*off],
+                    yuyv_plane_data[*off + 1],
+                    yuyv_plane_data[*off + 2],
+                    yuyv_plane_data[*off + 3]);
+            }
+        }
+
         let mut yuyv_packed = Vec::with_capacity(expected_size);
 
         if yuyv_stride == width as usize * 2 {
@@ -654,12 +669,75 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
             }
         }
 
+        // Log UV values in first row to check chroma range.
+        if yuyv_packed.len() >= width as usize * 2 {
+            let first_row = &yuyv_packed[..width as usize * 2];
+            let mut u_vals: Vec<u8> = Vec::with_capacity(32);
+            let mut v_vals: Vec<u8> = Vec::with_capacity(32);
+            for i in (0..first_row.len().min(128)).step_by(4) {
+                u_vals.push(first_row[i + 1]);
+                v_vals.push(first_row[i + 3]);
+            }
+            debug!("UV first_row: U={:?} V={:?}", u_vals, v_vals);
+        }
+debug!("YUYV422 packed: {} bytes, stride={} (expected_row_bytes={} = w*2)", yuyv_packed.len(), yuyv_stride, width as usize * 2);
+
+        // Sample multiple rows to check if UV data varies across the frame.
+        // Row0 byte_offset=0, Row1 byte_offset=width*2, etc.
+        if expected_size >= (width as usize) * (height as usize) * 2 {
+            let row_stride = yuyv_stride;
+            for row in [0, 100, 500, height as usize / 2].iter().take_while(|&&r| r < height as usize) {
+                let base = row * row_stride;
+                if base + 7 < yuyv_packed.len() {
+                    debug!("YUYV422 row{}@byte{}: Y={},U={},Y={},V={}",
+                        row, base,
+                        yuyv_packed[base], yuyv_packed[base+1],
+                        yuyv_packed[base+2], yuyv_packed[base+3]);
+                }
+                // Also sample the middle of the row
+                if base + (width as usize - 4) < yuyv_packed.len() {
+                    let mid = base + (width as usize - 4);
+                    debug!("YUYV422 row{}@byte{}(end): Y={},U={},Y={},V={}",
+                        row, mid,
+                        yuyv_packed[mid], yuyv_packed[mid+1],
+                        yuyv_packed[mid+2], yuyv_packed[mid+3]);
+                }
+            }
+        }
+        if yuyv_packed.len() >= 64 {
+            debug!("YUYV422 PACKED first 64 bytes: {:?}", &yuyv_packed[..64]);
+        }
+
         // Use pooled buffers — pre-allocated, filled in-place, then cloned for channel send.
         // The pool eliminates per-frame heap allocation churn; cloning is a single memcpy
         // (no allocator pressure) since the data is immediately moved to the renderer.
         match capture.yuv_plane_pool.split_yuyv422_to_planes(&yuyv_packed, width, height) {
             Some((y_slice, uv_slice)) => {
                 debug!("YUYV planes: Y={} bytes, UV={} bytes (full-res split)", y_slice.len(), uv_slice.len());
+                // Log pixel samples for diagnostics — sample multiple positions.
+                if y_slice.len() >= width as usize && uv_slice.len() >= 8 {
+                    let w = width as usize;
+                    let h = height as usize;
+                    debug!("YUYV split: Y={} bytes ({}×{}) UV={} bytes", y_slice.len(), w, h, uv_slice.len());
+                    // Sample Y at key positions
+                    let y00 = y_slice[0];
+                    let y_w2 = y_slice[w / 2];
+                    let y_end = y_slice[w - 1];
+                    debug!("Y plane: Y0={}, Ymid={}, Ylast={}",
+                        y00, y_w2, y_end);
+                    // UV is interleaved U,V for each chroma block (half-width)
+                    let uv_w2 = (w / 2) / 2; // UV index for middle of row
+                    let uv_end2 = (w - 4) * 2; // UV byte index near end of row
+                    if uv_slice.len() > uv_w2 * 2 + 1 {
+                        debug!("UV plane: [0,1]=({},{}) mid[{},{}]=({},{})",
+                            uv_slice[0], uv_slice[1],
+                            uv_w2*2, uv_w2*2+1, uv_slice[uv_w2*2], uv_slice[uv_w2*2+1]);
+                    }
+                    if uv_end2 + 1 < uv_slice.len() {
+                        debug!("UV plane end: [{}]={}, [{}]={}",
+                            uv_end2, uv_slice[uv_end2], uv_end2+1, uv_slice[uv_end2+1]);
+                    }
+                }
                 Ok(Some((width, height, y_slice.to_vec(), uv_slice.to_vec())))
             }
             None => Err("Failed to split YUYV planes".to_string()),

@@ -1,5 +1,16 @@
 # Epic 11: Reliability & Usability — Critical Fixes (Review-Driven)
 
+## Metadata
+
+| Field | Value |
+|-------|-------|
+| **Status** | Complete — All Stories Delivered |
+| **Review Date** | 2026-07-04 |
+| **Review Groups** | A, B, C (13 stories reviewed) |
+| **Retrospective** | Completed (`epic-11-retrospective.md`) |
+| **Last Verified** | 2026-07-04 by subagent review pass |
+| **Review Files** | `review-story-11-group-a.md`, `review-story-11-group-b.md`, `review-story-11-group-c.md` |
+
 ## Goal
 Fix critical bugs and usability gaps uncovered by the May 2026 roundtable code review that block first-run usability, visual feedback, and production readiness.
 

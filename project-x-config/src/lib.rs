@@ -167,6 +167,27 @@ pub enum YuvColorRange {
     Limited,
 }
 
+/// BT.601 / BT.709 YUV→RGB matrix selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YuvColorMatrix {
+    /// ITU-R BT.601 — for SD video (480i/576i). The "classic" standard.
+    #[default]
+    Bt601,
+    /// ITU-R BT.709 — for HD video (720p/1080i/p). Modern standard.
+    Bt709,
+}
+
+/// Per-pixel range detection metadata from runtime analysis of frame data.
+/// Set during first-frame analysis; shader uses these values to choose conversion path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YuvConversionParams {
+    /// Whether the source YUV data is full-range (0-255) or limited-range (16-235/16-240).
+    pub range: YuvColorRange,
+    /// YUV→RGB color matrix coefficients.
+    pub matrix: YuvColorMatrix,
+}
+
 // ============================================================
 // ConfigFile
 // ============================================================
@@ -207,6 +228,10 @@ pub struct ConfigDevice {
     pub video_node: Option<String>,
     #[serde(default)]
     pub yuv_color_range: YuvColorRange,
+    /// YUV→RGB conversion matrix. BT.601 (SD) vs BT.709 (HD).
+    /// Default: auto-detected from resolution — BT.709 for ≥1280p, BT.601 otherwise.
+    #[serde(default)]
+    pub yuv_color_matrix: YuvColorMatrix,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brightness_offset: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +257,7 @@ impl ConfigDevice {
             by_id: by_id.to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
+            yuv_color_matrix: YuvColorMatrix::default(),
             brightness_offset: None,
             contrast: None,
             preferred_format: Some(CaptureFormat::NV12),
@@ -454,6 +480,10 @@ pub struct WindowConfig {
     pub transparent: bool,
     #[serde(default)]
     pub resizable: bool,
+    /// Directory for screenshot output. Defaults to `/tmp` if not set.
+    /// Screenshots are saved as `project-x-screenshot-{timestamp}.png` in this directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_directory: Option<String>,
 }
 
 fn default_window_width() -> u32 { 1920 }
@@ -472,6 +502,7 @@ impl Default for WindowConfig {
             decorationless: default_decorationless(),
             transparent: false,
             resizable: false,
+            screenshot_directory: None,
         }
     }
 }

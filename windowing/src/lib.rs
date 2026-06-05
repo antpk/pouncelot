@@ -12,6 +12,12 @@ pub mod renderer;
 pub mod overlay;
 pub mod telemetry;
 
+/// Global event loop proxy for signal handlers.
+/// Set by WindowManager::run() when the winit event loop starts.
+/// Used by CLI to gracefully shut down when `kill` sends SIGTERM/SIGINT.
+pub static SIGNAL_PROXY: std::sync::LazyLock<std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
+
 // Re-export all config types from the canonical crate.
 pub use project_x_config::InputConfig;
 pub use config::{Edge, MonitorInfo, WindowConfig};

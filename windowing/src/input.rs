@@ -113,6 +113,7 @@ pub enum InputEvent {
     CyclePrev,
     EdgeEntered(Edge),
     EdgeExited(Edge),
+    Screenshot(String), // Path to save PNG screenshot
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

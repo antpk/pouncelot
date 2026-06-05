@@ -16,6 +16,7 @@ glib = "0.22"
 device_manager = { path = "../device_manager" }
 crossbeam = "0.8"
 project-x-config = { path = "../project-x-config" }
+png = "0.17"
 
 [dev-dependencies]
 serde_yaml_ng = "0.10"

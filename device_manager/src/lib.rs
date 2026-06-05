@@ -14,7 +14,7 @@ pub mod registry;
 pub use config::{
     default_config_dir, default_config_path, resolve_config_path, ensure_config_dir,
     load_config, load_default_config, ConfigDevice, ConfigFile, ConfigError,
-    AppConfig, WindowConfig, InputConfig, MonitorConfig, PipelineConfig, YuvColorRange, Edge,
+    AppConfig, WindowConfig, InputConfig, MonitorConfig, PipelineConfig, YuvColorRange, YuvColorMatrix, Edge,
     DEFAULT_CONFIG_PATH,
 };
 

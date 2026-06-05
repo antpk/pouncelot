@@ -17,3 +17,5 @@ baseline-log.txt
 # Debug output
 out.log
 render_issue/
+
+pi-session-*.html
