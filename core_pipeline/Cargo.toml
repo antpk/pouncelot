@@ -14,7 +14,9 @@ benchmark = []  # Enable benchmarking via --benchmark CLI flag
 project-x-config = { path = "../project-x-config" }
 project-x-types = { path = "../project-x-types" }
 ffmpeg-next = "8.1"
-ffmpeg-sys-next = { version = "8.1", features = ["avdevice"] }
+# ffmpeg-sys-next features (avdevice, etc.) are provided transitively by ffmpeg-next;
+# the crate name is still needed here because code uses `ffmpeg_sys_next::` directly.
+ffmpeg-sys-next = "8.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4.44", default-features = false, features = ["clock"] }
