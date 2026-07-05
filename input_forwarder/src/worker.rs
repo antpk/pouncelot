@@ -272,19 +272,31 @@ impl Worker {
         CommandResult::Ok
     }
 
+    /// Write a frame and flush the serial port to ensure data reaches the CH9329
+    /// before waiting for ACK. Returns Err if the write itself fails.
+    fn write_frame(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
+        let port = port_guard.as_mut().expect("Serial port must be open");
+        if port.write_all(bytes).is_err() {
+            return Err("Failed to send CH9329 frame");
+        }
+        // Flush output buffer — ensures data actually reaches the CH9329
+        // before we start waiting for its ACK response.
+        if let Err(e) = port.flush() {
+            warn!("Serial flush failed: {}", e);
+        }
+        Ok(())
+    }
+
     /// Send a keyboard frame: build, write, and await ACK.
     fn send_keyboard_frame(&self, cmd: u8, modifier: u8, key_code: u8) -> CommandResult {
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &[modifier, key_code]);
         let bytes = frame.to_bytes();
-        {
-            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port = port_guard.as_mut().expect("Serial port must be open");
-            if port.write_all(&bytes).is_err() {
-                return CommandResult::WriteError(
-                    "Failed to send keyboard command".to_string(),
-                );
-            }
-        } // Drop borrow before await_ack since it also needs borrow_mut
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send keyboard command".to_string());
+        }
+        // Short pause after flush gives CH9329 time to process before we read ACK.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
             Ok(()) => CommandResult::Ok,
             Err(e) => {
@@ -307,15 +319,10 @@ impl Worker {
         }
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
         let bytes = frame.to_bytes();
-        {
-            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port = port_guard.as_mut().expect("Serial port must be open");
-            if port.write_all(&bytes).is_err() {
-                return CommandResult::WriteError(
-                    "Failed to send multi-key keyboard report".to_string(),
-                );
-            }
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send multi-key keyboard report".to_string());
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
             Ok(()) => CommandResult::Ok,
             Err(e) => {
@@ -330,36 +337,26 @@ impl Worker {
         let data = [0u8; 8]; // modifier=0, reserved=0, all 6 keys=0
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
         let bytes = frame.to_bytes();
-        {
-            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port = port_guard.as_mut().expect("Serial port must be open");
-            if port.write_all(&bytes).is_err() {
-                return CommandResult::WriteError(
-                    "Failed to send release-all command".to_string(),
-                );
-            }
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send release-all command".to_string());
         }
         // Best-effort ACK for release operations
+        std::thread::sleep(std::time::Duration::from_millis(5));
         self.await_ack().unwrap_or_else(|e| {
             warn!("Release-all ACK failed (best-effort): {}", e);
         });
         CommandResult::Ok
     }
 
-    /// Send a release-all-keys frame.
+    /// Send a release-keys frame (single key release).
     fn send_release_keys_frame(&self) -> CommandResult {
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &[]);
         let bytes = frame.to_bytes();
-        {
-            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port = port_guard.as_mut().expect("Serial port must be open");
-            if port.write_all(&bytes).is_err() {
-                return CommandResult::WriteError(
-                    "Failed to send release command".to_string(),
-                );
-            }
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send release command".to_string());
         }
-        // Don't await ACK for release — best-effort.
+        // Best-effort ACK for release — don't fail the caller.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         self.await_ack().unwrap_or_else(|e| {
             warn!("Release ACK failed (best-effort): {}", e);
         });
@@ -378,13 +375,10 @@ impl Worker {
 
         let frame = protocol::build_ms_rel_data_packet(report);
         let bytes = frame.to_bytes();
-        {
-            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port = port_guard.as_mut().expect("Serial port must be open");
-            if port.write_all(&bytes).is_err() {
-                return CommandResult::WriteError("Failed to send mouse command".to_string());
-            }
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send mouse command".to_string());
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
             Ok(()) => CommandResult::Ok,
             Err(e) => {
@@ -395,8 +389,11 @@ impl Worker {
     }
 
     /// Wait for an ACK response from the CH9329 after writing a frame.
+    ///
+    /// Increased from 50ms → 100ms to accommodate CH9329 response latency,
+    /// especially when the device is under load forwarding keyboard/mouse.
     fn await_ack(&self) -> Result<(), WorkerError> {
-        let ack_timeout = Duration::from_millis(50);
+        let ack_timeout = Duration::from_millis(100);
         let start = std::time::Instant::now();
 
         // Accumulate bytes until we have a full ACK header (minimum 5 bytes)

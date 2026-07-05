@@ -271,6 +271,8 @@ impl Overlay {
     pub fn render(&self, ctx: &egui::Context) {
         let viewport = ctx.content_rect();
         let size = viewport.size();
+        debug!("Overlay render called: content={:?}, error={}, toggle_indicator={:?}",
+            size, self.error_state, self.toggle_indicator.as_ref().map(|i| (&i.text, i.start.elapsed())));
 
         // Error overlay (centered, semi-transparent with red border)
         if self.error_state != ErrorState::None {
@@ -323,6 +325,19 @@ impl Overlay {
         if let Some(ref indicator) = self.toggle_indicator {
             let elapsed = indicator.start.elapsed();
             if elapsed < Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS) {
+                // Compute alpha for debug output
+                let fade_in_dur = Duration::from_millis(100);
+                let visible_dur = Duration::from_millis(1300);
+                let alpha = if elapsed < fade_in_dur {
+                    (elapsed.as_millis() as u8).min(255)
+                } else if elapsed < fade_in_dur + visible_dur {
+                    255
+                } else {
+                    let fade_out_elapsed = elapsed - (fade_in_dur + visible_dur);
+                    (255u32.saturating_sub(fade_out_elapsed.as_millis() as u32)) as u8
+                };
+                debug!("Toggle indicator rendering: '{}' alpha={} (elapsed={:?})",
+                    indicator.text, alpha, elapsed);
                 let fade_in_dur = Duration::from_millis(100);
                 let visible_dur = Duration::from_millis(1300);
 
