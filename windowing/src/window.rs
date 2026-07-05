@@ -12,7 +12,7 @@ use winit::{
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, PhysicalKey},
-    window::WindowId,
+    window::{CursorGrabMode, WindowId},
 };
 
 use crate::config::{InputConfig as AppConfig, WindowConfig};
@@ -322,6 +322,11 @@ impl WindowManager {
         let has_manager = self.kvm_manager.is_some();
         let feed_idx = self.active_feed;
         info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
+        // Capture cursor to window during KVM Active so mouse input reaches target.
+        if let Some(ref window) = self.window {
+            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            window.set_cursor_visible(false);
+        }
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
         if let Some(ref tx) = self.get_kvm_sender() {
             info!("KVM: sent ToggleForward(true) via sender");
@@ -343,6 +348,11 @@ impl WindowManager {
     /// Transition to Passive: disable forwarding, send ReleaseAll (safety net), and notify the input forwarder.
     fn toggle_to_passive(&mut self) {
         info!("KVM: entering PASSIVE — forwarding disabled, releasing keys");
+        // Release cursor capture — mouse returns to host OS control.
+        if let Some(ref window) = self.window {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
         // Send ToggleForward(false) to stop relaying input to target.
         if let Some(ref tx) = self.get_kvm_sender() {
             let _ = tx.send(input_forwarder::CH9329Message {
@@ -1396,12 +1406,6 @@ impl WindowAppHandler {
             return;
         }
 
-        // Skip auto-repeat events — they are not distinct presses.
-        // This prevents holding Ctrl from rapidly advancing the gesture counter.
-        if event.repeat {
-            return;
-        }
-
         // DEBUG: log EVERY key press that arrives here (to detect egui/winit filtering)
         let key_label = match &event.logical_key {
             Key::Character(ch) => ch.as_str().to_string(),
@@ -1413,20 +1417,21 @@ impl WindowAppHandler {
                event.physical_key, key_label, event.state, event.repeat, egui_wants_keyboard);
 
         // Triple-Ctrl gesture detection: check for Ctrl key before the egui guard.
-        // The gesture only fires when window has focus, and it does not block
-        // normal keyboard processing — the event continues to egui after.
+        // Only count on KeyDown (Pressed) — KeyUp events are ignored to avoid
+        // double-counting each physical press.
         if self.wm.is_focused() {
-            let is_ctrl = match event.physical_key {
-                PhysicalKey::Code(winit::keyboard::KeyCode::ControlLeft) => true,
-                PhysicalKey::Code(winit::keyboard::KeyCode::ControlRight) => true,
-                _ => false,
-            };
-            if is_ctrl {
-                // Process the gesture — if it completes, toggle KVM state.
-                let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.get_kvm_state());
-                if let Some(kvm_state) = new_state {
-                    self.wm.set_kvm_state(kvm_state);
-                    // Do NOT return here — let the event continue to normal handlers.
+            if event.state == winit::event::ElementState::Pressed {
+                let is_ctrl = match event.physical_key {
+                    PhysicalKey::Code(winit::keyboard::KeyCode::ControlLeft) => true,
+                    PhysicalKey::Code(winit::keyboard::KeyCode::ControlRight) => true,
+                    _ => false,
+                };
+                if is_ctrl {
+                    // Process the gesture — if it completes, toggle KVM state.
+                    let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.get_kvm_state());
+                    if let Some(kvm_state) = new_state {
+                        self.wm.set_kvm_state(kvm_state);
+                    }
                 }
             }
         }
