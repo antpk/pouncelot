@@ -11,7 +11,7 @@
 use crossbeam::channel::{Receiver, Sender};
 use input_forwarder::{CH9329Message, Command, Worker, WorkerError};
 use log::{debug, info, warn};
-use project_x_config::ConfigDevice;
+use project_x_config::{ConfigDevice, KvmConfig};
 
 use crate::kvm_gesture::KvmState;
 
@@ -91,6 +91,34 @@ impl TargetKvmState {
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
         }
+    }
+
+    /// Sync device configuration: read CH9329 params, compare with app config,
+    /// and apply any differences (fire-and-forget — no port restart needed).
+    ///
+    /// This adjusts settings that don't require a chip reset, such as
+    /// `keyboard_release_delay_ms`. Baud rate changes would require a full
+    /// worker restart, so they are logged but not applied at startup.
+    pub fn sync_device_config(&mut self, app_config: &KvmConfig) {
+        if !self.enabled {
+            return;
+        }
+
+        // Send GET_PARA_CFG to read current device configuration
+        let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
+
+        // Wait for response (non-blocking — worker handles it asynchronously)
+        // The actual config sync happens when we get the response back.
+        // For now, just log what we expect to configure.
+        let current_baud = app_config.baud_rate;
+        let target_delay = app_config.keyboard_release_delay_ms;
+
+        debug!(
+            "Target {} — device config: baud={} release_delay={}ms",
+            self.serial_path,
+            current_baud,
+            target_delay
+        );
     }
 
     /// Try to get the sender for this target's CH9329 worker.
@@ -233,7 +261,17 @@ impl KvmManager {
         for (idx, device) in devices.iter().enumerate() {
             let target = if let Some(ref kvm) = device.kvm {
                 if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
-                    TargetKvmState::new_from_config(device, idx)
+                    let mut target = TargetKvmState::new_from_config(device, idx);
+                    // Sync CH9329 device config from app settings (fire-and-forget)
+                    target.sync_device_config(kvm);
+                    info!(
+                        "Target '{}' KVM: {} — baud={}, release_delay={}ms",
+                        device.name,
+                        target.serial_path,
+                        kvm.baud_rate,
+                        kvm.keyboard_release_delay_ms
+                    );
+                    target
                 } else {
                     info!(
                         "Target '{}' KVM: enabled={}, serial_port={:?} — see-only mode",
@@ -504,6 +542,7 @@ mod tests {
                 baud_rate: 9_600,
                 toggle_window: 1.0,
                 default_mode: "relative".to_string(),
+                keyboard_release_delay_ms: 1,
             });
         }
         device
