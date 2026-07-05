@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_KEYS_PER_REPORT: usize = 6;
 
 // Operational command IDs (not CH9329 wire protocol bytes).
+#[allow(dead_code)]
 const CMD_CONNECT: u8 = 0xA1;
+#[allow(dead_code)]
 const CMD_DISCONNECT: u8 = 0xA2;
 
 // === Command Enum ===

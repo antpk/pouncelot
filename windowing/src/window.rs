@@ -116,11 +116,12 @@ pub struct WindowManager {
     kvm_manager: Option<KvmManager>,
     /// KVM input forwarding support (Story C.1). Legacy: used with single kvm_sender.
     /// Now deprecated — use kvm_manager.active_kvm_state() instead.
-    #[deprecated(since = "0.1", note = "Use kvm_manager.active_kvm_state() instead")]
+    /// KVM forwarding active flag — legacy backing field.
+    #[allow(deprecated)]
     kvm_active: bool,
     /// Channel sender for sending CH9329 mouse commands to the input_forwarder worker.
     /// None means KVM forwarding is not wired (backward compatible, deprecated).
-    #[deprecated(since = "0.1", note = "Use kvm_manager instead — multi-target support")]
+    #[allow(deprecated)]
     kvm_sender: Option<ChannelSender<input_forwarder::CH9329Message>>,
     /// Last known mouse position in pixels — used to calculate delta for relative movement.
     kvm_last_mouse_pos: Option<(i32, i32)>,
@@ -128,7 +129,8 @@ pub struct WindowManager {
     kvm_mouse_buttons: u8,
     /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
     /// Legacy: deprecated, use kvm_manager for per-target state tracking.
-    #[deprecated(since = "0.1", note = "Use kvm_manager.active_kvm_state() instead")]
+    /// KVM toggle state — legacy backing field.
+    #[allow(deprecated)]
     kvm_state: KvmState,
     /// Triple-Ctrl gesture detector for toggling KVM state.
     gesture_detector: CtrlGestureDetector,
@@ -253,9 +255,19 @@ impl WindowManager {
 
     /// Enable or disable KVM forwarding.
     pub fn set_kvm_active(&mut self, active: bool) {
-        if self.kvm_active != active {
-            debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
-            self.kvm_active = active;
+        // Multi-target: update the kvm_manager's active target state.
+        if let Some(ref mut manager) = self.kvm_manager {
+            let current = manager.active_kvm_state() == KvmState::Active;
+            if current != active {
+                manager.set_active_kvm_state(if active { KvmState::Active } else { KvmState::Passive });
+                debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
+            }
+        } else {
+            // Fallback: legacy single-target path.
+            if self.kvm_active != active {
+                debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
+                self.kvm_active = active;
+            }
         }
     }
 
@@ -1356,7 +1368,7 @@ impl WindowAppHandler {
             };
             if is_ctrl {
                 // Process the gesture — if it completes, toggle KVM state.
-                let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.kvm_state);
+                let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.get_kvm_state());
                 if let Some(kvm_state) = new_state {
                     self.wm.set_kvm_state(kvm_state);
                     // Do NOT return here — let the event continue to normal handlers.
@@ -1562,7 +1574,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::CursorMoved { device_id: _, position } => {
                 // KVM cursor tracking and forwarding (only when active + window has focus).
                 // Cursor moves relative to the last position, forwarded to target system.
-                if self.wm.kvm_active {
+                if self.wm.kvm_active_state() {
                     let px = position.x as i32;
                     let py = position.y as i32;
                     if let Some((old_x, old_y)) = self.wm.kvm_last_mouse_pos {
@@ -1570,7 +1582,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                         let dx = (px - old_x).max(-127_i32).min(127) as i8;
                         let dy = (py - old_y).max(-127_i32).min(127) as i8;
                         if dx != 0 || dy != 0 {
-                            if let Some(ref tx) = self.wm.kvm_sender {
+                            if let Some(ref tx) = self.wm.get_kvm_sender() {
                                 let _ = tx.try_send(input_forwarder::CH9329Message {
                                     id: 0,
                                     command: input_forwarder::Command::SendMouse {
@@ -1607,7 +1619,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
                 // KVM mouse button forwarding (always when active — regardless of focus).
                 // KVM consumes clicks on the target system; don't forward to egui.
-                if self.wm.kvm_active {
+                if self.wm.kvm_active_state() {
                     let pressed = matches!(state, winit::event::ElementState::Pressed);
                     // Update tracked button state bitmask
                     match (button, pressed) {
@@ -1620,7 +1632,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                         _ => {} // Only forward left/right/middle
                     }
                     // Send button state update (best-effort, drop if channel full)
-                    if let Some(ref tx) = self.wm.kvm_sender {
+                    if let Some(ref tx) = self.wm.get_kvm_sender() {
                         let _ = tx.try_send(input_forwarder::CH9329Message {
                             id: 0,
                             command: input_forwarder::Command::SendMouse {
@@ -1654,7 +1666,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
                 // KVM scroll wheel forwarding (always when active — regardless of focus).
-                if self.wm.kvm_active {
+                if self.wm.kvm_active_state() {
                     let wheel_val = match delta {
                         winit::event::MouseScrollDelta::LineDelta(_, dy) => {
                             // Scale line delta to CH9329 mouse report units
@@ -1666,7 +1678,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                         }
                     };
                     if wheel_val != 0 {
-                        if let Some(ref tx) = self.wm.kvm_sender {
+                        if let Some(ref tx) = self.wm.get_kvm_sender() {
                             let _ = tx.try_send(input_forwarder::CH9329Message {
                                 id: 0,
                                 command: input_forwarder::Command::SendMouse {
