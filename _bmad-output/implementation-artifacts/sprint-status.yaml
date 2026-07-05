@@ -1,89 +1,86 @@
-generated: 2026-05-19 11:55:34.923000+00:00
-last_updated: '2026-07-04T00:30:00+00:00'
-last_reviewed: '2026-07-04'
+# generated: 2026-07-05
+# last_updated: 2026-07-05
+# project: test2
+# project_key: NOKEY
+# tracking_system: file-system
+# story_location: _bmad-output/implementation-artifacts/stories
+
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+#
+# Epic Status Transitions:
+#   - backlog → in-progress: Automatically when first story is created (via create-story)
+#   - in-progress → done: Manually when all stories reach 'done' status
+#
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created in stories folder
+#   - in-progress: Developer actively working on implementation
+#   - review: Ready for code review (via Dev's code-review workflow)
+#   - done: Story completed
+#
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+#
+# Action Item Status:
+#   - open: Committed during a retrospective, not yet addressed
+#   - in-progress: Actively being worked on
+#   - done: Completed
+#
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when first story is created
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates next story after previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+# - Retrospective appends its action items to action_items; sprint-status surfaces open ones
+
+generated: 2026-07-05
+last_updated: 2026-07-05
 project: test2
 project_key: NOKEY
 tracking_system: file-system
-story_location: '{project-root}/_bmad-output/implementation-artifacts'
+story_location: _bmad-output/implementation-artifacts/stories
+
 development_status:
-  epic-1: done
-  1-1-workspace-initialization: done
-  1-2-basic-cicd-build-pipeline: done
-  epic-1-retrospective: done
-  epic-2: done
-  2-1-v4l2-ffmpeg-integration: done
-  2-2-zero-copy-buffer-management: done
-  2-3-latency-benchmarking-telemetry: done
-  epic-2-retrospective: done
-  epic-3: done
-  3-1-persistent-device-mapping: done
-  3-2-hot-plugging-resilience: done
-  epic-3-retrospective: done
-  epic-4: done
-  4-1-windowing-decorationless-mode: done
-  4-2-direct-access-navigation: done
-  4-3-transient-visual-feedback: done
-  4-4-critical-error-overlay: done
-  epic-4-retrospective: done
-  epic-5: done
-  5-1-externalized-yaml-configuration: done
-  5-2-state-persistence: done
-  epic-5-retrospective: done
-  epic-6: done
-  6-0-spike-wgpu-frame-rendering: done
-  6-1-application-entry-point-configuration: done
-  6-2-gpu-accelerated-frame-pipeline: done
-  6-3-visual-feedback-integration: done
-  6-4-input-handling-graceful-shutdown: done
-  epic-6-retrospective: done
-  epic-7: done
-  7-1-appimage-build-target: done
-  7-2-release-ci: done
-  epic-7-retrospective: done
-  epic-8: done
-  8-0-performance-audit-baseline: done
-  8-1-cache-swscale-context: done
-  8-2-direct-rgba-output-via-swscale: done
-  8-3-reuse-ffmpeg-video-frames: done
-  8-4-remove-hot-path-io: done
-  8-5-pre-alloc-rgb-to-rgba-buffer: done
-  8-6-cache-wgpu-bind-groups: done
-  8-7-pool-yuyv-split-buffers: done
-  8-8-audit-orphaned-frame-notify-receiver: done
-  epic-8-retrospective: done
-  epic-9: done
-  9-0-v4l2-format-enumeration-and-negotiation: done
-  9-1-per-device-config-schema-update: done
-  9-2-nv12-capture-and-gpu-pipeline-wiring: done
-  9-3-mjpeg-decode-fallback-for-macrosilicon: done
-  epic-9-retrospective: done
-  epic-10: done
-  10-0-mjpeg-source-quality-investigation: done
-  10-1-ui-overlay-mouse-interaction-and-edge-detection: done
-  10-2-audio-capture-and-low-latency-playback: done
-  epic-10-retrospective: done
-  epic-11: done
-  11-0-fix-osd-rendering: done
-  11-1-add-graceful-exit-mechanism: done
-  11-2-config-scaffolding-on-first-run: done
-  11-3-add-list-devices-cli-flag: done
-  11-4-complete-telemetry-implementation: done
-  11-5-add-ci-testing-pipeline: done
-  11-6-fix-benchmark-infrastructure: done
-  11-7-fix-v4l2-g-control-ioctl-number: done
-  11-8-fix-frameconverter-panic-leak: done
-  11-9-update-documentation: done
-  11-10-create-hardware-compatibility-matrix: done
-  11-11-add-crash-recovery-for-unattended-operation: done
-  11-12-competitive-analysis-and-roadmap: done
-  epic-11-retrospective: done
-  epic-12: done
-  12-0-eliminate-double-locking-in-bufferpool: done
-  12-1-replace-raw-pointers-in-renderer-with-safe-alternatives: done
-  12-2-consolidate-audio-module-error-handling: done
-  12-3-fix-frameconverter-panic-leak: done
-  12-4-frame-dedup-prevention: abandoned
-  12-5-fix-fps-throttling-imprecision: done
-  12-6-consolidate-duplicate-config-types: done
-  12-7-audit-orphaned-frame-notify-receiver: done
-  epic-12-retrospective: done
+  a-kvm-crate-foundation: backlog
+  a-0-create-workspace-crate-with-dependencies: backlog
+  a-1-ch9329-protocol-implementation: backlog
+  a-2-worker-thread-command-queue-architecture: backlog
+  a-retrospective: optional
+
+  b-keyboard-forwarding: backlog
+  b-0-keycode-mapping-table: backlog
+  b-1-keyboard-report-construction-transmission: backlog
+  b-retrospective: optional
+
+  c-mouse-forwarding-relative-mode: backlog
+  c-0-relative-mouse-report-construction: backlog
+  c-1-egui-mouse-event-interception: backlog
+  c-retrospective: optional
+
+  d-toggle-control-system: backlog
+  d-0-triple-crtl-gesture-detection: backlog
+  d-1-toggle-state-machine: backlog
+  d-retrospective: optional
+
+  e-ui-feedback-indicators: backlog
+  e-0-toggle-indicator-overlay: backlog
+  e-1-connection-status-display: backlog
+  e-retrospective: optional
+
+  f-configuration-integration-per-target-kvm-state: backlog
+  f-0-kvm-config-schema-in-project-x-config: backlog
+  f-1-per-target-ch9329-connection-management: backlog
+  f-retrospective: optional
+
+  g-error-handling-resilience: backlog
+  g-0-structured-error-types-for-input-forwarder: backlog
+  g-1-serial-port-disconnection-detection-auto-reconnect: backlog
+  g-2-distro-aware-permission-handling: backlog
+  g-retrospective: optional
