@@ -28,6 +28,7 @@ RUN apt-get update && apt-get install -y \
     libclang-dev \
     libgtk-4-dev \
     libsoup-3.0-dev \
+    libudev-dev \
     libv4l-dev \
     libx11-dev \
     && rm -rf /var/lib/apt/lists/*
