@@ -54,8 +54,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windowing::WindowManager;
-use input_forwarder::Worker as InputForwarderWorker;
+use windowing::{kvm_manager::KvmManager, WindowManager};
+
 
 /// Resolve the config file path from environment or default.
 fn resolve_config_path() -> PathBuf {
@@ -1150,35 +1150,12 @@ fn main() {
     // Set the drop counter on WindowManager before starting the event loop
     wm.set_drop_counter(drop_counter);
 
-    // Optional: Start KVM input forwarder worker (CH9329 device).
-    // The serial path is configurable via environment variable; defaults to /dev/ttyUSB0.
-    // KVM forwarding starts disabled — it will be enabled by config or later toggle.
-    let kvm_tx = if let Ok(path) = std::env::var("KVM_DEVICE") {
-        info!("KVM device: {}", path);
-        InputForwarderWorker::new(&path)
-    } else {
-        info!("Using default KVM device: /dev/ttyUSB0");
-        InputForwarderWorker::new("/dev/ttyUSB0")
-    };
-    // Spawn the input_forwarder worker on a background thread
-    let _kvm_worker = kvm_tx.0;
-    let kvm_sender = kvm_tx.1;
-    let kvm_error_rx = kvm_tx.2;
-    std::thread::Builder::new()
-        .name("kvm-input-forwarder".into())
-        .spawn(move || {
-            // Drain errors for visibility but don't propagate panics
-            loop {
-                match kvm_error_rx.recv() {
-                    Ok(e) => warn!("KVM input forwarder error: {}", e),
-                    Err(_) => { break; }
-                }
-            }
-        })
-        .expect("Failed to spawn KVM input forwarder thread");
-    // Wire sender to WindowManager (KVM forwarding disabled by default)
-    wm.set_kvm_sender(kvm_sender);
-    info!("KVM input forwarder worker spawned (disabled until enabled via set_kvm_active)");
+    // Initialize per-target KVM manager — spawns a Worker thread for each
+    // device that has kvm.enabled=true in the config. Non-KVM devices are
+    // created as see-only targets (video only, no input forwarding).
+    let kvm_manager = KvmManager::new(&config.devices);
+    info!("KVM manager installed — multi-target support enabled");
+    wm.set_kvm_manager(kvm_manager);
 
     // Register SIGINT/SIGTERM handler so `kill` can gracefully stop the app.
     // The signal handler wakes up the winit event loop via Shutdown command,
