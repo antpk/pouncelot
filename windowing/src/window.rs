@@ -970,9 +970,14 @@ struct WindowAppHandler {
 
 impl WindowAppHandler {
     fn new(wm: WindowManager) -> Self {
+        let egui_ctx = egui::Context::default();
+        // CRITICAL FIX (research 2026-07-04): Context::default() has zero fonts.
+        // Registering system fonts enables all egui text rendering (overlay.rs).
+        egui_ctx.set_fonts(egui::FontDefinitions::default());
+
         Self {
             wm,
-            egui_ctx: egui::Context::default(),
+            egui_ctx,
             overlay_renderer: None,
             frame_dirty: false,
             last_q_press: Instant::now() - Duration::from_secs(10), // Ensure first 'q' is never a double-tap
