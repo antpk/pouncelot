@@ -717,12 +717,12 @@ pub enum InputKey {
     /// Page Down
     PageDown = 0x4E,
 
-    // === Arrow Keys ===
-    LeftArrow = 0x50,
-    RightArrow = 0x51,
+    // === Arrow Keys (USB HID Boot Keyboard scan codes) ===
+    LeftArrow = 0x5B,
+    RightArrow = 0x5C,
     UpArrow = 0x52,
     /// Down Arrow. USB HID Boot Keyboard scan code.
-    DownArrow = 0x53,
+    DownArrow = 0x51,
 
     // === Punctuation / Symbols (US layout) ===
     // Each variant is the unshifted HID scan code. Shift-equivalent symbols
@@ -1100,9 +1100,9 @@ mod tests {
     #[test]
     fn test_input_key_hid_scan_code_arrow_keys() {
         assert_eq!(input_key_to_hid_scan_code(InputKey::UpArrow), 0x52);
-        assert_eq!(input_key_to_hid_scan_code(InputKey::DownArrow), 0x53);
-        assert_eq!(input_key_to_hid_scan_code(InputKey::LeftArrow), 0x50);
-        assert_eq!(input_key_to_hid_scan_code(InputKey::RightArrow), 0x51);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::DownArrow), 0x51);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::LeftArrow), 0x5B);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::RightArrow), 0x5C);
     }
 
     #[test]
