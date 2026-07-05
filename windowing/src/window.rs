@@ -287,25 +287,30 @@ impl WindowManager {
     /// Triggers transition actions:
     /// - Passive → Active: enable forwarding, send ToggleForward(true), green overlay pulse.
     /// - Active → Passive: disable forwarding, send ToggleForward(false) + ReleaseAll, amber overlay pulse.
-    pub fn set_kvm_state(&mut self, state: KvmState) {
+    pub fn set_kvm_state(&mut self, new_state: KvmState) {
+        // Capture the current state BEFORE updating — needed for the transition match.
+        let old_state = self.get_kvm_state();
+
+        // Skip if nothing changed
+        if old_state == new_state {
+            return;
+        }
+
         // Update kvm_manager first (per-target state)
         if let Some(ref mut manager) = self.kvm_manager {
-            manager.set_kvm_state_for_active(state);
+            manager.set_kvm_state_for_active(new_state);
         }
 
         // Also update legacy fields for backward compatibility
         #[allow(deprecated)]
         {
-            if self.kvm_state == state {
-                return;
-            }
-            debug!("KVM toggle: {:?} → {:?}", self.kvm_state, state);
-            let _old_state = self.kvm_state;
-            self.kvm_state = state;
-            self.kvm_active = matches!(state, KvmState::Active);
+            debug!("KVM toggle: {:?} → {:?}", self.kvm_state, new_state);
+            self.kvm_state = new_state;
+            self.kvm_active = matches!(new_state, KvmState::Active);
         }
 
-        match (self.get_kvm_state(), state) {
+        // Dispatch the appropriate transition action based on old→new
+        match (old_state, new_state) {
             (KvmState::Passive, KvmState::Active) => self.toggle_to_active(),
             (KvmState::Active, KvmState::Passive) => self.toggle_to_passive(),
             _ => {}
