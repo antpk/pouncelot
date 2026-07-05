@@ -98,6 +98,60 @@ pub const CMD_SEND_KB_GENERAL_DATA: u8 = 0x02;
 /// Send mouse relative data command (dx, dy, wheel, buttons).
 pub const CMD_SEND_MS_REL_DATA: u8 = 0x05;
 
+/// Get parameter configuration command.
+pub const CMD_GET_PARA_CFG: u8 = 0x08;
+
+/// Set parameter configuration command.
+pub const CMD_SET_PARA_CFG: u8 = 0x09;
+
+/// Set USB string descriptor command.
+pub const CMD_SET_USB_STRING: u8 = 0x0B;
+
+/// Restore factory default configuration command.
+pub const CMD_SET_DEFAULT_CFG: u8 = 0x0C;
+
+/// Software reset command.
+pub const CMD_RESET: u8 = 0x0F;
+
+/// Configuration command: GET_PARA_CFG response (0x88).
+pub const CMD_GET_PARA_CFG_RESPONSE: u8 = CMD_GET_PARA_CFG | 0x80;
+/// Configuration command: SET_PARA_CFG response (0x89).
+pub const CMD_SET_PARA_CFG_RESPONSE: u8 = CMD_SET_PARA_CFG | 0x80;
+/// Default config restore response (0x8C).
+pub const CMD_SET_DEFAULT_CFG_RESPONSE: u8 = CMD_SET_DEFAULT_CFG | 0x80;
+/// Reset response (0x8F).
+pub const CMD_RESET_RESPONSE: u8 = CMD_RESET | 0x80;
+
+/// Payload length for GET_PARA_CFG (50 bytes of configuration data).
+pub const CFG_GET_PAYLOAD_LEN: u8 = 50;
+/// Payload length for SET_PARA_CFG (50 bytes of configuration data).
+pub const CFG_SET_PAYLOAD_LEN: u8 = 50;
+
+/// Valid baud rates supported by CH9329.
+pub const VALID_BAUDRATES: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
+
+/// Device work mode — software modes (CONFIGurable via pins overridden by software).
+pub const CHIP_MODE_SW_COMPOSITE: u8 = 0x00; // Keyboard+Mouse
+pub const CHIP_MODE_SW_KEYBOARD: u8 = 0x01; // Keyboard only
+pub const CHIP_MODE_SW_MOUSE: u8 = 0x02;     // Mouse only
+pub const CHIP_MODE_SW_CUSTOM_HID: u8 = 0x03;// Custom HID
+
+/// Device work mode — hardware modes (pins dictate).
+pub const CHIP_MODE_HW_COMPOSITE: u8 = 0x80; // Keyboard+Mouse (default)
+pub const CHIP_MODE_HW_KEYBOARD: u8 = 0x81;
+pub const CHIP_MODE_HW_MOUSE: u8 = 0x82;
+pub const CHIP_MODE_HW_CUSTOM_HID: u8 = 0x83;
+
+/// Serial communication mode — software modes.
+pub const SERIAL_MODE_SW_PROTOCOL: u8 = 0x00;
+pub const SERIAL_MODE_SW_ASCII: u8 = 0x01;
+pub const SERIAL_MODE_SW_TRANSPARENT: u8 = 0x02;
+
+/// Serial communication mode — hardware modes (default).
+pub const SERIAL_MODE_HW_PROTOCOL: u8 = 0x80;
+pub const SERIAL_MODE_HW_ASCII: u8 = 0x81;
+pub const SERIAL_MODE_HW_TRANSPARENT: u8 = 0x82;
+
 // === Protocol Byte Indexes ===
 
 /// Index of the head high byte within a frame buffer.
@@ -828,6 +882,245 @@ pub const fn modifier_bit(flags: ModifierBits) -> u8 {
 /// ```
 pub const fn keyboard_input_bytes(key: InputKey, modifier: ModifierBits) -> [u8; 2] {
     [modifier_bit(modifier), input_key_to_hid_scan_code(key)]
+}
+
+// ========================================================================
+// CH9329 Parameter Configuration (CMD 0x08 / 0x09)
+// ========================================================================
+
+/// Size of the CH9329 configuration payload (50 bytes).
+pub const CONFIG_SIZE: usize = 50;
+
+/// CH9329 device configuration retrieved via CMD_GET_PARA_CFG.
+///
+/// The 50-byte layout matches the CH9329 protocol specification:
+/// - Byte 0: chip_mode (work mode)
+/// - Byte 1: serial_mode (communication mode)
+/// - Byte 2: address
+/// - Bytes 3-6: baud_rate (4 bytes big-endian)
+/// - Byte 7: unused padding
+/// - Byte 8: protocol_version
+/// - Bytes 9-10: packet_interval_ms (2 bytes BE)
+/// - Bytes 11-12: vid (2 bytes BE)
+/// - Bytes 13-14: pid (2 bytes BE)
+/// - Bytes 15-16: keyboard_submission_interval_ms (2 bytes BE)
+/// - Bytes 17-18: keyboard_release_delay_ms (2 bytes BE)
+/// - Byte 19: auto_enter_flag
+/// - Bytes 20-27: enter_characters (8 bytes)
+/// - Bytes 28-35: filter_strings (8 bytes)
+/// - Byte 36: custom_descriptor_enable (bitmask)
+/// - Byte 37: keyboard_fast_submission
+/// - Bytes 38-49: unused / reserved
+#[derive(Debug, Clone, PartialEq)]
+pub struct CH9329Config {
+    /// Raw 50-byte configuration payload.
+    data: [u8; CONFIG_SIZE],
+}
+
+impl CH9329Config {
+    /// Create a default all-zero config (for SET_PARA_CFG baseline).
+    pub fn new() -> Self {
+        Self { data: [0u8; CONFIG_SIZE] }
+    }
+
+    /// Parse a 50-byte configuration response from GET_PARA_CFG.
+    pub fn from_bytes(data: &[u8; CONFIG_SIZE]) -> Self {
+        Self { data: *data }
+    }
+
+    /// Return the raw 50-byte payload.
+    pub fn to_bytes(&self) -> [u8; CONFIG_SIZE] {
+        self.data
+    }
+
+    // --- Accessors ---
+
+    /// Work mode (CHIP_MODE_SW_* or CHIP_MODE_HW_*).
+    pub fn chip_mode(&self) -> u8 {
+        self.data[0]
+    }
+
+    /// Serial communication mode (SERIAL_MODE_SW_* or SERIAL_MODE_HW_*).
+    pub fn serial_mode(&self) -> u8 {
+        self.data[1]
+    }
+
+    /// Device address on the UART bus.
+    pub fn address(&self) -> u8 {
+        self.data[2]
+    }
+
+    /// Configured baud rate (must be one of VALID_BAUDRATES).
+    pub fn baud_rate(&self) -> u32 {
+        u32::from_be_bytes([
+            self.data[3], self.data[4], self.data[5], self.data[6],
+        ])
+    }
+
+    /// Set the baud rate (validates against VALID_BAUDRATES).
+    pub fn set_baud_rate(&mut self, rate: u32) {
+        if !VALID_BAUDRATES.contains(&rate) {
+            panic!("baud_rate must be one of {:?}, got {}", VALID_BAUDRATES, rate);
+        }
+        let bytes = rate.to_be_bytes();
+        self.data[3..7].copy_from_slice(&bytes);
+    }
+
+    /// Packet interval in milliseconds (0x0000-0xFFFF).
+    pub fn packet_interval_ms(&self) -> u16 {
+        u16::from_be_bytes([self.data[9], self.data[10]])
+    }
+
+    /// USB VID of the CH9329 composite device.
+    pub fn vid(&self) -> u16 {
+        u16::from_be_bytes([self.data[11], self.data[12]])
+    }
+
+    /// USB PID of the CH9329 composite device.
+    pub fn pid(&self) -> u16 {
+        u16::from_be_bytes([self.data[13], self.data[14]])
+    }
+
+    /// Keyboard submission interval in milliseconds.
+    pub fn keyboard_submission_interval_ms(&self) -> u16 {
+        u16::from_be_bytes([self.data[15], self.data[16]])
+    }
+
+    /// Keyboard release delay in milliseconds.
+    ///
+    /// This controls how long the CH9329 waits before releasing keys after a
+    /// release command. Increasing this can help with arrow key reliability on
+    /// some firmware revisions.
+    pub fn keyboard_release_delay_ms(&self) -> u16 {
+        u16::from_be_bytes([self.data[17], self.data[18]])
+    }
+
+    /// Set the keyboard release delay in milliseconds.
+    pub fn set_keyboard_release_delay_ms(&mut self, delay: u16) {
+        let bytes = delay.to_be_bytes();
+        self.data[17..19].copy_from_slice(&bytes);
+    }
+
+    /// Whether auto-enter mode is enabled.
+    pub fn auto_enter_flag(&self) -> bool {
+        self.data[19] != 0
+    }
+
+    /// Custom descriptor enable bitmask (byte 36).
+    pub fn custom_descriptor_enable(&self) -> u8 {
+        self.data[36]
+    }
+
+    /// Whether keyboard fast submission is enabled.
+    pub fn keyboard_fast_submission(&self) -> bool {
+        self.data[37] != 0
+    }
+
+    /// Validate that critical fields are within expected ranges.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let baud = self.baud_rate();
+        if !VALID_BAUDRATES.contains(&baud) {
+            return Err("invalid baud rate");
+        }
+        let mode = self.chip_mode();
+        if !(0x00..=0x03).contains(&mode) && !(0x80..=0x83).contains(&mode) {
+            return Err("invalid chip mode");
+        }
+        let serial = self.serial_mode();
+        if !(0x00..=0x02).contains(&serial) && !(0x80..=0x82).contains(&serial) {
+            return Err("invalid serial mode");
+        }
+        Ok(())
+    }
+
+    /// Return a human-readable description of this config.
+    pub fn describe(&self) -> String {
+        format!(
+            "CH9329Config(mode=0x{:02X} serial=0x{:02X} addr=0x{:02X} baud={} pkt={}ms vid=0x{:04X} pid=0x{:04X} kb_submit={}ms kb_release={}ms)",
+            self.chip_mode(),
+            self.serial_mode(),
+            self.address(),
+            self.baud_rate(),
+            self.packet_interval_ms(),
+            self.vid(),
+            self.pid(),
+            self.keyboard_submission_interval_ms(),
+            self.keyboard_release_delay_ms(),
+        )
+    }
+}
+
+impl Default for CH9329Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// --- Config Frame Builders ---
+
+/// Build a GET_PARA_CFG frame (CMD 0x08, empty payload).
+///
+/// Returns: 8-byte frame `[57 AB 01 08 00 <checksum>]`
+pub fn build_get_config_frame() -> Frame {
+    Frame::new(ADDR_HOST, CMD_GET_PARA_CFG, &[])
+}
+
+/// Build a SET_PARA_CFG frame (CMD 0x09, 50-byte config payload).
+pub fn build_set_config_frame(config: &CH9329Config) -> Frame {
+    let data = config.to_bytes();
+    Frame::new(ADDR_HOST, CMD_SET_PARA_CFG, &data)
+}
+
+/// Build a SET_DEFAULT_CFG frame (CMD 0x0C, empty payload).
+pub fn build_set_default_config_frame() -> Frame {
+    Frame::new(ADDR_HOST, CMD_SET_DEFAULT_CFG, &[])
+}
+
+/// Build a RESET frame (CMD 0x0F, empty payload).
+pub fn build_reset_frame() -> Frame {
+    Frame::new(ADDR_HOST, CMD_RESET, &[])
+}
+
+/// Parse a GET_PARA_CFG response (50-byte config) from raw bytes.
+///
+/// Expects at least 53 bytes: HEAD(2)+ADDR(1)+LEN(1)+DATA(50)+SUM(1).
+pub fn parse_config_response(buf: &[u8]) -> Option<CH9329Config> {
+    if buf.len() < FRAME_HEADER_SIZE + CONFIG_SIZE + CHECKSUM_SIZE {
+        return None;
+    }
+    let cmd = buf[IDX_CMD];
+    if cmd != CMD_GET_PARA_CFG_RESPONSE {
+        return None;
+    }
+    let len = buf[IDX_LEN];
+    if len != CFG_GET_PAYLOAD_LEN {
+        return None;
+    }
+    let mut data = [0u8; CONFIG_SIZE];
+    data.copy_from_slice(&buf[IDX_DATA..IDX_DATA + CONFIG_SIZE]);
+    Some(CH9329Config::from_bytes(&data))
+}
+
+/// Parse a SET_PARA_CFG response (1-byte status).
+pub fn parse_set_config_response(buf: &[u8]) -> bool {
+    if buf.len() < FRAME_HEADER_SIZE + 1 + CHECKSUM_SIZE {
+        return false;
+    }
+    let cmd = buf[IDX_CMD];
+    if cmd != CMD_SET_PARA_CFG_RESPONSE {
+        return false;
+    }
+    // byte 5 is the status: 0x00 = success
+    buf.get(IDX_DATA) == Some(&0x00)
+}
+
+/// Parse a SET_DEFAULT_CFG or RESET response (1-byte status).
+pub fn parse_simple_response(buf: &[u8]) -> bool {
+    if buf.len() < FRAME_HEADER_SIZE + 1 + CHECKSUM_SIZE {
+        return false;
+    }
+    let cmd = buf[IDX_CMD];
+    matches!(cmd, CMD_SET_DEFAULT_CFG_RESPONSE | CMD_RESET_RESPONSE) && buf.get(IDX_DATA) == Some(&0x00)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use log::{debug, info, warn};
 use serialport::SerialPort;
 
 use crate::commands::{CH9329Message, Command, CommandResult, MAX_KEYS_PER_REPORT};
-use crate::protocol::{self, AckResult, Frame, MouseReport};
+use crate::protocol::{self, AckResult, CH9329Config, Frame, MouseReport};
 
 /// Errors that the worker thread can report back to the control plane.
 #[derive(Debug)]
@@ -230,6 +230,10 @@ impl Worker {
                       self.forwarding_enabled);
                 CommandResult::Ok
             }
+            Command::GetConfig => self.cmd_get_config(),
+            Command::SetConfig(payload) => self.cmd_set_config(&payload),
+            Command::SetDefaultConfig => self.cmd_set_default_config(),
+            Command::Reset => self.cmd_reset(),
         }
     }
 
@@ -487,6 +491,157 @@ impl Worker {
     /// Check whether the worker has an open connection.
     pub fn is_connected(&self) -> bool {
         self.port.lock().expect("Mutex guard should not be poisoned").is_some()
+    }
+
+    // ====================================================================
+    // Configuration Commands (CMD_GET_PARA_CFG / CMD_SET_PARA_CFG)
+    // ====================================================================
+
+    /// GET_PARA_CFG: read current device configuration.
+    fn cmd_get_config(&self) -> CommandResult {
+        let frame = protocol::build_get_config_frame();
+        let bytes = frame.to_bytes();
+        info!("Worker[{}] CMD_GET_PARA_CFG", self.serial_path);
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send GET_CONFIG".to_string());
+        }
+        // Wait for 50-byte config response (up to 500ms)
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let buf = self.read_response(53, Duration::from_millis(490));
+        match &buf {
+            Some(response) => {
+                if let Some(config) = protocol::parse_config_response(response) {
+                    info!("Worker[{}] GET_CONFIG: {}", self.serial_path, config.describe());
+                } else {
+                    debug!("Worker[{}] GET_CONFIG: raw response ({:?})", self.serial_path, buf);
+                }
+            }
+            None => warn!("Worker[{}] GET_CONFIG: no response", self.serial_path),
+        }
+        CommandResult::Ok
+    }
+
+    /// SET_PARA_CFG: apply new device configuration.
+    fn cmd_set_config(&self, payload: &[u8]) -> CommandResult {
+        if payload.len() != protocol::CONFIG_SIZE {
+            return CommandResult::WriteError(
+                format!("Config payload must be {} bytes, got {}", protocol::CONFIG_SIZE, payload.len())
+            );
+        }
+        let mut data = [0u8; protocol::CONFIG_SIZE];
+        data.copy_from_slice(payload);
+        let config = CH9329Config::from_bytes(&data);
+        if let Err(e) = config.validate() {
+            return CommandResult::WriteError(format!("Config validation failed: {}", e));
+        }
+        info!("Worker[{}] SET_CONFIG: {}", self.serial_path, config.describe());
+        let frame = protocol::build_set_config_frame(&config);
+        let bytes = frame.to_bytes();
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send SET_CONFIG".to_string());
+        }
+        // Wait for 1-byte ACK response (up to 200ms)
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let buf = self.read_response(6, Duration::from_millis(190));
+        match &buf {
+            Some(response) if protocol::parse_set_config_response(response) => {
+                info!("Worker[{}] SET_CONFIG: OK", self.serial_path);
+            }
+            Some(response) => {
+                warn!("Worker[{}] SET_CONFIG: failed (response={:?})", self.serial_path, response);
+            }
+            None => {
+                warn!("Worker[{}] SET_CONFIG: no ACK (fire-and-forget)", self.serial_path);
+            }
+        }
+        CommandResult::Ok
+    }
+
+    /// SET_DEFAULT_CFG: restore factory defaults.
+    fn cmd_set_default_config(&self) -> CommandResult {
+        info!("Worker[{}] CMD_SET_DEFAULT_CFG", self.serial_path);
+        let frame = protocol::build_set_default_config_frame();
+        let bytes = frame.to_bytes();
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send SET_DEFAULT".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let buf = self.read_response(6, Duration::from_millis(190));
+        if protocol::parse_simple_response(&buf.unwrap_or_default()) {
+            info!("Worker[{}] SET_DEFAULT: OK", self.serial_path);
+        } else {
+            warn!("Worker[{}] SET_DEFAULT: no ACK (fire-and-forget)", self.serial_path);
+        }
+        CommandResult::Ok
+    }
+
+    /// RESET: software reset the CH9329 chip.
+    fn cmd_reset(&self) -> CommandResult {
+        info!("Worker[{}] CMD_RESET", self.serial_path);
+        let frame = protocol::build_reset_frame();
+        let bytes = frame.to_bytes();
+        if self.write_frame(&bytes).is_err() {
+            return CommandResult::WriteError("Failed to send RESET".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let buf = self.read_response(6, Duration::from_millis(190));
+        if protocol::parse_simple_response(&buf.unwrap_or_default()) {
+            info!("Worker[{}] RESET: OK", self.serial_path);
+        } else {
+            warn!("Worker[{}] RESET: no ACK (expected — chip resets mid-command)", self.serial_path);
+        }
+        CommandResult::Ok
+    }
+
+    /// Read a response frame with the expected minimum length.
+    fn read_response(&self, min_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
+        let start = std::time::Instant::now();
+        let mut buf = Vec::new();
+        while start.elapsed() < timeout {
+            let mut guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port = guard.as_mut().expect("Serial port must be open");
+            let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
+            if available > 0 {
+                let chunk_size = available.min(64);
+                let mut tmp = vec![0u8; chunk_size];
+                match port.read(&mut tmp) {
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() >= min_bytes {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!("Worker[{}] read_response: {}", self.serial_path, e);
+                        return None;
+                    }
+                }
+            }
+            // Check for frame head to find the start of response
+            if buf.len() >= 2 {
+                let mut found = false;
+                for i in 0..buf.len().saturating_sub(1) {
+                    if buf[i] == protocol::HEAD_HIGH && buf[i+1] == protocol::HEAD_LOW {
+                        // Found a valid frame header
+                        if i > 0 {
+                            buf.drain(..i);
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    // Drop all bytes that aren't part of a valid header
+                    buf.clear();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf)
+        }
     }
 }
 

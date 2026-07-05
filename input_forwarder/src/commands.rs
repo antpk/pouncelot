@@ -55,6 +55,16 @@ pub enum Command {
     /// When enabled, the CH9329 passes through HID reports to the target system.
     /// When disabled, the CH9329 stops relaying input.
     ToggleForward(bool),
+    /// Get device configuration (CMD_GET_PARA_CFG).
+    /// Returns the 50-byte config on success.
+    GetConfig,
+    /// Set device configuration (CMD_SET_PARA_CFG).
+    /// Takes a 50-byte configuration payload.
+    SetConfig(Vec<u8>),
+    /// Restore factory default configuration (CMD_SET_DEFAULT_CFG).
+    SetDefaultConfig,
+    /// Software reset the CH9329 chip (CMD_RESET).
+    Reset,
 }
 
 impl fmt::Display for Command {
@@ -90,6 +100,12 @@ impl fmt::Display for Command {
             Command::ToggleForward(enabled) => {
                 write!(f, "ToggleForward({})", enabled)
             }
+            Command::GetConfig => write!(f, "GetConfig"),
+            Command::SetConfig(payload) => {
+                write!(f, "SetConfig({} bytes)", payload.len())
+            }
+            Command::SetDefaultConfig => write!(f, "SetDefaultConfig"),
+            Command::Reset => write!(f, "Reset"),
         }
     }
 }
