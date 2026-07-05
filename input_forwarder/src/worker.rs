@@ -13,7 +13,7 @@ use log::{debug, info, warn};
 use serialport::SerialPort;
 
 use crate::commands::{CH9329Message, Command, CommandResult, MAX_KEYS_PER_REPORT};
-use crate::protocol::{self, AckResult, Frame};
+use crate::protocol::{self, AckResult, Frame, MouseReport};
 
 /// Errors that the worker thread can report back to the control plane.
 #[derive(Debug)]
@@ -171,7 +171,8 @@ impl Worker {
                 self.send_release_all_frame()
             }
             Command::SendMouse { buttons, dx, dy, wheel } => {
-                self.send_mouse_frame(*buttons, *dx, *dy, *wheel)
+                let report = MouseReport::build(*buttons, *dx as i32, *dy as i32, *wheel as i32);
+                self.send_mouse_frame(&report)
             }
             Command::ToggleForward(enabled) => {
                 info!("Input forwarding {} (requested by control plane)", if *enabled { "enabled" } else { "disabled" });
@@ -313,13 +314,16 @@ impl Worker {
     }
 
     /// Send a mouse report frame: build, write, and await ACK.
-    fn send_mouse_frame(&self, buttons: u8, dx: i8, dy: i8, wheel: i8) -> CommandResult {
-        // Only send if there's actual movement or button change
-        if dx == 0 && dy == 0 && wheel == 0 && buttons == 0 {
+    fn send_mouse_frame(&self, report: &MouseReport) -> CommandResult {
+        // Only send if there's actual movement or button change.
+        // Protocol requirement: no-op reports (all zero deltas + buttons==0)
+        // are silently dropped to avoid unnecessary CH9329 traffic.
+        let is_noop = report.dx == 0 && report.dy == 0 && report.wheel == 0 && report.buttons == 0;
+        if is_noop {
             return CommandResult::Ok;
         }
 
-        let frame = protocol::build_ms_rel_data_packet(dx, dy, wheel, buttons);
+        let frame = protocol::build_ms_rel_data_packet(report);
         let bytes = frame.to_bytes();
         {
             let mut port_guard = self.port.borrow_mut();
@@ -446,12 +450,14 @@ mod tests {
 
     #[test]
     fn test_build_ms_rel_data_packet_frame() {
-        let frame = protocol::build_ms_rel_data_packet(10, -5, 2, 3);
+        use crate::protocol::build_mouse_report;
+        let report = build_mouse_report(0x05, 10, -5, 2);
+        let frame = protocol::build_ms_rel_data_packet(&report);
         assert_eq!(frame.head, protocol::HEAD);
         assert_eq!(frame.addr, protocol::ADDR_HOST);
         assert_eq!(frame.cmd, protocol::CMD_SEND_MS_REL_DATA);
-        assert_eq!(frame.data_len, 4);
-        assert_eq!(frame.len(), protocol::FRAME_HEADER_SIZE + 4 + protocol::CHECKSUM_SIZE);
+        assert_eq!(frame.data_len, 5); // 5-byte HID report
+        assert_eq!(frame.len(), protocol::FRAME_HEADER_SIZE + 5 + protocol::CHECKSUM_SIZE);
     }
 
     #[test]

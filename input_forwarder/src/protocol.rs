@@ -240,6 +240,134 @@ pub fn compute_frame_checksum(frame: &Frame) -> u16 {
     sum
 }
 
+// === Mouse Report Types ===
+
+/// USB HID relative mouse report (5 bytes).
+///
+/// This is the standard HID report format that a USB relative mouse produces.
+///
+/// Layout:
+/// - Byte 0: `0x01` — Protocol ID / report ID
+/// - Byte 1: Button state bitmask
+///   - bit 0 (0x01) = Left button
+///   - bit 1 (0x02) = Right button
+///   - bit 2 (0x04) = Middle button
+/// - Byte 2: Horizontal movement delta (i8, clamped to -127..+127)
+/// - Byte 3: Vertical movement delta (i8, clamped to -127..+127)
+/// - Byte 4: Scroll wheel delta (i8, positive=forward, negative=backward)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseReport {
+    /// Protocol ID — always `0x01` for relative mouse reports.
+    pub protocol_id: u8,
+    /// Button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
+    pub buttons: u8,
+    /// Horizontal movement delta, clamped to -127..+127.
+    pub dx: i8,
+    /// Vertical movement delta, clamped to -127..+127.
+    pub dy: i8,
+    /// Scroll wheel delta (signed byte). Positive = forward, negative = backward.
+    pub wheel: i8,
+}
+
+impl Default for MouseReport {
+    fn default() -> Self {
+        Self {
+            protocol_id: 0x01,
+            buttons: 0,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+        }
+    }
+}
+
+impl MouseReport {
+    /// Total byte length of the mouse report (always 5).
+    pub const LEN: usize = 1 + 1 + 1 + 1 + 1; // protocol_id + buttons + dx + dy + wheel
+
+    /// Create a default (all-zero) mouse report.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a mouse report from individual parameters with automatic clamping.
+    ///
+    /// - Clamps `dx` and `dy` to the range -127..+127 (HID specification).
+    /// - `wheel` is cast directly to i8 (caller should ensure it fits, or clamp separately).
+    pub fn build(buttons: u8, dx: i32, dy: i32, wheel: i32) -> Self {
+        Self {
+            protocol_id: 0x01,
+            buttons,
+            dx: clamp_delta(dx),
+            dy: clamp_delta(dy),
+            wheel: wheel as i8,
+        }
+    }
+
+    /// Build a "no-op" mouse report (all zeros).
+    ///
+    /// Used to detect whether a mouse event is redundant — if the previous
+    /// button state matches and all deltas are zero, no report needs to be sent.
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    /// Serialize the report into a 5-byte array.
+    ///
+    /// Layout: `[0x01, buttons, dx_as_u8, dy_as_u8, wheel_as_u8]`
+    /// The signed deltas are represented as their two's complement u8 values.
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        [self.protocol_id, self.buttons, self.dx as u8, self.dy as u8, self.wheel as u8]
+    }
+
+    /// Build a MouseReport from a 5-byte array.
+    ///
+    /// Reinterprets bytes 2-4 as signed i8 values for the deltas.
+    pub fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self {
+            protocol_id: bytes[0],
+            buttons: bytes[1],
+            dx: bytes[2] as i8,
+            dy: bytes[3] as i8,
+            wheel: bytes[4] as i8,
+        }
+    }
+}
+
+/// Clamp a signed delta value to the HID-specified range of -127..+127.
+///
+/// The USB HID specification limits relative mouse deltas to ±127 to avoid
+/// ambiguity with the two's complement boundary (-128 ≡ +128 modulo 256).
+///
+/// Accepts `i32` so callers can pass any integer range; the result is always
+/// clamped and cast back to `i8`.
+///
+/// This is a `const fn` so it can be used in compile-time constant expressions.
+pub const fn clamp_delta(value: i32) -> i8 {
+    if value > 127 { 127 } else if value < -127 { -127 } else { value as i8 }
+}
+
+/// Encode button state into a bitmask byte.
+///
+/// - `left` → bit 0 (0x01)
+/// - `right` → bit 1 (0x02)
+/// - `middle` → bit 2 (0x04)
+pub const fn buttons_to_byte(left: bool, right: bool, middle: bool) -> u8 {
+    let mut b = 0u8;
+    if left { b |= 0x01; }
+    if right { b |= 0x02; }
+    if middle { b |= 0x04; }
+    b
+}
+
+/// Build a `MouseReport` from individual parameters with clamping.
+///
+/// Shortcut for `MouseReport::build(buttons, dx, dy, wheel)` — useful when
+/// function-call syntax is preferred or in const context.
+pub fn build_mouse_report(buttons: u8, dx: i32, dy: i32, wheel: i32) -> MouseReport {
+    MouseReport::build(buttons, dx, dy, wheel)
+}
+
 // === Packet Builders ===
 
 /// Build a SEND_KB_GENERAL_DATA packet: sends keyboard modifier and key code.
@@ -397,11 +525,16 @@ pub fn build_full_kb_report_frame(report: &InputReport) -> Frame {
     Frame::new(ADDR_HOST, CMD_SEND_KB_GENERAL_DATA, &bytes)
 }
 
-/// Build a SEND_MS_REL_DATA packet: sends mouse relative movement data.
+/// Build a SEND_MS_REL_DATA frame that wraps a 5-byte HID mouse report.
 ///
-/// Frame layout: HEAD(2) + ADDR_HOST(1) + LEN(4) + CMD_SEND_MS_REL_DATA(1) + DX(1) + DY(1) + WHEEL(1) + BUTTONS(1) + CHECKSUM(2)
-pub fn build_ms_rel_data_packet(dx: i8, dy: i8, wheel: i8, buttons: u8) -> Frame {
-    let data = [dx as u8, dy as u8, wheel as u8, buttons];
+/// The CH9329 `SEND_MS_REL_DATA` command (0x05) expects the standard USB HID
+/// relative mouse report as its data payload. This function constructs the full
+/// CH9329 protocol frame containing that report.
+///
+/// Frame layout:
+///   HEAD(2) + ADDR_HOST(1) + LEN(5) + CMD_SEND_MS_REL_DATA(1) + MOUSE_REPORT(5) + CHECKSUM(2)
+pub fn build_ms_rel_data_packet(report: &MouseReport) -> Frame {
+    let data = report.to_bytes();
     Frame::new(ADDR_HOST, CMD_SEND_MS_REL_DATA, &data)
 }
 
@@ -736,16 +869,20 @@ mod tests {
 
     #[test]
     fn test_build_ms_rel_data_packet() {
-        let frame = build_ms_rel_data_packet(5, -3, 0, 0);
+        use super::build_mouse_report;
+        let report = build_mouse_report(0, 5i32, -3i32, 0);
+        let frame = build_ms_rel_data_packet(&report);
         assert_eq!(frame.head, HEAD);
         assert_eq!(frame.addr, ADDR_HOST);
-        assert_eq!(frame.data_len, 4);
+        assert_eq!(frame.data_len, 5); // 5-byte HID report
         assert_eq!(frame.cmd, CMD_SEND_MS_REL_DATA);
-        assert_eq!(frame.data[0], 5);   // dx
-        assert_eq!(frame.data[1], 253); // dy as u8 (i8 -3)
-        assert_eq!(frame.data[2], 0);   // wheel
-        assert_eq!(frame.data[3], 0);   // buttons
-        assert_eq!(frame.len(), FRAME_HEADER_SIZE + 4 + CHECKSUM_SIZE);
+        assert_eq!(frame.len(), FRAME_HEADER_SIZE + 5 + CHECKSUM_SIZE);
+        // Verify payload matches the 5-byte HID report format
+        assert_eq!(frame.data[0], 0x01); // protocol_id
+        assert_eq!(frame.data[1], 0);    // buttons
+        assert_eq!(frame.data[2], 5);    // dx
+        assert_eq!(frame.data[3], 253);  // dy as u8 (i8 -3)
+        assert_eq!(frame.data[4], 0);    // wheel
     }
 
     #[test]
@@ -1221,5 +1358,211 @@ mod tests {
         let c = InputReport::build(&[InputKey::KeyB], ModifierBits(0));
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    // ========================================================================
+    // Mouse Report Tests (Story C.0)
+    // ========================================================================
+
+    #[test]
+    fn test_mouse_report_default_is_zeroed() {
+        let report = MouseReport::default();
+        assert_eq!(report.protocol_id, 0x01);
+        assert_eq!(report.buttons, 0);
+        assert_eq!(report.dx, 0);
+        assert_eq!(report.dy, 0);
+        assert_eq!(report.wheel, 0);
+    }
+
+    #[test]
+    fn test_mouse_report_noop() {
+        let report = MouseReport::noop();
+        assert_eq!(report.protocol_id, 0x01);
+        assert_eq!(report.buttons, 0);
+        assert_eq!(report.dx, 0);
+        assert_eq!(report.dy, 0);
+        assert_eq!(report.wheel, 0);
+    }
+
+    #[test]
+    fn test_mouse_report_build_normal_values() {
+        let report = MouseReport::build(0x01, 5, -3, 2);
+        assert_eq!(report.protocol_id, 0x01);
+        assert_eq!(report.buttons, 0x01); // left pressed
+        assert_eq!(report.dx, 5);
+        assert_eq!(report.dy, -3);
+        assert_eq!(report.wheel, 2);
+    }
+
+    #[test]
+    fn test_mouse_report_build_clamps_positive_delta() {
+        let report = MouseReport::build(0, 130, 200, 0);
+        assert_eq!(report.dx, 127); // clamped from 130
+        assert_eq!(report.dy, 127); // clamped from 200
+    }
+
+    #[test]
+    fn test_mouse_report_build_clamps_negative_delta() {
+        let report = MouseReport::build(0, -130, -200, 0);
+        assert_eq!(report.dx, -127); // clamped from -130
+        assert_eq!(report.dy, -127); // clamped from -200
+    }
+
+    #[test]
+    fn test_mouse_report_build_boundary_values() {
+        // Exactly at the boundary should pass through unchanged
+        let report = MouseReport::build(0, 127, -127, 0);
+        assert_eq!(report.dx, 127);
+        assert_eq!(report.dy, -127);
+
+        let report2 = MouseReport::build(0, -127, 127, 0);
+        assert_eq!(report2.dx, -127);
+        assert_eq!(report2.dy, 127);
+    }
+
+    #[test]
+    fn test_mouse_report_build_i8_edge_cases() {
+        // i8::MAX = 127, i8::MIN = -128
+        let report_max = MouseReport::build(0, 127, 127, 0);
+        assert_eq!(report_max.dx, 127);
+        assert_eq!(report_max.dy, 127);
+
+        let report_min = MouseReport::build(0, -128, -128, 0);
+        assert_eq!(report_min.dx, -127); // clamped from -128
+        assert_eq!(report_min.dy, -127);
+    }
+
+    #[test]
+    fn test_mouse_report_build_negative_scroll() {
+        // Negative scroll = backward
+        let report = MouseReport::build(0, 0, 0, -5);
+        assert_eq!(report.wheel, -5);
+    }
+
+    #[test]
+    fn test_mouse_report_build_positive_scroll() {
+        // Positive scroll = forward
+        let report = MouseReport::build(0, 0, 0, 127);
+        assert_eq!(report.wheel, 127);
+    }
+
+    #[test]
+    fn test_mouse_report_buttons_encoding() {
+        // Left button
+        let r = MouseReport::build(0x01, 0, 0, 0);
+        assert_eq!(r.buttons, 0x01);
+
+        // Right button
+        let r = MouseReport::build(0x02, 0, 0, 0);
+        assert_eq!(r.buttons, 0x02);
+
+        // Middle button
+        let r = MouseReport::build(0x04, 0, 0, 0);
+        assert_eq!(r.buttons, 0x04);
+
+        // Left + Right
+        let r = MouseReport::build(0x03, 0, 0, 0);
+        assert_eq!(r.buttons, 0x03); // 0x01 | 0x02
+
+        // All three buttons
+        let r = MouseReport::build(0x07, 0, 0, 0);
+        assert_eq!(r.buttons, 0x07); // 0x01 | 0x02 | 0x04
+    }
+
+    #[test]
+    fn test_mouse_report_to_bytes() {
+        let report = MouseReport::build(0x05, 10, -8, 3);
+        let bytes = report.to_bytes();
+        assert_eq!(bytes.len(), 5);
+        assert_eq!(bytes[0], 0x01); // protocol_id
+        assert_eq!(bytes[1], 0x05); // buttons (left + middle)
+        assert_eq!(bytes[2], 10);   // dx
+        assert_eq!(bytes[3], 248);  // dy as u8: -8 → two's complement = 248
+        assert_eq!(bytes[4], 3);    // wheel
+    }
+
+    #[test]
+    fn test_mouse_report_from_bytes_roundtrip() {
+        let original = MouseReport::build(0x05, 10, -8, 3);
+        let bytes = original.to_bytes();
+        let restored = MouseReport::from_bytes(bytes);
+        assert_eq!(restored.protocol_id, 0x01);
+        assert_eq!(restored.buttons, 0x05);
+        assert_eq!(restored.dx, 10);
+        assert_eq!(restored.dy, -8);
+        assert_eq!(restored.wheel, 3);
+    }
+
+    #[test]
+    fn test_mouse_report_from_bytes_negative_clamped() {
+        // -127 clamped → 0x81 in two's complement
+        let report = MouseReport::build(0, -127, 0, 0);
+        let bytes = report.to_bytes();
+        assert_eq!(bytes[2], 0x81); // -127 as u8 = 0x81
+        let restored = MouseReport::from_bytes(bytes);
+        assert_eq!(restored.dx, -127);
+    }
+
+    #[test]
+    fn test_buttons_to_byte_function() {
+        assert_eq!(buttons_to_byte(true, false, false), 0x01); // left
+        assert_eq!(buttons_to_byte(false, true, false), 0x02); // right
+        assert_eq!(buttons_to_byte(false, false, true), 0x04); // middle
+        assert_eq!(buttons_to_byte(true, true, false), 0x03);  // left + right
+        assert_eq!(buttons_to_byte(true, true, true), 0x07);   // all
+        assert_eq!(buttons_to_byte(false, false, false), 0x00); // none
+    }
+
+    #[test]
+    fn test_build_mouse_report_function() {
+        let report = build_mouse_report(0x01, 5, -3, 2);
+        assert_eq!(report.protocol_id, 0x01);
+        assert_eq!(report.buttons, 0x01);
+        assert_eq!(report.dx, 5);
+        assert_eq!(report.dy, -3);
+        assert_eq!(report.wheel, 2);
+    }
+
+    #[test]
+    fn test_build_ms_rel_data_packet_with_mouse_report() {
+        let report = MouseReport::build(0x01, 10, -5, 2);
+        let frame = build_ms_rel_data_packet(&report);
+        assert_eq!(frame.head, HEAD);
+        assert_eq!(frame.addr, ADDR_HOST);
+        assert_eq!(frame.cmd, CMD_SEND_MS_REL_DATA);
+        assert_eq!(frame.data_len, 5); // 5-byte HID report
+        assert_eq!(frame.len(), FRAME_HEADER_SIZE + 5 + CHECKSUM_SIZE);
+        // Verify the data payload matches the mouse report bytes
+        let bytes = report.to_bytes();
+        for i in 0..5 {
+            assert_eq!(frame.data[i], bytes[i]);
+        }
+    }
+
+    #[test]
+    fn test_mouse_report_clone_copy() {
+        let r1 = MouseReport::build(0x07, 127, -127, 50);
+        let r2 = r1;
+        assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn test_mouse_report_equality() {
+        let a = MouseReport::build(0x01, 5, 3, 1);
+        let b = MouseReport::build(0x01, 5, 3, 1);
+        let c = MouseReport::build(0x03, 5, 3, 1);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn test_clamp_delta_const_fn() {
+        // const fn — test at compile time via assert_eq
+        const TEST_POS: i8 = clamp_delta(200);
+        const TEST_NEG: i8 = clamp_delta(-200);
+        const TEST_NORMAL: i8 = clamp_delta(42);
+        assert_eq!(TEST_POS, 127);
+        assert_eq!(TEST_NEG, -127);
+        assert_eq!(TEST_NORMAL, 42);
     }
 }
