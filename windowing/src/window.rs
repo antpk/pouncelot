@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
+use crossbeam_channel::Sender as ChannelSender;
 use log::{debug, error, info, warn};
 use winit::{
     application::ApplicationHandler,
@@ -108,6 +109,16 @@ pub struct WindowManager {
     /// Optional telemetry recorder callback - set by main.rs when telemetry is enabled.
     /// Called before surface_texture.present() to record PipelineEnd timestamps.
     telemetry_recorder: Option<TelemetryRecorder>,
+    /// KVM input forwarding support (Story C.1).
+    /// When active, mouse/scroll events are forwarded to the CH9329 KVM device.
+    kvm_active: bool,
+    /// Channel sender for sending CH9329 mouse commands to the input_forwarder worker.
+    /// None means KVM forwarding is not wired (backward compatible).
+    kvm_sender: Option<ChannelSender<input_forwarder::CH9329Message>>,
+    /// Last known mouse position in pixels — used to calculate delta for relative movement.
+    kvm_last_mouse_pos: Option<(i32, i32)>,
+    /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
+    kvm_mouse_buttons: u8,
 }
 
 impl WindowManager {
@@ -142,6 +153,10 @@ impl WindowManager {
             device_name: String::new(),
             device_names: Vec::new(),
             telemetry_recorder: None,
+            kvm_active: false,
+            kvm_sender: None,
+            kvm_last_mouse_pos: None,
+            kvm_mouse_buttons: 0,
         }
     }
 
@@ -152,6 +167,25 @@ impl WindowManager {
 
     pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<WindowCommand>) {
         self.event_loop_proxy = Some(proxy);
+    }
+
+    /// Set the KVM input forwarder sender.
+    pub fn set_kvm_sender(&mut self, tx: ChannelSender<input_forwarder::CH9329Message>) {
+        self.kvm_sender = Some(tx);
+        info!("KVM input forwarder wired (sender set)");
+    }
+
+    /// Enable or disable KVM forwarding.
+    pub fn set_kvm_active(&mut self, active: bool) {
+        if self.kvm_active != active {
+            debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
+            self.kvm_active = active;
+        }
+    }
+
+    /// Whether KVM forwarding is currently active.
+    pub fn kvm_active(&self) -> bool {
+        self.kvm_active
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -1320,6 +1354,30 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::Destroyed => { event_loop.exit(); }
             // Forward mouse events for edge detection, cursor visibility, and egui.
             WindowEvent::CursorMoved { device_id: _, position } => {
+                // KVM cursor tracking and forwarding (only when active + window has focus).
+                // Cursor moves relative to the last position, forwarded to target system.
+                if self.wm.kvm_active {
+                    let px = position.x as i32;
+                    let py = position.y as i32;
+                    if let Some((old_x, old_y)) = self.wm.kvm_last_mouse_pos {
+                        // Calculate delta, saturating to i8 range (-127..127)
+                        let dx = (px - old_x).max(-127_i32).min(127) as i8;
+                        let dy = (py - old_y).max(-127_i32).min(127) as i8;
+                        if dx != 0 || dy != 0 {
+                            if let Some(ref tx) = self.wm.kvm_sender {
+                                let _ = tx.try_send(input_forwarder::CH9329Message {
+                                    id: 0,
+                                    command: input_forwarder::Command::SendMouse {
+                                        buttons: self.wm.kvm_mouse_buttons,
+                                        dx, dy, wheel: 0,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    self.wm.kvm_last_mouse_pos = Some((px, py));
+                }
+
                 let window_size = if let Some(ref window) = self.wm.window {
                     let s = window.inner_size();
                     (s.width as f64, s.height as f64)
@@ -1341,6 +1399,34 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 self.wm.last_mouse_pos = Some((position.x as f32, position.y as f32));
             }
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
+                // KVM mouse button forwarding (always when active — regardless of focus).
+                // KVM consumes clicks on the target system; don't forward to egui.
+                if self.wm.kvm_active {
+                    let pressed = matches!(state, winit::event::ElementState::Pressed);
+                    // Update tracked button state bitmask
+                    match (button, pressed) {
+                        (winit::event::MouseButton::Left, true) => self.wm.kvm_mouse_buttons |= 0x01,
+                        (winit::event::MouseButton::Left, false) => self.wm.kvm_mouse_buttons &= !0x01,
+                        (winit::event::MouseButton::Right, true) => self.wm.kvm_mouse_buttons |= 0x02,
+                        (winit::event::MouseButton::Right, false) => self.wm.kvm_mouse_buttons &= !0x02,
+                        (winit::event::MouseButton::Middle, true) => self.wm.kvm_mouse_buttons |= 0x04,
+                        (winit::event::MouseButton::Middle, false) => self.wm.kvm_mouse_buttons &= !0x04,
+                        _ => {} // Only forward left/right/middle
+                    }
+                    // Send button state update (best-effort, drop if channel full)
+                    if let Some(ref tx) = self.wm.kvm_sender {
+                        let _ = tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::SendMouse {
+                                buttons: self.wm.kvm_mouse_buttons,
+                                dx: 0, dy: 0, wheel: 0,
+                            },
+                        });
+                    }
+                    // KVM consumes the click — don't pass to egui
+                    return;
+                }
+
                 let pos = self.wm.last_mouse_pos.unwrap_or((0.0, 0.0));
                 let button_map = match button {
                     winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
@@ -1361,6 +1447,33 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
+                // KVM scroll wheel forwarding (always when active — regardless of focus).
+                if self.wm.kvm_active {
+                    let wheel_val = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, dy) => {
+                            // Scale line delta to CH9329 mouse report units
+                            (*dy as i32 * 4).max(-127_i32).min(127) as i8
+                        }
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                            // Pixel delta: scale by factor to approximate scroll magnitude
+                            (pos.y as i32 * 4).max(-127_i32).min(127) as i8
+                        }
+                    };
+                    if wheel_val != 0 {
+                        if let Some(ref tx) = self.wm.kvm_sender {
+                            let _ = tx.try_send(input_forwarder::CH9329Message {
+                                id: 0,
+                                command: input_forwarder::Command::SendMouse {
+                                    buttons: self.wm.kvm_mouse_buttons,
+                                    dx: 0, dy: 0, wheel: wheel_val,
+                                },
+                            });
+                        }
+                    }
+                    // KVM consumes the scroll — don't pass to egui
+                    return;
+                }
+
                 #[allow(unused_assignments)]
                 let mut x = 0.0;
                 #[allow(unused_assignments)]

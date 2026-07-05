@@ -15,7 +15,9 @@ futures = "0.3"
 glib = "0.22"
 device_manager = { path = "../device_manager" }
 crossbeam = "0.8"
+crossbeam-channel = "0.5"
 project-x-config = { path = "../project-x-config" }
+input_forwarder = { path = "../input_forwarder" }
 png = "0.17"
 
 [dev-dependencies]
