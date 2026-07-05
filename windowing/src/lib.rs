@@ -7,11 +7,14 @@ pub mod monitor;
 pub mod window;
 pub mod input;
 pub mod kvm_gesture;
+pub mod kvm_manager;
 pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
 pub mod overlay;
 pub mod telemetry;
+
+pub use kvm_manager::{KvmManager, TargetKvmState};
 
 /// Global event loop proxy for signal handlers.
 /// Set by WindowManager::run() when the winit event loop starts.

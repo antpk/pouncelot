@@ -313,6 +313,7 @@ impl WindowManager {
         // Green pulse overlay to confirm active state.
         if let Some(ref mut overlay) = self.overlay {
             overlay.show_pulse(crate::overlay::FeedbackColor::Green);
+            overlay.show_toggle_indicator(true);
         }
     }
 
@@ -336,6 +337,7 @@ impl WindowManager {
         // Amber/yellow pulse overlay to confirm passive state.
         if let Some(ref mut overlay) = self.overlay {
             overlay.show_pulse(crate::overlay::FeedbackColor::Yellow);
+            overlay.show_toggle_indicator(false);
         }
     }
 
