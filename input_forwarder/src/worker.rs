@@ -3,9 +3,9 @@
 //! The worker receives commands via a crossbeam-channel `Receiver` and
 //! translates them into CH9329 protocol frames sent over UART.
 
-use std::cell::RefCell;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -40,7 +40,7 @@ impl fmt::Display for WorkerError {
 }
 
 /// Shared port handle — interior-mutability via RefCell to avoid borrow conflicts.
-type SharedPort = Rc<RefCell<Option<Box<dyn SerialPort>>>>;
+type SharedPort = Arc<Mutex<Option<Box<dyn SerialPort>>>>;
 
 /// Background worker responsible for serial communication with a CH9329 device.
 ///
@@ -62,7 +62,7 @@ impl fmt::Debug for Worker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Worker")
             .field("serial_path", &self.serial_path)
-            .field("port_connected", &self.port.borrow().is_some())
+            .field("port_connected", &self.port.lock().unwrap().is_some())
             .finish()
     }
 }
@@ -77,7 +77,7 @@ impl Worker {
                 serial_path: serial_path.to_string(),
                 rx,
                 error_tx,
-                port: Rc::new(RefCell::new(None)),
+                port: Arc::new(Mutex::new(None)),
             },
             tx,
             error_rx,
@@ -105,7 +105,7 @@ impl Worker {
         match result {
             Ok(port) => {
                 info!("Serial port opened: {}", self.serial_path);
-                *self.port.borrow_mut() = Some(port);
+                *self.port.lock().unwrap() = Some(port);
                 self.handle_loop();
             }
             Err(e) => {
@@ -145,7 +145,7 @@ impl Worker {
         }
 
         // Close port on shutdown
-        if let Some(ref mut p) = *self.port.borrow_mut() {
+        if let Some(ref mut p) = *self.port.lock().unwrap() {
             if let Err(e) = p.flush() {
                 warn!("Error flushing serial port on shutdown: {}", e);
             }
@@ -190,7 +190,7 @@ impl Worker {
         }
 
         // Flush any pending data on the current port before reconnecting
-        if let Some(ref mut p) = *self.port.borrow_mut() {
+        if let Some(ref mut p) = *self.port.lock().unwrap() {
             let _ = p.flush();
         }
 
@@ -206,7 +206,7 @@ impl Worker {
             }
         };
         let _ = new_port.flush();
-        *self.port.borrow_mut() = Some(new_port);
+        *self.port.lock().unwrap() = Some(new_port);
         CommandResult::Ok
     }
 
@@ -215,7 +215,7 @@ impl Worker {
         info!("Received Disconnect command");
         // Release any stuck keys before disconnecting
         let _ = self.send_release_keys_frame();
-        *self.port.borrow_mut() = None;
+        *self.port.lock().unwrap() = None;
         CommandResult::Ok
     }
 
@@ -224,7 +224,7 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &[modifier, key_code]);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.borrow_mut();
+            let mut port_guard = self.port.lock().unwrap();
             let port = port_guard.as_mut().unwrap();
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
@@ -255,7 +255,7 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.borrow_mut();
+            let mut port_guard = self.port.lock().unwrap();
             let port = port_guard.as_mut().unwrap();
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
@@ -278,7 +278,7 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.borrow_mut();
+            let mut port_guard = self.port.lock().unwrap();
             let port = port_guard.as_mut().unwrap();
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
@@ -298,7 +298,7 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &[]);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.borrow_mut();
+            let mut port_guard = self.port.lock().unwrap();
             let port = port_guard.as_mut().unwrap();
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
@@ -326,7 +326,7 @@ impl Worker {
         let frame = protocol::build_ms_rel_data_packet(report);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.borrow_mut();
+            let mut port_guard = self.port.lock().unwrap();
             let port = port_guard.as_mut().unwrap();
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError("Failed to send mouse command".to_string());
@@ -349,7 +349,7 @@ impl Worker {
         // Accumulate bytes until we have a full ACK header (minimum 5 bytes)
         let mut buf: Vec<u8> = Vec::with_capacity(protocol::MAX_FRAME_LEN);
         while start.elapsed() < ack_timeout {
-            let mut guard = self.port.borrow_mut();
+            let mut guard = self.port.lock().unwrap();
             let port: &mut Box<dyn SerialPort> = guard.as_mut().unwrap();
             let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
             if available > 0 {
@@ -404,7 +404,7 @@ impl Worker {
 
     /// Check whether the worker has an open connection.
     pub fn is_connected(&self) -> bool {
-        self.port.borrow().is_some()
+        self.port.lock().unwrap().is_some()
     }
 }
 

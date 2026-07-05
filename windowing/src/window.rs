@@ -18,6 +18,7 @@ use winit::{
 use crate::config::{InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
+use crate::kvm_manager::KvmManager;
 use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
 use crate::telemetry::{Stage, TelemetryRecorder};
@@ -110,17 +111,24 @@ pub struct WindowManager {
     /// Optional telemetry recorder callback - set by main.rs when telemetry is enabled.
     /// Called before surface_texture.present() to record PipelineEnd timestamps.
     telemetry_recorder: Option<TelemetryRecorder>,
-    /// KVM input forwarding support (Story C.1).
-    /// When active, mouse/scroll events are forwarded to the CH9329 KVM device.
+    /// Per-target KVM connection manager (Story F.1).
+    /// Manages one CH9329 worker per configured target, keyed by feed index.
+    kvm_manager: Option<KvmManager>,
+    /// KVM input forwarding support (Story C.1). Legacy: used with single kvm_sender.
+    /// Now deprecated — use kvm_manager.active_kvm_state() instead.
+    #[deprecated(since = "0.1", note = "Use kvm_manager.active_kvm_state() instead")]
     kvm_active: bool,
     /// Channel sender for sending CH9329 mouse commands to the input_forwarder worker.
-    /// None means KVM forwarding is not wired (backward compatible).
+    /// None means KVM forwarding is not wired (backward compatible, deprecated).
+    #[deprecated(since = "0.1", note = "Use kvm_manager instead — multi-target support")]
     kvm_sender: Option<ChannelSender<input_forwarder::CH9329Message>>,
     /// Last known mouse position in pixels — used to calculate delta for relative movement.
     kvm_last_mouse_pos: Option<(i32, i32)>,
     /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
     kvm_mouse_buttons: u8,
     /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
+    /// Legacy: deprecated, use kvm_manager for per-target state tracking.
+    #[deprecated(since = "0.1", note = "Use kvm_manager.active_kvm_state() instead")]
     kvm_state: KvmState,
     /// Triple-Ctrl gesture detector for toggling KVM state.
     gesture_detector: CtrlGestureDetector,
@@ -165,6 +173,7 @@ impl WindowManager {
             device_name: String::new(),
             device_names: Vec::new(),
             telemetry_recorder: None,
+            kvm_manager: None,
             kvm_active: false,
             kvm_sender: None,
             kvm_last_mouse_pos: None,
@@ -185,9 +194,61 @@ impl WindowManager {
     }
 
     /// Set the KVM input forwarder sender.
+    ///
+    /// # Deprecated
+    /// This is replaced by `set_kvm_manager` which supports per-target KVM connections.
+    /// The single-sender approach doesn't scale to multiple targets.
     pub fn set_kvm_sender(&mut self, tx: ChannelSender<input_forwarder::CH9329Message>) {
-        self.kvm_sender = Some(tx);
-        info!("KVM input forwarder wired (sender set)");
+        #[allow(deprecated)]
+        {
+            self.kvm_sender = Some(tx);
+        }
+        info!("KVM input forwarder wired (legacy single-sender, deprecated)");
+    }
+
+    /// Set the per-target KVM manager.
+    ///
+    /// This replaces the legacy single-sender approach with per-target
+    /// CH9329 workers, one for each KVM-enabled target device.
+    pub fn set_kvm_manager(&mut self, kvm_manager: KvmManager) {
+        self.kvm_manager = Some(kvm_manager);
+        info!("KVM manager installed — multi-target support enabled");
+    }
+
+    /// Get the current KVM state from the active target, falling back
+    /// to the legacy single-sender approach if KvmManager is not set.
+    fn kvm_active_state(&self) -> bool {
+        if let Some(ref manager) = self.kvm_manager {
+            manager.active_kvm_state() == KvmState::Active
+        } else {
+            // Legacy: check the single sender + state
+            #[allow(deprecated)]
+            self.kvm_active
+        }
+    }
+
+    /// Get the KVM state enum, checking both kvm_manager and legacy fields.
+    fn get_kvm_state(&self) -> KvmState {
+        if let Some(ref manager) = self.kvm_manager {
+            manager.active_kvm_state()
+        } else {
+            #[allow(deprecated)]
+            self.kvm_state
+        }
+    }
+
+    /// Get the CH9329 sender for input forwarding, preferring kvm_manager
+    /// but falling back to legacy single-sender.
+    fn get_kvm_sender(&self) -> Option<&ChannelSender<input_forwarder::CH9329Message>> {
+        // Prefer kvm_manager's active target sender
+        if let Some(ref manager) = self.kvm_manager {
+            if let Some(sender) = manager.active_sender() {
+                return Some(sender);
+            }
+        }
+        // Fall back to legacy single-sender
+        #[allow(deprecated)]
+        self.kvm_sender.as_ref()
     }
 
     /// Enable or disable KVM forwarding.
@@ -201,12 +262,12 @@ impl WindowManager {
     /// Whether KVM forwarding is currently active.
     /// This reflects the KVM toggle state: Active → true, Passive → false.
     pub fn kvm_active(&self) -> bool {
-        matches!(self.kvm_state, KvmState::Active)
+        self.kvm_active_state()
     }
 
     /// Get the current KVM toggle state.
     pub fn kvm_state(&self) -> KvmState {
-        self.kvm_state
+        self.get_kvm_state()
     }
 
     /// Set the KVM toggle state (used by gesture detection).
@@ -215,18 +276,24 @@ impl WindowManager {
     /// - Passive → Active: enable forwarding, send ToggleForward(true), green overlay pulse.
     /// - Active → Passive: disable forwarding, send ToggleForward(false) + ReleaseAll, amber overlay pulse.
     pub fn set_kvm_state(&mut self, state: KvmState) {
-        if self.kvm_state == state {
-            return;
+        // Update kvm_manager first (per-target state)
+        if let Some(ref mut manager) = self.kvm_manager {
+            manager.set_kvm_state_for_active(state);
         }
 
-        debug!("KVM toggle: {:?} → {:?}", self.kvm_state, state);
-        let old_state = self.kvm_state;
-        self.kvm_state = state;
+        // Also update legacy fields for backward compatibility
+        #[allow(deprecated)]
+        {
+            if self.kvm_state == state {
+                return;
+            }
+            debug!("KVM toggle: {:?} → {:?}", self.kvm_state, state);
+            let _old_state = self.kvm_state;
+            self.kvm_state = state;
+            self.kvm_active = matches!(state, KvmState::Active);
+        }
 
-        // Sync the C.1 forwarding flag with the D.0 toggle state.
-        self.kvm_active = matches!(state, KvmState::Active);
-
-        match (old_state, state) {
+        match (self.get_kvm_state(), state) {
             (KvmState::Passive, KvmState::Active) => self.toggle_to_active(),
             (KvmState::Active, KvmState::Passive) => self.toggle_to_passive(),
             _ => {}
@@ -236,8 +303,8 @@ impl WindowManager {
     /// Transition to Active: enable forwarding and notify the input forwarder.
     fn toggle_to_active(&mut self) {
         info!("KVM: entering ACTIVE — forwarding enabled");
-        // Send ToggleForward(true) to the CH9329 worker thread.
-        if let Some(ref tx) = self.kvm_sender {
+        // Send ToggleForward(true) to the CH9329 worker thread (from active target).
+        if let Some(ref tx) = self.get_kvm_sender() {
             let _ = tx.send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ToggleForward(true),
@@ -253,14 +320,14 @@ impl WindowManager {
     fn toggle_to_passive(&mut self) {
         info!("KVM: entering PASSIVE — forwarding disabled, releasing keys");
         // Send ToggleForward(false) to stop relaying input to target.
-        if let Some(ref tx) = self.kvm_sender {
+        if let Some(ref tx) = self.get_kvm_sender() {
             let _ = tx.send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ToggleForward(false),
             });
         }
         // Send ReleaseAll to clear any stuck keys on the target (safety net).
-        if let Some(ref tx) = self.kvm_sender {
+        if let Some(ref tx) = self.get_kvm_sender() {
             let _ = tx.send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ReleaseAll,
@@ -346,6 +413,19 @@ impl WindowManager {
         if device_index != self.active_feed {
             let now = Instant::now();
             debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
+
+            // Switch KVM target (per-target CH9329 management — Story F.1).
+            if let Some(ref mut manager) = self.kvm_manager {
+                if let Err(e) = manager.switch_target(device_index) {
+                    warn!("KVM switch failed: {}", e);
+                }
+            }
+
+            // Reset mouse tracking for the new target.
+            if let Some(ref mut manager) = self.kvm_manager {
+                manager.reset_mouse_state(device_index);
+            }
+
             self.active_feed = device_index;
             // Update device name and YUV matrix for OSD if we have names configured
             if device_index < self.device_names.len() {
