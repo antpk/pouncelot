@@ -315,6 +315,7 @@ impl WindowManager {
             overlay.show_pulse(crate::overlay::FeedbackColor::Green);
             overlay.show_toggle_indicator(true);
         }
+        self.update_kvm_connection_status();
     }
 
     /// Transition to Passive: disable forwarding, send ReleaseAll (safety net), and notify the input forwarder.
@@ -339,6 +340,7 @@ impl WindowManager {
             overlay.show_pulse(crate::overlay::FeedbackColor::Yellow);
             overlay.show_toggle_indicator(false);
         }
+        self.update_kvm_connection_status();
     }
 
     /// Update the triple-Ctrl gesture time window.
@@ -453,6 +455,8 @@ impl WindowManager {
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
                 overlay.show_osd();
             }
+            // Update KVM connection status in overlay for the new target
+            self.update_kvm_connection_status();
             // Send feed switch command to capture thread (non-blocking - drop if channel full)
             if let Some(ref tx) = self.feed_switch_tx {
                 let _ = tx.try_send(device_index);
@@ -1742,6 +1746,23 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 }
 
 impl WindowManager {
+    /// Update the KVM connection status in the overlay based on the active target.
+    fn update_kvm_connection_status(&mut self) {
+        if let Some(ref mut overlay) = self.overlay {
+            if let Some(ref manager) = self.kvm_manager {
+                if manager.active_feed().is_some() {
+                    if manager.active_target_enabled() {
+                        overlay.set_kvm_connection_status("Connected".to_string());
+                    } else {
+                        overlay.set_kvm_connection_status("See-only".to_string());
+                    }
+                } else {
+                    overlay.set_kvm_connection_status("Disconnected".to_string());
+                }
+            }
+        }
+    }
+
     /// Update cursor visibility based on edge detection state.
     fn update_cursor_visibility(&mut self) -> bool {
         let edges = self.input_manager.active_edges();

@@ -375,6 +375,12 @@ impl KvmManager {
         self.active_feed
     }
 
+    /// Check whether the active target's KVM connection is enabled.
+    /// Returns `false` if no target is active or the active target is see-only.
+    pub fn active_target_enabled(&self) -> bool {
+        self.active_feed().is_some_and(|idx| self.targets.get(idx).map_or(false, |t| t.enabled))
+    }
+
     /// Check for errors from any worker thread.
     /// Returns a list of all accumulated errors (draining each receiver).
     pub fn check_errors(&mut self) -> Vec<WorkerError> {

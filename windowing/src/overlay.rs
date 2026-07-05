@@ -125,6 +125,8 @@ pub struct Overlay {
     osd_info: OsdInfo,
     /// Toggle indicator — brief center-top text on KVM state change.
     toggle_indicator: Option<ToggleIndicator>,
+    /// KVM connection status displayed in the bottom-left of the screen.
+    pub kvm_connection_status: Option<String>,
 }
 
 impl Default for Overlay {
@@ -139,6 +141,7 @@ impl Default for Overlay {
             osd_visible_until: None, // OSD hidden by default
             osd_info: OsdInfo::default(),
             toggle_indicator: None,
+            kvm_connection_status: None,
         }
     }
 }
@@ -185,6 +188,11 @@ impl Overlay {
             debug!("Overlay instability: {}", active);
             self.instability = active;
         }
+    }
+
+    /// Set the KVM connection status text shown in the bottom-left overlay.
+    pub fn set_kvm_connection_status(&mut self, status: String) {
+        self.kvm_connection_status = Some(status);
     }
 
     /// Show the persistent OSD (feed info bar + status dot) for a brief period.
@@ -446,6 +454,29 @@ impl Overlay {
                         );
                     });
             }
+        }
+
+        // KVM connection status (bottom-left, above telemetry strip)
+        if let Some(ref status) = self.kvm_connection_status {
+            let font_id = FontId::monospace(14.0);
+            let color = if status == "Connected" {
+                Color32::from_rgb(0, 255, 0)       // green
+            } else if status == "Disconnected" {
+                Color32::from_rgb(255, 0, 0)        // red
+            } else if status.starts_with("Err") {
+                Color32::from_rgb(255, 128, 0)      // yellow/amber
+            } else {
+                Color32::WHITE
+            };
+
+            egui::Area::new(egui::Id::new("kvm-connection-status"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_size(size);
+                    let pos = Pos2::new(16.0, size.y - 50.0);
+                    ui.painter().text(pos, Align2::LEFT_BOTTOM, status.clone(), font_id, color);
+                });
         }
 
         // Note: Edge zone indicators are rendered separately by WindowManager
