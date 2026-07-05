@@ -529,7 +529,7 @@ mod tests {
         let manager = KvmManager::new(&[]);
         assert_eq!(manager.target_count(), 0);
         assert_eq!(manager.active_feed(), None);
-        assert_eq!(manager.active_sender(), None);
+        assert!(manager.active_sender().is_none());
     }
 
     #[test]
