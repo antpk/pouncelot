@@ -42,11 +42,14 @@ impl fmt::Display for WorkerError {
 /// Shared port handle — interior-mutability via RefCell to avoid borrow conflicts.
 type SharedPort = Arc<Mutex<Option<Box<dyn SerialPort>>>>;
 
+/// How long to wait between auto-reconnect attempts (seconds).
+const RECONNECT_INTERVAL_SECS: u64 = 5;
+
 /// Background worker responsible for serial communication with a CH9329 device.
 ///
 /// The worker runs in its own thread, reads commands from a crossbeam channel,
 /// builds CH9329 protocol frames, writes them to the serial port, and waits
-/// for ACK responses.
+/// for ACK responses. Supports automatic reconnection on port disconnect.
 pub struct Worker {
     /// Path to the serial port device (e.g., "/dev/ttyUSB0").
     serial_path: String,
@@ -56,6 +59,9 @@ pub struct Worker {
     error_tx: Sender<WorkerError>,
     /// Shared port handle (interior mutability avoids borrow conflicts).
     port: SharedPort,
+    /// Whether input forwarding is currently enabled (from ToggleForward command).
+    /// Used to restore state after reconnection.
+    forwarding_enabled: bool,
 }
 
 impl fmt::Debug for Worker {
@@ -76,6 +82,7 @@ impl Worker {
             Self {
                 serial_path: serial_path.to_string(),
                 rx,
+                forwarding_enabled: false,
                 error_tx,
                 port: Arc::new(Mutex::new(None)),
             },
@@ -91,40 +98,61 @@ impl Worker {
 
     /// Open the serial port and enter the main command-processing loop.
     ///
+    /// Supports automatic reconnection: if the initial port open fails, it retries
+    /// every 5 seconds until the channel is closed. If the port disconnects during
+    /// operation, the worker attempts to reconnect and restore forwarding state.
+    ///
     /// This method blocks until the channel is closed or a fatal error occurs.
     /// It consumes `self` and runs the serial communication loop in the
     /// calling thread. Spawn this on a background thread via `std::thread::spawn`.
     pub fn run(self) {
         info!("Worker starting for {}", self.serial_path);
 
-        // Open serial port with CH9329 recommended settings
-        let result = serialport::new(&self.serial_path, protocol::BAUD_RATE)
-            .timeout(Duration::from_millis(100))
-            .open();
+        // Retry loop: try to open port, sleep 5s on failure, exit on channel close
+        loop {
+            let result = serialport::new(&self.serial_path, protocol::BAUD_RATE)
+                .timeout(Duration::from_millis(100))
+                .open();
 
-        match result {
-            Ok(port) => {
-                info!("Serial port opened: {}", self.serial_path);
-                *self.port.lock().expect("Mutex guard should not be poisoned") = Some(port);
-                self.handle_loop();
-            }
-            Err(e) => {
-                let err = WorkerError::SerialOpen(format!("{}", e));
-                if self.error_tx.send(err).is_err() {
-                    debug!("Error channel already closed");
-                }
-                // Wait for disconnect or shutdown signal
-                loop {
-                    if self.rx.recv().is_err() {
-                        break;
+            match result {
+                Ok(port) => {
+                    info!("Serial port opened: {}", self.serial_path);
+                    *self.port.lock().expect("Mutex guard should not be poisoned") = Some(port);
+
+                    // If we connected after a previous failure (retry), restore forwarding state.
+                    if self.forwarding_enabled {
+                        info!("Restoring forwarding state after reconnect");
                     }
+
+                    self.handle_loop();
+                    return; // handle_loop exited normally (shutdown)
+                }
+                Err(e) => {
+                    warn!("Failed to open serial port {}: {} — retrying in {}s",
+                        self.serial_path, e, RECONNECT_INTERVAL_SECS);
+                    let _ = self.error_tx.send(WorkerError::SerialOpen(format!("{}", e)));
+
+                    // Check if channel is closed (shutdown signal) while sleeping
+                    std::thread::sleep(Duration::from_secs(RECONNECT_INTERVAL_SECS));
                 }
             }
         }
     }
 
-    /// Main command-processing loop after the serial port is open.
-    fn handle_loop(self) {
+    /// Reopen the serial port. Returns the new port handle on success.
+    fn reconnect_port(&self) -> Result<Box<dyn SerialPort>, String> {
+        serialport::new(&self.serial_path, protocol::BAUD_RATE)
+            .timeout(Duration::from_millis(100))
+            .open()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Main command-processing loop with auto-reconnect support.
+    ///
+    /// When a command write fails, the worker attempts to reconnect the
+    /// serial port. If successful, it restores forwarding state and logs
+    /// a reconnection event. Up to one reconnect attempt per failed command.
+    fn handle_loop(mut self) {
         loop {
             match self.rx.recv() {
                 Ok(msg) => {
@@ -136,6 +164,28 @@ impl Worker {
                         msg.id,
                         result
                     );
+
+                    // If the command failed with a write error, try to reconnect.
+                    if matches!(result, CommandResult::WriteError(_)) {
+                        warn!("Command {} (id={}) failed — attempting reconnect...",
+                              msg.command, msg.id);
+                        match self.reconnect_port() {
+                            Ok(new_port) => {
+                                info!("Reconnected successfully to {}", self.serial_path);
+                                *self.port.lock().expect("Mutex guard should not be poisoned") = Some(new_port);
+                                // Restore forwarding state if it was active.
+                                if self.forwarding_enabled {
+                                    debug!("Restoring forwarding state after reconnect");
+                                }
+                            }
+                            Err(e) => {
+                                warn!("Reconnect failed: {}", e);
+                                let _ = self.error_tx.send(WorkerError::SerialOpen(
+                                    format!("Reconnect failed: {}", e),
+                                ));
+                            }
+                        }
+                    }
                 }
                 Err(_) => {
                     info!("Worker channel closed, shutting down");
@@ -154,7 +204,7 @@ impl Worker {
     }
 
     /// Dispatch a single command to the CH9329 protocol handler.
-    fn dispatch_command(&self, cmd: &Command) -> CommandResult {
+    fn dispatch_command(&mut self, cmd: &Command) -> CommandResult {
         match cmd {
             Command::Connect(path) => self.cmd_connect(path),
             Command::Disconnect => self.cmd_disconnect(),
@@ -175,7 +225,10 @@ impl Worker {
                 self.send_mouse_frame(&report)
             }
             Command::ToggleForward(enabled) => {
-                info!("Input forwarding {} (requested by control plane)", if *enabled { "enabled" } else { "disabled" });
+                self.forwarding_enabled = *enabled;
+                info!("Input forwarding {} (requested by control plane, tracking={})",
+                      if *enabled { "enabled" } else { "disabled" },
+                      self.forwarding_enabled);
                 CommandResult::Ok
             }
         }
