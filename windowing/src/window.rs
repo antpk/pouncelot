@@ -17,7 +17,7 @@ use winit::{
 
 use crate::config::{InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
-use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
+use crate::kvm_gesture::{CtrlGestureDetector, KvmState, forward_keyboard_input};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
@@ -1489,6 +1489,17 @@ impl WindowAppHandler {
                         }
                         _ => {}
                     }
+                }
+            }
+        }
+
+        // Forward keyboard input to CH9329 when KVM is active and window has focus.
+        // This sends the physical key + current modifiers as a CH9329 command.
+        if let Some(code) = physical_key {
+            if self.wm.kvm_active_state() && self.wm.is_focused() {
+                if let Some(ref tx) = self.wm.get_kvm_sender() {
+                    let mod_byte = self.wm.input_manager.modifiers().to_mod_byte();
+                    forward_keyboard_input(&code, mod_byte, tx);
                 }
             }
         }

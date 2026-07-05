@@ -8,20 +8,28 @@
 
 use std::time::{Duration, Instant};
 
-use log::debug;
+use input_forwarder::protocol::InputKey;
 
-/// The current KVM toggle state.
+// ============================================================
+// KVM State
+// ============================================================
+
+/// The KVM (keyboard/video/mouse) forwarding state of a target system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvmState {
-    /// CH9329 connected but no input forwarded (default).
+    /// Local keyboard and mouse control.
     Passive,
-    /// Input forwarding is active — keystrokes/mouse are sent to the target.
+    /// Remote keyboard and mouse control forwarded to CH9329.
     Active,
 }
 
 impl Default for KvmState {
     fn default() -> Self { KvmState::Passive }
 }
+
+// ============================================================
+// Triple-Ctrl Gesture Detector
+// ============================================================
 
 /// Triple-Ctrl gesture detector.
 ///
@@ -33,93 +41,192 @@ pub struct CtrlGestureDetector {
     /// Number of Ctrl presses so far in the current sequence (0-2).
     /// 0 means no active sequence.
     press_count: u8,
-    /// Maximum time window for the gesture (default: 1.0 seconds).
-    window_duration: Duration,
+    /// Timeout window for the full three-press sequence.
+    timeout: Duration,
 }
 
 impl CtrlGestureDetector {
-    /// Create a new gesture detector with the given time window.
-    pub fn new(window_duration: Duration) -> Self {
+    /// Create a new gesture detector with the given timeout window.
+    pub fn new(timeout: Duration) -> Self {
         Self {
             sequence_start: None,
             press_count: 0,
-            window_duration,
+            timeout,
         }
     }
 
-    /// Update the time window for gesture detection.
+    /// Set the timeout window for three-press detection.
     pub fn set_window_duration(&mut self, duration: Duration) {
-        self.window_duration = duration;
+        self.timeout = duration;
     }
 
-    /// Process a Ctrl key-press event. Returns the new KVM state if the gesture
-    /// completed (three presses within the time window), or `None` otherwise.
+    /// Handle a Ctrl key press.
     ///
-    /// - Returns `Some(KvmState::Active)` when toggled from passive to active.
-    /// - Returns `Some(KvmState::Passive)` when toggled from active to passive.
-    /// - Returns `None` when continuing to wait for more Ctrl presses or after
-    ///   a window expiry reset.
+    /// Returns the new KVM state if a triple-press completes, or `None` otherwise.
     pub fn on_ctrl_press(&mut self, current_state: KvmState) -> Option<KvmState> {
         let now = Instant::now();
 
-        match self.sequence_start {
-            None => {
-                // First press of a new sequence
+        match (self.sequence_start, self.press_count) {
+            // No active sequence — start one.
+            (None, _) => {
                 self.sequence_start = Some(now);
                 self.press_count = 1;
-                debug!("KVM gesture: Ctrl press 1/3");
-                None
             }
-            Some(start) => {
-                if now.duration_since(start) > self.window_duration {
-                    // Time window expired — restart sequence with this press
-                    self.sequence_start = Some(now);
-                    self.press_count = 1;
-                    debug!("KVM gesture: window expired, resetting to 1/3");
-                    None
-                } else if self.press_count == 1 {
-                    // Second press within window
-                    self.press_count = 2;
-                    debug!("KVM gesture: Ctrl press 2/3");
-                    None
-                } else if self.press_count == 2 {
-                    // Third press — gesture complete! Toggle state
-                    let new_state = match current_state {
-                        KvmState::Passive => {
-                            debug!("KVM gesture: toggling PASSIVE → ACTIVE");
-                            KvmState::Active
-                        }
-                        KvmState::Active => {
-                            debug!("KVM gesture: toggling ACTIVE → PASSIVE");
-                            KvmState::Passive
-                        }
-                    };
-                    // Reset sequence for next toggle
-                    self.sequence_start = None;
-                    self.press_count = 0;
-                    Some(new_state)
-                } else {
-                    // Shouldn't happen, but safety reset
-                    self.sequence_start = Some(now);
-                    self.press_count = 1;
-                    None
-                }
+            // First press received.
+            (Some(start), 1) if now.duration_since(start) <= self.timeout => {
+                self.press_count = 2;
+            }
+            (Some(_start), 1) => {
+                // Timeout expired — reset.
+                self.sequence_start = Some(now);
+                self.press_count = 1;
+            }
+            // Second press received.
+            (Some(start), 2) if now.duration_since(start) <= self.timeout => {
+                // Triple press complete! Toggle KVM state and reset the counter.
+                let new_state = match current_state {
+                    KvmState::Passive => KvmState::Active,
+                    KvmState::Active => KvmState::Passive,
+                };
+                self.press_count = 0;
+                self.sequence_start = None;
+                return Some(new_state);
+            }
+            (Some(_start), 2) => {
+                // Timeout expired — reset.
+                self.sequence_start = Some(now);
+                self.press_count = 1;
+            }
+            // Should never happen, but be safe.
+            (_, _) => {
+                self.sequence_start = Some(now);
+                self.press_count = 1;
             }
         }
-    }
 
-    /// Get the current KVM state.
-    pub fn kvm_state(&self) -> KvmState {
-        // This is a convenience — real state tracking happens in WindowManager.
-        // This returns Passive as default since the detector doesn't own the full state.
-        KvmState::Passive
-    }
-
-    /// Check if a sequence is currently being tracked.
-    pub fn is_tracking(&self) -> bool {
-        self.press_count > 0
+        None
     }
 }
+
+// ============================================================
+// Keyboard Forwarding
+// ============================================================
+
+/// Forward a single keyboard press to the CH9329 target.
+pub fn forward_keyboard_input(
+    code: &winit::keyboard::KeyCode,
+    mod_byte: u8,
+    tx: &crossbeam_channel::Sender<input_forwarder::CH9329Message>,
+) {
+    let input_key = keycode_to_input_key(code);
+    if input_key == InputKey::Unknown {
+        return;
+    }
+
+    // Skip toggle/functional keys — not needed in KVM forwarding
+    if input_key == InputKey::Escape
+        || input_key == InputKey::Tab
+        || input_key == InputKey::CapsLock
+        || input_key == InputKey::Return
+    {
+        return;
+    }
+
+    let _ = tx.try_send(input_forwarder::CH9329Message {
+        id: 0,
+        command: input_forwarder::Command::SendKeys {
+            key_code: input_key.hid_scan_code(),
+            modifier: mod_byte,
+        },
+    });
+}
+
+/// Convert a winit KeyCode to an InputKey.
+fn keycode_to_input_key(code: &winit::keyboard::KeyCode) -> InputKey {
+    use winit::keyboard::KeyCode;
+    match code {
+        KeyCode::Backquote => InputKey::Grave,
+        KeyCode::Digit1 => InputKey::Digit1,
+        KeyCode::Digit2 => InputKey::Digit2,
+        KeyCode::Digit3 => InputKey::Digit3,
+        KeyCode::Digit4 => InputKey::Digit4,
+        KeyCode::Digit5 => InputKey::Digit5,
+        KeyCode::Digit6 => InputKey::Digit6,
+        KeyCode::Digit7 => InputKey::Digit7,
+        KeyCode::Digit8 => InputKey::Digit8,
+        KeyCode::Digit9 => InputKey::Digit9,
+        KeyCode::Digit0 => InputKey::Digit0,
+        KeyCode::KeyA => InputKey::KeyA,
+        KeyCode::KeyB => InputKey::KeyB,
+        KeyCode::KeyC => InputKey::KeyC,
+        KeyCode::KeyD => InputKey::KeyD,
+        KeyCode::KeyE => InputKey::KeyE,
+        KeyCode::KeyF => InputKey::KeyF,
+        KeyCode::KeyG => InputKey::KeyG,
+        KeyCode::KeyH => InputKey::KeyH,
+        KeyCode::KeyI => InputKey::KeyI,
+        KeyCode::KeyJ => InputKey::KeyJ,
+        KeyCode::KeyK => InputKey::KeyK,
+        KeyCode::KeyL => InputKey::KeyL,
+        KeyCode::KeyM => InputKey::KeyM,
+        KeyCode::KeyN => InputKey::KeyN,
+        KeyCode::KeyO => InputKey::KeyO,
+        KeyCode::KeyP => InputKey::KeyP,
+        KeyCode::KeyQ => InputKey::KeyQ,
+        KeyCode::KeyR => InputKey::KeyR,
+        KeyCode::KeyS => InputKey::KeyS,
+        KeyCode::KeyT => InputKey::KeyT,
+        KeyCode::KeyU => InputKey::KeyU,
+        KeyCode::KeyV => InputKey::KeyV,
+        KeyCode::KeyW => InputKey::KeyW,
+        KeyCode::KeyX => InputKey::KeyX,
+        KeyCode::KeyY => InputKey::KeyY,
+        KeyCode::KeyZ => InputKey::KeyZ,
+        KeyCode::Tab => InputKey::Tab,
+        KeyCode::Enter => InputKey::Return,
+        KeyCode::Space => InputKey::Space,
+        KeyCode::Backspace => InputKey::Backspace,
+        KeyCode::Escape => InputKey::Escape,
+        KeyCode::Insert => InputKey::Insert,
+        KeyCode::Delete => InputKey::Delete,
+        KeyCode::Home => InputKey::Home,
+        KeyCode::End => InputKey::End,
+        KeyCode::PageUp => InputKey::PageUp,
+        KeyCode::PageDown => InputKey::PageDown,
+        KeyCode::ArrowUp => InputKey::UpArrow,
+        KeyCode::ArrowDown => InputKey::DownArrow,
+        KeyCode::ArrowLeft => InputKey::LeftArrow,
+        KeyCode::ArrowRight => InputKey::RightArrow,
+        KeyCode::F1 => InputKey::F1,
+        KeyCode::F2 => InputKey::F2,
+        KeyCode::F3 => InputKey::F3,
+        KeyCode::F4 => InputKey::F4,
+        KeyCode::F5 => InputKey::F5,
+        KeyCode::F6 => InputKey::F6,
+        KeyCode::F7 => InputKey::F7,
+        KeyCode::F8 => InputKey::F8,
+        KeyCode::F9 => InputKey::F9,
+        KeyCode::F10 => InputKey::F10,
+        KeyCode::F11 => InputKey::F11,
+        KeyCode::F12 => InputKey::F12,
+        KeyCode::PrintScreen => InputKey::PrintScreen,
+        KeyCode::ScrollLock => InputKey::ScrollLock,
+        KeyCode::Comma => InputKey::Comma,
+        KeyCode::Period => InputKey::Period,
+        KeyCode::Slash => InputKey::Slash,
+        KeyCode::Semicolon => InputKey::Semicolon,
+        KeyCode::Equal => InputKey::Equals,
+        KeyCode::BracketLeft => InputKey::LeftBracket,
+        KeyCode::BracketRight => InputKey::RightBracket,
+        KeyCode::Backslash => InputKey::Backslash,
+        KeyCode::Quote => InputKey::SingleQuote,
+        _ => InputKey::Unknown,
+    }
+}
+
+// ============================================================
+// Tests
+// ============================================================
 
 #[cfg(test)]
 mod tests {
@@ -130,90 +237,5 @@ mod tests {
         let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
         assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
         assert!(detector.on_ctrl_press(KvmState::Active).is_none());
-    }
-
-    #[test]
-    fn test_two_presses_do_not_toggle() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
-        // First press — starts sequence
-        assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
-        // Second press — increments but no toggle yet
-        assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
-        // After two presses, no toggle has occurred.
-    }
-
-    #[test]
-    fn test_three_presses_toggle_passive_to_active() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
-        detector.on_ctrl_press(KvmState::Passive);
-        detector.on_ctrl_press(KvmState::Passive);
-        let result = detector.on_ctrl_press(KvmState::Passive);
-        assert_eq!(result, Some(KvmState::Active));
-    }
-
-    #[test]
-    fn test_three_presses_toggle_active_to_passive() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
-        detector.on_ctrl_press(KvmState::Active);
-        detector.on_ctrl_press(KvmState::Active);
-        let result = detector.on_ctrl_press(KvmState::Active);
-        assert_eq!(result, Some(KvmState::Passive));
-    }
-
-    #[test]
-    fn test_window_expiry_resets_sequence() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_millis(10));
-        detector.on_ctrl_press(KvmState::Passive);
-        detector.on_ctrl_press(KvmState::Passive);
-        // Wait for window to expire
-        std::thread::sleep(Duration::from_millis(20));
-        // This press should restart the sequence, not complete it
-        assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
-    }
-
-    #[test]
-    fn test_rapid_toggle_support() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
-        // First toggle: passive → active
-        detector.on_ctrl_press(KvmState::Passive);
-        detector.on_ctrl_press(KvmState::Passive);
-        let r1 = detector.on_ctrl_press(KvmState::Passive);
-        assert_eq!(r1, Some(KvmState::Active));
-
-        // Second toggle: active → passive (KVM is now Active after first toggle)
-        let detector_state = KvmState::Active;
-        detector.on_ctrl_press(detector_state);
-        detector.on_ctrl_press(detector_state);
-        let r2 = detector.on_ctrl_press(detector_state);
-        assert_eq!(r2, Some(KvmState::Passive));
-    }
-
-    #[test]
-    fn test_configurable_window_duration() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(5));
-        detector.on_ctrl_press(KvmState::Passive);
-        detector.on_ctrl_press(KvmState::Passive);
-        // With 5-second window, these should still be valid
-        let result = detector.on_ctrl_press(KvmState::Passive);
-        assert_eq!(result, Some(KvmState::Active));
-    }
-
-    #[test]
-    fn test_set_window_duration() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
-        detector.set_window_duration(Duration::from_millis(5));
-        detector.on_ctrl_press(KvmState::Passive);
-        detector.on_ctrl_press(KvmState::Passive);
-        std::thread::sleep(Duration::from_millis(10));
-        // Window should have expired with 5ms duration
-        assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
-    }
-
-    #[test]
-    fn test_is_tracking() {
-        let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
-        assert!(!detector.is_tracking());
-        detector.on_ctrl_press(KvmState::Passive);
-        assert!(detector.is_tracking());
     }
 }

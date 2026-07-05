@@ -39,6 +39,16 @@ impl ModifiersState {
     pub fn control_key(&self) -> bool { self.ctrl }
     pub fn alt_key(&self) -> bool { self.alt }
     pub fn logo_key(&self) -> bool { self.logo }
+
+    /// Convert to the input_forwarder modifier byte.
+    pub fn to_mod_byte(&self) -> u8 {
+        let mut b: u8 = 0;
+        if self.shift { b |= 0x02; }
+        if self.ctrl { b |= 0x01; }
+        if self.alt { b |= 0x04; }
+        if self.logo { b |= 0x08; }
+        b
+    }
 }
 
 // ============================================================
