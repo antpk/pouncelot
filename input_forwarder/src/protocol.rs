@@ -17,7 +17,8 @@ pub const HEAD: u16 = (HEAD_HIGH as u16) << 8 | HEAD_LOW as u16;
 // === Address Constants ===
 
 /// Host address — the KVM controller sending commands to the CH9329 device.
-pub const ADDR_HOST: u8 = 0x01;
+/// Factory default is 0x00; match whatever the dongle's ADDR field is set to.
+pub const ADDR_HOST: u8 = 0x00;
 
 /// Device address — the CH9329 itself responding to or receiving commands.
 pub const ADDR_DEVICE: u8 = 0x02;
