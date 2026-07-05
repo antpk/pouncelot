@@ -732,6 +732,9 @@ impl Default for InputConfig {
 // KvmConfig
 // =========
 
+/// Valid baud rates supported by CH9329 devices.
+pub const KVM_VALID_BAUD_RATES: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
+
 /// KVM configuration for a single target device.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -742,7 +745,7 @@ pub struct KvmConfig {
     /// Serial device path for the CH9329 KVM dongle. Defaults to `/dev/ttyUSB0`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serial_port: Option<String>,
-    /// Baud rate for the CH9329 serial connection. Default: 115200.
+    /// Baud rate for the CH9329 serial connection. Default: 9600.
     #[serde(default = "default_kvm_baud_rate")]
     pub baud_rate: u32,
     /// Time window (in seconds) for the triple-Ctrl gesture detection. Default: 1.0s.
@@ -751,12 +754,20 @@ pub struct KvmConfig {
     /// Mouse movement mode: "relative" or "absolute". Default: "relative".
     #[serde(default = "default_kvm_mode")]
     pub default_mode: String,
+    /// Keyboard release delay in milliseconds (CH9329 internal parameter).
+    ///
+    /// Controls how long the chip waits before releasing keys after a
+    /// release command. Increase if arrow keys or fast key presses are
+    /// being dropped. Default: 1 ms.
+    #[serde(default = "default_kvm_release_delay_ms")]
+    pub keyboard_release_delay_ms: u16,
 }
 
 fn default_kvm_enabled() -> bool { false }
-fn default_kvm_baud_rate() -> u32 { 115_200 }
+fn default_kvm_baud_rate() -> u32 { 9_600 }
 fn default_kvm_toggle_window() -> f64 { 1.0 }
 fn default_kvm_mode() -> String { "relative".to_string() }
+fn default_kvm_release_delay_ms() -> u16 { 1 }
 
 impl KvmConfig {
     /// Validate the KVM configuration values are within acceptable bounds.
@@ -768,10 +779,10 @@ impl KvmConfig {
                 self.toggle_window
             ));
         }
-        if !(9600..=115200).contains(&self.baud_rate) {
+        if !KVM_VALID_BAUD_RATES.contains(&self.baud_rate) {
             errors.push(format!(
-                "baud_rate must be in [9600, 115200], got {}",
-                self.baud_rate
+                "baud_rate must be one of {:?}, got {}",
+                KVM_VALID_BAUD_RATES, self.baud_rate
             ));
         }
         if self.default_mode != "relative" && self.default_mode != "absolute" {

@@ -493,6 +493,81 @@ impl Worker {
         self.port.lock().expect("Mutex guard should not be poisoned").is_some()
     }
 
+    /// Convenience: read current config, set baud rate, apply, and reset.
+    ///
+    /// This is a blocking operation that requires the serial port to be open.
+    /// The sequence is:
+    /// 1. GET_PARA_CFG — read current device configuration
+    /// 2. Modify `baud_rate` in the config payload
+    /// 3. SET_PARA_CFG — apply the new configuration (fire-and-forget)
+    /// 4. RESET — reboot the chip so changes take effect
+    ///
+    /// The caller must reopen the serial port at the new baud rate after this
+    /// returns and restart the worker thread.
+    pub fn set_baud_rate(&self, new_baud: u32) -> CommandResult {
+        // Validate baud rate against CH9329 spec
+        if !protocol::VALID_BAUDRATES.contains(&new_baud) {
+            return CommandResult::WriteError(
+                format!("baud_rate must be one of {:?}, got {}", protocol::VALID_BAUDRATES, new_baud)
+            );
+        }
+
+        // 1. GET_PARA_CFG
+        let get_frame = protocol::build_get_config_frame();
+        let get_bytes = get_frame.to_bytes();
+        if self.write_frame(&get_bytes).is_err() {
+            return CommandResult::WriteError("Failed to send GET_CONFIG".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Read 50-byte config response
+        let buf = self.read_response(53, Duration::from_millis(490));
+        let raw_config: [u8; protocol::CONFIG_SIZE] = match &buf {
+            Some(response) => {
+                let mut data = [0u8; protocol::CONFIG_SIZE];
+                data.copy_from_slice(&response[protocol::IDX_DATA..protocol::IDX_DATA + protocol::CONFIG_SIZE]);
+                data
+            }
+            None => {
+                warn!("Worker[{}] set_baud_rate: GET_CONFIG returned no data, cannot proceed", self.serial_path);
+                return CommandResult::WriteError("GET_CONFIG returned empty response".to_string());
+            }
+        };
+
+        // 2. Modify baud rate in config payload
+        let mut payload = raw_config;
+        payload[3..7].copy_from_slice(&new_baud.to_be_bytes());
+
+        info!("Worker[{}] SET_CONFIG: baud={} (was {})",
+              self.serial_path, new_baud, u32::from_be_bytes([raw_config[3], raw_config[4], raw_config[5], raw_config[6]]));
+
+        // 3. SET_PARA_CFG
+        let set_frame = protocol::build_set_config_frame(&CH9329Config::from_bytes(&payload));
+        let set_bytes = set_frame.to_bytes();
+        if self.write_frame(&set_bytes).is_err() {
+            return CommandResult::WriteError("Failed to send SET_CONFIG".to_string());
+        }
+
+        std::thread::sleep(Duration::from_millis(10));
+        let ack_buf = self.read_response(6, Duration::from_millis(190));
+        if protocol::parse_set_config_response(&ack_buf.unwrap_or_default()) {
+            info!("Worker[{}] SET_CONFIG: OK", self.serial_path);
+        } else {
+            debug!("Worker[{}] SET_CONFIG: no ACK (fire-and-forget)", self.serial_path);
+        }
+
+        // 4. RESET — chip will reboot with new baud rate
+        info!("Worker[{}] issuing RESET — port will need reopening at {} bps",
+              self.serial_path, new_baud);
+        let reset_frame = protocol::build_reset_frame();
+        let reset_bytes = reset_frame.to_bytes();
+        let _ = self.write_frame(&reset_bytes);
+
+        // Chip needs ~200ms to re-enumerate
+        std::thread::sleep(Duration::from_millis(50));
+        CommandResult::Ok
+    }
+
     // ====================================================================
     // Configuration Commands (CMD_GET_PARA_CFG / CMD_SET_PARA_CFG)
     // ====================================================================
