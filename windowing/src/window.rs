@@ -19,7 +19,7 @@ use crate::config::{InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState, forward_keyboard_input};
 use crate::kvm_manager::KvmManager;
-use crate::overlay::{ErrorState, Overlay};
+use crate::overlay::{ErrorState, Overlay, TOGGLE_INDICATOR_DURATION_MS};
 use crate::renderer::Renderer;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
@@ -1228,6 +1228,38 @@ impl WindowAppHandler {
                             encoder = overlay.draw_rect(
                                 encoder, surface_texture.texture.format(), &output_view,
                                 (sw * 0.3, sh * 0.3), (sw * 0.4, sh * 0.4), [1.0, 1.0, 1.0, 0.15], (sw, sh));
+                        }
+
+                        // 2b. KVM toggle flash — thin colored bar at top-center on KVM state change.
+                        if let Some((color, elapsed)) = self.wm.overlay.as_ref().and_then(|o| o.get_kvm_toggle_flash()) {
+                            if elapsed < Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS) {
+                                // Compute alpha with fast fade-in (30ms), full opacity (1400ms), quick fade-out (70ms)
+                                let fade_in_dur = Duration::from_millis(30);
+                                let visible_dur = Duration::from_millis(1400);
+                                let w: f32;
+                                let alpha_f32: f32;
+                                if elapsed < fade_in_dur {
+                                    alpha_f32 = (elapsed.as_millis() as f32 * 0.8 / 30.0).min(1.0);
+                                } else if elapsed < fade_in_dur + visible_dur {
+                                    alpha_f32 = 1.0;
+                                } else {
+                                    let fade_out = elapsed - (fade_in_dur + visible_dur);
+                                    alpha_f32 = (1.0 - (fade_out.as_millis() as f32 / 70.0)).max(0.0);
+                                }
+                                // Map FeedbackColor to wgpu [r, g, b, a]
+                                let (rc, gc, bc) = match color {
+                                    crate::overlay::FeedbackColor::Green => (0.0, 1.0, 0.0),
+                                    crate::overlay::FeedbackColor::Red => (1.0, 0.0, 0.0),
+                                    crate::overlay::FeedbackColor::Yellow => (1.0, 0.5, 0.0),
+                                    crate::overlay::FeedbackColor::White => (1.0, 1.0, 1.0),
+                                };
+                                let color = [rc, gc, bc, alpha_f32];
+                                // Thin bar: 10% of width, centered, 8px tall
+                                w = sw * 0.10;
+                                encoder = overlay.draw_rect(
+                                    encoder, surface_texture.texture.format(), &output_view,
+                                    (sw * 0.45, 2.0), (w, 8.0), color, (sw, sh));
+                            }
                         }
 
                         // 3. Error overlay - dark fill + red border on edges.

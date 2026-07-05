@@ -68,7 +68,7 @@ impl FeedbackColor {
 const OSD_TIMEOUT_MS: u64 = 3000;
 
 /// Total duration for the toggle indicator (fade-in + visible + fade-out).
-const TOGGLE_INDICATOR_DURATION_MS: u64 = 1500;
+pub const TOGGLE_INDICATOR_DURATION_MS: u64 = 1500;
 
 /// OSD capture information displayed in the top-right info bar.
 #[derive(Debug, Clone, Default)]
@@ -123,9 +123,12 @@ pub struct Overlay {
     osd_visible_until: Option<Instant>,
     /// Current capture info shown in the OSD info bar.
     osd_info: OsdInfo,
-    /// Toggle indicator — brief center-top text on KVM state change.
-    toggle_indicator: Option<ToggleIndicator>,
+    /// KVM toggle flash — brief colored bar at top of screen on state change.
+    /// Rendered via Phase 3 draw_rect() in window.rs (not egui, which is never
+    /// tessellated through wgpu in this project).
+    kvm_toggle_flash: Option<(FeedbackColor, Instant)>,
     /// KVM connection status displayed in the bottom-left of the screen.
+
     pub kvm_connection_status: Option<String>,
 }
 
@@ -140,7 +143,7 @@ impl Default for Overlay {
             instability: false,
             osd_visible_until: None, // OSD hidden by default
             osd_info: OsdInfo::default(),
-            toggle_indicator: None,
+            kvm_toggle_flash: None,
             kvm_connection_status: None,
         }
     }
@@ -271,8 +274,8 @@ impl Overlay {
     pub fn render(&self, ctx: &egui::Context) {
         let viewport = ctx.content_rect();
         let size = viewport.size();
-        debug!("Overlay render called: content={:?}, error={}, toggle_indicator={:?}",
-            size, self.error_state, self.toggle_indicator.as_ref().map(|i| (&i.text, i.start.elapsed())));
+        // NOTE: Toggle indicator is rendered via Phase 3 wgpu pipeline (draw_rect), not here.
+        // Egui Area/Panel widgets are never tessellated through wgpu in this project.
 
         // Error overlay (centered, semi-transparent with red border)
         if self.error_state != ErrorState::None {
@@ -316,62 +319,6 @@ impl Overlay {
                             &text,
                             font_id,
                             Color32::from_rgb(255, 0, 0),
-                        );
-                    });
-            }
-        }
-
-        // Toggle indicator (center-top, brief fade)
-        if let Some(ref indicator) = self.toggle_indicator {
-            let elapsed = indicator.start.elapsed();
-            if elapsed < Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS) {
-                // Compute alpha for debug output
-                let fade_in_dur = Duration::from_millis(100);
-                let visible_dur = Duration::from_millis(1300);
-                let alpha = if elapsed < fade_in_dur {
-                    (elapsed.as_millis() as u8).min(255)
-                } else if elapsed < fade_in_dur + visible_dur {
-                    255
-                } else {
-                    let fade_out_elapsed = elapsed - (fade_in_dur + visible_dur);
-                    (255u32.saturating_sub(fade_out_elapsed.as_millis() as u32)) as u8
-                };
-                debug!("Toggle indicator rendering: '{}' alpha={} (elapsed={:?})",
-                    indicator.text, alpha, elapsed);
-                let fade_in_dur = Duration::from_millis(100);
-                let visible_dur = Duration::from_millis(1300);
-
-                // Compute alpha: 0→255 during fade-in, 255 during visible, 255→0 during fade-out
-                let alpha = if elapsed < fade_in_dur {
-                    (elapsed.as_millis() as u8).min(255)
-                } else if elapsed < fade_in_dur + visible_dur {
-                    255
-                } else {
-                    // Last 100ms fade-out
-                    let fade_out_elapsed = elapsed - (fade_in_dur + visible_dur);
-                    (255u32.saturating_sub(fade_out_elapsed.as_millis() as u32)) as u8
-                };
-
-                let text_color = Color32::from_rgba_premultiplied(255, 255, 255, alpha);
-                let font_id = FontId::monospace(16.0);
-                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(indicator.text.clone(), font_id.clone(), text_color));
-                let text_size = galley.rect.size();
-                let text_pos = Pos2::new(
-                    size.x / 2.0 - text_size.x / 2.0,
-                    20.0,
-                );
-
-                egui::Area::new(egui::Id::new("toggle-indicator"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::ZERO)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(size);
-                        ui.painter().text(
-                            text_pos,
-                            Align2::CENTER_TOP,
-                            &indicator.text,
-                            font_id,
-                            text_color,
                         );
                     });
             }
@@ -550,18 +497,13 @@ impl Overlay {
             });
     }
 
-    /// Show the toggle indicator — brief center-top text on KVM state change.
+    /// Show the toggle indicator — brief colored bar at top-center on KVM state change.
+    /// The actual text label is not rendered (egui Area widgets are never tessellated
+    /// through wgpu in this project); the color flash communicates Active (green) vs
+    /// Passive (amber/yellow) state to the user.
     pub fn show_toggle_indicator(&mut self, active: bool) {
-        let (text, color) = if active {
-            ("KVM ACTIVE".to_string(), FeedbackColor::Green)
-        } else {
-            ("KVM PASSIVE".to_string(), FeedbackColor::Yellow)
-        };
-        self.toggle_indicator = Some(ToggleIndicator {
-            text,
-            color,
-            start: Instant::now(),
-        });
+        let color = if active { FeedbackColor::Green } else { FeedbackColor::Yellow };
+        self.kvm_toggle_flash = Some((color, Instant::now()));
     }
 
     /// Check if any visual feedback is active.
@@ -579,6 +521,19 @@ impl Overlay {
 
         has_flash || has_pulse || has_error
     }
+
+    /// Check whether the KVM toggle flash is currently visible.
+    pub fn has_kvm_toggle_flash(&self) -> bool {
+        self.kvm_toggle_flash
+            .map(|(_, start)| start.elapsed() < Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS))
+            .unwrap_or(false)
+    }
+
+    /// Get the KVM toggle flash color and elapsed time, if active.
+    pub fn get_kvm_toggle_flash(&self) -> Option<(FeedbackColor, Duration)> {
+        self.kvm_toggle_flash
+            .map(|(color, start)| (color, start.elapsed()))
+    }
 }
 
 /// Feed ID flash overlay.
@@ -593,16 +548,7 @@ struct Pulse {
     start: Instant,
 }
 
-/// Toggle indicator shown on state change (brief, fades).
-struct ToggleIndicator {
-    /// "KVM Active" or "KVM Passive"
-    text: String,
-    /// Color: green for active, amber/yellow for passive (not applied to text — pulse provides color feedback).
-    #[allow(dead_code)]
-    color: FeedbackColor,
-    /// When the indicator started showing
-    start: Instant,
-}
+
 
 /// Telemetry strip displayed at the bottom of the screen.
 struct TelemetryStrip {
