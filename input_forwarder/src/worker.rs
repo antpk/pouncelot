@@ -62,7 +62,7 @@ impl fmt::Debug for Worker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Worker")
             .field("serial_path", &self.serial_path)
-            .field("port_connected", &self.port.lock().unwrap().is_some())
+            .field("port_connected", &self.port.lock().expect("Mutex guard should not be poisoned").is_some())
             .finish()
     }
 }
@@ -105,7 +105,7 @@ impl Worker {
         match result {
             Ok(port) => {
                 info!("Serial port opened: {}", self.serial_path);
-                *self.port.lock().unwrap() = Some(port);
+                *self.port.lock().expect("Mutex guard should not be poisoned") = Some(port);
                 self.handle_loop();
             }
             Err(e) => {
@@ -145,7 +145,7 @@ impl Worker {
         }
 
         // Close port on shutdown
-        if let Some(ref mut p) = *self.port.lock().unwrap() {
+        if let Some(ref mut p) = *self.port.lock().expect("Mutex guard should not be poisoned") {
             if let Err(e) = p.flush() {
                 warn!("Error flushing serial port on shutdown: {}", e);
             }
@@ -190,7 +190,7 @@ impl Worker {
         }
 
         // Flush any pending data on the current port before reconnecting
-        if let Some(ref mut p) = *self.port.lock().unwrap() {
+        if let Some(ref mut p) = *self.port.lock().expect("Mutex guard should not be poisoned") {
             let _ = p.flush();
         }
 
@@ -206,7 +206,7 @@ impl Worker {
             }
         };
         let _ = new_port.flush();
-        *self.port.lock().unwrap() = Some(new_port);
+        *self.port.lock().expect("Mutex guard should not be poisoned") = Some(new_port);
         CommandResult::Ok
     }
 
@@ -215,7 +215,7 @@ impl Worker {
         info!("Received Disconnect command");
         // Release any stuck keys before disconnecting
         let _ = self.send_release_keys_frame();
-        *self.port.lock().unwrap() = None;
+        *self.port.lock().expect("Mutex guard should not be poisoned") = None;
         CommandResult::Ok
     }
 
@@ -224,8 +224,8 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &[modifier, key_code]);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.lock().unwrap();
-            let port = port_guard.as_mut().unwrap();
+            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port = port_guard.as_mut().expect("Serial port must be open");
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
                     "Failed to send keyboard command".to_string(),
@@ -255,8 +255,8 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.lock().unwrap();
-            let port = port_guard.as_mut().unwrap();
+            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port = port_guard.as_mut().expect("Serial port must be open");
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
                     "Failed to send multi-key keyboard report".to_string(),
@@ -278,8 +278,8 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.lock().unwrap();
-            let port = port_guard.as_mut().unwrap();
+            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port = port_guard.as_mut().expect("Serial port must be open");
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
                     "Failed to send release-all command".to_string(),
@@ -298,8 +298,8 @@ impl Worker {
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &[]);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.lock().unwrap();
-            let port = port_guard.as_mut().unwrap();
+            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port = port_guard.as_mut().expect("Serial port must be open");
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError(
                     "Failed to send release command".to_string(),
@@ -326,8 +326,8 @@ impl Worker {
         let frame = protocol::build_ms_rel_data_packet(report);
         let bytes = frame.to_bytes();
         {
-            let mut port_guard = self.port.lock().unwrap();
-            let port = port_guard.as_mut().unwrap();
+            let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port = port_guard.as_mut().expect("Serial port must be open");
             if port.write_all(&bytes).is_err() {
                 return CommandResult::WriteError("Failed to send mouse command".to_string());
             }
@@ -349,8 +349,8 @@ impl Worker {
         // Accumulate bytes until we have a full ACK header (minimum 5 bytes)
         let mut buf: Vec<u8> = Vec::with_capacity(protocol::MAX_FRAME_LEN);
         while start.elapsed() < ack_timeout {
-            let mut guard = self.port.lock().unwrap();
-            let port: &mut Box<dyn SerialPort> = guard.as_mut().unwrap();
+            let mut guard = self.port.lock().expect("Mutex guard should not be poisoned");
+            let port: &mut Box<dyn SerialPort> = guard.as_mut().expect("Serial port must be open");
             let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
             if available > 0 {
                 let chunk_size = available.min(64);
@@ -404,7 +404,7 @@ impl Worker {
 
     /// Check whether the worker has an open connection.
     pub fn is_connected(&self) -> bool {
-        self.port.lock().unwrap().is_some()
+        self.port.lock().expect("Mutex guard should not be poisoned").is_some()
     }
 }
 
