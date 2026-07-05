@@ -1153,8 +1153,14 @@ fn main() {
     // Initialize per-target KVM manager — spawns a Worker thread for each
     // device that has kvm.enabled=true in the config. Non-KVM devices are
     // created as see-only targets (video only, no input forwarding).
-    let kvm_manager = KvmManager::new(&config.devices);
+    let mut kvm_manager = KvmManager::new(&config.devices);
     info!("KVM manager installed — multi-target support enabled");
+    // Initialize the KvmManager's active feed to match WindowManager's initial
+    // feed (0). Without this, switch_target() is never called and active_feed
+    // stays None, so all KVM commands are silently dropped.
+    if let Err(e) = kvm_manager.switch_target(0) {
+        warn!("KVM: failed to initialize active feed: {}", e);
+    }
     wm.set_kvm_manager(kvm_manager);
 
     // Register SIGINT/SIGTERM handler so `kill` can gracefully stop the app.
