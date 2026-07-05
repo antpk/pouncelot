@@ -122,44 +122,10 @@ impl TargetKvmState {
             "KVM toggle target {}: {:?} → {:?}",
             self.serial_path, self.kvm_state, new_state
         );
-        let old_state = self.kvm_state;
         self.kvm_state = new_state;
-
-        if !self.enabled {
-            return;
-        }
-
-        match (old_state, new_state) {
-            (KvmState::Passive, KvmState::Active) => self.toggle_to_active(),
-            (KvmState::Active, KvmState::Passive) => self.toggle_to_passive(),
-            _ => {}
-        }
     }
 
-    /// Transition to Active: enable forwarding, send ToggleForward(true).
-    fn toggle_to_active(&mut self) {
-        info!("KVM active on {} — forwarding enabled", self.serial_path);
-        let _ = self.sender.send(CH9329Message {
-            id: 0,
-            command: Command::ToggleForward(true),
-        });
-    }
 
-    /// Transition to Passive: disable forwarding, send ReleaseAll.
-    fn toggle_to_passive(&mut self) {
-        info!(
-            "KVM passive on {} — forwarding disabled, releasing keys",
-            self.serial_path
-        );
-        let _ = self.sender.send(CH9329Message {
-            id: 0,
-            command: Command::ToggleForward(false),
-        });
-        let _ = self.sender.send(CH9329Message {
-            id: 0,
-            command: Command::ReleaseAll,
-        });
-    }
 
     /// Handle mouse cursor movement: calculate delta and send to CH9329.
     pub fn handle_mouse_move(&mut self, px: i32, py: i32) {
