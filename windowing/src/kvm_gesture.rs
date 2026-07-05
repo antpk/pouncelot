@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use input_forwarder::protocol::InputKey;
+use log::{debug, error, warn};
 
 // ============================================================
 // KVM State
@@ -120,25 +121,33 @@ pub fn forward_keyboard_input(
 ) {
     let input_key = keycode_to_input_key(code);
     if input_key == InputKey::Unknown {
+        warn!("KVM forward: KeyCode {:?} mapped to Unknown — key not forwarded", code);
         return;
     }
 
-    // Skip toggle/functional keys — not needed in KVM forwarding
-    if input_key == InputKey::Escape
-        || input_key == InputKey::Tab
-        || input_key == InputKey::CapsLock
-        || input_key == InputKey::Return
-    {
+    // Skip only the keys that have no meaning on the target
+    // (toggle/functional keys like CapsLock, ScrollLock)
+    if input_key == InputKey::CapsLock || input_key == InputKey::ScrollLock {
+        debug!("KVM forward: skipping functional key {:?} (input_key={:?})", code, input_key);
         return;
     }
 
-    let _ = tx.try_send(input_forwarder::CH9329Message {
+    let hid_code = input_key.hid_scan_code();
+    match tx.try_send(input_forwarder::CH9329Message {
         id: 0,
         command: input_forwarder::Command::SendKeys {
-            key_code: input_key.hid_scan_code(),
+            key_code: hid_code,
             modifier: mod_byte,
         },
-    });
+    }) {
+        Ok(()) => debug!("KVM forward sent: code={:?} hid=0x{:02X} mod=0x{:02X}", code, hid_code, mod_byte),
+        Err(crossbeam_channel::TrySendError::Full(_)) => {
+            warn!("KVM forward: channel FULL — dropped key {:?} (hid=0x{:02X}, mod=0x{:02X}). KVM may be overloaded.", code, hid_code, mod_byte);
+        }
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            error!("KVM forward: channel DISCONNECTED — worker thread dead? key {:?} dropped", code);
+        }
+    }
 }
 
 /// Convert a winit KeyCode to an InputKey.

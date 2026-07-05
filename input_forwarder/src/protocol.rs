@@ -24,8 +24,10 @@ pub const ADDR_DEVICE: u8 = 0x02;
 
 // === Serial Port Configuration ===
 
-/// Default baud rate for CH9329 communication: 115200 bps.
-pub const BAUD_RATE: u32 = 115_200;
+/// Default baud rate for CH9329 communication.
+/// The CH9329 ships at 9600bps by default — if your unit was reconfigured,
+/// check with the CH9329 Config Tool (ch9329.ayufan.dev) what it's set to.
+pub const BAUD_RATE: u32 = 9_600;
 
 // === Serial Port Configuration (8N1) ===
 
@@ -73,11 +75,11 @@ impl Default for SerialConfig {
 /// Number of header bytes in a CH9329 frame (head[2] + addr[1] + len[1] + cmd[1]).
 pub const FRAME_HEADER_SIZE: usize = 5;
 
-/// Maximum frame length including head, address, length, command, data, and checksum.
-pub const MAX_FRAME_LEN: usize = 18;
+/// Maximum frame length: HEAD(2) + ADDR(1) + CMD(1) + LEN(1) + DATA(MAX_DATA_LEN) + SUM(1).
+pub const MAX_FRAME_LEN: usize = 17;
 
-/// Number of bytes in the checksum field (last 2 bytes).
-pub const CHECKSUM_SIZE: usize = 2;
+/// Number of bytes in the checksum field (last 1 byte, mod 256).
+pub const CHECKSUM_SIZE: usize = 1;
 
 // === Command Byte Constants (CH9329 protocol-level) ===
 
@@ -104,10 +106,10 @@ pub const IDX_HEAD_HIGH: usize = 0;
 pub const IDX_HEAD_LOW: usize = 1;
 /// Index of the destination address within a frame buffer.
 pub const IDX_ADDR: usize = 2;
+/// Index of the command byte within a frame buffer (CMD before LEN).
+pub const IDX_CMD: usize = 3;
 /// Index of the data length field within a frame buffer.
-pub const IDX_LEN: usize = 3;
-/// Index of the command byte within a frame buffer.
-pub const IDX_CMD: usize = 4;
+pub const IDX_LEN: usize = 4;
 /// Index where payload data begins within a frame buffer.
 pub const IDX_DATA: usize = 5;
 
@@ -115,15 +117,16 @@ pub const IDX_DATA: usize = 5;
 
 /// Build a CH9329 frame header into the first bytes of `buf`.
 ///
+/// Protocol order: HEAD[2] + ADDR[1] + CMD[1] + LEN[1]
 /// Returns the number of header bytes written (always `FRAME_HEADER_SIZE`).
 pub fn build_header(buf: &mut [u8], dest_addr: u8, cmd: u8, data_len: usize) {
     buf[IDX_HEAD_HIGH] = HEAD_HIGH;
     buf[IDX_HEAD_LOW] = HEAD_LOW;
     buf[IDX_ADDR] = dest_addr;
+    buf[IDX_CMD] = cmd;
     let max_data: usize = MAX_FRAME_LEN - FRAME_HEADER_SIZE;
     let clamped_len = data_len.min(max_data);
     buf[IDX_LEN] = clamped_len as u8;
-    buf[IDX_CMD] = cmd;
 }
 
 /// Validate that the first bytes of `buf` match a proper CH9329 frame head.
@@ -166,8 +169,8 @@ pub struct Frame {
     pub cmd: u8,
     /// Data payload (padded to MAX_DATA_LEN; only first `data_len` bytes are valid).
     pub data: [u8; MAX_DATA_LEN],
-    /// Checksum computed over bytes from addr through end of data.
-    pub checksum: u16,
+    /// Checksum: sum of all bytes before it (HEAD + ADDR + CMD + LEN + DATA) mod 256.
+    pub checksum: u8,
 }
 
 impl Default for Frame {
@@ -200,6 +203,8 @@ impl Frame {
     }
 
     /// Total byte length of this frame when serialized.
+    ///
+    /// Layout: HEAD(2) + ADDR(1) + CMD(1) + LEN(1) + DATA[data_len] + SUM(1)
     pub fn len(&self) -> usize {
         FRAME_HEADER_SIZE + self.data_len as usize + CHECKSUM_SIZE
     }
@@ -211,31 +216,39 @@ impl Frame {
 
     /// Serialize the frame to a byte array.
     ///
-    /// Layout: HEAD_HIGH(1) + HEAD_LOW(1) + ADDR(1) + LEN(1) + CMD(1) + DATA[data_len] + CHECKSUM[2]
+    /// Layout per CH9329 spec: HEAD(2) + ADDR(1) + CMD(1) + LEN(1) + DATA[data_len] + SUM(1)
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = vec![0u8; self.len()];
         buf[IDX_HEAD_HIGH] = (self.head >> 8) as u8;
         buf[IDX_HEAD_LOW] = (self.head & 0xFF) as u8;
         buf[IDX_ADDR] = self.addr;
-        buf[IDX_LEN] = self.data_len;
         buf[IDX_CMD] = self.cmd;
+        buf[IDX_LEN] = self.data_len;
         buf[IDX_DATA..IDX_DATA + self.data_len as usize]
             .copy_from_slice(&self.data[..self.data_len as usize]);
-        buf[self.len() - 2] = (self.checksum >> 8) as u8;
-        buf[self.len() - 1] = (self.checksum & 0xFF) as u8;
+        // 1-byte checksum: (sum of ALL bytes before it) mod 256
+        let sum: u8 = buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[self.len() - 1] = sum;
         buf
     }
 }
 
-/// Compute the checksum for a Frame by summing bytes from index 2 through data end.
-pub fn compute_frame_checksum(frame: &Frame) -> u16 {
-    let mut sum: u16 = 0;
-    // Sum addr, len, cmd, and data bytes
-    sum += frame.addr as u16;
-    sum += frame.data_len as u16;
-    sum += frame.cmd as u16;
+/// Compute the 1-byte checksum per CH9329 spec.
+///
+/// SUM = (sum of ALL bytes before the checksum field) mod 256
+/// This includes HEAD(2), ADDR, CMD, LEN, and all DATA bytes.
+pub fn compute_frame_checksum(frame: &Frame) -> u8 {
+    let mut sum: u8 = 0;
+    // Sum head bytes (we know head is always 0x57AB)
+    sum = sum.wrapping_add(0x57);
+    sum = sum.wrapping_add(0xAB);
+    // Sum addr, cmd, len
+    sum = sum.wrapping_add(frame.addr);
+    sum = sum.wrapping_add(frame.cmd);
+    sum = sum.wrapping_add(frame.data_len);
+    // Sum data bytes
     for i in 0..frame.data_len as usize {
-        sum = sum.wrapping_add(frame.data[i] as u16);
+        sum = sum.wrapping_add(frame.data[i]);
     }
     sum
 }

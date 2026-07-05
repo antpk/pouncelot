@@ -319,13 +319,18 @@ impl WindowManager {
 
     /// Transition to Active: enable forwarding and notify the input forwarder.
     fn toggle_to_active(&mut self) {
-        info!("KVM: entering ACTIVE — forwarding enabled");
+        let has_manager = self.kvm_manager.is_some();
+        let feed_idx = self.active_feed;
+        info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
         if let Some(ref tx) = self.get_kvm_sender() {
+            info!("KVM: sent ToggleForward(true) via sender");
             let _ = tx.send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ToggleForward(true),
             });
+        } else {
+            warn!("KVM: no sender available for ToggleForward(true) — forwarding cannot be enabled");
         }
         // Green pulse overlay to confirm active state.
         if let Some(ref mut overlay) = self.overlay {
@@ -1386,10 +1391,8 @@ impl WindowAppHandler {
     }
 
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
-        // Only process key presses - ignore releases and auto-repeat.
-        // Without this guard, KEYUP fires ~0ms after KEYDOWN and triggers
-        // false-positive double-tap checks (0ms < 500ms).
-        if event.state != winit::event::ElementState::Pressed {
+        // Skip auto-repeat events — they are not distinct presses.
+        if event.repeat {
             return;
         }
 
@@ -1398,6 +1401,16 @@ impl WindowAppHandler {
         if event.repeat {
             return;
         }
+
+        // DEBUG: log EVERY key press that arrives here (to detect egui/winit filtering)
+        let key_label = match &event.logical_key {
+            Key::Character(ch) => ch.as_str().to_string(),
+            _ => format!("{:?}", event.logical_key),
+        };
+        // Also check egui focus state
+        let egui_wants_keyboard = self.egui_ctx.egui_wants_keyboard_input();
+        debug!("handle_keyboard_input: physical={:?} logical={} state={:?} repeat={} egui_wants_kb={}",
+               event.physical_key, key_label, event.state, event.repeat, egui_wants_keyboard);
 
         // Triple-Ctrl gesture detection: check for Ctrl key before the egui guard.
         // The gesture only fires when window has focus, and it does not block
@@ -1419,24 +1432,39 @@ impl WindowAppHandler {
         }
 
         // Graceful exit via Escape key - primary quit method
-        if let winit::keyboard::Key::Character(ch) = &event.logical_key {
-            // Double-tap 'Q' within 500ms → shutdown (backup quit method)
-            // Case-insensitive so Shift+Q also works.
-            if ch.eq_ignore_ascii_case("q") {
-                let now = Instant::now();
-                if now.duration_since(self.last_q_press) < Duration::from_millis(500) {
-                    info!("Double-tap Q detected - triggering graceful shutdown");
+        // Gate local app quit handlers behind KVM-active check — when KVM is Active,
+        // keyboard input should reach the CH9329 target, not trigger app shutdown.
+        let kvm_is_active = self.wm.get_kvm_state() == KvmState::Active;
+
+        if !kvm_is_active {
+            if let winit::keyboard::Key::Character(ch) = &event.logical_key {
+                // Double-tap 'Q' within 500ms → shutdown (backup quit method)
+                // Case-insensitive so Shift+Q also works.
+                if ch.eq_ignore_ascii_case("q") {
+                    let now = Instant::now();
+                    if now.duration_since(self.last_q_press) < Duration::from_millis(500) {
+                        info!("Double-tap Q detected - triggering graceful shutdown");
+                        if let Some(proxy) = &self.wm.event_loop_proxy {
+                            let _ = proxy.send_event(WindowCommand::Shutdown);
+                        }
+                        return;
+                    }
+                    self.last_q_press = now;
+                    debug!("Single Q press - waiting for double-tap (500ms window)");
+                    return;
+                }
+                // Ctrl+C to shutdown (when window has focus)
+                if ch.as_str() == "c" && self.wm.input_manager.modifiers().control_key() {
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         let _ = proxy.send_event(WindowCommand::Shutdown);
                     }
                     return;
                 }
-                self.last_q_press = now;
-                debug!("Single Q press - waiting for double-tap (500ms window)");
-                return;
             }
-            // Ctrl+C to shutdown (when window has focus)
-            if ch.as_str() == "c" && self.wm.input_manager.modifiers().control_key() {
+
+            // Escape key → graceful shutdown (primary quit method)
+            if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::Escape)) {
+                info!("Escape key pressed - triggering graceful shutdown");
                 if let Some(proxy) = &self.wm.event_loop_proxy {
                     let _ = proxy.send_event(WindowCommand::Shutdown);
                 }
@@ -1444,14 +1472,7 @@ impl WindowAppHandler {
             }
         }
 
-        // Escape key → graceful shutdown (primary quit method)
-        if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::Escape)) {
-            info!("Escape key pressed - triggering graceful shutdown");
-            if let Some(proxy) = &self.wm.event_loop_proxy {
-                let _ = proxy.send_event(WindowCommand::Shutdown);
-            }
-            return;
-        }
+        // Note: Escape shutdown is now gated above inside the !kvm_is_active block.
 
         let physical_key = match event.physical_key {
             PhysicalKey::Code(code) => Some(code),
@@ -1526,13 +1547,29 @@ impl WindowAppHandler {
         }
 
         // Forward keyboard input to CH9329 when KVM is active and window has focus.
-        // This sends the physical key + current modifiers as a CH9329 command.
+        // KeyDown → SendKeys, KeyUp → ReleaseKeys (clears latched HID state).
         if let Some(code) = physical_key {
-            if self.wm.kvm_active_state() && self.wm.is_focused() {
-                if let Some(ref tx) = self.wm.get_kvm_sender() {
-                    let mod_byte = self.wm.input_manager.modifiers().to_mod_byte();
-                    forward_keyboard_input(&code, mod_byte, tx);
+            let kvm_active = self.wm.kvm_active_state();
+            let focused = self.wm.is_focused();
+            if kvm_active && focused {
+                if event.state == winit::event::ElementState::Pressed {
+                    if let Some(sender) = self.wm.get_kvm_sender() {
+                        let mod_byte = self.wm.input_manager.modifiers().to_mod_byte();
+                        forward_keyboard_input(&code, mod_byte, sender);
+                    }
+                } else {
+                    // KeyUp — send a release to clear the CH9329's latched key state.
+                    if self.wm.get_kvm_sender().is_some() {
+                        let _ = self.wm.get_kvm_sender().unwrap().try_send(
+                            input_forwarder::CH9329Message {
+                                id: 0,
+                                command: input_forwarder::Command::ReleaseKeys,
+                            }
+                        );
+                    }
                 }
+            } else if event.state == winit::event::ElementState::Pressed {
+                debug!("handle_keyboard_input: key {:?} NOT forwarded — kvm_active={}, focused={}", code, kvm_active, focused);
             }
         }
     }

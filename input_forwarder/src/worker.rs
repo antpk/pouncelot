@@ -156,13 +156,12 @@ impl Worker {
         loop {
             match self.rx.recv() {
                 Ok(msg) => {
-                    debug!("Worker received command: {} (id={})", msg.command, msg.id);
+                    info!("Worker[{}] received command: {} (id={})",
+                          self.serial_path, msg.command, msg.id);
                     let result = self.dispatch_command(&msg.command);
-                    debug!(
-                        "Command {} (id={}) completed with: {}",
-                        msg.command,
-                        msg.id,
-                        result
+                    info!(
+                        "Worker[{}] Command {} (id={}) → {}",
+                        self.serial_path, msg.command, msg.id, result
                     );
 
                     // If the command failed with a write error, try to reconnect.
@@ -290,20 +289,24 @@ impl Worker {
 
     /// Send a keyboard frame: build, write, and await ACK.
     fn send_keyboard_frame(&self, cmd: u8, modifier: u8, key_code: u8) -> CommandResult {
-        let frame = Frame::new(protocol::ADDR_HOST, cmd, &[modifier, key_code]);
+        // CH9329 CMD 0x02 expects an 8-byte USB HID Boot Keyboard report:
+        // [modifier(1), reserved(1), key0(1), key1..key5(5x0)]
+        let data: [u8; 8] = [modifier, 0x00, key_code, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
         let bytes = frame.to_bytes();
+        info!("Worker[{}] cmd=0x{:02X} mod=0x{:02X} key=0x{:02X} bytes={:?}",
+              self.serial_path, cmd, modifier, key_code, bytes);
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send keyboard command".to_string());
         }
-        // Short pause after flush gives CH9329 time to process before we read ACK.
+        // ACK timeout is non-fatal — data was written to serial port.
+        // CH9329 may not send ACKs, or may be in transparent/raw mode.
         std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
-            Ok(()) => CommandResult::Ok,
-            Err(e) => {
-                warn!("Keyboard command ACK failure: {}", e);
-                CommandResult::WriteError(format!("ACK failed: {}", e))
-            }
+            Ok(()) => info!("Worker[{}] keyboard frame ACK OK", self.serial_path),
+            Err(e) => debug!("Worker[{}] keyboard sent (ACK timeout: {})", self.serial_path, e),
         }
+        CommandResult::Ok
     }
 
     /// Send an 8-byte full keyboard report frame (modifier + reserved + 6 keys).
@@ -319,17 +322,17 @@ impl Worker {
         }
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
         let bytes = frame.to_bytes();
+        info!("Worker[{}] multi-key: mod=0x{:02X} keys={:?} bytes={:?}",
+              self.serial_path, modifier, keys, bytes);
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send multi-key keyboard report".to_string());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
-            Ok(()) => CommandResult::Ok,
-            Err(e) => {
-                warn!("Multi-key keyboard ACK failure: {}", e);
-                CommandResult::WriteError(format!("ACK failed: {}", e))
-            }
+            Ok(()) => info!("Worker[{}] multi-key ACK OK", self.serial_path),
+            Err(e) => debug!("Worker[{}] multi-key sent (ACK timeout: {})", self.serial_path, e),
         }
+        CommandResult::Ok
     }
 
     /// Send a release-all-keys frame (zeroed modifier and keys).
@@ -348,18 +351,17 @@ impl Worker {
         CommandResult::Ok
     }
 
-    /// Send a release-keys frame (single key release).
+    /// Send a release-keys frame (zeroed report — releases all held keys).
     fn send_release_keys_frame(&self) -> CommandResult {
-        let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &[]);
+        let data: [u8; 8] = [0u8; 8]; // All zeroed = release all
+        let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
         let bytes = frame.to_bytes();
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send release command".to_string());
         }
         // Best-effort ACK for release — don't fail the caller.
         std::thread::sleep(std::time::Duration::from_millis(5));
-        self.await_ack().unwrap_or_else(|e| {
-            warn!("Release ACK failed (best-effort): {}", e);
-        });
+        let _ = self.await_ack();
         CommandResult::Ok
     }
 
@@ -375,17 +377,17 @@ impl Worker {
 
         let frame = protocol::build_ms_rel_data_packet(report);
         let bytes = frame.to_bytes();
+        info!("Worker[{}] mouse buttons=0x{:02X} dx={} dy={} wheel={} bytes={:?}",
+              self.serial_path, report.buttons, report.dx, report.dy, report.wheel, bytes);
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send mouse command".to_string());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
-            Ok(()) => CommandResult::Ok,
-            Err(e) => {
-                warn!("Mouse command ACK failure: {}", e);
-                CommandResult::WriteError(format!("ACK failed: {}", e))
-            }
+            Ok(()) => info!("Worker[{}] mouse frame ACK OK", self.serial_path),
+            Err(e) => debug!("Worker[{}] mouse sent (ACK timeout: {})", self.serial_path, e),
         }
+        CommandResult::Ok
     }
 
     /// Wait for an ACK response from the CH9329 after writing a frame.
@@ -410,12 +412,17 @@ impl Worker {
                         let old_len = buf.len();
                         buf.resize(old_len + n, 0);
                         buf[old_len..old_len + n].copy_from_slice(&tmp[..n]);
+                        debug!("Worker[{}] await_ack read: {} bytes from {} available, total buf={}: {:?}",
+                               self.serial_path, n, available, buf.len(), &buf);
                     }
                     Err(e) => {
                         warn!("Error reading ACK: {}", e);
                         return Err(WorkerError::WriteFailed(format!("Read error: {}", e)));
                     }
                 }
+            } else {
+                debug!("Worker[{}] await_ack: 0 bytes available, waiting... (elapsed {}ms)",
+                       self.serial_path, start.elapsed().as_millis());
             }
 
             if buf.len() >= protocol::FRAME_HEADER_SIZE {
@@ -425,12 +432,25 @@ impl Worker {
             std::thread::sleep(Duration::from_millis(2));
         }
 
+        let ack_result = protocol::parse_ack(&buf);
         if buf.is_empty() {
+            let elapsed = ack_timeout.as_millis();
+            warn!("Worker[{}] await_ack: NO bytes received in {}ms — device not responding",
+                  self.serial_path, elapsed);
             let _ = self.error_tx.send(WorkerError::AckTimeout);
             return Err(WorkerError::AckTimeout);
         }
 
-        match protocol::parse_ack(&buf) {
+        // DEBUG: log raw ACK bytes for protocol diagnostics
+        match &ack_result {
+            Some(AckResult::Success { .. }) => {}
+            _ => {
+                warn!("Worker[{}] ACK response ({} bytes): {:?} parsed={:?}",
+                      self.serial_path, buf.len(), buf, ack_result);
+            }
+        }
+
+        match ack_result {
             Some(AckResult::Success { .. }) => Ok(()),
             Some(AckResult::Error { cmd }) => {
                 let _ = self.error_tx.send(WorkerError::AckError { cmd });

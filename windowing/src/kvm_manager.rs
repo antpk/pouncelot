@@ -83,7 +83,7 @@ impl TargetKvmState {
         );
         Self {
             serial_path: String::new(),
-            baud_rate: 115_200,
+            baud_rate: 9_600,
             sender,
             error_rx,
             enabled: false,
@@ -316,15 +316,34 @@ impl KvmManager {
     /// Get the sender for the currently active target.
     /// Returns None if no target is active or if the active target is see-only.
     pub fn active_sender(&self) -> Option<&Sender<CH9329Message>> {
-        self.active_feed.and_then(|idx| self.targets.get(idx))
-            .and_then(|t| t.enabled.then_some(&t.sender))
+        match (self.active_feed, self.active_feed.and_then(|idx| self.targets.get(idx))) {
+            (Some(feed), Some(target)) => {
+                if target.enabled {
+                    debug!("KvmManager::active_sender: feed {} → {:?} (enabled)", feed, target.serial_path);
+                    Some(&target.sender)
+                } else {
+                    debug!("KvmManager::active_sender: feed {} → see-only (disabled)", feed);
+                    None
+                }
+            }
+            (Some(feed), None) => {
+                warn!("KvmManager::active_sender: feed {} out of range ({} targets)", feed, self.targets.len());
+                None
+            }
+            (None, _) => {
+                debug!("KvmManager::active_sender: no active_feed set");
+                None
+            }
+        }
     }
 
     /// Get the KVM state of the currently active target.
     pub fn active_kvm_state(&self) -> KvmState {
-        self.active_feed
+        let state = self.active_feed
             .and_then(|idx| self.targets.get(idx).map(|t| t.kvm_state))
-            .unwrap_or(KvmState::Passive)
+            .unwrap_or(KvmState::Passive);
+        debug!("KvmManager::active_kvm_state: feed={:?} → {:?}", self.active_feed, state);
+        state
     }
 
     /// Set the KVM state for the currently active target.
@@ -482,7 +501,7 @@ mod tests {
             device.kvm = Some(KvmConfig {
                 enabled: true,
                 serial_port: Some(format!("/dev/ttyUSB{}", name.len() % 10)),
-                baud_rate: 115_200,
+                baud_rate: 9_600,
                 toggle_window: 1.0,
                 default_mode: "relative".to_string(),
             });
