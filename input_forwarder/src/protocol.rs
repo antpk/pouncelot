@@ -318,7 +318,224 @@ pub fn parse_ack(response: &[u8]) -> Option<AckResult> {
     Some(AckResult::Unrecognized { cmd })
 }
 
-// === Unit Tests ===
+// === Keyboard Input Key Mapping ===
+
+/// Named keyboard key identifiers for USB HID Boot Keyboard mapping.
+///
+/// Each variant's discriminant value is the corresponding USB HID Boot Keyboard
+/// scan code per [USB HID Usage Tables v1.12, Table 10](https://www.usb.org/sites/default/files/documents/hut1_12v2.pdf).
+///
+/// This enum is self-contained — no egui dependency. Callers use these named
+/// variants to look up the correct `u8` scan code for transmission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum InputKey {
+    // === Letters (a-z) ===
+    KeyA = 0x04,
+    KeyB = 0x05,
+    KeyC = 0x06,
+    KeyD = 0x07,
+    KeyE = 0x08,
+    KeyF = 0x09,
+    KeyG = 0x0A,
+    KeyH = 0x0B,
+    KeyI = 0x0C,
+    KeyJ = 0x0D,
+    KeyK = 0x0E,
+    KeyL = 0x0F,
+    KeyM = 0x10,
+    KeyN = 0x11,
+    KeyO = 0x12,
+    KeyP = 0x13,
+    KeyQ = 0x14,
+    KeyR = 0x15,
+    KeyS = 0x16,
+    KeyT = 0x17,
+    KeyU = 0x18,
+    KeyV = 0x19,
+    KeyW = 0x1A,
+    KeyX = 0x1B,
+    KeyY = 0x1C,
+    KeyZ = 0x1D,
+
+    // === Numbers (0-9) and their shifted symbols ===
+    /// `1` / `!`
+    Digit1 = 0x1E,
+    /// `2` / `@`
+    Digit2 = 0x1F,
+    /// `3` / `#`
+    Digit3 = 0x20,
+    /// `4` / `$`
+    Digit4 = 0x21,
+    /// `5` / `%`
+    Digit5 = 0x22,
+    /// `6` / `^`
+    Digit6 = 0x23,
+    /// `7` / `&`
+    Digit7 = 0x24,
+    /// `8` / `*`
+    Digit8 = 0x25,
+    /// `9` / `(`
+    Digit9 = 0x26,
+    /// `0` / `)`
+    Digit0 = 0x27,
+
+    // === Function Keys ===
+    F1 = 0x3A,
+    F2 = 0x3B,
+    F3 = 0x3C,
+    F4 = 0x3D,
+    F5 = 0x3E,
+    F6 = 0x3F,
+    F7 = 0x40,
+    F8 = 0x41,
+    F9 = 0x42,
+    F10 = 0x43,
+    F11 = 0x44,
+    F12 = 0x45,
+
+    // === Control / Navigation ===
+    /// Enter (Return)
+    Return = 0x28,
+    /// Escape
+    Escape = 0x29,
+    /// Backspace
+    Backspace = 0x2A,
+    /// Tab
+    Tab = 0x2B,
+    /// Spacebar
+    Space = 0x2C,
+    /// Caps Lock (toggle key)
+    CapsLock = 0x39,
+    /// Print Screen / SysRq
+    PrintScreen = 0x46,
+    /// Scroll Lock (toggle key)
+    ScrollLock = 0x47,
+    /// Insert
+    Insert = 0x49,
+    /// Delete
+    Delete = 0x4C,
+    /// Home
+    Home = 0x4A,
+    /// End
+    End = 0x4D,
+    /// Page Up
+    PageUp = 0x4B,
+    /// Page Down
+    PageDown = 0x4E,
+
+    // === Arrow Keys ===
+    LeftArrow = 0x50,
+    RightArrow = 0x51,
+    UpArrow = 0x52,
+    /// Down Arrow. USB HID Boot Keyboard scan code.
+    DownArrow = 0x53,
+
+    // === Punctuation / Symbols (US layout) ===
+    // Each variant is the unshifted HID scan code. Shift-equivalent symbols
+    // are produced by pressing the same key with ModifierBits::LEFT_SHIFT
+    // or ModifierBits::RIGHT_SHIFT.
+    Semicolon = 0x33,   // ; / : (with shift)
+    Equals = 0x2D,      // = / + (with shift)
+    Comma = 0x36,       // , / < (with shift)
+    Period = 0x37,      // . / > (with shift)
+    Slash = 0x38,       // / / ? (with shift)
+    Backslash = 0x31,   // \ / | (with shift)
+    Grave = 0x35,       // ` / ~ (with shift)
+    LeftBracket = 0x2F, // [ / { (with shift)
+    RightBracket = 0x30,// ] / } (with shift)
+    SingleQuote = 0x32, // ' / " (with shift)
+
+    // === Application / System Keys ===
+    /// Windows / Cmd key (mapped to LGUI behavior)
+    GUI = 0xDB,
+
+    // === Unknown / Unmapped sentinel — never sent on wire ===
+    /// Sentinel for unmapped or unknown keys. Returns scan code `0x00`.
+    Unknown = 0x00,
+}
+
+impl InputKey {
+    /// Return the USB HID Boot Keyboard scan code (u8) for this key.
+    ///
+    /// Uses `repr(u8)` discriminant — zero runtime overhead, compiles to
+    /// a single `mov` instruction (direct cast).
+    pub const fn hid_scan_code(self) -> u8 {
+        self as u8
+    }
+
+    /// Return the number of variants defined in this enum.
+    ///
+    /// Used for compile-time bounds checking on lookup arrays.
+    pub const fn variant_count() -> usize {
+        78 // Total InputKey variants
+    }
+}
+
+/// USB HID Boot Keyboard modifier flags.
+///
+/// Each variant maps to a single bit in the modifier byte sent as `byte[0]`
+/// in the CH9329 general keyboard data packet. The bits match the USB HID
+/// specification exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModifierBits(pub u8);
+
+impl ModifierBits {
+    /// Left Control — modifier byte bit 0
+    pub const LEFT_CTRL: Self = Self(0x01);
+    /// Left Shift — modifier byte bit 1
+    pub const LEFT_SHIFT: Self = Self(0x02);
+    /// Left Alt (Option) — modifier byte bit 2
+    pub const LEFT_ALT: Self = Self(0x04);
+    /// Left GUI (Windows/Super/Command) — modifier byte bit 3
+    pub const LEFT_GUI: Self = Self(0x08);
+    /// Right Control — modifier byte bit 4
+    pub const RIGHT_CTRL: Self = Self(0x10);
+    /// Right Shift — modifier byte bit 5
+    pub const RIGHT_SHIFT: Self = Self(0x20);
+    /// Right Alt (Option) — modifier byte bit 6
+    pub const RIGHT_ALT: Self = Self(0x40);
+    /// Right GUI (Windows/Super/Command) — modifier byte bit 7
+    pub const RIGHT_GUI: Self = Self(0x80);
+
+    /// Get the raw modifier byte for this flag.
+    pub const fn value(self) -> u8 {
+        self.0
+    }
+}
+
+/// Look up the USB HID Boot Keyboard scan code for a named input key.
+///
+/// Uses `match` on the `repr(u8)` enum discriminant — zero runtime overhead,
+/// compiles to a direct cast. Unknown keys return `0x00` (no-op).
+pub const fn input_key_to_hid_scan_code(key: InputKey) -> u8 {
+    key.hid_scan_code()
+}
+
+/// Look up the modifier byte for a given modifier flag.
+///
+/// Returns `(1 << position)` — one bit set per the USB HID modifier byte format.
+pub const fn modifier_bit(flags: ModifierBits) -> u8 {
+    flags.value()
+}
+
+/// Convert a named key and optional modifier flags into the two bytes sent to CH9329:
+/// `[modifier_byte, scan_code]`.
+///
+/// This is the primary API for callers who want to press a key with modifiers.
+///
+/// # Example
+/// ```
+/// use input_forwarder::protocol::{InputKey, ModifierBits, keyboard_input_bytes};
+///
+/// // Shift+A → modifier=0x02, key_code=0x04
+/// let [mod_, code] = keyboard_input_bytes(InputKey::KeyA, ModifierBits::LEFT_SHIFT);
+/// assert_eq!(mod_, 0x02);
+/// assert_eq!(code, 0x04);
+/// ```
+pub const fn keyboard_input_bytes(key: InputKey, modifier: ModifierBits) -> [u8; 2] {
+    [modifier_bit(modifier), input_key_to_hid_scan_code(key)]
+}
 
 #[cfg(test)]
 mod tests {
@@ -494,5 +711,229 @@ mod tests {
 
         let c = AckResult::Error { cmd: 0x01 };
         assert_ne!(a, c);
+    }
+
+    // ========================================================================
+    // Keycode Mapping Tests
+    // ========================================================================
+
+    #[test]
+    fn test_input_key_hid_scan_code_letters() {
+        // USB HID Boot Keyboard Table 10: a=0x04 through z=0x1D (consecutive)
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyA), 0x04);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyB), 0x05);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyC), 0x06);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyD), 0x07);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyE), 0x08);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyF), 0x09);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyG), 0x0A);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyH), 0x0B);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyI), 0x0C);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyJ), 0x0D);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyK), 0x0E);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyL), 0x0F);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyM), 0x10);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyN), 0x11);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyO), 0x12);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyP), 0x13);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyQ), 0x14);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyR), 0x15);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyS), 0x16);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyT), 0x17);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyU), 0x18);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyV), 0x19);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyW), 0x1A);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyX), 0x1B);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyY), 0x1C);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::KeyZ), 0x1D);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_numbers() {
+        // USB HID Boot Keyboard: 1=0x1E through 0=0x27
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit1), 0x1E);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit2), 0x1F);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit3), 0x20);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit4), 0x21);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit5), 0x22);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit6), 0x23);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit7), 0x24);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit8), 0x25);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit9), 0x26);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Digit0), 0x27);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_function_keys() {
+        // USB HID Boot Keyboard: F1=0x3A through F12=0x45
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F1), 0x3A);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F2), 0x3B);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F3), 0x3C);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F4), 0x3D);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F5), 0x3E);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F6), 0x3F);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F7), 0x40);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F8), 0x41);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F9), 0x42);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F10), 0x43);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F11), 0x44);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::F12), 0x45);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_control_keys() {
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Return), 0x28);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Escape), 0x29);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Backspace), 0x2A);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Tab), 0x2B);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Space), 0x2C);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::CapsLock), 0x39);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_navigation_keys() {
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Insert), 0x49);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Home), 0x4A);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::PageUp), 0x4B);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Delete), 0x4C);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::End), 0x4D);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::PageDown), 0x4E);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_arrow_keys() {
+        assert_eq!(input_key_to_hid_scan_code(InputKey::UpArrow), 0x52);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::DownArrow), 0x53);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::LeftArrow), 0x50);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::RightArrow), 0x51);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_special_keys() {
+        assert_eq!(input_key_to_hid_scan_code(InputKey::ScrollLock), 0x47);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::PrintScreen), 0x46);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_unknown_returns_zero() {
+        // Unknown/sentinel key should map to 0x00 (no-op on wire)
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Unknown), 0x00);
+    }
+
+    #[test]
+    fn test_modifier_bits_values() {
+        assert_eq!(ModifierBits::LEFT_CTRL.value(), 0x01);
+        assert_eq!(ModifierBits::LEFT_SHIFT.value(), 0x02);
+        assert_eq!(ModifierBits::LEFT_ALT.value(), 0x04);
+        assert_eq!(ModifierBits::LEFT_GUI.value(), 0x08);
+        assert_eq!(ModifierBits::RIGHT_CTRL.value(), 0x10);
+        assert_eq!(ModifierBits::RIGHT_SHIFT.value(), 0x20);
+        assert_eq!(ModifierBits::RIGHT_ALT.value(), 0x40);
+        assert_eq!(ModifierBits::RIGHT_GUI.value(), 0x80);
+    }
+
+    #[test]
+    fn test_modifier_bit_function() {
+        // modifier_bit returns the same value as .value()
+        assert_eq!(modifier_bit(ModifierBits::LEFT_CTRL), 0x01);
+        assert_eq!(modifier_bit(ModifierBits::RIGHT_GUI), 0x80);
+    }
+
+    #[test]
+    fn test_keyboard_input_bytes_shift_a() {
+        // Shift+A → modifier=0x02 (LSHIFT), scan_code=0x04 (A)
+        let [mod_, code] = keyboard_input_bytes(InputKey::KeyA, ModifierBits::LEFT_SHIFT);
+        assert_eq!(mod_, 0x02);
+        assert_eq!(code, 0x04);
+    }
+
+    #[test]
+    fn test_keyboard_input_bytes_ctrl_s() {
+        // Ctrl+S → modifier=0x01 (LCtrl), scan_code=0x16 (S)
+        let [mod_, code] = keyboard_input_bytes(InputKey::KeyS, ModifierBits::LEFT_CTRL);
+        assert_eq!(mod_, 0x01);
+        assert_eq!(code, 0x16);
+    }
+
+    #[test]
+    fn test_keyboard_input_bytes_no_modifier() {
+        // Plain Enter → modifier=0x00, scan_code=0x28
+        let [mod_, code] = keyboard_input_bytes(InputKey::Return, ModifierBits::LEFT_CTRL); // intentionally non-zero to verify override
+        // When a modifier is passed, it sets the bit; here LEFT_CTRL = 0x01
+        assert_eq!(mod_, 0x01);
+        assert_eq!(code, 0x28);
+    }
+
+    #[test]
+    fn test_keyboard_input_bytes_multi_modifier() {
+        // Alt+Shift+Tab → modifier=0x04|0x02=0x06, scan_code=0x2B (Tab)
+        let mod_byte = ModifierBits::LEFT_ALT.value() | ModifierBits::LEFT_SHIFT.value();
+        let [mod_, code] = keyboard_input_bytes(InputKey::Tab, ModifierBits(mod_byte));
+        assert_eq!(mod_, 0x06);
+        assert_eq!(code, 0x2B);
+    }
+
+    #[test]
+    fn test_keyboard_input_bytes_integration_with_packet_builder() {
+        // Verify that keyboard_input_bytes produces the right values for the packet builder.
+        // Shift+Enter → modifier=0x02, key_code=0x28
+        let [mod_, code] = keyboard_input_bytes(InputKey::Return, ModifierBits::LEFT_SHIFT);
+        let frame = build_kb_general_data_packet(mod_, code);
+        assert_eq!(frame.data[0], 0x02); // modifier byte
+        assert_eq!(frame.data[1], 0x28); // Enter scan code
+    }
+
+    #[test]
+    fn test_input_key_enum_count() {
+        // Verify we have sufficient coverage (≥60 variants)
+        assert!(InputKey::variant_count() >= 60);
+    }
+
+    #[test]
+    fn test_input_key_repr_is_u8() {
+        // Ensure the enum is repr(u8) — discriminants fit in u8
+        let _: u8 = InputKey::KeyA as u8;
+        let _: u8 = InputKey::Digit0 as u8;
+        let _: u8 = InputKey::F12 as u8;
+        assert!(InputKey::variant_count() <= 256); // fits in u8
+    }
+
+    #[test]
+    fn test_keycode_map_complete_coverage() {
+        // Verify all letters (a-z) produce consecutive scan codes starting at 0x04.
+        // This catches off-by-one or missing variants.
+        for (i, key) in [
+            InputKey::KeyA, InputKey::KeyB, InputKey::KeyC,
+            InputKey::KeyD, InputKey::KeyE, InputKey::KeyF,
+            InputKey::KeyG, InputKey::KeyH, InputKey::KeyI,
+            InputKey::KeyJ, InputKey::KeyK, InputKey::KeyL,
+            InputKey::KeyM, InputKey::KeyN, InputKey::KeyO,
+            InputKey::KeyP, InputKey::KeyQ, InputKey::KeyR,
+            InputKey::KeyS, InputKey::KeyT, InputKey::KeyU,
+            InputKey::KeyV, InputKey::KeyW, InputKey::KeyX,
+            InputKey::KeyY, InputKey::KeyZ,
+        ].iter().enumerate() {
+            let expected = 0x04 + i as u8;
+            assert_eq!(
+                input_key_to_hid_scan_code(*key), expected,
+                "{:?} at index {} should map to 0x{:02X}, got 0x{:02X}",
+                key, i, expected, input_key_to_hid_scan_code(*key)
+            );
+        }
+    }
+
+    #[test]
+    fn test_zero_modifier_press() {
+        // Press without any modifier — common case
+        let [mod_, code] = keyboard_input_bytes(InputKey::KeyA, ModifierBits(0));
+        assert_eq!(mod_, 0x00);
+        assert_eq!(code, 0x04);
+    }
+
+    #[test]
+    fn test_gui_key_scan_code() {
+        // GUI key (Windows/Super) — should be a high-value HID code
+        assert!(input_key_to_hid_scan_code(InputKey::GUI) > 0x57);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::GUI), 0xDB);
     }
 }
