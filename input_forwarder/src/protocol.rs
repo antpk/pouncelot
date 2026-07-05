@@ -940,6 +940,11 @@ impl CH9329Config {
         self.data[0]
     }
 
+    /// Set the work mode.
+    pub fn set_chip_mode(&mut self, mode: u8) {
+        self.data[0] = mode;
+    }
+
     /// Serial communication mode (SERIAL_MODE_SW_* or SERIAL_MODE_HW_*).
     pub fn serial_mode(&self) -> u8 {
         self.data[1]

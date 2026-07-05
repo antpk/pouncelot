@@ -9,6 +9,7 @@
 //! just video display (see-only mode).
 
 use crossbeam::channel::{Receiver, Sender};
+use input_forwarder::protocol::CH9329Config;
 use input_forwarder::{CH9329Message, Command, Worker, WorkerError};
 use log::{debug, info, warn};
 use project_x_config::{ConfigDevice, KvmConfig};
@@ -93,32 +94,41 @@ impl TargetKvmState {
         }
     }
 
-    /// Sync device configuration: read CH9329 params, compare with app config,
-    /// and apply any differences (fire-and-forget — no port restart needed).
+    /// Sync device configuration: apply app settings to the CH9329 dongle.
     ///
-    /// This adjusts settings that don't require a chip reset, such as
-    /// `keyboard_release_delay_ms`. Baud rate changes would require a full
-    /// worker restart, so they are logged but not applied at startup.
+    /// Sends GET_CONFIG (for logging current state), then SET_CONFIG with
+    /// values from app_config, and finally RESET if baud rate is changing.
+    /// All operations are fire-and-forget — no port restart needed for
+    /// non-baud changes. Baud changes require a full worker restart after.
     pub fn sync_device_config(&mut self, app_config: &KvmConfig) {
         if !self.enabled {
             return;
         }
 
-        // Send GET_PARA_CFG to read current device configuration
-        let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
-
-        // Wait for response (non-blocking — worker handles it asynchronously)
-        // The actual config sync happens when we get the response back.
-        // For now, just log what we expect to configure.
-        let current_baud = app_config.baud_rate;
+        let target_baud = app_config.baud_rate;
         let target_delay = app_config.keyboard_release_delay_ms;
 
-        debug!(
-            "Target {} — device config: baud={} release_delay={}ms",
-            self.serial_path,
-            current_baud,
-            target_delay
+        // 1. Read current config (worker logs it internally via GET_CONFIG)
+        let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
+
+        // 2. Build SET_CONFIG payload from app settings
+        let mut config = CH9329Config::new();
+        config.set_baud_rate(target_baud);
+        config.set_keyboard_release_delay_ms(target_delay);
+
+        // Set chip mode 0x80 (serial HID host mode — default for KVM dongles)
+        config.set_chip_mode(0x80);
+
+        let _ = self.sender.send(CH9329Message::new(Command::SetConfig(config.to_bytes().to_vec())));
+
+        info!(
+            "Target {} — SET_CONFIG: baud={} release_delay={}ms",
+            self.serial_path, target_baud, target_delay
         );
+
+        // 3. Send RESET — required for baud changes; harmless (no-op) for others.
+        // The worker will detect port disconnect and reopen at new baud if changed.
+        let _ = self.sender.send(CH9329Message::new(Command::Reset));
     }
 
     /// Try to get the sender for this target's CH9329 worker.
