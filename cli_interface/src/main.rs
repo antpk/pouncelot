@@ -870,7 +870,15 @@ fn main() {
         },
     };
     let device_count = config.devices.len();
-    let mut wm = WindowManager::new(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count);
+
+    // Extract KVM toggle_window from first device's config (default: 1.0s).
+    let toggle_window = config.devices.first()
+        .and_then(|d| d.kvm.as_ref())
+        .map(|kvm| kvm.toggle_window)
+        .unwrap_or(1.0);
+    info!("KVM gesture toggle window: {:.2}s", toggle_window);
+
+    let mut wm = WindowManager::new_with_toggle_window(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count, Duration::from_secs_f64(toggle_window));
 
     // Wire all device names, matrices, and ranges to WindowManager.
     let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();

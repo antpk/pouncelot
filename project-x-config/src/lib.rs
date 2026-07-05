@@ -248,6 +248,9 @@ pub struct ConfigDevice {
     pub audio_input_device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controls: Option<V4l2Controls>,
+    /// KVM configuration for this target device (optional — missing block means see-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kvm: Option<KvmConfig>,
 }
 
 impl ConfigDevice {
@@ -269,6 +272,7 @@ impl ConfigDevice {
             audio_enabled: None,
             audio_input_device: None,
             controls: None,
+            kvm: None,
         }
     }
 
@@ -720,6 +724,66 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+        }
+    }
+}
+
+// ============================================================
+// KvmConfig
+// =========
+
+/// KVM configuration for a single target device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KvmConfig {
+    /// Whether KVM input forwarding is enabled for this target.
+    #[serde(default = "default_kvm_enabled")]
+    pub enabled: bool,
+    /// Serial device path for the CH9329 KVM dongle. Defaults to `/dev/ttyUSB0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_port: Option<String>,
+    /// Baud rate for the CH9329 serial connection. Default: 115200.
+    #[serde(default = "default_kvm_baud_rate")]
+    pub baud_rate: u32,
+    /// Time window (in seconds) for the triple-Ctrl gesture detection. Default: 1.0s.
+    #[serde(default = "default_kvm_toggle_window", alias = "toggle_window_sec")]
+    pub toggle_window: f64,
+    /// Mouse movement mode: "relative" or "absolute". Default: "relative".
+    #[serde(default = "default_kvm_mode")]
+    pub default_mode: String,
+}
+
+fn default_kvm_enabled() -> bool { false }
+fn default_kvm_baud_rate() -> u32 { 115_200 }
+fn default_kvm_toggle_window() -> f64 { 1.0 }
+fn default_kvm_mode() -> String { "relative".to_string() }
+
+impl KvmConfig {
+    /// Validate the KVM configuration values are within acceptable bounds.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if !(0.1..=10.0).contains(&self.toggle_window) {
+            errors.push(format!(
+                "toggle_window must be in [0.1, 10.0] seconds, got {}",
+                self.toggle_window
+            ));
+        }
+        if !(9600..=115200).contains(&self.baud_rate) {
+            errors.push(format!(
+                "baud_rate must be in [9600, 115200], got {}",
+                self.baud_rate
+            ));
+        }
+        if self.default_mode != "relative" && self.default_mode != "absolute" {
+            errors.push(format!(
+                "default_mode must be 'relative' or 'absolute', got '{}'",
+                self.default_mode
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
         }
     }
 }

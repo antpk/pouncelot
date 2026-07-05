@@ -17,6 +17,7 @@ use winit::{
 
 use crate::config::{InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
+use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
 use crate::telemetry::{Stage, TelemetryRecorder};
@@ -119,10 +120,21 @@ pub struct WindowManager {
     kvm_last_mouse_pos: Option<(i32, i32)>,
     /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
     kvm_mouse_buttons: u8,
+    /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
+    kvm_state: KvmState,
+    /// Triple-Ctrl gesture detector for toggling KVM state.
+    gesture_detector: CtrlGestureDetector,
+    /// Whether the Project X window currently has focus.
+    /// The toggle gesture only fires when this is true.
+    focused: bool,
 }
 
 impl WindowManager {
     pub fn new(config: WindowConfig, input_config: AppConfig, yuv_color_range: device_manager::YuvColorRange, brightness_offset: f32, contrast: f32, device_count: usize) -> Self {
+        Self::new_with_toggle_window(config, input_config, yuv_color_range, brightness_offset, contrast, device_count, Duration::from_secs_f64(1.0))
+    }
+
+    pub fn new_with_toggle_window(config: WindowConfig, input_config: AppConfig, yuv_color_range: device_manager::YuvColorRange, brightness_offset: f32, contrast: f32, device_count: usize, toggle_window: Duration) -> Self {
         debug!("Creating WindowManager with config: {:?}, input_config: {:?}, yuv_color_range: {:?}, brightness: {}, contrast: {}", config, input_config, yuv_color_range, brightness_offset, contrast);
         Self {
             config,
@@ -157,6 +169,9 @@ impl WindowManager {
             kvm_sender: None,
             kvm_last_mouse_pos: None,
             kvm_mouse_buttons: 0,
+            kvm_state: KvmState::Passive,
+            gesture_detector: CtrlGestureDetector::new(toggle_window),
+            focused: false,
         }
     }
 
@@ -184,8 +199,36 @@ impl WindowManager {
     }
 
     /// Whether KVM forwarding is currently active.
+    /// This reflects the KVM toggle state: Active → true, Passive → false.
     pub fn kvm_active(&self) -> bool {
-        self.kvm_active
+        matches!(self.kvm_state, KvmState::Active)
+    }
+
+    /// Get the current KVM toggle state.
+    pub fn kvm_state(&self) -> KvmState {
+        self.kvm_state
+    }
+
+    /// Set the KVM toggle state (used by gesture detection).
+    pub fn set_kvm_state(&mut self, state: KvmState) {
+        if self.kvm_state != state {
+            debug!("KVM toggle: {:?} → {:?}", self.kvm_state, state);
+            // Show feedback to user
+            if let Some(ref mut overlay) = self.overlay {
+                overlay.show_pulse(crate::overlay::FeedbackColor::Yellow);
+            }
+        }
+        self.kvm_state = state;
+    }
+
+    /// Update the triple-Ctrl gesture time window.
+    pub fn set_toggle_window(&mut self, duration: Duration) {
+        self.gesture_detector.set_window_duration(duration);
+    }
+
+    /// Get the current focus state.
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -1159,9 +1202,29 @@ impl WindowAppHandler {
             return;
         }
 
-        // Don't intercept keys when egui wants keyboard input.
-        if self.egui_ctx.egui_wants_keyboard_input() {
+        // Skip auto-repeat events — they are not distinct presses.
+        // This prevents holding Ctrl from rapidly advancing the gesture counter.
+        if event.repeat {
             return;
+        }
+
+        // Triple-Ctrl gesture detection: check for Ctrl key before the egui guard.
+        // The gesture only fires when window has focus, and it does not block
+        // normal keyboard processing — the event continues to egui after.
+        if self.wm.is_focused() {
+            let is_ctrl = match event.physical_key {
+                PhysicalKey::Code(winit::keyboard::KeyCode::ControlLeft) => true,
+                PhysicalKey::Code(winit::keyboard::KeyCode::ControlRight) => true,
+                _ => false,
+            };
+            if is_ctrl {
+                // Process the gesture — if it completes, toggle KVM state.
+                let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.kvm_state);
+                if let Some(kvm_state) = new_state {
+                    self.wm.set_kvm_state(kvm_state);
+                    // Do NOT return here — let the event continue to normal handlers.
+                }
+            }
         }
 
         // Graceful exit via Escape key - primary quit method
@@ -1345,6 +1408,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Update input manager's modifier state from winit's Modifiers event
                 let winit_mods = modifiers.state();
                 self.wm.input_manager_mut().update_modifiers(crate::input::ModifiersState::from_winit(&winit_mods));
+            }
+            WindowEvent::Focused(focused) => {
+                // Track whether the Project X window has focus.
+                // The triple-Ctrl gesture only fires when this is true.
+                debug!("Window focused: {}", focused);
+                self.wm.focused = *focused;
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.wm.renderer {

@@ -6,6 +6,7 @@ pub mod config;
 pub mod monitor;
 pub mod window;
 pub mod input;
+pub mod kvm_gesture;
 pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
@@ -30,6 +31,7 @@ pub use trigger_latency::{
 pub use window::DeviceStatus;
 pub use state_saver::StateSaver;
 pub use overlay::{Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
+pub use kvm_gesture::{KvmState, CtrlGestureDetector};
 
 // Device event telemetry
 #[derive(Debug, Clone, PartialEq, Eq)]

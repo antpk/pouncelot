@@ -52,6 +52,7 @@ impl DeviceRegistry {
                     target_resolution: None,
                     target_fps: None,
                     audio_enabled: None,
+                    kvm: None,
                     audio_input_device: None,
                     controls: None,
                 })
