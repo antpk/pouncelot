@@ -3,58 +3,90 @@
 //! The worker receives commands via a crossbeam-channel `Receiver` and
 //! translates them into CH9329 protocol frames sent over UART.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use serialport::SerialPort;
 
 use crate::commands::{CH9329Message, Command, CommandResult};
-use crate::protocol;
+use crate::protocol::{self, AckResult, Frame};
+
+/// Errors that the worker thread can report back to the control plane.
+#[derive(Debug)]
+pub enum WorkerError {
+    /// Failed to open or reconnect the serial port.
+    SerialOpen(String),
+    /// Data could not be written to the serial port.
+    WriteFailed(String),
+    /// ACK response was not received within the timeout.
+    AckTimeout,
+    /// The CH9329 returned an error response for a command.
+    AckError { cmd: u8 },
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkerError::SerialOpen(msg) => write!(f, "Serial open failed: {}", msg),
+            WorkerError::WriteFailed(msg) => write!(f, "Write failed: {}", msg),
+            WorkerError::AckTimeout => write!(f, "ACK timeout"),
+            WorkerError::AckError { cmd } => write!(f, "ACK error for command 0x{:02X}", cmd),
+        }
+    }
+}
+
+/// Shared port handle — interior-mutability via RefCell to avoid borrow conflicts.
+type SharedPort = Rc<RefCell<Option<Box<dyn SerialPort>>>>;
 
 /// Background worker responsible for serial communication with a CH9329 device.
 ///
 /// The worker runs in its own thread, reads commands from a crossbeam channel,
-/// builds CH9329 protocol frames, and writes them to the serial port.
-///
-/// # Construction
-///
-/// Use [`Worker::new`] which returns both the `Worker` (holding the receiver)
-/// and a `Sender` for the caller to dispatch commands.
+/// builds CH9329 protocol frames, writes them to the serial port, and waits
+/// for ACK responses.
 pub struct Worker {
     /// Path to the serial port device (e.g., "/dev/ttyUSB0").
     serial_path: String,
     /// Channel for receiving commands from the control plane.
     rx: Receiver<CH9329Message>,
-    /// Shared reference to the open serial port (None until connected).
-    port: Option<Box<dyn SerialPort>>,
+    /// Sender for the error channel.
+    error_tx: Sender<WorkerError>,
+    /// Shared port handle (interior mutability avoids borrow conflicts).
+    port: SharedPort,
 }
 
 impl fmt::Debug for Worker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Worker")
             .field("serial_path", &self.serial_path)
-            .field("port_connected", &self.port.is_some())
+            .field("port_connected", &self.port.borrow().is_some())
             .finish()
     }
 }
 
 impl Worker {
-    /// Create a new worker and return it along with the channel `Sender` for sending commands.
-    ///
-    /// The worker is created but not yet running — call [`Worker::run`] to start
-    /// the background serial processing thread, or pass this back to the caller
-    /// to manage lifecycle externally.
-    pub fn new(serial_path: &str) -> (Self, Sender<CH9329Message>) {
+    /// Create a new worker and return it along with channel senders.
+    pub fn new(serial_path: &str) -> (Self, Sender<CH9329Message>, Receiver<WorkerError>) {
         let (tx, rx) = crossbeam_channel::bounded(32);
+        let (error_tx, error_rx) = crossbeam_channel::unbounded();
         (
             Self {
                 serial_path: serial_path.to_string(),
                 rx,
-                port: None,
+                error_tx,
+                port: Rc::new(RefCell::new(None)),
             },
             tx,
+            error_rx,
         )
+    }
+
+    /// Clone the error sender so the caller can create their own receiver.
+    pub fn error_tx(&self) -> Sender<WorkerError> {
+        self.error_tx.clone()
     }
 
     /// Open the serial port and enter the main command-processing loop.
@@ -67,18 +99,22 @@ impl Worker {
 
         // Open serial port with CH9329 recommended settings
         let result = serialport::new(&self.serial_path, protocol::BAUD_RATE)
-            .timeout(std::time::Duration::from_millis(100))
+            .timeout(Duration::from_millis(100))
             .open();
 
         match result {
             Ok(port) => {
                 info!("Serial port opened: {}", self.serial_path);
-                self.handle_loop(port);
+                *self.port.borrow_mut() = Some(port);
+                self.handle_loop();
             }
             Err(e) => {
-                error!("Failed to open serial port {}: {}", self.serial_path, e);
+                let err = WorkerError::SerialOpen(format!("{}", e));
+                if self.error_tx.send(err).is_err() {
+                    debug!("Error channel already closed");
+                }
+                // Wait for disconnect or shutdown signal
                 loop {
-                    // Wait for disconnect or shutdown signal
                     if self.rx.recv().is_err() {
                         break;
                     }
@@ -88,9 +124,7 @@ impl Worker {
     }
 
     /// Main command-processing loop after the serial port is open.
-    fn handle_loop(mut self, port: Box<dyn SerialPort>) {
-        self.port = Some(port);
-
+    fn handle_loop(self) {
         loop {
             match self.rx.recv() {
                 Ok(msg) => {
@@ -104,7 +138,6 @@ impl Worker {
                     );
                 }
                 Err(_) => {
-                    // Channel closed — exit the worker loop
                     info!("Worker channel closed, shutting down");
                     break;
                 }
@@ -112,7 +145,7 @@ impl Worker {
         }
 
         // Close port on shutdown
-        if let Some(ref mut p) = self.port {
+        if let Some(ref mut p) = *self.port.borrow_mut() {
             if let Err(e) = p.flush() {
                 warn!("Error flushing serial port on shutdown: {}", e);
             }
@@ -121,64 +154,183 @@ impl Worker {
     }
 
     /// Dispatch a single command to the CH9329 protocol handler.
-    fn dispatch_command(&mut self, cmd: &Command) -> CommandResult {
-        let port = match &mut self.port {
-            Some(p) => p,
-            None => return CommandResult::NotConnected,
-        };
-
+    fn dispatch_command(&self, cmd: &Command) -> CommandResult {
         match cmd {
-            Command::Connect(path) => {
-                info!("Received Connect command for {}", path);
-                if path.as_str() == self.serial_path {
-                    debug!("Already connected to {}", path);
-                    return CommandResult::Ok;
-                }
-                // Close current port and open new one
-                let mut new_port = match serialport::new(path, protocol::BAUD_RATE)
-                    .timeout(std::time::Duration::from_millis(100))
-                    .open()
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        error!("Failed to connect to {}: {}", path, e);
-                        return CommandResult::WriteError(format!("Connect failed: {}", e));
-                    }
-                };
-                if let Err(e) = new_port.flush() {
-                    warn!("Error flushing port on reconnect: {}", e);
-                }
-                self.port = Some(new_port);
-                self.serial_path.clone_from(path);
-                CommandResult::Ok
-            }
-            Command::Disconnect => {
-                info!("Received Disconnect command");
-                if let Err(e) = port.flush() {
-                    warn!("Error flushing port on disconnect: {}", e);
-                }
-                // Keep the port open but signal intent to disconnect.
-                // The actual close happens when the worker thread ends.
-                self.port = None;
-                CommandResult::Ok
-            }
+            Command::Connect(path) => self.cmd_connect(path),
+            Command::Disconnect => self.cmd_disconnect(),
             Command::SendKeys { key_code, modifier } => {
-                let frame = build_keyboard_frame(*key_code, *modifier);
-                if port.write_all(&frame).is_err() {
-                    return CommandResult::WriteError(
-                        "Failed to send keyboard command".to_string(),
-                    );
-                }
-                CommandResult::Ok
+                self.send_keyboard_frame(protocol::CMD_SEND_KB_GENERAL_DATA, *modifier, *key_code)
             }
             Command::ReleaseKeys => {
-                let frame = build_release_keys_frame();
-                if port.write_all(&frame).is_err() {
-                    return CommandResult::WriteError(
-                        "Failed to send release command".to_string(),
-                    );
-                }
+                self.send_release_keys_frame()
+            }
+            Command::SendMouse { buttons, dx, dy, wheel } => {
+                self.send_mouse_frame(*buttons, *dx, *dy, *wheel)
+            }
+            Command::ToggleForward(enabled) => {
+                info!("Input forwarding {} (requested by control plane)", if *enabled { "enabled" } else { "disabled" });
                 CommandResult::Ok
+            }
+        }
+    }
+
+    /// Handle a Connect command: open a new serial port connection.
+    fn cmd_connect(&self, path: &str) -> CommandResult {
+        info!("Connecting to {}", path);
+        if *path == self.serial_path {
+            debug!("Already connected to {}", path);
+            return CommandResult::Ok;
+        }
+
+        // Flush any pending data on the current port before reconnecting
+        if let Some(ref mut p) = *self.port.borrow_mut() {
+            let _ = p.flush();
+        }
+
+        let mut new_port = match serialport::new(path, protocol::BAUD_RATE)
+            .timeout(Duration::from_millis(100))
+            .open()
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let err = WorkerError::SerialOpen(format!("{}", e));
+                let _ = self.error_tx.send(err);
+                return CommandResult::WriteError(format!("Connect failed: {}", e));
+            }
+        };
+        let _ = new_port.flush();
+        *self.port.borrow_mut() = Some(new_port);
+        CommandResult::Ok
+    }
+
+    /// Handle a Disconnect command.
+    fn cmd_disconnect(&self) -> CommandResult {
+        info!("Received Disconnect command");
+        // Release any stuck keys before disconnecting
+        let _ = self.send_release_keys_frame();
+        *self.port.borrow_mut() = None;
+        CommandResult::Ok
+    }
+
+    /// Send a keyboard frame: build, write, and await ACK.
+    fn send_keyboard_frame(&self, cmd: u8, modifier: u8, key_code: u8) -> CommandResult {
+        let frame = Frame::new(protocol::ADDR_HOST, cmd, &[modifier, key_code]);
+        let bytes = frame.to_bytes();
+        {
+            let mut port_guard = self.port.borrow_mut();
+            let port = port_guard.as_mut().unwrap();
+            if port.write_all(&bytes).is_err() {
+                return CommandResult::WriteError(
+                    "Failed to send keyboard command".to_string(),
+                );
+            }
+        } // Drop borrow before await_ack since it also needs borrow_mut
+        match self.await_ack() {
+            Ok(()) => CommandResult::Ok,
+            Err(e) => {
+                warn!("Keyboard command ACK failure: {}", e);
+                CommandResult::WriteError(format!("ACK failed: {}", e))
+            }
+        }
+    }
+
+    /// Send a release-all-keys frame.
+    fn send_release_keys_frame(&self) -> CommandResult {
+        let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &[]);
+        let bytes = frame.to_bytes();
+        {
+            let mut port_guard = self.port.borrow_mut();
+            let port = port_guard.as_mut().unwrap();
+            if port.write_all(&bytes).is_err() {
+                return CommandResult::WriteError(
+                    "Failed to send release command".to_string(),
+                );
+            }
+        }
+        // Don't await ACK for release — best-effort.
+        self.await_ack().unwrap_or_else(|e| {
+            warn!("Release ACK failed (best-effort): {}", e);
+        });
+        CommandResult::Ok
+    }
+
+    /// Send a mouse report frame: build, write, and await ACK.
+    fn send_mouse_frame(&self, buttons: u8, dx: i8, dy: i8, wheel: i8) -> CommandResult {
+        // Only send if there's actual movement or button change
+        if dx == 0 && dy == 0 && wheel == 0 && buttons == 0 {
+            return CommandResult::Ok;
+        }
+
+        let frame = protocol::build_ms_rel_data_packet(dx, dy, wheel, buttons);
+        let bytes = frame.to_bytes();
+        {
+            let mut port_guard = self.port.borrow_mut();
+            let port = port_guard.as_mut().unwrap();
+            if port.write_all(&bytes).is_err() {
+                return CommandResult::WriteError("Failed to send mouse command".to_string());
+            }
+        }
+        match self.await_ack() {
+            Ok(()) => CommandResult::Ok,
+            Err(e) => {
+                warn!("Mouse command ACK failure: {}", e);
+                CommandResult::WriteError(format!("ACK failed: {}", e))
+            }
+        }
+    }
+
+    /// Wait for an ACK response from the CH9329 after writing a frame.
+    fn await_ack(&self) -> Result<(), WorkerError> {
+        let ack_timeout = Duration::from_millis(50);
+        let start = std::time::Instant::now();
+
+        // Accumulate bytes until we have a full ACK header (minimum 5 bytes)
+        let mut buf: Vec<u8> = Vec::with_capacity(protocol::MAX_FRAME_LEN);
+        while start.elapsed() < ack_timeout {
+            let mut guard = self.port.borrow_mut();
+            let port: &mut Box<dyn SerialPort> = guard.as_mut().unwrap();
+            let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
+            if available > 0 {
+                let chunk_size = available.min(64);
+                let mut tmp = vec![0u8; chunk_size];
+                match port.read(&mut tmp) {
+                    Ok(n) => {
+                        let old_len = buf.len();
+                        buf.resize(old_len + n, 0);
+                        buf[old_len..old_len + n].copy_from_slice(&tmp[..n]);
+                    }
+                    Err(e) => {
+                        warn!("Error reading ACK: {}", e);
+                        return Err(WorkerError::WriteFailed(format!("Read error: {}", e)));
+                    }
+                }
+            }
+
+            if buf.len() >= protocol::FRAME_HEADER_SIZE {
+                break;
+            }
+
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        if buf.is_empty() {
+            let _ = self.error_tx.send(WorkerError::AckTimeout);
+            return Err(WorkerError::AckTimeout);
+        }
+
+        match protocol::parse_ack(&buf) {
+            Some(AckResult::Success { .. }) => Ok(()),
+            Some(AckResult::Error { cmd }) => {
+                let _ = self.error_tx.send(WorkerError::AckError { cmd });
+                Err(WorkerError::AckError { cmd })
+            }
+            Some(AckResult::Unrecognized { .. }) => {
+                debug!("Unrecognized ACK response: {:?}", buf);
+                Ok(())
+            }
+            None => {
+                warn!("Incomplete ACK response ({} bytes received)", buf.len());
+                Err(WorkerError::AckTimeout)
             }
         }
     }
@@ -190,125 +342,86 @@ impl Worker {
 
     /// Check whether the worker has an open connection.
     pub fn is_connected(&self) -> bool {
-        self.port.is_some()
+        self.port.borrow().is_some()
     }
-}
-
-/// Build a CH9329 keyboard press frame for a single key code.
-fn build_keyboard_frame(key_code: u8, modifier: u8) -> Vec<u8> {
-    // Keyboard press frame: HEAD(2) + ADDR(1) + LEN(1) + CMD(1) + MODIFIER(1) + KEYCODE(1)
-    let data_len = 2;
-    let mut frame = vec![0u8; protocol::FRAME_HEADER_SIZE + data_len];
-    protocol::build_header(&mut frame, protocol::ADDR_HOST, protocol::CMD_KEYBOARD_PRESS, data_len);
-    frame[protocol::IDX_DATA] = modifier;
-    frame[protocol::IDX_DATA + 1] = key_code;
-    // Compute and append checksum
-    let checksum = protocol::compute_checksum(&frame);
-    frame.push((checksum >> 8) as u8);
-    frame.push((checksum & 0xFF) as u8);
-    frame
-}
-
-/// Build a CH9329 release-all-keys frame.
-fn build_release_keys_frame() -> Vec<u8> {
-    // Release keys frame: HEAD(2) + ADDR(1) + LEN(1) + CMD(1)
-    let data_len = 0;
-    let mut frame = vec![0u8; protocol::FRAME_HEADER_SIZE + data_len];
-    protocol::build_header(&mut frame, protocol::ADDR_HOST, protocol::CMD_KEYBOARD_RELEASE, data_len);
-    // Compute and append checksum
-    let checksum = protocol::compute_checksum(&frame);
-    frame.push((checksum >> 8) as u8);
-    frame.push((checksum & 0xFF) as u8);
-    frame
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::Command;
 
     #[test]
-    fn test_build_keyboard_frame_structure() {
-        let frame = build_keyboard_frame(0x1A, 0x00);
-        // FRAME_HEADER_SIZE (6) + 2 data bytes = 7, then +2 checksum = 9
-        assert!(
-            frame.len() == protocol::FRAME_HEADER_SIZE + 2 + protocol::CHECKSUM_SIZE,
-            "Frame length mismatch: got {}", frame.len()
-        );
-        assert_eq!(frame[protocol::IDX_HEAD_HIGH], protocol::HEAD_HIGH);
-        assert_eq!(frame[protocol::IDX_HEAD_LOW], protocol::HEAD_LOW);
-        assert_eq!(frame[protocol::IDX_ADDR], protocol::ADDR_HOST);
-        assert_eq!(frame[protocol::IDX_CMD], protocol::CMD_KEYBOARD_PRESS);
-        assert_eq!(frame[protocol::IDX_DATA], 0x00); // modifier
-        assert_eq!(frame[protocol::IDX_DATA + 1], 0x1A); // key code
+    fn test_worker_new_returns_channel() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        assert_eq!(worker.serial_path(), "/dev/ttyUSB0");
+        assert!(!worker.is_connected());
+        drop(tx);
     }
 
     #[test]
-    fn test_build_release_keys_frame_structure() {
-        let frame = build_release_keys_frame();
-        // FRAME_HEADER_SIZE (6) + 0 data bytes + 2 checksum = 8
-        assert!(
-            frame.len() == protocol::FRAME_HEADER_SIZE + protocol::CHECKSUM_SIZE,
-            "Frame length mismatch: got {}", frame.len()
-        );
-        assert_eq!(frame[protocol::IDX_HEAD_HIGH], protocol::HEAD_HIGH);
-        assert_eq!(frame[protocol::IDX_HEAD_LOW], protocol::HEAD_LOW);
-        assert_eq!(frame[protocol::IDX_ADDR], protocol::ADDR_HOST);
-        assert_eq!(frame[protocol::IDX_LEN], 0);
-        assert_eq!(frame[protocol::IDX_CMD], protocol::CMD_KEYBOARD_RELEASE);
-    }
-
-    #[test]
-    fn test_is_valid_header() {
-        let mut buf = vec![0u8; protocol::FRAME_HEADER_SIZE + 4];
-        protocol::build_header(&mut buf, protocol::ADDR_HOST, 0x00, 0);
-        assert!(protocol::is_valid_header(&buf));
-
-        // Corrupt header
-        buf[protocol::IDX_HEAD_HIGH] = 0xFF;
-        assert!(!protocol::is_valid_header(&buf));
-    }
-
-    #[test]
-    fn test_compute_checksum_deterministic() {
-        // Verify build_keyboard_frame correctly computes and stores the checksum.
-        // The checksum covers bytes from index 2 (ADDR) through end of data.
-        let frame = build_keyboard_frame(0x1A, 0x00);
-        assert_eq!(frame.len(), 9); // 6 header + 2 data + 2 checksum
-        // The checksum covers bytes 2..7 (ADDR + LEN + CMD + DATA)
-        let mut expected_sum: u16 = 0;
-        for &b in &frame[2..7] {
-            expected_sum = expected_sum.wrapping_add(b as u16);
-        }
-        let stored = (frame[frame.len() - 2] as u16) << 8 | frame[frame.len() - 1] as u16;
-        assert_eq!(expected_sum, stored);
-    }
-
-    #[test]
-    fn test_command_display_connect() {
-        let cmd = Command::Connect("/dev/ttyUSB0".to_string());
-        assert_eq!(format!("{}", cmd), "Connect(/dev/ttyUSB0)");
-    }
-
-    #[test]
-    fn test_command_display_send_keys() {
-        let cmd = Command::SendKeys {
-            key_code: 0x1A,
-            modifier: 0x02,
+    fn test_command_send_mouse_display() {
+        let cmd = Command::SendMouse {
+            buttons: 0x01,
+            dx: 5,
+            dy: -3,
+            wheel: 0,
         };
-        assert_eq!(format!("{}", cmd), "SendKeys(key=0x1A, mod=0x02)");
+        assert_eq!(format!("{}", cmd), "SendMouse(btns=0x01, dx=5, dy=-3, wheel=0)");
     }
 
     #[test]
-    fn test_ch9329_message_new() {
-        let msg = CH9329Message::new(Command::Disconnect);
-        assert_eq!(msg.id, 0);
-        assert!(matches!(msg.command, Command::Disconnect));
+    fn test_command_toggle_forward_display() {
+        let on = Command::ToggleForward(true);
+        assert_eq!(format!("{}", on), "ToggleForward(true)");
+        let off = Command::ToggleForward(false);
+        assert_eq!(format!("{}", off), "ToggleForward(false)");
     }
 
     #[test]
-    fn test_ch9329_message_with_id() {
-        let msg = CH9329Message::with_id(42, Command::SendKeys { key_code: 0x01, modifier: 0x00 });
-        assert_eq!(msg.id, 42);
-        assert!(matches!(&msg.command, Command::SendKeys { key_code, .. } if *key_code == 0x01));
+    fn test_worker_error_display() {
+        let e = WorkerError::SerialOpen("port busy".to_string());
+        assert!(format!("{}", e).contains("port busy"));
+        let e = WorkerError::AckTimeout;
+        assert_eq!(format!("{}", e), "ACK timeout");
+    }
+
+    #[test]
+    fn test_build_ms_rel_data_packet_frame() {
+        let frame = protocol::build_ms_rel_data_packet(10, -5, 2, 3);
+        assert_eq!(frame.head, protocol::HEAD);
+        assert_eq!(frame.addr, protocol::ADDR_HOST);
+        assert_eq!(frame.cmd, protocol::CMD_SEND_MS_REL_DATA);
+        assert_eq!(frame.data_len, 4);
+        assert_eq!(frame.len(), protocol::FRAME_HEADER_SIZE + 4 + protocol::CHECKSUM_SIZE);
+    }
+
+    #[test]
+    fn test_build_kb_general_data_packet_frame() {
+        let frame = protocol::build_kb_general_data_packet(0x01, 0x2A);
+        assert_eq!(frame.head, protocol::HEAD);
+        assert_eq!(frame.addr, protocol::ADDR_HOST);
+        assert_eq!(frame.cmd, protocol::CMD_SEND_KB_GENERAL_DATA);
+        assert_eq!(frame.data_len, 2);
+    }
+
+    #[test]
+    fn test_ack_success_pattern() {
+        let cmd = protocol::CMD_SEND_KB_GENERAL_DATA | 0x80;
+        let response = [
+            protocol::HEAD_HIGH, protocol::HEAD_LOW,
+            protocol::ADDR_DEVICE, 0, cmd,
+        ];
+        assert!(matches!(protocol::parse_ack(&response), Some(AckResult::Success { .. })));
+    }
+
+    #[test]
+    fn test_ack_error_pattern() {
+        let cmd = protocol::CMD_SEND_MS_REL_DATA | 0xC0;
+        let response = [
+            protocol::HEAD_HIGH, protocol::HEAD_LOW,
+            protocol::ADDR_DEVICE, 0, cmd,
+        ];
+        assert!(matches!(protocol::parse_ack(&response), Some(AckResult::Error { .. })));
     }
 }

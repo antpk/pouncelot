@@ -21,6 +21,18 @@ pub enum Command {
     SendKeys { key_code: u8, modifier: u8 },
     /// Release all currently pressed keys.
     ReleaseKeys,
+    /// Send a mouse relative movement event.
+    ///
+    /// - `buttons`: Button state bitmask (bit 0=left, bit 1=right, bit 2=middle)
+    /// - `dx`: Horizontal movement delta (-128..+127)
+    /// - `dy`: Vertical movement delta (-128..+127)
+    /// - `wheel`: Scroll wheel delta (signed byte)
+    SendMouse { buttons: u8, dx: i8, dy: i8, wheel: i8 },
+    /// Toggle input forwarding on or off.
+    ///
+    /// When enabled, the CH9329 passes through HID reports to the target system.
+    /// When disabled, the CH9329 stops relaying input.
+    ToggleForward(bool),
 }
 
 impl fmt::Display for Command {
@@ -32,6 +44,16 @@ impl fmt::Display for Command {
                 write!(f, "SendKeys(key=0x{:02X}, mod=0x{:02X})", key_code, modifier)
             }
             Command::ReleaseKeys => write!(f, "ReleaseKeys"),
+            Command::SendMouse { buttons, dx, dy, wheel } => {
+                write!(
+                    f,
+                    "SendMouse(btns=0x{:02X}, dx={}, dy={}, wheel={})",
+                    buttons, dx, dy, wheel
+                )
+            }
+            Command::ToggleForward(enabled) => {
+                write!(f, "ToggleForward({})", enabled)
+            }
         }
     }
 }

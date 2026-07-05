@@ -13,4 +13,4 @@ pub mod worker;
 
 // Re-export main public types at crate root for convenience
 pub use commands::{Command, CH9329Message};
-pub use worker::Worker;
+pub use worker::{Worker, WorkerError};
