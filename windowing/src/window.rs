@@ -210,15 +210,66 @@ impl WindowManager {
     }
 
     /// Set the KVM toggle state (used by gesture detection).
+    ///
+    /// Triggers transition actions:
+    /// - Passive → Active: enable forwarding, send ToggleForward(true), green overlay pulse.
+    /// - Active → Passive: disable forwarding, send ToggleForward(false) + ReleaseAll, amber overlay pulse.
     pub fn set_kvm_state(&mut self, state: KvmState) {
-        if self.kvm_state != state {
-            debug!("KVM toggle: {:?} → {:?}", self.kvm_state, state);
-            // Show feedback to user
-            if let Some(ref mut overlay) = self.overlay {
-                overlay.show_pulse(crate::overlay::FeedbackColor::Yellow);
-            }
+        if self.kvm_state == state {
+            return;
         }
+
+        debug!("KVM toggle: {:?} → {:?}", self.kvm_state, state);
+        let old_state = self.kvm_state;
         self.kvm_state = state;
+
+        // Sync the C.1 forwarding flag with the D.0 toggle state.
+        self.kvm_active = matches!(state, KvmState::Active);
+
+        match (old_state, state) {
+            (KvmState::Passive, KvmState::Active) => self.toggle_to_active(),
+            (KvmState::Active, KvmState::Passive) => self.toggle_to_passive(),
+            _ => {}
+        }
+    }
+
+    /// Transition to Active: enable forwarding and notify the input forwarder.
+    fn toggle_to_active(&mut self) {
+        info!("KVM: entering ACTIVE — forwarding enabled");
+        // Send ToggleForward(true) to the CH9329 worker thread.
+        if let Some(ref tx) = self.kvm_sender {
+            let _ = tx.send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ToggleForward(true),
+            });
+        }
+        // Green pulse overlay to confirm active state.
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.show_pulse(crate::overlay::FeedbackColor::Green);
+        }
+    }
+
+    /// Transition to Passive: disable forwarding, send ReleaseAll (safety net), and notify the input forwarder.
+    fn toggle_to_passive(&mut self) {
+        info!("KVM: entering PASSIVE — forwarding disabled, releasing keys");
+        // Send ToggleForward(false) to stop relaying input to target.
+        if let Some(ref tx) = self.kvm_sender {
+            let _ = tx.send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ToggleForward(false),
+            });
+        }
+        // Send ReleaseAll to clear any stuck keys on the target (safety net).
+        if let Some(ref tx) = self.kvm_sender {
+            let _ = tx.send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseAll,
+            });
+        }
+        // Amber/yellow pulse overlay to confirm passive state.
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.show_pulse(crate::overlay::FeedbackColor::Yellow);
+        }
     }
 
     /// Update the triple-Ctrl gesture time window.

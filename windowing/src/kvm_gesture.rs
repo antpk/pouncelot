@@ -135,10 +135,11 @@ mod tests {
     #[test]
     fn test_two_presses_do_not_toggle() {
         let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
+        // First press — starts sequence
         assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
+        // Second press — increments but no toggle yet
         assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
-        // Still not complete
-        assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
+        // After two presses, no toggle has occurred.
     }
 
     #[test]
@@ -179,8 +180,8 @@ mod tests {
         let r1 = detector.on_ctrl_press(KvmState::Passive);
         assert_eq!(r1, Some(KvmState::Active));
 
-        // Second toggle: active → passive (reset to passive for this)
-        let detector_state = KvmState::Passive;
+        // Second toggle: active → passive (KVM is now Active after first toggle)
+        let detector_state = KvmState::Active;
         detector.on_ctrl_press(detector_state);
         detector.on_ctrl_press(detector_state);
         let r2 = detector.on_ctrl_press(detector_state);
