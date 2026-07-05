@@ -115,7 +115,7 @@ impl TargetKvmState {
         let mut config = input_forwarder::protocol::CH9329Config::new();
         config.set_chip_mode(0x80);                  // HW composite mode
         config.set_serial_mode(0x80);                // protocol mode
-        config.set_address(0x01);                    // UART bus address
+        config.set_address(0x00);                    // Match factory default & ADDR_HOST
         config.set_packet_interval_ms(3);            // packet interval=3ms
         config.set_keyboard_submission_interval_ms(0); // kb_submit=0ms
         config.set_auto_enter_flag(false);
