@@ -117,6 +117,20 @@ devices:
   #   by_id: "/dev/v4l/by-id/usb-XXXX-video-index0"
   #   target_resolution: { width: 1920, height: 1080 }
   #   target_fps: 60
+
+  # KVM-enabled target example (Story F.0 — KVM Config Schema).
+  # When kvm.enabled is true, CH9329 serial port opens at startup and
+  # triple-Ctrl gesture toggles input forwarding. Defaults:
+  #   baud_rate=115200, toggle_window=1.0s, default_mode="relative".
+  # Omit the `kvm` block entirely or set enabled=false for see-only mode.
+  - name: "KVM Target"
+    by_id: "/dev/v4l/by-id/usb-CH9329_KVM_Device_0-video-KVM"
+    kvm:
+      enabled: true
+      serial_port: "/dev/ttyUSB0"
+      baud_rate: 115200
+      toggle_window: 1.0
+      default_mode: "relative"
   
 
 # Window Configuration

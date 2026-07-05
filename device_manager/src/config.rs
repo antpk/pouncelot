@@ -124,6 +124,20 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         log::warn!("Audio config validation warnings: {}", errors.join(", "));
     }
 
+    // Validate KVM config per-device (non-fatal — KVM is optional)
+    for device in &config.devices {
+        if let Some(ref kvm) = device.kvm {
+            if let Err(errors) = kvm.validate() {
+                log::warn!(
+                    "KVM config validation warnings for '{}' (serial_port={:?}): {}",
+                    device.name,
+                    device.kvm.as_ref().and_then(|k| k.serial_port.as_deref()),
+                    errors.join(", ")
+                );
+            }
+        }
+    }
+
     // Optional: warn if device paths don't exist
     for device in &config.devices {
         if !std::path::PathBuf::from(&device.by_id).exists() {
