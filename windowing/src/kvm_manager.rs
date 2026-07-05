@@ -9,7 +9,6 @@
 //! just video display (see-only mode).
 
 use crossbeam::channel::{Receiver, Sender};
-use input_forwarder::protocol::CH9329Config;
 use input_forwarder::{CH9329Message, Command, Worker, WorkerError};
 use log::{debug, info, warn};
 use project_x_config::{ConfigDevice, KvmConfig};
@@ -94,52 +93,20 @@ impl TargetKvmState {
         }
     }
 
-    /// Sync device configuration: apply app settings to the CH9329 dongle.
+    /// Sync device configuration: validate app settings match dongle.
     ///
-    /// Sends GET_CONFIG (for logging current state), then SET_CONFIG with
-    /// values from app_config and reasonable defaults for unchanged fields.
-    /// All operations are fire-and-forget — no port restart needed for
-    /// non-baud changes. Baud changes require a full worker restart after.
+    /// Currently only logs the intended config values. Sending SET_CONFIG
+    /// risks bricking the CH9329 (as happened during development), so
+    /// hardware changes are done manually via pych9329-hid if needed.
     pub fn sync_device_config(&mut self, app_config: &KvmConfig) {
         if !self.enabled {
             return;
         }
 
-        let target_baud = app_config.baud_rate;
-        let target_delay = app_config.keyboard_release_delay_ms;
-
-        // 1. Read current config (worker logs it internally via GET_CONFIG)
-        let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
-
-        // 2. Build SET_CONFIG payload with target values + sensible defaults
-        //    for fields we don't want to zero out (e.g. serial_mode).
-        let mut config = CH9329Config::new();
-        config.set_baud_rate(target_baud);
-        config.set_keyboard_release_delay_ms(target_delay);
-
-        // Set known-good defaults for fields we don't override from YAML.
-        // VID/PID are hardcoded to CH9329 composite device values
-        // (0x1A86 = WCH/QinHeng, 0x29E1 = CH9329 KVM HID composite PID).
-        config.set_vid(0x1A86);                      // WCH vendor ID
-        config.set_pid(0x29E1);                      // CH9329 KVM PID
-        config.set_chip_mode(0x80);                  // HW composite mode (keyboard+mouse)
-        config.set_serial_mode(0x80);                // serial protocol mode
-        config.set_address(0x01);                    // UART bus address
-        config.set_packet_interval_ms(3);            // packet interval=3ms
-        config.set_keyboard_submission_interval_ms(0); // kb_submit=0ms
-        config.set_auto_enter_flag(false);           // auto_enter disabled
-        config.set_keyboard_fast_submission(false);  // kb_fast_submission disabled
-
-        let _ = self.sender.send(CH9329Message::new(Command::SetConfig(config.to_bytes().to_vec())));
-
         info!(
-            "Target {} — SET_CONFIG: baud={} release_delay={}ms",
-            self.serial_path, target_baud, target_delay
+            "Target {} — KVM config: baud={} release_delay={}ms (dongle settings unchanged)",
+            self.serial_path, app_config.baud_rate, app_config.keyboard_release_delay_ms
         );
-
-        // 3. Send RESET — required for baud changes; harmless (no-op) for others.
-        // The worker will detect port disconnect and reopen at new baud if changed.
-        let _ = self.sender.send(CH9329Message::new(Command::Reset));
     }
 
     /// Try to get the sender for this target's CH9329 worker.
