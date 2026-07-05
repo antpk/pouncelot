@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use input_forwarder::protocol::InputKey;
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 
 // ============================================================
 // KVM State
@@ -133,6 +133,7 @@ pub fn forward_keyboard_input(
     }
 
     let hid_code = input_key.hid_scan_code();
+    info!("KVM forward: KeyCode={:?} InputKey HID scan code=0x{:02X} mod=0x{:02X}", code, hid_code, mod_byte);
     match tx.try_send(input_forwarder::CH9329Message {
         id: 0,
         command: input_forwarder::Command::SendKeys {

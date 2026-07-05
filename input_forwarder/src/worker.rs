@@ -294,8 +294,11 @@ impl Worker {
         let data: [u8; 8] = [modifier, 0x00, key_code, 0x00, 0x00, 0x00, 0x00, 0x00];
         let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
         let bytes = frame.to_bytes();
-        info!("Worker[{}] cmd=0x{:02X} mod=0x{:02X} key=0x{:02X} bytes={:?}",
-              self.serial_path, cmd, modifier, key_code, bytes);
+        info!("Worker[{}] KEYBOARD: mod=0x{:02X} key=0x{:02X} serial=[{:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X}]",
+              self.serial_path, modifier, key_code,
+              bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],
+              bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11],
+              bytes[12],bytes[13]);
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send keyboard command".to_string());
         }
@@ -306,6 +309,10 @@ impl Worker {
             Ok(()) => info!("Worker[{}] keyboard frame ACK OK", self.serial_path),
             Err(e) => debug!("Worker[{}] keyboard sent (ACK timeout: {})", self.serial_path, e),
         }
+        // Allow CH9329 time to process the key state before we release it.
+        // At 9600 baud, serial processing is slow; pressing and releasing
+        // within milliseconds causes keys to be missed or interpreted incorrectly.
+        std::thread::sleep(std::time::Duration::from_millis(35));
         CommandResult::Ok
     }
 
@@ -356,6 +363,11 @@ impl Worker {
         let data: [u8; 8] = [0u8; 8]; // All zeroed = release all
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
         let bytes = frame.to_bytes();
+        info!("Worker[{}] RELEASE: serial=[{:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X}]",
+              self.serial_path,
+              bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],
+              bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11],
+              bytes[12],bytes[13]);
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send release command".to_string());
         }
