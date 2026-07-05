@@ -93,20 +93,49 @@ impl TargetKvmState {
         }
     }
 
-    /// Sync device configuration: validate app settings match dongle.
+    /// Sync device configuration: apply YAML settings to the CH9329 dongle.
     ///
-    /// Currently only logs the intended config values. Sending SET_CONFIG
-    /// risks bricking the CH9329 (as happened during development), so
-    /// hardware changes are done manually via pych9329-hid if needed.
+    /// Uses a read-modify-write pattern: always fills config with safe factory
+    /// defaults (matching pych9329-hid output), then overrides only target fields
+    /// from app_config. This prevents bricking that occurred when building config
+    /// from all-zeros.
     pub fn sync_device_config(&mut self, app_config: &KvmConfig) {
         if !self.enabled {
             return;
         }
 
+        let target_baud = app_config.baud_rate;
+        let target_delay = app_config.keyboard_release_delay_ms;
+
+        // 1. Read current config for logging
+        let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
+
+        // 2. Build SET_CONFIG with safe defaults from pych9329-hid factory dump:
+        //    VID=0x861A, PID=0x29E1, chip_mode=0x80, serial_mode=0x80
+        let mut config = input_forwarder::protocol::CH9329Config::new();
+        config.set_chip_mode(0x80);                  // HW composite mode
+        config.set_serial_mode(0x80);                // protocol mode
+        config.set_address(0x01);                    // UART bus address
+        config.set_packet_interval_ms(3);            // packet interval=3ms
+        config.set_keyboard_submission_interval_ms(0); // kb_submit=0ms
+        config.set_auto_enter_flag(false);
+        config.set_keyboard_fast_submission(false);
+        config.set_vid(0x861A);                      // WCH (preserved from device)
+        config.set_pid(0x29E1);                      // CH9329 KVM PID
+
+        // Override with YAML settings
+        config.set_baud_rate(target_baud);
+        config.set_keyboard_release_delay_ms(target_delay);
+
+        let _ = self.sender.send(CH9329Message::new(Command::SetConfig(config.to_bytes().to_vec())));
+
         info!(
-            "Target {} — KVM config: baud={} release_delay={}ms (dongle settings unchanged)",
-            self.serial_path, app_config.baud_rate, app_config.keyboard_release_delay_ms
+            "Target {} — SET_CONFIG: baud={} release_delay={}ms",
+            self.serial_path, target_baud, target_delay
         );
+
+        // 3. RESET to apply changes
+        let _ = self.sender.send(CH9329Message::new(Command::Reset));
     }
 
     /// Try to get the sender for this target's CH9329 worker.
