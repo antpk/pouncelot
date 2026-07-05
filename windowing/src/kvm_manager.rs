@@ -97,7 +97,7 @@ impl TargetKvmState {
     /// Sync device configuration: apply app settings to the CH9329 dongle.
     ///
     /// Sends GET_CONFIG (for logging current state), then SET_CONFIG with
-    /// values from app_config, and finally RESET if baud rate is changing.
+    /// values from app_config and reasonable defaults for unchanged fields.
     /// All operations are fire-and-forget — no port restart needed for
     /// non-baud changes. Baud changes require a full worker restart after.
     pub fn sync_device_config(&mut self, app_config: &KvmConfig) {
@@ -111,13 +111,20 @@ impl TargetKvmState {
         // 1. Read current config (worker logs it internally via GET_CONFIG)
         let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
 
-        // 2. Build SET_CONFIG payload from app settings
+        // 2. Build SET_CONFIG payload with target values + sensible defaults
+        //    for fields we don't want to zero out (e.g. serial_mode).
         let mut config = CH9329Config::new();
         config.set_baud_rate(target_baud);
         config.set_keyboard_release_delay_ms(target_delay);
 
-        // Set chip mode 0x80 (serial HID host mode — default for KVM dongles)
-        config.set_chip_mode(0x80);
+        // Set known-good defaults for fields we don't override from YAML:
+        config.set_chip_mode(0x80);                  // HW composite mode (keyboard+mouse)
+        config.set_serial_mode(0x80);                // serial protocol mode
+        config.set_address(0x01);                    // UART bus address
+        config.set_packet_interval_ms(3);            // packet interval=3ms
+        config.set_keyboard_submission_interval_ms(0); // kb_submit=0ms
+        config.set_auto_enter_flag(false);           // auto_enter disabled
+        config.set_keyboard_fast_submission(false);  // kb_fast_submission disabled
 
         let _ = self.sender.send(CH9329Message::new(Command::SetConfig(config.to_bytes().to_vec())));
 

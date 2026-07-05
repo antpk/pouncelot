@@ -57,6 +57,8 @@ pub struct Worker {
     rx: Receiver<CH9329Message>,
     /// Sender for the error channel.
     error_tx: Sender<WorkerError>,
+    /// Sender for config responses back to control plane.
+    config_tx: Option<Sender<CH9329Config>>,
     /// Shared port handle (interior mutability avoids borrow conflicts).
     port: SharedPort,
     /// Whether input forwarding is currently enabled (from ToggleForward command).
@@ -84,11 +86,19 @@ impl Worker {
                 rx,
                 forwarding_enabled: false,
                 error_tx,
+                config_tx: None,
                 port: Arc::new(Mutex::new(None)),
             },
             tx,
             error_rx,
         )
+    }
+
+    /// Register a config response receiver. Returns the receiver.
+    pub fn register_config_rx(&mut self) -> Receiver<CH9329Config> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        self.config_tx = Some(tx);
+        rx
     }
 
     /// Clone the error sender so the caller can create their own receiver.
@@ -587,6 +597,8 @@ impl Worker {
             Some(response) => {
                 if let Some(config) = protocol::parse_config_response(response) {
                     info!("Worker[{}] GET_CONFIG: {}", self.serial_path, config.describe());
+                    // Send config back to control plane if a receiver is registered
+                    let _ = self.config_tx.as_ref().map(|tx| tx.send(config));
                 } else {
                     debug!("Worker[{}] GET_CONFIG: raw response ({:?})", self.serial_path, buf);
                 }

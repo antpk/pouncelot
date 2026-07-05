@@ -950,9 +950,19 @@ impl CH9329Config {
         self.data[1]
     }
 
+    /// Set the serial communication mode.
+    pub fn set_serial_mode(&mut self, mode: u8) {
+        self.data[1] = mode;
+    }
+
     /// Device address on the UART bus.
     pub fn address(&self) -> u8 {
         self.data[2]
+    }
+
+    /// Set the device address on the UART bus.
+    pub fn set_address(&mut self, addr: u8) {
+        self.data[2] = addr;
     }
 
     /// Configured baud rate (must be one of VALID_BAUDRATES).
@@ -976,6 +986,12 @@ impl CH9329Config {
         u16::from_be_bytes([self.data[9], self.data[10]])
     }
 
+    /// Set the packet interval in milliseconds.
+    pub fn set_packet_interval_ms(&mut self, ms: u16) {
+        let bytes = ms.to_be_bytes();
+        self.data[9..11].copy_from_slice(&bytes);
+    }
+
     /// USB VID of the CH9329 composite device.
     pub fn vid(&self) -> u16 {
         u16::from_be_bytes([self.data[11], self.data[12]])
@@ -989,6 +1005,12 @@ impl CH9329Config {
     /// Keyboard submission interval in milliseconds.
     pub fn keyboard_submission_interval_ms(&self) -> u16 {
         u16::from_be_bytes([self.data[15], self.data[16]])
+    }
+
+    /// Set the keyboard submission interval in milliseconds.
+    pub fn set_keyboard_submission_interval_ms(&mut self, ms: u16) {
+        let bytes = ms.to_be_bytes();
+        self.data[15..17].copy_from_slice(&bytes);
     }
 
     /// Keyboard release delay in milliseconds.
@@ -1011,6 +1033,11 @@ impl CH9329Config {
         self.data[19] != 0
     }
 
+    /// Set auto-enter mode flag.
+    pub fn set_auto_enter_flag(&mut self, enabled: bool) {
+        self.data[19] = if enabled { 0x01 } else { 0x00 };
+    }
+
     /// Custom descriptor enable bitmask (byte 36).
     pub fn custom_descriptor_enable(&self) -> u8 {
         self.data[36]
@@ -1019,6 +1046,11 @@ impl CH9329Config {
     /// Whether keyboard fast submission is enabled.
     pub fn keyboard_fast_submission(&self) -> bool {
         self.data[37] != 0
+    }
+
+    /// Set keyboard fast submission flag.
+    pub fn set_keyboard_fast_submission(&mut self, enabled: bool) {
+        self.data[37] = if enabled { 0x01 } else { 0x00 };
     }
 
     /// Validate that critical fields are within expected ranges.
