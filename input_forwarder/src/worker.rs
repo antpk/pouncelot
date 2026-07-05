@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 use log::{debug, info, warn};
 use serialport::SerialPort;
 
-use crate::commands::{CH9329Message, Command, CommandResult};
+use crate::commands::{CH9329Message, Command, CommandResult, MAX_KEYS_PER_REPORT};
 use crate::protocol::{self, AckResult, Frame};
 
 /// Errors that the worker thread can report back to the control plane.
@@ -161,8 +161,14 @@ impl Worker {
             Command::SendKeys { key_code, modifier } => {
                 self.send_keyboard_frame(protocol::CMD_SEND_KB_GENERAL_DATA, *modifier, *key_code)
             }
+            Command::SendKeysMulti { modifier, keys } => {
+                self.send_kb_report_frame(protocol::CMD_SEND_KB_GENERAL_DATA, *modifier, keys)
+            }
             Command::ReleaseKeys => {
                 self.send_release_keys_frame()
+            }
+            Command::ReleaseAll => {
+                self.send_release_all_frame()
             }
             Command::SendMouse { buttons, dx, dy, wheel } => {
                 self.send_mouse_frame(*buttons, *dx, *dy, *wheel)
@@ -232,6 +238,58 @@ impl Worker {
                 CommandResult::WriteError(format!("ACK failed: {}", e))
             }
         }
+    }
+
+    /// Send an 8-byte full keyboard report frame (modifier + reserved + 6 keys).
+    ///
+    /// Used for multi-key scenarios where the CH9329 accepts extended keyboard
+    /// state. The full 8-byte USB HID Boot Keyboard report is sent in one frame.
+    fn send_kb_report_frame(&self, cmd: u8, modifier: u8, keys: &[u8; MAX_KEYS_PER_REPORT]) -> CommandResult {
+        let mut data = [0u8; protocol::InputReport::LEN];
+        data[0] = modifier;
+        data[1] = 0x00; // reserved
+        for (i, &k) in keys.iter().enumerate() {
+            data[2 + i] = k;
+        }
+        let frame = Frame::new(protocol::ADDR_HOST, cmd, &data);
+        let bytes = frame.to_bytes();
+        {
+            let mut port_guard = self.port.borrow_mut();
+            let port = port_guard.as_mut().unwrap();
+            if port.write_all(&bytes).is_err() {
+                return CommandResult::WriteError(
+                    "Failed to send multi-key keyboard report".to_string(),
+                );
+            }
+        }
+        match self.await_ack() {
+            Ok(()) => CommandResult::Ok,
+            Err(e) => {
+                warn!("Multi-key keyboard ACK failure: {}", e);
+                CommandResult::WriteError(format!("ACK failed: {}", e))
+            }
+        }
+    }
+
+    /// Send a release-all-keys frame (zeroed modifier and keys).
+    fn send_release_all_frame(&self) -> CommandResult {
+        let data = [0u8; 8]; // modifier=0, reserved=0, all 6 keys=0
+        let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
+        let bytes = frame.to_bytes();
+        {
+            let mut port_guard = self.port.borrow_mut();
+            let port = port_guard.as_mut().unwrap();
+            if port.write_all(&bytes).is_err() {
+                return CommandResult::WriteError(
+                    "Failed to send release-all command".to_string(),
+                );
+            }
+        }
+        // Best-effort ACK for release operations
+        self.await_ack().unwrap_or_else(|e| {
+            warn!("Release-all ACK failed (best-effort): {}", e);
+        });
+        CommandResult::Ok
     }
 
     /// Send a release-all-keys frame.

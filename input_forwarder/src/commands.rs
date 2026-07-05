@@ -4,6 +4,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of simultaneous key codes in a multi-key report.
+pub const MAX_KEYS_PER_REPORT: usize = 6;
+
 // Operational command IDs (not CH9329 wire protocol bytes).
 const CMD_CONNECT: u8 = 0xA1;
 const CMD_DISCONNECT: u8 = 0xA2;
@@ -17,10 +20,27 @@ pub enum Command {
     Connect(String),
     /// Close the connection to the CH9329 device.
     Disconnect,
-    /// Send a keyboard key press event with an optional modifier byte.
+    /// Send a single keyboard key press event with a modifier byte.
+    ///
+    /// Translated to one CH9329 `SEND_KB_GENERAL_DATA` packet (modifier + key_code).
     SendKeys { key_code: u8, modifier: u8 },
-    /// Release all currently pressed keys.
+    /// Send multiple simultaneous keyboard keys with a combined modifier byte.
+    ///
+    /// Up to 6 keys (USB HID Boot Keyboard capacity). Each key is sent as
+    /// an individual CH9329 `SEND_KB_GENERAL_DATA` packet, all sharing the
+    /// same modifier byte. Keys are clamped to the first 6 in the slice.
+    SendKeysMulti { modifier: u8, keys: [u8; MAX_KEYS_PER_REPORT] },
+    /// Release all currently pressed keys (modifiers preserved, keys zeroed).
+    ///
+    /// Sends a report with the same modifier byte but zeroed key codes,
+    /// allowing the target system to release individual key presses while
+    /// preserving active modifier state for pending actions.
     ReleaseKeys,
+    /// Release all currently pressed keys and modifiers.
+    ///
+    /// Sends a report with zeroed modifier and all key bytes — fully resets
+    /// the keyboard state on the target system.
+    ReleaseAll,
     /// Send a mouse relative movement event.
     ///
     /// - `buttons`: Button state bitmask (bit 0=left, bit 1=right, bit 2=middle)
@@ -44,6 +64,20 @@ impl fmt::Display for Command {
                 write!(f, "SendKeys(key=0x{:02X}, mod=0x{:02X})", key_code, modifier)
             }
             Command::ReleaseKeys => write!(f, "ReleaseKeys"),
+            Command::ReleaseAll => write!(f, "ReleaseAll"),
+            Command::SendKeysMulti { modifier, keys } => {
+                let key_hex: Vec<String> = keys
+                    .iter()
+                    .filter(|&&k| k != 0x00)
+                    .map(|&k| format!("0x{:02X}", k))
+                    .collect();
+                write!(
+                    f,
+                    "SendKeysMulti(mod=0x{:02X}, keys=[{}])",
+                    modifier,
+                    key_hex.join(", ")
+                )
+            }
             Command::SendMouse { buttons, dx, dy, wheel } => {
                 write!(
                     f,

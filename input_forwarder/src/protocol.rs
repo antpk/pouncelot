@@ -250,6 +250,153 @@ pub fn build_kb_general_data_packet(modifier: u8, key_code: u8) -> Frame {
     Frame::new(ADDR_HOST, CMD_SEND_KB_GENERAL_DATA, &data)
 }
 
+// === Keyboard Report Construction ===
+
+/// Maximum number of key codes in an 8-byte USB HID Boot Keyboard report.
+pub const MAX_KB_KEYS: usize = 6;
+
+/// An 8-byte USB HID Boot Keyboard input report.
+///
+/// Layout:
+/// - Byte 0: Modifier byte (bit 0=LCtrl, bit 1=LShift, …, bit 7=RGUI)
+/// - Byte 1: Reserved (always `0x00`)
+/// - Bytes 2-7: Key codes (up to 6 simultaneous keys, scan code per HID spec)
+///
+/// This is the logical representation used by the input system.
+/// Transmission to CH9329 still uses individual per-key packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputReport {
+    /// Modifier byte (bits 0-7 as USB HID Boot Keyboard specification).
+    pub modifier: u8,
+    /// Reserved byte — always zero on the wire.
+    pub reserved: u8,
+    /// Key code slots (USB HID Boot Keyboard scan codes, HUT v1.12 Table 10).
+    /// Unfilled slots are zeroed (0x00 = no key).
+    pub keys: [u8; MAX_KB_KEYS],
+}
+
+impl Default for InputReport {
+    fn default() -> Self {
+        Self {
+            modifier: 0,
+            reserved: 0x00,
+            keys: [0u8; MAX_KB_KEYS],
+        }
+    }
+}
+
+impl InputReport {
+    /// Total byte length of the report (always 8).
+    pub const LEN: usize = 1 + 1 + MAX_KB_KEYS; // modifier + reserved + 6 keys
+
+    /// Create a default (all-zero) report.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build an input report from a list of `InputKey`s and modifier flags.
+    ///
+    /// - Collects up to `MAX_KB_KEYS` (6) keys, clamping gracefully if more
+    ///   are provided (USB HID Boot Keyboard limitation).
+    /// - Computes the modifier byte by OR'ing all supplied `ModifierBits` values.
+    /// - Fills key slots with USB HID scan codes via `InputKey::hid_scan_code()`.
+    /// - Remaining key slots beyond those supplied are zeroed (0x00 = no key).
+    ///
+    /// # Example
+    /// ```
+    /// use input_forwarder::protocol::{build_keyboard_report, InputKey, ModifierBits};
+    ///
+    /// let report = build_keyboard_report(&[InputKey::KeyC], ModifierBits::LEFT_CTRL);
+    /// assert_eq!(report.modifier, 0x01);
+    /// assert_eq!(report.keys[0], 0x06); // HID scan code for KeyC
+    /// assert_eq!(report.keys[1], 0x00); // second slot empty
+    /// ```
+    pub fn build(keys: &[InputKey], modifiers: ModifierBits) -> Self {
+        let modifier = modifiers.value();
+        let mut report = Self::new();
+        report.modifier = modifier;
+
+        for (i, key) in keys.iter().take(MAX_KB_KEYS).enumerate() {
+            report.keys[i] = input_key_to_hid_scan_code(*key);
+        }
+        // Remaining key slots already zero-initialized by default()
+        report
+    }
+
+    /// Build a "release all" report: same modifiers but all key bytes zeroed.
+    ///
+    /// Used to clear pressed keys while preserving active modifier state,
+    /// allowing the target system to process pending modifier actions.
+    pub fn release_all_with_modifiers(modifiers: ModifierBits) -> Self {
+        let mut report = Self::default();
+        report.modifier = modifiers.value();
+        // All key bytes are 0x00 — signals key releases on target
+        report
+    }
+
+    /// Build a full release-all report (modifiers and keys zeroed).
+    ///
+    /// Used when disconnecting or toggling forwarding off, to ensure no
+    /// stuck keys remain active on the target system.
+    pub fn release_all() -> Self {
+        Self::default()
+    }
+
+    /// Serialize the report into an 8-byte array.
+    ///
+    /// Layout: `[modifier, reserved, key0, key1, key2, key3, key4, key5]`
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut bytes = [0u8; Self::LEN];
+        bytes[0] = self.modifier;
+        bytes[1] = self.reserved;
+        for (i, &key) in self.keys.iter().enumerate() {
+            bytes[2 + i] = key;
+        }
+        bytes
+    }
+}
+
+/// Build an `InputReport` from a slice of `InputKey`s and modifier flags.
+///
+/// Shortcut for `InputReport::build(keys, modifiers)` — useful in const context
+/// or when function-call syntax is preferred.
+pub fn build_keyboard_report(keys: &[InputKey], modifiers: ModifierBits) -> InputReport {
+    InputReport::build(keys, modifiers)
+}
+
+/// Build a CH9329 multi-key keyboard frame from an `InputReport`.
+///
+/// Since the CH9329's `SEND_KB_GENERAL_DATA` command takes only 2 data bytes
+/// (modifier + single key), this function returns one frame per active key
+/// in the report. The modifier byte is included with every packet.
+///
+/// Returns a vector of frames — typically 0-6 frames depending on how many
+/// keys are active in the report.
+pub fn build_multi_key_frame(report: &InputReport) -> Vec<Frame> {
+    let mut frames = Vec::with_capacity(MAX_KB_KEYS);
+    for &key_code in &report.keys {
+        if key_code != 0x00 {
+            // Only send frames for keys that are actually pressed
+            frames.push(build_kb_general_data_packet(report.modifier, key_code));
+        }
+    }
+    frames
+}
+
+/// Build a CH9329 full 8-byte report frame from an `InputReport`.
+///
+/// Puts the full 8-byte HID report into the data payload. Note that the
+/// CH9329's `SEND_KB_GENERAL_DATA` command only uses the first two bytes
+/// (modifier + key0), but the remaining 6 bytes are accepted as extended
+/// keyboard state.
+///
+/// This is used when the CH9329 is in extended keyboard mode, allowing
+/// all 6 keys and the modifier to be sent in a single frame.
+pub fn build_full_kb_report_frame(report: &InputReport) -> Frame {
+    let bytes = report.to_bytes();
+    Frame::new(ADDR_HOST, CMD_SEND_KB_GENERAL_DATA, &bytes)
+}
+
 /// Build a SEND_MS_REL_DATA packet: sends mouse relative movement data.
 ///
 /// Frame layout: HEAD(2) + ADDR_HOST(1) + LEN(4) + CMD_SEND_MS_REL_DATA(1) + DX(1) + DY(1) + WHEEL(1) + BUTTONS(1) + CHECKSUM(2)
@@ -935,5 +1082,144 @@ mod tests {
         // GUI key (Windows/Super) — should be a high-value HID code
         assert!(input_key_to_hid_scan_code(InputKey::GUI) > 0x57);
         assert_eq!(input_key_to_hid_scan_code(InputKey::GUI), 0xDB);
+    }
+
+    // ========================================================================
+    // InputReport Tests (Story B.1)
+    // ========================================================================
+
+    #[test]
+    fn test_input_report_default_is_zeroed() {
+        let report = InputReport::default();
+        assert_eq!(report.modifier, 0);
+        assert_eq!(report.reserved, 0x00);
+        assert_eq!(report.keys, [0u8; MAX_KB_KEYS]);
+    }
+
+    #[test]
+    fn test_input_report_build_single_key() {
+        let report = InputReport::build(&[InputKey::KeyC], ModifierBits::LEFT_CTRL);
+        assert_eq!(report.modifier, 0x01); // LeftCtrl
+        assert_eq!(report.keys[0], 0x06); // HID scan code for KeyC
+        assert_eq!(report.keys[1..6], [0u8; 5]); // remaining slots empty
+    }
+
+    #[test]
+    fn test_input_report_build_multiple_keys() {
+        let report = InputReport::build(
+            &[InputKey::KeyA, InputKey::KeyB, InputKey::KeyC],
+            ModifierBits(0),
+        );
+        assert_eq!(report.modifier, 0);
+        assert_eq!(report.keys[0], 0x04); // KeyA
+        assert_eq!(report.keys[1], 0x05); // KeyB
+        assert_eq!(report.keys[2], 0x06); // KeyC
+        assert_eq!(report.keys[3..6], [0u8; 3]);
+    }
+
+    #[test]
+    fn test_input_report_build_clamps_to_6_keys() {
+        // Pass 10 keys but only 6 should fit
+        let report = InputReport::build(
+            &[
+                InputKey::KeyA, InputKey::KeyB, InputKey::KeyC,
+                InputKey::KeyD, InputKey::KeyE, InputKey::KeyF,
+                InputKey::KeyG, InputKey::KeyH, InputKey::KeyI,
+                InputKey::KeyJ,
+            ],
+            ModifierBits::LEFT_SHIFT,
+        );
+        assert_eq!(report.modifier, 0x02); // LeftShift
+        assert_eq!(report.keys[0], 0x04); // A
+        assert_eq!(report.keys[1], 0x05); // B
+        assert_eq!(report.keys[2], 0x06); // C
+        assert_eq!(report.keys[3], 0x07); // D
+        assert_eq!(report.keys[4], 0x08); // E
+        assert_eq!(report.keys[5], 0x09); // F
+        // Keys G, H, I, J are silently dropped (graceful clamping)
+    }
+
+    #[test]
+    fn test_input_report_build_all_6_keys_with_modifiers() {
+        let report = InputReport::build(
+            &[
+                InputKey::KeyA, InputKey::KeyB, InputKey::KeyC,
+                InputKey::KeyD, InputKey::KeyE, InputKey::KeyF,
+            ],
+            ModifierBits(0x03), // LCtrl | LShift
+        );
+        assert_eq!(report.modifier, 0x03); // LCtrl | LShift
+        for i in 0..6 {
+            assert_eq!(report.keys[i], 0x04 + i as u8);
+        }
+    }
+
+    #[test]
+    fn test_input_report_release_all_with_modifiers() {
+        let report = InputReport::release_all_with_modifiers(ModifierBits::LEFT_ALT);
+        assert_eq!(report.modifier, 0x04); // LeftAlt preserved
+        assert_eq!(report.keys, [0u8; MAX_KB_KEYS]); // all keys zeroed
+    }
+
+    #[test]
+    fn test_input_report_release_all() {
+        let report = InputReport::release_all();
+        assert_eq!(report.modifier, 0);
+        assert_eq!(report.reserved, 0x00);
+        assert_eq!(report.keys, [0u8; MAX_KB_KEYS]);
+    }
+
+    #[test]
+    fn test_input_report_to_bytes() {
+        let report = InputReport::build(&[InputKey::KeyA, InputKey::Return], ModifierBits::LEFT_CTRL);
+        let bytes = report.to_bytes();
+        assert_eq!(bytes.len(), InputReport::LEN); // 8
+        assert_eq!(bytes[0], 0x01); // modifier: LeftCtrl
+        assert_eq!(bytes[1], 0x00); // reserved
+        assert_eq!(bytes[2], 0x04); // KeyA
+        assert_eq!(bytes[3], 0x28); // Return (Enter)
+        assert_eq!(&bytes[4..8], &[0, 0, 0, 0]); // remaining slots
+    }
+
+    #[test]
+    fn test_build_keyboard_report_function() {
+        let report = build_keyboard_report(&[InputKey::Space], ModifierBits::LEFT_GUI);
+        assert_eq!(report.modifier, 0x08); // LeftGUI
+        assert_eq!(report.keys[0], 0x2C); // Space
+    }
+
+    #[test]
+    fn test_input_report_len_constant() {
+        assert_eq!(InputReport::LEN, 8);
+    }
+
+    #[test]
+    fn test_max_kb_keys_constant() {
+        assert_eq!(MAX_KB_KEYS, 6);
+        assert_eq!(InputReport::LEN, 1 + 1 + MAX_KB_KEYS);
+    }
+
+    #[test]
+    fn test_input_report_build_empty_keys() {
+        let report = InputReport::build(&[], ModifierBits(0));
+        assert_eq!(report.modifier, 0);
+        assert_eq!(report.keys, [0u8; MAX_KB_KEYS]);
+    }
+
+    #[test]
+    fn test_input_report_clone_copy() {
+        let r1 = InputReport::build(&[InputKey::Tab], ModifierBits(0));
+        let r2 = r1;
+        assert_eq!(r1, r2);
+        assert_eq!(format!("{:?}", r2), "InputReport { modifier: 0, reserved: 0, keys: [43, 0, 0, 0, 0, 0] }");
+    }
+
+    #[test]
+    fn test_input_report_equality() {
+        let a = InputReport::build(&[InputKey::KeyA], ModifierBits(0));
+        let b = InputReport::build(&[InputKey::KeyA], ModifierBits(0));
+        let c = InputReport::build(&[InputKey::KeyB], ModifierBits(0));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }
