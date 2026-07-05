@@ -19,3 +19,5 @@ out.log
 render_issue/
 
 pi-session-*.html
+.bmad-loop/runs/
+.bmad-loop/cache/
