@@ -997,9 +997,21 @@ impl CH9329Config {
         u16::from_be_bytes([self.data[11], self.data[12]])
     }
 
+    /// Set the USB VID of the CH9329 composite device.
+    pub fn set_vid(&mut self, vid: u16) {
+        let bytes = vid.to_be_bytes();
+        self.data[11..13].copy_from_slice(&bytes);
+    }
+
     /// USB PID of the CH9329 composite device.
     pub fn pid(&self) -> u16 {
         u16::from_be_bytes([self.data[13], self.data[14]])
+    }
+
+    /// Set the USB PID of the CH9329 composite device.
+    pub fn set_pid(&mut self, pid: u16) {
+        let bytes = pid.to_be_bytes();
+        self.data[13..15].copy_from_slice(&bytes);
     }
 
     /// Keyboard submission interval in milliseconds.

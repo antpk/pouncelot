@@ -117,7 +117,11 @@ impl TargetKvmState {
         config.set_baud_rate(target_baud);
         config.set_keyboard_release_delay_ms(target_delay);
 
-        // Set known-good defaults for fields we don't override from YAML:
+        // Set known-good defaults for fields we don't override from YAML.
+        // VID/PID are hardcoded to CH9329 composite device values
+        // (0x1A86 = WCH/QinHeng, 0x29E1 = CH9329 KVM HID composite PID).
+        config.set_vid(0x1A86);                      // WCH vendor ID
+        config.set_pid(0x29E1);                      // CH9329 KVM PID
         config.set_chip_mode(0x80);                  // HW composite mode (keyboard+mouse)
         config.set_serial_mode(0x80);                // serial protocol mode
         config.set_address(0x01);                    // UART bus address
