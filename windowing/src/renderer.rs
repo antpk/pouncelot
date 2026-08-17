@@ -363,18 +363,27 @@ impl Renderer {
         let format = caps.formats.iter().find(|f| !f.is_srgb()).copied()
             .unwrap_or(caps.formats[0]);
 
-        // No view_formats conversion — just pass through raw pixel data.
-        let view_formats: Vec<wgpu::TextureFormat> = vec![];
+        // Select lowest-latency available present mode (Mailbox preferred on Wayland to prevent vsync lag)
+        let present_mode = if caps.present_modes.contains(&PresentMode::Mailbox) {
+            debug!("Using PresentMode::Mailbox for low-latency triple buffering without vsync blocking");
+            PresentMode::Mailbox
+        } else if caps.present_modes.contains(&PresentMode::Immediate) {
+            debug!("Using PresentMode::Immediate for minimal latency");
+            PresentMode::Immediate
+        } else {
+            debug!("Falling back to PresentMode::Fifo");
+            PresentMode::Fifo
+        };
 
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
             width,
             height,
-            present_mode: PresentMode::Fifo,
+            present_mode,
             alpha_mode: CompositeAlphaMode::Auto,
-            view_formats,
-            desired_maximum_frame_latency: 2,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 

@@ -1180,14 +1180,15 @@ mod tests {
     #[test]
     fn test_compute_checksum_deterministic() {
         // Build a known frame: HEAD(2) + ADDR_HOST(1) + LEN(1) + CMD_SEND_KB_GENERAL_DATA(1) + MODIFIER(1) + KEYCODE(1)
-        // Checksum covers bytes from index 2: ADDR + LEN + CMD + DATA bytes
+        // Checksum covers all bytes before it: HEAD + ADDR + CMD + LEN + DATA bytes (mod 256)
         let frame = build_kb_general_data_packet(0x00, 0x1A);
-        let expected_checksum: u16 =
-            (ADDR_HOST as u16)
-                + (2u16)       // data_len
-                + (CMD_SEND_KB_GENERAL_DATA as u16)
-                + (0x00u16)    // modifier
-                + (0x1Au16);   // key_code
+        let expected_checksum: u8 = 0x57u8
+            .wrapping_add(0xAB)
+            .wrapping_add(ADDR_HOST)
+            .wrapping_add(2) // data_len
+            .wrapping_add(CMD_SEND_KB_GENERAL_DATA)
+            .wrapping_add(0x00) // modifier
+            .wrapping_add(0x1A); // key_code
         assert_eq!(
             frame.checksum,
             expected_checksum,
@@ -1199,15 +1200,15 @@ mod tests {
 
     #[test]
     fn test_compute_checksum_matches_buf_compute() {
-        // Verify Frame.checksum matches the legacy compute_checksum(buf) result.
+        // Verify Frame.checksum matches the sum of serialized bytes.
         let frame = build_kb_general_data_packet(0x02, 0x01);
         let bytes = frame.to_bytes();
-        // The legacy function sums bytes from index 2 to len-2 (before checksum)
-        let buf_checksum: u16 = (2..bytes.len() - 2).fold(0u16, |s, i| s.wrapping_add(bytes[i] as u16));
+        // The checksum covers all bytes before the checksum field (last byte)
+        let buf_checksum: u8 = (0..bytes.len() - 1).fold(0u8, |s, i| s.wrapping_add(bytes[i]));
         assert_eq!(
             frame.checksum,
             buf_checksum,
-            "Frame checksum must match legacy compute_checksum on serialized bytes"
+            "Frame checksum must match compute_checksum on serialized bytes"
         );
     }
 
@@ -1252,17 +1253,17 @@ mod tests {
         assert_eq!(bytes[IDX_CMD], CMD_SEND_KB_GENERAL_DATA);
         assert_eq!(bytes[IDX_DATA], 0x01); // modifier
         assert_eq!(bytes[IDX_DATA + 1], 0x2A); // key_code
-        // Verify checksum is stored correctly in big-endian
-        let stored_checksum = (bytes[bytes.len() - 2] as u16) << 8 | bytes[bytes.len() - 1] as u16;
+        // Verify checksum is stored correctly as the last byte
+        let stored_checksum = bytes[bytes.len() - 1];
         assert_eq!(stored_checksum, frame.checksum);
     }
 
     #[test]
     fn test_ack_parse_success() {
-        // Build a success response: HEAD + ADDR_DEVICE + LEN(0) + (CMD | 0x80)
+        // Build a success response: HEAD + ADDR_DEVICE + (CMD | 0x80) + LEN(0)
         let cmd_byte = CMD_SEND_KB_GENERAL_DATA | 0x80;
         let response = [
-            HEAD_HIGH, HEAD_LOW, ADDR_DEVICE, 0, cmd_byte,
+            HEAD_HIGH, HEAD_LOW, ADDR_DEVICE, cmd_byte, 0,
         ];
         let result = parse_ack(&response);
         assert!(result.is_some());
@@ -1274,10 +1275,10 @@ mod tests {
 
     #[test]
     fn test_ack_parse_error() {
-        // Build an error response: HEAD + ADDR_DEVICE + LEN(0) + (CMD | 0xC0)
+        // Build an error response: HEAD + ADDR_DEVICE + (CMD | 0xC0) + LEN(0)
         let cmd_byte = CMD_SEND_MS_REL_DATA | 0xC0;
         let response = [
-            HEAD_HIGH, HEAD_LOW, ADDR_DEVICE, 0, cmd_byte,
+            HEAD_HIGH, HEAD_LOW, ADDR_DEVICE, cmd_byte, 0,
         ];
         let result = parse_ack(&response);
         assert!(result.is_some());
@@ -1293,7 +1294,7 @@ mod tests {
         // echoes back a raw command byte without success/error prefix.
         let cmd_byte = 0x05; // CMD_SEND_MS_REL_DATA without any ACK bit set
         let response = [
-            HEAD_HIGH, HEAD_LOW, ADDR_DEVICE, 0, cmd_byte,
+            HEAD_HIGH, HEAD_LOW, ADDR_DEVICE, cmd_byte, 0,
         ];
         let result = parse_ack(&response);
         assert!(result.is_some());
@@ -1314,16 +1315,24 @@ mod tests {
     fn test_frame_checksum_various_lengths() {
         // Test with zero-length data
         let frame0 = Frame::new(ADDR_HOST, 0x10, &[]);
-        let expected0: u16 = (ADDR_HOST as u16) + 0 + (0x10u16);
+        let expected0: u8 = 0x57u8
+            .wrapping_add(0xAB)
+            .wrapping_add(ADDR_HOST)
+            .wrapping_add(0)
+            .wrapping_add(0x10);
         assert_eq!(frame0.checksum, expected0);
         assert_eq!(frame0.len(), FRAME_HEADER_SIZE + CHECKSUM_SIZE);
 
         // Test with max-length data
         let data = [0xFFu8; MAX_DATA_LEN];
         let frame_max = Frame::new(ADDR_HOST, 0x20, &data);
-        let mut expected_max: u16 = (ADDR_HOST as u16) + (MAX_DATA_LEN as u16) + (0x20u16);
+        let mut expected_max: u8 = 0x57u8
+            .wrapping_add(0xAB)
+            .wrapping_add(ADDR_HOST)
+            .wrapping_add(MAX_DATA_LEN as u8)
+            .wrapping_add(0x20);
         for _ in 0..MAX_DATA_LEN {
-            expected_max += 0xFFu16;
+            expected_max = expected_max.wrapping_add(0xFF);
         }
         assert_eq!(frame_max.checksum, expected_max);
     }

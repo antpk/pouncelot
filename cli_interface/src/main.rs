@@ -313,7 +313,7 @@ fn spawn_capture_thread(
     frame_tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
     app_config: device_manager::AppConfig,
     shutdown: Arc<AtomicBool>,
-    _drop_counter: Arc<AtomicU64>,
+    drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     feed_switch_rx: crossbeam::channel::Receiver<usize>,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
@@ -419,15 +419,15 @@ fn spawn_capture_thread(
                     let y_len = y_plane.len();
                     let uv_len = uv_plane.len();
 
-                    // Phase B: Channel send (blocking — provides backpressure)
+                    // Phase B: Channel send (non-blocking — latest-frame policy)
                     let t_phase_b = std::time::Instant::now();
 
                     // Send through the bounded channel (capacity 1).
                     // If the channel is full (renderer hasn't consumed the previous
-                    // frame yet), block until it's ready. This provides natural
-                    // backpressure — capture waits for render, preventing memory
-                    // buildup and ensuring we always present the latest frame.
-                    match frame_tx.send(windowing::IncomingFrame {
+                    // frame yet), we drop the frame without blocking. This keeps the
+                    // capture loop running continuously, preventing V4L2 kernel
+                    // ring-buffer buildup and guaranteeing zero latency lag.
+                    match frame_tx.try_send(windowing::IncomingFrame {
                         width,
                         height,
                         y_plane,
@@ -437,7 +437,6 @@ fn spawn_capture_thread(
                             send_count += 1;
 
                             let phase_b_elapsed = t_phase_b.elapsed();
-                            let has_backpressure = phase_b_elapsed.as_secs_f64() * 1000.0 > 1.0;
 
                             // Wake the event loop to process this frame immediately.
                             if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
@@ -459,22 +458,23 @@ fn spawn_capture_thread(
                                 );
                             }
 
-                            // Log backpressure events (send took > 1ms — consumer is slow)
-                            if has_backpressure {
-                                debug!(
-                                    "CaptureBackpressure: frame #{} send blocked {:.2}ms",
-                                    capture_count,
-                                    phase_b_elapsed.as_secs_f64() * 1000.0
-                                );
-                            }
-
                             if send_count % 60 == 0 {
-                                debug!("Capture: {} frames sent (backpressure: blocking send)", send_count);
+                                debug!("Capture: {} frames sent (latest-frame non-blocking mode)", send_count);
                             }
                         }
-                        Err(e) => {
+                        Err(crossbeam::channel::TrySendError::Full(_)) => {
+                            drop_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let dropped = drop_counter.load(std::sync::atomic::Ordering::Relaxed);
+                            if dropped % 60 == 1 {
+                                debug!(
+                                    "CaptureDrop: frame #{} dropped (channel full, total dropped={})",
+                                    capture_count, dropped
+                                );
+                            }
+                        }
+                        Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
                             // Channel disconnected — renderer has shut down
-                            error!("Frame channel closed: {}", e);
+                            error!("Frame channel closed");
                             break;
                         }
                     }

@@ -798,7 +798,7 @@ mod tests {
         let cmd = protocol::CMD_SEND_KB_GENERAL_DATA | 0x80;
         let response = [
             protocol::HEAD_HIGH, protocol::HEAD_LOW,
-            protocol::ADDR_DEVICE, 0, cmd,
+            protocol::ADDR_DEVICE, cmd, 0,
         ];
         assert!(matches!(protocol::parse_ack(&response), Some(AckResult::Success { .. })));
     }
@@ -808,7 +808,7 @@ mod tests {
         let cmd = protocol::CMD_SEND_MS_REL_DATA | 0xC0;
         let response = [
             protocol::HEAD_HIGH, protocol::HEAD_LOW,
-            protocol::ADDR_DEVICE, 0, cmd,
+            protocol::ADDR_DEVICE, cmd, 0,
         ];
         assert!(matches!(protocol::parse_ack(&response), Some(AckResult::Error { .. })));
     }

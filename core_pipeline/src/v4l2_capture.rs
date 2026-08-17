@@ -1578,9 +1578,9 @@ impl V4l2CaptureProvider {
                 )
             };
 
-        // Request buffers
+        // Request buffers (minimal 2 buffers for ping-pong double buffering with lowest latency)
         let mut req: v4l2_requestbuffers = unsafe { std::mem::zeroed() };
-        req.count = 4;
+        req.count = 2;
         req.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
 
@@ -1591,7 +1591,7 @@ impl V4l2CaptureProvider {
             return Err(format!("Failed to request buffers: {}", err));
         }
 
-        eprintln!("V4L2 init: requested {} buffers (got {})", 4, req.count);
+        eprintln!("V4L2 init: requested {} buffers (got {})", 2, req.count);
 
         // Map buffers
         let mut buffers = Vec::with_capacity(req.count as usize);
@@ -1707,19 +1707,41 @@ impl V4l2CaptureProvider {
         self.format_kind
     }
 
-    /// Wait for and dequeue a buffer.
+    /// Wait for and dequeue a buffer. Drains any accumulated stale buffers to return the newest.
     fn dqbuf(&self) -> Result<usize, String> {
         let mut buf: v4l2_buffer = unsafe { std::mem::zeroed() };
         buf.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
 
+        let mut current_idx: Option<usize> = None;
+
         loop {
             let ret = unsafe { v4l2_ioctl(self.fd, VIDIOC_DQBUF, &mut buf as *mut _ as *mut libc::c_void) };
             if ret == 0 {
-                return Ok(buf.index as usize);
+                // If we already dequeued a buffer in this cycle, requeue the older one immediately
+                if let Some(old_idx) = current_idx {
+                    let _ = self.qbuf(old_idx);
+                }
+                current_idx = Some(buf.index as usize);
+
+                // Drain to latest: check if another completed buffer is immediately available without blocking
+                let mut pollfd = libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let poll_res = unsafe { libc::poll(&mut pollfd, 1, 0) };
+                if poll_res > 0 && (pollfd.revents & libc::POLLIN) != 0 {
+                    // Another buffer is ready — dequeue the fresher one and drop the older one
+                    continue;
+                }
+                return Ok(current_idx.unwrap());
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::WouldBlock {
+                if let Some(idx) = current_idx {
+                    return Ok(idx);
+                }
                 // No buffer available — poll the V4L2 fd (not stdin!) for readability
                 let mut pollfd = libc::pollfd {
                     fd: self.fd,
@@ -1743,6 +1765,9 @@ impl V4l2CaptureProvider {
                     ));
                 }
             } else {
+                if let Some(idx) = current_idx {
+                    return Ok(idx);
+                }
                 return Err(format!("Failed to dequeue buffer: {} (errno={})", err, err.raw_os_error().unwrap_or(-1)));
             }
         }

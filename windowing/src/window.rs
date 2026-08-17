@@ -1053,16 +1053,27 @@ impl WindowAppHandler {
             .copied()
             .unwrap_or(caps.formats[0]);
 
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            debug!("Using PresentMode::Mailbox for low-latency triple buffering without vsync blocking");
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            debug!("Using PresentMode::Immediate for minimal latency");
+            wgpu::PresentMode::Immediate
+        } else {
+            debug!("Falling back to PresentMode::Fifo");
+            wgpu::PresentMode::Fifo
+        };
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
 
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -1368,15 +1379,16 @@ impl WindowAppHandler {
                     }
                 }
 
-                // Instrument: time handle_frame phase
+                // Instrument: time handle_frame phase (process newest frame only)
                 let t_handle_start = std::time::Instant::now();
-                for frame in &collected {
-                    self.wm.handle_frame(frame.clone());
+                let collected_count = collected.len();
+                if let Some(latest_frame) = collected.pop() {
+                    self.wm.handle_frame(latest_frame);
                 }
                 let handle_elapsed = t_handle_start.elapsed();
 
                 // Mark dirty only if we actually received frames
-                self.frame_dirty = !collected.is_empty();
+                self.frame_dirty = collected_count > 0;
 
                 // Render immediately - don't wait for next about_to_wait
                 self.render();
@@ -1623,15 +1635,16 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     }
                 }
 
-                // Instrument: time handle_frame phase
+                // Instrument: time handle_frame phase (process newest frame only)
                 let t_handle_start = std::time::Instant::now();
-                for frame in &collected {
-                    self.wm.handle_frame(frame.clone());
+                let collected_count = collected.len();
+                if let Some(latest_frame) = collected.pop() {
+                    self.wm.handle_frame(latest_frame);
                 }
                 let handle_elapsed = t_handle_start.elapsed();
 
                 // Mark dirty only if we actually received frames
-                self.frame_dirty = !collected.is_empty();
+                self.frame_dirty = collected_count > 0;
                 self.render();
 
                 let redraw_elapsed = redraw_start.elapsed();
