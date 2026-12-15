@@ -1,7 +1,7 @@
 ---
 type: migration
 title: BMad Method v6 → v7 artifact migration
-status: draft
+status: done
 created: 2026-12-15
 ---
 
@@ -143,6 +143,26 @@ Found by searching the project (outside `_bmad-output/` and `_bmad/`) for `plann
 - `_bmad/custom/config.user.toml`: `[core] active_initiative = "initiative-kvm-extension"`.
 - No `output_folder` change and no module key changes (TEA's folder doesn't exist).
 
+## Deviations from the plan
+
+- Story 12.4 (frame dedup prevention) → `dropped`, not done: the epic 12 retrospective records it as abandoned. `project-closure.md` counts it as closed, so this is the closest status.
+- Evidence files sit in an `evidence/` folder inside each epic, and the capture-dedup review prompts are in `backlog/evidence-capture-dedup/`.
+- `implementation-artifacts/specs/warning-cleanup.md` had unclosed frontmatter; it was parsed up to its first heading and kept verbatim under "v6 record frontmatter" in its plan.
+- Leaf names in `backlog/`: `bug-capture-dedup-debug-fix`, `bug-frame-conversion-perf-fix`, `story-warning-cleanup`.
+
 ## Checklist results
 
-_Filled in at step 15._
+1. **Every v6 file accounted for: pass.** All 136 backup files are under an initiative, `backlog/` or `archive/`, or are among the three left in place (`index.md`, `project-history.md`, `project-context.md`).
+2. **Moved document folders keep their v6 names and have a main file named after the folder or a router: pass.** `initiative-*/`, `backlog/` and `archive/` all exist and none is empty.
+3. **Older document versions: pass.** The older Capture PRDs are in `archive/` under their own names, by the user's choice.
+4. **`tickets.py status` exits 0 for both initiatives: pass.** Capture Utility has 57 stories (56 done, 1 dropped), matching 56 v6 story files plus 1.1 with no record. KVM has 16 stories (5 done, 11 planned), matching the 16 story keys in `sprint-status.yaml`.
+5. **Each story is one entry and each set of build records is one plan: pass.** There are 62 plans in the initiatives and 3 in backlog. The B.0 and B.1 earlier records are merged under Prior builds and archived. No epic story files were written.
+6. **Plans have a build type and a mapped status, and no baseline was invented: pass.** All plans are missing baselines (disclosed). There are no epic retrospective verdicts beyond the source text.
+7. **Coverage: pass, with a note.** Every epic `covers` id is an initiative R line and every entry `covers` id is an epic R line. Every initiative R is assigned to at least one epic. v6 had no FR coverage map, so the assignments are the migration's (noted in each epic).
+8. **No `spec-<slug>/` pre-release folders: pass.** There were none.
+9. **Live paths: pass.** 15 files were rewritten. Dead links that were already dead in v6 are listed apart in the report. The 5.2 plan's links were repaired to their intended live targets. References to the dissolved `planning-artifacts/design/` folder in the KVM PRD and brief were repointed.
+10. **Active initiative: pass.** `_bmad/custom/config.user.toml` sets `[core] active_initiative = "initiative-kvm-extension"`, and `output_folder` still resolves to `_bmad-output`.
+11. **Module config keys: pass.** No module key pointed inside the planning folder (TEA's `test-artifacts/` never existed).
+12. **Git: pass.** The store stays in the project repo, and no file is tracked by two repositories.
+13. **Backup: pass.** `.v6-v7-migration-backup-20261215-1842/` holds all 136 files and no commit includes it.
+14. **Plan record: pass.** The plan records every answer, decision, the backup path and these results.
