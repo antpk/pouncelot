@@ -1,3 +1,9 @@
+---
+type: brief
+title: "Product Brief: Ultra-Wide Low-Latency Capture Utility (Linux)"
+created: 2026-04-11
+---
+
 # Product Brief: Ultra-Wide Low-Latency Capture Utility (Linux)
 
 ## 1. Overview

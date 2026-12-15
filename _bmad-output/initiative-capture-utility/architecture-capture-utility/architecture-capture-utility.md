@@ -5,6 +5,9 @@ workflowType: 'architecture'
 project_name: 'test2'
 user_name: 'Ant'
 date: '2026-04-11'
+type: architecture
+title: "Architecture Decision Document"
+created: 2026-04-11
 ---
 
 # Architecture Decision Document

@@ -7,6 +7,7 @@ based-on:
   - prd-kvm-extension-2026-07-04
   - kvm-extension-architecture
   - kvm-extension-epics-and-stories
+type: readiness
 ---
 
 # Implementation Readiness Check — KVM Extension (Phase 2)

@@ -1,3 +1,9 @@
+---
+type: design
+title: "Interaction Design & Prototyping Roadmap: Project X"
+created: 2026-04-11
+---
+
 # Interaction Design & Prototyping Roadmap: Project X
 
 ## 1. Interaction Design Standards (Kinetic Easing)

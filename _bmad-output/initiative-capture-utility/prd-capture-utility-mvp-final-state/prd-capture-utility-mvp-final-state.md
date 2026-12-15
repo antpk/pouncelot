@@ -1,3 +1,9 @@
+---
+type: prd
+title: "PRD Final State — Project X (Obsidian Velocity)"
+created: 2026-07-04
+---
+
 # PRD Final State — Project X (Obsidian Velocity)
 
 **Document Purpose:** This document supersedes the original PRD (`planning-artifacts/prd.md`, dated 2026-04-10). It documents the final state of what was planned versus what was built across all 12 epics. Use this as the authoritative baseline before starting any Phase 2 planning.

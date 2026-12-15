@@ -1,3 +1,9 @@
+---
+type: architecture
+title: "Architecture Spine: KVM Extension (Phase 2)"
+created: 2026-07-05
+---
+
 # Architecture Spine: KVM Extension (Phase 2)
 
 **Project:** Project X — CH9329 serial HID bridge for keyboard/mouse forwarding  

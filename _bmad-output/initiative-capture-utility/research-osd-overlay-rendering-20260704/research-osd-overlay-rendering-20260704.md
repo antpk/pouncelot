@@ -10,6 +10,9 @@ user_name: 'Ant'
 date: '2026-07-04'
 web_research_enabled: true
 source_verification: true
+type: research
+title: "Research Report: OSD Overlay Rendering — Alternatives to egui for wgpu Video Pipeline"
+created: 2026-07-04
 ---
 
 # Research Report: OSD Overlay Rendering — Alternatives to egui for wgpu Video Pipeline

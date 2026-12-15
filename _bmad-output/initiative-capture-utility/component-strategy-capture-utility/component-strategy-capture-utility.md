@@ -1,3 +1,9 @@
+---
+type: design
+title: "Component Strategy: Project X (Obsidian Velocity)"
+created: 2026-04-11
+---
+
 # Component Strategy: Project X (Obsidian Velocity)
 
 ## Design Philosophy

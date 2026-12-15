@@ -6,6 +6,7 @@ updated: 2026-07-04
 version: 1.0
 author: Ant (Product), Winston (Architecture)
 based-on: Project X Product Brief (_bmad-output/planning-artifacts/briefs/brief-test2-2026-07-04/brief.md)
+type: prd
 ---
 
 # PRD: Project X KVM Extension (Phase 2)

@@ -1,3 +1,9 @@
+---
+type: research
+title: "Research: CH9329 KVM Integration for Project X"
+created: 2026-07-04
+---
+
 # Research: CH9329 KVM Integration for Project X
 
 **Date:** 2026-07-04  

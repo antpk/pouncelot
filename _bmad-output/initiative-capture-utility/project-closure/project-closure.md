@@ -1,3 +1,9 @@
+---
+type: closure
+title: "Project Closure — Project X (Capture Utility)"
+created: 2026-07-04
+---
+
 # Project Closure — Project X (Capture Utility)
 
 **Project Name:** Ultra-Wide Low-Latency Capture Utility (Linux)  

@@ -1,3 +1,9 @@
+---
+type: sprint-change-proposal
+title: "Sprint Change Proposal: Replace GTK4 with winit for Windowing"
+created: 2026-05-10
+---
+
 # Sprint Change Proposal: Replace GTK4 with winit for Windowing
 
 **Date:** 2026-05-05
