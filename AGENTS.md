@@ -1,56 +1,45 @@
-# BMad Agent Instructions
+<!-- bmad:context -->
+<!-- Verified 2026-12-15 against 7d12def. Managed by bmad-project-context; edits inside this block are replaced on refresh. Keep anything you want preserved outside the markers. -->
 
-## Core Knowledge
-- **Project Type**: BMad (BMad Method) agentic framework/workflow system.
-- **Primary Modules**: 
-  - `core`: Utility skills (Brainstorming, Distillator, Help, Index Docs, Party Mode).
-  - `bmm`: Workflow-driven skills organized into phases (1-analysis, 2-planning, 3-solutioning, 4-implementation).
-- **Output Location**: Default is `{project-root}/_bmad-output`. Always check this directory for artifacts (PRDs, Architecture, Stories, etc.).
+## project-x-capture
 
-## Project X Context
-**Project**: Rust-based media capture pipeline (V4L2 cameras → FFmpeg decode → wgpu GPU render → egui overlay).
-- **Workspace**: 5 crates (`project-x-types`, `device_manager`, `core_pipeline`, `windowing`, `cli_interface`) at project root.
-- **Runtime**: All tool interaction must go through the Makefile — never run raw `cargo`/`rustc` on host (broken sysroot). Use `make check` for fast iteration, `make test` for containerized tests.
-- **Key dependencies**: FFmpeg 8.1, wgpu 29, egui 0.34, serde, cpal (optional audio).
-- **All agents should read `project-context.md` before implementing code.**
+Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Phase 2 adds KVM keyboard/mouse forwarding through a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`.
 
-## Workflow Phases & Gates
-Follow the BMad sequence to avoid context misalignment:
-1. **Analysis**: Domain/Market/Technical Research $\rightarrow$ Product Brief $\rightarrow$ Document Project.
-2. **Planning**: Create PRD $\rightarrow$ Create UX Design $\rightarrow$ Validate PRD.
-3. **Solutioning**: Create Architecture $\rightarrow$ Create Epics & Stories $\rightarrow$ Check Implementation Readiness.
-4. **Implementation**: Sprint Planning $\rightarrow$ Story Cycle (Create $\rightarrow$ Validate $\rightarrow$ Dev $\rightarrow$ Review).
+## Policy
 
-## Key Operational Commands & Tips
-- **Help**: Use `bmad-help` to determine current phase and recommended next steps.
-- **Context Management**: 
-  - Use `bmad-generate-project-context` for brownfield projects to generate an optimized `project-context.md`.
-  - Use `bmad-index-docs` to help navigate large documentation sets.
-  - For token efficiency, use `bmad-distillator` to create LLM-optimized distillates.
-- **Verification**: Check `_bmad-output/` for artifacts. If a phase requires a "gate" (e.g., PRD validation), ensure the artifact exists before moving to Solutioning.
+- Trust `_bmad-output/` artifacts over `docs/` and `README.md` when they conflict.
+- Never replace the AppImage or edit `~/.config/project-x/` on my-desktop without asking first — that is the user's working install. An explicit request like "copy it to desktop" counts as agreement.
+- Never write CH9329 configuration (SET_PARA_CFG, config sync from YAML) or change that code path without the user's go-ahead — config writes have bricked the device several times and the cause is not pinned down.
 
-## Agent Workflow Conventions
-- **Fresh Context**: When invoking a new skill, it is highly recommended to start in a fresh context window.
-- **Artifact-Driven**: Decisions should be grounded in the artifacts found in `_bmad-output/`. If docs conflict with generated artifacts, trust the artifacts.
-- **Multi-Agent**: Use `bmad-party-mode` when multiple perspectives are needed for a complex decision.
+## Where things are
 
-## Subagent Strategy (Context Window Management)
-**Principle**: The main agent orchestrates; subagents do the heavy lifting. Never load entire files or large codebases into the main context window directly.
+- Active initiative: `_bmad-output/initiative-kvm-extension/` (tickets and plans under `tickets/`); Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
+- `spike-wgpu/` is throwaway and not a workspace member — never depend on it from production crates.
+- To see what the user actually runs, look on my-desktop (`ssh my-desktop`): they launch `/home/user/dev/project-x-0.1.0-x86_64.AppImage`, which reads `/home/user/.config/project-x/config.yaml`. A new build reaches them only as a rebuilt AppImage (`make appimage`) copied there.
 
-### When to Use Subagents
-- **Code exploration**: Spawn a subagent to explore unfamiliar code, trace dependencies, or map out a module's structure before acting.
-- **Multi-file analysis**: If a task touches 3+ files, use separate subagents per file/module rather than loading everything.
-- **Comparative work**: For diff analysis, review findings, or competitive comparison, use subagents to gather data in parallel.
-- **Research tasks**: Domain research, technical deep-dives, and pattern searches should be delegated to subagents.
+## Running and verifying
 
-### When NOT to Use Subagents
-- Single-file edits where the full file fits in context.
-- Quick questions answerable from open files or hover/definition tools.
-- Tasks requiring immediate round-trip feedback (subagents are fire-and-forget by default).
+- On my-desktop, never run `cargo` or `rustc` directly — its host linker sysroot is broken; use the Makefile's podman targets there.
+- On my-workstation (this workstation) both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release`, never plain `cargo` — plain `cargo` picks up the host's FFmpeg 9.1, which `ffmpeg-next` 8.1 can't compile or link against; the targets point it at the side-by-side FFmpeg 7.1 (AUR `ffmpeg7.1`) and write to `target/host/`.
+- Run `make build` once first; the other targets run in the `project-x-build` image.
+- Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
+- Run tests single-threaded — windowing state is shared (`make test` does this). Tests that open windows need Xvfb (`DISPLAY=:99`) and `env_logger::init()`; `make test-windowing` runs only the windowing crate.
+- Real-camera tests: `make dev-test ARGS="<test>"` (mounts `/dev/video0`); never mock hardware.
+- Don't treat `make ci-local` or GitHub CI as a gate: `ci-local` ignores test failures (`|| true`) and `ci.yml` is believed broken. Read the test output yourself.
+- AppImage: `make appimage` writes `project-x-*-x86_64.AppImage` at the repo root; remove it with `make clean-appimage`, which also deletes `target/`.
 
-### Best Practices
-1. **Start fresh**: Launch subagents with a clean context — don't inherit the main agent's accumulated conversation.
-2. **Be specific**: Give subagents narrow, well-scoped tasks. "Explain the frame pipeline in `core_pipeline`" is better than "understand the project."
-3. **Use `run_in_background: true`** for non-blocking tasks; check back with `get_subagent_result`.
-4. **Merge findings**: The main agent synthesizes subagent outputs into decisions — don't just pass through raw data.
-5. **Avoid context stacking**: If a task naturally splits into sequential exploration → implementation, do the exploration first (as a subagent), absorb the answer, then act directly without another subagent layer.
+## Conventions that differ from defaults
+
+- One file per module in `<crate>/src/*.rs`; no nested module directories.
+- No `.unwrap()` in production code, especially on FFmpeg device, format, and decode calls — propagate with `?`. Release uses `panic = "abort"`, so a panic kills the app with no backtrace.
+- Library crates log through `log`; never `println!`/`eprintln!` outside `main`.
+- Add dependencies to a member crate's `Cargo.toml`, never the root `Cargo.toml`.
+- Gate all `cpal` code behind `#[cfg(feature = "audio")]`.
+- Use `ffmpeg-next` bindings; never shell out to the `ffmpeg` CLI.
+- Address capture devices by `/dev/v4l/by-id/` symlinks, never `/dev/videoN` — node numbers reorder between boots.
+- Negotiate the pixel format before converting; MacroSilicon cards may lack NV12 and need the MJPEG fallback.
+- Keep the winit event-loop hot path non-blocking — no disk I/O, no per-frame allocation outside the buffer pools, cached wgpu bind groups; blocking drops frames.
+- `input_forwarder` returns structured `Result` errors; serial failures must never crash Project X or stall video.
+- Config changes need an app restart, and missing fields silently fall back to defaults — check a field's default before relying on it.
+
+<!-- /bmad:context -->
