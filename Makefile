@@ -12,7 +12,30 @@ define ensure_volume
 	fi
 endef
 
-.PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes
+.PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes \
+	native-check native-test native-build native-release
+
+# Native (host) builds — for hosts with rustup and a side-by-side FFmpeg 7.1
+# (e.g. Arch/CachyOS with the AUR `ffmpeg7.1` package). ffmpeg-next 8.1 does
+# not compile against FFmpeg 9, so pkg-config and the linker must find 7.1
+# first: alsa-sys/libudev-sys add /usr/lib to the search path, hence the -L.
+# Native output goes to target/host so it never mixes with container builds.
+FFMPEG7_DIR ?= /usr/lib/ffmpeg7.1
+NATIVE_ENV  := PKG_CONFIG_PATH=$(FFMPEG7_DIR)/pkgconfig \
+	CARGO_TARGET_DIR=target/host \
+	RUSTFLAGS="-L native=$(FFMPEG7_DIR)"
+
+native-check:
+	$(NATIVE_ENV) cargo check --all
+
+native-test:
+	$(NATIVE_ENV) cargo test --all -- --test-threads=1
+
+native-build:
+	$(NATIVE_ENV) cargo build --all
+
+native-release:
+	$(NATIVE_ENV) cargo build --release
 
 build:
 	podman build -t project-x-build .
