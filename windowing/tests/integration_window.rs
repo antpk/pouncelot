@@ -1,142 +1,63 @@
-/// Integration tests for window.rs (WindowManager).
+/// Integration tests for window.rs (`WindowManager`).
 ///
-/// These tests require a display server (X11/Wayland) to be available.
-/// When run under `xvfb-run`, an Xvfb virtual display is started and
-/// the `DISPLAY` environment variable is automatically inherited by
-/// the test binary.
+/// Since the GTK4 → winit pivot, `WindowManager::new()` only builds state:
+/// the winit window, renderer and overlay are created later inside `run()`.
+/// These tests exercise that state without opening a window, so they need
+/// no display server.
 ///
 /// Run with:
-///   DISPLAY=:99 cargo test -p windowing --test integration_window
-///
-/// Or via make:
-///   make test-windowing
-///
-/// ## Architecture Note
-///
-/// GTK4 only allows **one** `Application` instance per process.
-/// All tests share a single `WindowManager` created once via
-/// `std::sync::Once`, and all operations happen on that shared instance.
-///
-/// Tests must be run sequentially (`--test-threads=1`) because GTK
-/// is not thread-safe.
-use std::sync::Once;
+///   cargo test -p windowing --test integration_window -- --test-threads=1
+use windowing::config::{InputConfig, WindowConfig};
+use windowing::window::{DeviceStatus, WindowManager};
+use windowing::KvmState;
 
-use gtk4::prelude::GtkWindowExt;
-use windowing::config::WindowConfig;
-use windowing::window::WindowManager;
-
-/// Shared WindowManager used by all tests.
-/// GTK4 only allows one Application per process, so we create a single
-/// WindowManager once and reuse it across all test functions.
-static mut WM: Option<WindowManager> = None;
-
-/// Initialize GTK and create the shared WindowManager.
-/// This is called exactly once via `std::sync::Once`.
-fn init_gtk() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = gtk4::init();
-        let config = WindowConfig {
-            title: "Test".to_string(),
-            width: 800,
-            height: 600,
-            x: 0,
-            y: 0,
-            monitor_index: None,
-            decorationless: true,
-            transparent: false,
-            resizable: false,
-        };
-        unsafe {
-            WM = Some(WindowManager::new(config));
-        }
-    });
-}
-
-/// Get a reference to the shared WindowManager.
-fn get_wm() -> &'static WindowManager {
-    unsafe {
-        WM.as_ref()
-            .expect("GTK not initialized. Call init_gtk() first.")
+fn config() -> WindowConfig {
+    WindowConfig {
+        title: "Test".to_string(),
+        width: 800,
+        height: 600,
+        x: 0,
+        y: 0,
+        monitor_index: None,
+        decorationless: true,
+        transparent: false,
+        resizable: false,
+        screenshot_directory: None,
     }
 }
 
-#[test]
-fn window_manager_creates_with_custom_config() {
-    init_gtk();
-    let wm = get_wm();
+fn manager(device_count: usize) -> WindowManager {
+    WindowManager::new(
+        config(),
+        InputConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        device_count,
+    )
+}
 
+#[test]
+fn window_manager_keeps_its_config() {
+    let wm = manager(1);
+    assert_eq!(wm.config().title, "Test");
+    assert!(wm.config().decorationless);
     assert!(!wm.is_visible());
 }
 
 #[test]
-fn window_manager_show_and_hide() {
-    init_gtk();
-    let wm = get_wm();
-
-    assert!(!wm.is_visible());
+fn show_and_hide_without_a_window_are_no_ops() {
+    let mut wm = manager(1);
     wm.show();
-    assert!(wm.is_visible());
+    assert!(!wm.is_visible(), "no winit window exists before run()");
     wm.hide();
     assert!(!wm.is_visible());
 }
 
 #[test]
-fn window_manager_set_position() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Should not panic
-    wm.set_position(100, 200);
-}
-
-#[test]
-fn window_manager_set_size() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Should not panic
-    wm.set_size(1024, 768);
-}
-
-#[test]
-fn window_manager_window_accessor() {
-    init_gtk();
-    let wm = get_wm();
-
-    let window = wm.window();
-    assert_eq!(window.title(), Some(glib::GString::from("Test")));
-}
-
-#[test]
-fn window_manager_decorated_toggle() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Should not panic
-    wm.set_decorated(true);
-    wm.set_decorated(false);
-}
-
-#[test]
-fn window_manager_opacity() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Should not panic
-    wm.set_opacity(0.5);
-    wm.set_opacity(1.5); // Should clamp to 1.0
-    wm.set_opacity(-0.5); // Should clamp to 0.0
-}
-
-#[test]
-fn window_manager_resizable_toggle() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Should not panic
-    wm.set_resizable(true);
-    wm.set_resizable(false);
+fn size_falls_back_to_config_before_window_exists() {
+    let wm = manager(1);
+    assert_eq!(wm.size(), (800, 600));
 }
 
 // ================================================================
@@ -145,38 +66,62 @@ fn window_manager_resizable_toggle() {
 
 #[test]
 fn device_status_default_is_active() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Default device status should be Active
-    assert_eq!(wm.get_device_status(), windowing::window::DeviceStatus::Active);
+    let wm = manager(1);
+    assert_eq!(wm.device_status(), DeviceStatus::Active);
 }
 
 #[test]
-fn device_status_set_to_lost() {
-    init_gtk();
-    let wm = get_wm();
+fn device_status_transitions_are_recorded() {
+    let mut wm = manager(1);
+    wm.set_device_status(DeviceStatus::Lost);
+    assert_eq!(wm.device_status(), DeviceStatus::Lost);
+    wm.set_device_status(DeviceStatus::Recovering);
+    assert_eq!(wm.device_status(), DeviceStatus::Recovering);
+    wm.set_device_status(DeviceStatus::Active);
+    assert_eq!(wm.device_status(), DeviceStatus::Active);
+}
 
-    assert_eq!(wm.get_device_status(), windowing::window::DeviceStatus::Active);
+// ================================================================
+// Feed switching (Story 4.2)
+// ================================================================
 
-    // Need mutable access — re-init with mutable
-    // Since we can't mutate through get_wm(), test via a fresh instance
+#[test]
+fn switch_feed_uses_one_based_feed_numbers() {
+    let mut wm = manager(3);
+    assert_eq!(wm.active_feed(), 0);
+    wm.switch_feed(3);
+    assert_eq!(wm.active_feed(), 2);
+    wm.switch_feed(1);
+    assert_eq!(wm.active_feed(), 0);
 }
 
 #[test]
-fn device_status_is_device_lost() {
-    init_gtk();
-    let wm = get_wm();
-
-    // Initially not lost
-    assert!(!wm.is_device_lost());
+fn switch_feed_ignores_out_of_range_feeds() {
+    let mut wm = manager(2);
+    wm.switch_feed(0);
+    assert_eq!(wm.active_feed(), 0);
+    wm.switch_feed(3);
+    assert_eq!(wm.active_feed(), 0);
 }
 
 #[test]
-fn device_status_error_overlay_not_active_initially() {
-    init_gtk();
-    let wm = get_wm();
+fn switch_feed_notifies_capture_thread() {
+    let mut wm = manager(2);
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    wm.set_feed_switch_tx(tx);
+    wm.switch_feed(2);
+    assert_eq!(rx.try_recv(), Ok(1), "capture thread receives the 0-based device index");
+    wm.switch_feed(2);
+    assert!(rx.try_recv().is_err(), "re-selecting the active feed sends nothing");
+}
 
-    // Error overlay should not be active initially
-    assert!(!wm.is_error_overlay_active());
+// ================================================================
+// KVM state (Epic D)
+// ================================================================
+
+#[test]
+fn kvm_starts_passive() {
+    let wm = manager(1);
+    assert_eq!(wm.kvm_state(), KvmState::Passive);
+    assert!(!wm.kvm_active());
 }

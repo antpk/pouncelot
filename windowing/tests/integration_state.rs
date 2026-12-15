@@ -2,7 +2,7 @@
 ///
 /// These tests verify the full lifecycle: save state → restart → restore.
 
-use device_manager::{save_state, load_state, DEFAULT_STATE_PATH};
+use device_manager::{save_state, load_state};
 use tempfile::TempDir;
 
 /// AC-4: State survives application restarts.
@@ -91,7 +91,7 @@ fn e2e_rapid_switches_no_corruption() {
     // File should be valid YAML
     let content = std::fs::read_to_string(&state_path).unwrap();
     let _: device_manager::config::State =
-        serde_yaml::from_str(&content).expect("State file should be valid YAML");
+        serde_yaml_ng::from_str(&content).expect("State file should be valid YAML");
 
     saver.stop();
 }
@@ -186,7 +186,7 @@ fn e2e_atomic_write_no_partial_state() {
 
     // Should be valid YAML with the expected value
     let state: device_manager::config::State =
-        serde_yaml::from_str(&content).expect("State file should be valid YAML");
+        serde_yaml_ng::from_str(&content).expect("State file should be valid YAML");
     assert_eq!(state.active_feed, Some(42));
 
     // No .tmp file should remain

@@ -1,67 +1,31 @@
-/// Integration tests for monitor.rs (DisplayManager).
+/// Integration tests for monitor.rs (`MonitorInfo`).
 ///
-/// These tests require a display server (X11/Wayland) to be available.
-/// When run under `xvfb-run`, an Xvfb virtual display is started and
-/// the `DISPLAY` environment variable is automatically inherited by
-/// the test binary.
-///
-/// In headless CI environments where no monitors are reported, the
-/// monitor-related assertions are relaxed — the important thing is
-/// that the methods don't panic.
+/// `MonitorInfo` replaced the GTK4-based `DisplayManager` in the winit pivot.
+/// Enumeration currently returns an empty list (monitor selection is handled
+/// via position config), so these tests check that the API is callable and
+/// that the values it does compute are consistent.
 ///
 /// Run with:
-///   xvfb-run cargo test -p windowing --test integration_monitor
-///
-/// Or set DISPLAY manually:
 ///   DISPLAY=:99 cargo test -p windowing --test integration_monitor
-use std::sync::OnceLock;
+use windowing::monitor::MonitorInfo;
 
-use windowing::monitor::DisplayManager;
-
-/// Lazily-initialized GTK instance. The first call to `init()` will call
-/// `gtk4::init()` exactly once, then reuse it for all subsequent calls.
-static GTK: OnceLock<()> = OnceLock::new();
-
-fn ensure_gtk() {
-    GTK.get_or_init(|| {
-        let _ = gtk4::init();
-    });
-}
-
-fn main() {
-    ensure_gtk();
-}
-
-#[test]
-fn monitors_returns_at_least_one_monitor() {
-    // In a real display environment we expect at least one monitor.
-    // In headless CI (xvfb) zero monitors is acceptable — the important
-    // thing is that the call doesn't panic.
-    let monitors = DisplayManager::monitors();
-    let has_display = !monitors.is_empty();
-    if !has_display {
-        // Headless environment — verify the method still works without panicking.
-        return;
-    }
-    for info in &monitors {
-        assert!(!info.name.is_empty(), "Monitor name should not be empty");
-        assert!(info.width_px > 0, "Monitor width should be positive");
-        assert!(info.height_px > 0, "Monitor height should be positive");
-        assert!(
-            info.scale_factor > 0.0,
-            "Scale factor should be positive, got {}",
-            info.scale_factor
-        );
+fn sample(width: u32, height: u32, scale_factor: f64) -> MonitorInfo {
+    MonitorInfo {
+        name: Some("TEST-1".to_string()),
+        width,
+        height,
+        physical_width: width,
+        physical_height: height,
+        scale_factor,
+        position: (0, 0),
     }
 }
 
 #[test]
-fn monitor_info_has_valid_properties() {
-    let monitors = DisplayManager::monitors();
-    for info in &monitors {
-        assert!(!info.name.is_empty(), "Monitor name should not be empty");
-        assert!(info.width_px > 0, "Monitor width should be positive");
-        assert!(info.height_px > 0, "Monitor height should be positive");
+fn enumerate_does_not_panic_and_reports_valid_monitors() {
+    for info in MonitorInfo::enumerate() {
+        assert!(info.width > 0, "Monitor width should be positive");
+        assert!(info.height > 0, "Monitor height should be positive");
         assert!(
             info.scale_factor > 0.0,
             "Scale factor should be positive, got {}",
@@ -72,34 +36,29 @@ fn monitor_info_has_valid_properties() {
 
 #[test]
 fn primary_monitor_returns_option() {
-    let primary = DisplayManager::primary_monitor();
-    // May return None if no primary monitor is set, but should not panic.
-    let _ = primary;
+    // May return None if no primary monitor is known, but should not panic.
+    let _ = MonitorInfo::primary();
 }
 
 #[test]
-fn monitor_at_index_returns_none_out_of_range() {
-    let monitors = DisplayManager::monitors();
-    let out_of_range = monitors.len() + 100;
-    let result = DisplayManager::monitor_at_index(out_of_range as u32);
-    assert!(result.is_none());
+fn logical_size_divides_by_scale_factor() {
+    assert_eq!(sample(3840, 2160, 2.0).logical_size(), (1920, 1080));
+    assert_eq!(sample(2560, 1440, 1.0).logical_size(), (2560, 1440));
+    assert_eq!(sample(2880, 1800, 1.5).logical_size(), (1920, 1200));
 }
 
 #[test]
-fn backend_name_is_nonempty() {
-    let name = DisplayManager::backend_name();
-    assert!(!name.is_empty());
-    assert!(name == "wayland" || name == "x11");
+fn backend_name_is_known_value() {
+    let name = MonitorInfo::backend_name();
+    assert!(
+        ["wayland", "x11", "headless", "native"].contains(&name),
+        "unexpected backend name: {name}"
+    );
 }
 
 #[test]
-fn is_wayland_returns_bool() {
-    // Should not panic.
-    let _ = DisplayManager::is_wayland();
-}
-
-#[test]
-fn is_x11_returns_bool() {
-    // Should not panic.
-    let _ = DisplayManager::is_x11();
+fn is_wayland_and_is_x11_are_exclusive() {
+    assert!(!(MonitorInfo::is_wayland() && MonitorInfo::is_x11()));
+    assert_eq!(MonitorInfo::is_wayland(), MonitorInfo::backend_name() == "wayland");
+    assert_eq!(MonitorInfo::is_x11(), MonitorInfo::backend_name() == "x11");
 }
