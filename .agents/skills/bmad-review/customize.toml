@@ -23,7 +23,7 @@ activation_steps_append = []
 # prefixed `file:` are paths or globs whose contents load as facts; all others
 # are literal facts. The shipped entry is a project-wide glob — set it to []
 # if you don't want every review scanning for it.
-persistent_facts = ["file:{project-root}/**/project-context.md"]
+persistent_facts = []
 
 # Standing review directives applied on every run alongside each lens's own
 # method. Each entry is a literal sentence or a `file:`-prefixed path/glob
@@ -115,7 +115,7 @@ instruction = "Load `references/lens-adversarial.md` from the skill root and fol
 code = "edge-case-hunter"
 name = "Edge-Case Hunter"
 applies_to = "any"
-when = "Content with behavior to trace: code, diffs, and the specs, requirements, plans, and stories that define behavior. Skip for prose documents with no behavioral surface."
+when = "Content with behavior to trace: code, diffs, and the tickets, plans, and requirements that define behavior. Skip for prose documents with no behavioral surface."
 instruction = "Load `references/lens-edge-case-hunter.md` from the skill root and follow it."
 
 [[workflow.lenses]]

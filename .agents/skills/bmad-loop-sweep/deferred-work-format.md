@@ -1,7 +1,9 @@
 # Deferred Work Format
 
-Canonical entry format for `{implementation_artifacts}/deferred-work.md`. The
-orchestrator owns this file, and two eras of dev session feed it:
+Canonical entry format for `{implementation_artifacts}/deferred-work.md` (on a
+BMAD v7 project, the active initiative folder's `deferred-work.md`, or
+`output_folder`'s when no initiative is active). The orchestrator owns this file,
+and two eras of dev session feed it:
 
 - **Current (BMAD-METHOD 6.10.1-next.33+).** The unattended primitive
   `bmad-build-auto` writes nothing here: it records defer-triaged review findings
@@ -10,7 +12,7 @@ orchestrator owns this file, and two eras of dev session feed it:
   fingerprinted `origin:` that starts with `spec-deferred`, plus `source_spec:`.
 - **Legacy and attended.** Pre-rename primitives (`bmad-dev-auto`) and the
   attended `bmad-build` append flat `- source_spec:` blocks directly into this
-  file; a `bmad-loop sweep --migrate` session normalizes them into the canonical
+  file (on v7, `- source_plan:` blocks, the same shape otherwise); a `bmad-loop sweep --migrate` session normalizes them into the canonical
   form, and rewrites freeform pre-DW-format content from older projects wholesale
   (see `./migration-mode.md`; the TUI shows such legacy items read-only until
   then).
@@ -20,7 +22,53 @@ splits are a legacy/attended source only — the current unattended primitive do
 not split a multi-goal spec, it records a `multiple-goals` warning in the spec's
 `warnings:` and proceeds.
 
-The file is append-only — never rewrite or delete existing entries.
+The file is append-only — never rewrite or delete existing entries. The one
+sanctioned rewrite is operator-run archiving (below): closed entries move to
+`deferred-work-archive.md` — body preserved, with an `archived: <date>` marker
+appended after the status line — leaving a stub behind.
+
+## Archiving (`bmad-loop sweep --archive`)
+
+The operator may periodically move closed entries
+(`status: done <ISO date>`) to the sibling `deferred-work-archive.md`, leaving
+a stub in this file:
+
+```markdown
+### DW-7: Old closed item
+
+status: done 2026-05-25
+archived: 2026-08-24
+```
+
+Rules for sessions reading the ledger:
+
+- The stub's `status: done` line means what it always meant — the entry is
+  closed and not open work.
+- An `archived:` line marks content that lives in `deferred-work-archive.md`.
+  The full body (evidence, resolution, dates) is there, keyed by the same
+  DW- id — read the archive file for anything beyond the stub. An id may own
+  more than one block there once a reopened entry has been archived twice.
+  Narrow by the date on this line; when several blocks share it — one entry
+  closed, archived, reopened and archived again inside a single day — take the
+  **last** of them. The archive file is append-only, so for one id a later
+  block is a later closure.
+- An `archived-body:` line is that same pointer carried by an entry that was
+  archived and then **reopened** — the orchestrator writes it in place of the
+  `archived:` stamp, which would otherwise claim a live entry's body is
+  elsewhere. The entry is open work again and its `status:` says so, but the
+  body it carried before that close is still in the archive file — resolve
+  this line exactly as an `archived:` stamp above: narrow by its date, and take
+  the last of the blocks that share it. Reopening does not bring the body back, and a stub keeps neither `location:` nor `reason:`, so read that block
+  before triaging the entry. Never edit or drop the line.
+- The archive may be absent even when a stub or an `archived-body:` line
+  references it: only the ledger is seeded into an isolated unit worktree. That
+  is not an error — the fields the stub preserves are sufficient for dedupe.
+- Stubs keep load-bearing field lines (`gate:`, `origin:`/`source_spec:`,
+  resolution undo markers) — treat them exactly as if the entry were still
+  whole. Never edit or drop them when touching a stub.
+- When deduping against existing entries, a stub still counts: match on the
+  id and preserved `origin:`/`source_spec:` lines, and check the archive for
+  the full substance before appending.
 
 ## Before appending: dedupe check
 
@@ -56,27 +104,30 @@ says "no location was recorded", not "this item has none": a reader that finds
 an absent `location:` as `n/a`, never as "not yet known".
 
 Entries the orchestrator harvests from a spec carry one extra line,
-`source_spec:`, directly after `location:` — the spec the deferral came from. It
-is half the dedupe key (with `origin:`), so never edit or drop it when touching
-an entry; entries written by hand do not need it.
+`source_spec:`, directly after `location:` — the spec the deferral came from. On
+v7 the field keeps its name and holds the plan's path relative to the initiative
+folder (`tickets/epic-auth/tickets/story-login-plan.md`), because plan names repeat across epics.
+It is half the dedupe key (with `origin:`), so never edit or drop it when
+touching an entry; entries written by hand do not need it.
 
 **Every field line is exactly one line, and so is the title.** The format is
 line-oriented: readers find each field by scanning for `<name>:` at the start of
 a line, and an entry ends at whichever comes first — the next `### DW-<n>`
 entry, any other `#` .. `######` heading (indented up to three spaces, and
 followed by a space, a tab or the end of the line; four spaces or a leading tab
-makes an indented code block, which ends nothing), or a `- source_spec:`
-flat-append bullet. A value carrying a line break therefore does not wrap; it
+makes an indented code block, which ends nothing), or a `- source_spec:` or
+`- source_plan:` flat-append bullet. A value carrying a line break therefore does not wrap; it
 becomes new ledger content, and three things can follow:
 
 - a break followed by `### ` mints an entry nobody filed;
 - a break before a `status:` line leaves one entry carrying two, so the ledger
   no longer says one thing about it;
-- a break followed by `- source_spec:` cuts the entry short at that bullet, and
+- a break followed by `- source_spec:` or `- source_plan:` cuts the entry short
+  at that bullet, and
   everything after it re-surfaces as a phantom _legacy_ item.
 
 Keep breaks out of field values, along with `### ` and a leading
-`- source_spec:`. If a reason needs two sentences, write them on one line.
+`- source_spec:` or `- source_plan:`. If a reason needs two sentences, write them on one line.
 
 `severity:` is optional — entries written before this field existed have none
 and that is fine; readers must treat a missing or unrecognized value as
@@ -178,6 +229,36 @@ Four shapes declare a gate that nothing can enforce, and all four are reported a
 
 Each reads like a gate already in force while holding nothing back. Add or repair
 the `gate:` line to make it enforceable.
+
+### `gate:` in tickets mode
+
+On a BMAD v7 project run in tickets mode (`[stories] source = "tickets"`), a
+`gate:` token names tickets, not story keys. Three forms are read:
+
+- `1.2` — the ticket with that ref (epic id, then entry id), the form
+  `tickets.py` prints. Ids compare as `tickets.py` compares them, so `1.06` is
+  `1.6`;
+- `1` — every ticket of the epic with that id in the initiative's table;
+- `epic-cart` — every ticket of that epic folder.
+
+There is no prefix or split arm: ticket ids are opaque, so `2.6` does not gate
+`2.6a` and `1.2` does not gate `1.20`. A token in none of these forms (`1.2.3`)
+is `deferred.hard-gate-unstructured`, as above. So is a backlog file name
+(`story-login.md`): a run never dispatches a backlog row, and a ticket moved
+into an epic runs under its `E.M` ref, so gate it by that ref instead.
+
+A v6 story-key token (`3-2`, `3-2-invite-link`) is a migrated ledger's: it
+keeps its `gate:` lines verbatim, and the v7 migration records each story's old
+key as `v6_key` in its epic's `tickets.toml` entry. The token is looked up there,
+matched as a story key (the exact key, or its `3-2` prefix or split arm). When
+exactly one ticket claims it, it gates that ticket as its `E.M` ref would, and
+messages keep the token as written. When no ticket claims it, or two or more do
+(`3-2a-…` and `3-2b-…` for `3-2`), it names no single ticket: while the entry is
+unlanded, `bmad-loop validate` fails `deferred.hard-gate` for it and a tickets
+run pauses at `story-gate` before every ticket. Rewrite such tokens as ticket
+refs, or close the entry. While such a token stands, a `tickets.toml` that
+cannot be read for its claims pauses the run at `story-gate` and fails `validate` with kind `probe-failed`. Sprint and stories
+modes read the story-key grammar only, so `gate: 1.2` is malformed there.
 
 ## Sweep annotations
 
