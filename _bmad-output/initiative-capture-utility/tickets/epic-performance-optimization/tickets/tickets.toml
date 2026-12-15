@@ -1,0 +1,107 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Performance Audit Baseline"
+description = "Instrument the hot path with precise timing, establish baseline CPU metrics, and remove existing eprintln debug statements. Prerequisite for all other performance stories."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-00-performance-audit-baseline"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Cache FFmpeg swscale Context"
+description = "Replace per-frame `Context::get()` calls with a cached context in a `VideoConverter` struct. Recreate only when dimensions or pixel format changes. Highest impact optimization (~150-300 µs/frame saved)."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-01-cache-swscale-context"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Direct RGBA Output via swscale"
+description = "Refactor `convert_yuv420_to_rgba8()` to use swscale's native `AV_PIX_FMT_RGBA` output, eliminating the double pass (YUV→RGB24→RGBA). Single swscale call produces RGBA directly."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-02-direct-rgba-output-via-swscale"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Reuse FFmpeg Video Frames"
+description = "Pre-allocate source and destination FFmpeg frames in `VideoConverter`, reuse across calls. Eliminates 4 allocations + 4 deallocations per frame conversion."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-03-reuse-ffmpeg-video-frames"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Remove Hot-Path I/O"
+description = "Remove all `eprintln!` statements from the render loop, capture thread, and frame converter. Replace with `log::debug!()` gated by feature flags. Eliminates synchronous stdio flush overhead."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-04-remove-hot-path-io"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Pre-alloc RGB→RGBA Buffer"
+description = "Introduce a reusable buffer for RGB→RGBA conversion, eliminating per-frame `Vec` allocation in the hot path."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-05-pre-alloc-rgb-to-rgba-buffer"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Cache wgpu Bind Groups"
+description = "Create wgpu bind groups once during texture upload, reuse across render passes. Recreate only when underlying resources change."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-06-cache-wgpu-bind-groups"
+
+[[entry]]
+id = 7
+type = "story"
+title = "Pool YUYV Split Buffers"
+description = "Pre-allocate Y and UV plane buffers in a `YuvPlanePool`, eliminating ~3.1MB/frame of heap allocation at 1080p."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-07-pool-yuyv-split-buffers"
+
+[[entry]]
+id = 8
+type = "story"
+title = "Audit Orphaned frame_notify_receiver"
+description = "Trace the lifecycle of `frame_notify_rx` stored in `WindowManager`. It is passed as a parameter but never read from any event handler. Either wire it properly or remove it."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-8-story-08-audit-orphaned-frame-notify-receiver"

@@ -1,0 +1,35 @@
+[[entry]]
+id = 0
+type = "story"
+title = "MJPEG Source Quality Investigation"
+description = "Diagnose and fix the poor visual quality of MJPG-captured video from MacroSilicon capture cards. Investigate whether the issue is in the FFmpeg MJPEG decoder, stride/padding calculations, pixel format mismatch, or the NV12 fallback path. Implement the appropriate fix."
+verify = "MJPG source renders with comparable or better quality than NV12 fallback"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-10-story-00-mjpeg-quality-improvement"
+
+[[entry]]
+id = 1
+type = "story"
+title = "UI Overlay Mouse Interaction & Edge Detection"
+description = "Fix the broken UI overlay interaction — cursor auto-hidden by winit, edge detection not wired to any UI behavior, and mouse events not forwarded to egui. Ensure the cursor is visible when entering the window and that edge proximity triggers appropriate UI feedback."
+verify = "Mouse cursor is visible when entering the window (not auto-hidden by winit)"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-extra-ui-overlay-mouse-interaction"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Audio Capture & Low-Latency Playback"
+description = "Add audio capture from capture cards (Elgato HD60 X, MacroSilicon USB3) and playback to the default system output device. No A/V sync required — audio runs independently. Target ≤ 20ms end-to-end latency. Config-driven enable/disable per device."
+verify = "Audio captured from capture cards that expose audio"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-extra-audio-capture-and-playback"

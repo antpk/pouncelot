@@ -1,0 +1,35 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Create Workspace Crate with Dependencies"
+description = "Add `input_forwarder` as a new workspace member alongside the existing 6 crates. Configure Cargo.toml with required dependencies and ensure it compiles within the containerized build environment."
+verify = "`input_forwarder` appears in workspace root `[workspace]` members list"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "a-0-create-workspace-crate-with-dependencies"
+
+[[entry]]
+id = 1
+type = "story"
+title = "CH9329 Protocol Implementation"
+description = "Implement the CH9329 framed packet protocol based on the research document. This includes packet construction, checksum calculation, ACK parsing, and error detection."
+verify = "`protocol.rs` defines constants: HEAD (`0x57, 0xAB`), ADDR, baud rate (115200 default), serial config (8N1)"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "a-1-ch9329-protocol-implementation"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Worker Thread + Command Queue Architecture"
+description = "Implement the dedicated worker thread pattern using crossbeam channels. The worker owns the serial port connection and processes a queue of commands sent from the egui event loop (via cli_interface).\n\nOriginal v6 story:\n### Story A.2: Worker Thread + Command Queue Architecture\n**Priority:** P0 — Threading model must prevent serial I/O from blocking video pipeline\n**Description:** Implement the dedicated worker thread pattern using crossbeam channels. The worker owns the serial port connection and processes a queue of commands sent from the egui event loop (via cli_interface).\n**Acceptance Criteria:**\n- Worker thread runs independently of main/event loop thread\n- Commands queued via `mpsc::Sender<Command>` from external code\n- Worker loops: receive command → send packet → wait for ACK → process response → repeat\n- Command enum variants: `SendKeys { modifiers, keys }`, `SendMouse { buttons, dx, dy, wheel }`, `ToggleForward(bool)`, `Disconnect`, `Shutdown`\n- Shutdown signal stops worker thread cleanly (no hanging threads on app exit)\n- Worker errors (serial port disconnected, ACK timeout) sent back via a separate error channel or logged\n- No blocking I/O on the main/event loop thread\n\n**Files to Touch:**\n- `input_forwarder/src/worker.rs` — Worker struct, run loop, command handling\n- `input_forwarder/src/commands.rs` — Command enum, mpsc channel definitions\n\n---"
+verify = "Worker thread runs independently of main/event loop thread"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "a-2-worker-thread-command-queue-architecture"

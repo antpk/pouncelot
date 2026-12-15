@@ -1,0 +1,95 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Eliminate Double-Locking in BufferPool (Hot Path Latency Spike)"
+description = "`BufferPool::try_acquire()` and `BufferPool::acquire()` in `project-x-types/src/frame.rs` acquire the mutex lock twice per acquisition: once to pop the available ID, again to access the buffer. Between these two locks, another thread can corrupt pool state or cause stale ID references. Primary impact is latency (~5-10 µs extra contention per call on a 60fps multi-device system)."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-00-eliminate-double-locking-in-bufferpool"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Replace Raw Pointers in Renderer with Safe Alternatives (UB Elimination)"
+description = "`Renderer::frame_texture` is stored as `*mut wgpu::Texture` (raw pointer). The Drop impl recreates the allocator via `Box::from_raw()`. If the texture is dropped elsewhere (common on Wayland when device is lost and recreated), `Box::from_raw()` on a dangling pointer is undefined behavior."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-01-replace-raw-pointers-in-renderer-with-safe-alternatives"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Consolidate Audio Module Error Handling (Panic Resilience)"
+description = "The audio module has 26 `.unwrap()` calls. Critical ones: `self.inner.lock().unwrap()` on line 99, `self.stream.lock().unwrap().take()` on line 870. A panic in the audio callback could poison the mutex used by the main thread, causing cascading failure."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-02-consolidate-audio-module-error-handling"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Fix FrameConverter Panic Leak (Recover .take()/.replace() Pattern)"
+description = "Three convert functions in `frame_converter.rs` use `.take()` → process → `.replace()`. If any operation panics, both frames are permanently lost. At 60fps: ~120 FFmpeg frame objects leaking per second (~43M over 3 hours)."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-03-fix-frameconverter-panic-leak"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Implement Frame Dedup Prevention"
+description = "No duplicate frame prevention exists. If FFmpeg returns an identical frame, both pass through the pipeline and are rendered as distinct frames, wasting CPU and causing visual stuttering."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-04-frame-dedup-prevention"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Fix FPS Throttling Imprecision (Timer Granularity)"
+description = "Render loop uses `thread::sleep(frame_interval - elapsed)` for frame pacing. Linux timer granularity causes ±10-20% variance, which at 60fps (16.67ms/frame) can be ~6% or ~1ms. May cause subtle jitter if BufferPool contention (Story 12.0) is not the actual cause of any observed latency spikes."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-05-fix-fps-throttling-imprecision"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Consolidate Duplicate Config Types Across Crates"
+description = "Config types defined in both `device_manager` (YAML schema copies) and home crates (`windowing::config`, etc.) to avoid circular dependencies. Creates maintenance burden — changes must be mirrored across locations."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-06-consolidate-duplicate-config-types"
+
+[[entry]]
+id = 7
+type = "story"
+title = "Audit and Remove Orphaned frame_notify_receiver (Dead Code)"
+description = "The channel receives frame availability notifications but the main thread uses its own polling loop instead. This is dead code that adds mental overhead for anyone reading the architecture."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-12-story-07-audit-orphaned-frame-notify-receiver"

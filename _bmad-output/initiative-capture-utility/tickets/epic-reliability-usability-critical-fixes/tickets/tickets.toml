@@ -1,0 +1,155 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Fix OSD Rendering — egui Shapes Never Submitted to GPU"
+description = "The entire OSD system (feed flash, error overlay, telemetry strip, info bar, pulse indicator) computes egui output and tessellates shapes but never converts them to GPU commands. The `egui_wgpu::Renderer::render()` call is missing from the render pass in `window.rs`, so primitives are computed but never drawn to screen. The user sees only wgpu-drawn solid rectangles (background bar, status dot) — no text."
+verify = "OSD info bar displays device name, resolution, pixel format (monospace text visible)"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-00-fix-osd-rendering"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Add Graceful Exit Mechanism (Escape Key + Double-Tap Q)"
+description = "The application has no visible exit mechanism once the window is open. There is no Escape key handler and no quit button. Users can only `Ctrl+C` from the terminal that launched the process, which is impractical if they're viewing full-screen on an ultrawide monitor with no terminal visible."
+verify = "Pressing Escape initiates clean shutdown within 200ms"
+covers = ["R1", "R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-01-add-graceful-exit-mechanism"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Config Scaffolding on First Run"
+description = "When `~/.config/project-x/config.yaml` doesn't exist, the application silently exits with exit code 1 and an `eprintln!` to stderr. There's no config directory creation, no sample config generation, no user-friendly error message. A first-time user sees nothing happen and has no idea what to do."
+verify = "First run with no config: creates `~/.config/project-x/config.yaml` from bundled sample"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-02-config-scaffolding-on-first-run"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Add --list-devices CLI Flag"
+description = "There is no built-in way for users to discover what V4L2 devices are available on their system. The README doesn't even mention that the app supports this discovery. Users must run `v4l2-ctl --list-devices` externally, copy paths into config, then run again."
+verify = "`project-x --list-devices` prints a table of all V4L2 devices with name, path, and supported video formats"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-03-add-list-devices-cli-flag"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Complete Telemetry Implementation"
+description = "The telemetry module (`core_pipeline/src/telemetry.rs`) is fully implemented but never wired through. Two gaps prevent it from functioning:"
+verify = "`PipelineEnd` stage is recorded for every captured frame"
+covers = ["R3", "R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-04-complete-telemetry-implementation"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Add CI Testing Pipeline (cargo test + clippy + fmt)"
+description = "The GitHub Actions workflow (`build.yml`) only builds and packages the AppImage. There is no `cargo test`, `cargo clippy`, or `cargo fmt --check` step. A PR can merge containing:"
+verify = "New CI job runs `cargo test --all` on every PR and push to main"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-05-add-ci-testing-pipeline"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Fix Benchmark Infrastructure — Measure Real Throughput"
+description = "The benchmark module (`core_pipeline/src/benchmark.rs`) simulates latency by sleeping instead of processing actual video frames:"
+verify = "`run_benchmark()` processes actual video frames through capture → convert → render pipeline"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-06-fix-benchmark-infrastructure"
+
+[[entry]]
+id = 7
+type = "story"
+title = "Fix V4L2 G_CTRL IOCTL Number (Wrong Bitmask)"
+description = "The V4L2 ioctl constants in `v4l2_capture.rs` have incorrect bitmasks:"
+verify = "`VIDIOC_G_CTRL` value corrected to `0x400c560f`"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-07-fix-v4l2-g-control-ioctl-number"
+
+[[entry]]
+id = 8
+type = "story"
+title = "Fix FrameConverter .take()/.replace() Panic Leak"
+description = "The FrameConverter uses a `.take()` → process → `.replace()` pattern in three locations:"
+verify = "Panic during frame conversion does not leak FFmpeg frame allocations"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-08-fix-frameconverter-panic-leak"
+
+[[entry]]
+id = 9
+type = "story"
+title = "Update Documentation — Config Schema, Keyboard Controls, Known Issues"
+description = "Multiple documentation inconsistencies between README.md/sample_config.yaml:"
+verify = "README Configuration section documents all fields present in sample_config.yaml"
+covers = ["R3", "R1", "R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-09-update-documentation"
+
+[[entry]]
+id = 10
+type = "story"
+title = "Create Hardware Compatibility Matrix"
+description = "There is no documentation of which V4L2 capture devices have been tested, which work correctly, and what quirks each device has. Users must trial-and-error with their hardware. This is especially critical for:"
+verify = "`docs/device-compatibility.md` exists with comprehensive device table"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-10-create-hardware-compatibility-matrix"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Add Crash Recovery for Unattended Operation"
+description = "The product brief claims the system can \"run unattended.\" However, if any thread panics (audio module has 26 unwrap calls), the entire application dies with no automatic restart. There is no:"
+verify = "`project-x.service` systemd unit file exists in project root (or contrib/ directory)"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-11-add-crash-recovery-for-unattended-operation"
+
+[[entry]]
+id = 12
+type = "story"
+title = "Competitive Analysis — Project X vs. OBS"
+description = "The product's differentiation from OBS is stated as \"low latency and resource overhead.\" However, this has never been validated against actual OBS performance. Without real comparison data:"
+verify = "`docs/comparative-analysis.md` exists with measured data for at least 2 capture devices"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-11-story-12-competitive-analysis-and-roadmap"

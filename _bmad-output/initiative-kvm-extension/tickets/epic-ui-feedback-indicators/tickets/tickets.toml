@@ -1,0 +1,23 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Toggle Indicator Overlay"
+description = "Implement a brief overlay indicator that appears when the toggle gesture changes KVM state (passive → active or active → passive). Non-blocking, auto-dismisses after ~1 second.\n\nOriginal v6 story:\n### Story E.0: Toggle Indicator Overlay\n**Priority:** P1 — Enhances user confidence in KVM state\n**Description:** Implement a brief overlay indicator that appears when the toggle gesture changes KVM state (passive → active or active → passive). Non-blocking, auto-dismisses after ~1 second.\n**Acceptance Criteria:**\n- Overlay text: \"KVM Active\" (green) or \"KVM Passive\" (yellow/amber) — color TBD but distinct\n- Positioned center-top of the overlay (consistent with existing feed flash behavior)\n- Fades in over 50ms, visible for ~1000ms, fades out over 200ms (or instant dismiss per MVP design decisions)\n- Does NOT block video rendering or cause frame stutter\n- Triggers only on toggle state changes (not on every keystroke/mouse movement)\n- Works correctly when switching between KVM-enabled and see-only targets\n\n**Files to Touch:**\n- `windowing/src/overlay.rs` — add indicator draw logic\n- `windowing/src/window.rs` — trigger indicator on toggle event"
+verify = "Overlay text: \"KVM Active\" (green) or \"KVM Passive\" (yellow/amber) — color TBD but distinct"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "e-0-toggle-indicator-overlay"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Connection Status Display"
+description = "Implement a persistent or transient connection status indicator showing CH9329 connectivity state and current KVM mode.\n\nOriginal v6 story:\n### Story E.1: Connection Status Display\n**Priority:** P2 — Optional but helpful for debugging\n**Description:** Implement a persistent or transient connection status indicator showing CH9329 connectivity state and current KVM mode.\n**Acceptance Criteria:**\n- Shows one of: \"Connected\", \"Disconnected\", \"Connecting...\", \"Error\"\n- Updates when worker thread reports serial port changes\n- Non-blocking — does not disrupt video feed\n- Optional — can be implemented after Story E.0\n\n**Files to Touch:**\n- `windowing/src/overlay.rs` — add connection status indicator\n\n---"
+verify = "Shows one of: \"Connected\", \"Disconnected\", \"Connecting...\", \"Error\""
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "e-1-connection-status-display"

@@ -1,0 +1,23 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Relative Mouse Report Construction"
+description = "Implement the relative mouse report builder that converts egui mouse events into 5-byte HID mouse reports for transmission via SEND_MS_REL_DATA (0x05). Position deltas are clamped to signed byte range (-127 to +127)."
+verify = "5-byte report structure: `[0x01, buttons_byte, dx_signed, dy_signed, wheel_signed]`"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "c-0-relative-mouse-report-construction"
+
+[[entry]]
+id = 1
+type = "story"
+title = "egui Mouse Event Interception"
+description = "Wire up mouse event interception in the winit event handler. Forward events to the input_forwarder when KVM is active and the Project X window has focus. Handle relative mode cursor positioning.\n\nOriginal v6 story:\n### Story C.1: egui Mouse Event Interception\n**Priority:** P1 — Requires integration with existing windowing/event loop code\n**Description:** Wire up mouse event interception in the winit event handler. Forward events to the input_forwarder when KVM is active and the Project X window has focus. Handle relative mode cursor positioning.\n**Acceptance Criteria:**\n- Mouse move events are intercepted only when KVM forwarding is active AND window has focus\n- Left/right click events forwarded regardless of focus state (when active)\n- Scroll wheel events forwarded regardless of focus state (when active)\n- egui consumes keyboard input normally; mouse forwarding happens in parallel when KVM enabled\n- Cursor position tracking maintained for relative movement calculation\n\n**Files to Touch:**\n- `windowing/src/window.rs` — add mouse event interception (may need access to input_forwarder sender)\n- Possibly: `cli_interface/src/main.rs` — pass input_forwarder Sender to window handler\n\n---"
+verify = "Mouse move events are intercepted only when KVM forwarding is active AND window has focus"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "c-1-egui-mouse-event-interception"

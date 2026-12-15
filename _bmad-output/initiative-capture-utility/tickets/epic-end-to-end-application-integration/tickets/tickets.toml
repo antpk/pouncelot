@@ -1,0 +1,59 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Spike — wgpu Frame Rendering Path"
+description = "Spike — wgpu Frame Rendering Path is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-6-story-00-spike-wgpu-frame-rendering"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Application Entry Point and Configuration"
+description = "Application Entry Point and Configuration is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-6-story-01-application-entry-point-configuration"
+
+[[entry]]
+id = 2
+type = "story"
+title = "GPU-Accelerated Frame Pipeline"
+description = "GPU-Accelerated Frame Pipeline is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-6-story-02-gpu-accelerated-frame-pipeline"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Visual Feedback Integration"
+description = "Visual Feedback Integration is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-6-story-03-visual-feedback-integration"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Input Handling and Graceful Shutdown"
+description = "Input Handling and Graceful Shutdown is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-6-story-04-input-handling-graceful-shutdown"

@@ -1,0 +1,23 @@
+[[entry]]
+id = 1
+type = "story"
+title = "AppImage Build Target"
+description = "AppImage Build Target is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-7-story-01-appimage-build-target"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Release CI"
+description = "Release CI is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-7-story-02-release-ci"

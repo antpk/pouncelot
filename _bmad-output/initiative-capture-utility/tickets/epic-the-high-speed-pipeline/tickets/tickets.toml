@@ -1,0 +1,35 @@
+[[entry]]
+id = 1
+type = "story"
+title = "V4L2/FFmpeg Integration"
+description = "Implement the low-level video capture logic using `ffmpeg-next` or direct V4L2 FFI to pull frames from a device path."
+verify = "Frames can be successfully captured from a simulated or real `/dev/videoX` device."
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-2-story-01-v4l2-ffmpeg-integration"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Zero-Copy Buffer Management"
+description = "Implement the pre-allocated buffer pool and move-semantics to prevent allocation jitter in the hot path."
+verify = "The `core_pipeline` crate uses a fixed-size buffer pool."
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-2-story-02-zero-copy-buffer-management"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Latency Benchmarking & Telemetry"
+description = "Implement the mechanism to measure input-to-photon latency and output it via the telemetry requirement."
+verify = "System can report current latency (ms) via stdout or a telemetry file."
+covers = ["R1", "R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-2-story-03-latency-benchmarking-telemetry"

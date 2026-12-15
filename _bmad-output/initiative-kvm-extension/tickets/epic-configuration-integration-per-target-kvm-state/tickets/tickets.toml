@@ -1,0 +1,23 @@
+[[entry]]
+id = 0
+type = "story"
+title = "KVM Config Schema in project-x-config"
+description = "Extend the `project-x-config` crate to parse a `kvm` block from each target's YAML entry. Define the schema with all configurable fields.\n\nOriginal v6 story:\n### Story F.0: KVM Config Schema in project-x-config\n**Priority:** P0 — Required for all other KVM features to function\n**Description:** Extend the `project-x-config` crate to parse a `kvm` block from each target's YAML entry. Define the schema with all configurable fields.\n**Acceptance Criteria:**\n- New config struct: `KvmConfig { enabled: bool, serial_port: Option<String>, baud_rate: u32, toggle_window: f64, default_mode: String }`\n- Optional block — if absent or missing from YAML, target is \"see-only\" (same as `enabled: false`)\n- `enabled: true` → CH9329 port opened at startup, toggle gesture active\n- `enabled: false` or missing → CH9329 never opened\n- Default values enforced in code when not specified in config: baud_rate=115200, toggle_window=1.0s, default_mode=\"relative\"\n- Config loading uses existing `serde_yaml_ng` pattern from `project-x-config/src/config.rs`\n- Updated sample_config.yaml to include a KVM-enabled target example\n\n**Files to Touch:**\n- `project-x-config/src/config.rs` — add KvmConfig struct\n- `sample_config.yaml` — add KVM-enabled target entry with comments"
+verify = "New config struct: `KvmConfig { enabled: bool, serial_port: Option<String>, baud_rate: u32, toggle_window: f64, default_mode: String }`"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "f-0-kvm-config-schema-in-project-x-config"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Per-Target CH9329 Connection Management"
+description = "Wire up per-target CH9329 connection management. When user switches targets, establish/disconnect serial port based on the target's `kvm.enabled` setting.\n\nOriginal v6 story:\n### Story F.1: Per-Target CH9329 Connection Management\n**Priority:** P0 — Required for FR3 and FR9 (per-target independent KVM state)\n**Description:** Wire up per-target CH9329 connection management. When user switches targets, establish/disconnect serial port based on the target's `kvm.enabled` setting.\n**Acceptance Criteria:**\n- On startup: open CH9329 port for each KVM-enabled target (up to 1 concurrent connection — or implement per-target if multiple ports are configured)\n- On target switch via numeric keys (0-9): disconnect previous target's serial if needed, connect new target's serial if KVM enabled\n- If target has no CH9329 configuration: no error, no connection attempt — just display video\n- Serial port path read from config: `/dev/serial/by-id/` symlinks preferred over raw paths\n- Baud rate configurable per-target (default 115200)\n- Connection errors handled gracefully — do not crash the application\n\n**Files to Touch:**\n- `input_forwarder/src/lib.rs` — add per-target connection management\n- Possibly: `device_manager/src/discovery.rs` — extend device enum to include CH9329 serial ports\n\n---"
+verify = "On startup: open CH9329 port for each KVM-enabled target (up to 1 concurrent connection — or implement per-target if multiple ports are configured)"
+covers = ["R2", "R1", "R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "f-1-per-target-ch9329-connection-management"

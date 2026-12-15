@@ -1,0 +1,23 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Triple-Ctrl Gesture Detection"
+description = "Implement the toggle gesture detection system: three separate Ctrl key-down events within a configurable time window (default 1 second). Only triggers when the Project X window has focus.\n\nOriginal v6 story:\n### Story D.0: Triple-Ctrl Gesture Detection\n**Priority:** P0 — Core user-facing control mechanism\n**Description:** Implement the toggle gesture detection system: three separate Ctrl key-down events within a configurable time window (default 1 second). Only triggers when the Project X window has focus.\n**Acceptance Criteria:**\n- Detects three distinct Ctrl key-down events (not holding Ctrl down)\n- Time window defaults to 1.0 seconds but is configurable via `kvm.toggle_window` in config.yaml\n- If the third Ctrl press occurs outside the time window, the counter resets\n- Only triggers when Project X window has focus (winit WindowEvent::Focused(true))\n- Both LeftCtrl and RightCtrl count toward the gesture (pressing either one contributes)\n- Gesture detection does not block egui keyboard processing — the event still reaches normal handlers\n- State transitions: passive → active, active → passive (cycling toggle)\n\n**Files to Touch:**\n- `input_forwarder/src/toggle.rs` — new file for gesture detection logic\n- Possibly: `windowing/src/window.rs` — forward focus events to toggle system"
+verify = "Detects three distinct Ctrl key-down events (not holding Ctrl down)"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "d-0-triple-ctrl-gesture-detection"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Toggle State Machine"
+description = "Implement the internal state machine that tracks KVM forwarding status (passive vs. active) and triggers appropriate actions on state change.\n\nOriginal v6 story:\n### Story D.1: Toggle State Machine\n**Priority:** P0 — Manages KVM active/passive state\n**Description:** Implement the internal state machine that tracks KVM forwarding status (passive vs. active) and triggers appropriate actions on state change.\n**Acceptance Criteria:**\n- State enum: `KvmState::Passive` → `KvmState::Active` → `KvmState::Passive`\n- Passive: CH9329 connected, no input forwarded\n- Active: CH9329 connected, input forwarded\n- On Passive→Active transition: send acknowledgment to overlay (for UI indicator)\n- On Active→Passive transition: send \"release all keys\" report immediately (safety net)\n- State persisted per-target (target A can be active while target B is passive)\n- State accessible via a simple getter for egui event handlers\n\n**Files to Touch:**\n- `input_forwarder/src/lib.rs` — add KvmState enum, state tracking\n- `input_forwarder/src/worker.rs` — integrate with worker's forwarding logic\n\n---"
+verify = "State enum: `KvmState::Passive` → `KvmState::Active` → `KvmState::Passive`"
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "d-1-toggle-state-machine"

@@ -1,0 +1,47 @@
+[[entry]]
+id = 0
+type = "story"
+title = "V4L2 Format Enumeration & Negotiation"
+description = "V4L2 Format Enumeration & Negotiation is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-9-story-00-v4l2-format-enumeration"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Per-Device Config Schema Update"
+description = "Per-Device Config Schema Update is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-9-story-01-per-device-config-schema-update"
+
+[[entry]]
+id = 2
+type = "story"
+title = "NV12 Capture + GPU Pipeline Wiring"
+description = "NV12 Capture + GPU Pipeline Wiring is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-9-story-02-nv12-capture-and-gpu-pipeline-wiring"
+
+[[entry]]
+id = 3
+type = "story"
+title = "MJPEG Decode Fallback for MacroSilicon"
+description = "MJPEG Decode Fallback for MacroSilicon is in place."
+verify = "Checked against the acceptance criteria in its plan."
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-9-story-03-mjpeg-decode-fallback-for-macrosilicon"

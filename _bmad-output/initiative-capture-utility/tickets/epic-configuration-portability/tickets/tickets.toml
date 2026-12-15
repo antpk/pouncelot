@@ -1,0 +1,23 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Externalized YAML Configuration"
+description = "Implement a parser to read all operational parameters (device paths, coordinates, shortcuts) from `~/.config/project-x/config.yaml`."
+verify = "Changing a device path in the YAML file updates the system without recompilation."
+covers = ["R5"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-5-story-01-externalized-yaml-configuration"
+
+[[entry]]
+id = 2
+type = "story"
+title = "State Persistence"
+description = "Ensure the current active feed ID is saved to the configuration or a state file so it persists across restarts."
+verify = "Closing and reopening the app restores the last active feed."
+covers = ["R5"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-5-story-02-state-persistence"

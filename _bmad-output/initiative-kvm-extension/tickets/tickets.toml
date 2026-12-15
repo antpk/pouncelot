@@ -1,0 +1,54 @@
+[[epic]]
+id = 1
+slug = "epic-input-forwarder-crate-foundation"
+title = "input_forwarder Crate Foundation"
+description = "Establish the new workspace crate and architecture for CH9329 serial communication."
+covers = ["R10", "R13"]
+
+[[epic]]
+id = 2
+slug = "epic-keyboard-forwarding"
+title = "Keyboard Forwarding"
+description = "Enable keyboard input forwarding from Project X to target via CH9329."
+covers = ["R1", "R5", "R11"]
+after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]
+
+[[epic]]
+id = 3
+slug = "epic-mouse-forwarding-relative-mode"
+title = "Mouse Forwarding (Relative Mode)"
+description = "Enable mouse input forwarding via CH9329 using relative coordinate deltas."
+covers = ["R2", "R11"]
+after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]
+
+[[epic]]
+id = 4
+slug = "epic-toggle-control-system"
+title = "Toggle Control System"
+description = "Implement the triple-Ctrl toggle gesture that enables/disables input forwarding."
+covers = ["R6", "R7"]
+after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]
+
+[[epic]]
+id = 5
+slug = "epic-ui-feedback-indicators"
+title = "UI Feedback & Indicators"
+description = "Provide clear visual feedback for toggle states and connection status."
+covers = ["R4", "R8"]
+after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]
+
+[[epic]]
+id = 6
+slug = "epic-configuration-integration-per-target-kvm-state"
+title = "Configuration Integration & Per-Target KVM State"
+description = "Enable per-target KVM configuration via YAML config file."
+covers = ["R3", "R9"]
+after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]
+
+[[epic]]
+id = 7
+slug = "epic-error-handling-resilience"
+title = "Error Handling & Resilience"
+description = "Ensure KVM errors do not crash the application or disrupt the video pipeline."
+covers = ["R12"]
+after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]

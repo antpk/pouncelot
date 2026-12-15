@@ -1,0 +1,23 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Workspace Initialization"
+description = "Set up the Rust workspace structure as defined in the Architecture Decision Document. This includes the `core_pipeline`, `cli_interface`, `device_manager`, and `project-x-types` crates."
+verify = "`cargo workspace` command works from the root."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "1-1"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Basic CI/CD & Build Pipeline"
+description = "Implement the Podman-based containerized build environment to ensure reproducible builds."
+verify = "A `Dockerfile` or Containerfile exists."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-1-story-02-cicd-build-pipeline"

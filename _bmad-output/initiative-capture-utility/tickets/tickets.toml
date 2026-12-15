@@ -1,0 +1,83 @@
+[[epic]]
+id = 1
+slug = "epic-foundation-workspace-setup"
+title = "Foundation & Workspace Setup"
+description = "Establish the modular Rust workspace and core development environment."
+covers = []
+
+[[epic]]
+id = 2
+slug = "epic-the-high-speed-pipeline"
+title = "The High-Speed Pipeline"
+description = "Implement the core video processing engine capable of sub-15ms latency."
+covers = ["R13"]
+
+[[epic]]
+id = 3
+slug = "epic-hardware-management-lifecycle"
+title = "Hardware Management & Lifecycle"
+description = "Ensure stable operation across device changes."
+covers = ["R7", "R8", "R9"]
+
+[[epic]]
+id = 4
+slug = "epic-the-zero-logic-interface"
+title = "The Zero-Logic Interface"
+description = "Implement the minimal, high-speed user interface."
+covers = ["R1", "R2", "R6"]
+
+[[epic]]
+id = 5
+slug = "epic-configuration-portability"
+title = "Configuration & Portability"
+description = "Enable easy, non-hardcoded setup."
+covers = ["R4", "R5", "R10", "R11"]
+
+[[epic]]
+id = 6
+slug = "epic-end-to-end-application-integration"
+title = "End-to-End Application Integration"
+description = "Wire all pipeline components into a runnable application showing live video in a decorationless winit window with wgpu rendering."
+covers = ["R1", "R3", "R10"]
+
+[[epic]]
+id = 7
+slug = "epic-distributable-build-pipeline"
+title = "Distributable Build Pipeline"
+description = "Produce an AppImage that runs on other machines without Rust, dev headers or FFmpeg dev libraries."
+covers = []
+
+[[epic]]
+id = 8
+slug = "epic-performance-optimization"
+title = "Performance Optimization"
+description = "Reduce CPU load from ~25-28% by eliminating per-frame allocation churn, caching heavy allocations, and removing hot-path I/O."
+covers = []
+
+[[epic]]
+id = 9
+slug = "epic-capture-format-negotiation-per-device-configuration"
+title = "Capture Format Negotiation & Per-Device Configuration"
+description = "Replace the hardcoded YUYV 1080p path with runtime V4L2 format negotiation and per-device resolution/format config."
+covers = ["R10"]
+
+[[epic]]
+id = 10
+slug = "epic-quality-ux-improvements"
+title = "Quality & UX Improvements"
+description = "Fix captured video quality, restore UI overlay interactivity, and add audio passthrough from capture cards."
+covers = ["R2", "R12"]
+
+[[epic]]
+id = 11
+slug = "epic-reliability-usability-critical-fixes"
+title = "Reliability & Usability — Critical Fixes"
+description = "Fix critical bugs from the May 2026 review that block first-run usability, visual feedback, and production readiness."
+covers = ["R3", "R10", "R13"]
+
+[[epic]]
+id = 12
+slug = "epic-correctness-performance-maintainability-hardening"
+title = "Correctness, Performance & Maintainability Hardening"
+description = "Address deep technical issues affecting correctness, latency reliability, crash resilience, and maintainability."
+covers = []

@@ -1,0 +1,47 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Windowing & Decorationless Mode"
+description = "Implement the GTK4/Wayland window management to ensure a decorationless window snaps to X/Y coordinates on startup."
+verify = "Window launches without title bars or borders."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-4-story-01-windowing-decorationless-mode"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Direct-Access Navigation"
+description = "Implement numeric key `[0-9]` switching and sequential cycling via the `cli_interface` and `core_pipeline`."
+verify = "Pressing `[n]` switches the feed within the latency budget."
+covers = ["R2", "R1", "R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-4-story-02-direct-access-navigation"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Transient Visual Feedback"
+description = "Implement the `eggui` transient overlay that flashes the Feed ID for ~200ms upon a successful switch."
+verify = "The flash is visible but does not cause frame stutter."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-4-story-03-transient-visual-feedback"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Critical Error Overlay"
+description = "Implement the high-visibility error state if the active device is lost."
+verify = "A red border or \"SIGNAL LOST\" text appears immediately upon active device failure."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-4-story-04-critical-error-overlay"

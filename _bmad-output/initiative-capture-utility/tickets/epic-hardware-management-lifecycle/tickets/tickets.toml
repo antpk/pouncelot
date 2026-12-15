@@ -1,0 +1,23 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Persistent Device Mapping"
+description = "Implement logic to map human-readable names to hardware device paths using `/dev/v4l/by-id/`."
+verify = "System can resolve a name (e.g., \"Main Capture Card\") to a path that survives reboots."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-3-story-01-persistent-device-mapping"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Hot-Plugging Resilience"
+description = "Implement the `device_manager` logic to detect when a device is connected or disconnected."
+verify = "The system detects a disconnect event without crashing."
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "epic-3-story-02-hot-plugging-resilience"

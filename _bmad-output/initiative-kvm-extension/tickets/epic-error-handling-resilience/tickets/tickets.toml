@@ -1,0 +1,35 @@
+[[entry]]
+id = 0
+type = "story"
+title = "Structured Error Types for input_forwarder"
+description = "Define structured error types for all failure modes in the input_forwarder crate. Replace any use of `.unwrap()` with Result-returning functions.\n\nOriginal v6 story:\n### Story G.0: Structured Error Types for input_forwarder\n**Priority:** P0 — Required by architecture invariants (input_forwarder exempt from `panic = \"abort\"`)\n**Description:** Define structured error types for all failure modes in the input_forwarder crate. Replace any use of `.unwrap()` with Result-returning functions.\n**Acceptance Criteria:**\n- Error enum: `KvmError::SerialPort(serialport::Error)`, `KvmError::Timeout`, `KvmError::AckError(u8)`, `KvmError::ProtocolInvalid`\n- All public API methods return `Result<T, KvmError>`\n- Worker thread catches internal errors and logs them instead of panicking\n- No `.unwrap()` calls in input_forwarder crate (audit with `cargo clippy -- -D warnings`)\n- Error descriptions include actionable guidance (e.g., \"serial port not found: /dev/serial/by-id/... — verify CH9329 is connected\")\n\n**Files to Touch:**\n- `input_forwarder/src/error.rs` — KvmError enum\n- All existing files in input_forwarder — replace unwrap() with Result propagation"
+verify = "Error enum: `KvmError::SerialPort(serialport::Error)`, `KvmError::Timeout`, `KvmError::AckError(u8)`, `KvmError::ProtocolInvalid`"
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "g-0-structured-error-types-for-input-forwarder"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Serial Port Disconnection Detection + Auto-Reconnect"
+description = "Implement detection of CH9329 serial port disconnection (via worker thread error) and initiate automatic reconnection attempts when the port becomes available again.\n\nOriginal v6 story:\n### Story G.1: Serial Port Disconnection Detection + Auto-Reconnect\n**Priority:** P1 — Critical for real-world reliability\n**Description:** Implement detection of CH9329 serial port disconnection (via worker thread error) and initiate automatic reconnection attempts when the port becomes available again.\n**Acceptance Criteria:**\n- Worker detects disconnection via serialport write/read error or `is_open()` returning false\n- On disconnect: set forwarding to passive state, log error, send notification to overlay\n- Attempt reconnection every 5 seconds (configurable) if port path still exists in filesystem\n- If reconnection succeeds: transition back to previous state (active or passive), log success\n- If port is physically removed and later reconnected: detect new device enumeration event and attempt connection\n- Video pipeline continues uninterrupted during disconnect/reconnect cycles\n- Maximum 3 consecutive retry failures before giving up (wait for manual intervention or full reconnect)\n\n**Files to Touch:**\n- `input_forwarder/src/worker.rs` — add reconnect loop logic\n- `input_forwarder/src/lib.rs` — error reporting integration"
+verify = "Worker detects disconnection via serialport write/read error or `is_open()` returning false"
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "g-1-serial-port-disconnection-detection-auto-reconnect"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Distro-Aware Permission Handling"
+description = "At startup, probe the target distro to determine the correct dialout group (dialout on Debian/Ubuntu, uucp on Arch) and suggest the appropriate group if permission is denied.\n\nOriginal v6 story:\n### Story G.2: Distro-Aware Permission Handling\n**Priority:** P1 — Prevents first-run KVM failure\n**Description:** At startup, probe the target distro to determine the correct dialout group (dialout on Debian/Ubuntu, uucp on Arch) and suggest the appropriate group if permission is denied.\n**Acceptance Criteria:**\n- Probe `/etc/group` for presence of `dialout` or `uucp` groups\n- If CH9329 port access is denied: check which group the current user belongs to\n- Display clear overlay message: \"Permission denied. Add your user to the 'uucp' group and re-login.\"\n- No automated group modification in Phase 2 (documentation only)\n- Error message includes both the group suggestion and steps to apply the change\n- Works correctly on Arch Linux (uucp), Debian/Ubuntu (dialout), and other distros\n\n**Files to Touch:**\n- `input_forwarder/src/worker.rs` — add permission check logic\n- Optionally: `input_forwarder/src/error.rs` — add permission-specific error variant\n\n---"
+verify = "Probe `/etc/group` for presence of `dialout` or `uucp` groups"
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+v6_key = "g-2-distro-aware-permission-handling"
