@@ -1,40 +1,40 @@
 installation:
   version: 6.11.0
   installDate: 2026-08-17T10:28:47.304Z
-  lastUpdated: 2026-08-17T10:28:47.304Z
+  lastUpdated: 2026-08-22T17:31:00.705Z
 modules:
   - name: core
     version: 6.11.0
     installDate: 2026-08-17T10:28:47.058Z
-    lastUpdated: 2026-08-17T10:28:47.299Z
+    lastUpdated: 2026-08-22T17:31:00.700Z
     source: built-in
     npmPackage: null
     repoUrl: null
   - name: bmm
     version: 6.11.0
     installDate: 2026-08-17T10:28:47.099Z
-    lastUpdated: 2026-08-17T10:28:47.299Z
+    lastUpdated: 2026-08-22T17:31:00.701Z
     source: built-in
     npmPackage: null
     repoUrl: null
   - name: bmad-loop
-    version: v0.10.0
+    version: v0.11.0
     installDate: 2026-08-17T10:28:47.107Z
-    lastUpdated: 2026-08-17T10:28:47.302Z
+    lastUpdated: 2026-08-22T17:31:00.703Z
     source: external
     npmPackage: null
     repoUrl: https://github.com/bmad-code-org/bmad-loop
     channel: stable
-    sha: 8d33e927d42158e034ba28043d1ce4c9ee237716
+    sha: 3e8f1e2ba7be39d99a3e88a00cd63c8cb2c7899d
   - name: tea
-    version: v1.23.1
+    version: v1.23.3
     installDate: 2026-08-17T10:28:47.243Z
-    lastUpdated: 2026-08-17T10:28:47.304Z
+    lastUpdated: 2026-08-22T17:31:00.705Z
     source: external
     npmPackage: bmad-method-test-architecture-enterprise
     repoUrl: https://github.com/bmad-code-org/bmad-method-test-architecture-enterprise
     channel: stable
-    sha: 691bcf48e2e23fb241ad1fbef09ef14fb479798c
+    sha: ee292979a36d4eda5c1a6fd23ad1a5b4e7aef48c
 ides:
   - antigravity
   - pi
