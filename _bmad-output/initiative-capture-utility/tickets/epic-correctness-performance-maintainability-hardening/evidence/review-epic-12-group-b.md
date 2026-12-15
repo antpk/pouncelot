@@ -24,7 +24,7 @@
 **Files Changed (commit diff):**
 - `windowing/src/renderer.rs` — Core implementation (252 lines changed: 177 insertions, 153 deletions)
 - `_bmad-output/implementation-artifacts/12-1-replace-raw-pointers-in-renderer-with-safe-alternatives.md` — Story artifact updated to "done"
-- `_bmad-output/implementation-artifacts/sprint-status.yaml` — Status set to `done`
+- `_bmad-output/initiative-kvm-extension/archive-v6/sprint-status.yaml` — Status set to `done`
 
 **Implementation details:**
 - Replaced **3 raw pointer fields** in the `Renderer` struct from `*mut wgpu::Texture` to `Option<wgpu::Texture>`:
@@ -70,7 +70,7 @@
 **Files Changed (commit diff):**
 - `core_pipeline/src/audio.rs` — Core implementation (143 lines changed: 213 insertions, 40 deletions)
 - `_bmad-output/implementation-artifacts/12-2-consolidate-audio-module-error-handling.md` — Story artifact updated to "done"
-- `_bmad-output/implementation-artifacts/sprint-status.yaml` — Status set to `done`
+- `_bmad-output/initiative-kvm-extension/archive-v6/sprint-status.yaml` — Status set to `done`
 
 **Implementation details:**
 
@@ -130,7 +130,7 @@
 
 **Files Changed (abandonment diff):**
 - `_bmad-output/implementation-artifacts/12-4-frame-dedup-prevention.md` — Story artifact updated to "abandoned" with detailed rationale
-- `_bmad-output/implementation-artifacts/sprint-status.yaml` — Status set to `abandoned`
+- `_bmad-output/initiative-kvm-extension/archive-v6/sprint-status.yaml` — Status set to `abandoned`
 
 **Initial implementation (before abandonment):**
 The developer implemented hash-based frame dedup using FNV-1a:

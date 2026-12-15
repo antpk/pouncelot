@@ -303,7 +303,7 @@ The MJPEG benchmark is a stub that prints text and returns nothing. No real vide
 2. Keep a "mock mode" benchmark that uses the existing mock capture provider for CI testing where no hardware is available
 3. The MJPEG benchmark should be re-implemented to actually decode N MJPEG frames from a test file and measure throughput (frames/sec)
 4. Add output formatting: CSV or JSON output option for regression tracking
-5. Benchmark results should be written to `_bmad-output/implementation-artifacts/baseline-performance.md` (or similar artifact path) per the existing convention
+5. Benchmark results should be written to `_bmad-output/initiative-capture-utility/tickets/epic-performance-optimization/evidence/baseline-performance.md` (or similar artifact path) per the existing convention
 
 **Acceptance Criteria:**
 - `run_benchmark()` processes actual video frames through capture → convert → render pipeline

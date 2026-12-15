@@ -108,10 +108,10 @@ test2/
 
 ### References
 
-- [PRD#FR11](../../planning-artifacts/prd.md#fr11-the-system-can-maintain-the-state-of-the-current-active-feed-across-restarts) — Functional Requirement 11
-- [Epics#5.2](../../epics-and-stories/epics-and-stories.md#story-52-state-persistence) — Story definition
-- [Architecture#Configuration Strategy](../../planning-artifacts/architecture.md#configuration-strategy) — YAML config in `~/.config/`
-- [Architecture#Error Handling](../../planning-artifacts/architecture.md#error-handling-philosophy) — Result for management layer
+- [PRD#FR11](../../../../archive/prd.md#fr11-the-system-can-maintain-the-state-of-the-current-active-feed-across-restarts) — Functional Requirement 11
+- [Epics#5.2](../../../archive-v6/capture-utility-epics-list.md#story-52-state-persistence) — Story definition
+- [Architecture#Configuration Strategy](../../../architecture-capture-utility/architecture-capture-utility.md#configuration-strategy) — YAML config in `~/.config/`
+- [Architecture#Error Handling](../../../architecture-capture-utility/architecture-capture-utility.md#error-handling-philosophy) — Result for management layer
 
 ## Dev Agent Record
 

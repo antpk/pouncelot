@@ -7,7 +7,7 @@
 - `_bmad-output/planning-artifacts/architecture.md` (Architecture Decision Document)
 - `_bmad-output/planning-artifacts/component-strategy.md` (Component Strategy)
 - `_bmad-output/epics-and-stories/epics-and-stories.md` (Epics & Stories)
-- `_bmad-output/implementation-artifacts/sprint-status.yaml` (Sprint Status)
+- `_bmad-output/initiative-kvm-extension/archive-v6/sprint-status.yaml` (Sprint Status)
 - `_bmad-output/project-context.md` (Project Context / AI Rules)
 
 ---

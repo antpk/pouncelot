@@ -33,7 +33,7 @@ This is a prerequisite story — no code changes beyond instrumentation. It give
 - [x] **AC-4:** Baseline CPU measurement captured
   - Run for at least 60 seconds at 1080p with stable video content
   - Record: average CPU%, peak CPU%, frame rate, frame time p50/p95/p99
-  - Save to `_bmad-output/implementation-artifacts/baseline-performance.md`
+  - Save to `_bmad-output/initiative-capture-utility/tickets/epic-performance-optimization/evidence/baseline-performance.md`
 - [x] **AC-5:** Instrumentation uses `log::debug!()` or a lightweight ring buffer — no `eprintln` in the per-frame path (to avoid skewing measurements)
   - The existing `eprintln` debug statements should be removed (see Story 8.4)
 
@@ -60,7 +60,7 @@ This is a prerequisite story — no code changes beyond instrumentation. It give
 ### 4. Capture baseline metrics
 - [x] Run the application for 60+ seconds with stable video — **completed**: 75s run via Elgato HD60 X at 1920×1080
 - [x] Record average CPU%, peak CPU%, FPS, frame time percentiles — **captured**: 58.5 FPS, p50=3.42ms, p95=4.36ms, p99=4.56ms
-- [x] Save to `_bmad-output/implementation-artifacts/baseline-performance.md` — updated with real baseline metrics
+- [x] Save to `_bmad-output/initiative-capture-utility/tickets/epic-performance-optimization/evidence/baseline-performance.md` — updated with real baseline metrics
 
 ### 5. Remove existing eprintln debug statements (preparation for Story 8.4)
 - [x] Remove `eprintln!` from `render()` cycle logging (periodic frame render timing + skip logging)
@@ -73,7 +73,7 @@ This is a prerequisite story — no code changes beyond instrumentation. It give
 - `windowing/src/window.rs` — added Instant timing around handle_frame and render in both RedrawRequested handlers; replaced eprintln with debug!; frame counter moved to module-level static AtomicU64
 - `core_pipeline/src/frame_converter.rs` — added 4-phase timing in convert_yuv420_to_rgb24(); replaced SPLIT_COUNTER eprintln with debug!; added CONVERSION_COUNTER periodic detailed logging
 - `cli_interface/src/main.rs` — added 3-phase timing (capture/send/notify) in capture thread; replaced all per-frame eprintln with debug!; added backpressure detection (>1ms send block)
-- `_bmad-output/implementation-artifacts/baseline-performance.md` — created baseline measurement template with log parsing instructions
+- `_bmad-output/initiative-capture-utility/tickets/epic-performance-optimization/evidence/baseline-performance.md` — created baseline measurement template with log parsing instructions
 
 ## Change Log
 - **2026-05-12:** Instrumented hot paths with precise timing (Stories 8.0 tasks 1-5 complete). All debug output migrated from eprintln to log::debug! for zero-measurement-overhead.

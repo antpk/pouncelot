@@ -1,6 +1,6 @@
 ---
 stepsCompleted: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-inputDocuments: ['_bmad-output/planning-artifacts/prd.md', '_bmad-output/planning-artifacts/ux-design-specification.md', '_bmad-output/product_brief_capture_utility.md']
+inputDocuments: ['_bmad-output/archive/prd.md', '_bmad-output/planning-artifacts/ux-design-specification.md', '_bmad-output/product_brief_capture_utility.md']
 workflowType: 'architecture'
 project_name: 'test2'
 user_name: 'Ant'

@@ -6,7 +6,7 @@ created: 2026-07-04
 
 # PRD Final State — Project X (Obsidian Velocity)
 
-**Document Purpose:** This document supersedes the original PRD (`planning-artifacts/prd.md`, dated 2026-04-10). It documents the final state of what was planned versus what was built across all 12 epics. Use this as the authoritative baseline before starting any Phase 2 planning.
+**Document Purpose:** This document supersedes the original PRD (`_bmad-output/archive/prd.md`, dated 2026-04-10). It documents the final state of what was planned versus what was built across all 12 epics. Use this as the authoritative baseline before starting any Phase 2 planning.
 
 **Date:** 2026-07-04  
 **Author:** Synthesized from PRD, PRD v2 reconciliation, architecture doc, technical reality doc, sprint plan, and all retrospectives  
@@ -188,7 +188,7 @@ This replaces the ad-hoc "open AC" pattern. All known risks are tracked here:
 
 ## PRD v1 Status: Archived
 
-**The original PRD (`prd.md`, April 10, 2026) is now superseded by this document.** It is retained in `_bmad-output/planning-artifacts/prd.md` for historical reference but should not be used as a planning document.
+**The original PRD (`prd.md`, April 10, 2026) is now superseded by this document.** It is retained in `_bmad-output/archive/prd.md` for historical reference but should not be used as a planning document.
 
 **Why:** Six material deviations occurred during implementation (Python→Rust, GTK4→winit+wgpu, scope expansion from ~5 to 12 epics, AppImage deployment, audio without sync, YAML-only config). The validation report from May 2026 rated the PRD's scoping discipline as "Weak" — confirmed by this reconciliation.
 

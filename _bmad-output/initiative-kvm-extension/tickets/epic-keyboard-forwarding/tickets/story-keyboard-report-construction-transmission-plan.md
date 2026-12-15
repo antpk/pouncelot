@@ -132,7 +132,7 @@ pub struct InputReport {
 
 ## Prior builds
 
-### From `implementation-artifacts/specs/story-b1-keyboard-report-construction-transmission.md`
+### From `_bmad-output/initiative-kvm-extension/archive-v6/story-b1-keyboard-report-construction-transmission.md`
 
 # Story B.1: Keyboard Report Construction & Transmission
 

@@ -1,6 +1,6 @@
 ---
 stepsCompleted: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-inputDocuments: ['/home/user/test2/_bmad-output/planning-artifacts/prd.md']
+inputDocuments: ['/home/user/test2/_bmad-output/archive/prd.md']
 project_name: 'Project X'
 ---
 

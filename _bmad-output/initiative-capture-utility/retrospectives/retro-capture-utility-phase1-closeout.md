@@ -259,7 +259,7 @@ Hash-based frame dedup was implemented but abandoned during testing because it i
 
 ## Appendix: Deferred Work Inventory (All Time)
 
-See also `_bmad-output/implementation-artifacts/deferred-work.md` for itemized deferred items from code reviews. The most significant open items have been elevated to the debt ledger above. Items marked "resolved" in that file but not reflected here should be archived.
+See also `_bmad-output/initiative-capture-utility/deferred-work.md` for itemized deferred items from code reviews. The most significant open items have been elevated to the debt ledger above. Items marked "resolved" in that file but not reflected here should be archived.
 
 **Summary:** 3 P0, 3 P1, 5 P2, 4 P3 = **15 open debt items**. 6 resolved (raw pointer UB, audio unwraps, frame leak fix 12-3, double-locking fix 12-0, benchmark infra fix 11-6, CI pipeline).
 

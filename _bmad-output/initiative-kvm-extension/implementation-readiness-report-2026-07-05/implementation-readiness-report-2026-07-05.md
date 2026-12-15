@@ -24,9 +24,9 @@ created: 2026-07-05
 
 | Document Type | Source File | Status |
 |---|---|---|
-| PRD | `_bmad-output/planning-artifacts/prds/prd-kvm-extension-2026-07-04/prd.md` | ✅ Found |
-| Architecture | `_bmad-output/planning-artifacts/design/kvm-extension-architecture.md` | ✅ Found |
-| Epics & Stories | `_bmad-output/planning-artifacts/epics-and-stories/kvm-extension-2026-07-04.md` | ✅ Found |
+| PRD | `_bmad-output/initiative-kvm-extension/prd-kvm-extension-2026-07-04/prd-kvm-extension-2026-07-04.md` | ✅ Found |
+| Architecture | `_bmad-output/initiative-kvm-extension/architecture-kvm-extension/architecture-kvm-extension.md` | ✅ Found |
+| Epics & Stories | `_bmad-output/initiative-kvm-extension/archive-v6/kvm-extension-2026-07-04.md` | ✅ Found |
 | UX Design | *(none)* | ⚠️ Not found (minor gap — accepted by user) |
 | Research | `research/ch9329-kvm-integration.md`, `research/technical-osd-overlay-rendering-wgpu-research-20260704.md` | ✅ Found |
 | Implementation Readiness | `readiness/kvm-implementation-readiness-check.md` | ✅ Exists (from prior run) |

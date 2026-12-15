@@ -107,7 +107,7 @@ All functions are `const fn`. The enum uses `#[repr(u8)]` so discriminant-to-val
 
 ## Prior builds
 
-### From `implementation-artifacts/specs/story-b0-keycode-mapping.md`
+### From `_bmad-output/initiative-kvm-extension/archive-v6/story-b0-keycode-mapping.md`
 
 # Story B.0: Keycode Mapping Table — Spec
 

@@ -112,8 +112,8 @@ Added 10 unit tests confirming this behavior through direct FrameGuard inspectio
 ## File List
 - `_bmad-output/implementation-artifacts/12-3-fix-frameconverter-panic-leak.md` — Updated story (ACs, tasks, dev record, review findings, status)
 - `core_pipeline/src/frame_converter.rs` — Added 12 unit tests for panic-safety verification (Story 12.3); applied 5 patches from code review
-- `_bmad-output/implementation-artifacts/sprint-status.yaml` — Updated last_updated timestamp
-- `_bmad-output/implementation-artifacts/deferred-work.md` — Appended deferred findings from code review
+- `_bmad-output/initiative-kvm-extension/archive-v6/sprint-status.yaml` — Updated last_updated timestamp
+- `_bmad-output/initiative-capture-utility/deferred-work.md` — Appended deferred findings from code review
 
 ## Change Log
 - **2026-05-21**: Story 12.3 complete — verified FrameGuard implementation across all 3 convert functions; added 12 unit tests covering take/restore, self-heal on None frames, input validation, error recovery, and Drop behavior. All 148 core_pipeline tests pass.

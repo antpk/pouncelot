@@ -5,7 +5,7 @@ created: 2026-07-04
 updated: 2026-07-04
 version: 1.0
 author: Ant (Product), Winston (Architecture)
-based-on: Project X Product Brief (_bmad-output/planning-artifacts/briefs/brief-test2-2026-07-04/brief.md)
+based-on: Project X Product Brief (_bmad-output/initiative-kvm-extension/brief-test2-2026-07-04/brief-test2-2026-07-04.md)
 type: prd
 ---
 
@@ -230,9 +230,9 @@ Phase 2 is considered successful when:
 | Dependency | Status | Notes |
 |------------|--------|-------|
 | MVP Epics 1–12 | ✅ Complete | All existing functionality provides the baseline for KVM integration. |
-| PRD v2 Reconciliation | ✅ Available | `_bmad-output/planning-artifacts/prds/prd-project-x-2026-05-22/prd-v2-reconciliation.md` |
-| CH9329 Technical Research | ✅ Available | `_bmad-output/planning-artifacts/research/ch9329-kvm-integration.md` |
-| Existing Architecture (component strategy, epics list) | ✅ Available | `_bmad-output/planning-artifacts/design/` |
+| PRD v2 Reconciliation | ✅ Available | `_bmad-output/archive/prd-project-x-2026-05-22/prd-v2-reconciliation.md` |
+| CH9329 Technical Research | ✅ Available | `_bmad-output/initiative-kvm-extension/research-ch9329-kvm-integration/research-ch9329-kvm-integration.md` |
+| Existing Architecture (component strategy, epics list) | ✅ Available | `_bmad-output/initiative-capture-utility/` (component-strategy-capture-utility/, archive-v6/capture-utility-epics-list.md) |
 | CH9329 Hardware Module | 🔄 Required for testing | User has a base CH9329 module; confirm availability before sprint starts. |
 | Capture cards for target validation | 🔄 Required for testing | At least one working capture card needed per target platform family. |
 
