@@ -28,6 +28,12 @@ use ffmpeg_next::software::scaling::flag::Flags;
 use ffmpeg_next::format::pixel::Pixel;
 use log::{debug, error};
 
+/// Number of AVFrame allocations performed by `ensure_frames`. Test-only:
+/// the reuse tests assert a zero delta across two same-size conversions to
+/// prove the cached frames are reused instead of reallocated.
+#[cfg(test)]
+static TEST_FRAME_ALLOC_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// RAII guard that temporarily takes ownership of the source/destination Video
 /// frames from a converter during processing. The guard holds a mutable
 /// reference to the converter, so Drop restores the frames on every exit path
@@ -169,11 +175,15 @@ impl VideoConverter {
             // Allocate source frame
             let mut src = Video::empty();
             unsafe { src.alloc(src_fmt, src_w, src_h); }
+            #[cfg(test)]
+            TEST_FRAME_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.src_frame = Some(src);
 
             // Allocate destination frame
             let mut dst = Video::empty();
             unsafe { dst.alloc(dst_fmt, dst_w, dst_h); }
+            #[cfg(test)]
+            TEST_FRAME_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.dst_frame = Some(dst);
 
             // Update tracking fields
@@ -1608,5 +1618,78 @@ mod tests {
                 debug!("swscale unavailable, skipped content validation");
             }
         }
+    }
+
+    #[test]
+    fn test_frames_reused_across_same_size_conversions() {
+        // Two conversions at the same resolution must reuse the cached
+        // src/dst AVFrames instead of reallocating — the old code freed the
+        // frames on the success path (the guard never restored them) and
+        // reallocated them on the next frame (2 AVFrame allocs per frame).
+        let mut converter = VideoConverter::new();
+
+        let width = 4u32;
+        let height = 4u32;
+        // YUV420P plane sizes: Y = w*h, U = V = (w/2)*(h/2)
+        let yuv_data = vec![128u8; (width * height + 2 * (width / 2) * (height / 2)) as usize];
+
+        let before = TEST_FRAME_ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+
+        // First call allocates the frames. The conversion outcome depends on
+        // swscale availability; frame reuse is what this test verifies.
+        let _ = converter.convert_yuv420_to_rgb24(&yuv_data, width, height);
+        let after_first = TEST_FRAME_ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after_first - before,
+            2,
+            "first conversion must allocate exactly the src + dst frames"
+        );
+
+        // Second call at the same size must reuse both frames — zero allocations.
+        let _ = converter.convert_yuv420_to_rgb24(&yuv_data, width, height);
+        let after_second = TEST_FRAME_ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after_second - after_first,
+            0,
+            "same-size conversion must reuse the cached frames (no reallocation)"
+        );
+    }
+
+    #[test]
+    fn test_resolution_change_rebuilds_sws_context() {
+        // The stale-context bug: ensure_frames overwrote the stored dimensions
+        // that get_context compared against, so after a resolution change at
+        // the same pixel format the stale swscale context was reused and every
+        // context.run failed (black video until restart). ctx_params now tracks
+        // the context's own parameters independently and must follow the request.
+        let mut converter = VideoConverter::new();
+
+        // 4x4 YUV420P: Y = 16 bytes, U = V = 4 bytes each
+        let yuv4 = vec![128u8; 4 * 4 + 2 * (2 * 2)];
+        let _ = converter.convert_yuv420_to_rgb24(&yuv4, 4, 4);
+        let ctx4 = converter.ctx_params;
+
+        // 8x8 YUV420P: Y = 64 bytes, U = V = 16 bytes each
+        let yuv8 = vec![128u8; 8 * 8 + 2 * (4 * 4)];
+        let _ = converter.convert_yuv420_to_rgb24(&yuv8, 8, 8);
+        let ctx8 = converter.ctx_params;
+
+        // The cached context parameters must match each request — recorded for
+        // 4x4 first, then rebuilt for 8x8.
+        assert_eq!(
+            ctx4.map(|p| (p.0, p.1, p.2, p.3, p.4, p.5)),
+            Some((Pixel::YUV420P, 4, 4, Pixel::RGB24, 4, 4)),
+            "ctx_params must record the 4x4 request"
+        );
+        assert_eq!(
+            ctx8.map(|p| (p.0, p.1, p.2, p.3, p.4, p.5)),
+            Some((Pixel::YUV420P, 8, 8, Pixel::RGB24, 8, 8)),
+            "ctx_params must be rebuilt for the 8x8 request"
+        );
+        assert_ne!(
+            ctx4,
+            ctx8,
+            "the swscale context must be rebuilt when resolution changes"
+        );
     }
 }
