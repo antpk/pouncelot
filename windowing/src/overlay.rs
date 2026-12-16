@@ -563,11 +563,13 @@ impl Overlay {
             Some(v) => v,
             None => return,
         };
-        // Alpha envelope: fade in, hold, fade out; 0.0 once finished.
-        let alpha = toggle_envelope_alpha(start.elapsed());
-        if alpha <= 0.0 {
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS) {
             return;
         }
+
+        // Alpha envelope: fade in, hold, fade out.
+        let alpha = toggle_envelope_alpha(elapsed);
 
         let (label, tint) = match color {
             FeedbackColor::Green => ("KVM ACTIVE", Color32::from_rgb(30, 140, 60)),
@@ -883,6 +885,140 @@ mod tests {
                 text,
                 pos
             );
+            assert!(
+                pos.y >= 0.0 && pos.y + size.y <= 720.0,
+                "text {:?} at {:?} escapes the 720px screen",
+                text,
+                pos
+            );
         }
+    }
+
+    #[test]
+    fn osd_alpha_visibility_window() {
+        let t0 = Instant::now();
+        let until = t0 + Duration::from_millis(OSD_TIMEOUT_MS);
+
+        // Fully visible at the start of the window.
+        assert_eq!(osd_alpha(Some(until), t0), 1.0);
+        // Still visible well into the window. The old `until.elapsed()` code
+        // saturated to 0 for a future instant and kept the OSD visible ~6 s
+        // (3 s window plus 3 s of phantom "elapsed" time).
+        assert!(osd_alpha(Some(until), t0 + Duration::from_millis(2_900)) > 0.0);
+        // Fading during the last OSD_FADE_MS (2.7 s - 3.0 s).
+        let at_fade_start = osd_alpha(Some(until), t0 + Duration::from_millis(2_700));
+        assert!((at_fade_start - 1.0).abs() < 1e-3, "fade-start alpha {at_fade_start}");
+        let mid_fade = osd_alpha(Some(until), t0 + Duration::from_millis(2_850));
+        assert!(mid_fade > 0.0 && mid_fade < 1.0, "mid-fade alpha {mid_fade}");
+        // Invisible from the deadline onward — including 3.1 s, where the old
+        // saturated-elapsed() code still reported visible.
+        assert_eq!(osd_alpha(Some(until), until), 0.0);
+        assert_eq!(osd_alpha(Some(until), until + Duration::from_millis(100)), 0.0);
+        // Never shown.
+        assert_eq!(osd_alpha(None, t0), 0.0);
+    }
+
+    #[test]
+    fn toggle_envelope_alpha_boundaries() {
+        let ms = Duration::from_millis;
+        // Fade-in: 30 ms ramp from 0.
+        assert!(toggle_envelope_alpha(ms(0)) < 1e-6);
+        let half_in = toggle_envelope_alpha(ms(15));
+        assert!((half_in - 0.5).abs() < 1e-3, "15 ms alpha {half_in}");
+        assert_eq!(toggle_envelope_alpha(ms(TOGGLE_FADE_IN_MS)), 1.0);
+        // Hold region.
+        assert_eq!(toggle_envelope_alpha(ms(1_000)), 1.0);
+        // Fade-out: 70 ms ramp ending at TOGGLE_INDICATOR_DURATION_MS.
+        let half_out = toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS - 35));
+        assert!((half_out - 0.5).abs() < 1e-3, "1465 ms alpha {half_out}");
+        // Finished.
+        assert_eq!(toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS)), 0.0);
+        assert_eq!(toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS + 100)), 0.0);
+    }
+
+    #[test]
+    fn needs_repaint_tracks_timed_elements() {
+        let mut overlay = Overlay::default();
+        assert!(!overlay.needs_repaint(), "fresh overlay should not force repaints");
+
+        overlay.show_osd();
+        assert!(overlay.needs_repaint(), "visible OSD needs repaint");
+
+        let mut overlay = Overlay::default();
+        overlay.show_toggle_indicator(true);
+        assert!(overlay.needs_repaint(), "toggle indicator needs repaint");
+
+        let mut overlay = Overlay::default();
+        overlay.flash_feed_id(0);
+        assert!(overlay.needs_repaint(), "feed flash needs repaint");
+    }
+
+    #[test]
+    fn state_generation_increments_on_overlay_changes() {
+        let mut overlay = Overlay::default();
+        let gen0 = overlay.state_generation();
+
+        overlay.set_instability(true);
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+        overlay.set_instability(true); // identical — no bump
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        assert_eq!(overlay.state_generation(), gen0 + 2);
+        overlay.set_kvm_connection_status("Disconnected".to_string()); // identical
+        assert_eq!(overlay.state_generation(), gen0 + 2);
+
+        // Timed triggers also bump the generation so window.rs redraws
+        // immediately even with no video frames.
+        overlay.flash_feed_id(1);
+        assert_eq!(overlay.state_generation(), gen0 + 3);
+        overlay.show_pulse(FeedbackColor::Green);
+        assert_eq!(overlay.state_generation(), gen0 + 4);
+        overlay.show_toggle_indicator(true);
+        assert_eq!(overlay.state_generation(), gen0 + 5);
+        overlay.show_osd();
+        assert_eq!(overlay.state_generation(), gen0 + 6);
+
+        // OSD info bumps only when the info actually changes.
+        overlay.update_osd_info("Cam", 1920, 1080, true);
+        assert_eq!(overlay.state_generation(), gen0 + 7);
+        overlay.update_osd_info("Cam", 1920, 1080, true); // identical
+        assert_eq!(overlay.state_generation(), gen0 + 7);
+        overlay.update_osd_info("Cam", 1280, 720, true);
+        assert_eq!(overlay.state_generation(), gen0 + 8);
+    }
+
+    #[test]
+    fn kvm_status_pill_visible_when_osd_hidden() {
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        let texts = rendered_texts(&overlay);
+        assert!(joined(&texts).contains("Disconnected"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn kvm_status_pill_hidden_when_connected() {
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Connected".to_string());
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("Connected"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn with_alpha_preserves_opaque_colors_and_scales_premultiplied() {
+        // Factor 1.0 leaves opaque colors untouched.
+        let opaque = Color32::from_rgb(200, 100, 50);
+        assert_eq!(with_alpha(opaque, 1.0), opaque);
+
+        // Factor 0.5 halves the stored premultiplied alpha — and scales the
+        // premultiplied rgb with it. The old code kept the premultiplied rgb
+        // and only rebuilt alpha via from_rgba_unmultiplied, which
+        // double-premultiplied (darkened) translucent non-black colors.
+        let translucent = Color32::from_rgba_unmultiplied(200, 100, 50, 200);
+        let faded = with_alpha(translucent, 0.5);
+        assert_eq!(faded.a(), 100);
+        assert!((faded.r() as f32 - translucent.r() as f32 * 0.5).abs() <= 1.0);
+        assert!((faded.g() as f32 - translucent.g() as f32 * 0.5).abs() <= 1.0);
+        assert!((faded.b() as f32 - translucent.b() as f32 * 0.5).abs() <= 1.0);
     }
 }
