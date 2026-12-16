@@ -21,6 +21,7 @@
 /// - R, G, B bytes interleaved: width × height × 3 bytes
 /// - No alpha channel (alpha is added by the renderer)
 
+use ffmpeg_next::Error;
 use ffmpeg_next::frame::Video;
 use ffmpeg_next::software::scaling::context::Context;
 use ffmpeg_next::software::scaling::flag::Flags;
@@ -104,8 +105,11 @@ pub struct VideoConverter {
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
-    src_format: Pixel,
-    dst_format: Pixel,
+    /// Parameters of the cached swscale context (source/destination format,
+    /// dimensions, flags). Tracked separately from the frame allocation
+    /// dimensions so `get_context()` can detect stale contexts without
+    /// interfering with `ensure_frames()` state.
+    ctx_params: Option<(Pixel, u32, u32, Pixel, u32, u32, Flags)>,
 
     /// Reusable source frame — pre-allocated, zeroed on first use.
     /// Reallocated only when dimensions or pixel format changes.
@@ -128,8 +132,7 @@ impl VideoConverter {
             src_height: 0,
             dst_width: 0,
             dst_height: 0,
-            src_format: Pixel::None,
-            dst_format: Pixel::None,
+            ctx_params: None,
             src_frame: None,
             dst_frame: None,
             src_frame_format: Pixel::None,
@@ -194,33 +197,38 @@ impl VideoConverter {
         }
     }
 
-    /// Return a mutable reference to a cached swscale context,
-    /// creating a new one only when dimensions or pixel format changed.
-    pub fn get_context(&mut self, src_fmt: Pixel, src_w: u32, src_h: u32, dst_fmt: Pixel, dst_w: u32, dst_h: u32, flags: Flags) -> &mut Context {
-        let needs_new = self.sws_ctx.is_none()
-            || self.src_format != src_fmt
-            || self.dst_format != dst_fmt
-            || self.src_width != src_w
-            || self.src_height != src_h
-            || self.dst_width != dst_w
-            || self.dst_height != dst_h;
+    /// Return a mutable reference to a cached swscale context, creating a new
+    /// one only when the requested conversion parameters differ from the cached
+    /// ones.
+    ///
+    /// The cached parameter set is tracked independently of the frame allocation
+    /// dimensions (owned by `ensure_frames`), so this method never stomps on
+    /// frame state. Returns `Err` if FFmpeg refuses to build the context —
+    /// callers must log the error and return `None`; never `.expect()` here.
+    pub fn get_context(
+        &mut self,
+        src_fmt: Pixel,
+        src_w: u32,
+        src_h: u32,
+        dst_fmt: Pixel,
+        dst_w: u32,
+        dst_h: u32,
+        flags: Flags,
+    ) -> Result<&mut Context, Error> {
+        let requested = (src_fmt, src_w, src_h, dst_fmt, dst_w, dst_h, flags);
+
+        let needs_new = match self.ctx_params {
+            Some(ref cached) => self.sws_ctx.is_none() || *cached != requested,
+            None => true,
+        };
 
         if needs_new {
-            let ctx = Context::get(
-                src_fmt, src_w, src_h,
-                dst_fmt, dst_w, dst_h,
-                flags,
-            ).expect("sws_getContext failed");
+            let ctx = Context::get(src_fmt, src_w, src_h, dst_fmt, dst_w, dst_h, flags)?;
+            self.ctx_params = Some(requested);
             self.sws_ctx = Some(ctx);
-            self.src_width = src_w;
-            self.src_height = src_h;
-            self.dst_width = dst_w;
-            self.dst_height = dst_h;
-            self.src_format = src_fmt;
-            self.dst_format = dst_fmt;
         }
 
-        self.sws_ctx.as_mut().expect("context should be initialized")
+        self.sws_ctx.as_mut().ok_or(Error::InvalidData)
     }
 
     /// Convert a YUV420P frame to RGB24 using the cached swscale context.
@@ -314,13 +322,23 @@ impl VideoConverter {
         // Phase 2: Get cached or create new swscale context (self not borrowed by frames anymore)
         let t_phase2 = std::time::Instant::now();
 
-        let context = self.get_context(
+        let context = match self.get_context(
             Pixel::YUV420P,
             width, height,
             Pixel::RGB24,
             width, height,
             Flags::FAST_BILINEAR,
-        );
+        ) {
+            Ok(context) => context,
+            Err(e) => {
+                error!(
+                    "swscale context failed for {}x{} YUV420P→RGB24: {}",
+                    width, height, e
+                );
+                _guard.restore(self);
+                return None;
+            }
+        };
 
         let phase2_elapsed = t_phase2.elapsed();
 
@@ -485,13 +503,23 @@ impl VideoConverter {
         // Phase 2: Get cached or create new swscale context for RGBA output
         let t_phase2 = std::time::Instant::now();
 
-        let context = self.get_context(
+        let context = match self.get_context(
             Pixel::YUV420P,
             width, height,
             Pixel::RGBA,
             width, height,
             Flags::FAST_BILINEAR,
-        );
+        ) {
+            Ok(context) => context,
+            Err(e) => {
+                error!(
+                    "swscale context failed for {}x{} YUV420P→RGBA: {}",
+                    width, height, e
+                );
+                _guard.restore(self);
+                return None;
+            }
+        };
 
         let phase2_elapsed = t_phase2.elapsed();
 
@@ -611,13 +639,23 @@ impl VideoConverter {
         yuyv_plane[..src_bytes].copy_from_slice(&yuyv_data[..src_bytes]);
 
         // Use cached context — only created when dimensions/format changed
-        let context = self.get_context(
+        let context = match self.get_context(
             Pixel::YUYV422,
             width, height,
             Pixel::YUV420P,
             width, height,
             Flags::FAST_BILINEAR,
-        );
+        ) {
+            Ok(context) => context,
+            Err(e) => {
+                error!(
+                    "swscale context failed for {}x{} YUYV422→YUV420P: {}",
+                    width, height, e
+                );
+                _guard.restore(self);
+                return None;
+            }
+        };
 
         if let Err(e) = context.run(src, dst) {
             error!(
