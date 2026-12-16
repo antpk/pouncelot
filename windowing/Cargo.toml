@@ -2,6 +2,7 @@
 name = "windowing"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 description = "winit-based windowing layer for Project X — decorationless, positionable, monitor-aware windows with wgpu rendering"
 
 [dependencies]

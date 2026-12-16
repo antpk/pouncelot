@@ -1,0 +1,15 @@
+[package]
+name = "moonlight_sys"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Raw FFI bindings to the vendored moonlight-common-c (GameStream protocol, pairing, RTSP)"
+
+# Raw FFI crate: build.rs statically builds the vendored moonlight-common-c
+# and its enet fork, then generates bindings from src/Limelight.h.
+# No `links` key: this crate is the sole consumer of the vendored libraries.
+
+[build-dependencies]
+cmake = "0.1"
+bindgen = "0.73"
+pkg-config = "0.3"
