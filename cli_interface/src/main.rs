@@ -1024,14 +1024,16 @@ fn main() {
     }
 
     // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
-    // Runs every ~10 seconds with CAS-based dedup to avoid double-flush.
-    // Also calls compact() after each flush to prevent unbounded HashMap growth.
+    // Runs every ~10 seconds on a single reporter thread; an elapsed-time check
+    // avoids double-flush. Also calls compact() after each flush to prevent
+    // unbounded HashMap growth.
     #[cfg(feature = "telemetry")]
     {
         use std::sync::{atomic::AtomicU64, Arc};
         let logger_clone = telemetry_logger.clone();
 
-        // CAS counter — initialized with current time to avoid first-run spam.
+        // Last-flush timestamp — initialized with current time to avoid first-run
+        // spam. Written only by this single reporter thread.
         let last_report = Arc::new(AtomicU64::new(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1054,19 +1056,18 @@ fn main() {
                         std::thread::sleep(sleep_duration);
                     }
 
-                    // CAS-based dedup: only one thread gets to flush per 10s window.
-                    // Initialized with current time avoids first-run spam. Clock jumps
-                    // handled because we init last_report with the actual time at startup.
+                    // Elapsed-time dedup: this reporter thread is the only writer of
+                    // last_report and next_flush paces it, so a plain load/store is
+                    // enough. (The old CAS required last_report to equal exactly
+                    // now - 10_000 ms, which never matched after the first window,
+                    // so nothing ever flushed.) Initializing last_report with the
+                    // startup time avoids first-run spam.
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
-                    if last_report.compare_exchange_weak(
-                        now_ms.saturating_sub(10_000),
-                        now_ms,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ).is_ok() {
+                    if now_ms.saturating_sub(last_report.load(Ordering::Relaxed)) >= 10_000 {
+                        last_report.store(now_ms, Ordering::Relaxed);
                         // Acquire the logger and flush to both stdout and file
                         if let Ok(mut logger) = logger_clone.lock() {
                             // Stdout flush (parseable format for benchmarking)
