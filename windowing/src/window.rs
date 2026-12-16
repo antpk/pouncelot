@@ -879,6 +879,22 @@ impl WindowManager {
     /// kept. Fixed-size ring — no heap allocation on the hot path.
     fn enqueue_pending_button_mask(&mut self) {
         let mask = self.kvm_mouse_buttons;
+        // First report into an empty queue: any motion still in the bucket
+        // happened BEFORE this button change, so move it into the pre-click
+        // snapshot — the retry path sends the snapshot (old delivered mask)
+        // ahead of the queued masks. Without this, enqueueing behind a
+        // pending ReleaseAll (or from the KeyDown supersede path) let the
+        // press land before the motion that preceded it, which the target
+        // reads as a drag. Later enqueues leave the bucket alone: motion
+        // after the first queued change is post-click motion.
+        if self.pending_button_len == 0
+            && (self.kvm_pending_mouse_dx != 0 || self.kvm_pending_mouse_dy != 0)
+        {
+            self.pre_click_motion.0 = self.pre_click_motion.0.saturating_add(self.kvm_pending_mouse_dx);
+            self.pre_click_motion.1 = self.pre_click_motion.1.saturating_add(self.kvm_pending_mouse_dy);
+            self.kvm_pending_mouse_dx = 0;
+            self.kvm_pending_mouse_dy = 0;
+        }
         if self.pending_button_len > 0 {
             let last = (self.pending_button_head + self.pending_button_len - 1) % PENDING_BUTTON_MASK_CAPACITY;
             if self.pending_button_masks[last] == mask {
@@ -4195,6 +4211,54 @@ mod tests {
         assert!(!wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.pending_wheel, 0);
+        assert_eq!(wm.kvm_pending_mouse_dx, 0);
+    }
+
+    /// R5 SF-1 regression: motion made BEFORE a click while a ReleaseAll is
+    /// pending must reach the target before the press (old, all-up mask);
+    /// otherwise the press lands at the old cursor position and the earlier
+    /// motion follows with the button held — a spurious drag.
+    #[test]
+    fn test_pre_click_motion_precedes_press_queued_behind_release_all() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        wm.pending_release_all = true;
+
+        // Motion first (held behind the ReleaseAll), then the click.
+        wm.kvm_pending_mouse_dx = 100;
+        wm.forward_mouse_button(0x01, true);
+        assert!(rx.try_recv().is_err(), "nothing may precede the pending ReleaseAll");
+
+        wm.retry_pending_kvm_must_deliver();
+        let mut got: Vec<String> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg.command {
+                input_forwarder::Command::ReleaseAll => got.push("release_all".to_string()),
+                input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } => {
+                    got.push(format!("mouse({:#04x},{},{},{})", buttons, dx, dy, wheel));
+                }
+                _ => got.push("other".to_string()),
+            }
+        }
+        assert_eq!(
+            got,
+            vec!["release_all", "mouse(0x00,100,0,0)", "mouse(0x01,0,0,0)"],
+            "pre-click motion (button up) must precede the press"
+        );
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(wm.pre_click_motion, (0, 0));
         assert_eq!(wm.kvm_pending_mouse_dx, 0);
     }
 
