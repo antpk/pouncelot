@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::sync::Arc;
 
-use log::{debug, error, info, log_enabled};
+use log::{debug, error, info, log_enabled, warn};
 use wgpu::{
     util::DeviceExt, CompositeAlphaMode, Extent3d, Face, FilterMode, IndexFormat, LoadOp,
     Operations, Origin3d, PipelineCompilationOptions, PolygonMode, PresentMode, PrimitiveState,
@@ -813,6 +813,20 @@ impl Renderer {
     /// not the surface, so they stay valid. On failure the surface stays lost
     /// and subsequent acquires keep returning `Lost` — logged, never fatal.
     pub fn recreate_surface(&mut self, window: &Arc<winit::window::Window>) {
+        // Sync from the window's CURRENT size: self.config may be stale because
+        // the window was resized while the surface was lost. A 0-sized window
+        // (minimized / being torn down) cannot be configured — keep the existing
+        // state and skip until the next attempt with a valid size.
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            warn!(
+                "Surface recreate skipped: window inner_size is {}x{}",
+                size.width, size.height
+            );
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
         match self.instance.create_surface(window.clone()) {
             Ok(surface) => {
                 self.surface = surface;
