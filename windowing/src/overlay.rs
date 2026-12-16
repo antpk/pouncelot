@@ -92,6 +92,24 @@ const COLOR_OK: Color32 = Color32::from_rgb(80, 220, 100);
 const COLOR_WARN: Color32 = Color32::from_rgb(240, 180, 60);
 const COLOR_ERROR: Color32 = Color32::from_rgb(240, 80, 80);
 
+/// OSD alpha at time `now`: 1.0 while the visibility window is open, fading
+/// linearly over the last `OSD_FADE_MS` of it, and 0.0 once the window has
+/// passed. `None` means the OSD was never shown. Pure function of `now` so
+/// the visibility/fade boundaries can be tested without sleeping.
+fn osd_alpha(until: Option<Instant>, now: Instant) -> f32 {
+    match until {
+        None => 0.0,
+        Some(until) => {
+            if now >= until {
+                0.0
+            } else {
+                let remaining = until.saturating_duration_since(now);
+                (remaining.as_secs_f32() / (OSD_FADE_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
 /// Lays out `text` without wrapping so callers can measure and paint it.
 fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
     ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, color))
@@ -268,16 +286,7 @@ impl Overlay {
 
     /// Check if the persistent OSD should currently be drawn.
     pub fn is_osd_visible(&self) -> bool {
-        let result = match self.osd_visible_until {
-            Some(until) => {
-                let remaining = until.elapsed();
-                let visible = remaining < Duration::from_millis(OSD_TIMEOUT_MS);
-                if visible { debug!("OSD is_osd_visible=true ({}ms elapsed)", remaining.as_millis()); }
-                visible
-            }
-            None => false,
-        };
-        result
+        osd_alpha(self.osd_visible_until, Instant::now()) > 0.0
     }
 
     /// Update the OSD capture information.
@@ -426,18 +435,11 @@ impl Overlay {
     /// and KVM connection status. Fades out over the last `OSD_FADE_MS` of the
     /// visibility window.
     fn render_osd_panel(&self, p: &egui::Painter, viewport: Rect) {
-        if !self.is_osd_visible() {
+        // Fade alpha over the last OSD_FADE_MS of the visible window.
+        let fade = osd_alpha(self.osd_visible_until, Instant::now());
+        if fade <= 0.0 {
             return;
         }
-
-        // Fade alpha over the last OSD_FADE_MS of the visible window.
-        let fade = match self.osd_visible_until {
-            Some(until) => {
-                let remaining = Duration::from_millis(OSD_TIMEOUT_MS).saturating_sub(until.elapsed());
-                (remaining.as_secs_f32() / (OSD_FADE_MS as f32 / 1000.0)).clamp(0.0, 1.0)
-            }
-            None => 1.0,
-        };
 
         let name = self.osd_info.device_name.as_str();
         let has_resolution = self.osd_info.width > 0 && self.osd_info.height > 0;
