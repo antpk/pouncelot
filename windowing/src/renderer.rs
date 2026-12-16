@@ -802,6 +802,14 @@ impl Renderer {
 
     /// Resize the renderer for a new window size.
     pub fn resize(&mut self, width: u32, height: u32) {
+        // Minimising (or some compositors mid-resize) reports 0×0. Configuring
+        // a surface with a zero dimension is a wgpu validation error, which
+        // panics — an abort in release. Keep the last good config; the next
+        // non-zero Resized reconfigures.
+        if width == 0 || height == 0 {
+            debug!("Renderer resize to {}x{} ignored (zero-sized)", width, height);
+            return;
+        }
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);

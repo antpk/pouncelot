@@ -677,29 +677,25 @@ impl WindowManager {
         if self.pending_old_target_releases.is_empty() {
             return;
         }
-        // Take the list so senders can be sent while the field is rebuilt;
-        // avoids a borrow conflict. The empty case never allocates (early return).
-        let senders = std::mem::take(&mut self.pending_old_target_releases);
-        let mut still_pending: Vec<ChannelSender<input_forwarder::CH9329Message>> =
-            Vec::with_capacity(senders.len());
-        for tx in senders {
+        // retain() filters in place: no per-tick allocation while a release
+        // is pending (this runs every about_to_wait).
+        self.pending_old_target_releases.retain(|tx| {
             match tx.try_send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ReleaseAll,
             }) {
                 Ok(()) => {
                     debug!("KVM: old-target ReleaseAll retry succeeded");
+                    false
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    // Still full — keep it pending and retry next tick.
-                    still_pending.push(tx);
-                }
+                // Still full — keep it pending and retry next tick.
+                Err(crossbeam_channel::TrySendError::Full(_)) => true,
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     warn!("KVM: old-target channel DISCONNECTED — pending release dropped");
+                    false
                 }
             }
-        }
-        self.pending_old_target_releases = still_pending;
+        });
     }
 
     /// Retry pending must-deliver KVM commands and leftover coalesced mouse
@@ -1044,7 +1040,15 @@ impl WindowManager {
                             // target's sender and retry it every tick until
                             // it is delivered or that channel disconnects.
                             warn!("KVM: feed switch — channel FULL, old-target ReleaseAll kept pending for retry");
-                            self.pending_old_target_releases.push(tx.clone());
+                            // One entry per channel: repeated switches away
+                            // from a still-Full target must not stack copies.
+                            if !self
+                                .pending_old_target_releases
+                                .iter()
+                                .any(|p| p.same_channel(tx))
+                            {
+                                self.pending_old_target_releases.push(tx.clone());
+                            }
                         }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                             warn!("KVM: feed switch — channel DISCONNECTED, old-target release dropped");
@@ -1071,6 +1075,22 @@ impl WindowManager {
             // Reset mouse tracking for the new target.
             if let Some(ref mut manager) = self.kvm_manager {
                 manager.reset_mouse_state(device_index);
+            }
+
+            // If the NEW target's channel still has an old-target release
+            // pending (switched back to it, legacy single-sender mode, or two
+            // feeds sharing one CH9329), that entry now belongs to the current
+            // target. Leaving it in the old-target list would let it land
+            // AFTER a fresh key press and release a key the user is holding.
+            // Hand it to the current target's must-deliver ReleaseAll instead,
+            // which key presses supersede.
+            if let Some(new_tx) = self.get_kvm_sender().cloned() {
+                let before = self.pending_old_target_releases.len();
+                self.pending_old_target_releases
+                    .retain(|p| !p.same_channel(&new_tx));
+                if self.pending_old_target_releases.len() != before {
+                    self.pending_release_all = true;
+                }
             }
 
             // Target changed: clear accumulated mouse state (the stale
@@ -3219,29 +3239,69 @@ mod tests {
 
         wm.switch_feed(2); // active_feed 0 -> device index 1
 
-        // The release must be kept pending for the OLD target, not dropped.
-        assert_eq!(
-            wm.pending_old_target_releases.len(),
-            1,
-            "ReleaseAll to a full old-target channel must stay pending"
+        // Legacy single-sender mode: the "old" and new target share this
+        // channel, so the kept release must NOT sit in the old-target list
+        // (it could land after a fresh key press on the current target). It
+        // is handed to the current target's must-deliver ReleaseAll instead.
+        assert!(
+            wm.pending_old_target_releases.is_empty(),
+            "a pending release for the CURRENT target's channel must leave the old-target list"
+        );
+        assert!(
+            wm.pending_release_all,
+            "the release must become the current target's must-deliver ReleaseAll"
         );
 
-        // Drain the filler so the old channel has room, then a single retry
-        // tick must deliver the kept ReleaseAll and clear the pending list.
+        // Drain the filler so the channel has room; one retry tick delivers it.
         let filler = rx.try_recv().expect("filler message");
         assert!(matches!(filler.command, input_forwarder::Command::ReleaseKeys));
-
         wm.retry_pending_kvm_must_deliver();
-
         match rx.try_recv() {
             Ok(msg) => assert!(
                 matches!(msg.command, input_forwarder::Command::ReleaseAll),
                 "expected retried ReleaseAll, got {:?}",
                 msg.command
             ),
-            Err(e) => panic!("expected retried ReleaseAll on the old target's channel: {:?}", e),
+            Err(e) => panic!("expected retried ReleaseAll: {:?}", e),
         }
+    }
+
+    /// Old-target releases on a DIFFERENT channel than the current target:
+    /// kept while Full, delivered once there is room, dropped when the
+    /// channel disconnects — filtered in place, never retried forever.
+    #[test]
+    fn test_old_target_release_retry_full_delivered_disconnected() {
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            2,
+        );
+        let msg = || input_forwarder::CH9329Message {
+            id: 0,
+            command: input_forwarder::Command::ReleaseKeys,
+        };
+        let (full_tx, full_rx) = crossbeam_channel::bounded(1);
+        full_tx.try_send(msg()).expect("filler");
+        let (dead_tx, dead_rx) = crossbeam_channel::bounded::<input_forwarder::CH9329Message>(1);
+        drop(dead_rx);
+        wm.pending_old_target_releases.push(full_tx);
+        wm.pending_old_target_releases.push(dead_tx);
+
+        wm.retry_pending_kvm_must_deliver();
+        assert_eq!(
+            wm.pending_old_target_releases.len(),
+            1,
+            "disconnected entry dropped, full entry kept"
+        );
+
+        full_rx.try_recv().expect("filler");
+        wm.retry_pending_kvm_must_deliver();
         assert!(wm.pending_old_target_releases.is_empty());
+        let got = full_rx.try_recv().expect("retried ReleaseAll");
+        assert!(matches!(got.command, input_forwarder::Command::ReleaseAll));
     }
 
     /// Regression: a pending mouse button report must not leak a newer
