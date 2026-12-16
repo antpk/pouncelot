@@ -601,7 +601,9 @@ impl Overlay {
             return;
         }
 
-        let edge_color = Color32::from_rgba_premultiplied(0, 255, 255, 60); // Semi-transparent cyan
+        // Semi-transparent cyan: rgb must not exceed alpha in premultiplied
+        // form, so build from unmultiplied components.
+        let edge_color = Color32::from_rgba_unmultiplied(0, 255, 255, 60);
         let line_thickness = 2.0;
 
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edge-indicators")));
