@@ -2358,6 +2358,7 @@ name = "project-x-types"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
+ "log",
 ]
 
 [[package]]

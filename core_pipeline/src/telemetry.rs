@@ -62,7 +62,7 @@ impl LatencyReport {
         match serde_json::to_string_pretty(self) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("telemetry: failed to serialize report to JSON: {}", e);
+                log::error!("telemetry: failed to serialize report to JSON: {}", e);
                 String::new()
             }
         }
@@ -73,7 +73,7 @@ impl LatencyReport {
         match serde_json::to_string(self) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("telemetry: failed to serialize report to JSON line: {}", e);
+                log::error!("telemetry: failed to serialize report to JSON line: {}", e);
                 String::new()
             }
         }
