@@ -745,8 +745,12 @@ fn main() {
         }
     };
 
-    // Run conversion benchmarks (non-blocking, informational)
-    run_benchmarks();
+    // Conversion benchmarks cost ~150 CPU conversions and would delay the
+    // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
+    if std::env::var("PROJECT_X_STARTUP_BENCHMARK").as_deref() == Ok("1") {
+        info!("PROJECT_X_STARTUP_BENCHMARK=1 set — running startup conversion benchmarks");
+        run_benchmarks();
+    }
 
     // Build device registry from config
     let mut registry = DeviceRegistry::new();
