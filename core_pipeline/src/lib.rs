@@ -21,6 +21,9 @@ pub mod frame_converter;
 pub mod v4l2_capture;
 pub mod cli_discovery;
 
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+
 pub use frame_converter::benchmark_yuv420_to_rgb24;
 pub use frame_converter::YuvPlanePool;
 pub use frame_converter::VideoConverter;
@@ -44,10 +47,73 @@ use project_x_types::PoolBuffer;
 pub trait VideoCaptureProvider {
     fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error>;
 
-    /// Fast path for NV12 V4L2 capture — returns width, height, raw Y + expanded UV planes
-    /// without allocating a Video frame. Returns None if not available.
-    fn next_frame_raw_nv12(&mut self) -> Option<Result<(u32, u32, Vec<u8>, Vec<u8>), String>> {
-        None
+    /// Fast path for NV12 V4L2 capture — returns raw Y + expanded UV planes
+    /// without allocating a Video frame.
+    ///
+    /// `NoFrame` is a non-error outcome: the hardware reported no frame
+    /// available (e.g. DQBUF timed out because the capture card has no
+    /// signal). Callers should retry after checking shutdown/feed-switch
+    /// state, not treat it as a failure.
+    fn next_frame_raw_nv12(&mut self) -> RawNv12Outcome {
+        RawNv12Outcome::Unavailable
+    }
+
+    /// Whether the source is permanently exhausted (end of stream).
+    ///
+    /// `false` means "no frame right now, but more may come" — e.g. a V4L2
+    /// capture card without HDMI signal, which recovers when a source is
+    /// connected. Providers that can reach a final EOF (file inputs, mock
+    /// sources with a finite frame budget) return `true` once exhausted so
+    /// the capture loop can exit cleanly instead of retrying forever.
+    fn is_end_of_stream(&self) -> bool {
+        false
+    }
+}
+
+/// Outcome of the NV12 zero-copy fast path in [`VideoCaptureProvider::next_frame_raw_nv12`].
+///
+/// Distinguishing "no frame available yet" ([`RawNv12Outcome::NoFrame`]) from
+/// "no fast path for this provider" ([`RawNv12Outcome::Unavailable`]) and a
+/// genuine [`RawNv12Outcome::Failed`] lets the capture loop treat a signal
+/// loss as a retryable non-error instead of spinning forever or erroring out.
+#[derive(Debug)]
+pub enum RawNv12Outcome {
+    /// A frame was captured: width, height, Y plane, expanded UV plane.
+    Frame(u32, u32, Vec<u8>, Vec<u8>),
+    /// No frame available right now (e.g. no HDMI signal). Not an error — retry.
+    NoFrame,
+    /// This provider does not implement the fast path; fall back to the
+    /// generic `next_frame()` Video path.
+    Unavailable,
+    /// A genuine capture error.
+    Failed(String),
+}
+
+/// Outcome of a single [`capture_and_split_planes`] call.
+///
+/// Distinguishes a captured frame from the two ways a call can come back
+/// empty: the source has no frame *yet* (no HDMI signal — retry) versus the
+/// source is *permanently* done (file/mock EOF — stop the capture loop).
+/// Collapsing both into "retry" made the capture loop spin forever on an
+/// exhausted source; collapsing both into "stop" made a signal-less KVM card
+/// quit instead of waiting for the source to come back.
+#[derive(Debug)]
+pub enum CaptureOutcome {
+    /// A frame was captured: width, height, Y plane, UV plane.
+    Frame(u32, u32, Vec<u8>, Vec<u8>),
+    /// No frame available right now (e.g. no HDMI signal). Not an error —
+    /// check shutdown/feed-switch state and retry.
+    NoFrameYet,
+    /// The source is permanently exhausted (end of stream). Stop the capture
+    /// loop — retrying will never produce a frame.
+    EndOfStream,
+}
+
+impl CaptureOutcome {
+    /// `true` only for [`CaptureOutcome::EndOfStream`] — the capture loop
+    /// should exit cleanly instead of retrying.
+    pub fn is_end_of_stream(&self) -> bool {
+        matches!(self, CaptureOutcome::EndOfStream)
     }
 }
 
@@ -55,6 +121,10 @@ struct FfmpegProvider {
     format_context: ffmpeg::format::context::Input,
     decoder: ffmpeg::decoder::Video,
     stream_index: usize,
+    /// Set once the demuxer is exhausted — no more packets (and therefore no
+    /// more frames) will ever be produced. File inputs reach a real EOF;
+    /// device inputs effectively never do.
+    eof: bool,
 }
 
 impl VideoCaptureProvider for FfmpegProvider {
@@ -75,7 +145,13 @@ impl VideoCaptureProvider for FfmpegProvider {
                 }
             }
         }
+        // The demuxer ran out of packets — permanent end of stream.
+        self.eof = true;
         Ok(None)
+    }
+
+    fn is_end_of_stream(&self) -> bool {
+        self.eof
     }
 }
 
@@ -122,6 +198,7 @@ impl VideoCapture {
                 format_context,
                 decoder,
                 stream_index,
+                eof: false,
             }),
             pool: FramePool::new(pool_capacity),
             converter: frame_converter::VideoConverter::new(),
@@ -156,6 +233,7 @@ impl VideoCapture {
                 format_context,
                 decoder,
                 stream_index,
+                eof: false,
             }),
             pool: FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY),
             converter: frame_converter::VideoConverter::new(),
@@ -281,6 +359,7 @@ impl VideoCapture {
                 format_context,
                 decoder,
                 stream_index,
+                eof: false,
             }),
             pool: FramePool::new(config.buffer_count as usize),
             converter: frame_converter::VideoConverter::new(),
@@ -322,6 +401,15 @@ impl VideoCapture {
     /// Get the target latency in milliseconds configured for this capture.
     pub fn latency_target_ms(&self) -> u32 {
         self.latency_target_ms
+    }
+
+    /// Whether the underlying source is permanently exhausted.
+    ///
+    /// Delegates to the provider: `false` for V4L2 (a signal-less card is a
+    /// retryable state), `true` once a file/mock source has produced its
+    /// last frame.
+    pub fn is_end_of_stream(&self) -> bool {
+        self.provider.is_end_of_stream()
     }
 
     pub fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
@@ -535,22 +623,33 @@ pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32
 ///
 /// # Returns
 ///
-/// `Ok(Some((width, height, y_plane, uv_plane)))` on success,
-/// `Ok(None)` on EOF, or `Err(String)` on error.
-pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u32, u32, Vec<u8>, Vec<u8>)>, String> {
+/// `Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane))` on success,
+/// `Ok(CaptureOutcome::NoFrameYet)` when no frame is available right now
+/// (e.g. a signal-less capture card — retryable, never a permanent state),
+/// `Ok(CaptureOutcome::EndOfStream)` when the source is permanently
+/// exhausted (file/mock EOF — stop the capture loop), or
+/// `Err(String)` on a genuine capture error.
+pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<CaptureOutcome, String> {
     // Try fast path for NV12 V4L2 capture — skips Video frame allocation entirely.
     let t_start = std::time::Instant::now();
-    if let Some(result) = capture.provider.next_frame_raw_nv12() {
-        match result {
-            Ok((width, height, y_plane, uv_plane)) => {
-                let elapsed = t_start.elapsed();
-                debug!("NV12 fast path: Y={}B UV_expanded={}B {}x{} ({:.2}ms)",
-                    y_plane.len(), uv_plane.len(), width, height,
-                    elapsed.as_secs_f64() * 1000.0);
-                return Ok(Some((width, height, y_plane, uv_plane)));
-            }
-            Err(e) => return Err(e),
+    match capture.provider.next_frame_raw_nv12() {
+        RawNv12Outcome::Frame(width, height, y_plane, uv_plane) => {
+            let elapsed = t_start.elapsed();
+            debug!("NV12 fast path: Y={}B UV_expanded={}B {}x{} ({:.2}ms)",
+                y_plane.len(), uv_plane.len(), width, height,
+                elapsed.as_secs_f64() * 1000.0);
+            return Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane));
         }
+        RawNv12Outcome::NoFrame => {
+            // No HDMI signal (or equivalent): not an error. Propagate as
+            // NoFrameYet so the capture loop can check shutdown/feed-switch
+            // state and retry without burning its error budget. V4L2 sources
+            // never report end-of-stream — the signal can always come back.
+            debug!("NV12 fast path: no frame available (no signal?), will retry");
+            return Ok(CaptureOutcome::NoFrameYet);
+        }
+        RawNv12Outcome::Failed(e) => return Err(e),
+        RawNv12Outcome::Unavailable => { /* fall through to the Video frame path */ }
     }
 
     // Fallback: use Video frame path (for ffmpeg/mock captures)
@@ -558,14 +657,27 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
     let buf = capture.next_frame().map_err(|e| e.to_string())?;
     let t_dqbuf = t_start.elapsed();
 
-    let buf = buf.ok_or_else(|| "Capture ended (EOF)".to_string())?;
+    // `None` means no frame this cycle. Whether that is retryable (no
+    // signal yet) or final (source exhausted) is decided by the provider —
+    // conflating the two made the capture loop retry an EOF forever or quit
+    // on a signal-less card.
+    let Some(buf) = buf else {
+        return if capture.provider.is_end_of_stream() {
+            debug!("Capture source exhausted (end of stream) — stopping");
+            Ok(CaptureOutcome::EndOfStream)
+        } else {
+            debug!("No frame available (no signal?), will retry");
+            Ok(CaptureOutcome::NoFrameYet)
+        };
+    };
 
     let video = buf.as_video();
     let width = video.width();
     let height = video.height();
 
     if width == 0 || height == 0 {
-        return Ok(None);
+        // Degenerate frame (e.g. an empty pool buffer) — retryable.
+        return Ok(CaptureOutcome::NoFrameYet);
     }
 
     // Debug: log the actual pixel format delivered by FFmpeg
@@ -629,7 +741,7 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<Option<(u3
             y_plane.len(), uv_plane.len(),
             t_dqbuf.as_secs_f64() * 1000.0,
             t_extract.as_secs_f64() * 1000.0);
-        return Ok(Some((width, height, y_plane, uv_plane)));
+        return Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane));
     }
 
     // Fast path: YUYV422 → split planes directly (no swscale)
@@ -738,7 +850,7 @@ debug!("YUYV422 packed: {} bytes, stride={} (expected_row_bytes={} = w*2)", yuyv
                             uv_end2, uv_slice[uv_end2], uv_end2+1, uv_slice[uv_end2+1]);
                     }
                 }
-                Ok(Some((width, height, y_slice.to_vec(), uv_slice.to_vec())))
+                Ok(CaptureOutcome::Frame(width, height, y_slice.to_vec(), uv_slice.to_vec()))
             }
             None => Err("Failed to split YUYV planes".to_string()),
         }
@@ -755,7 +867,7 @@ debug!("YUYV422 packed: {} bytes, stride={} (expected_row_bytes={} = w*2)", yuyv
             None => return Err("YUV→RGBA conversion failed".to_string()),
         };
         // Return RGBA data in y_plane slot; uv_plane empty signals RGBA fallback
-        Ok(Some((width, height, rgba_data, Vec::new())))
+        Ok(CaptureOutcome::Frame(width, height, rgba_data, Vec::new()))
     }
 }
 
@@ -771,6 +883,90 @@ mod tests {
             assert!(capture.next_frame().unwrap().is_some());
         }
         assert!(capture.next_frame().unwrap().is_none());
+    }
+
+    /// The trait default for the NV12 fast path must be `Unavailable`
+    /// ("this provider doesn't do raw NV12"), which callers fall through to
+    /// the regular Video frame path — never `NoFrame`.
+    #[test]
+    fn test_trait_default_raw_nv12_is_unavailable() {
+        let mut mock = mock_capture::MockVideoCapture::new(1);
+        assert!(matches!(
+            mock.next_frame_raw_nv12(),
+            RawNv12Outcome::Unavailable
+        ));
+    }
+
+    /// A provider that never produces frames and is not exhausted — the
+    /// no-signal case (e.g. a V4L2 capture card without HDMI input).
+    struct NoSignalProvider;
+
+    impl VideoCaptureProvider for NoSignalProvider {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+            Ok(None)
+        }
+    }
+
+    /// Regression guard for the signal-less case: a provider with no frame
+    /// and no end-of-stream must surface as `CaptureOutcome::NoFrameYet` —
+    /// retryable, never `Err`, never `EndOfStream`. This is what lets the
+    /// capture loop keep waiting on a capture card with no HDMI input.
+    #[test]
+    fn test_capture_and_split_planes_no_signal_is_retryable() {
+        let mut capture = VideoCapture::new_mock(0);
+        capture.provider = Box::new(NoSignalProvider);
+
+        for _ in 0..3 {
+            let result = capture_and_split_planes(&mut capture);
+            assert!(result.is_ok(), "no-signal call must be Ok, got {:?}", result.err());
+            let outcome = result.unwrap();
+            assert!(
+                matches!(outcome, CaptureOutcome::NoFrameYet),
+                "no-signal call must be NoFrameYet, got {:?}",
+                outcome
+            );
+            assert!(!outcome.is_end_of_stream());
+        }
+    }
+
+    /// Regression guard for the EOF case: once a finite provider (mock,
+    /// file input) is exhausted it must surface as
+    /// `CaptureOutcome::EndOfStream` so the capture loop exits cleanly —
+    /// retrying a dead source forever would spin at the loop's retry rate.
+    #[test]
+    fn test_capture_and_split_planes_exhausted_provider_is_end_of_stream() {
+        let mut capture = VideoCapture::new_mock(2);
+
+        // Mock frames are empty (zero-dimension) Video frames — the call
+        // must stay a non-error "no frame yet" while the provider is alive.
+        for _ in 0..2 {
+            let result = capture_and_split_planes(&mut capture);
+            assert!(
+                result.is_ok(),
+                "frame while provider alive must be Ok, got {:?}",
+                result.err()
+            );
+            assert!(matches!(result.unwrap(), CaptureOutcome::NoFrameYet));
+        }
+
+        // Provider exhausted → EndOfStream, not Err, not NoFrameYet.
+        let result = capture_and_split_planes(&mut capture);
+        assert!(
+            result.is_ok(),
+            "exhausted provider must be Ok(EndOfStream), not Err, got {:?}",
+            result.err()
+        );
+        assert!(
+            result.unwrap().is_end_of_stream(),
+            "exhausted provider must report end of stream"
+        );
+
+        // And it stays a stable EndOfStream — the loop can rely on it.
+        for _ in 0..3 {
+            let result = capture_and_split_planes(&mut capture);
+            assert!(result.is_ok(), "retries must stay Ok, got {:?}", result.err());
+            assert!(result.unwrap().is_end_of_stream());
+        }
     }
 
     /// Requires a real V4L2 device (e.g. /dev/video0). Only compiled when `--features ci-test`.

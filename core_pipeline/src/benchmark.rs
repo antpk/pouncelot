@@ -69,33 +69,33 @@ pub struct BenchmarkResult {
 impl BenchmarkResult {
     /// Convert to human-readable table output for stdout.
     pub fn print_table(&self) {
-        println!("\n=== Pipeline Latency Benchmark ===");
-        println!(
+        log::info!("\n=== Pipeline Latency Benchmark ===");
+        log::info!(
             "Duration: {:.1}s | Target FPS: {} | Mode: {}",
             self.duration_secs, self.fps, self.mode
         );
         let frame_budget = if self.fps > 0 { 1000.0 / self.fps as f64 } else { f64::INFINITY };
-        println!("Frame budget: {:.2}ms", frame_budget);
-        println!();
-        println!(
+        log::info!("Frame budget: {:.2}ms", frame_budget);
+        log::info!("");
+        log::info!(
             "{:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
             "Metric (ms)", "Min", "Max", "Mean", "P50", "P95", "P99"
         );
-        println!(
+        log::info!(
             "{:<12} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2}",
             "",
             self.stats.min, self.stats.max, self.stats.mean, self.stats.p50, self.stats.p95, self.stats.p99
         );
-        println!("Samples: {}", self.stats.sample_count);
+        log::info!("Samples: {}", self.stats.sample_count);
         let target_met = validate_target(&self.stats);
-        println!("Target (≤15ms p99): {}", if target_met { "✅ PASS" } else { "❌ FAIL" });
-        println!("=================================");
+        log::info!("Target (≤15ms p99): {}", if target_met { "✅ PASS" } else { "❌ FAIL" });
+        log::info!("=================================");
     }
 
     /// Output benchmark results as machine-parseable JSON to stderr.
     pub fn print_json(&self) {
         match serde_json::to_string_pretty(self) {
-            Ok(json) => eprintln!("{}", json),
+            Ok(json) => log::info!("{}", json),
             Err(e) => log::error!("Benchmark serialization failed: {}", e),
         }
     }
@@ -285,12 +285,18 @@ fn run_hardware_benchmark(
 
         // Capture + split planes — measures the full capture pipeline I/O latency.
         match crate::capture_and_split_planes(capture) {
-            Ok(Some(_)) => {
+            Ok(crate::CaptureOutcome::Frame(_, _, _, _)) => {
                 let capture_end = Instant::now();
                 let e2e_latency = capture_end.duration_since(capture_start).as_secs_f64() * 1000.0;
                 latencies.push(e2e_latency);
             }
-            Ok(None) => {
+            Ok(crate::CaptureOutcome::NoFrameYet) => {
+                // No signal during a hardware benchmark — can't wait it out
+                // (the benchmark has a fixed frame budget), so stop here.
+                log::warn!("Real capture got no frame (no signal?) during benchmark at frame {}", latencies.len());
+                break;
+            }
+            Ok(crate::CaptureOutcome::EndOfStream) => {
                 log::warn!("Real capture returned EOF during benchmark at frame {}", latencies.len());
                 break;
             }
@@ -353,16 +359,16 @@ pub fn validate_target(stats: &LatencyStats) -> bool {
 
 /// Legacy report function for backward compatibility.
 pub fn report_stats(stats: &LatencyStats) {
-    println!("=== Benchmark Results ===");
-    println!("Samples: {}", stats.sample_count);
-    println!("Min MS: {:.3}", stats.min);
-    println!("Max MS: {:.3}", stats.max);
-    println!("Mean MS: {:.3}", stats.mean);
-    println!("P50 MS: {:.3}", stats.p50);
-    println!("P95 MS: {:.3}", stats.p95);
-    println!("P99 MS: {:.3}", stats.p99);
-    println!("Target (≤15ms): {}", if validate_target(stats) { "PASS" } else { "FAIL" });
-    println!("========================");
+    log::info!("=== Benchmark Results ===");
+    log::info!("Samples: {}", stats.sample_count);
+    log::info!("Min MS: {:.3}", stats.min);
+    log::info!("Max MS: {:.3}", stats.max);
+    log::info!("Mean MS: {:.3}", stats.mean);
+    log::info!("P50 MS: {:.3}", stats.p50);
+    log::info!("P95 MS: {:.3}", stats.p95);
+    log::info!("P99 MS: {:.3}", stats.p99);
+    log::info!("Target (≤15ms): {}", if validate_target(stats) { "PASS" } else { "FAIL" });
+    log::info!("========================");
 }
 
 /// Legacy compatibility wrapper — now delegates to run_real_benchmark in mock mode.
@@ -390,16 +396,16 @@ pub fn run_benchmark(duration_secs: u64, fps: u32) -> LatencyStats {
 ///   - At 1080p60: ~16.67ms frame budget, MJPEG decode should complete in < 5ms
 ///   - At 1440p30: ~33.33ms frame budget, MJPEG decode should complete in < 8ms
 pub fn benchmark_mjpeg_decode() {
-    println!("MJPEG decode benchmark requires live capture data.");
-    println!("Run with a MacroSilicon card connected and capture test frames.");
-    println!();
-    println!("Performance targets:");
-    println!("  1080p60: < 5ms decode time (frame budget 16.67ms)");
-    println!("  1440p30: < 8ms decode time (frame budget 33.33ms)");
-    println!();
-    println!("If decode exceeds frame budget, consider:");
-    println!("  1. YUYV fallback (lower CPU but higher bandwidth)");
-    println!("  2. VA-API hardware acceleration for MJPEG decode");
+    log::info!("MJPEG decode benchmark requires live capture data.");
+    log::info!("Run with a MacroSilicon card connected and capture test frames.");
+    log::info!("");
+    log::info!("Performance targets:");
+    log::info!("  1080p60: < 5ms decode time (frame budget 16.67ms)");
+    log::info!("  1440p30: < 8ms decode time (frame budget 33.33ms)");
+    log::info!("");
+    log::info!("If decode exceeds frame budget, consider:");
+    log::info!("  1. YUYV fallback (lower CPU but higher bandwidth)");
+    log::info!("  2. VA-API hardware acceleration for MJPEG decode");
 }
 
 // ---------------------------------------------------------------------------

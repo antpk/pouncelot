@@ -1,40 +1,48 @@
-FROM rust:1.95-slim-trixie
+# Arch Linux base: SteamOS (the target machine) is Arch-based, and Arch ships
+# the same FFmpeg 9.x (libavcodec.so.63) that ffmpeg-next 9.1 binds against.
+# The previous Debian trixie image only had FFmpeg 7.1.
+# Pinned: the AppImage does not bundle glibc, so the build must never link a
+# newer glibc than the SteamOS target ships. Both the base image (digest) and
+# the package set (Arch Linux Archive snapshot) are frozen; bump them together,
+# deliberately, after checking the target's glibc (`ldd --version`).
+# Snapshot 2026-12-16: glibc 2.44, FFmpeg 9.1 (libavcodec.so.63).
+FROM docker.io/library/archlinux:base-devel@sha256:3dde0fca7dc76d464db92f9efeeb5a2d0559719c94b7dbb646b52f73fc1bff5e
+ARG ARCH_SNAPSHOT=2026/12/16
+RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
 
-# Install system dependencies for building Rust crates and video processing
-# Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    libavcodec-dev \
-    libavformat-dev \
-    libavutil-dev \
-    libswscale-dev \
-    libswresample-dev \
-    libavfilter-dev \
-    libavdevice-dev \
-    libwayland-dev \
-    libwayland-client0 \
-    libx11-xcb1 \
-    libxcb1 \
-    libxcb-xfixes0 \
-    libegl1-mesa-dev \
-    libgles2-mesa-dev \
-    libglib2.0-dev \
-    libxkbcommon-dev \
-    libxkbcommon-x11-0 \
-    libasound2-dev \
-    xvfb \
+# System dependencies for building Rust crates and video processing.
+# Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs.
+RUN pacman -Syu --noconfirm --needed \
+    pkgconf \
+    openssl \
+    ffmpeg \
+    wayland \
+    libx11 \
+    libxcb \
+    mesa \
+    glib2 \
+    libxkbcommon \
+    libxkbcommon-x11 \
+    alsa-lib \
+    xorg-server-xvfb \
     clang \
-    libclang-dev \
-    libgtk-4-dev \
-    libsoup-3.0-dev \
-    libudev-dev \
-    libv4l-dev \
-    libx11-dev \
-    && rm -rf /var/lib/apt/lists/*
+    gtk4 \
+    libsoup3 \
+    systemd-libs \
+    v4l-utils \
+    rustup \
+    patchelf \
+    file \
+    && pacman -Scc --noconfirm
 
-# Install clippy and rustfmt for CI linting and formatting checks
-RUN rustup component add clippy rustfmt
+# Rust toolchain pinned to the version the Debian image used (rust:1.95).
+# CARGO_HOME stays at /usr/local/cargo so the Makefile's registry/git volume
+# mounts keep working unchanged.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN rustup default 1.95 \
+    && rustup component add clippy rustfmt
 
 WORKDIR /app
 

@@ -61,8 +61,6 @@ pub enum Command {
     /// Set device configuration (CMD_SET_PARA_CFG).
     /// Takes a 50-byte configuration payload.
     SetConfig(Vec<u8>),
-    /// Restore factory default configuration (CMD_SET_DEFAULT_CFG).
-    SetDefaultConfig,
     /// Software reset the CH9329 chip (CMD_RESET).
     Reset,
 }
@@ -104,7 +102,6 @@ impl fmt::Display for Command {
             Command::SetConfig(payload) => {
                 write!(f, "SetConfig({} bytes)", payload.len())
             }
-            Command::SetDefaultConfig => write!(f, "SetDefaultConfig"),
             Command::Reset => write!(f, "Reset"),
         }
     }

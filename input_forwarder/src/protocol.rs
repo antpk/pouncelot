@@ -3,6 +3,14 @@
 //! The CH9329 is a USB-to-serial converter that supports keyboard and mouse
 //! HID passthrough via a custom binary protocol over UART.
 
+use crate::error::KvmError;
+
+/// Error type used by the protocol module's fallible constructors and builders.
+///
+/// This is an alias for [`KvmError`] so callers can pattern-match on the
+/// crate-level error enum while protocol code reads in protocol terms.
+pub type ProtocolError = KvmError;
+
 // === Frame Header Constants ===
 
 /// High byte of the 16-bit frame head marker: `0x57`.
@@ -77,7 +85,8 @@ impl Default for SerialConfig {
 pub const FRAME_HEADER_SIZE: usize = 5;
 
 /// Maximum frame length: HEAD(2) + ADDR(1) + CMD(1) + LEN(1) + DATA(MAX_DATA_LEN) + SUM(1).
-pub const MAX_FRAME_LEN: usize = 17;
+/// 18 = 5 (header) + 12 (MAX_DATA_LEN) + 1 (CHECKSUM_SIZE).
+pub const MAX_FRAME_LEN: usize = 18;
 
 /// Number of bytes in the checksum field (last 1 byte, mod 256).
 pub const CHECKSUM_SIZE: usize = 1;
@@ -129,7 +138,9 @@ pub const CFG_GET_PAYLOAD_LEN: u8 = 50;
 pub const CFG_SET_PAYLOAD_LEN: u8 = 50;
 
 /// Valid baud rates supported by CH9329.
-pub const VALID_BAUDRATES: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
+pub const VALID_BAUDRATES: [u32; 9] = [
+    1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200,
+];
 
 /// Device work mode — software modes (CONFIGurable via pins overridden by software).
 pub const CHIP_MODE_SW_COMPOSITE: u8 = 0x00; // Keyboard+Mouse
@@ -179,8 +190,7 @@ pub fn build_header(buf: &mut [u8], dest_addr: u8, cmd: u8, data_len: usize) {
     buf[IDX_HEAD_LOW] = HEAD_LOW;
     buf[IDX_ADDR] = dest_addr;
     buf[IDX_CMD] = cmd;
-    let max_data: usize = MAX_FRAME_LEN - FRAME_HEADER_SIZE;
-    let clamped_len = data_len.min(max_data);
+    let clamped_len = data_len.min(MAX_DATA_LEN);
     buf[IDX_LEN] = clamped_len as u8;
 }
 
@@ -205,13 +215,18 @@ pub fn compute_checksum(buf: &[u8]) -> u16 {
 
 // === Frame Struct ===
 
-/// Maximum payload data length (MAX_FRAME_LEN minus header).
-pub const MAX_DATA_LEN: usize = MAX_FRAME_LEN - FRAME_HEADER_SIZE;
+/// Maximum payload data length: MAX_FRAME_LEN minus header (5) and checksum (1).
+pub const MAX_DATA_LEN: usize = MAX_FRAME_LEN - FRAME_HEADER_SIZE - CHECKSUM_SIZE;
+
+// Compile-time guard: MAX_DATA_LEN must stay exactly 12 (18 - 5 - 1). If a
+// future edit changes MAX_FRAME_LEN or the layout, this fails to compile.
+const _: () = assert!(MAX_DATA_LEN == 12);
+const _: () = assert!(MAX_FRAME_LEN == FRAME_HEADER_SIZE + MAX_DATA_LEN + CHECKSUM_SIZE);
 
 /// A CH9329 protocol frame with all fields and serialization support.
 ///
 /// Represents a complete frame: head (2 bytes) + address (1) + length (1)
-/// + command (1) + data (variable, up to MAX_DATA_LEN) + checksum (2).
+/// + command (1) + data (variable, up to MAX_DATA_LEN) + checksum (1).
 #[derive(Debug, Clone)]
 pub struct Frame {
     /// 16-bit frame head marker (0x57AB).
@@ -244,9 +259,35 @@ impl Default for Frame {
 impl Frame {
     /// Create a new frame with the given address, command, and data.
     ///
-    /// Computes the head marker (HEAD), clamps data length, copies data into the
-    /// fixed-size buffer, and computes the checksum automatically.
-    pub fn new(addr: u8, cmd: u8, data: &[u8]) -> Self {
+    /// Computes the head marker (HEAD), copies data into the fixed-size
+    /// buffer, and computes the checksum automatically.
+    ///
+    /// # Truncation (legacy behavior)
+    ///
+    /// Data longer than [`MAX_DATA_LEN`] is **silently truncated** (with a
+    /// logged error and a debug assertion), and the checksum is computed over
+    /// the truncated payload — so the device sees a valid-looking but
+    /// corrupted command. New code MUST use [`Frame::try_new`], which refuses
+    /// oversize payloads instead.
+    ///
+    /// Crate-private: only fixed-size payload builders (keyboard/mouse/
+    /// empty-payload frames) may call this; everything variable-length goes
+    /// through `try_new`.
+    pub(crate) fn new(addr: u8, cmd: u8, data: &[u8]) -> Self {
+        if data.len() > MAX_DATA_LEN {
+            log::error!(
+                "Frame::new truncated payload: {} bytes exceeds MAX_DATA_LEN ({}); cmd=0x{:02X} will be sent corrupted. Use Frame::try_new.",
+                data.len(),
+                MAX_DATA_LEN,
+                cmd
+            );
+            debug_assert!(
+                data.len() <= MAX_DATA_LEN,
+                "Frame::new must not truncate: {} bytes > MAX_DATA_LEN ({})",
+                data.len(),
+                MAX_DATA_LEN
+            );
+        }
         let clamped_len = data.len().min(MAX_DATA_LEN);
         let mut frame = Self::default();
         frame.addr = addr;
@@ -255,6 +296,23 @@ impl Frame {
         frame.data[..clamped_len].copy_from_slice(&data[..clamped_len]);
         frame.checksum = compute_frame_checksum(&frame);
         frame
+    }
+
+    /// Create a new frame, refusing payloads longer than [`MAX_DATA_LEN`].
+    ///
+    /// Returns [`ProtocolError::PayloadTooLong`] instead of silently
+    /// truncating the payload the way [`Frame::new`] does. This is the
+    /// fallible constructor to use in all new code and in any path where
+    /// truncation would corrupt a command (e.g. the 50-byte SET_PARA_CFG
+    /// payload, which exceeds the current 12-byte frame limit).
+    pub(crate) fn try_new(addr: u8, cmd: u8, data: &[u8]) -> Result<Self, ProtocolError> {
+        if data.len() > MAX_DATA_LEN {
+            return Err(ProtocolError::PayloadTooLong {
+                len: data.len(),
+                max: MAX_DATA_LEN,
+            });
+        }
+        Ok(Self::new(addr, cmd, data))
     }
 
     /// Total byte length of this frame when serialized.
@@ -772,9 +830,11 @@ pub enum InputKey {
     /// Page Down
     PageDown = 0x4E,
 
-    // === Arrow Keys (USB HID Boot Keyboard scan codes) ===
-    LeftArrow = 0x5B,
-    RightArrow = 0x5C,
+    // === Arrow Keys (USB HID Usage Tables, Keyboard page 0x07) ===
+    /// Left Arrow — HID usage 0x50.
+    LeftArrow = 0x50,
+    /// Right Arrow — HID usage 0x4F.
+    RightArrow = 0x4F,
     UpArrow = 0x52,
     /// Down Arrow. USB HID Boot Keyboard scan code.
     DownArrow = 0x51,
@@ -784,7 +844,8 @@ pub enum InputKey {
     // are produced by pressing the same key with ModifierBits::LEFT_SHIFT
     // or ModifierBits::RIGHT_SHIFT.
     Semicolon = 0x33,   // ; / : (with shift)
-    Equals = 0x2D,      // = / + (with shift)
+    Minus = 0x2D,       // - / _ (with shift)
+    Equals = 0x2E,      // = / + (with shift)
     Comma = 0x36,       // , / < (with shift)
     Period = 0x37,      // . / > (with shift)
     Slash = 0x38,       // / / ? (with shift)
@@ -792,11 +853,11 @@ pub enum InputKey {
     Grave = 0x35,       // ` / ~ (with shift)
     LeftBracket = 0x2F, // [ / { (with shift)
     RightBracket = 0x30,// ] / } (with shift)
-    SingleQuote = 0x32, // ' / " (with shift)
+    SingleQuote = 0x34, // ' / " (with shift)
 
-    // === Application / System Keys ===
-    /// Windows / Cmd key (mapped to LGUI behavior)
-    GUI = 0xDB,
+    // Note: GUI (Windows/Super/Cmd) is a *modifier* key — it belongs in the
+    // modifier byte via [`ModifierBits::LEFT_GUI`] / [`ModifierBits::RIGHT_GUI`],
+    // not in the 6-key array. HID usage 0xE3 must not be sent as a key code.
 
     // === Unknown / Unmapped sentinel — never sent on wire ===
     /// Sentinel for unmapped or unknown keys. Returns scan code `0x00`.
@@ -816,7 +877,7 @@ impl InputKey {
     ///
     /// Used for compile-time bounds checking on lookup arrays.
     pub const fn variant_count() -> usize {
-        78 // Total InputKey variants
+        78 // Total InputKey variants (GUI modifier variant removed)
     }
 }
 
@@ -1116,14 +1177,16 @@ pub fn build_get_config_frame() -> Frame {
 }
 
 /// Build a SET_PARA_CFG frame (CMD 0x09, 50-byte config payload).
-pub fn build_set_config_frame(config: &CH9329Config) -> Frame {
+///
+/// The serialized config is [`CONFIG_SIZE`] (50) bytes, which exceeds the
+/// current frame data limit of [`MAX_DATA_LEN`] (12) — a real SET_PARA_CFG
+/// write needs a larger frame limit. This function therefore **deliberately
+/// refuses** with [`ProtocolError::PayloadTooLong`] rather than sending a
+/// truncated (and corrupting) payload. It exists so that when the frame
+/// limit is raised, this is the single place that changes.
+pub fn build_set_config_frame(config: &CH9329Config) -> Result<Frame, ProtocolError> {
     let data = config.to_bytes();
-    Frame::new(ADDR_HOST, CMD_SET_PARA_CFG, &data)
-}
-
-/// Build a SET_DEFAULT_CFG frame (CMD 0x0C, empty payload).
-pub fn build_set_default_config_frame() -> Frame {
-    Frame::new(ADDR_HOST, CMD_SET_DEFAULT_CFG, &[])
+    Frame::try_new(ADDR_HOST, CMD_SET_PARA_CFG, &data)
 }
 
 /// Build a RESET frame (CMD 0x0F, empty payload).
@@ -1453,8 +1516,25 @@ mod tests {
     fn test_input_key_hid_scan_code_arrow_keys() {
         assert_eq!(input_key_to_hid_scan_code(InputKey::UpArrow), 0x52);
         assert_eq!(input_key_to_hid_scan_code(InputKey::DownArrow), 0x51);
-        assert_eq!(input_key_to_hid_scan_code(InputKey::LeftArrow), 0x5B);
-        assert_eq!(input_key_to_hid_scan_code(InputKey::RightArrow), 0x5C);
+        // USB HID Usage Tables: LeftArrow 0x50, RightArrow 0x4F.
+        assert_eq!(input_key_to_hid_scan_code(InputKey::LeftArrow), 0x50);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::RightArrow), 0x4F);
+    }
+
+    #[test]
+    fn test_input_key_hid_scan_code_punctuation() {
+        // USB HID Usage Tables (Keyboard page 0x07), unshifted scan codes.
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Minus), 0x2D);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Equals), 0x2E);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::LeftBracket), 0x2F);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::RightBracket), 0x30);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Backslash), 0x31);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Semicolon), 0x33);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::SingleQuote), 0x34);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Grave), 0x35);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Comma), 0x36);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Period), 0x37);
+        assert_eq!(input_key_to_hid_scan_code(InputKey::Slash), 0x38);
     }
 
     #[test]
@@ -1534,8 +1614,19 @@ mod tests {
 
     #[test]
     fn test_input_key_enum_count() {
-        // Verify we have sufficient coverage (≥60 variants)
-        assert!(InputKey::variant_count() >= 60);
+        // Exact count: GUI (0xE3) was removed as a key variant — it is a
+        // modifier (ModifierBits::LEFT_GUI/RIGHT_GUI), not a 6-key-array entry.
+        assert_eq!(InputKey::variant_count(), 78);
+    }
+
+    #[test]
+    fn test_frame_len_constants() {
+        // MAX_DATA_LEN must stay exactly 12; MAX_FRAME_LEN == 5 + 12 + 1 == 18.
+        assert_eq!(MAX_DATA_LEN, 12);
+        assert_eq!(MAX_FRAME_LEN, 18);
+        assert_eq!(FRAME_HEADER_SIZE, 5);
+        assert_eq!(CHECKSUM_SIZE, 1);
+        assert_eq!(MAX_FRAME_LEN, FRAME_HEADER_SIZE + MAX_DATA_LEN + CHECKSUM_SIZE);
     }
 
     #[test]
@@ -1579,11 +1670,50 @@ mod tests {
         assert_eq!(code, 0x04);
     }
 
+    // NOTE: test_gui_key_scan_code removed — InputKey::GUI (0xE3) was removed
+    // as a key variant. GUI is a modifier, sent via ModifierBits::LEFT_GUI
+    // (see test_build_keyboard_report_function below).
+
+    // ========================================================================
+    // Frame::try_new / build_set_config_frame tests (truncation fix)
+    // ========================================================================
+
     #[test]
-    fn test_gui_key_scan_code() {
-        // GUI key (Windows/Super) — should be a high-value HID code
-        assert!(input_key_to_hid_scan_code(InputKey::GUI) > 0x57);
-        assert_eq!(input_key_to_hid_scan_code(InputKey::GUI), 0xDB);
+    fn test_frame_try_new_accepts_max_len_payload() {
+        let data = [0xAAu8; MAX_DATA_LEN];
+        let frame = Frame::try_new(ADDR_HOST, CMD_SEND_KB_GENERAL_DATA, &data)
+            .expect("payload of exactly MAX_DATA_LEN must be accepted");
+        assert_eq!(frame.data_len, MAX_DATA_LEN as u8);
+        assert_eq!(frame.cmd, CMD_SEND_KB_GENERAL_DATA);
+    }
+
+    #[test]
+    fn test_frame_try_new_refuses_oversize_payload() {
+        // One byte over the limit must be refused, not truncated.
+        let data = [0xBBu8; MAX_DATA_LEN + 1];
+        let err = Frame::try_new(ADDR_HOST, CMD_SEND_KB_GENERAL_DATA, &data)
+            .expect_err("oversize payload must be refused");
+        assert!(
+            matches!(&err, ProtocolError::PayloadTooLong { len, max }
+                if *len == MAX_DATA_LEN + 1 && *max == MAX_DATA_LEN),
+            "expected PayloadTooLong, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_build_set_config_frame_refuses_50_byte_payload() {
+        // A 50-byte SET_PARA_CFG payload exceeds MAX_DATA_LEN (12): the
+        // builder must refuse rather than send a truncated config.
+        let config = CH9329Config::default();
+        let result = build_set_config_frame(&config);
+        assert!(result.is_err(), "build_set_config_frame must refuse the 50-byte payload");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, ProtocolError::PayloadTooLong { .. }),
+            "expected PayloadTooLong, got {:?}",
+            err
+        );
     }
 
     // ========================================================================

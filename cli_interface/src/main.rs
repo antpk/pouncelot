@@ -41,6 +41,7 @@
 use core_pipeline::{
     benchmark_yuv420_to_rgb24,
     cli_discovery,
+    CaptureOutcome,
     VideoCapture,
 };
 #[cfg(feature = "telemetry")]
@@ -121,14 +122,14 @@ devices:
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
   # When kvm.enabled is true, CH9329 serial port opens at startup and
   # triple-Ctrl gesture toggles input forwarding. Defaults:
-  #   baud_rate=115200, toggle_window=1.0s, default_mode="relative".
+  #   baud_rate=9600, toggle_window=1.0s, default_mode="relative".
   # Omit the `kvm` block entirely or set enabled=false for see-only mode.
   - name: "KVM Target"
     by_id: "/dev/v4l/by-id/usb-CH9329_KVM_Device_0-video-KVM"
     kvm:
       enabled: true
       serial_port: "/dev/ttyUSB0"
-      baud_rate: 115200
+      baud_rate: 9600
       toggle_window: 1.0
       default_mode: "relative"
   
@@ -183,8 +184,6 @@ pipeline:
 # Device Monitor Configuration
 monitor:
   poll_interval_ms: 2000
-  reconnect_wait_ms: 500
-  auto_rebind: true
 "#;
 
 /// Generate a sample config file on first run when none exists.
@@ -247,17 +246,33 @@ fn create_capture_for_feed(
     let device = app_config.devices.get(feed_index)
         .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
 
-    let video_node = device.video_node.as_deref().unwrap_or(&device.by_id);
+    // Prefer the persistent by-id symlink over the /dev/videoN node: node
+    // numbers reorder between boots, the by-id path does not (AGENTS.md).
+    // Fall back to video_node only when by_id is unset/empty; when neither
+    // is set there is no path to open, so fail with an actionable message
+    // instead of handing an empty string down to the V4L2 open.
+    let device_path = if device.by_id.is_empty() {
+        device.video_node.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+            format!(
+                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+                device.name
+            )
+        })?
+    } else {
+        &device.by_id
+    };
     info!(
         "Creating capture from feed {} — device: {} ({})",
-        feed_index, device.name, video_node
+        feed_index, device.name, device_path
     );
 
-    // Build target spec from config (or use defaults)
+    // Build target spec from config (or use defaults). A missing or zero
+    // target_fps falls back to 60.
+    let fps = device.target_fps.filter(|&f| f > 0).unwrap_or(60);
     let target = if let Some(res) = &device.target_resolution {
-        V4l2TargetSpec { width: res.width, height: res.height, fps: 60 }
+        V4l2TargetSpec { width: res.width, height: res.height, fps }
     } else {
-        V4l2TargetSpec { width: 1920, height: 1080, fps: 60 }
+        V4l2TargetSpec { width: 1920, height: 1080, fps }
     };
 
     // Build V4L2 controls from config (or use defaults)
@@ -277,14 +292,14 @@ fn create_capture_for_feed(
     };
 
     // Try V4L2 first with full config, fall back to auto-detection
-    let mut capture = match VideoCapture::new_v4l2_with_config(video_node, target, controls) {
+    let mut capture = match VideoCapture::new_v4l2_with_config(device_path, target, controls) {
         Ok(capture) => {
             info!("V4L2 capture initialized successfully");
             capture
         }
         Err(e) => {
             warn!("V4L2 init failed, falling back: {}", e);
-            VideoCapture::new_auto(video_node).map_err(|e| format!("Auto-capture failed: {}", e))?
+            VideoCapture::new_auto(device_path).map_err(|e| format!("Auto-capture failed: {}", e))?
         }
     };
 
@@ -378,6 +393,9 @@ fn spawn_capture_thread(
                             // Reset pacing accumulator on feed switch — debt from old feed's
                             // frame timing would corrupt pacing for the new feed's fps target.
                             frame_accumulator = Duration::ZERO;
+                            // Reset the error budget on feed switch — the old feed's
+                            // accumulated errors must not kill the thread after a switch.
+                            errors = 0;
                             info!("Capture reinitialized for feed {}", current_feed);
 
                             // Switch audio to match the new video feed
@@ -410,8 +428,13 @@ fn spawn_capture_thread(
             // Phase A: Capture + split planes
             let t_phase_a = std::time::Instant::now();
             match core_pipeline::capture_and_split_planes(&mut capture) {
-                Ok(Some((width, height, y_plane, uv_plane))) => {
+                Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane)) => {
                     capture_count += 1;
+                    // A successful frame clears the consecutive-error budget.
+                    // Without this, `errors` accumulated over the whole thread
+                    // lifetime and the >10 check below killed the thread after
+                    // 11 cumulative (not consecutive) errors.
+                    errors = 0;
 
                     let phase_a_elapsed = t_phase_a.elapsed();
 
@@ -473,15 +496,41 @@ fn spawn_capture_thread(
                             }
                         }
                         Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
-                            // Channel disconnected — renderer has shut down
-                            error!("Frame channel closed");
+                            // Channel disconnected — the renderer's event loop has
+                            // exited, which only happens when the app is ending
+                            // (on a normal Ctrl-C this fires before the shutdown
+                            // flag is set). Expected, so not an error.
+                            info!("Frame channel closed — renderer exited, stopping capture");
                             break;
                         }
                     }
                 }
-                Ok(None) => {
-                    // EOF — capture ended
-                    info!("Capture thread: EOF after {} captures, {} sent", capture_count, send_count);
+                Ok(CaptureOutcome::NoFrameYet) => {
+                    // No frame available right now — e.g. the capture card has
+                    // no HDMI signal (target PC asleep/rebooting), which is a
+                    // normal state for a KVM tool. This is NOT an error: do not
+                    // count it toward `errors`. The loop top re-checks the
+                    // shutdown flag and feed-switch requests each iteration, so
+                    // switching away from a dead feed and quitting still work.
+                    debug!(
+                        "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
+                        capture_count, send_count
+                    );
+                    // Real V4L2 devices already block ~1s inside dqbuf before
+                    // reporting no frame; this short sleep only prevents a busy
+                    // spin on sources that return no frame immediately.
+                    frame_accumulator = Duration::ZERO;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Ok(CaptureOutcome::EndOfStream) => {
+                    // The source is permanently exhausted (file/mock EOF) —
+                    // retrying will never produce a frame again. Exit cleanly
+                    // instead of spinning forever.
+                    info!(
+                        "Capture thread: end of stream after {} captures ({} sent), exiting",
+                        capture_count, send_count
+                    );
                     break;
                 }
                 Err(e) => {
@@ -550,6 +599,36 @@ fn run_benchmarks() {
     }
 }
 
+/// Returns true when the command line asks for help/usage output.
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
+}
+
+/// Print a short usage summary and exit. Runs before any device or window
+/// initialization so `--help` never touches hardware or the config file.
+fn handle_help_if_requested(args: &[String]) {
+    if wants_help(args) {
+        print!(
+            "project-x — GPU-accelerated V4L2 capture pipeline\n\
+             \n\
+             Usage:\n\
+             \x20 project-x [OPTIONS]\n\
+             \n\
+             Options:\n\
+             \x20 --list-devices        List detected V4L2 capture devices and exit\n\
+             \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
+             \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
+             \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
+             \x20 -h, --help            Print this help and exit\n\
+             \n\
+             Environment:\n\
+             \x20 PROJECT_X_CONFIG      Config file path (default: ~/.config/project-x/config.yaml)\n\
+             \x20 PROJECT_X_MOCK        Use a mock capture source instead of real devices\n"
+        );
+        std::process::exit(0);
+    }
+}
+
 /// Main entry point for the Project X application.
 ///
 /// # Flow
@@ -572,8 +651,12 @@ fn main() {
     env_logger::init();
     info!("Project X — GPU-Accelerated Frame Pipeline");
 
-    // Early CLI flag check: --list-devices (before any config loading)
     let args: Vec<String> = std::env::args().collect();
+
+    // Early CLI flag check: --help / -h (before any device or window init)
+    handle_help_if_requested(&args);
+
+    // Early CLI flag check: --list-devices (before any config loading)
     if args.iter().any(|a| a == "--list-devices") {
         info!("Listing V4L2 devices (--list-devices flag detected)");
         let devices = cli_discovery::enumerate_v4l2_devices();
@@ -708,8 +791,12 @@ fn main() {
         }
     };
 
-    // Run conversion benchmarks (non-blocking, informational)
-    run_benchmarks();
+    // Conversion benchmarks cost ~150 CPU conversions and would delay the
+    // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
+    if std::env::var("PROJECT_X_STARTUP_BENCHMARK").as_deref() == Ok("1") {
+        info!("PROJECT_X_STARTUP_BENCHMARK=1 set — running startup conversion benchmarks");
+        run_benchmarks();
+    }
 
     // Build device registry from config
     let mut registry = DeviceRegistry::new();
@@ -743,12 +830,15 @@ fn main() {
         };
 
         for device in &config.devices {
-            let is_audio_enabled = device.is_audio_enabled();
+            let is_audio_enabled = config.audio_enabled_for(device);
 
             if !is_audio_enabled {
                 debug!(
-                    "Audio disabled for device '{}' (config: audio_enabled=false)",
-                    device.name
+                    "Audio disabled for device '{}' (audio.enabled={}, audio_enabled={:?}, per_device={:?})",
+                    device.name,
+                    config.audio.enabled,
+                    device.audio_enabled,
+                    config.audio.per_device.get(&device.name).map(|s| s.audio_enabled),
                 );
                 continue;
             }
@@ -799,14 +889,12 @@ fn main() {
 
         let mut pipeline = core_pipeline::audio::AudioPipeline::new(audio_config);
 
-        // Register capture streams for all enabled devices (they start lazily)
+        // Register capture streams for all enabled devices (they start lazily).
+        // Use the same precedence gate as the config loop above (global switch,
+        // device-level setting, then the per-device map), so a device skipped
+        // there is skipped here too.
         for device in &config.devices {
-            let per_device_audio = config.audio.per_device.get(&device.name);
-            let is_audio_enabled = per_device_audio
-                .and_then(|d| d.audio_enabled)
-                .unwrap_or(config.audio.enabled);
-
-            if !is_audio_enabled {
+            if !config.audio_enabled_for(device) {
                 continue;
             }
 
@@ -984,26 +1072,17 @@ fn main() {
     }
 
     // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
-    // Runs every ~10 seconds with CAS-based dedup to avoid double-flush.
-    // Also calls compact() after each flush to prevent unbounded HashMap growth.
+    // Runs every 10 seconds on a single reporter thread; next_flush paces the
+    // loop, so each iteration flushes exactly once. Also calls compact() after
+    // each flush to prevent unbounded HashMap growth.
     #[cfg(feature = "telemetry")]
     {
-        use std::sync::{atomic::AtomicU64, Arc};
         let logger_clone = telemetry_logger.clone();
-
-        // CAS counter — initialized with current time to avoid first-run spam.
-        let last_report = Arc::new(AtomicU64::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        ));
 
         std::thread::Builder::new()
             .name("telemetry-reporter".into())
             .spawn(move || {
-                use std::sync::atomic::Ordering;
-                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                use std::time::Duration;
 
                 let mut next_flush = std::time::Instant::now() + Duration::from_secs(10);
 
@@ -1014,38 +1093,29 @@ fn main() {
                         std::thread::sleep(sleep_duration);
                     }
 
-                    // CAS-based dedup: only one thread gets to flush per 10s window.
-                    // Initialized with current time avoids first-run spam. Clock jumps
-                    // handled because we init last_report with the actual time at startup.
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    if last_report.compare_exchange_weak(
-                        now_ms.saturating_sub(10_000),
-                        now_ms,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ).is_ok() {
-                        // Acquire the logger and flush to both stdout and file
-                        if let Ok(mut logger) = logger_clone.lock() {
-                            // Stdout flush (parseable format for benchmarking)
-                            logger.report_to_stdout();
+                    // next_flush paces this loop, so every iteration flushes
+                    // exactly once — no elapsed-time dedup needed. (The old
+                    // wall-clock check compared against a 10_000 ms threshold
+                    // that Instant/wall-clock drift could keep just out of
+                    // reach, silently skipping flushes.)
+                    // Acquire the logger and flush to both stdout and file
+                    if let Ok(mut logger) = logger_clone.lock() {
+                        // Stdout flush (parseable format for benchmarking)
+                        logger.report_to_stdout();
 
-                            // File flush (JSONL for post-hoc analysis)
-                            let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
-                                Some(p) => p.into_os_string().into_string().unwrap_or_else(
-                                    |_| String::from("~/.config/project-x/telemetry.jsonl"),
-                                ),
-                                None => String::from("~/.config/project-x/telemetry.jsonl"),
-                            };
-                            if let Err(e) = logger.flush_to_file(&path) {
-                                eprintln!("telemetry: file flush failed: {}", e);
-                            }
-
-                            // Compact to prevent unbounded HashMap growth
-                            logger.compact();
+                        // File flush (JSONL for post-hoc analysis)
+                        let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
+                            Some(p) => p.into_os_string().into_string().unwrap_or_else(
+                                |_| String::from("~/.config/project-x/telemetry.jsonl"),
+                            ),
+                            None => String::from("~/.config/project-x/telemetry.jsonl"),
+                        };
+                        if let Err(e) = logger.flush_to_file(&path) {
+                            eprintln!("telemetry: file flush failed: {}", e);
                         }
+
+                        // Compact to prevent unbounded HashMap growth
+                        logger.compact();
                     }
 
                     // Schedule next flush (drift-corrected)
@@ -1176,7 +1246,9 @@ fn main() {
         for sig in signals.forever() {
             if sig == signal_hook::consts::SIGTERM || sig == signal_hook::consts::SIGINT {
                 info!("Signal {} received, sending Shutdown event", sig);
-                if let Some(proxy) = &*proxy_holder.lock().unwrap() {
+                // Poison-safe: a panicked writer must not prevent the signal
+                // handler from reading the proxy and shutting the app down.
+                if let Some(proxy) = &*proxy_holder.lock().unwrap_or_else(|e| e.into_inner()) {
                     if proxy.send_event(windowing::WindowCommand::Shutdown).is_ok() {
                         info!("Shutdown event sent to winit event loop");
                     } else {
@@ -1193,7 +1265,15 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
+    let run_result = wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
+    if let Err(e) = &run_result {
+        // Event loop could not be created (e.g. no usable display) or failed
+        // to run. Report now so the message survives even if the shutdown
+        // sequence below exits without joining the capture thread; the
+        // shutdown itself still runs (capture-thread join, device monitor
+        // stop) and the process exits non-zero at the end.
+        error!("Event loop failed to start or run: {}", e);
+    }
 
     // Shutdown sequence — execute in reverse dependency order
     info!("Shutting down...");
@@ -1220,66 +1300,39 @@ fn main() {
     }
     info!("Device monitor stopped");
 
-    // 3. Join the capture thread (should exit quickly after shutdown flag)
+    // 3. Join the capture thread. It can be stuck inside a blocking V4L2 call
+    //    (e.g. a card with no signal), so bound the wait: if it has not
+    //    finished after a further grace period, exit this process directly
+    //    rather than hang on join().
+    let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !capture_handle.is_finished() && std::time::Instant::now() < join_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !capture_handle.is_finished() {
+        warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
+        std::process::exit(if run_result.is_err() { 1 } else { 0 });
+    }
     if let Err(e) = capture_handle.join() {
         error!("Capture thread panicked: {:?}", e);
     }
     info!("Capture thread joined");
 
-    // 4. Device monitor is already stopped (monitor.stop() was called above).
-    info!("Device monitor stopped");
-
-    // 5. Kill any remaining project-x processes (including orphaned children).
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("pgrep")
-        .args(["-f", "project-x"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if pid != my_pid {
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
-                }
-            }
-        }
-    }
-
-    // 6. WindowManager::run() has already returned, which means:
-    //    - The GTK window has been destroyed (via WindowCommand::Shutdown or CloseRequested)
+    // 5. WindowManager::run() has already returned, which means:
+    //    - The window has been destroyed (via WindowCommand::Shutdown or CloseRequested)
     //    - The event loop has exited
-    //    - All GTK resources are freed
+    //    - All windowing resources are freed
+    //
+    // Shutdown relies solely on this process's own threads and handles
+    // (joined above, with a bounded wait on the capture thread). Never signal
+    // other PIDs: the old `pgrep -f project-x` cleanup matched unrelated
+    // processes (editors, cargo, other instances) and killed them.
 
-    // At-exit: kill any remaining project-x processes left behind.
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("pgrep")
-        .args(["-f", "project-x"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if pid != my_pid && pid != std::process::id() {
-                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
-                }
-            }
-        }
+    if run_result.is_err() {
+        // The event loop failed (reported above); shutdown completed, but
+        // the run error still means a non-zero exit.
+        std::process::exit(1);
     }
 
-    // At-exit: aggressively clean up any remaining project-x processes.
-    // This handles the case where kill/SIGTERM killed the process before
-    // we could finish the shutdown sequence, leaving orphaned threads behind.
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("pgrep")
-        .args(["-f", "project-x"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if pid != my_pid {
-                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
-                }
-            }
-        }
-    }
     info!("Shutdown complete (exit code 0)");
 }
 
@@ -1291,6 +1344,17 @@ mod tests {
     fn test_resolve_config_path_default() {
         let path = resolve_config_path();
         assert!(path.ends_with("config.yaml"));
+    }
+
+    #[test]
+    fn test_wants_help() {
+        let s = |v: &str| vec![v.to_string()];
+        assert!(wants_help(&s("project-x")) == false);
+        assert!(wants_help(&["project-x".into(), "--help".into()]));
+        assert!(wants_help(&["project-x".into(), "-h".into()]));
+        // Flags that merely contain "help" must not trigger usage output.
+        assert!(wants_help(&s("--list-devices")) == false);
+        assert!(wants_help(&s("-hacked")) == false);
     }
 
     #[test]
@@ -1441,6 +1505,41 @@ mod tests {
             ConfigError::ParseError(_) => {}
             other => panic!("Expected ParseError for unknown field, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_sample_config_parses_and_validates() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        // The first-run config written by generate_sample_config() must parse
+        // with the real config parser and pass validation.
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        write!(file, "{}", SAMPLE_CONFIG).unwrap();
+        drop(file);
+
+        let config = device_manager::load_config(config_path.to_str().unwrap())
+            .expect("SAMPLE_CONFIG must parse");
+
+        // Pipeline bounds validate.
+        config.pipeline.validate().expect("pipeline config must validate");
+
+        // Audio defaults validate.
+        config.audio.validate().expect("audio config must validate");
+
+        // KVM example must use the CH9329 factory-default baud rate and validate.
+        assert!(!config.devices.is_empty());
+        for device in &config.devices {
+            if let Some(kvm) = &device.kvm {
+                assert_eq!(kvm.baud_rate, 9600);
+                kvm.validate().expect("kvm config must validate");
+            }
+        }
+
+        // Monitor block must only contain fields MonitorConfig accepts.
+        assert_eq!(config.monitor.poll_interval_ms, 2000);
     }
 
     #[test]

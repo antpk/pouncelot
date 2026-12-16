@@ -20,8 +20,8 @@ Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wg
 ## Running and verifying
 
 - On my-desktop, never run `cargo` or `rustc` directly — its host linker sysroot is broken; use the Makefile's podman targets there.
-- On my-workstation (this workstation) both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release`, never plain `cargo` — plain `cargo` picks up the host's FFmpeg 9.1, which `ffmpeg-next` 8.1 can't compile or link against; the targets point it at the side-by-side FFmpeg 7.1 (AUR `ffmpeg7.1`) and write to `target/host/`.
-- Run `make build` once first; the other targets run in the `project-x-build` image.
+- On my-workstation (this workstation) both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release` rather than plain `cargo` — the targets write to `target/host/` so native and container output never mix. Both link the system FFmpeg 9.x (`ffmpeg-next` 9.1); the AUR `ffmpeg7.1` side install is no longer needed.
+- Run `make build` once first; the other targets run in the `project-x-build` image (Arch Linux base, matching SteamOS and its FFmpeg 9.x).
 - Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
 - Run tests single-threaded — windowing state is shared (`make test` does this). Tests that open windows need Xvfb (`DISPLAY=:99`) and `env_logger::init()`; `make test-windowing` runs only the windowing crate.
 - Real-camera tests: `make dev-test ARGS="<test>"` (mounts `/dev/video0`); never mock hardware.

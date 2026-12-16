@@ -130,6 +130,12 @@ impl VideoCaptureProvider for MockVideoCapture {
             Ok(None)
         }
     }
+
+    fn is_end_of_stream(&self) -> bool {
+        // A mock with a finite frame budget is permanently exhausted once
+        // it has handed out every frame — no more frames will ever come.
+        self.frame_count >= self.max_frames
+    }
 }
 
 #[cfg(test)]
@@ -139,10 +145,14 @@ mod tests {
     #[test]
     fn test_mock_capture_flow() {
         let mut mock = MockVideoCapture::new(5);
+        assert!(!mock.is_end_of_stream());
         for _ in 0..5 {
             assert!(mock.next_frame().unwrap().is_some());
         }
         assert!(mock.next_frame().unwrap().is_none());
+        // Once the frame budget is spent the mock is permanently done —
+        // the capture loop must exit instead of retrying.
+        assert!(mock.is_end_of_stream());
     }
 
     #[test]

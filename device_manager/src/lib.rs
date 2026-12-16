@@ -23,7 +23,7 @@ pub use config::{
     default_state_path, DEFAULT_STATE_PATH, State, save_state, load_state,
 };
 pub use device::{DeviceMapping, DeviceState};
-pub use discovery::{enumerate_devices, generate_device_name, parse_by_id_name};
+pub use discovery::{enumerate_devices, enumerate_devices_in, generate_device_name, parse_by_id_name};
 pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
 pub use registry::DeviceRegistry;
 
@@ -410,5 +410,108 @@ mod tests {
     fn test_default_config_dir() {
         let dir = default_config_dir();
         assert!(dir.ends_with(".config/project-x"));
+    }
+
+    // ============================================================
+    // by-id symlink resolution tests (relative udev targets)
+    // ============================================================
+
+    /// Build a temp-dir mirror of `/dev/v4l/by-id/`.
+    ///
+    /// Layout mirrors the real udev layout: `<tmp>/v4l/by-id/x -> ../../videoN`
+    /// where the dummy capture node lives at `<tmp>/videoN`.
+    fn make_by_id_dir(dir: &TempDir) -> PathBuf {
+        let by_id_dir = dir.path().join("v4l").join("by-id");
+        std::fs::create_dir_all(&by_id_dir).unwrap();
+        by_id_dir
+    }
+
+    #[test]
+    fn test_device_state_by_id_relative_symlink_connected() {
+        let dir = TempDir::new().unwrap();
+        let by_id_dir = make_by_id_dir(&dir);
+
+        // Dummy capture node: `<tmp>/video0` — the target of `../../video0`
+        // from the by-id directory.
+        std::fs::write(dir.path().join("video0"), b"dummy").unwrap();
+
+        let link = by_id_dir.join("usb-Cam_12345678-video-index0");
+        std::os::unix::fs::symlink("../../video0", &link).unwrap();
+
+        let mapping = DeviceMapping {
+            name: "Cam".to_string(),
+            by_id_path: link.to_string_lossy().into_owned(),
+            video_node: None,
+        };
+
+        // The old read_link + exists() check resolved `../../video0` against
+        // the process CWD and always reported Disconnected.
+        assert_eq!(mapping.state(), DeviceState::Connected);
+    }
+
+    #[test]
+    fn test_device_state_by_id_dangling_symlink_disconnected() {
+        let dir = TempDir::new().unwrap();
+        let by_id_dir = make_by_id_dir(&dir);
+
+        let link = by_id_dir.join("usb-Cam_12345678-video-index0");
+        std::os::unix::fs::symlink("../../video0", &link).unwrap();
+
+        let mapping = DeviceMapping {
+            name: "Cam".to_string(),
+            by_id_path: link.to_string_lossy().into_owned(),
+            video_node: None,
+        };
+
+        assert_eq!(mapping.state(), DeviceState::Disconnected);
+    }
+
+    #[test]
+    fn test_enumerate_devices_in_accepts_index0_rejects_index1() {
+        let dir = TempDir::new().unwrap();
+        let by_id_dir = make_by_id_dir(&dir);
+
+        std::fs::write(dir.path().join("video0"), b"dummy").unwrap();
+        std::fs::write(dir.path().join("video1"), b"dummy").unwrap();
+        std::fs::write(dir.path().join("video2"), b"dummy").unwrap();
+
+        // index0 is the capture node: accepted.
+        std::os::unix::fs::symlink(
+            "../../video0",
+            by_id_dir.join("usb-Cam_12345678-video-index0"),
+        )
+        .unwrap();
+        // index1 is usually metadata: rejected.
+        std::os::unix::fs::symlink(
+            "../../video1",
+            by_id_dir.join("usb-Cam_12345678-video-index1"),
+        )
+        .unwrap();
+        // Legacy -video-if naming: still accepted.
+        std::os::unix::fs::symlink(
+            "../../video2",
+            by_id_dir.join("usb-Legacy_87654321-video-if00"),
+        )
+        .unwrap();
+
+        let devices = enumerate_devices_in(&by_id_dir).unwrap();
+
+        let mut names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Cam_12345678", "Legacy_87654321"]);
+
+        for device in &devices {
+            // Relative targets must be resolved against the symlink's parent
+            // directory, not the process CWD.
+            let node = device
+                .video_node
+                .as_ref()
+                .expect("video_node should resolve for existing targets");
+            assert!(
+                node.ends_with("video0") || node.ends_with("video2"),
+                "unexpected resolved node: {}",
+                node
+            );
+        }
     }
 }

@@ -364,7 +364,7 @@ impl PipelineConfig {
 // ============================================================
 
 /// Audio configuration for capture and playback.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     #[serde(default = "default_audio_enabled")]
@@ -385,6 +385,19 @@ fn default_audio_enabled() -> bool { true }
 fn default_sample_rate() -> u32 { 48_000 }
 fn default_channels() -> u16 { 2 }
 fn default_capture_latency_ms() -> u32 { 20 }
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_audio_enabled(),
+            sample_rate: default_sample_rate(),
+            channels: default_channels(),
+            capture_latency_ms: default_capture_latency_ms(),
+            output_device: None,
+            per_device: std::collections::HashMap::new(),
+        }
+    }
+}
 
 impl AudioConfig {
     /// Validate the audio configuration values are within acceptable bounds.
@@ -437,7 +450,7 @@ pub struct DeviceAudioSettings {
 // ============================================================
 
 /// Device monitor polling configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MonitorConfig {
     #[serde(default = "default_poll_interval_ms")]
@@ -445,6 +458,14 @@ pub struct MonitorConfig {
 }
 
 fn default_poll_interval_ms() -> u64 { 1000 }
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_ms: default_poll_interval_ms(),
+        }
+    }
+}
 
 // ============================================================
 // State
@@ -730,13 +751,13 @@ impl Default for InputConfig {
 
 // ============================================================
 // KvmConfig
-// =========
+// ============================================================
 
 /// Valid baud rates supported by CH9329 devices.
 pub const KVM_VALID_BAUD_RATES: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
 
 /// KVM configuration for a single target device.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvmConfig {
     /// Whether KVM input forwarding is enabled for this target.
@@ -768,6 +789,19 @@ fn default_kvm_baud_rate() -> u32 { 9_600 }
 fn default_kvm_toggle_window() -> f64 { 1.0 }
 fn default_kvm_mode() -> String { "relative".to_string() }
 fn default_kvm_release_delay_ms() -> u16 { 1 }
+
+impl Default for KvmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_kvm_enabled(),
+            serial_port: None,
+            baud_rate: default_kvm_baud_rate(),
+            toggle_window: default_kvm_toggle_window(),
+            default_mode: default_kvm_mode(),
+            keyboard_release_delay_ms: default_kvm_release_delay_ms(),
+        }
+    }
+}
 
 impl KvmConfig {
     /// Validate the KVM configuration values are within acceptable bounds.
@@ -823,4 +857,194 @@ pub struct AppConfig {
     pub monitor: MonitorConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
+}
+
+impl AppConfig {
+    /// Resolve whether audio is enabled for a device, applying the full
+    /// precedence chain:
+    ///
+    /// 1. global `audio.enabled == false` disables audio for every device;
+    /// 2. otherwise the device's own `audio_enabled` (if set);
+    /// 3. otherwise `audio.per_device[<name>].audio_enabled` (if set);
+    /// 4. otherwise enabled.
+    ///
+    /// [`ConfigDevice::is_audio_enabled`] alone only sees level 2 and ignores
+    /// the global switch and the per-device map; call this instead.
+    pub fn audio_enabled_for(&self, device: &ConfigDevice) -> bool {
+        if !self.audio.enabled {
+            return false;
+        }
+        if let Some(en) = device.audio_enabled {
+            return en;
+        }
+        if let Some(settings) = self.audio.per_device.get(&device.name) {
+            if let Some(en) = settings.audio_enabled {
+                return en;
+            }
+        }
+        true
+    }
+}
+
+// ============================================================
+// Tests
+// ============================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_config_default_uses_documented_values() {
+        let audio = AudioConfig::default();
+        assert!(audio.enabled);
+        assert_eq!(audio.sample_rate, 48_000);
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.capture_latency_ms, 20);
+        assert!(audio.output_device.is_none());
+        assert!(audio.per_device.is_empty());
+        assert!(audio.validate().is_ok());
+    }
+
+    #[test]
+    fn monitor_config_default_uses_documented_value() {
+        // A zeroed poll_interval_ms would spin the monitor thread at 100% CPU.
+        assert_eq!(MonitorConfig::default().poll_interval_ms, 1000);
+    }
+
+    #[test]
+    fn kvm_config_default_uses_documented_values() {
+        let kvm = KvmConfig::default();
+        assert!(!kvm.enabled);
+        assert!(kvm.serial_port.is_none());
+        assert_eq!(kvm.baud_rate, 9600);
+        assert_eq!(kvm.toggle_window, 1.0);
+        assert_eq!(kvm.default_mode, "relative");
+        assert_eq!(kvm.keyboard_release_delay_ms, 1);
+        assert!(kvm.validate().is_ok());
+    }
+
+    #[test]
+    fn omitted_blocks_parse_to_documented_defaults() {
+        // A config that omits the `audio:` and `monitor:` blocks entirely must
+        // still yield the documented defaults, not zeroed values.
+        let yaml = "devices: []\n";
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(config.audio.enabled);
+        assert_eq!(config.audio.sample_rate, 48_000);
+        assert_eq!(config.audio.channels, 2);
+        assert_eq!(config.audio.capture_latency_ms, 20);
+        assert_eq!(config.monitor.poll_interval_ms, 1000);
+        assert!(config.audio.validate().is_ok());
+    }
+
+    #[test]
+    fn device_audio_enabled_defaults_to_true_and_honors_explicit_values() {
+        // A device with no `audio_enabled` key falls back to enabled, matching
+        // the audio config default; an explicit value must win in both
+        // directions. The capture-registration path relies on this.
+        let device = ConfigDevice::with_defaults("Test Device", "/dev/v4l/by-id/test-video");
+        assert!(device.is_audio_enabled());
+
+        let yaml = "devices:\n  - name: \"Muted\"\n    by_id: \"/dev/v4l/by-id/muted\"\n    audio_enabled: false\n";
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(!config.devices[0].is_audio_enabled());
+
+        let yaml = "devices:\n  - name: \"Loud\"\n    by_id: \"/dev/v4l/by-id/loud\"\n    audio_enabled: true\n";
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(config.devices[0].is_audio_enabled());
+    }
+
+    #[test]
+    fn kvm_block_with_missing_fields_uses_documented_defaults() {
+        let yaml = "devices:\n  - name: \"KVM Target\"\n    by_id: \"/dev/v4l/by-id/usb-test-video\"\n    kvm:\n      enabled: true\n";
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let kvm = config.devices[0].kvm.as_ref().expect("kvm block present");
+        assert!(kvm.enabled);
+        assert_eq!(kvm.baud_rate, 9600);
+        assert_eq!(kvm.toggle_window, 1.0);
+        assert_eq!(kvm.default_mode, "relative");
+        assert_eq!(kvm.keyboard_release_delay_ms, 1);
+        assert!(kvm.validate().is_ok());
+    }
+
+    fn device_audio_settings(en: Option<bool>) -> DeviceAudioSettings {
+        DeviceAudioSettings {
+            audio_enabled: en,
+            audio_input_device: None,
+            sample_rate: None,
+        }
+    }
+
+    #[test]
+    fn audio_enabled_for_global_disabled_overrides_everything() {
+        let mut config = AppConfig::default();
+        config.audio.enabled = false;
+        // Device explicitly enables audio — global switch still wins.
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.audio_enabled = Some(true);
+        assert!(!config.audio_enabled_for(&device));
+
+        // per-device map also loses to the global switch.
+        config.audio.per_device.insert(
+            "Cam".to_string(),
+            device_audio_settings(Some(true)),
+        );
+        assert!(!config.audio_enabled_for(&device));
+    }
+
+    #[test]
+    fn audio_enabled_for_device_level_setting_wins() {
+        let mut config = AppConfig::default();
+        config.audio.per_device.insert(
+            "Cam".to_string(),
+            device_audio_settings(Some(true)),
+        );
+
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.audio_enabled = Some(false);
+        assert!(!config.audio_enabled_for(&device));
+
+        device.audio_enabled = Some(true);
+        assert!(config.audio_enabled_for(&device));
+    }
+
+    #[test]
+    fn audio_enabled_for_per_device_map_used_when_device_level_unset() {
+        let mut config = AppConfig::default();
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.audio_enabled = None;
+
+        // No per-device entry at all → enabled.
+        assert!(config.audio_enabled_for(&device));
+
+        // per-device entry disables audio for this device only.
+        config.audio.per_device.insert(
+            "Cam".to_string(),
+            device_audio_settings(Some(false)),
+        );
+        assert!(!config.audio_enabled_for(&device));
+
+        // per-device entry present but audio_enabled unset → enabled.
+        config
+            .audio
+            .per_device
+            .insert("Cam".to_string(), device_audio_settings(None));
+        assert!(config.audio_enabled_for(&device));
+
+        // A different device's entry must not apply.
+        config.audio.per_device.clear();
+        config.audio.per_device.insert(
+            "Other".to_string(),
+            device_audio_settings(Some(false)),
+        );
+        assert!(config.audio_enabled_for(&device));
+    }
+
+    #[test]
+    fn audio_enabled_for_defaults_to_enabled() {
+        let config = AppConfig::default();
+        let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        assert!(config.audio_enabled_for(&device));
+    }
 }

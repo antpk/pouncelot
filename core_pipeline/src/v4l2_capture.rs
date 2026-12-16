@@ -10,14 +10,225 @@ use project_x_types::PoolBuffer;
 use std::os::unix::io::RawFd;
 
 use crate::buffer_pool::FramePool;
-use crate::VideoCaptureProvider;
+use crate::{RawNv12Outcome, VideoCaptureProvider};
+
+/// Raw buffer layout detected in the MJPEG raw-YUV fallback path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawBufferLayout {
+    /// Packed YUYV422: width × height × 2 bytes.
+    Yuyv422,
+    /// Semi-planar NV12: width × height + ((width/2) × (height/2) × 2) bytes.
+    Nv12,
+    /// Buffer is smaller than either layout — unusable.
+    TooSmall,
+}
+
+/// Classify a raw V4L2 buffer by size against the negotiated capture dimensions.
+///
+/// Used by the MJPEG raw-YUV fallback: some MJPG-capable devices (MacroSilicon
+/// USB3) report MJPG but actually output uncompressed YUYV422 or NV12 data.
+/// Pure function — unit-testable without hardware.
+///
+/// YUYV422 is checked first (same precedence as the original inline
+/// heuristic): a buffer large enough for packed YUYV422 is treated as such.
+pub(crate) fn classify_raw_buffer_layout(data_len: usize, width: u32, height: u32) -> RawBufferLayout {
+    let w = width as usize;
+    let h = height as usize;
+
+    // A zero width or height describes no pixels: never match any layout
+    // (otherwise expected == 0 and every buffer would "fit").
+    if w == 0 || h == 0 {
+        return RawBufferLayout::TooSmall;
+    }
+
+    // YUYV422: width × height × 2 bytes.
+    if let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(2)) {
+        if data_len >= expected {
+            return RawBufferLayout::Yuyv422;
+        }
+    }
+
+    // NV12: width × height + interleaved UV.
+    // Keep the exact left-to-right integer expression from the original
+    // heuristic: ((width / 2) * height / 2 * 2), but with checked arithmetic
+    // so a pathological dimension can't wrap into a spurious match.
+    let y_size = match w.checked_mul(h) {
+        Some(n) => n,
+        None => return RawBufferLayout::TooSmall,
+    };
+    let uv_size = match (w / 2)
+        .checked_mul(h)
+        .and_then(|n| n.checked_div(2))
+        .and_then(|n| n.checked_mul(2))
+    {
+        Some(n) => n,
+        None => return RawBufferLayout::TooSmall,
+    };
+    if let Some(expected) = y_size.checked_add(uv_size) {
+        if data_len >= expected {
+            return RawBufferLayout::Nv12;
+        }
+    }
+
+    RawBufferLayout::TooSmall
+}
+
+/// V4L2 buffer flag marking a frame the driver could not capture correctly.
+const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
+
+/// Maximum number of `V4L2_BUF_FLAG_ERROR` buffers `dqbuf` skips within one
+/// call while a good buffer is held. Bounds the worst case where the driver
+/// completes error buffers at frame rate (so the 1 s poll never times out)
+/// while a good frame is already available to return.
+const MAX_ERROR_SKIPS_PER_CALL: usize = 4;
+
+/// What to do when a dequeued buffer carries `V4L2_BUF_FLAG_ERROR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorBufDecision {
+    /// Re-queue the bad buffer and keep draining for a good frame.
+    SkipAndKeepDraining,
+    /// Re-queue the bad buffer and report "no frame yet" — no good buffer is
+    /// held, so never spin forever on a stream of error buffers.
+    SkipAndYieldNoFrame,
+    /// Too many error buffers were skipped while a good one was held — stop
+    /// and hand the held buffer to the caller.
+    StopAndReturnHeld,
+}
+
+/// Pure decision helper for the `V4L2_BUF_FLAG_ERROR` path in `dqbuf`,
+/// extracted so it is unit-testable without hardware.
+///
+/// * `holding_good` — a good (non-error) buffer is currently held and must
+///   NOT be re-queued; it belongs to the caller's next frame.
+/// * `skipped_errors` — how many error buffers this dqbuf call has skipped.
+fn error_buf_decision(holding_good: bool, skipped_errors: usize) -> ErrorBufDecision {
+    if !holding_good {
+        // Nothing good to return: yield immediately so the capture loop can
+        // check shutdown / feed-switch state.
+        ErrorBufDecision::SkipAndYieldNoFrame
+    } else if skipped_errors >= MAX_ERROR_SKIPS_PER_CALL {
+        ErrorBufDecision::StopAndReturnHeld
+    } else {
+        ErrorBufDecision::SkipAndKeepDraining
+    }
+}
+
+/// Effective source row stride for a plane: the driver's `bytesperline` when
+/// it is at least `row_bytes`, otherwise `row_bytes` (drivers that report 0
+/// or a meaningless stride for the layout in use).
+fn effective_stride(bytesperline: usize, row_bytes: usize) -> usize {
+    if bytesperline >= row_bytes {
+        bytesperline
+    } else {
+        row_bytes
+    }
+}
+
+/// Unpadded row size in bytes for a pixel format: 2 bytes/px for packed
+/// YUYV422, 1 byte/px for NV12 luma (and its interleaved UV) and MJPG.
+/// Used as the fallback row size when the driver reports `bytesperline = 0`.
+fn default_row_bytes(pixelformat: u32, width: u32) -> usize {
+    let w = width as usize;
+    if pixelformat == V4L2_PIX_FMT_YUYV {
+        w * 2
+    } else {
+        w
+    }
+}
+
+/// Copy `rows` rows of `row_bytes` bytes from `src` to `dst`, honoring the
+/// separate source and destination row strides (V4L2 `bytesperline` and
+/// ffmpeg AVFrame `linesize` both pad rows; a flat copy shears the image).
+///
+/// Pure and panic-free: row offsets grow monotonically, so the first row
+/// that does not fit in `src` or `dst` stops the copy — at most `rows` rows
+/// are copied, possibly fewer when either buffer is short.
+fn copy_plane(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) {
+    for row in 0..rows {
+        let src_off = row.saturating_mul(src_stride);
+        let dst_off = row.saturating_mul(dst_stride);
+        if src_off.saturating_add(row_bytes) > src.len()
+            || dst_off.saturating_add(row_bytes) > dst.len()
+        {
+            // Row does not fit (short buffer or overflow): stop. copy_plane
+            // never panics and copies at most `rows` rows.
+            break;
+        }
+        dst[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+}
+
+/// Expand a V4L2 NV12 interleaved UV plane into the full-height, row-doubled
+/// UV plane the GPU samples as an Rg8Unorm texture.
+///
+/// NV12 stores `(height + 1) / 2` chroma rows of `width` bytes each (interleaved
+/// UV pairs); the GPU texture is `height` rows tall, so output row `j` samples
+/// chroma row `j / 2`. Iterating over *output* rows (rather than duplicating each
+/// source row) keeps odd heights correct: the last chroma row is written exactly
+/// once instead of being duplicated past the end of the plane, and the result is
+/// always exactly `width * height` bytes.
+///
+/// Pure and panic-free: a source row that does not fit in `uv_base` leaves the
+/// corresponding output rows zero-filled.
+fn expand_nv12_uv(uv_base: &[u8], src_stride: usize, width: usize, height: usize) -> Vec<u8> {
+    // NV12 chroma rows: ceil(height / 2). Output is full height, row-doubled.
+    let uv_in_rows = (height + 1) / 2;
+    let mut uv_plane = vec![0u8; width.saturating_mul(height)];
+    for out_row in 0..height {
+        let row = out_row / 2;
+        if row >= uv_in_rows {
+            break;
+        }
+        let row_start = row.saturating_mul(src_stride);
+        let copy_len = std::cmp::min(width, uv_base.len().saturating_sub(row_start));
+        if copy_len > 0 {
+            let dst = &mut uv_plane[out_row * width..(out_row + 1) * width];
+            dst[..copy_len].copy_from_slice(&uv_base[row_start..row_start + copy_len]);
+        }
+    }
+    uv_plane
+}
 
 /// Raw V4L2 ioctls — structs and ioctl numbers.
 ///
 /// Struct layouts match the kernel <linux/videodev2.h> on Linux x86_64.
 /// Ioctl numbers verified against kernel headers on build system.
 mod ioctl {
+    use std::mem::size_of;
     use std::os::raw::{c_int, c_ulong};
+
+    // ================================================================
+    // ioctl number encoding — matches _IOC/_IOR/_IOW/_IOWR from
+    // <asm-generic/ioctl.h>: dir<<30 | size<<16 | type<<8 | nr.
+    // Sizes come from size_of::<T>() so they cannot drift from the
+    // struct definitions below.
+    // ================================================================
+    const fn ioc(dir: u64, ty: u8, nr: u8, size: usize) -> u64 {
+        (dir << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
+    }
+
+    /// _IOWR('V', nr, T) — read/write transfer of T.
+    const fn iowr(ty: u8, nr: u8, size: usize) -> u64 {
+        ioc(3, ty, nr, size)
+    }
+
+    /// _IOW('V', nr, T) — write-only transfer of T.
+    const fn iow(ty: u8, nr: u8, size: usize) -> u64 {
+        ioc(1, ty, nr, size)
+    }
+
+    /// _IOR('V', nr, T) — read-only transfer of T.
+    const fn ior(ty: u8, nr: u8, size: usize) -> u64 {
+        ioc(2, ty, nr, size)
+    }
 
     // ================================================================
     // Struct definitions — match kernel <linux/videodev2.h>
@@ -107,59 +318,66 @@ mod ioctl {
     pub const V4L2_FIELD_NONE: u32 = 0;
 
     // ================================================================
-    // V4L2 ioctl numbers — x86_64 Linux
-    // Verified against kernel headers on build system:
-    //   VIDIOC_QUERYCAP=0x80685600, VIDIOC_G_FMT=0xC0D05604,
-    //   VIDIOC_QUERYBUF=0xC0585609, VIDIOC_STREAMON=0x40045612
+    // V4L2 ioctl numbers — computed with the kernel's own encoding
+    // (_IOC in <asm-generic/ioctl.h>) over the struct sizes defined
+    // below, so they match <linux/videodev2.h> on x86_64 by
+    // construction. Spot-checked against kernel headers:
+    //   QUERYCAP=0x80685600, G_FMT=0xc0d05604, QUERYBUF=0xc0585609,
+    //   STREAMON=0x40045612, ENUM_FMT=0xc0405602
     // ================================================================
-    pub const VIDIOC_QUERYCAP: u64 = 0x80685600;  // _IOR  ('V', 0,  104)
-    pub const VIDIOC_G_FMT: u64  = 0xc0d05604;    // _IOWR ('V', 4,  208)
-    pub const VIDIOC_S_FMT: u64  = 0xc0d05605;    // _IOWR ('V', 5,  208)
-    pub const VIDIOC_REQBUFS: u64 = 0xc0145608;   // _IOWR ('V', 8,   20)
-    pub const VIDIOC_QUERYBUF: u64 = 0xc0585609;  // _IOWR ('V', 9,   88)
-    pub const VIDIOC_QBUF: u64   = 0xc058560f;    // _IOWR ('V', 15,  88)
-    pub const VIDIOC_DQBUF: u64  = 0xc0585611;    // _IOWR ('V', 17,  88)
-    pub const VIDIOC_STREAMON: u64 = 0x40045612;  // _IOW  ('V', 18,   4)
+    pub const VIDIOC_QUERYCAP: u64 = ior(b'V', 0, size_of::<v4l2_capability>());
+    pub const VIDIOC_G_FMT: u64 = iowr(b'V', 4, size_of::<v4l2_format>());
+    pub const VIDIOC_S_FMT: u64 = iowr(b'V', 5, size_of::<v4l2_format>());
+    pub const VIDIOC_REQBUFS: u64 = iowr(b'V', 8, size_of::<v4l2_requestbuffers>());
+    pub const VIDIOC_QUERYBUF: u64 = iowr(b'V', 9, size_of::<v4l2_buffer>());
+    pub const VIDIOC_QBUF: u64 = iowr(b'V', 15, size_of::<v4l2_buffer>());
+    pub const VIDIOC_DQBUF: u64 = iowr(b'V', 17, size_of::<v4l2_buffer>());
+    pub const VIDIOC_STREAMON: u64 = iow(b'V', 18, 4); // int buffer type
 
     // ================================================================
     // Format enumeration structs — match kernel <linux/videodev2.h>
     // ================================================================
 
-    /// v4l2_fmtdesc — matches kernel <linux/videodev2.h> layout on x86_64
-    /// Layout: index(4) + type(4) + flags(4) + description(32) + pixelformat(4) + reserved(16) = 64 bytes
+    /// v4l2_fmtdesc — 64 bytes
+    /// Kernel layout: index(4) type(4) flags(4) description(32)
+    ///   pixelformat(4) mbus_code(4) reserved[3](12)
     #[repr(C)]
     pub struct v4l2_fmtdesc {
-        pub index: u32,       // Format number — incremented for enumeration
-        pub ty: u32,
-        pub flags: u32,
-        pub description: [u8; 32],
-        pub pixelformat: u32,
-        pub reserved: [u32; 4],
+        pub index: u32,            // 0: Format number — incremented for enumeration
+        pub ty: u32,               // 4: V4L2_BUF_TYPE_VIDEO_CAPTURE
+        pub flags: u32,            // 8: V4L2_FMT_FLAG_*
+        pub description: [u8; 32], // 12: human-readable description
+        pub pixelformat: u32,      // 44: fourcc of the format
+        pub mbus_code: u32,        // 48: media bus code (parallel buses)
+        pub reserved: [u32; 3],    // 52
     }
 
-    /// v4l2_frmsizeenum — 56 bytes
+    /// v4l2_frmsizeenum — 44 bytes
+    /// Kernel layout: index(4) pixel_format(4) type(4) union(24) reserved[2](8)
     #[repr(C)]
     pub struct v4l2_frmsizeenum {
-        pub _type: u32,
-        pub index: u32,
-        pub pixel_format: u32,
-        pub reserved: [u8; 16],
-        pub size: v4l2_frmsize_discrete_or_stepwise, // union at offset 32
+        pub index: u32,        // 0: Frame size number — incremented for enumeration
+        pub pixel_format: u32, // 4: fourcc of the format being enumerated
+        pub ty: u32,           // 8: V4L2_FRMSIZE_TYPE_*, filled in by the kernel
+        pub size: v4l2_frmsize_discrete_or_stepwise, // 12: frame size union (24 bytes)
+        pub reserved: [u32; 2], // 36
     }
 
-    /// v4l2_frmivalenum — 56 bytes (same layout as frmsizeenum)
+    /// v4l2_frmivalenum — 52 bytes
+    /// Kernel layout: index(4) pixel_format(4) width(4) height(4) type(4)
+    ///   union(24) reserved[2](8)
     #[repr(C)]
     pub struct v4l2_frmivalenum {
-        pub _type: u32,
-        pub index: u32,
-        pub pixel_format: u32,
-        pub width: u32,
-        pub height: v4l2_frameinterval_union, // union at offset 16
-        pub reserved: [u8; 16],
+        pub index: u32,        // 0: Frame interval number
+        pub pixel_format: u32, // 4: fourcc of the format being enumerated
+        pub width: u32,        // 8: frame width to query intervals for
+        pub height: u32,       // 12: frame height to query intervals for
+        pub ty: u32,           // 16: V4L2_FRMIVAL_TYPE_*, filled in by the kernel
+        pub interval: v4l2_frameinterval_union, // 20: frame interval union (24 bytes)
+        pub reserved: [u32; 2], // 44
     }
 
-    /// Tagged union for discrete or stepwise frame sizes.
-    /// We use a tagged union approach — check the 'type' field.
+    /// v4l2_frmsize_discrete — 8 bytes
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub struct v4l2_frmsize_discrete {
@@ -167,6 +385,7 @@ mod ioctl {
         pub height: u32,
     }
 
+    /// v4l2_frmsize_stepwise — 24 bytes (min/max/step for width and height)
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub struct v4l2_frmsize_stepwise {
@@ -178,23 +397,22 @@ mod ioctl {
         pub step_height: u32,
     }
 
-    /// Tagged union for discrete or stepwise frame intervals.
+    /// struct v4l2_fract — 8 bytes; the kernel's type for discrete frame
+    /// intervals and for each min/max/step member of the stepwise variant.
     #[repr(C)]
     #[derive(Copy, Clone)]
-    pub struct v4l2_frameinterval_discrete {
+    pub struct v4l2_fract {
         pub numerator: u32,
         pub denominator: u32,
     }
 
+    /// struct v4l2_frmival_stepwise — 24 bytes (min/max/step intervals)
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub struct v4l2_frameinterval_stepwise {
-        pub numerator: u32,
-        pub denominator: u32,
-        pub min_numerator: u32,
-        pub max_numerator: u32,
-        pub min_denominator: u32,
-        pub max_denominator: u32,
+        pub min: v4l2_fract,
+        pub max: v4l2_fract,
+        pub step: v4l2_fract,
     }
 
     /// Union type for v4l2_frmsizeenum — either discrete or stepwise.
@@ -211,7 +429,7 @@ mod ioctl {
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub union v4l2_frameinterval_union {
-        pub discrete: v4l2_frameinterval_discrete,
+        pub discrete: v4l2_fract,
         pub stepwise: v4l2_frameinterval_stepwise,
     }
 
@@ -225,19 +443,31 @@ mod ioctl {
     pub const V4L2_CID_HUE: u32 = V4L2_CID_BASE + 3;
 
     // ================================================================
-    // Format enumeration ioctl numbers — x86_64 Linux
+    // Format enumeration ioctl numbers — computed like the kernel's
+    // _IOWR('V', nr, T); on x86_64 these are 0xc0405602, 0xc02c564a
+    // and 0xc034564b.
     // ================================================================
-    pub const VIDIOC_ENUM_FMT: u64 = 0xc0105602;   // _IOWR('V', 2, struct v4l2_fmtdesc)
-    pub const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc018560a; // _IOWR('V', 10, struct v4l2_frmsizeenum)
-    pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = 0xc018560b; // _IOWR('V', 11, struct v4l2_frmivalenum)
+    pub const VIDIOC_ENUM_FMT: u64 = iowr(b'V', 2, size_of::<v4l2_fmtdesc>());
+    pub const VIDIOC_ENUM_FRAMESIZES: u64 = iowr(b'V', 74, size_of::<v4l2_frmsizeenum>());
+    pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = iowr(b'V', 75, size_of::<v4l2_frmivalenum>());
+
+    /// enum v4l2_frmsize_types — reported in v4l2_frmsizeenum.ty
+    pub const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
+    pub const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
+    pub const V4L2_FRMSIZE_TYPE_STEPWISE: u32 = 3;
+
+    /// enum v4l2_frmivaltypes — reported in v4l2_frmivalenum.ty
+    pub const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+    pub const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
+    pub const V4L2_FRMIVAL_TYPE_STEPWISE: u32 = 3;
 
     /// Standard user-class controls (brightness, contrast, saturation, hue).
     /// Equals V4L2_CID_BASE - 1 in <linux/videodev2.h>.
     pub const V4L2_CTRL_CLASS_USER: u32 = 0x00980000;
     /// UVC-specific extensions (bitrate, power line frequency, etc.)
     pub const V4L2_CTRL_CLASS_UVC: u32 = 0x00990000;
-    pub const VIDIOC_G_EXT_CTRLS: u64 = 0xc01c562f; // _IOWR('V', 47, 32)
-    pub const VIDIOC_S_EXT_CTRLS: u64 = 0xc01c5631; // _IOWR('V', 49, 32)
+    pub const VIDIOC_G_EXT_CTRLS: u64 = iowr(b'V', 71, size_of::<v4l2_ext_controls>());
+    pub const VIDIOC_S_EXT_CTRLS: u64 = iowr(b'V', 72, size_of::<v4l2_ext_controls>());
 
 
 
@@ -246,26 +476,41 @@ mod ioctl {
     // standard VIDIOC_G/S_CTRL ioctls (e.g., Elgato HD60 X)
     // ================================================================
 
-    /// v4l2_ext_control — 48 bytes on x86_64
+    /// Value union of v4l2_ext_control — 8 bytes. The kernel declares this
+    /// union (and the whole enclosing struct) as __attribute__((packed)).
     #[repr(C)]
-    pub struct v4l2_ext_control {
-        pub id: u32,
-        pub reserved: [u32; 2],
-        pub size: u32,
-        pub __reserved: [u8; 36],
+    #[derive(Copy, Clone)]
+    pub union v4l2_ext_control_value {
         pub value: i32,
-        pub error: i32,   // Kernel reports per-control errors (ENOTTY, EINVAL, etc.)
-        pub value64: u64, // 64-bit value for large controls
+        pub value64: i64,
+        pub ptr: *mut std::ffi::c_void,
     }
 
-    /// v4l2_ext_controls — 32 bytes on x86_64
+    /// v4l2_ext_control — 20 bytes on x86_64.
+    /// Kernel declares it __attribute__((packed)):
+    ///   id(4) size(4) reserved2[1](4) union(8) — fields at 0/4/8/12.
+    /// Because the struct is packed, read and write its fields by copy;
+    /// never take references to individual fields.
+    #[repr(C, packed)]
+    #[derive(Copy, Clone)]
+    pub struct v4l2_ext_control {
+        pub id: u32,                     // 0: control ID
+        pub size: u32,                   // 4: size of the value in bytes
+        pub reserved2: [u32; 1],         // 8
+        pub value: v4l2_ext_control_value, // 12: value union
+    }
+
+    /// v4l2_ext_controls — 32 bytes on x86_64.
+    /// Kernel layout: ctrl_class(4) count(4) error_idx(4) request_fd(4)
+    ///   reserved[1](4) controls pointer(8)
     #[repr(C)]
     pub struct v4l2_ext_controls {
-        pub ctrl_class: u32,
-        pub count: u32,
-        pub error_idx: u32,
-        pub __reserved: u32,
-        pub controls: *mut v4l2_ext_control,
+        pub ctrl_class: u32,       // 0: control class (union with `which`)
+        pub count: u32,            // 4: number of controls in the array
+        pub error_idx: u32,        // 8: index of the failing control (kernel output)
+        pub request_fd: i32,       // 12: media request fd, 0 when no request
+        pub reserved: [u32; 1],    // 16
+        pub controls: *mut v4l2_ext_control, // 24: array of controls
     }
 
     // ================================================================
@@ -310,11 +555,20 @@ pub fn ctrl_class_for_id(control_id: u32) -> u32 {
 /// Get current value of a single V4L2 control using EXT_CTRLS.
 pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
+    // Write to packed-struct fields directly — that is safe; only taking
+    // references to their fields is not.
     ext_ctrl.id = control_id;
+    // Scalar (non-pointer) controls: `size` must be 0 — the kernel only
+    // validates `size` for pointer (array) controls.
+    ext_ctrl.size = 0;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
     ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
+    // `request_fd` is only meaningful when the control ID carries
+    // V4L2_CTRL_WHICH_REQUEST_VAL (0x0f010000); we use WHICH_CUR_VAL (0),
+    // so it must be 0.
+    ext_ctrls.request_fd = 0;
     ext_ctrls.controls = &mut ext_ctrl;
 
     if unsafe {
@@ -322,37 +576,38 @@ pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     } < 0
     {
         let err = std::io::Error::last_os_error();
+        // The kernel signals per-control failures through error_idx even
+        // when the ioctl itself returns -1.
+        if ext_ctrls.error_idx < ext_ctrls.count {
+            return Err(format!(
+                "VIDIOC_G_EXT_CTRLS 0x{:08X}: control {} failed: {}",
+                control_id, ext_ctrls.error_idx, err
+            ));
+        }
         return Err(format!("VIDIOC_G_EXT_CTRLS 0x{:08X}: {}", control_id, err));
     }
 
-    // Check the individual control error field — a successful ioctl doesn't guarantee
-    // the kernel wrote back a valid value (it may have silently ignored this control).
-    if ext_ctrl.error != 0 {
-        return Err(format!(
-            "VIDIOC_G_EXT_CTRLS 0x{:08X}: kernel reported error {} ({})",
-            control_id,
-            ext_ctrl.error,
-            match ext_ctrl.error {
-                1 => "Invalid argument",
-                2 => "Access denied (admin only)",
-                3 => "Out of range",
-                _ => "Unknown kernel error",
-            }
-        ));
-    }
-
-    Ok(ext_ctrl.value)
+    // Read the value out of the packed struct by copy.
+    let value = unsafe { ext_ctrl.value.value };
+    Ok(value)
 }
 
 /// Set a V4L2 control value using EXT_CTRLS.
 pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, String> {
     let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
     ext_ctrl.id = control_id;
-    ext_ctrl.value = value;
+    // Scalar (non-pointer) controls: `size` must be 0 — the kernel only
+    // validates `size` for pointer (array) controls.
+    ext_ctrl.size = 0;
+    ext_ctrl.value.value = value;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
     ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
+    // `request_fd` is only meaningful when the control ID carries
+    // V4L2_CTRL_WHICH_REQUEST_VAL (0x0f010000); we use WHICH_CUR_VAL (0),
+    // so it must be 0.
+    ext_ctrls.request_fd = 0;
     ext_ctrls.controls = &mut ext_ctrl;
 
     if unsafe {
@@ -360,10 +615,16 @@ pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, St
     } < 0
     {
         let err = std::io::Error::last_os_error();
+        if ext_ctrls.error_idx < ext_ctrls.count {
+            return Err(format!(
+                "VIDIOC_S_EXT_CTRLS 0x{:08X}: control {} failed: {}",
+                control_id, ext_ctrls.error_idx, err
+            ));
+        }
         return Err(format!("VIDIOC_S_EXT_CTRLS 0x{:08X}: {}", control_id, err));
     }
 
-    Ok(ext_ctrl.value)
+    Ok(unsafe { ext_ctrl.value.value })
 }
 
 /// Set a V4L2 control using v4l2-ctl subprocess (fallback for devices like Elgato
@@ -639,10 +900,15 @@ pub fn pixelformat_to_string(pf: u32) -> String {
 /// For each format, enumerates supported frame sizes and intervals.
 pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
     let mut formats = Vec::new();
+    let mut index: u32 = 0;
 
     // Enumerate formats
-    let mut fmtdesc: v4l2_fmtdesc = unsafe { std::mem::zeroed() };
     loop {
+        // Re-zero the whole struct each iteration: leftover fields from the
+        // previous iteration (description, pixelformat, reserved) must not
+        // leak into the next query.
+        let mut fmtdesc: v4l2_fmtdesc = unsafe { std::mem::zeroed() };
+        fmtdesc.index = index;
         fmtdesc.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         fmtdesc.flags = 0;
 
@@ -660,7 +926,7 @@ pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
             if err.raw_os_error() == Some(libc::EINVAL) {
                 break;
             }
-            return Err(format!("Failed to enumerate format index {}: {}", fmtdesc.index, err));
+            return Err(format!("Failed to enumerate format index {}: {}", index, err));
         }
 
         let desc = String::from_utf8_lossy(&fmtdesc.description)
@@ -670,17 +936,27 @@ pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
 
         debug!("Found format: {} (0x{:08X})", desc, pf);
 
-        // Enumerate frame sizes for this format
+        // Enumerate frame sizes for this format. A failed sub-enumeration
+        // for one format must not abort the whole list — skip that format
+        // and continue; only an EINVAL on the outer index ends enumeration.
         let mut frame_sizes = Vec::new();
-        enumerate_frame_sizes(fd, pf, &mut frame_sizes)?;
+        match enumerate_frame_sizes(fd, pf, &mut frame_sizes) {
+            Ok(()) => {
+                formats.push(SupportedFormat {
+                    pixelformat: pf,
+                    description: desc,
+                    frame_sizes,
+                });
+            }
+            Err(e) => {
+                warn!(
+                    "Skipping format {} (0x{:08X}): frame size enumeration failed: {}",
+                    desc, pf, e
+                );
+            }
+        }
 
-        formats.push(SupportedFormat {
-            pixelformat: pf,
-            description: desc,
-            frame_sizes,
-        });
-
-        fmtdesc.index += 1;
+        index += 1;
     }
 
     Ok(formats)
@@ -692,12 +968,18 @@ pub fn enumerate_frame_sizes(
     pixel_format: u32,
     frame_sizes: &mut Vec<FrameSize>,
 ) -> Result<(), String> {
-    let mut size_enum: v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
-    size_enum._type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    size_enum.index = 0;
-    size_enum.pixel_format = pixel_format;
+    let mut index: u32 = 0;
 
     loop {
+        // Re-zero the whole struct each iteration: leftover fields from the
+        // previous iteration (ty, the size union, reserved) must not leak
+        // into the next query.
+        let mut size_enum: v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
+        // Input fields: index + pixel_format only; the kernel fills in `ty`
+        // and the size union.
+        size_enum.index = index;
+        size_enum.pixel_format = pixel_format;
+
         let ret = unsafe {
             v4l2_ioctl(
                 fd,
@@ -711,32 +993,68 @@ pub fn enumerate_frame_sizes(
             if err.raw_os_error() == Some(libc::EINVAL) {
                 break;
             }
-            return Err(format!("Failed to enumerate frame size index {}: {}", size_enum.index, err));
+            return Err(format!("Failed to enumerate frame size index {}: {}", index, err));
         }
 
-        // Check the union type by looking at reserved field — in the kernel,
-        // if the first 4 bytes of reserved are zero it's discrete, otherwise stepwise.
-        // A simpler approach: check if reserved[0..4] is all zeros for discrete.
-        let is_discrete = size_enum.reserved.iter().take(4).all(|&b| b == 0);
-
-        if is_discrete {
-            let discrete = unsafe { size_enum.size.discrete };
-            // Enumerate frame intervals for this resolution
-            let intervals = enumerate_frame_intervals(fd, pixel_format, discrete.width, discrete.height)?;
-            if !intervals.is_empty() {
-                frame_sizes.push(FrameSize {
-                    width: discrete.width,
-                    height: discrete.height,
-                    intervals,
-                });
+        // Dispatch on the type the kernel reported in `ty`.
+        match size_enum.ty {
+            V4L2_FRMSIZE_TYPE_DISCRETE => {
+                let discrete = unsafe { size_enum.size.discrete };
+                // Enumerate frame intervals for this resolution. A failure
+                // here must not abort the whole size list — skip this
+                // resolution and continue.
+                match enumerate_frame_intervals(fd, pixel_format, discrete.width, discrete.height) {
+                    Ok(intervals) if !intervals.is_empty() => {
+                        frame_sizes.push(FrameSize {
+                            width: discrete.width,
+                            height: discrete.height,
+                            intervals,
+                        });
+                    }
+                    Ok(_) => {
+                        debug!(
+                            "No frame intervals for {}x{} format 0x{:08X}",
+                            discrete.width,
+                            discrete.height,
+                            pixel_format
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Skipping {}x{} for format 0x{:08X}: frame interval enumeration failed: {}",
+                            discrete.width,
+                            discrete.height,
+                            pixel_format,
+                            e
+                        );
+                    }
+                }
             }
-        } else {
-            // Stepwise — enumerate discrete steps is complex; skip for now.
-            // In practice, most capture cards report discrete sizes.
-            debug!("Skipping stepwise frame size for format 0x{:08X}", pixel_format);
+            V4L2_FRMSIZE_TYPE_STEPWISE => {
+                // Stepwise — enumerate discrete steps is complex; skip for now.
+                // In practice, most capture cards report discrete sizes.
+                debug!(
+                    "Skipping stepwise frame size for format 0x{:08X}",
+                    pixel_format
+                );
+            }
+            V4L2_FRMSIZE_TYPE_CONTINUOUS => {
+                // Continuous range — no discrete steps to enumerate.
+                debug!(
+                    "Skipping continuous frame size range for format 0x{:08X}",
+                    pixel_format
+                );
+            }
+            _ => {
+                debug!(
+                    "Skipping frame size type {} for format 0x{:08X}",
+                    size_enum.ty,
+                    pixel_format
+                );
+            }
         }
 
-        size_enum.index += 1;
+        index += 1;
     }
 
     Ok(())
@@ -749,26 +1067,21 @@ pub fn enumerate_frame_intervals(
     width: u32,
     height: u32,
 ) -> Result<Vec<Fraction>, String> {
-    let mut interval_enum: v4l2_frmivalenum = unsafe { std::mem::zeroed() };
-    interval_enum._type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    interval_enum.index = 0;
-    interval_enum.pixel_format = pixel_format;
-    interval_enum.width = width;
-
-    // Set the height field in the union — for discrete, it's part of the union
-    // but in v4l2_frmivalenum, height is a separate field before the union.
-    // Actually looking at the struct layout: width is at offset 12, height is inside
-    // the union at offset 16. We need to set it through the union.
-    interval_enum.height = v4l2_frameinterval_union {
-        discrete: v4l2_frameinterval_discrete {
-            numerator: height,
-            denominator: 0,
-        },
-    };
-
     let mut intervals = Vec::new();
+    let mut index: u32 = 0;
 
     loop {
+        // Re-zero the whole struct each iteration: leftover fields from the
+        // previous iteration (ty, the interval union, reserved) must not
+        // leak into the next query.
+        let mut interval_enum: v4l2_frmivalenum = unsafe { std::mem::zeroed() };
+        // Input fields: index, pixel_format, width, height; the kernel fills
+        // in `ty` and the interval union.
+        interval_enum.index = index;
+        interval_enum.pixel_format = pixel_format;
+        interval_enum.width = width;
+        interval_enum.height = height;
+
         let ret = unsafe {
             v4l2_ioctl(
                 fd,
@@ -782,35 +1095,57 @@ pub fn enumerate_frame_intervals(
             if err.raw_os_error() == Some(libc::EINVAL) {
                 break;
             }
-            return Err(format!("Failed to enumerate frame interval index {}: {}", interval_enum.index, err));
+            return Err(format!("Failed to enumerate frame interval index {}: {}", index, err));
         }
 
-        // Check if discrete or stepwise by looking at reserved
-        let is_discrete = interval_enum.reserved.iter().take(4).all(|&b| b == 0);
-
-        if is_discrete {
-            let discrete = unsafe { interval_enum.height.discrete };
-            if discrete.numerator > 0 && discrete.denominator > 0 {
-                intervals.push(Fraction {
-                    numerator: discrete.numerator,
-                    denominator: discrete.denominator,
-                });
+        // Dispatch on the type the kernel reported in `ty`.
+        match interval_enum.ty {
+            V4L2_FRMIVAL_TYPE_DISCRETE => {
+                let discrete = unsafe { interval_enum.interval.discrete };
+                if let Some(fps) = interval_to_fps(discrete.numerator, discrete.denominator) {
+                    intervals.push(fps);
+                }
             }
-        } else {
-            // Stepwise — use the max values as the available fps
-            let stepwise = unsafe { interval_enum.height.stepwise };
-            if stepwise.max_numerator > 0 && stepwise.max_denominator > 0 {
-                intervals.push(Fraction {
-                    numerator: stepwise.max_numerator,
-                    denominator: stepwise.max_denominator,
-                });
+            V4L2_FRMIVAL_TYPE_STEPWISE | V4L2_FRMIVAL_TYPE_CONTINUOUS => {
+                // Stepwise and continuous both report their range in the
+                // kernel's `stepwise` field (a continuous range has no discrete
+                // intervals); the fastest rate comes from the *min* interval,
+                // i.e. the shortest time per frame, so convert that one.
+                let stepwise = unsafe { interval_enum.interval.stepwise };
+                if let Some(fps) = interval_to_fps(stepwise.min.numerator, stepwise.min.denominator) {
+                    intervals.push(fps);
+                }
+            }
+            _ => {
+                debug!(
+                    "Skipping frame interval type {} for {}x{} format 0x{:08X}",
+                    interval_enum.ty,
+                    width,
+                    height,
+                    pixel_format
+                );
             }
         }
 
-        interval_enum.index += 1;
+        index += 1;
     }
 
     Ok(intervals)
+}
+
+/// Convert a kernel frame-interval fraction (seconds per frame) into an fps
+/// fraction. The kernel reports intervals as time per frame — e.g. 1/60 s
+/// for 60 fps — while the rest of this module reasons in fps, so invert:
+/// fps = denominator / numerator. Returns `None` for degenerate intervals
+/// (numerator or denominator zero).
+fn interval_to_fps(numerator: u32, denominator: u32) -> Option<Fraction> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    Some(Fraction {
+        numerator: denominator,
+        denominator: numerator,
+    })
 }
 
 // ================================================================
@@ -820,13 +1155,41 @@ pub fn enumerate_frame_intervals(
 /// FPS tolerance percentage for NTSC/PAL differences (5%).
 const FPS_TOLERANCE: f64 = 0.05;
 
+/// Pixel formats the capture/convert path can actually decode downstream.
+///
+/// NV12 and YUYV route through the raw YUV pipeline (split planes → GPU
+/// upload → shader conversion); MJPG routes through the FFmpeg MJPEG
+/// decoder. Anything else (P010, H264, …) has no decode path here and must
+/// be filtered out of negotiation rather than offered as a fallback.
+fn is_decodable(pixelformat: u32) -> bool {
+    matches!(
+        CaptureFormatKind::from_pixelformat(pixelformat),
+        CaptureFormatKind::NV12 | CaptureFormatKind::YUYV | CaptureFormatKind::MJPG
+    )
+}
+
 /// Negotiate the best format for a device given its supported formats and user's target spec.
 ///
-/// Strategy:
-/// 1. Iterate formats in device-adjusted priority order (MacroSilicon devices skip MJPG)
-/// 2. For each format, find the closest matching resolution+fps
-/// 3. Return the first format that has at least one compatible combo
-/// 4. If no exact match, pick the highest resolution at the highest fps available
+/// Strategy (selection happens in [`select_best_format`]):
+/// 1. Filter out pixel formats the capture/convert path cannot decode.
+/// 2. Prefer an exact resolution match over any other resolution — a larger
+///    resolution never replaces an exact-resolution candidate.
+/// 3. Prefer candidates whose fps meets the target — a candidate "meets"
+///    the target when fps ≥ target × (1 − [`FPS_TOLERANCE`]), so 59.94
+///    meets 60 — over candidates that fall short.
+/// 4. Then the resolution closest to the target (minimal |pixels −
+///    target_pixels| among non-exact candidates, ties to the larger).
+/// 5. Among candidates that meet the target fps, the device-adjusted format
+///    priority decides (MacroSilicon devices rank YUYV above MJPG), then the
+///    larger resolution, then fps closeness — a higher-than-target fps never
+///    outranks a better format (NV12@60 beats MJPG@120).
+/// 6. Among candidates that fall short of the target fps, fps closeness
+///    outranks format priority: for a 60fps target, MJPG@50 beats YUYV@10
+///    even though YUYV ranks higher on these devices.
+///
+/// The MacroSilicon special case stays a ranking, not a hard filter: those
+/// cards may lack NV12, and MJPG remains available as a fallback (AGENTS.md:
+/// "MacroSilicon cards may lack NV12 and need the MJPEG fallback").
 pub fn negotiate_format(
     supported: &[SupportedFormat],
     target: &TargetSpec,
@@ -838,145 +1201,16 @@ pub fn negotiate_format(
         .map(|f| f.description.clone())
         .collect();
 
-    // Build a priority map using device-aware priority (skips MJPG for MacroSilicon)
-    let priority_list = device_aware_priority(device_name);
-    let priority_map: std::collections::HashMap<&str, usize> = priority_list
-        .iter()
-        .enumerate()
-        .map(|(i, &name)| (name, i))
-        .collect();
-
-    // Sort supported formats by priority (lower index = higher priority)
-    let mut sorted_formats: Vec<&SupportedFormat> = supported.iter().collect();
-    sorted_formats.sort_by_key(|f| {
-        let name = pixelformat_to_name(f.pixelformat);
-        *priority_map.get(name).unwrap_or(&usize::MAX)
-    });
-
-    // Track the best fallback (highest resolution at highest fps) across all formats
-    let mut best_fallback: Option<NegotiatedFormat> = None;
-
-    for fmt in &sorted_formats {
-        for fs in &fmt.frame_sizes {
-            // Find closest fps to target
-            let best_fps = find_closest_fps(&fs.intervals, target.fps);
-
-            if let Some((num, den)) = best_fps {
-                let is_exact_res = fs.width == target.width && fs.height == target.height;
-                let fps_val = num as f64 / den as f64;
-                let is_exact_fps = (fps_val - target.fps as f64).abs()
-                    < FPS_TOLERANCE * target.fps as f64;
-
-                if is_exact_res {
-                    // Exact resolution match — this is the best we can do for this format
-                    let nf = NegotiatedFormat {
-                        pixelformat: fmt.pixelformat,
-                        description: fmt.description.clone(),
-                        width: fs.width,
-                        height: fs.height,
-                        fps_numerator: num,
-                        fps_denominator: den,
-                        requested: target.clone(),
-                    };
-
-                    // If exact everything, check if we have a better fallback first.
-                    // A higher-priority format with exact resolution is preferred even
-                    // if its fps doesn't match exactly (e.g., YUYV@60fps preferred over
-                    // MJPG@30fps when target is 1920x1080@30fps).
-                    if is_exact_fps {
-                        // If we have a higher-priority fallback with exact resolution,
-                        // prefer that over this lower-priority exact-fps match
-                        let should_return = match &best_fallback {
-                            Some(existing) => {
-                                let existing_name = pixelformat_to_name(existing.pixelformat);
-                                let new_name = pixelformat_to_name(fmt.pixelformat);
-                                let existing_prio = *priority_map.get(existing_name).unwrap_or(&usize::MAX);
-                                let new_prio = *priority_map.get(new_name).unwrap_or(&usize::MAX);
-                                // Only return early if this format is same or higher priority
-                                new_prio <= existing_prio
-                            }
-                            None => true,
-                        };
-
-                        if should_return {
-                            debug!(
-                                "Exact match: {} {}x{} @ {}/{}fps",
-                                nf.description, nf.width, nf.height, num, den
-                            );
-                            return Ok(nf);
-                        }
-                    }
-
-                    // Exact resolution but fps is close — also accept (NTSC/PAL tolerance)
-                    let has_close_fps = fs.intervals.iter().any(|iv| {
-                        let diff = (iv.as_f64() - target.fps as f64).abs();
-                        diff < FPS_TOLERANCE * target.fps as f64
-                    });
-                    if has_close_fps {
-                        // Check priority against existing fallback before returning
-                        let should_return = match &best_fallback {
-                            Some(existing) => {
-                                let existing_name = pixelformat_to_name(existing.pixelformat);
-                                let new_name = pixelformat_to_name(fmt.pixelformat);
-                                let existing_prio = *priority_map.get(existing_name).unwrap_or(&usize::MAX);
-                                let new_prio = *priority_map.get(new_name).unwrap_or(&usize::MAX);
-                                new_prio <= existing_prio
-                            }
-                            None => true,
-                        };
-                        if should_return {
-                            debug!(
-                                "Close match: {} {}x{} @ {}/{}fps (target {}fps)",
-                                nf.description, nf.width, nf.height, num, den, target.fps
-                            );
-                            return Ok(nf);
-                        }
-                    }
-
-                    // Exact resolution but fps doesn't match — store as fallback.
-                    // Prefer higher-priority format over lower-priority exact-fps matches.
-                    if let Some(ref existing) = best_fallback {
-                        let existing_name = pixelformat_to_name(existing.pixelformat);
-                        let new_name = pixelformat_to_name(fmt.pixelformat);
-                        let existing_prio = *priority_map.get(existing_name).unwrap_or(&usize::MAX);
-                        let new_prio = *priority_map.get(new_name).unwrap_or(&usize::MAX);
-                        if new_prio < existing_prio {
-                            best_fallback = Some(nf);
-                        }
-                    } else {
-                        best_fallback = Some(nf);
-                    }
-                } else {
-                    // Resolution doesn't match — store as potential fallback
-                    // Prefer higher resolution (closer to target)
-                    let existing_score = best_fallback.as_ref().map(|nf| nf.width * nf.height);
-                    let new_score = fs.width * fs.height;
-                    if existing_score.is_none() || new_score > existing_score.unwrap() {
-                        let nf = NegotiatedFormat {
-                            pixelformat: fmt.pixelformat,
-                            description: fmt.description.clone(),
-                            width: fs.width,
-                            height: fs.height,
-                            fps_numerator: num,
-                            fps_denominator: den,
-                            requested: target.clone(),
-                        };
-                        best_fallback = Some(nf);
-                    }
-                }
-            }
-        }
-    }
-
-    // Return the best fallback or error
-    match best_fallback {
+    match select_best_format(supported, target, device_name) {
         Some(nf) => {
-            // If the fallback resolution is significantly smaller than target
-            // (less than 50% in either dimension), treat it as incompatible.
+            // If the negotiated resolution is significantly smaller than the
+            // target (less than 50% in either dimension), treat it as
+            // incompatible. Exact-resolution matches are exempt by
+            // construction (w == target.width, h == target.height).
             let res_too_small = nf.width < target.width / 2 || nf.height < target.height / 2;
             if res_too_small {
                 debug!(
-                    "Fallback resolution {}x{} is too small for target {}x{} — treating as no compatible format",
+                    "Negotiated resolution {}x{} is too small for target {}x{} — treating as no compatible format",
                     nf.width, nf.height, target.width, target.height
                 );
                 return Err(NegotiationError {
@@ -984,7 +1218,7 @@ pub fn negotiate_format(
                 });
             }
             debug!(
-                "Fallback: {} {}x{} @ {}/{}fps (target {}x{} @ {}fps)",
+                "Negotiated: {} {}x{} @ {}/{}fps (target {}x{} @ {}fps)",
                 nf.description, nf.width, nf.height, nf.fps_numerator,
                 nf.fps_denominator, target.width, target.height, target.fps
             );
@@ -996,30 +1230,125 @@ pub fn negotiate_format(
     }
 }
 
-/// Find the closest fps value to the target from a list of fractions.
-fn find_closest_fps(intervals: &[Fraction], target_fps: u32) -> Option<(u32, u32)> {
-    if intervals.is_empty() {
-        return None;
-    }
+/// Pure format/size selection, split out of [`negotiate_format`] so it can be
+/// unit-tested without hardware. Returns the best [`NegotiatedFormat`], or
+/// `None` when no decodable candidate exists at all.
+///
+/// Candidate ordering (best first):
+/// 1. exact requested resolution (`!exact_res` ascending)
+/// 2. fps meets the target within [`FPS_TOLERANCE`] (`!meets` ascending) —
+///    59.94 counts as meeting 60
+/// 3. resolution closeness: minimal |pixels − target_pixels| among
+///    non-exact candidates (a 1080p candidate beats 2160p for a 1440p
+///    target), ties to the larger resolution (`Reverse(pixels)`)
+/// 4. The remaining keys depend on whether the candidate meets the target
+///    fps:
+///    - meeting candidates: device-adjusted format priority (MacroSilicon:
+///      YUYV before MJPG), then the larger resolution, then fps closest to
+///      the target. Exceeding the target fps is never a reason to prefer a
+///      worse format (NV12@60 beats MJPG@120).
+///    - falling-short candidates: fps closest to the target first (for a
+///      60fps target, MJPG@50 beats YUYV@10 despite YUYV's higher format
+///      priority), then format priority, then the larger resolution.
+fn select_best_format(
+    supported: &[SupportedFormat],
+    target: &TargetSpec,
+    device_name: Option<&str>,
+) -> Option<NegotiatedFormat> {
+    let priority_list = device_aware_priority(device_name);
+    let priority_map: std::collections::HashMap<&str, usize> = priority_list
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| (name, i))
+        .collect();
+    let priority_of = |pf: u32| -> usize {
+        *priority_map
+            .get(pixelformat_to_name(pf))
+            .unwrap_or(&usize::MAX)
+    };
 
-    let target = target_fps as f64;
-    let mut best: Option<(f64, Fraction)> = None;
+    // A candidate meets the target when its fps is at least the target minus
+    // the NTSC/PAL tolerance (e.g. 59.94 counts as 60).
+    let meets_threshold = target.fps as f64 * (1.0 - FPS_TOLERANCE);
+    let target_pixels = u64::from(target.width) * u64::from(target.height);
+    let target_fps = target.fps as f64;
 
-    for iv in intervals {
-        let fps = iv.as_f64();
-        let diff = (fps - target).abs();
-        match &best {
-            Some((best_diff, _)) if diff < *best_diff => {
-                best = Some((diff, iv.clone()));
+    let mut best: Option<(
+        (bool, bool, u64, f64, usize, std::cmp::Reverse<u64>, f64),
+        NegotiatedFormat,
+    )> = None;
+
+    for fmt in supported.iter().filter(|f| is_decodable(f.pixelformat)) {
+        for fs in &fmt.frame_sizes {
+            for iv in &fs.intervals {
+                let fps = iv.as_f64();
+                if fps <= 0.0 {
+                    continue;
+                }
+                let exact_res = fs.width == target.width && fs.height == target.height;
+                let meets = fps >= meets_threshold;
+                let pixels = u64::from(fs.width) * u64::from(fs.height);
+                // Distance from the target resolution in pixel count. Only
+                // decisive among non-exact candidates (exact_res leads the
+                // key); ties go to the larger resolution via Reverse(pixels).
+                let res_dist = if pixels >= target_pixels {
+                    pixels - target_pixels
+                } else {
+                    target_pixels - pixels
+                };
+                let fps_dist = (fps - target_fps).abs();
+                // Candidates that meet the fps target keep the historical
+                // order: resolution closeness, format priority, larger
+                // resolution, fps closeness. Candidates that fall short rank
+                // fps closeness ahead of format priority, so e.g. MJPG@50
+                // beats YUYV@10 for a 60fps target. Both branches share one
+                // tuple type; the unused fps slot is constant within each
+                // branch and never breaks a tie.
+                let key: (bool, bool, u64, f64, usize, std::cmp::Reverse<u64>, f64) =
+                    if meets {
+                        (
+                            !exact_res,
+                            !meets,
+                            res_dist,
+                            0.0,
+                            priority_of(fmt.pixelformat),
+                            std::cmp::Reverse(pixels),
+                            fps_dist,
+                        )
+                    } else {
+                        (
+                            !exact_res,
+                            !meets,
+                            res_dist,
+                            fps_dist,
+                            priority_of(fmt.pixelformat),
+                            std::cmp::Reverse(pixels),
+                            0.0,
+                        )
+                    };
+                let better = match &best {
+                    Some((best_key, _)) => key < *best_key,
+                    None => true,
+                };
+                if better {
+                    best = Some((
+                        key,
+                        NegotiatedFormat {
+                            pixelformat: fmt.pixelformat,
+                            description: fmt.description.clone(),
+                            width: fs.width,
+                            height: fs.height,
+                            fps_numerator: iv.numerator,
+                            fps_denominator: iv.denominator,
+                            requested: target.clone(),
+                        },
+                    ));
+                }
             }
-            None => {
-                best = Some((diff, iv.clone()));
-            }
-            _ => {}
         }
     }
 
-    best.map(|(_, iv)| (iv.numerator, iv.denominator))
+    best.map(|(_, nf)| nf)
 }
 
 // ================================================================
@@ -1225,6 +1554,15 @@ pub struct V4l2CaptureProvider {
     /// Human-readable description of the negotiated format.
     #[allow(dead_code)]
     format_description: String,
+    /// Driver row stride in bytes for the luma/packed plane (`bytesperline`
+    /// from the G_FMT readback after S_FMT). May exceed `width * bytes_per_pixel`
+    /// when the driver pads rows. Falls back to the unpadded row size when the
+    /// driver reports 0 or G_FMT is unavailable.
+    bytesperline: usize,
+    /// Driver-reported plane size in bytes (`sizeimage` from the G_FMT readback).
+    /// Stored for diagnostics; 0 when G_FMT is unavailable.
+    #[allow(dead_code)]
+    sizeimage: usize,
     /// Memory-mapped buffers.
     buffers: Vec<BufferMapping>,
     /// Frame counter for debug output.
@@ -1261,7 +1599,6 @@ impl V4l2CaptureProvider {
         target: TargetSpec,
         controls: V4l2Controls,
     ) -> Result<Self, String> {
-        eprintln!("V4L2CaptureProvider::new called for {}", device_path);
         info!("Opening V4L2 device: {}", device_path);
 
         // Open device with O_NONBLOCK (some V4L2 drivers require it) + O_CLOEXEC
@@ -1271,20 +1608,20 @@ impl V4l2CaptureProvider {
         };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to open '{}': {}", device_path, err);
+            error!("Failed to open '{}': {}", device_path, err);
             return Err(format!("Failed to open '{}': {}", device_path, err));
         }
-        eprintln!("Device opened, fd={}", fd);
+        debug!("Device opened, fd={}", fd);
 
         // Query capabilities — use syscall-based ioctl to avoid libc variadic-arg issues
         let mut caps: v4l2_capability = unsafe { std::mem::zeroed() };
         if unsafe { v4l2_ioctl(fd, VIDIOC_QUERYCAP, &mut caps as *mut _ as *mut libc::c_void) } < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to query caps (ioctl 0x{:08X}): {}", VIDIOC_QUERYCAP, err);
+            error!("Failed to query caps (ioctl 0x{:08X}): {}", VIDIOC_QUERYCAP, err);
             unsafe { libc::close(fd) };
             return Err(format!("Failed to query device capabilities: {}", err));
         }
-        eprintln!(
+        debug!(
             "Caps queried: {} (caps=0x{:08X}, device_caps=0x{:08X})",
             String::from_utf8_lossy(&caps.card).trim_matches('\0'),
             caps.capabilities,
@@ -1305,12 +1642,12 @@ impl V4l2CaptureProvider {
         info!("Device: {}", card);
 
         // Enumerate device-supported formats
-        eprintln!("Enumerating supported formats...");
+        debug!("Enumerating supported formats...");
         let supported_formats = match enumerate_formats(fd) {
             Ok(formats) => {
-                eprintln!("Found {} supported format(s)", formats.len());
+                debug!("Found {} supported format(s)", formats.len());
                 for fmt in &formats {
-                    eprintln!(
+                    debug!(
                         "  - {} (0x{:08X}): {} size(s)",
                         fmt.description, fmt.pixelformat, fmt.frame_sizes.len()
                     );
@@ -1318,7 +1655,7 @@ impl V4l2CaptureProvider {
                         let fps_strs: Vec<String> = fs.intervals.iter()
                             .map(|iv| format!("{}/{}", iv.numerator, iv.denominator))
                             .collect();
-                        eprintln!(
+                        debug!(
                             "    {}x{} @ [{}]",
                             fs.width, fs.height, fps_strs.join(", ")
                         );
@@ -1327,7 +1664,6 @@ impl V4l2CaptureProvider {
                 formats
             }
             Err(e) => {
-                eprintln!("Format enumeration FAILED: {}", e);
                 log::warn!("Format enumeration failed: {}. Falling back to default negotiation.", e);
                 // Fall through to minimal format negotiation below
                 Vec::new()
@@ -1432,11 +1768,6 @@ impl V4l2CaptureProvider {
             fps_str,
             card
         );
-        eprintln!(
-            "Negotiated format: {} {}x{} @ {}",
-            negotiated.description, negotiated.width, negotiated.height, fps_str
-        );
-
         // Set the negotiated format via VIDIOC_S_FMT
         let mut fmt: v4l2_format = unsafe { std::mem::zeroed() };
         fmt.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1446,7 +1777,7 @@ impl V4l2CaptureProvider {
         pix.pixelformat = negotiated.pixelformat;
         pix.field = V4L2_FIELD_NONE;
 
-        eprintln!("Setting format to {} {}x{}", negotiated.description, negotiated.width, negotiated.height);
+        debug!("Setting format to {} {}x{}", negotiated.description, negotiated.width, negotiated.height);
         if unsafe { v4l2_ioctl(fd, VIDIOC_S_FMT, &mut fmt as *mut _ as *mut libc::c_void) } < 0 {
             // Driver rejected the negotiated format — try YUYV fallback.
             // This commonly happens when:
@@ -1456,10 +1787,6 @@ impl V4l2CaptureProvider {
             let err = std::io::Error::last_os_error();
             warn!("Driver rejected format '{}': {}. Trying YUYV fallback.",
                   negotiated.description, err);
-            eprintln!(
-                "Driver rejected {} — trying YUYV fallback: {}",
-                negotiated.description, err
-            );
 
             // Retry with YUYV at the same resolution
             pix.pixelformat = V4L2_PIX_FMT_YUYV;
@@ -1469,7 +1796,7 @@ impl V4l2CaptureProvider {
 
             if unsafe { v4l2_ioctl(fd, VIDIOC_S_FMT, &mut fmt as *mut _ as *mut libc::c_void) } < 0 {
                 let err2 = std::io::Error::last_os_error();
-                eprintln!("YUYV fallback also failed: {}", err2);
+                error!("YUYV fallback also failed: {}", err2);
                 unsafe { libc::close(fd) };
                 return Err(format!(
                     "Neither {} nor YUYV fallback accepted by driver. {} (NV12), {} (YUYV)",
@@ -1480,15 +1807,15 @@ impl V4l2CaptureProvider {
             // fmt now contains YUYV — G_FMT below will read it back and
             // use the driver-confirmed description path automatically.
         }
-        eprintln!("Format set successfully");
-        eprintln!("V4L2 init: requesting buffers...");
+        debug!("Format set successfully");
+        debug!("V4L2 init: requesting buffers...");
 
         // Read back the actual format the driver accepted via VIDIOC_G_FMT
         let mut fmt_rb: v4l2_format = unsafe { std::mem::zeroed() };
         fmt_rb.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         let actual_pix = unsafe { &mut *(fmt_rb.fmt.as_mut_ptr() as *mut v4l2_pix_format) };
 
-        let (final_width, final_height, final_pf, final_desc) =
+        let (final_width, final_height, final_pf, final_desc, final_bytesperline, final_sizeimage) =
             if unsafe { v4l2_ioctl(fd, VIDIOC_G_FMT, &mut fmt_rb as *mut _ as *mut libc::c_void) } >= 0 {
                 // Driver confirmed the format — use driver-reported values.
                 // CRITICAL: Some drivers silently change the format (e.g., accept NV12
@@ -1504,11 +1831,6 @@ impl V4l2CaptureProvider {
                         actual_desc,
                         actual_pix.pixelformat
                     );
-                    eprintln!(
-                        "Driver changed format {} → {} — retrying with YUYV",
-                        pixelformat_to_string(negotiated.pixelformat),
-                        actual_desc
-                    );
 
                     // Retry with YUYV at the same resolution
                     let yuyv_desc = format!("YUYV (driver changed from {})", negotiated.description);
@@ -1520,7 +1842,7 @@ impl V4l2CaptureProvider {
                     } < 0
                     {
                         let err = std::io::Error::last_os_error();
-                        eprintln!("YUYV fallback also failed: {}", err);
+                        error!("YUYV fallback also failed: {}", err);
                         unsafe { libc::close(fd) };
                         return Err(format!(
                             "Format mismatch and YUYV fallback failed. {} → {}, then YUYV failed: {}",
@@ -1544,6 +1866,11 @@ impl V4l2CaptureProvider {
                             actual_pix2.pixelformat,
                             format!("{} (driver-confirmed YUYV fallback)",
                                     pixelformat_to_string(actual_pix2.pixelformat)),
+                            effective_stride(
+                                actual_pix2.bytesperline as usize,
+                                (actual_pix2.width * 2) as usize,
+                            ),
+                            actual_pix2.sizeimage as usize,
                         )
                     } else {
                         (
@@ -1551,11 +1878,13 @@ impl V4l2CaptureProvider {
                             actual_pix.height,
                             V4L2_PIX_FMT_YUYV,
                             yuyv_desc,
+                            default_row_bytes(V4L2_PIX_FMT_YUYV, actual_pix.width),
+                            0,
                         )
                     }
                 } else {
                     // Format matches — no change needed
-                    eprintln!(
+                    debug!(
                         "V4L2 init: driver accepted format: {}x{} fmt={} (0x{:08X})",
                         actual_pix.width, actual_pix.height, actual_desc, actual_pix.pixelformat
                     );
@@ -1565,16 +1894,23 @@ impl V4l2CaptureProvider {
                         actual_pix.height,
                         actual_pix.pixelformat,
                         confirmed_desc,
+                        effective_stride(
+                            actual_pix.bytesperline as usize,
+                            default_row_bytes(actual_pix.pixelformat, actual_pix.width),
+                        ),
+                        actual_pix.sizeimage as usize,
                     )
                 }
             } else {
                 // G_FMT failed — fall back to negotiated values
-                eprintln!("V4L2 init: VIDIOC_G_FMT not available, using negotiated format");
+                warn!("V4L2 init: VIDIOC_G_FMT not available, using negotiated format");
                 (
                     negotiated.width,
                     negotiated.height,
                     negotiated.pixelformat,
                     negotiated.description.clone(),
+                    default_row_bytes(negotiated.pixelformat, negotiated.width),
+                    0,
                 )
             };
 
@@ -1586,12 +1922,12 @@ impl V4l2CaptureProvider {
 
         if unsafe { v4l2_ioctl(fd, VIDIOC_REQBUFS, &mut req as *mut _ as *mut libc::c_void) } < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to request buffers: {}", err);
+            error!("Failed to request buffers: {}", err);
             unsafe { libc::close(fd) };
             return Err(format!("Failed to request buffers: {}", err));
         }
 
-        eprintln!("V4L2 init: requested {} buffers (got {})", 2, req.count);
+        debug!("V4L2 init: requested {} buffers (got {})", 2, req.count);
 
         // Map buffers
         let mut buffers = Vec::with_capacity(req.count as usize);
@@ -1606,7 +1942,7 @@ impl V4l2CaptureProvider {
             } < 0
             {
                 let err = std::io::Error::last_os_error();
-                eprintln!("Failed to query buffer {}: {}", i, err);
+                error!("Failed to query buffer {}: {}", i, err);
                 unsafe { libc::close(fd) };
                 return Err(format!("Failed to query buffer {}: {}", i, err));
             }
@@ -1641,7 +1977,6 @@ impl V4l2CaptureProvider {
                 final_height,
                 pixelformat_to_string(final_pf)
             );
-            eprintln!("V4L2 init: buffer {} mapped: {:p} ({} bytes)", i, addr, buf.length);
         }
 
         // Queue buffers
@@ -1656,12 +1991,12 @@ impl V4l2CaptureProvider {
             } < 0
             {
                 let err = std::io::Error::last_os_error();
-                eprintln!("Failed to queue buffer {}: {}", i, err);
+                error!("Failed to queue buffer {}: {}", i, err);
                 unsafe { libc::close(fd) };
                 return Err(format!("Failed to queue buffer {}: {}", i, err));
             }
         }
-        eprintln!("V4L2 init: all buffers queued");
+        debug!("V4L2 init: all buffers queued");
 
         // Apply V4L2 hardware controls (brightness, contrast, etc.)
         if let Err(e) = apply_controls(fd, device_path, &controls) {
@@ -1675,12 +2010,12 @@ impl V4l2CaptureProvider {
         } < 0
         {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to start streaming: {}", err);
+            error!("Failed to start streaming: {}", err);
             unsafe { libc::close(fd) };
             return Err(format!("Failed to start streaming: {}", err));
         }
 
-        eprintln!("V4L2 init: streaming started, ready to capture");
+        info!("V4L2 init: streaming started, ready to capture");
 
         let format_kind = CaptureFormatKind::from_pixelformat(final_pf);
 
@@ -1692,6 +2027,8 @@ impl V4l2CaptureProvider {
             pixelformat: final_pf,
             format_kind,
             format_description: final_desc,
+            bytesperline: final_bytesperline,
+            sizeimage: final_sizeimage,
             buffers,
             frame_count: std::cell::Cell::new(0),
             mjpeg_decoder: if final_pf == V4L2_PIX_FMT_MJPEG {
@@ -1708,21 +2045,66 @@ impl V4l2CaptureProvider {
     }
 
     /// Wait for and dequeue a buffer. Drains any accumulated stale buffers to return the newest.
-    fn dqbuf(&self) -> Result<usize, String> {
+    ///
+    /// Returns `Ok(None)` when no frame is available (e.g. the capture card
+    /// has no HDMI signal and the 1 s poll timed out). This is a non-error
+    /// outcome: the caller should check shutdown/feed-switch state and retry.
+    /// On `Ok(None)` no buffer is outstanding — nothing needs re-queuing.
+    ///
+    /// Returns the buffer index and the driver-reported valid data length
+    /// (`bytesused`). Buffers flagged `V4L2_BUF_FLAG_ERROR` are re-queued
+    /// here — never the held buffer, which belongs to the caller — and
+    /// skipped, so they never surface to the caller. A stream of error
+    /// buffers yields `Ok(None)` after [`MAX_ERROR_SKIPS_PER_CALL`] skips
+    /// without a good frame, so the capture loop regains control.
+    fn dqbuf(&self) -> Result<Option<(usize, usize)>, String> {
         let mut buf: v4l2_buffer = unsafe { std::mem::zeroed() };
         buf.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
 
         let mut current_idx: Option<usize> = None;
+        let mut current_used: usize = 0;
+        let mut skipped_errors: usize = 0;
 
         loop {
             let ret = unsafe { v4l2_ioctl(self.fd, VIDIOC_DQBUF, &mut buf as *mut _ as *mut libc::c_void) };
             if ret == 0 {
+                // Skip frames the driver flagged as bad: re-queue THIS buffer
+                // right away (dqbuf owns the re-queue, so exactly once) and
+                // keep draining for a good frame. The held buffer — if any —
+                // is NOT re-queued here: it belongs to the caller's next
+                // frame, and handing it back to the kernel would allow a
+                // double QBUF and a torn frame when the driver DMAs into it
+                // again.
+                if buf.flags & V4L2_BUF_FLAG_ERROR != 0 {
+                    let _ = self.qbuf(buf.index as usize);
+                    skipped_errors += 1;
+                    match error_buf_decision(current_idx.is_some(), skipped_errors) {
+                        ErrorBufDecision::SkipAndKeepDraining => continue,
+                        // No good buffer held: report "no frame yet" so the
+                        // capture loop can check shutdown / feed-switch state
+                        // instead of spinning forever on error buffers.
+                        ErrorBufDecision::SkipAndYieldNoFrame => return Ok(None),
+                        // Error buffers keep arriving at frame rate while a
+                        // good one is held — hand the held buffer to the
+                        // caller instead of spinning forever.
+                        ErrorBufDecision::StopAndReturnHeld => {
+                            if let Some(idx) = current_idx {
+                                return Ok(Some((idx, current_used)));
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
                 // If we already dequeued a buffer in this cycle, requeue the older one immediately
                 if let Some(old_idx) = current_idx {
                     let _ = self.qbuf(old_idx);
                 }
-                current_idx = Some(buf.index as usize);
+                let idx = buf.index as usize;
+                current_idx = Some(idx);
+                // Remember this buffer's payload size: `buf` is reused by the
+                // next drain DQBUF, which may fail and leave it stale.
+                current_used = buf.bytesused as usize;
 
                 // Drain to latest: check if another completed buffer is immediately available without blocking
                 let mut pollfd = libc::pollfd {
@@ -1735,12 +2117,14 @@ impl V4l2CaptureProvider {
                     // Another buffer is ready — dequeue the fresher one and drop the older one
                     continue;
                 }
-                return Ok(current_idx.unwrap());
+                // `idx` was just assigned from this successful dequeue; return it
+                // directly instead of unwrapping `current_idx`.
+                return Ok(Some((idx, current_used)));
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 if let Some(idx) = current_idx {
-                    return Ok(idx);
+                    return Ok(Some((idx, current_used)));
                 }
                 // No buffer available — poll the V4L2 fd (not stdin!) for readability
                 let mut pollfd = libc::pollfd {
@@ -1755,8 +2139,11 @@ impl V4l2CaptureProvider {
                     return Err(format!("Poll failed while waiting for buffer: {}", poll_err));
                 }
                 if ret == 0 {
-                    // Timeout — no frame available, retry dqbuf
-                    continue;
+                    // Timeout — no frame available (e.g. no HDMI signal on the
+                    // capture card). Report it as a non-error "no frame yet"
+                    // outcome so the capture loop can check shutdown / feed-switch
+                    // state and retry, instead of spinning here forever.
+                    return Ok(None);
                 }
                 if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                     return Err(format!(
@@ -1766,7 +2153,10 @@ impl V4l2CaptureProvider {
                 }
             } else {
                 if let Some(idx) = current_idx {
-                    return Ok(idx);
+                    // `buf` was reused by the DQBUF that just failed and may
+                    // hold stale fields — report the held buffer's remembered
+                    // payload size, not `buf.bytesused`.
+                    return Ok(Some((idx, current_used)));
                 }
                 return Err(format!("Failed to dequeue buffer: {} (errno={})", err, err.raw_os_error().unwrap_or(-1)));
             }
@@ -1789,21 +2179,33 @@ impl V4l2CaptureProvider {
 
 impl VideoCaptureProvider for V4l2CaptureProvider {
     fn next_frame(&mut self) -> Result<Option<PoolBuffer>, crate::ffmpeg::Error> {
-        let count = self.frame_count.get();
-        self.frame_count.set(count + 1);
-
-        // Dequeue a buffer
-        let mut buf_idx = match self.dqbuf() {
-            Ok(idx) => idx,
+        // Dequeue a buffer. Buffer-ownership rule for this whole function:
+        // every buffer dequeued via dqbuf() is re-queued exactly once, and
+        // only after all reads of its mmap data are finished. On the
+        // no-frame path dqbuf() returns Ok(None) with nothing outstanding.
+        let (mut buf_idx, data_len) = match self.dqbuf() {
+            Ok(Some((idx, bytesused))) => (idx, bytesused),
+            Ok(None) => {
+                // No frame available (e.g. no HDMI signal). Non-error outcome:
+                // let the capture loop check shutdown/feed-switch and retry.
+                debug!("V4L2 dqbuf: no frame available (no signal?), returning None");
+                return Ok(None);
+            }
             Err(e) => {
-                eprintln!("V4L2 dqbuf error on frame {}: {}", count, e);
                 error!("V4L2 dequeue error: {}", e);
                 return Err(ffmpeg_next::Error::Unknown);
             }
         };
 
+        // Only count frames actually dequeued.
+        let count = self.frame_count.get();
+        self.frame_count.set(count + 1);
+
         let buf = &self.buffers[buf_idx];
-        let mut data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+        // Use the driver-reported valid length (bytesused) when it is within
+        // the mapping; fall back to the full buffer length otherwise.
+        let valid_len = if data_len > 0 && data_len <= buf.length { data_len } else { buf.length };
+        let mut data = unsafe { std::slice::from_raw_parts(buf.addr, valid_len) };
 
         if count < 5 || count % 60 == 0 {
             debug!(
@@ -1856,23 +2258,47 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                                 self.height,
                             );
 
-                            // Copy Y plane (full resolution)
-                            let y_dst = video.data_mut(0);
-                            let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
-                            y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+                            // Copy planes row-by-row: the decoded planes are
+                            // contiguous (extract_plane already de-pads the
+                            // JPEG), but destination AVFrame rows are
+                            // linesize-padded — a flat copy shears them.
+                            let w = self.width as usize;
+                            let h = self.height as usize;
+                            let uv_w = ((w + 1) / 2).max(1);
 
-                            // Copy U plane (half resolution)
-                            let u_dst = video.data_mut(1);
-                            let copy_u = std::cmp::min(u_plane.len(), u_dst.len());
-                            u_dst[..copy_u].copy_from_slice(&u_plane[..copy_u]);
+                            let y_stride = video.stride(0) as usize;
+                            copy_plane(
+                                &y_plane,
+                                w,
+                                video.data_mut(0),
+                                y_stride,
+                                w,
+                                std::cmp::min(y_plane.len() / w.max(1), h),
+                            );
 
-                            // Copy V plane (half resolution)
-                            let v_dst = video.data_mut(2);
-                            let copy_v = std::cmp::min(v_plane.len(), v_dst.len());
-                            v_dst[..copy_v].copy_from_slice(&v_plane[..copy_v]);
+                            let u_stride = video.stride(1) as usize;
+                            copy_plane(
+                                &u_plane,
+                                uv_w,
+                                video.data_mut(1),
+                                u_stride,
+                                uv_w,
+                                std::cmp::min(u_plane.len() / uv_w, (h + 1) / 2),
+                            );
 
+                            let v_stride = video.stride(2) as usize;
+                            copy_plane(
+                                &v_plane,
+                                uv_w,
+                                video.data_mut(2),
+                                v_stride,
+                                uv_w,
+                                std::cmp::min(v_plane.len() / uv_w, (h + 1) / 2),
+                            );
+
+                            // All mmap reads are done — safe to return the buffer now.
                             if let Err(e) = self.qbuf(buf_idx) {
-                                eprintln!("V4L2 qbuf error on MJPEG frame {}: {}", count, e);
+                                error!("V4L2 qbuf error on MJPEG frame {}: {}", count, e);
                             }
 
                             return Ok(Some(PoolBuffer::from_video(count as u32, video)));
@@ -1894,17 +2320,26 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                                 {
                                     mjpeg_detected = true;
                                 }
-                                self.qbuf(buf_idx).ok();
+                                // Do NOT re-queue here: the raw-YUV extraction
+                                // below still needs to read this buffer's mmap
+                                // data. It owns the single re-queue.
                                 break; // Exit retry loop immediately
                             }
-                            // Decode failed — dequeue next buffer and retry.
+                            // Decode failed — re-queue this buffer (its data is
+                            // done being read) and dequeue the next one.
                             log::warn!("MJPEG decode failed on frame {}, trying next buffer: {}", count, e);
                             self.qbuf(buf_idx).ok();
                             match self.dqbuf() {
-                                Ok(new_idx) => {
+                                Ok(Some((new_idx, used))) => {
                                     buf_idx = new_idx;
                                     let buf = &self.buffers[buf_idx];
-                                    data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+                                    let len = if used > 0 && used <= buf.length { used } else { buf.length };
+                                    data = unsafe { std::slice::from_raw_parts(buf.addr, len) };
+                                }
+                                Ok(None) => {
+                                    // No more frames (e.g. signal lost mid-retry).
+                                    debug!("V4L2 MJPEG retry: no frame available, returning None");
+                                    return Ok(None);
                                 }
                                 Err(e) => {
                                     log::error!("Failed to dequeue next buffer for MJPEG retry: {}", e);
@@ -1922,10 +2357,13 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                     "MJPEG decode failed after {} retries on frame {}, falling back to raw YUV extraction",
                     max_retries, count
                 );
-                self.qbuf(buf_idx).ok();
+                // Do NOT re-queue buf_idx here — the extraction below reads
+                // the mmap data and re-queues the buffer exactly once itself
+                // on every path (see extract_raw_yuv_from_mjpg_buffer).
                 if let Some(result) = self.extract_raw_yuv_from_mjpg_buffer(buf_idx, data) {
                     return result;
                 }
+                // Extraction found the buffer unusable but already re-queued it.
                 Err(ffmpeg_next::Error::InvalidData)
             }
             CaptureFormatKind::Unknown(fmt) => {
@@ -1936,27 +2374,38 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         }
     }
 
-    fn next_frame_raw_nv12(&mut self) -> Option<Result<(u32, u32, Vec<u8>, Vec<u8>), String>> {
+    fn next_frame_raw_nv12(&mut self) -> RawNv12Outcome {
         if self.format_kind != CaptureFormatKind::NV12 {
-            return None;
+            return RawNv12Outcome::Unavailable;
         }
-        let count = self.frame_count.get();
-        self.frame_count.set(count + 1);
 
-        let buf_idx = match self.dqbuf() {
-            Ok(idx) => idx,
+        let (buf_idx, data_len) = match self.dqbuf() {
+            Ok(Some((idx, bytesused))) => (idx, bytesused),
+            Ok(None) => {
+                // No frame available yet (e.g. no HDMI signal on the card).
+                // Non-error outcome: the capture loop checks shutdown /
+                // feed-switch state and retries.
+                return RawNv12Outcome::NoFrame;
+            }
             Err(e) => {
                 error!("V4L2 dequeue error (fast path): {}", e);
-                return Some(Err(format!("V4L2 dequeue error: {}", e)));
+                return RawNv12Outcome::Failed(format!("V4L2 dequeue error: {}", e));
             }
         };
 
+        // Only count frames actually dequeued.
+        let count = self.frame_count.get();
+        self.frame_count.set(count + 1);
+
         let buf = &self.buffers[buf_idx];
-        let data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+        // Use the driver-reported valid length (bytesused) when it is within
+        // the mapping; fall back to the full buffer length otherwise.
+        let valid_len = if data_len > 0 && data_len <= buf.length { data_len } else { buf.length };
+        let data = unsafe { std::slice::from_raw_parts(buf.addr, valid_len) };
 
         match self.next_frame_nv12_fast(buf_idx, data, count) {
-            Ok((_w, _h, y, uv)) => Some(Ok((self.width, self.height, y, uv))),
-            Err(e) => Some(Err(e.to_string())),
+            Ok((_w, _h, y, uv)) => RawNv12Outcome::Frame(self.width, self.height, y, uv),
+            Err(e) => RawNv12Outcome::Failed(e.to_string()),
         }
     }
 }
@@ -1966,45 +2415,83 @@ impl V4l2CaptureProvider {
     /// Tries YUYV422 layout first (most common for MacroSilicon cards that report MJPG
     /// but output uncompressed data), then falls back to NV12 layout.
     ///
-    /// **Detection heuristic:** The V4L2 buffer size tells us the format:
+    /// **Detection heuristic:** The V4L2 buffer size tells us the format
+    /// (see [`classify_raw_buffer_layout`]):
     /// - YUYV422: width × height × 2 bytes (4 bytes per pixel, 4:2:2 packed)
     /// - NV12: width × height × 3/2 bytes (Y plane + interleaved UV)
+    ///
+    /// **Buffer ownership:** this function takes ownership of re-queuing
+    /// `buf_idx`. It copies all needed data out of the mmap slice first, then
+    /// calls `qbuf` exactly once on every path (success, unusable buffer,
+    /// delegated YUYV422 extraction). Callers must NOT re-queue the buffer
+    /// before or after calling this.
     fn extract_raw_yuv_from_mjpg_buffer(
         &mut self,
         buf_idx: usize,
         data: &[u8],
     ) -> Option<Result<Option<PoolBuffer>, crate::ffmpeg::Error>> {
-        let expected_yuyv = (self.width * self.height * 2) as usize;
-
-        // Try YUYV422 first — MacroSilicon cards that report MJPG typically output YUYV422
-        if data.len() >= expected_yuyv {
-            log::info!(
-                "MJPEG fallback: buffer size {} matches YUYV422 ({}x{}×2). \
-                 Extracting as uncompressed YUYV422.",
-                data.len(), self.width, self.height
-            );
-            return self.extract_yuyv422_from_buffer(buf_idx, data);
+        match classify_raw_buffer_layout(data.len(), self.width, self.height) {
+            // YUYV422 first — MacroSilicon cards that report MJPG typically
+            // output YUYV422. extract_yuyv422_from_buffer re-queues the
+            // buffer itself on every path.
+            RawBufferLayout::Yuyv422 => {
+                log::info!(
+                    "MJPEG fallback: buffer size {} matches YUYV422 ({}x{}×2). \
+                     Extracting as uncompressed YUYV422.",
+                    data.len(), self.width, self.height
+                );
+                return self.extract_yuyv422_from_buffer(buf_idx, data);
+            }
+            RawBufferLayout::TooSmall => {
+                log::warn!(
+                    "Raw YUV extraction: buffer too small ({} bytes) for {}x{}",
+                    data.len(),
+                    self.width,
+                    self.height
+                );
+                // The buffer is unusable, but it still belongs to the kernel —
+                // re-queue it exactly once so capture can continue.
+                if let Err(e) = self.qbuf(buf_idx) {
+                    error!("V4L2 qbuf error in raw-YUV fallback (buffer too small): {}", e);
+                }
+                return None;
+            }
+            RawBufferLayout::Nv12 => {
+                // Fall through to NV12 extraction below.
+            }
         }
 
-        // Fall back to NV12 layout
-        let y_size = (self.width * self.height) as usize;
-        let uv_size = ((self.width / 2) * self.height / 2 * 2) as usize;
-        let expected_size = y_size + uv_size;
+        // NV12 layout. Chroma is 4:2:0 with ceil dimensions: (width + 1) / 2
+        // columns × (height + 1) / 2 rows, so an odd height still gets its
+        // last chroma row written. Define w/h first so plane sizes can use them.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let y_size = w * h;
+        let uv_rows = (h + 1) / 2;
+        let uv_cols = (w + 1) / 2;
+        // Interleaved UV plane: uv_rows source rows of w bytes each.
+        let uv_size = w * uv_rows;
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let src_stride = effective_stride(self.bytesperline, w);
 
-        if data.len() < expected_size {
-            log::warn!(
-                "Raw YUV extraction: buffer too small ({} < {} bytes)",
-                data.len(),
-                expected_size
-            );
-            return None;
-        }
+        // Extract Y plane row-by-row, honoring the source stride.
+        let mut y_plane = vec![0u8; y_size];
+        copy_plane(data, src_stride, &mut y_plane, w, w, h);
 
-        // Extract Y plane
-        let y_plane = data[..y_size].to_vec();
-
-        // Extract UV plane (interleaved UV pairs)
-        let uv_plane = data[y_size..y_size + uv_size].to_vec();
+        // Extract UV plane (interleaved UV pairs). UV rows are w bytes wide
+        // and start after h luma rows in the source; ceil chroma rows so an
+        // odd height's last chroma row is written too.
+        let uv_offset = src_stride * h;
+        let mut uv_plane = vec![0u8; uv_size];
+        copy_plane(
+            &data[uv_offset.min(data.len())..],
+            src_stride,
+            &mut uv_plane,
+            w,
+            w,
+            uv_rows,
+        );
 
         log::info!(
             "Raw YUV fallback: {}x{} Y={}B UV={}B",
@@ -2020,21 +2507,44 @@ impl V4l2CaptureProvider {
             self.height,
         );
 
-        let y_dst = video.data_mut(0);
-        let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
-        y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+        // Copy Y plane row-by-row: y_plane is contiguous, but destination
+        // AVFrame rows are linesize-padded.
+        let y_stride = video.stride(0) as usize;
+        copy_plane(&y_plane, w, video.data_mut(0), y_stride, w, h);
 
+        // UV plane is interleaved (UVUV...), need to deinterleave for
+        // planar U/V. uv_plane rows are w bytes wide; destination rows are
+        // linesize-padded — iterate row by row with bounds checks.
+        // uv_cols / uv_rows already computed above with ceil dimensions.
+        let u_stride = video.stride(1) as usize;
+        let v_stride = video.stride(2) as usize;
+        // U plane: deinterleave row by row (UVUV... -> planar U).
         let u_dst = video.data_mut(1);
-        // UV plane is interleaved (UVUV...), need to deinterleave for planar U
-        let uv_data = &uv_plane;
-        let uv_half_len = uv_data.len() / 2;
-        for i in 0..uv_half_len {
-            u_dst[i] = uv_data[i * 2];
+        for row in 0..uv_rows {
+            for col in 0..uv_cols {
+                let si = row * w + col * 2;
+                let di = row * u_stride + col;
+                if si < uv_plane.len() && di < u_dst.len() {
+                    u_dst[di] = uv_plane[si];
+                }
+            }
+        }
+        // V plane: deinterleave row by row (UVUV... -> planar V).
+        let v_dst = video.data_mut(2);
+        for row in 0..uv_rows {
+            for col in 0..uv_cols {
+                let si = row * w + col * 2 + 1;
+                let di = row * v_stride + col;
+                if si < uv_plane.len() && di < v_dst.len() {
+                    v_dst[di] = uv_plane[si];
+                }
+            }
         }
 
-        let v_dst = video.data_mut(2);
-        for i in 0..uv_half_len {
-            v_dst[i] = uv_data[i * 2 + 1];
+        // All mmap reads are finished — now (and only now) return the buffer
+        // to the kernel for DMA. Exactly one qbuf per dqbuf on this path.
+        if let Err(e) = self.qbuf(buf_idx) {
+            error!("V4L2 qbuf error in raw-YUV NV12 fallback: {}", e);
         }
 
         Some(Ok(Some(PoolBuffer::from_video(
@@ -2068,35 +2578,45 @@ impl V4l2CaptureProvider {
             return None;
         }
 
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let src_stride = effective_stride(self.bytesperline, w * 2);
+
         // Extract Y plane (full resolution) — every even-indexed byte in each 4-byte group
         let y_size = w * h;
         let mut y_plane = Vec::with_capacity(y_size);
-        for row in 0..h {
-            let row_start = row * w * 2;
+        let rows_avail = data.len() / src_stride.max(1);
+        for row in 0..std::cmp::min(h, rows_avail) {
+            let row_start = row * src_stride;
             for col in 0..w {
                 let src = row_start + col * 2; // Y0 is at even positions
-                y_plane.push(data[src]);
+                if src < data.len() {
+                    y_plane.push(data[src]);
+                }
             }
         }
 
         // Extract U and V planes (half resolution) — subsample chroma from YUYV422
         // Each 4-byte group [Y0, U, Y1, V] shares one U,V pair for two pixels.
         // In YUV420P, each U/V sample covers a 2×2 pixel block.
-        let uv_w = w / 2;
-        let uv_h = h / 2;
+        // Ceil chroma dimensions: an odd width/height still gets its last
+        // chroma row/column (4:2:0 subsampling rounds up).
+        let uv_w = (w + 1) / 2;
+        let uv_h = (h + 1) / 2;
         let mut u_plane = Vec::with_capacity(uv_w * uv_h);
         let mut v_plane = Vec::with_capacity(uv_w * uv_h);
 
         for row in 0..uv_h {
             for col in 0..uv_w {
                 // Map YUV420P (row,col) to YUYV422 source position
-                // Each YUYV422 row has w*2 bytes, each 4-byte group = 2 pixels
+                // Each YUYV422 row is src_stride bytes (possibly padded);
+                // each 4-byte group = 2 pixels
                 let yuyv_row = row * 2; // Every other YUYV422 row maps to one YUV420P row
-                let src = yuyv_row * w * 2 + col * 4 + 1; // U is at offset 1 in each group
-                u_plane.push(data[src]);
+                let src = yuyv_row * src_stride + col * 4 + 1; // U is at offset 1 in each group
+                u_plane.push(data.get(src).copied().unwrap_or(0));
 
-                let src_v = yuyv_row * w * 2 + col * 4 + 3; // V is at offset 3
-                v_plane.push(data[src_v]);
+                let src_v = yuyv_row * src_stride + col * 4 + 3; // V is at offset 3
+                v_plane.push(data.get(src_v).copied().unwrap_or(0));
             }
         }
 
@@ -2112,32 +2632,34 @@ impl V4l2CaptureProvider {
             self.height,
         );
 
-        let y_dst = video.data_mut(0);
-        let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
+        // Copy planes row-by-row: the extracted planes are contiguous, but
+        // destination AVFrame rows are linesize-padded — a flat copy shears them.
+        let y_stride = video.stride(0) as usize;
+        let copy_y = std::cmp::min(y_plane.len(), video.data(0).len());
         if copy_y == 0 {
             error!("YUYV422 Y plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return None;
         }
-        y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+        copy_plane(&y_plane, w, video.data_mut(0), y_stride, w, h);
 
-        let u_dst = video.data_mut(1);
-        let copy_u = std::cmp::min(u_plane.len(), u_dst.len());
+        let u_stride = video.stride(1) as usize;
+        let copy_u = std::cmp::min(u_plane.len(), video.data(1).len());
         if copy_u == 0 {
             error!("YUYV422 U plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return None;
         }
-        u_dst[..copy_u].copy_from_slice(&u_plane[..copy_u]);
+        copy_plane(&u_plane, uv_w, video.data_mut(1), u_stride, uv_w, uv_h);
 
-        let v_dst = video.data_mut(2);
-        let copy_v = std::cmp::min(v_plane.len(), v_dst.len());
+        let v_stride = video.stride(2) as usize;
+        let copy_v = std::cmp::min(v_plane.len(), video.data(2).len());
         if copy_v == 0 {
             error!("YUYV422 V plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return None;
         }
-        v_dst[..copy_v].copy_from_slice(&v_plane[..copy_v]);
+        copy_plane(&v_plane, uv_w, video.data_mut(2), v_stride, uv_w, uv_h);
 
         self.qbuf(buf_idx).ok();
 
@@ -2183,25 +2705,41 @@ impl V4l2CaptureProvider {
         let t_alloc = t_alloc_start.elapsed();
         let t_copy_start = std::time::Instant::now();
 
-        // Copy Y plane (full resolution)
-        let y_dst = video.data_mut(0);
-        let copy_y = std::cmp::min(y_size, y_dst.len());
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = effective_stride(self.bytesperline, w);
+        let uv_offset = src_stride * h;
+
+        // Copy Y plane (full resolution) row-by-row: source rows may be
+        // padded and destination AVFrame rows are linesize-padded.
+        let y_stride = video.stride(0) as usize;
+        let copy_y = std::cmp::min(y_size, video.data(0).len());
         if copy_y == 0 {
             error!("NV12 Y plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return Err(ffmpeg_next::Error::InvalidData);
         }
-        y_dst[..copy_y].copy_from_slice(&data[..copy_y]);
+        copy_plane(data, src_stride, video.data_mut(0), y_stride, w, h);
 
-        // Copy UV plane (half resolution, interleaved UV pairs)
-        let uv_dst = video.data_mut(1);
-        let copy_uv = std::cmp::min(uv_size, uv_dst.len());
+        // Copy UV plane (half resolution, interleaved UV pairs). UV rows are
+        // w bytes wide and start after h luma rows in the source.
+        let uv_stride = video.stride(1) as usize;
+        let copy_uv = std::cmp::min(uv_size, video.data(1).len());
         if copy_uv == 0 {
             error!("NV12 UV plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return Err(ffmpeg_next::Error::InvalidData);
         }
-        uv_dst[..copy_uv].copy_from_slice(&data[y_size..y_size + copy_uv]);
+        copy_plane(
+            &data[uv_offset.min(data.len())..],
+            src_stride,
+            video.data_mut(1),
+            uv_stride,
+            w,
+            (h + 1) / 2,
+        );
         let t_copy = t_copy_start.elapsed();
 
         if count < 5 || count % 60 == 0 {
@@ -2219,8 +2757,7 @@ impl V4l2CaptureProvider {
 
         // Re-queue the V4L2 buffer
         if let Err(e) = self.qbuf(buf_idx) {
-            eprintln!("V4L2 qbuf error on frame {}: {}", count, e);
-            error!("Failed to re-queue NV12 buffer: {}", e);
+            error!("V4L2 qbuf error on frame {}: failed to re-queue NV12 buffer: {}", count, e);
         }
 
         // Wrap the allocated Video frame in a PoolBuffer for downstream consumption.
@@ -2251,31 +2788,24 @@ impl V4l2CaptureProvider {
             return Err(ffmpeg_next::Error::InvalidData);
         }
 
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = effective_stride(self.bytesperline, w);
+
         // Build contiguous Y plane directly from V4L2 buffer (no Video frame).
         debug!("NV12 fast: y_size={} data.len()={} self.w={} self.h={}",
             y_size, data.len(), self.width, self.height);
-        let mut y_plane = Vec::with_capacity(y_size);
-        y_plane.extend_from_slice(&data[..y_size]);
+        let mut y_plane = vec![0u8; y_size];
+        copy_plane(data, src_stride, &mut y_plane, w, w, h);
 
-        // Build expanded UV plane directly from V4L2 buffer.
-        // NV12 UV: height/2 rows × width bytes (interleaved UV pairs).
-        // GPU expects full-height Rg8Unorm texture, so duplicate each row.
-        let uv_in_rows = self.height as usize / 2;
-        let uv_out_rows = self.height as usize;
-        let uv_row_bytes = self.width as usize;
-        let mut uv_plane = Vec::with_capacity(uv_out_rows * uv_row_bytes);
-
-        // UV data starts at offset y_size in the V4L2 buffer
-        let uv_base = &data[y_size..];
-        for row in 0..uv_in_rows {
-            let row_start = row * uv_row_bytes;
-            let copy_len = std::cmp::min(uv_row_bytes, uv_base.len().saturating_sub(row_start));
-            if copy_len > 0 {
-                let chunk = &uv_base[row_start..row_start + copy_len];
-                uv_plane.extend_from_slice(chunk);
-                uv_plane.extend_from_slice(chunk); // duplicate for GPU
-            }
-        }
+        // Build expanded UV plane directly from V4L2 buffer. NV12 UV has
+        // (height + 1) / 2 chroma rows of `width` bytes; the GPU expects a
+        // full-height Rg8Unorm texture, so expand_nv12_uv row-doubles it
+        // (output row j samples chroma row j / 2) — correct for odd heights.
+        let uv_base = &data[(src_stride * h).min(data.len())..];
+        let uv_plane = expand_nv12_uv(uv_base, src_stride, w, h);
 
         // Re-queue the V4L2 buffer
         if let Err(e) = self.qbuf(buf_idx) {
@@ -2312,10 +2842,15 @@ impl V4l2CaptureProvider {
             );
         }
 
-        // Copy YUYV data into the frame (single plane)
-        let yuyv_plane = video.data_mut(0);
-        let copy_len = std::cmp::min(data.len(), yuyv_plane.len());
-        yuyv_plane[..copy_len].copy_from_slice(&data[..copy_len]);
+        // Copy YUYV data into the frame (single plane). Source rows may be
+        // padded (bytesperline) and destination AVFrame rows are
+        // linesize-padded — copy row by row honoring both strides.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = effective_stride(self.bytesperline, w * 2);
+        let dst_stride = video.stride(0) as usize;
+        let copy_len = std::cmp::min(data.len(), h.saturating_mul(src_stride));
+        copy_plane(data, src_stride, video.data_mut(0), dst_stride, w * 2, h);
 
         // Log raw first 16 bytes of YUYV422 data for diagnostics (Y0,U,Y1,V,...).
         // This verifies the V4L2 capture delivers actual color content.
@@ -2336,8 +2871,7 @@ impl V4l2CaptureProvider {
 
         // Re-queue the buffer
         if let Err(e) = self.qbuf(buf_idx) {
-            eprintln!("V4L2 qbuf error on frame {}: {}", count, e);
-            error!("Failed to re-queue YUYV buffer: {}", e);
+            error!("V4L2 qbuf error on frame {}: failed to re-queue YUYV buffer: {}", count, e);
         }
 
         Ok(Some(pool_buf))
@@ -2357,7 +2891,8 @@ mod tests {
 
     #[test]
     fn test_v4l2_fmtdesc_size() {
-        // Kernel layout: index(4) + type(4) + flags(4) + description(32) + pixelformat(4) + reserved(16) = 64
+        // Kernel layout: index(4) + type(4) + flags(4) + description(32) +
+        // pixelformat(4) + mbus_code(4) + reserved[3](12) = 64
         assert_eq!(
             mem::size_of::<v4l2_fmtdesc>(),
             64,
@@ -2367,20 +2902,22 @@ mod tests {
 
     #[test]
     fn test_v4l2_frmsizeenum_size() {
-        // Kernel layout: type(4) + index(4) + pixel_format(4) + reserved(16) + union(24) = 52
+        // Kernel layout: index(4) + pixel_format(4) + type(4) + union(24) + reserved[2](8) = 44
         assert_eq!(
             mem::size_of::<v4l2_frmsizeenum>(),
-            52,
-            "v4l2_frmsizeenum should be 52 bytes (kernel x86_64 layout)"
+            44,
+            "v4l2_frmsizeenum should be 44 bytes (kernel x86_64 layout)"
         );
     }
 
     #[test]
     fn test_v4l2_frmivalenum_size() {
+        // Kernel layout: index(4) + pixel_format(4) + width(4) + height(4) +
+        // type(4) + union(24) + reserved[2](8) = 52
         assert_eq!(
             mem::size_of::<v4l2_frmivalenum>(),
-            56,
-            "v4l2_frmivalenum should be 56 bytes"
+            52,
+            "v4l2_frmivalenum should be 52 bytes (kernel x86_64 layout)"
         );
     }
 
@@ -2403,11 +2940,11 @@ mod tests {
     }
 
     #[test]
-    fn test_v4l2_frameinterval_discrete_size() {
+    fn test_v4l2_fract_size() {
         assert_eq!(
-            mem::size_of::<v4l2_frameinterval_discrete>(),
+            mem::size_of::<v4l2_fract>(),
             8,
-            "v4l2_frameinterval_discrete should be 8 bytes"
+            "v4l2_fract should be 8 bytes"
         );
     }
 
@@ -2434,9 +2971,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_v4l2_ext_control_size() {
+        // Kernel declares v4l2_ext_control __attribute__((packed)):
+        // id(4) + size(4) + reserved2[1](4) + union(8) = 20
+        assert_eq!(
+            mem::size_of::<v4l2_ext_control>(),
+            20,
+            "v4l2_ext_control should be 20 bytes (packed, kernel x86_64 layout)"
+        );
+        assert_eq!(
+            mem::align_of::<v4l2_ext_control>(),
+            1,
+            "v4l2_ext_control should be packed (alignment 1)"
+        );
+    }
+
+    #[test]
+    fn test_v4l2_ext_controls_size() {
+        // Kernel layout: ctrl_class(4) + count(4) + error_idx(4) + request_fd(4) +
+        // reserved[1](4) + controls pointer(8) = 32
+        assert_eq!(
+            mem::size_of::<v4l2_ext_controls>(),
+            32,
+            "v4l2_ext_controls should be 32 bytes (kernel x86_64 layout)"
+        );
+    }
+
+    /// Exact ioctl numbers as <linux/videodev2.h> defines them on x86_64.
+    /// These are the values a real kernel expects — the hand-written
+    /// constants used to be wrong and made every enumeration/control call
+    /// fail with ENOTTY.
+    #[test]
+    fn test_v4l2_ioctl_numbers() {
+        let cases: &[(&str, u64, u64)] = &[
+            ("VIDIOC_QUERYCAP", ioctl::VIDIOC_QUERYCAP, 0x8068_5600),
+            ("VIDIOC_ENUM_FMT", ioctl::VIDIOC_ENUM_FMT, 0xc040_5602),
+            ("VIDIOC_G_FMT", ioctl::VIDIOC_G_FMT, 0xc0d0_5604),
+            ("VIDIOC_S_FMT", ioctl::VIDIOC_S_FMT, 0xc0d0_5605),
+            ("VIDIOC_REQBUFS", ioctl::VIDIOC_REQBUFS, 0xc014_5608),
+            ("VIDIOC_QUERYBUF", ioctl::VIDIOC_QUERYBUF, 0xc058_5609),
+            ("VIDIOC_QBUF", ioctl::VIDIOC_QBUF, 0xc058_560f),
+            ("VIDIOC_DQBUF", ioctl::VIDIOC_DQBUF, 0xc058_5611),
+            ("VIDIOC_STREAMON", ioctl::VIDIOC_STREAMON, 0x4004_5612),
+            ("VIDIOC_G_EXT_CTRLS", ioctl::VIDIOC_G_EXT_CTRLS, 0xc020_5647),
+            ("VIDIOC_S_EXT_CTRLS", ioctl::VIDIOC_S_EXT_CTRLS, 0xc020_5648),
+            (
+                "VIDIOC_ENUM_FRAMESIZES",
+                ioctl::VIDIOC_ENUM_FRAMESIZES,
+                0xc02c_564a,
+            ),
+            (
+                "VIDIOC_ENUM_FRAMEINTERVALS",
+                ioctl::VIDIOC_ENUM_FRAMEINTERVALS,
+                0xc034_564b,
+            ),
+        ];
+        for (name, actual, expected) in cases {
+            assert_eq!(
+                *actual, *expected,
+                "{name} mismatch: got 0x{actual:08x}, kernel expects 0x{expected:08x}"
+            );
+        }
+    }
+
     // ---- Task 9.0.3: negotiate_format tests ----
 
     /// Helper to create a SupportedFormat with discrete frame sizes.
+    ///
+    /// Interval tuples are KERNEL-shaped — seconds per frame, exactly what
+    /// `VIDIOC_ENUM_FRAMEINTERVALS` reports (e.g. `(1, 60)` for 60 fps).
+    /// They go through the same [`interval_to_fps`] conversion the real
+    /// enumeration uses; degenerate intervals (zero numerator/denominator)
+    /// are dropped.
     fn make_format(
         pf: u32,
         desc: &str,
@@ -2449,7 +3056,7 @@ mod tests {
                 height: h,
                 intervals: intervals
                     .into_iter()
-                    .map(|(n, d)| Fraction { numerator: n, denominator: d })
+                    .filter_map(|(n, d)| interval_to_fps(n, d))
                     .collect(),
             })
             .collect();
@@ -2467,14 +3074,14 @@ mod tests {
                 V4L2_PIX_FMT_NV12,
                 "NV12",
                 vec![
-                    (1920, 1080, vec![(60000, 1001), (60, 1)]),
-                    (2560, 1440, vec![(60, 1)]),
+                    (1920, 1080, vec![(1001, 60000), (1, 60)]),
+                    (2560, 1440, vec![(1, 60)]),
                 ],
             ),
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -2494,7 +3101,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(1920, 1080, vec![(60000, 1001)])], // ~59.94fps
+                vec![(1920, 1080, vec![(1001, 60000)])], // ~59.94fps (kernel interval)
             ),
         ];
 
@@ -2515,7 +3122,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(3840, 2160, vec![(30, 1)])], // 4K30
+                vec![(3840, 2160, vec![(1, 30)])], // 4K30
             ),
         ];
 
@@ -2536,12 +3143,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -2558,7 +3165,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(640, 480, vec![(30, 1)])], // Very low res
+                vec![(640, 480, vec![(1, 30)])], // Very low res
             ),
         ];
 
@@ -2575,12 +3182,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
             make_format(
                 V4L2_PIX_FMT_MJPEG,
                 "MJPEG",
-                vec![(1920, 1080, vec![(30, 1)])],
+                vec![(1920, 1080, vec![(1, 30)])],
             ),
         ];
 
@@ -2628,7 +3235,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(3840, 2160, vec![(30, 1)])],
+                vec![(3840, 2160, vec![(1, 30)])],
             ),
         ];
 
@@ -2648,7 +3255,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(3840, 2160, vec![(30, 1)])], // Device only supports 4K30
+                vec![(3840, 2160, vec![(1, 30)])], // Device only supports 4K30
             ),
         ];
 
@@ -2668,12 +3275,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -2682,6 +3289,410 @@ mod tests {
 
         // Even if user targets YUYV, NV12 is preferred by priority
         assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
+    }
+
+    // ---- V4L2 interval conversion + selection tests (format-negotiation fix) ----
+
+    #[test]
+    fn test_interval_to_fps() {
+        // Kernel intervals are time per frame: 1/60 s == 60 fps.
+        let fps = interval_to_fps(1, 60).expect("1/60 s should convert");
+        assert_eq!((fps.numerator, fps.denominator), (60, 1));
+
+        let fps = interval_to_fps(1, 30).expect("1/30 s should convert");
+        assert_eq!((fps.numerator, fps.denominator), (30, 1));
+
+        // NTSC: 1001/60000 s per frame == 60000/1001 ≈ 59.94 fps.
+        let fps = interval_to_fps(1001, 60000).expect("1001/60000 s should convert");
+        assert_eq!((fps.numerator, fps.denominator), (60000, 1001));
+
+        // Degenerate intervals are rejected.
+        assert!(interval_to_fps(0, 60).is_none());
+        assert!(interval_to_fps(60, 0).is_none());
+    }
+
+    #[test]
+    fn test_make_format_converts_kernel_intervals() {
+        // make_format feeds kernel-shaped intervals (seconds per frame);
+        // the stored Fraction must be fps-shaped (60 fps == 1/60 s per
+        // frame) and degenerate intervals must be dropped.
+        let fmt = make_format(
+            V4L2_PIX_FMT_NV12,
+            "NV12",
+            vec![(1920, 1080, vec![(1, 60), (0, 30), (30, 0)])],
+        );
+        assert_eq!(fmt.frame_sizes.len(), 1);
+        assert_eq!(fmt.frame_sizes[0].intervals.len(), 1);
+        let iv = &fmt.frame_sizes[0].intervals[0];
+        assert_eq!((iv.numerator, iv.denominator), (60, 1));
+    }
+
+    #[test]
+    fn test_select_best_format_table() {
+        // Fourcc literals for formats the capture path cannot decode
+        // (next_frame has no decode route for them).
+        const PIX_FMT_P010: u32 = 0x3031_3050; // 'P','0','1','0'
+        const PIX_FMT_H264: u32 = 0x3436_3248; // 'H','2','6','4'
+
+        // Each case: (name, supported formats, target, device, expected pick).
+        // Intervals are kernel-shaped (seconds per frame) via make_format;
+        // the expected pick carries fps-shaped (numerator, denominator).
+        let cases: Vec<(
+            &str,
+            Vec<SupportedFormat>,
+            TargetSpec,
+            Option<&str>,
+            Option<(u32, u32, u32, u32, u32)>,
+        )> = vec![
+            (
+                "Elgato-like: P010 filtered out, exact 1440p60 NV12 beats YUYV",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![
+                            (1280, 720, vec![(1, 30), (1, 60)]),
+                            (1920, 1080, vec![(1, 30), (1, 60)]),
+                            (2560, 1440, vec![(1, 30), (1, 60)]),
+                            (3840, 2160, vec![(1, 30), (1, 60)]),
+                        ],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![
+                            (1280, 720, vec![(1, 30), (1, 60)]),
+                            (1920, 1080, vec![(1, 30), (1, 60)]),
+                            (2560, 1440, vec![(1, 30), (1, 60)]),
+                            (3840, 2160, vec![(1, 30), (1, 60)]),
+                        ],
+                    ),
+                    make_format(PIX_FMT_P010, "P010", vec![(2560, 1440, vec![(1, 60)])]),
+                ],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                Some("Elgato HD60 X"),
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 60, 1)),
+            ),
+            (
+                "MacroSilicon: YUYV capped at 5fps, MJPG 1080p60 wins as fallback",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1280, 720, vec![(1, 5)]), (1920, 1080, vec![(1, 5)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                Some("Macrosilicon USB3 Capture"),
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Exact resolution beats a smaller decodable format",
+                vec![
+                    make_format(V4L2_PIX_FMT_NV12, "NV12", vec![(1280, 720, vec![(1, 60)])]),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 60, 1)),
+            ),
+            (
+                "fps target beats format priority when preferred format can't hit it",
+                vec![
+                    make_format(V4L2_PIX_FMT_YUYV, "YUYV", vec![(1920, 1080, vec![(1, 5)])]),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Exact resolution is never replaced by a larger resolution",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(2560, 1440, vec![(1, 30)]), (3840, 2160, vec![(1, 60)])],
+                )],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 30, 1)),
+            ),
+            (
+                "Undecodable-only device yields no candidate",
+                vec![
+                    make_format(PIX_FMT_P010, "P010", vec![(1920, 1080, vec![(1, 60)])]),
+                    make_format(PIX_FMT_H264, "H264", vec![(1920, 1080, vec![(1, 30)])]),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                None,
+            ),
+            (
+                "Exact resolution wins even when it misses the fps target",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(2560, 1440, vec![(1, 25)]), (1920, 1080, vec![(1, 60)])],
+                )],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 25, 1)),
+            ),
+            (
+                "MacroSilicon: equal-fps MJPG loses to YUYV priority",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                Some("Macrosilicon USB3 Capture"),
+                Some((V4L2_PIX_FMT_YUYV, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Higher-than-target fps never beats format priority (NV12@60 over MJPG@120)",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 120)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
+            (
+                "59.94 fps meets a 60 fps target, so priority decides (NV12 over MJPG@60)",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1001, 60000)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60000, 1001)),
+            ),
+            (
+                "No exact resolution: closest pixel count wins (1080p60 for a 1440p60 target)",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![
+                        (1280, 720, vec![(1, 120)]),
+                        (1920, 1080, vec![(1, 60)]),
+                        (3840, 2160, vec![(1, 60)]),
+                    ],
+                )],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Falling short of the fps target: closeness outranks format priority (MJPG@50 over YUYV@10)",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 10)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 50)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 50, 1)),
+            ),
+        ];
+
+        for (name, supported, target, device, expected) in cases {
+            let result = select_best_format(&supported, &target, device);
+            match expected {
+                Some((pf, w, h, fps_num, fps_den)) => {
+                    let nf = result.unwrap_or_else(|| panic!("{name}: expected a pick, got None"));
+                    assert_eq!(nf.pixelformat, pf, "{name}: wrong pixelformat");
+                    assert_eq!((nf.width, nf.height), (w, h), "{name}: wrong resolution");
+                    assert_eq!(
+                        (nf.fps_numerator, nf.fps_denominator),
+                        (fps_num, fps_den),
+                        "{name}: wrong fps"
+                    );
+                }
+                None => assert!(result.is_none(), "{name}: expected no candidate"),
+            }
+        }
+    }
+
+    /// Mode lists captured with `v4l2-ctl --list-formats-ext` from the real
+    /// cards on my-desktop (2026-12-16), trimmed to the sizes that matter,
+    /// with the targets from the user's live config. Locks in what each card
+    /// negotiates so a ranking change cannot silently regress a real setup.
+    #[test]
+    fn test_select_best_format_real_my_desktop_cards() {
+        const PIX_FMT_P010: u32 = 0x3031_3050; // 'P','0','1','0'
+        let ntsc = (1001, 60000); // 59.94 fps interval
+        let elgato_4k_x = vec![
+            make_format(
+                V4L2_PIX_FMT_YUYV,
+                "YUYV",
+                vec![
+                    (1280, 720, vec![(1, 120), (1, 60), ntsc, (1, 50)]),
+                    (1920, 1080, vec![(1, 144), (1, 120), (1, 60), ntsc, (1, 50), (1, 30)]),
+                    (2560, 1440, vec![(1, 60), ntsc, (1, 50), (1, 30)]),
+                    (3840, 2160, vec![(1, 50), (1, 30)]),
+                ],
+            ),
+            make_format(
+                V4L2_PIX_FMT_MJPEG,
+                "MJPG",
+                vec![
+                    (1920, 1080, vec![(1, 144), (1, 120), (1, 60), ntsc]),
+                    (2560, 1440, vec![(1, 144), (1, 120), (1, 60), ntsc, (1, 30)]),
+                    (3840, 2160, vec![(1, 144), (1, 120), (1, 60)]),
+                ],
+            ),
+        ];
+        let hd60_x = vec![
+            make_format(
+                V4L2_PIX_FMT_YUYV,
+                "YUYV",
+                vec![
+                    (1920, 1080, vec![(1, 60), (1, 50), (1, 30), (1, 25)]),
+                    (1280, 720, vec![(1, 60), (1, 50), (1, 30), (1, 25)]),
+                ],
+            ),
+            make_format(
+                V4L2_PIX_FMT_NV12,
+                "NV12",
+                vec![
+                    (3840, 2160, vec![(1, 30), (1, 25)]),
+                    (2560, 1440, vec![(1, 60), (1, 50), (1, 30), (1, 25)]),
+                    (1920, 1080, vec![(1, 120), (1, 60), (1, 50), (1, 30)]),
+                ],
+            ),
+            make_format(PIX_FMT_P010, "P010", vec![(1920, 1080, vec![(1, 60)])]),
+        ];
+        let macrosilicon = vec![
+            make_format(
+                V4L2_PIX_FMT_YUYV,
+                "YUYV",
+                vec![
+                    (3840, 2160, vec![(1, 18)]),
+                    (2560, 1440, vec![(1, 30), (1, 25), (1, 20), (1, 10)]),
+                    (1920, 1200, vec![(1, 60), (1, 50), (1, 30)]),
+                    (1920, 1080, vec![(1, 60), (1, 50), (1, 30), (1, 20), (1, 10)]),
+                    (1280, 720, vec![(1, 60), (1, 50), (1, 30)]),
+                ],
+            ),
+            make_format(V4L2_PIX_FMT_MJPEG, "MJPG", vec![(1920, 1080, vec![(1, 60)])]),
+        ];
+
+        let cases: Vec<(&str, Vec<SupportedFormat>, TargetSpec, &str, (u32, u32, u32, u32))> = vec![
+            (
+                "Elgato 4K X: no NV12, YUYV 1440p60 beats MJPG 1440p144",
+                elgato_4k_x,
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                "Elgato 4K X",
+                (V4L2_PIX_FMT_YUYV, 2560, 1440, 60),
+            ),
+            (
+                "Elgato HD60 X: NV12 1440p60 (YUYV has no 1440p, P010 ignored)",
+                hd60_x,
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                "Elgato HD60 X",
+                (V4L2_PIX_FMT_NV12, 2560, 1440, 60),
+            ),
+            (
+                "MacroSilicon: YUYV 1080p60 exact",
+                macrosilicon,
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                "MacroSilicon Camera 1",
+                (V4L2_PIX_FMT_YUYV, 1920, 1080, 60),
+            ),
+        ];
+
+        for (name, supported, target, device, (pf, w, h, fps)) in cases {
+            let nf = select_best_format(&supported, &target, Some(device))
+                .unwrap_or_else(|| panic!("{name}: expected a pick, got None"));
+            assert_eq!(nf.pixelformat, pf, "{name}: wrong pixelformat");
+            assert_eq!((nf.width, nf.height), (w, h), "{name}: wrong resolution");
+            assert_eq!((nf.fps_numerator, nf.fps_denominator), (fps, 1), "{name}: wrong fps");
+        }
+    }
+
+    // ---- dqbuf error-buffer decision tests ----
+
+    #[test]
+    fn test_error_buf_decision_no_good_buffer_yields() {
+        // With no good buffer held, the first skipped error buffer must yield
+        // Ok(None) so the capture loop regains control — a stream of error
+        // buffers would otherwise spin forever (frames keep arriving, so the
+        // 1 s poll never times out).
+        assert_eq!(
+            error_buf_decision(false, 1),
+            ErrorBufDecision::SkipAndYieldNoFrame
+        );
+        assert_eq!(
+            error_buf_decision(false, MAX_ERROR_SKIPS_PER_CALL + 100),
+            ErrorBufDecision::SkipAndYieldNoFrame
+        );
+    }
+
+    #[test]
+    fn test_error_buf_decision_holding_good_buffer_is_bounded() {
+        // While a good buffer is held, skip a bounded number of error buffers
+        // and keep draining for a fresh good frame...
+        for n in 1..MAX_ERROR_SKIPS_PER_CALL {
+            assert_eq!(
+                error_buf_decision(true, n),
+                ErrorBufDecision::SkipAndKeepDraining,
+                "skip {n} of {MAX_ERROR_SKIPS_PER_CALL} should keep draining"
+            );
+        }
+        // ...then return the held buffer instead of spinning forever.
+        assert_eq!(
+            error_buf_decision(true, MAX_ERROR_SKIPS_PER_CALL),
+            ErrorBufDecision::StopAndReturnHeld
+        );
+        assert_eq!(
+            error_buf_decision(true, MAX_ERROR_SKIPS_PER_CALL + 1),
+            ErrorBufDecision::StopAndReturnHeld
+        );
     }
 
     // ---- Task 9.2.1: CaptureFormatKind tests ----
@@ -3148,12 +4159,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_MJPEG,
                 "MJPEG",
-                vec![(1920, 1080, vec![(30, 1)])],
+                vec![(1920, 1080, vec![(1, 30)])],
             ),
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -3246,6 +4257,191 @@ mod tests {
     fn test_ctrl_class_zero_id() {
         // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
         assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
+    }
+
+    // ---- MJPEG raw-YUV fallback: buffer layout classification ----
+
+    #[test]
+    fn test_classify_raw_buffer_layout_yuyv422() {
+        // 4x4: YUYV422 needs 4*4*2 = 32 bytes
+        assert_eq!(
+            classify_raw_buffer_layout(32, 4, 4),
+            RawBufferLayout::Yuyv422
+        );
+        // Larger-than-needed buffer still classifies as YUYV422 (>= check)
+        assert_eq!(
+            classify_raw_buffer_layout(1024, 4, 4),
+            RawBufferLayout::Yuyv422
+        );
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_nv12() {
+        // 4x4: NV12 needs 4*4 + (4/2 * 4/2 * 2) = 16 + 8 = 24 bytes.
+        // Anything in [24, 32) is too small for YUYV422 but big enough for NV12.
+        for len in 24..32 {
+            assert_eq!(
+                classify_raw_buffer_layout(len, 4, 4),
+                RawBufferLayout::Nv12,
+                "len {} should classify as NV12 for 4x4",
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_too_small() {
+        // Below the NV12 requirement for 4x4 (24 bytes)
+        for len in 0..24 {
+            assert_eq!(
+                classify_raw_buffer_layout(len, 4, 4),
+                RawBufferLayout::TooSmall,
+                "len {} should classify as TooSmall for 4x4",
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_1080p_boundaries() {
+        // 1920x1080: YUYV422 = 4,147,200 bytes; NV12 = 2,073,600 + 1,036,800 = 3,110,400
+        const YUYV: usize = 1920 * 1080 * 2;
+        const NV12: usize = 1920 * 1080 + (1920 / 2) * 1080 / 2 * 2;
+        assert_eq!(NV12, 3_110_400);
+        assert_eq!(YUYV, 4_147_200);
+
+        assert_eq!(classify_raw_buffer_layout(YUYV - 1, 1920, 1080), RawBufferLayout::Nv12);
+        assert_eq!(classify_raw_buffer_layout(NV12, 1920, 1080), RawBufferLayout::Nv12);
+        assert_eq!(classify_raw_buffer_layout(NV12 - 1, 1920, 1080), RawBufferLayout::TooSmall);
+        assert_eq!(classify_raw_buffer_layout(YUYV, 1920, 1080), RawBufferLayout::Yuyv422);
+        assert_eq!(classify_raw_buffer_layout(YUYV + 1, 1920, 1080), RawBufferLayout::Yuyv422);
+    }
+
+    #[test]
+    fn test_copy_plane_equal_strides() {
+        let src = [1u8, 2, 3, 4, 5, 6];
+        let mut dst = [0u8; 6];
+        copy_plane(&src, 3, &mut dst, 3, 3, 2);
+        assert_eq!(dst, [1u8, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_copy_plane_padded_src_and_dst() {
+        // width 1366 (a shearing-prone width): the driver pads source rows
+        // to 1376 bytes; the destination AVFrame pads rows to 1408 bytes.
+        let w = 1366usize;
+        let src_stride = 1376usize;
+        let dst_stride = 1408usize;
+        let rows = 4usize;
+        let mut src = vec![0xAAu8; src_stride * rows];
+        for r in 0..rows {
+            for c in 0..w {
+                src[r * src_stride + c] = (r * 7 + c) as u8;
+            }
+        }
+        let mut dst = vec![0xAAu8; dst_stride * rows];
+        copy_plane(&src, src_stride, &mut dst, dst_stride, w, rows);
+        for r in 0..rows {
+            for c in 0..w {
+                assert_eq!(dst[r * dst_stride + c], (r * 7 + c) as u8, "row {} col {}", r, c);
+            }
+            // Destination row padding must stay untouched.
+            for p in w..dst_stride {
+                assert_eq!(dst[r * dst_stride + p], 0xAA, "row {} pad byte {}", r, p);
+            }
+        }
+    }
+
+    #[test]
+    fn test_copy_plane_short_source_no_panic() {
+        // Source holds only 1 full row plus 1 byte: copy what fits, never panic.
+        let src = [9u8, 8, 7, 6, 5];
+        let mut dst = [0u8; 12];
+        copy_plane(&src, 4, &mut dst, 4, 4, 3);
+        assert_eq!(&dst[0..4], &[9, 8, 7, 6]);
+        assert_eq!(&dst[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_copy_plane_short_dst_no_panic() {
+        // Destination holds only 1 full row plus 2 bytes: stop at the first
+        // row that does not fit, never panic.
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut dst = [0u8; 6];
+        copy_plane(&src, 4, &mut dst, 4, 4, 3);
+        assert_eq!(&dst[0..4], &[1, 2, 3, 4]);
+        assert_eq!(&dst[4..6], &[0, 0]);
+    }
+
+    // ---- expand_nv12_uv: NV12 UV plane row-doubling (odd-height safe) ----
+
+    #[test]
+    fn test_expand_nv12_uv_even_height() {
+        // 4x4 NV12: 2 chroma rows of 4 bytes, expanded to 4 output rows
+        // (each chroma row duplicated). Even height behaves like the old
+        // duplicate-each-row logic.
+        let uv_base = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let out = expand_nv12_uv(&uv_base, 4, 4, 4);
+        assert_eq!(out.len(), 4 * 4);
+        assert_eq!(out, vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn test_expand_nv12_uv_odd_height() {
+        // 4x3 (odd height): NV12 has (3+1)/2 = 2 chroma rows. The GPU texture
+        // is 3 rows tall; the last chroma row is written exactly once (not
+        // duplicated past the end), and the plane is exactly width*height.
+        let uv_base = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let out = expand_nv12_uv(&uv_base, 4, 4, 3);
+        assert_eq!(out.len(), 4 * 3);
+        assert_eq!(out, vec![10, 20, 30, 40, 10, 20, 30, 40, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn test_expand_nv12_uv_respects_src_stride() {
+        // Padded source rows: src_stride (4) > width (2). Only the first
+        // `width` bytes of each chroma row are copied; padding is skipped.
+        let uv_base = [1u8, 2, 99, 99];
+        let out = expand_nv12_uv(&uv_base, 4, 2, 2);
+        assert_eq!(out.len(), 2 * 2);
+        assert_eq!(out, vec![1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn test_expand_nv12_uv_truncated_source_no_panic() {
+        // Source holds only the first chroma row; the missing rows are
+        // zero-filled and nothing panics.
+        let uv_base = [7u8, 8, 9, 10];
+        let out = expand_nv12_uv(&uv_base, 4, 4, 4);
+        assert_eq!(out.len(), 4 * 4);
+        assert_eq!(
+            out,
+            vec![7, 8, 9, 10, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn test_expand_nv12_uv_zero_dims_no_panic() {
+        assert!(expand_nv12_uv(&[], 4, 0, 4).is_empty());
+        assert!(expand_nv12_uv(&[], 4, 4, 0).is_empty());
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_zero_dimensions() {
+        // A zero width or height describes no pixels: never match a layout,
+        // even when the buffer is large enough to "fit" an expected size of 0.
+        assert_eq!(
+            classify_raw_buffer_layout(0, 0, 0),
+            RawBufferLayout::TooSmall
+        );
+        assert_eq!(
+            classify_raw_buffer_layout(1_000_000, 0, 480),
+            RawBufferLayout::TooSmall
+        );
+        assert_eq!(
+            classify_raw_buffer_layout(1_000_000, 640, 0),
+            RawBufferLayout::TooSmall
+        );
     }
 
 }

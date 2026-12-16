@@ -35,9 +35,13 @@ impl DeviceMapping {
             } else { None }
         } else {
             // Fallback: resolve the by_id symlink to find the real device node.
-            fs::read_link(&self.by_id_path)
+            // udev symlink targets are RELATIVE (e.g. `../../video0`), so the
+            // raw read_link result only resolves against the symlink's parent
+            // directory — checking it against the process CWD always fails.
+            // canonicalize() resolves the link chain properly (and fails for a
+            // dangling symlink, which correctly maps to Disconnected).
+            fs::canonicalize(&self.by_id_path)
                 .ok()
-                .filter(|p| p.exists())
                 .map(|p| p.to_string_lossy().into_owned())
         };
 
