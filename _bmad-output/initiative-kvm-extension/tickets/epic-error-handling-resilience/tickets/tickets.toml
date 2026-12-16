@@ -33,3 +33,31 @@ after = []
 hitl = false
 risk = "low"
 v6_key = "g-2-distro-aware-permission-handling"
+
+[[entry]]
+id = 3
+type = "bug"
+title = "Audio capture error flood on shutdown + duplicate ALSA device for twin MacroSilicon cards"
+description = """Observed 2026-12-16 on my-desktop (test AppImage from /tmp, overlay-fix branch; audio code unchanged by that branch). On shutdown at 20:35:15 the `[audio-capture MacroSilicon Camera 1]` cpal error callback logged ~24.8M lines of `alsa::poll() returned POLLERR` in about one second (4.3 GB log, filled 54% of the 7.8 GB RAM-backed /tmp). Capture itself shut down cleanly first (3347 frames, 0 errors, exit 0). A 30 s run earlier the same day shut down without the flood, so it is conditional — most likely the installed AppImage was launched while the test instance was releasing the ALSA device.
+
+Two defects:
+
+1. **Unbounded error logging in the cpal error callback** — `core_pipeline/src/audio.rs` ~L869-875 (`build_input_stream` error closure; the playback stream has the same pattern ~L1079) calls `error!` on every invocation with no rate limit and no stop once the stream is failing or shutdown has begun. A persistent POLLERR fires the callback in a tight loop. Wherever the installed app's stderr goes (journal, terminal, file), this can fill disk/RAM.
+
+2. **Both MacroSilicon cameras resolve to the same ALSA device** — startup log: `Auto-detected ALSA device for 'MacroSilicon Camera 1': plughw:CARD=Video,DEV=0` and the same `plughw:CARD=Video,DEV=0` for 'MacroSilicon Camera 2' (different serials 23456789 / 12345678). `auto_detect_alsa_device` (~L436) builds the cpal name from the card *name* via `to_cpal_name` (`plughw:CARD={name},DEV=0`), and both cards are named "Video", so the name is ambiguous and ALSA picks the first. Camera 2's audio is really Camera 1's, and two streams contend for one device.
+
+**Acceptance Criteria:**
+- The capture and playback error callbacks log the first occurrence of an error, then at most one summary line per second (with a suppressed-count), and stop logging after shutdown is requested or the stream is marked inactive.
+- A failing stream does not busy-loop: once marked inactive it is dropped/paused (or the callback is a no-op) rather than re-erroring indefinitely.
+- Twin cards with identical ALSA names get distinct devices: use the unique ALSA card id (`/proc/asound/cardN/id`, e.g. `Video` vs `Video_1`) or `plughw:N,0` by index, resolved from the matched card — not the shared display name.
+- Unit tests: rate-limiter emits first + periodic summary only; `to_cpal_name` / detection returns distinct devices for two cards sharing a name but with different ids/indices (fixture-based, no hardware mocking of capture).
+- Verified on my-desktop (ask first — it is the user's daily machine): startup log shows two different ALSA devices for the MacroSilicon cards, and starting a second instance while the first shuts down produces no log flood.
+
+**Files to Touch:**
+- `core_pipeline/src/audio.rs` — error callbacks (~L869, ~L1079), `auto_detect_alsa_device` / `to_cpal_name` (~L436-470)
+- Audio code stays behind `#[cfg(feature = \"audio\")]`; no `.unwrap()`; log via `log` only."""
+verify = "Startup log shows distinct ALSA devices for both MacroSilicon cards, and a POLLERR storm produces at most one log line per second"
+covers = ["R2"]
+after = []
+hitl = false
+risk = "medium"
