@@ -2769,8 +2769,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
         // Throttled overlay repaint scheduling: while a timed overlay element
         // is live (OSD fade, feedback flash, KVM toggle), request redraws at
-        // most every 16ms — requesting on every event-loop pass while an
-        // overlay is live spins a core under Mailbox/Immediate present modes.
+        // most every OVERLAY_REDRAW_INTERVAL_MS (15ms) — requesting on every
+        // event-loop pass while an overlay is live spins a core under
+        // Mailbox/Immediate present modes.
         // Also request the final clear frame when an overlay expires (which
         // used to leave a frozen overlay on screen when no video arrives),
         // and redraw when overlay state changed (any state_generation bump:
@@ -2797,10 +2798,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
         // Set the next wake-up time to ~16ms from now (one frame at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
-        // — within the 16ms overlay-redraw throttle interval, so throttled
-        // overlay repaints still happen while an overlay is live — and checks
-        // for pending frames. If a redraw is requested via the proxy,
-        // it will wake immediately.
+        // — at or past the 15ms overlay-redraw throttle interval, so every
+        // wake satisfies the throttle and throttled overlay repaints still
+        // happen while an overlay is live — and checks for pending frames.
+        // If a redraw is requested via the proxy, it will wake immediately.
         let next_wake = std::time::Instant::now() + std::time::Duration::from_millis(16);
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_wake));
     }
@@ -3004,20 +3005,26 @@ fn mouse_send_allowed(len: usize, capacity: usize) -> bool {
 /// Requesting a redraw on every event-loop pass while an overlay is live
 /// spins a full core under Mailbox/Immediate present modes; throttling to
 /// this interval keeps the fade/flash animations smooth without the spin.
-const OVERLAY_REDRAW_INTERVAL_MS: u64 = 16;
+/// Set to 15ms rather than 16ms: the event loop wakes every 16ms, so a
+/// 16ms throttle can skip alternate wakes to clock jitter (elapsed lands
+/// just under the threshold) and halve the effective repaint rate.
+const OVERLAY_REDRAW_INTERVAL_MS: u64 = 15;
 
 /// Pure decision helper for overlay-driven redraw scheduling.
 ///
-/// A redraw is due when:
-/// - a timed overlay element is live (`live`), throttled to at most one
-///   redraw per 16ms so a Mailbox/Immediate present mode cannot spin a core;
-/// - the previous frame had a live element and this one does not
-///   (`was_live && !live`) — the one-shot clear frame that wipes the expired
-///   overlay, never throttled away;
-/// - overlay state changed (`generation_changed`: any `state_generation`
-///   bump — error / instability / KVM status / a timed element starting —
-///   or edge indicators),
-///   which also bypasses the throttle because it is a one-shot change.
+/// A redraw is due when there is something to paint (a timed overlay element
+/// is live, the previous frame had one and this one does not — the one-shot
+/// clear frame — or overlay state changed: any `state_generation` bump such
+/// as error / instability / KVM status / a timed element starting, or edge
+/// indicator changes) AND at least `OVERLAY_REDRAW_INTERVAL_MS` has elapsed
+/// since the last overlay-driven redraw request.
+///
+/// ALL paths respect the throttle, including the clear frame and state
+/// changes: the bookkeeping only advances after a successful present, so a
+/// window that cannot present (minimized, occluded, zero size) would
+/// otherwise re-enter the due branch on every event-loop pass and spin a
+/// core. A clear/state frame arriving at most one interval late is
+/// imperceptible.
 ///
 /// Pure helper — no state, unit-testable in isolation.
 fn overlay_redraw_due(
@@ -3028,11 +3035,6 @@ fn overlay_redraw_due(
 ) -> bool {
     if !(live || was_live || generation_changed) {
         return false;
-    }
-    // The clear frame (overlay just expired) and overlay state changes
-    // (any `state_generation` bump or edge change) must never be throttled away.
-    if (was_live && !live) || generation_changed {
-        return true;
     }
     since_last_overlay_redraw >= Duration::from_millis(OVERLAY_REDRAW_INTERVAL_MS)
 }
@@ -4684,9 +4686,12 @@ mod tests {
         assert!(!overlay_redraw_due(
             true, true, false, Duration::from_millis(5)
         ));
-        // Live after 16ms have passed: redraw due.
+        assert!(!overlay_redraw_due(
+            true, true, false, Duration::from_millis(14)
+        ));
+        // Live after the interval has passed: redraw due.
         assert!(overlay_redraw_due(
-            true, true, false, Duration::from_millis(16)
+            true, true, false, Duration::from_millis(15)
         ));
         // First frame of a newly live overlay is still throttled (spaced out
         // like every other live-overlay redraw).
@@ -4696,26 +4701,36 @@ mod tests {
     }
 
     #[test]
-    fn overlay_redraw_clear_frame_bypasses_throttle() {
-        // Overlay just expired (was live, not live now): the one-shot clear
-        // frame must be requested even at 0ms since the last redraw.
-        assert!(overlay_redraw_due(
+    fn overlay_redraw_clear_frame_throttled_within_interval() {
+        // Overlay just expired (was live, not live now): the clear frame is
+        // still throttled inside the interval — a window that cannot present
+        // (minimized/occluded) would otherwise request a redraw on every
+        // event-loop pass. At most one interval late is imperceptible.
+        assert!(!overlay_redraw_due(
             false, true, false, Duration::from_millis(0)
         ));
-        assert!(overlay_redraw_due(
+        assert!(!overlay_redraw_due(
             false, true, false, Duration::from_millis(1)
+        ));
+        // After the interval: the clear frame fires.
+        assert!(overlay_redraw_due(
+            false, true, false, Duration::from_millis(15)
         ));
     }
 
     #[test]
-    fn overlay_redraw_generation_change_bypasses_throttle() {
-        // Persistent overlay state changed: redraw immediately, even while
-        // throttled and even with nothing live.
-        assert!(overlay_redraw_due(
+    fn overlay_redraw_generation_change_throttled_within_interval() {
+        // Overlay state changed: same throttle as every other path — within
+        // the interval it is not due (one interval late is fine), after it
+        // the redraw fires even with nothing live.
+        assert!(!overlay_redraw_due(
             true, true, true, Duration::from_millis(0)
         ));
+        assert!(!overlay_redraw_due(
+            false, false, true, Duration::from_millis(1)
+        ));
         assert!(overlay_redraw_due(
-            false, false, true, Duration::from_millis(0)
+            false, false, true, Duration::from_millis(15)
         ));
     }
 
