@@ -390,7 +390,10 @@ impl Overlay {
 
     /// Whether any timed overlay element is currently live and needs repainting.
     pub fn needs_repaint(&self) -> bool {
-        self.is_osd_visible() || self.has_active_feedback() || self.has_kvm_toggle_flash()
+        self.is_osd_visible()
+            || self.has_active_feedback()
+            || self.has_kvm_toggle_flash()
+            || self.has_telemetry()
     }
 
     /// Render the overlay using egui.
@@ -769,7 +772,10 @@ impl TelemetryStrip {
 
     /// Render the telemetry strip using egui.
     fn render(&self, p: &egui::Painter) {
-        if self.entries.is_empty() {
+        // Same 1 s freshness gate as `Overlay::has_telemetry`: stale values
+        // are hidden instead of drawn forever (and the KVM pill, which moves
+        // up only while telemetry is fresh, would overlap them).
+        if self.entries.is_empty() || self.last_update.elapsed() >= Duration::from_secs(1) {
             return;
         }
 

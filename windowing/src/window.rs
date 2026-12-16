@@ -1636,9 +1636,10 @@ struct WindowAppHandler {
     /// Reference instant for the 16ms overlay-redraw throttle: the last time
     /// an overlay-driven redraw was requested.
     last_overlay_redraw: Instant,
-    /// Overlay `state_generation` as of the last render. A change means
-    /// persistent overlay state changed (error / instability / KVM status),
-    /// which must trigger a repaint even without video frames.
+    /// Overlay `state_generation` as of the last render. A change means some
+    /// overlay state changed (error / instability / KVM status, or a timed
+    /// element starting: OSD shown, feed flash, pulse, KVM toggle), which must
+    /// trigger a repaint even without video frames.
     last_overlay_generation: u64,
     /// Bitmask of the active edge indicators at the last about_to_wait tick
     /// (bit 0 = Top, 1 = Bottom, 2 = Left, 3 = Right). A cheap edges-changed
@@ -2129,7 +2130,7 @@ impl WindowAppHandler {
                 // Dirty when we received frames, while a timed overlay element
                 // is live (OSD fade, feedback flash, KVM toggle), on the
                 // live→not-live transition (one extra frame to clear it), or
-                // when persistent overlay state changed. overlay_was_live and
+                // when overlay state changed (state_generation). overlay_was_live and
                 // last_overlay_generation are owned by render() — never
                 // written here.
                 let overlay_live = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
@@ -2755,9 +2756,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // overlay is live spins a core under Mailbox/Immediate present modes.
         // Also request the final clear frame when an overlay expires (which
         // used to leave a frozen overlay on screen when no video arrives),
-        // and redraw when persistent overlay state changed (error /
-        // instability / KVM status via state_generation, or the edge
-        // indicators via the cheap bitmask).
+        // and redraw when overlay state changed (any state_generation bump:
+        // error / instability / KVM status / a timed element starting, or the
+        // edge indicators via the cheap bitmask).
         let overlay_live = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
         let overlay_generation = self.wm.overlay.as_ref().map_or(0, |o| o.state_generation());
         let edges_mask = active_edges_mask(self.wm.input_manager.active_edges());
@@ -2996,8 +2997,9 @@ const OVERLAY_REDRAW_INTERVAL_MS: u64 = 16;
 /// - the previous frame had a live element and this one does not
 ///   (`was_live && !live`) — the one-shot clear frame that wipes the expired
 ///   overlay, never throttled away;
-/// - persistent overlay state changed (`generation_changed`: error /
-///   instability / KVM status via `state_generation`, or edge indicators),
+/// - overlay state changed (`generation_changed`: any `state_generation`
+///   bump — error / instability / KVM status / a timed element starting —
+///   or edge indicators),
 ///   which also bypasses the throttle because it is a one-shot change.
 ///
 /// Pure helper — no state, unit-testable in isolation.
@@ -3010,8 +3012,8 @@ fn overlay_redraw_due(
     if !(live || was_live || generation_changed) {
         return false;
     }
-    // The clear frame (overlay just expired) and persistent-state changes
-    // must never be throttled away.
+    // The clear frame (overlay just expired) and overlay state changes
+    // (any `state_generation` bump or edge change) must never be throttled away.
     if (was_live && !live) || generation_changed {
         return true;
     }
