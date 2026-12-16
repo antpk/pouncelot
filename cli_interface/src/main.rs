@@ -589,6 +589,36 @@ fn run_benchmarks() {
     }
 }
 
+/// Returns true when the command line asks for help/usage output.
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
+}
+
+/// Print a short usage summary and exit. Runs before any device or window
+/// initialization so `--help` never touches hardware or the config file.
+fn handle_help_if_requested(args: &[String]) {
+    if wants_help(args) {
+        print!(
+            "project-x — GPU-accelerated V4L2 capture pipeline\n\
+             \n\
+             Usage:\n\
+             \x20 project-x [OPTIONS]\n\
+             \n\
+             Options:\n\
+             \x20 --list-devices        List detected V4L2 capture devices and exit\n\
+             \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
+             \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
+             \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
+             \x20 -h, --help            Print this help and exit\n\
+             \n\
+             Environment:\n\
+             \x20 PROJECT_X_CONFIG      Config file path (default: ~/.config/project-x/config.yaml)\n\
+             \x20 PROJECT_X_MOCK        Use a mock capture source instead of real devices\n"
+        );
+        std::process::exit(0);
+    }
+}
+
 /// Main entry point for the Project X application.
 ///
 /// # Flow
@@ -611,8 +641,12 @@ fn main() {
     env_logger::init();
     info!("Project X — GPU-Accelerated Frame Pipeline");
 
-    // Early CLI flag check: --list-devices (before any config loading)
     let args: Vec<String> = std::env::args().collect();
+
+    // Early CLI flag check: --help / -h (before any device or window init)
+    handle_help_if_requested(&args);
+
+    // Early CLI flag check: --list-devices (before any config loading)
     if args.iter().any(|a| a == "--list-devices") {
         info!("Listing V4L2 devices (--list-devices flag detected)");
         let devices = cli_discovery::enumerate_v4l2_devices();
@@ -1284,6 +1318,17 @@ mod tests {
     fn test_resolve_config_path_default() {
         let path = resolve_config_path();
         assert!(path.ends_with("config.yaml"));
+    }
+
+    #[test]
+    fn test_wants_help() {
+        let s = |v: &str| vec![v.to_string()];
+        assert!(wants_help(&s("project-x")) == false);
+        assert!(wants_help(&["project-x".into(), "--help".into()]));
+        assert!(wants_help(&["project-x".into(), "-h".into()]));
+        // Flags that merely contain "help" must not trigger usage output.
+        assert!(wants_help(&s("--list-devices")) == false);
+        assert!(wants_help(&s("-hacked")) == false);
     }
 
     #[test]
