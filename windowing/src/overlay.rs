@@ -115,10 +115,12 @@ fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32)
     ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, color))
 }
 
-/// Scales a color's alpha channel by `factor` (clamped to 0..=1).
+/// Scales a color's alpha by `factor` (clamped to 0..=1). Color32 stores
+/// premultiplied channels, so scale all of them; rebuilding via
+/// `from_rgba_unmultiplied` from the stored rgb double-premultiplied and
+/// darkened translucent non-black colours.
 fn with_alpha(color: Color32, factor: f32) -> Color32 {
-    let alpha = ((color.a() as f32) * factor.clamp(0.0, 1.0)).round() as u8;
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    color.gamma_multiply(factor.clamp(0.0, 1.0))
 }
 
 /// Color for a KVM connection status string.
