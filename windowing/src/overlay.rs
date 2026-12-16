@@ -378,6 +378,20 @@ impl Overlay {
         ErrorState::None
     }
 
+    /// Whether the error overlay is currently visible (set within the last 5 s).
+    ///
+    /// Single source of truth for the error overlay's visibility window, used
+    /// by both [`Overlay::has_active_feedback`] and [`Overlay::needs_repaint`]
+    /// so the clear frame after expiry is always requested — even when no
+    /// video frames arrive to drive redraws.
+    pub fn error_visible(&self) -> bool {
+        self.error_state != ErrorState::None
+            && self
+                .error_timestamp
+                .map(|t| t.elapsed() < Duration::from_secs(5))
+                .unwrap_or(false)
+    }
+
     /// Check if telemetry data is available (entries have been recorded).
     pub fn has_telemetry(&self) -> bool {
         !self.telemetry.entries.is_empty() && self.telemetry.last_update.elapsed() < Duration::from_secs(1)
@@ -391,6 +405,7 @@ impl Overlay {
     /// Whether any timed overlay element is currently live and needs repainting.
     pub fn needs_repaint(&self) -> bool {
         self.is_osd_visible()
+            || self.error_visible()
             || self.has_active_feedback()
             || self.has_kvm_toggle_flash()
             || self.has_telemetry()
@@ -701,12 +716,7 @@ impl Overlay {
         let has_pulse = self.pulse.as_ref()
             .map(|p| p.start.elapsed() < Duration::from_millis(300))
             .unwrap_or(false);
-        let has_error = self.error_state != ErrorState::None
-            && self.error_timestamp
-                .map(|t| t.elapsed() < Duration::from_secs(5))
-                .unwrap_or(false);
-
-        has_flash || has_pulse || has_error
+        has_flash || has_pulse || self.error_visible()
     }
 
     /// Check whether the KVM toggle flash is currently visible.
@@ -1084,5 +1094,57 @@ mod tests {
         assert!(color.r() <= color.a());
         assert!(color.g() <= color.a());
         assert!(color.b() <= color.a());
+    }
+
+    #[test]
+    fn error_state_needs_repaint_while_visible() {
+        // Regression: the error overlay is drawn for 5 s after set_error_state
+        // but was not part of needs_repaint(), so with no video arriving it
+        // never got its clear frame.
+        let mut overlay = Overlay::default();
+        assert!(!overlay.needs_repaint(), "fresh overlay should not force repaints");
+
+        overlay.set_error_state(ErrorState::Disconnected);
+        assert!(overlay.error_visible());
+        assert!(overlay.needs_repaint(), "live error overlay needs repaint");
+
+        // Clearing the error state ends the repaint requirement.
+        overlay.set_error_state(ErrorState::None);
+        assert!(!overlay.error_visible());
+        assert!(!overlay.needs_repaint(), "cleared error must not force repaints");
+    }
+
+    #[test]
+    fn set_error_state_bumps_generation_only_on_change() {
+        let mut overlay = Overlay::default();
+        let gen0 = overlay.state_generation();
+        overlay.set_error_state(ErrorState::Disconnected);
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+        overlay.set_error_state(ErrorState::Disconnected); // identical — no bump
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+    }
+
+    #[test]
+    fn telemetry_needs_repaint_while_fresh() {
+        let mut overlay = Overlay::default();
+        // record() no-ops within 16 ms of the last update, so age the strip
+        // first to get a real entry recorded.
+        overlay.telemetry.last_update = Instant::now() - Duration::from_millis(100);
+        overlay.record_telemetry("FPS", 59.94);
+        assert!(overlay.has_telemetry());
+        assert!(overlay.needs_repaint(), "fresh telemetry needs repaint");
+    }
+
+    #[test]
+    fn stale_telemetry_strips_render_no_text() {
+        let mut overlay = Overlay::default();
+        overlay.telemetry.last_update = Instant::now() - Duration::from_millis(100);
+        overlay.record_telemetry("FPS", 59.94);
+        // Age the strip past the 1 s freshness gate.
+        overlay.telemetry.last_update = Instant::now() - Duration::from_secs(2);
+        assert!(!overlay.has_telemetry());
+        assert!(!overlay.needs_repaint(), "stale telemetry must not force repaints");
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("FPS"), "stale telemetry must not render: {texts:?}");
     }
 }
