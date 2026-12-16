@@ -27,7 +27,6 @@ crossbeam = "0.8"
 input_forwarder = { path = "../input_forwarder" }
 dirs = "6"
 signal-hook = "0.3"
-libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -10,10 +10,49 @@
 
 use crossbeam::channel::{Receiver, Sender};
 use input_forwarder::{CH9329Message, Command, Worker, WorkerError};
-use log::{debug, info, warn};
-use project_x_config::{ConfigDevice, KvmConfig};
+use log::{debug, error, info, warn};
+use project_x_config::ConfigDevice;
 
 use crate::kvm_gesture::KvmState;
+
+/// Creates the command/error channels for one target's CH9329 connection and
+/// starts the worker thread. Returns the channels plus whether the worker was
+/// started successfully — `false` means the thread spawn failed, and the
+/// target is then marked unavailable (see-only) instead of panicking.
+/// Production uses [`default_worker_factory`]; tests inject a factory that
+/// observes the channels instead of spawning a real worker.
+type WorkerFactory<'a> = &'a dyn Fn(&str, u32, usize)
+    -> (Sender<CH9329Message>, Receiver<WorkerError>, bool);
+
+/// Default factory: build a [`Worker`] that opens the serial port at
+/// `baud_rate`, spawn it on a dedicated thread, and return its channels.
+///
+/// A failed thread spawn is logged and reported as `false` — never a panic:
+/// release builds use `panic = "abort"`, so a panic would kill the whole app.
+/// On failure the worker is dropped with the failed spawn closure, which also
+/// drops its channel receivers, so the returned sender is already disconnected.
+fn default_worker_factory(
+    serial_path: &str,
+    baud_rate: u32,
+    idx: usize,
+) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool) {
+    let (worker, sender, error_rx) = Worker::new_with_baud(serial_path, baud_rate);
+    match std::thread::Builder::new()
+        .name(format!("kvm-worker-{}", idx))
+        .spawn(move || {
+            let _ = worker.run();
+        })
+    {
+        Ok(_handle) => (sender, error_rx, true),
+        Err(e) => {
+            error!(
+                "Failed to spawn KVM worker thread for {} (idx {}): {} — target marked unavailable",
+                serial_path, idx, e
+            );
+            (sender, error_rx, false)
+        }
+    }
+}
 
 /// Per-target KVM state and connection handle.
 pub struct TargetKvmState {
@@ -36,8 +75,14 @@ pub struct TargetKvmState {
 }
 
 impl TargetKvmState {
-    /// Create a new target state for a KVM-enabled device.
-    fn new_from_config(device: &ConfigDevice, idx: usize) -> Self {
+    /// Create a new target state for a KVM-enabled device, using `factory`
+    /// to create the worker channels (production passes
+    /// [`default_worker_factory`], which spawns the worker thread).
+    fn new_from_config_with(
+        device: &ConfigDevice,
+        idx: usize,
+        factory: WorkerFactory,
+    ) -> Self {
         let kvm = device.kvm.as_ref().expect("device should have kvm config");
         let serial_path = kvm
             .serial_port
@@ -49,22 +94,29 @@ impl TargetKvmState {
             device.name, serial_path, kvm.baud_rate
         );
 
-        // Create the CH9329 worker — spawns a background thread internally
-        let (worker, sender, error_rx) = Worker::new(&serial_path);
-        // Spawn worker on a dedicated thread (name it for debugging)
-        std::thread::Builder::new()
-            .name(format!("kvm-worker-{}", idx))
-            .spawn(move || {
-                let _ = worker.run();
-            })
-            .expect("Failed to spawn KVM worker thread");
+        // Create the CH9329 worker at the configured baud rate. The chip is
+        // NOT reconfigured here — its baud rate must already match `kvm.baud_rate`.
+        //
+        // NOTE: `kvm.keyboard_release_delay_ms` is deliberately NOT consumed
+        // here. Its only consumer was the startup config sync (GetConfig /
+        // SetConfig), which was removed — the app must never write CH9329
+        // configuration automatically (config writes have bricked devices).
+        // The field remains in the YAML schema for compatibility only; do not
+        // reintroduce a config write to use it.
+        let (sender, error_rx, available) = factory(&serial_path, kvm.baud_rate, idx);
+        if !available {
+            error!(
+                "TargetKvmState: {} — worker unavailable; target degraded to see-only",
+                serial_path
+            );
+        }
 
         Self {
             serial_path,
             baud_rate: kvm.baud_rate,
             sender,
             error_rx,
-            enabled: true,
+            enabled: available,
             mouse_buttons: 0,
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
@@ -91,51 +143,6 @@ impl TargetKvmState {
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
         }
-    }
-
-    /// Sync device configuration: apply YAML settings to the CH9329 dongle.
-    ///
-    /// Uses a read-modify-write pattern: always fills config with safe factory
-    /// defaults (matching pych9329-hid output), then overrides only target fields
-    /// from app_config. This prevents bricking that occurred when building config
-    /// from all-zeros.
-    pub fn sync_device_config(&mut self, app_config: &KvmConfig) {
-        if !self.enabled {
-            return;
-        }
-
-        let target_baud = app_config.baud_rate;
-        let target_delay = app_config.keyboard_release_delay_ms;
-
-        // 1. Read current config for logging
-        let _ = self.sender.send(CH9329Message::new(Command::GetConfig));
-
-        // 2. Build SET_CONFIG with safe defaults from pych9329-hid factory dump:
-        //    VID=0x861A, PID=0x29E1, chip_mode=0x80, serial_mode=0x80
-        let mut config = input_forwarder::protocol::CH9329Config::new();
-        config.set_chip_mode(0x80);                  // HW composite mode
-        config.set_serial_mode(0x80);                // protocol mode
-        config.set_address(0x00);                    // Match factory default & ADDR_HOST
-        config.set_packet_interval_ms(3);            // packet interval=3ms
-        config.set_keyboard_submission_interval_ms(0); // kb_submit=0ms
-        config.set_auto_enter_flag(false);
-        config.set_keyboard_fast_submission(false);
-        config.set_vid(0x861A);                      // WCH (preserved from device)
-        config.set_pid(0x29E1);                      // CH9329 KVM PID
-
-        // Override with YAML settings
-        config.set_baud_rate(target_baud);
-        config.set_keyboard_release_delay_ms(target_delay);
-
-        let _ = self.sender.send(CH9329Message::new(Command::SetConfig(config.to_bytes().to_vec())));
-
-        info!(
-            "Target {} — SET_CONFIG: baud={} release_delay={}ms",
-            self.serial_path, target_baud, target_delay
-        );
-
-        // 3. RESET to apply changes
-        let _ = self.sender.send(CH9329Message::new(Command::Reset));
     }
 
     /// Try to get the sender for this target's CH9329 worker.
@@ -272,21 +279,30 @@ impl KvmManager {
     ///
     /// Spawns one worker thread per KVM-enabled device. Devices without KVM
     /// config or with KVM disabled are created in "see-only" mode (no connection).
+    ///
+    /// The app NEVER writes CH9329 device configuration automatically — no
+    /// GetConfig/SetConfig/Reset or any other config command is sent at
+    /// startup or any other time (config writes have bricked devices). The
+    /// dongle must already be configured out-of-band; `kvm.baud_rate` in the
+    /// YAML must match the baud rate the chip is already set to and is only
+    /// used to open the serial port.
     pub fn new(devices: &[ConfigDevice]) -> Self {
+        Self::new_with_factory(devices, &default_worker_factory)
+    }
+
+    /// Internal constructor allowing tests to inject a worker factory.
+    fn new_with_factory(devices: &[ConfigDevice], factory: WorkerFactory) -> Self {
         let mut targets = Vec::with_capacity(devices.len());
 
         for (idx, device) in devices.iter().enumerate() {
             let target = if let Some(ref kvm) = device.kvm {
                 if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
-                    let mut target = TargetKvmState::new_from_config(device, idx);
-                    // Sync CH9329 device config from app settings (fire-and-forget)
-                    target.sync_device_config(kvm);
+                    let target = TargetKvmState::new_from_config_with(device, idx, factory);
                     info!(
-                        "Target '{}' KVM: {} — baud={}, release_delay={}ms",
+                        "Target '{}' KVM: {} — baud={}",
                         device.name,
                         target.serial_path,
-                        kvm.baud_rate,
-                        kvm.keyboard_release_delay_ms
+                        kvm.baud_rate
                     );
                     target
                 } else {
@@ -581,5 +597,54 @@ mod tests {
         // The enabled device should have its worker spawned (blocking for port open)
         // In test env, serial port won't exist — so the worker will fail to connect.
         // We only verify that the manager was created without panicking.
+    }
+
+    /// Pins the bricking fix: `KvmManager::new` must not send ANY command to
+    /// the CH9329 at startup — in particular no GetConfig/SetConfig/Reset.
+    /// The worker's command channel is not observable through the public API
+    /// (the receiver lives inside `Worker`), so the test injects a factory
+    /// that captures the channel instead of spawning a real worker. The
+    /// captured baud rate also pins that the worker is created at the
+    /// configured `kvm.baud_rate`, not the 9600 default.
+    #[test]
+    fn test_kvm_manager_startup_sends_no_commands() {
+        use std::sync::Mutex;
+
+        let observed_rxs: Mutex<Vec<Receiver<CH9329Message>>> = Mutex::new(Vec::new());
+        let observed_bauds: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let factory = |_serial_path: &str, baud_rate: u32, _idx: usize| {
+            let (tx, rx) = crossbeam::channel::bounded::<CH9329Message>(32);
+            observed_rxs.lock().unwrap().push(rx);
+            observed_bauds.lock().unwrap().push(baud_rate);
+            let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
+            (tx, err_rx, true)
+        };
+
+        let mut device = make_test_device("kvm-target", true);
+        // Use a baud rate distinct from the Worker default (9600) and a path
+        // that does not exist — no real serial device is ever opened.
+        device.kvm.as_mut().unwrap().baud_rate = 115_200;
+        device.kvm.as_mut().unwrap().serial_port =
+            Some("/dev/ttyUSB-no-such-device".to_string());
+
+        let manager = KvmManager::new_with_factory(&[device], &factory);
+
+        assert_eq!(manager.target_count(), 1);
+        assert!(manager.active_sender().is_none()); // no feed active yet
+
+        // The worker must be created at the YAML-configured baud rate.
+        assert_eq!(*observed_bauds.lock().unwrap(), vec![115_200]);
+
+        // Startup must queue zero commands: the old code sent
+        // GetConfig + SetConfig + Reset here, which bricked devices.
+        for rx in observed_rxs.lock().unwrap().iter() {
+            let queued = rx.try_recv();
+            assert!(
+                queued.is_err(),
+                "KvmManager::new queued a command at startup ({:?}); \
+                 the app must never write CH9329 config automatically",
+                queued.ok()
+            );
+        }
     }
 }

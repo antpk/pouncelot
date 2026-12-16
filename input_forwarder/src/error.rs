@@ -21,6 +21,14 @@ pub enum KvmError {
     },
     /// Protocol state was invalid (unexpected data, malformed frame, etc.).
     ProtocolInvalid(String),
+    /// Payload is longer than the maximum a CH9329 frame can carry.
+    /// The frame would have to be sent truncated, which corrupts the command.
+    PayloadTooLong {
+        /// Actual payload length in bytes.
+        len: usize,
+        /// Maximum payload length a frame can carry (`protocol::MAX_DATA_LEN`).
+        max: usize,
+    },
 }
 
 impl std::error::Error for KvmError {}
@@ -51,6 +59,13 @@ impl fmt::Display for KvmError {
             }
             KvmError::ProtocolInvalid(msg) => {
                 write!(f, "Invalid protocol state: {}", msg)
+            }
+            KvmError::PayloadTooLong { len, max } => {
+                write!(
+                    f,
+                    "Payload too long: {} bytes exceeds frame data limit of {} bytes",
+                    len, max
+                )
             }
         }
     }

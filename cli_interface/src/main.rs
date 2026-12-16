@@ -121,14 +121,14 @@ devices:
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
   # When kvm.enabled is true, CH9329 serial port opens at startup and
   # triple-Ctrl gesture toggles input forwarding. Defaults:
-  #   baud_rate=115200, toggle_window=1.0s, default_mode="relative".
+  #   baud_rate=9600, toggle_window=1.0s, default_mode="relative".
   # Omit the `kvm` block entirely or set enabled=false for see-only mode.
   - name: "KVM Target"
     by_id: "/dev/v4l/by-id/usb-CH9329_KVM_Device_0-video-KVM"
     kvm:
       enabled: true
       serial_port: "/dev/ttyUSB0"
-      baud_rate: 115200
+      baud_rate: 9600
       toggle_window: 1.0
       default_mode: "relative"
   
@@ -183,8 +183,6 @@ pipeline:
 # Device Monitor Configuration
 monitor:
   poll_interval_ms: 2000
-  reconnect_wait_ms: 500
-  auto_rebind: true
 "#;
 
 /// Generate a sample config file on first run when none exists.
@@ -1220,66 +1218,33 @@ fn main() {
     }
     info!("Device monitor stopped");
 
-    // 3. Join the capture thread (should exit quickly after shutdown flag)
+    // 3. Join the capture thread. It can be stuck inside a blocking V4L2 call
+    //    (e.g. a card with no signal), so bound the wait: if it has not
+    //    finished after a further grace period, exit this process directly
+    //    rather than hang on join().
+    let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !capture_handle.is_finished() && std::time::Instant::now() < join_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !capture_handle.is_finished() {
+        warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
+        std::process::exit(0);
+    }
     if let Err(e) = capture_handle.join() {
         error!("Capture thread panicked: {:?}", e);
     }
     info!("Capture thread joined");
 
-    // 4. Device monitor is already stopped (monitor.stop() was called above).
-    info!("Device monitor stopped");
-
-    // 5. Kill any remaining project-x processes (including orphaned children).
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("pgrep")
-        .args(["-f", "project-x"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if pid != my_pid {
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
-                }
-            }
-        }
-    }
-
-    // 6. WindowManager::run() has already returned, which means:
-    //    - The GTK window has been destroyed (via WindowCommand::Shutdown or CloseRequested)
+    // 5. WindowManager::run() has already returned, which means:
+    //    - The window has been destroyed (via WindowCommand::Shutdown or CloseRequested)
     //    - The event loop has exited
-    //    - All GTK resources are freed
+    //    - All windowing resources are freed
+    //
+    // Shutdown relies solely on this process's own threads and handles
+    // (joined above, with a bounded wait on the capture thread). Never signal
+    // other PIDs: the old `pgrep -f project-x` cleanup matched unrelated
+    // processes (editors, cargo, other instances) and killed them.
 
-    // At-exit: kill any remaining project-x processes left behind.
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("pgrep")
-        .args(["-f", "project-x"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if pid != my_pid && pid != std::process::id() {
-                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
-                }
-            }
-        }
-    }
-
-    // At-exit: aggressively clean up any remaining project-x processes.
-    // This handles the case where kill/SIGTERM killed the process before
-    // we could finish the shutdown sequence, leaving orphaned threads behind.
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("pgrep")
-        .args(["-f", "project-x"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if pid != my_pid {
-                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
-                }
-            }
-        }
-    }
     info!("Shutdown complete (exit code 0)");
 }
 
@@ -1441,6 +1406,41 @@ mod tests {
             ConfigError::ParseError(_) => {}
             other => panic!("Expected ParseError for unknown field, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_sample_config_parses_and_validates() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        // The first-run config written by generate_sample_config() must parse
+        // with the real config parser and pass validation.
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        write!(file, "{}", SAMPLE_CONFIG).unwrap();
+        drop(file);
+
+        let config = device_manager::load_config(config_path.to_str().unwrap())
+            .expect("SAMPLE_CONFIG must parse");
+
+        // Pipeline bounds validate.
+        config.pipeline.validate().expect("pipeline config must validate");
+
+        // Audio defaults validate.
+        config.audio.validate().expect("audio config must validate");
+
+        // KVM example must use the CH9329 factory-default baud rate and validate.
+        assert!(!config.devices.is_empty());
+        for device in &config.devices {
+            if let Some(kvm) = &device.kvm {
+                assert_eq!(kvm.baud_rate, 9600);
+                kvm.validate().expect("kvm config must validate");
+            }
+        }
+
+        // Monitor block must only contain fields MonitorConfig accepts.
+        assert_eq!(config.monitor.poll_interval_ms, 2000);
     }
 
     #[test]

@@ -1443,17 +1443,40 @@ impl WindowAppHandler {
                     let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.get_kvm_state());
                     if let Some(kvm_state) = new_state {
                         self.wm.set_kvm_state(kvm_state);
+                        // Consume the toggle key event. The triple-Ctrl press that
+                        // activated or deactivated KVM must not also fall through
+                        // into KVM forwarding: it would log a spurious Unknown-key
+                        // warning and (on release) send an unnecessary ReleaseKeys.
+                        debug!("handle_keyboard_input: KVM toggled to {:?} — toggle key event consumed", kvm_state);
+                        return;
                     }
                 }
             }
         }
 
-        // Graceful exit via Escape key - primary quit method
-        // Gate local app quit handlers behind KVM-active check — when KVM is Active,
-        // keyboard input should reach the CH9329 target, not trigger app shutdown.
+        // Gate local app shortcuts behind KVM-active check — when KVM is Active,
+        // keyboard input should reach the CH9329 target, not trigger local actions.
         let kvm_is_active = self.wm.get_kvm_state() == KvmState::Active;
 
-        if !kvm_is_active {
+        // When egui wants keyboard input (e.g. a text field has focus), local
+        // shortcuts are suppressed — but ONLY while KVM is not Active. While KVM
+        // is Active, keys (press AND release) belong to the CH9329 target: an
+        // egui keyboard grab that swallowed a release mid-press would leave the
+        // key stuck down on the target. The triple-Ctrl gesture above is checked
+        // before this guard so the KVM toggle keeps working while egui has focus.
+        if egui_wants_keyboard && !kvm_is_active {
+            return;
+        }
+
+        let physical_key = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+
+        // Local shortcuts fire only on key PRESS — a RELEASE must never re-trigger
+        // an action (one tap of Q used to trigger the double-tap quit) — and never
+        // while KVM is Active, so those keys reach the target instead.
+        if local_shortcut_allowed(event.state, egui_wants_keyboard, kvm_is_active) {
             if let winit::keyboard::Key::Character(ch) = &event.logical_key {
                 // Double-tap 'Q' within 500ms → shutdown (backup quit method)
                 // Case-insensitive so Shift+Q also works.
@@ -1487,77 +1510,68 @@ impl WindowAppHandler {
                 }
                 return;
             }
-        }
 
-        // Note: Escape shutdown is now gated above inside the !kvm_is_active block.
+            if let Some(code) = physical_key {
+                // Get the current modifier state from the input manager
+                // (updated by ModifiersChanged events above)
+                let modifiers = self.wm.input_manager.modifiers();
 
-        let physical_key = match event.physical_key {
-            PhysicalKey::Code(code) => Some(code),
-            PhysicalKey::Unidentified(_) => None,
-        };
-
-        if let Some(code) = physical_key {
-            // Get the current modifier state from the input manager
-            // (updated by ModifiersChanged events above)
-            let modifiers = self.wm.input_manager.modifiers();
-
-            // Check for Ctrl+S shortcut → screenshot
-            if code == winit::keyboard::KeyCode::KeyS && modifiers.control_key() {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let dir = self.wm.config
-                    .screenshot_directory
-                    .as_deref()
-                    .map(|d| {
-                        if d.starts_with("~/") {
-                            std::env::home_dir()
-                                .map(|h| format!("{}{}", h.display(), &d[1..]))
-                                .unwrap_or_else(|| d.to_string())
-                        } else {
-                            d.to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| "/tmp".to_string());
-                let path = format!("{}/project-x-screenshot-{}.png", dir, ts);
-                info!("Screenshot triggered (Ctrl+S) → {}", path);
-                if let Some(proxy) = &self.wm.event_loop_proxy {
-                    let _ = proxy.send_event(WindowCommand::Screenshot(path));
-                }
-                return;
-            }
-            let text = match &event.logical_key {
-                Key::Character(ch) => Some(ch.as_str()),
-                _ => None,
-            };
-            if let Some(input_event) = self.wm.input_manager_mut().process_key(code, modifiers, text) {
-                if let Some(proxy) = &self.wm.event_loop_proxy {
-                    match input_event {
-                        InputEvent::FeedSwitch(index) => {
-                            // index is already a user-facing feed number (1-based)
-                            let _ = proxy.send_event(WindowCommand::SwitchFeed(index));
-                        }
-                        InputEvent::CycleNext => {
-                            // Cycle next device index, convert to 1-based feed number
-                            let next_dev = (self.wm.active_feed + 1) % self.wm.device_count;
-                            let next_feed = next_dev + 1; // Convert to 1-based
-                            let _ = proxy.send_event(WindowCommand::SwitchFeed(next_feed));
-                        }
-                        InputEvent::CyclePrev => {
-                            // Cycle prev device index, convert to 1-based feed number
-                            let prev_dev = if self.wm.active_feed == 0 {
-                                self.wm.device_count - 1
+                // Check for Ctrl+S shortcut → screenshot
+                if code == winit::keyboard::KeyCode::KeyS && modifiers.control_key() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let dir = self.wm.config
+                        .screenshot_directory
+                        .as_deref()
+                        .map(|d| {
+                            if d.starts_with("~/") {
+                                std::env::home_dir()
+                                    .map(|h| format!("{}{}", h.display(), &d[1..]))
+                                    .unwrap_or_else(|| d.to_string())
                             } else {
-                                self.wm.active_feed - 1
-                            };
-                            let prev_feed = prev_dev + 1; // Convert to 1-based
-                            let _ = proxy.send_event(WindowCommand::SwitchFeed(prev_feed));
+                                d.to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "/tmp".to_string());
+                    let path = format!("{}/project-x-screenshot-{}.png", dir, ts);
+                    info!("Screenshot triggered (Ctrl+S) → {}", path);
+                    if let Some(proxy) = &self.wm.event_loop_proxy {
+                        let _ = proxy.send_event(WindowCommand::Screenshot(path));
+                    }
+                    return;
+                }
+                let text = match &event.logical_key {
+                    Key::Character(ch) => Some(ch.as_str()),
+                    _ => None,
+                };
+                if let Some(input_event) = self.wm.input_manager_mut().process_key(code, modifiers, text) {
+                    if let Some(proxy) = &self.wm.event_loop_proxy {
+                        match input_event {
+                            InputEvent::FeedSwitch(index) => {
+                                // index is already a user-facing feed number (1-based)
+                                let _ = proxy.send_event(WindowCommand::SwitchFeed(index));
+                            }
+                            InputEvent::CycleNext => {
+                                // Cycle next device, convert to 1-based feed number.
+                                // No-op when no devices are configured.
+                                if let Some(feed) = cycle_feed_index(self.wm.active_feed, self.wm.device_count, true) {
+                                    let _ = proxy.send_event(WindowCommand::SwitchFeed(feed));
+                                }
+                            }
+                            InputEvent::CyclePrev => {
+                                // Cycle prev device, convert to 1-based feed number.
+                                // No-op when no devices are configured.
+                                if let Some(feed) = cycle_feed_index(self.wm.active_feed, self.wm.device_count, false) {
+                                    let _ = proxy.send_event(WindowCommand::SwitchFeed(feed));
+                                }
+                            }
+                            InputEvent::Screenshot(path) => {
+                                let _ = proxy.send_event(WindowCommand::Screenshot(path));
+                            }
+                            _ => {}
                         }
-                        InputEvent::Screenshot(path) => {
-                            let _ = proxy.send_event(WindowCommand::Screenshot(path));
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -1946,6 +1960,122 @@ impl WindowManager {
         }
 
         attrs
+    }
+}
+
+/// Decide whether a keyboard event should trigger a local app shortcut
+/// (q double-tap quit, Ctrl+C, Escape, Ctrl+S screenshot, digit feed select,
+/// Tab/Shift+Tab cycling).
+///
+/// Local shortcuts fire only when:
+/// - the event is a key PRESS — a RELEASE must never re-trigger an action,
+/// - egui does not want keyboard input (e.g. a text field has focus), and
+/// - KVM is not Active — while KVM is Active, keys belong to the CH9329 target.
+///
+/// The triple-Ctrl KVM toggle gesture is handled separately in the caller and
+/// is not subject to this gate.
+///
+/// This helper gates LOCAL shortcuts only — KVM forwarding is never gated by
+/// egui's keyboard grab. While KVM is Active, presses and releases are
+/// forwarded to the target regardless of `egui_wants_keyboard`; the caller
+/// must not return early on egui focus while KVM is Active, because a
+/// swallowed release would leave a key stuck down on the target.
+fn local_shortcut_allowed(
+    state: winit::event::ElementState,
+    egui_wants_keyboard: bool,
+    kvm_is_active: bool,
+) -> bool {
+    state == winit::event::ElementState::Pressed
+        && !egui_wants_keyboard
+        && !kvm_is_active
+}
+
+/// Compute the 1-based feed number after cycling devices (Tab / Shift+Tab).
+///
+/// Returns `None` when no capture devices are configured (`device_count == 0`)
+/// so callers no-op instead of dividing by zero or underflowing. An
+/// `active_feed` outside `0..device_count` (e.g. the device list shrank after
+/// a config reload) is treated as device 0, so the result is always a valid
+/// 1-based feed index.
+fn cycle_feed_index(active_feed: usize, device_count: usize, next: bool) -> Option<usize> {
+    if device_count == 0 {
+        return None;
+    }
+    let active_feed = if active_feed < device_count { active_feed } else { 0 };
+    let dev = if next {
+        (active_feed + 1) % device_count
+    } else if active_feed == 0 {
+        device_count - 1
+    } else {
+        active_feed - 1
+    };
+    Some(dev + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cycle_feed_index, local_shortcut_allowed};
+    use winit::event::ElementState;
+
+    #[test]
+    fn local_shortcut_fires_only_on_pressed() {
+        assert!(local_shortcut_allowed(ElementState::Pressed, false, false));
+        // A release must never trigger a local action.
+        assert!(!local_shortcut_allowed(ElementState::Released, false, false));
+    }
+
+    #[test]
+    fn local_shortcut_blocked_while_kvm_active() {
+        assert!(!local_shortcut_allowed(ElementState::Pressed, false, true));
+        assert!(!local_shortcut_allowed(ElementState::Released, false, true));
+    }
+
+    #[test]
+    fn local_shortcut_blocked_when_egui_wants_keyboard() {
+        assert!(!local_shortcut_allowed(ElementState::Pressed, true, false));
+        assert!(!local_shortcut_allowed(ElementState::Released, true, false));
+        // egui's grab still suppresses LOCAL shortcuts while KVM is Active —
+        // the keys belong to the target. (KVM forwarding itself is NOT gated
+        // by egui; see the conditional guard in handle_keyboard_input.)
+        assert!(!local_shortcut_allowed(ElementState::Pressed, true, true));
+        assert!(!local_shortcut_allowed(ElementState::Released, true, true));
+    }
+
+    #[test]
+    fn cycle_next_wraps_around() {
+        // 0-based device 0 → device 1 → feed 2
+        assert_eq!(cycle_feed_index(0, 3, true), Some(2));
+        // last device wraps to device 0 → feed 1
+        assert_eq!(cycle_feed_index(2, 3, true), Some(1));
+    }
+
+    #[test]
+    fn cycle_prev_wraps_around() {
+        // first device wraps to last device → feed 3
+        assert_eq!(cycle_feed_index(0, 3, false), Some(3));
+        assert_eq!(cycle_feed_index(2, 3, false), Some(2));
+    }
+
+    #[test]
+    fn cycle_with_no_devices_is_none() {
+        assert_eq!(cycle_feed_index(0, 0, true), None);
+        assert_eq!(cycle_feed_index(0, 0, false), None);
+    }
+
+    #[test]
+    fn cycle_single_device_stays_on_it() {
+        assert_eq!(cycle_feed_index(0, 1, true), Some(1));
+        assert_eq!(cycle_feed_index(0, 1, false), Some(1));
+    }
+
+    #[test]
+    fn cycle_out_of_range_active_feed_is_clamped() {
+        // active_feed >= device_count must not yield an out-of-range feed
+        // (e.g. Some(3) when only 2 devices exist) — treat it as device 0.
+        assert_eq!(cycle_feed_index(3, 2, true), Some(2));
+        assert_eq!(cycle_feed_index(3, 2, false), Some(2));
+        assert_eq!(cycle_feed_index(2, 2, true), Some(2));
+        assert_eq!(cycle_feed_index(99, 1, false), Some(1));
     }
 }
 

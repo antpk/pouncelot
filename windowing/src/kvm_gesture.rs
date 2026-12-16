@@ -221,10 +221,15 @@ fn keycode_to_input_key(code: &winit::keyboard::KeyCode) -> InputKey {
         KeyCode::F12 => InputKey::F12,
         KeyCode::PrintScreen => InputKey::PrintScreen,
         KeyCode::ScrollLock => InputKey::ScrollLock,
+        // CapsLock has an InputKey variant so the functional-key skip in
+        // forward_keyboard_input applies to it; without this arm it would
+        // fall through to Unknown and log a spurious warning.
+        KeyCode::CapsLock => InputKey::CapsLock,
         KeyCode::Comma => InputKey::Comma,
         KeyCode::Period => InputKey::Period,
         KeyCode::Slash => InputKey::Slash,
         KeyCode::Semicolon => InputKey::Semicolon,
+        KeyCode::Minus => InputKey::Minus,
         KeyCode::Equal => InputKey::Equals,
         KeyCode::BracketLeft => InputKey::LeftBracket,
         KeyCode::BracketRight => InputKey::RightBracket,
@@ -247,5 +252,23 @@ mod tests {
         let mut detector = CtrlGestureDetector::new(Duration::from_secs(1));
         assert!(detector.on_ctrl_press(KvmState::Passive).is_none());
         assert!(detector.on_ctrl_press(KvmState::Active).is_none());
+    }
+
+    #[test]
+    fn test_keycode_to_input_key_mappings() {
+        use winit::keyboard::KeyCode;
+        // Regression: KeyCode::Minus used to fall through to InputKey::Unknown,
+        // so '-' was never forwarded to the CH9329 target (HID 0x2D).
+        assert_eq!(keycode_to_input_key(&KeyCode::Minus), InputKey::Minus);
+        // Backquote maps to Grave (HID 0x35) — the US-layout backtick key.
+        assert_eq!(keycode_to_input_key(&KeyCode::Backquote), InputKey::Grave);
+        // CapsLock has an InputKey variant so the functional-key skip applies
+        // instead of an Unknown-key warning.
+        assert_eq!(keycode_to_input_key(&KeyCode::CapsLock), InputKey::CapsLock);
+        // Keys without a HID counterpart must not map to GUI — the Super/Meta
+        // keys (winit names them SuperLeft/SuperRight) are deliberately
+        // left unmapped.
+        assert_eq!(keycode_to_input_key(&KeyCode::SuperLeft), InputKey::Unknown);
+        assert_eq!(keycode_to_input_key(&KeyCode::SuperRight), InputKey::Unknown);
     }
 }

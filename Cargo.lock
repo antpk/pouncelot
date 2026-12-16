@@ -414,7 +414,6 @@ dependencies = [
  "dirs",
  "env_logger",
  "input_forwarder",
- "libc",
  "log",
  "project-x-config",
  "serde",

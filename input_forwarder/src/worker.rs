@@ -3,13 +3,14 @@
 //! The worker receives commands via a crossbeam-channel `Receiver` and
 //! translates them into CH9329 protocol frames sent over UART.
 
+use std::cell::Cell;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use serialport::SerialPort;
 
 use crate::commands::{CH9329Message, Command, CommandResult, MAX_KEYS_PER_REPORT};
@@ -26,6 +27,8 @@ pub enum WorkerError {
     AckTimeout,
     /// The CH9329 returned an error response for a command.
     AckError { cmd: u8 },
+    /// A serial operation was attempted while the port is not open.
+    PortNotOpen,
 }
 
 impl fmt::Display for WorkerError {
@@ -35,12 +38,57 @@ impl fmt::Display for WorkerError {
             WorkerError::WriteFailed(msg) => write!(f, "Write failed: {}", msg),
             WorkerError::AckTimeout => write!(f, "ACK timeout"),
             WorkerError::AckError { cmd } => write!(f, "ACK error for command 0x{:02X}", cmd),
+            WorkerError::PortNotOpen => write!(f, "Serial port is not open"),
         }
     }
 }
 
 /// Shared port handle — interior-mutability via RefCell to avoid borrow conflicts.
 type SharedPort = Arc<Mutex<Option<Box<dyn SerialPort>>>>;
+
+/// Lock the shared port handle, recovering from a poisoned mutex instead of
+/// panicking. A panic elsewhere in the process must not take the worker down
+/// (release builds use `panic = "abort"`, so a panic kills the app with no
+/// backtrace); the port handle itself is still valid after poisoning.
+fn lock_port(port: &SharedPort) -> std::sync::MutexGuard<'_, Option<Box<dyn SerialPort>>> {
+    port.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Discard bytes before the start of a CH9329 frame (header `0x57 0xAB`).
+///
+/// Junk bytes that precede a frame header are dropped. A trailing lone `0x57`
+/// is kept — it may be the first byte of a header split across two reads. If
+/// no header is present at all, everything except that possible trailing
+/// `0x57` is dropped.
+fn resync_to_frame_header(buf: &mut Vec<u8>) {
+    if buf.len() >= 2 {
+        if let Some(pos) = buf
+            .windows(2)
+            .position(|w| w[0] == protocol::HEAD_HIGH && w[1] == protocol::HEAD_LOW)
+        {
+            buf.drain(..pos);
+            return;
+        }
+    }
+    // No complete header in the buffer: keep at most a trailing 0x57.
+    let keep = if buf.last() == Some(&protocol::HEAD_HIGH) { 1 } else { 0 };
+    buf.drain(..buf.len() - keep);
+}
+
+/// Whether `buf` starts at a frame header and already holds the complete
+/// frame (header + `data_len` payload bytes + checksum) that the header
+/// describes.
+fn frame_is_complete(buf: &[u8]) -> bool {
+    if buf.len() < protocol::FRAME_HEADER_SIZE {
+        return false;
+    }
+    if buf[0] != protocol::HEAD_HIGH || buf[1] != protocol::HEAD_LOW {
+        return false;
+    }
+    let expected =
+        protocol::FRAME_HEADER_SIZE + buf[protocol::IDX_LEN] as usize + protocol::CHECKSUM_SIZE;
+    buf.len() >= expected
+}
 
 /// How long to wait between auto-reconnect attempts (seconds).
 const RECONNECT_INTERVAL_SECS: u64 = 5;
@@ -53,6 +101,10 @@ const RECONNECT_INTERVAL_SECS: u64 = 5;
 pub struct Worker {
     /// Path to the serial port device (e.g., "/dev/ttyUSB0").
     serial_path: String,
+    /// Baud rate used for every serial port open (initial connect, reconnect,
+    /// and device switch). Defaults to [`protocol::BAUD_RATE`] (9600); use
+    /// [`Worker::new_with_baud`] to override.
+    baud_rate: u32,
     /// Channel for receiving commands from the control plane.
     rx: Receiver<CH9329Message>,
     /// Sender for the error channel.
@@ -64,30 +116,68 @@ pub struct Worker {
     /// Whether input forwarding is currently enabled (from ToggleForward command).
     /// Used to restore state after reconnection.
     forwarding_enabled: bool,
+    /// Button mask of the last mouse report successfully written to the
+    /// device. Used to suppress no-op mouse packets without dropping
+    /// button-release packets (which have zero motion but a changed mask).
+    last_sent_buttons: Cell<u8>,
 }
 
 impl fmt::Debug for Worker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Worker")
             .field("serial_path", &self.serial_path)
-            .field("port_connected", &self.port.lock().expect("Mutex guard should not be poisoned").is_some())
+            .field("port_connected", &lock_port(&self.port).is_some())
             .finish()
     }
 }
 
 impl Worker {
     /// Create a new worker and return it along with channel senders.
+    ///
+    /// Uses the default baud rate ([`protocol::BAUD_RATE`], 9600). Use
+    /// [`Worker::new_with_baud`] to open the port at a different rate.
     pub fn new(serial_path: &str) -> (Self, Sender<CH9329Message>, Receiver<WorkerError>) {
+        Self::new_with_baud(serial_path, protocol::BAUD_RATE)
+    }
+
+    /// Create a new worker that opens its serial port(s) at `baud_rate`.
+    ///
+    /// The baud rate applies to the initial connect, every auto-reconnect,
+    /// and device switching (`Command::Connect`) — the port is never silently
+    /// re-opened at a different rate. It does not reconfigure the CH9329
+    /// device itself; the device must already be configured for this baud.
+    /// Unsupported rates fall back to [`protocol::BAUD_RATE`] (9600).
+    pub fn new_with_baud(
+        serial_path: &str,
+        baud_rate: u32,
+    ) -> (Self, Sender<CH9329Message>, Receiver<WorkerError>) {
+        // The CH9329 UART only supports the rates in VALID_BAUDRATES. Reject
+        // anything else with a logged fallback to the protocol default —
+        // never panic, and never open the port at a rate the device can't
+        // decode (every frame would be garbled).
+        let baud_rate = if protocol::VALID_BAUDRATES.contains(&baud_rate) {
+            baud_rate
+        } else {
+            error!(
+                "Unsupported baud rate {} for CH9329 (valid: {:?}) — falling back to {}",
+                baud_rate,
+                protocol::VALID_BAUDRATES,
+                protocol::BAUD_RATE
+            );
+            protocol::BAUD_RATE
+        };
         let (tx, rx) = crossbeam_channel::bounded(32);
         let (error_tx, error_rx) = crossbeam_channel::unbounded();
         (
             Self {
                 serial_path: serial_path.to_string(),
+                baud_rate,
                 rx,
                 forwarding_enabled: false,
                 error_tx,
                 config_tx: None,
                 port: Arc::new(Mutex::new(None)),
+                last_sent_buttons: Cell::new(0),
             },
             tx,
             error_rx,
@@ -120,14 +210,18 @@ impl Worker {
 
         // Retry loop: try to open port, sleep 5s on failure, exit on channel close
         loop {
-            let result = serialport::new(&self.serial_path, protocol::BAUD_RATE)
+            let result = serialport::new(&self.serial_path, self.baud_rate)
                 .timeout(Duration::from_millis(100))
                 .open();
 
             match result {
                 Ok(port) => {
                     info!("Serial port opened: {}", self.serial_path);
-                    *self.port.lock().expect("Mutex guard should not be poisoned") = Some(port);
+                    *lock_port(&self.port) = Some(port);
+                    // Fresh connection: the device has no memory of what we
+                    // last sent, so no report may be suppressed until a new
+                    // ACK confirms its button state.
+                    self.last_sent_buttons.set(0);
 
                     // If we connected after a previous failure (retry), restore forwarding state.
                     if self.forwarding_enabled {
@@ -151,7 +245,7 @@ impl Worker {
 
     /// Reopen the serial port. Returns the new port handle on success.
     fn reconnect_port(&self) -> Result<Box<dyn SerialPort>, String> {
-        serialport::new(&self.serial_path, protocol::BAUD_RATE)
+        serialport::new(&self.serial_path, self.baud_rate)
             .timeout(Duration::from_millis(100))
             .open()
             .map_err(|e| e.to_string())
@@ -181,7 +275,12 @@ impl Worker {
                         match self.reconnect_port() {
                             Ok(new_port) => {
                                 info!("Reconnected successfully to {}", self.serial_path);
-                                *self.port.lock().expect("Mutex guard should not be poisoned") = Some(new_port);
+                                *lock_port(&self.port) = Some(new_port);
+                                // The device was replugged or rebooted — it has
+                                // no memory of what we last sent, so no report
+                                // may be suppressed until a new ACK confirms
+                                // its button state.
+                                self.last_sent_buttons.set(0);
                                 // Restore forwarding state if it was active.
                                 if self.forwarding_enabled {
                                     debug!("Restoring forwarding state after reconnect");
@@ -204,7 +303,7 @@ impl Worker {
         }
 
         // Close port on shutdown
-        if let Some(ref mut p) = *self.port.lock().expect("Mutex guard should not be poisoned") {
+        if let Some(ref mut p) = *lock_port(&self.port) {
             if let Err(e) = p.flush() {
                 warn!("Error flushing serial port on shutdown: {}", e);
             }
@@ -242,25 +341,27 @@ impl Worker {
             }
             Command::GetConfig => self.cmd_get_config(),
             Command::SetConfig(payload) => self.cmd_set_config(&payload),
-            Command::SetDefaultConfig => self.cmd_set_default_config(),
             Command::Reset => self.cmd_reset(),
         }
     }
 
     /// Handle a Connect command: open a new serial port connection.
-    fn cmd_connect(&self, path: &str) -> CommandResult {
+    fn cmd_connect(&mut self, path: &str) -> CommandResult {
         info!("Connecting to {}", path);
-        if *path == self.serial_path {
+        // Already on this path and the port is open — nothing to do. A
+        // matching path with a closed port (e.g. after Disconnect) must
+        // reopen rather than silently no-op.
+        if *path == self.serial_path && self.is_connected() {
             debug!("Already connected to {}", path);
             return CommandResult::Ok;
         }
 
         // Flush any pending data on the current port before reconnecting
-        if let Some(ref mut p) = *self.port.lock().expect("Mutex guard should not be poisoned") {
+        if let Some(ref mut p) = *lock_port(&self.port) {
             let _ = p.flush();
         }
 
-        let mut new_port = match serialport::new(path, protocol::BAUD_RATE)
+        let mut new_port = match serialport::new(path, self.baud_rate)
             .timeout(Duration::from_millis(100))
             .open()
         {
@@ -272,7 +373,13 @@ impl Worker {
             }
         };
         let _ = new_port.flush();
-        *self.port.lock().expect("Mutex guard should not be poisoned") = Some(new_port);
+        *lock_port(&self.port) = Some(new_port);
+        // Remember the path that is actually open so later Connects and
+        // auto-reconnects target it (device switching).
+        self.serial_path = path.to_string();
+        // Fresh connection: the device has no memory of what we last sent,
+        // so no report may be suppressed until a new ACK confirms its state.
+        self.last_sent_buttons.set(0);
         CommandResult::Ok
     }
 
@@ -281,17 +388,25 @@ impl Worker {
         info!("Received Disconnect command");
         // Release any stuck keys before disconnecting
         let _ = self.send_release_keys_frame();
-        *self.port.lock().expect("Mutex guard should not be poisoned") = None;
+        *lock_port(&self.port) = None;
+        // Connection is gone — the device may have been unplugged or reset,
+        // so its button state is unknown. Nothing may be suppressed until
+        // the next connect.
+        self.last_sent_buttons.set(0);
         CommandResult::Ok
     }
 
     /// Write a frame and flush the serial port to ensure data reaches the CH9329
-    /// before waiting for ACK. Returns Err if the write itself fails.
-    fn write_frame(&self, bytes: &[u8]) -> Result<(), &'static str> {
-        let mut port_guard = self.port.lock().expect("Mutex guard should not be poisoned");
-        let port = port_guard.as_mut().expect("Serial port must be open");
+    /// before waiting for ACK. Returns `Err(WorkerError::PortNotOpen)` if the
+    /// port is closed, or `Err(WorkerError::WriteFailed)` if the write fails.
+    fn write_frame(&self, bytes: &[u8]) -> Result<(), WorkerError> {
+        let mut port_guard = lock_port(&self.port);
+        let port = match port_guard.as_mut() {
+            Some(port) => port,
+            None => return Err(WorkerError::PortNotOpen),
+        };
         if port.write_all(bytes).is_err() {
-            return Err("Failed to send CH9329 frame");
+            return Err(WorkerError::WriteFailed("Failed to send CH9329 frame".to_string()));
         }
         // Flush output buffer — ensures data actually reaches the CH9329
         // before we start waiting for its ACK response.
@@ -364,6 +479,9 @@ impl Worker {
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send release-all command".to_string());
         }
+        // The device now holds no buttons or keys — nothing may be
+        // suppressed against stale state.
+        self.last_sent_buttons.set(0);
         // Best-effort ACK for release operations
         std::thread::sleep(std::time::Duration::from_millis(5));
         self.await_ack().unwrap_or_else(|e| {
@@ -393,11 +511,11 @@ impl Worker {
 
     /// Send a mouse report frame: build, write, and await ACK.
     fn send_mouse_frame(&self, report: &MouseReport) -> CommandResult {
-        // Only send if there's actual movement or button change.
-        // Protocol requirement: no-op reports (all zero deltas + buttons==0)
-        // are silently dropped to avoid unnecessary CH9329 traffic.
-        let is_noop = report.dx == 0 && report.dy == 0 && report.wheel == 0 && report.buttons == 0;
-        if is_noop {
+        // Suppress a report only when nothing moved AND the button mask is
+        // unchanged from the last one we sent. A zero-motion report with a
+        // *changed* mask is meaningful — e.g. buttons==0 after a press is a
+        // button-release packet and must reach the device.
+        if Self::is_suppressed_mouse_report(report, self.last_sent_buttons.get()) {
             return CommandResult::Ok;
         }
 
@@ -410,10 +528,27 @@ impl Worker {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
         match self.await_ack() {
-            Ok(()) => info!("Worker[{}] mouse frame ACK OK", self.serial_path),
+            Ok(()) => {
+                // Remember the button state only after the device ACKed the
+                // frame, so a following identical no-op report can be
+                // suppressed while a release (mask changed) is not. Without
+                // the ACK the mask stays stale, and the report is sent again
+                // rather than lost.
+                self.last_sent_buttons.set(report.buttons);
+                info!("Worker[{}] mouse frame ACK OK", self.serial_path)
+            }
             Err(e) => debug!("Worker[{}] mouse sent (ACK timeout: {})", self.serial_path, e),
         }
         CommandResult::Ok
+    }
+
+    /// Whether a mouse report can be suppressed as a no-op.
+    ///
+    /// True only when there is no movement, no wheel, and the button mask is
+    /// identical to `last_buttons` (the mask of the last report actually
+    /// sent). A zero-motion report with a changed mask is not suppressed.
+    fn is_suppressed_mouse_report(report: &MouseReport, last_buttons: u8) -> bool {
+        report.dx == 0 && report.dy == 0 && report.wheel == 0 && report.buttons == last_buttons
     }
 
     /// Wait for an ACK response from the CH9329 after writing a frame.
@@ -424,11 +559,16 @@ impl Worker {
         let ack_timeout = Duration::from_millis(100);
         let start = std::time::Instant::now();
 
-        // Accumulate bytes until we have a full ACK header (minimum 5 bytes)
+        // Accumulate bytes until a complete ACK frame arrives (resyncing on
+        // the 0x57 0xAB header so junk bytes preceding it are discarded),
+        // or the timeout expires.
         let mut buf: Vec<u8> = Vec::with_capacity(protocol::MAX_FRAME_LEN);
         while start.elapsed() < ack_timeout {
-            let mut guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port: &mut Box<dyn SerialPort> = guard.as_mut().expect("Serial port must be open");
+            let mut guard = lock_port(&self.port);
+            let port: &mut Box<dyn SerialPort> = match guard.as_mut() {
+                Some(port) => port,
+                None => return Err(WorkerError::PortNotOpen),
+            };
             let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
             if available > 0 {
                 let chunk_size = available.min(64);
@@ -451,13 +591,19 @@ impl Worker {
                        self.serial_path, start.elapsed().as_millis());
             }
 
-            if buf.len() >= protocol::FRAME_HEADER_SIZE {
+            // Discard junk bytes before the frame header, then stop once the
+            // complete frame (header + payload + checksum) has arrived.
+            resync_to_frame_header(&mut buf);
+            if frame_is_complete(&buf) {
                 break;
             }
 
             std::thread::sleep(Duration::from_millis(2));
         }
 
+        // Resync once more before parsing: on timeout the buffer may still
+        // hold junk that arrived after the last loop iteration.
+        resync_to_frame_header(&mut buf);
         let ack_result = protocol::parse_ack(&buf);
         if buf.is_empty() {
             let elapsed = ack_timeout.as_millis();
@@ -500,82 +646,7 @@ impl Worker {
 
     /// Check whether the worker has an open connection.
     pub fn is_connected(&self) -> bool {
-        self.port.lock().expect("Mutex guard should not be poisoned").is_some()
-    }
-
-    /// Convenience: read current config, set baud rate, apply, and reset.
-    ///
-    /// This is a blocking operation that requires the serial port to be open.
-    /// The sequence is:
-    /// 1. GET_PARA_CFG — read current device configuration
-    /// 2. Modify `baud_rate` in the config payload
-    /// 3. SET_PARA_CFG — apply the new configuration (fire-and-forget)
-    /// 4. RESET — reboot the chip so changes take effect
-    ///
-    /// The caller must reopen the serial port at the new baud rate after this
-    /// returns and restart the worker thread.
-    pub fn set_baud_rate(&self, new_baud: u32) -> CommandResult {
-        // Validate baud rate against CH9329 spec
-        if !protocol::VALID_BAUDRATES.contains(&new_baud) {
-            return CommandResult::WriteError(
-                format!("baud_rate must be one of {:?}, got {}", protocol::VALID_BAUDRATES, new_baud)
-            );
-        }
-
-        // 1. GET_PARA_CFG
-        let get_frame = protocol::build_get_config_frame();
-        let get_bytes = get_frame.to_bytes();
-        if self.write_frame(&get_bytes).is_err() {
-            return CommandResult::WriteError("Failed to send GET_CONFIG".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-
-        // Read 50-byte config response
-        let buf = self.read_response(53, Duration::from_millis(490));
-        let raw_config: [u8; protocol::CONFIG_SIZE] = match &buf {
-            Some(response) => {
-                let mut data = [0u8; protocol::CONFIG_SIZE];
-                data.copy_from_slice(&response[protocol::IDX_DATA..protocol::IDX_DATA + protocol::CONFIG_SIZE]);
-                data
-            }
-            None => {
-                warn!("Worker[{}] set_baud_rate: GET_CONFIG returned no data, cannot proceed", self.serial_path);
-                return CommandResult::WriteError("GET_CONFIG returned empty response".to_string());
-            }
-        };
-
-        // 2. Modify baud rate in config payload
-        let mut payload = raw_config;
-        payload[3..7].copy_from_slice(&new_baud.to_be_bytes());
-
-        info!("Worker[{}] SET_CONFIG: baud={} (was {})",
-              self.serial_path, new_baud, u32::from_be_bytes([raw_config[3], raw_config[4], raw_config[5], raw_config[6]]));
-
-        // 3. SET_PARA_CFG
-        let set_frame = protocol::build_set_config_frame(&CH9329Config::from_bytes(&payload));
-        let set_bytes = set_frame.to_bytes();
-        if self.write_frame(&set_bytes).is_err() {
-            return CommandResult::WriteError("Failed to send SET_CONFIG".to_string());
-        }
-
-        std::thread::sleep(Duration::from_millis(10));
-        let ack_buf = self.read_response(6, Duration::from_millis(190));
-        if protocol::parse_set_config_response(&ack_buf.unwrap_or_default()) {
-            info!("Worker[{}] SET_CONFIG: OK", self.serial_path);
-        } else {
-            debug!("Worker[{}] SET_CONFIG: no ACK (fire-and-forget)", self.serial_path);
-        }
-
-        // 4. RESET — chip will reboot with new baud rate
-        info!("Worker[{}] issuing RESET — port will need reopening at {} bps",
-              self.serial_path, new_baud);
-        let reset_frame = protocol::build_reset_frame();
-        let reset_bytes = reset_frame.to_bytes();
-        let _ = self.write_frame(&reset_bytes);
-
-        // Chip needs ~200ms to re-enumerate
-        std::thread::sleep(Duration::from_millis(50));
-        CommandResult::Ok
+        lock_port(&self.port).is_some()
     }
 
     // ====================================================================
@@ -590,9 +661,15 @@ impl Worker {
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send GET_CONFIG".to_string());
         }
-        // Wait for 50-byte config response (up to 500ms)
+        // Wait for the 50-byte config response frame (up to 500ms)
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let buf = self.read_response(53, Duration::from_millis(490));
+        let buf = match self.read_response(Duration::from_millis(490)) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("Worker[{}] GET_CONFIG: port not open ({})", self.serial_path, e);
+                return CommandResult::WriteError(format!("Port not open: {}", e));
+            }
+        };
         match &buf {
             Some(response) => {
                 if let Some(config) = protocol::parse_config_response(response) {
@@ -622,14 +699,26 @@ impl Worker {
             return CommandResult::WriteError(format!("Config validation failed: {}", e));
         }
         info!("Worker[{}] SET_CONFIG: {}", self.serial_path, config.describe());
-        let frame = protocol::build_set_config_frame(&config);
+        let frame = match protocol::build_set_config_frame(&config) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("Worker[{}] SET_CONFIG refused: {}", self.serial_path, e);
+                return CommandResult::WriteError(format!("Cannot send SET_PARA_CFG: {}", e));
+            }
+        };
         let bytes = frame.to_bytes();
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send SET_CONFIG".to_string());
         }
-        // Wait for 1-byte ACK response (up to 200ms)
+        // Wait for the ACK response frame (up to 200ms)
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let buf = self.read_response(6, Duration::from_millis(190));
+        let buf = match self.read_response(Duration::from_millis(190)) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("Worker[{}] SET_CONFIG: port not open ({})", self.serial_path, e);
+                return CommandResult::WriteError(format!("Port not open: {}", e));
+            }
+        };
         match &buf {
             Some(response) if protocol::parse_set_config_response(response) => {
                 info!("Worker[{}] SET_CONFIG: OK", self.serial_path);
@@ -644,24 +733,6 @@ impl Worker {
         CommandResult::Ok
     }
 
-    /// SET_DEFAULT_CFG: restore factory defaults.
-    fn cmd_set_default_config(&self) -> CommandResult {
-        info!("Worker[{}] CMD_SET_DEFAULT_CFG", self.serial_path);
-        let frame = protocol::build_set_default_config_frame();
-        let bytes = frame.to_bytes();
-        if self.write_frame(&bytes).is_err() {
-            return CommandResult::WriteError("Failed to send SET_DEFAULT".to_string());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let buf = self.read_response(6, Duration::from_millis(190));
-        if protocol::parse_simple_response(&buf.unwrap_or_default()) {
-            info!("Worker[{}] SET_DEFAULT: OK", self.serial_path);
-        } else {
-            warn!("Worker[{}] SET_DEFAULT: no ACK (fire-and-forget)", self.serial_path);
-        }
-        CommandResult::Ok
-    }
-
     /// RESET: software reset the CH9329 chip.
     fn cmd_reset(&self) -> CommandResult {
         info!("Worker[{}] CMD_RESET", self.serial_path);
@@ -670,8 +741,17 @@ impl Worker {
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send RESET".to_string());
         }
+        // The chip reboots and forgets everything — nothing may be
+        // suppressed until it comes back.
+        self.last_sent_buttons.set(0);
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let buf = self.read_response(6, Duration::from_millis(190));
+        let buf = match self.read_response(Duration::from_millis(190)) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("Worker[{}] RESET: port not open ({})", self.serial_path, e);
+                return CommandResult::WriteError(format!("Port not open: {}", e));
+            }
+        };
         if protocol::parse_simple_response(&buf.unwrap_or_default()) {
             info!("Worker[{}] RESET: OK", self.serial_path);
         } else {
@@ -680,54 +760,52 @@ impl Worker {
         CommandResult::Ok
     }
 
-    /// Read a response frame with the expected minimum length.
-    fn read_response(&self, min_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
+    /// Read one complete response frame, resyncing on the `0x57 0xAB` header.
+    ///
+    /// Junk bytes before the header are discarded; the read stops as soon as
+    /// a complete frame (header + `data_len` payload bytes + checksum) has
+    /// arrived. Returns `Err(WorkerError::PortNotOpen)` if the port is
+    /// closed; `Ok(None)` on timeout or read error with no data collected.
+    fn read_response(&self, timeout: Duration) -> Result<Option<Vec<u8>>, WorkerError> {
         let start = std::time::Instant::now();
         let mut buf = Vec::new();
         while start.elapsed() < timeout {
-            let mut guard = self.port.lock().expect("Mutex guard should not be poisoned");
-            let port = guard.as_mut().expect("Serial port must be open");
-            let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
-            if available > 0 {
-                let chunk_size = available.min(64);
-                let mut tmp = vec![0u8; chunk_size];
-                match port.read(&mut tmp) {
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.len() >= min_bytes {
-                            break;
+            {
+                let mut guard = lock_port(&self.port);
+                let port = match guard.as_mut() {
+                    Some(port) => port,
+                    None => return Err(WorkerError::PortNotOpen),
+                };
+                let available: usize = port.bytes_to_read().unwrap_or(0).min(u32::MAX as u32) as usize;
+                if available > 0 {
+                    let chunk_size = available.min(64);
+                    let mut tmp = vec![0u8; chunk_size];
+                    match port.read(&mut tmp) {
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
                         }
-                    }
-                    Err(e) => {
-                        debug!("Worker[{}] read_response: {}", self.serial_path, e);
-                        return None;
+                        Err(e) => {
+                            debug!("Worker[{}] read_response: {}", self.serial_path, e);
+                            return Ok(None);
+                        }
                     }
                 }
             }
-            // Check for frame head to find the start of response
-            if buf.len() >= 2 {
-                let mut found = false;
-                for i in 0..buf.len().saturating_sub(1) {
-                    if buf[i] == protocol::HEAD_HIGH && buf[i+1] == protocol::HEAD_LOW {
-                        // Found a valid frame header
-                        if i > 0 {
-                            buf.drain(..i);
-                        }
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    // Drop all bytes that aren't part of a valid header
-                    buf.clear();
-                }
+            // Discard junk bytes before the frame header, then stop once the
+            // complete frame has arrived.
+            resync_to_frame_header(&mut buf);
+            if frame_is_complete(&buf) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        // Resync once more: on timeout the buffer may still hold junk that
+        // arrived after the last loop iteration.
+        resync_to_frame_header(&mut buf);
         if buf.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(buf)
+            Ok(Some(buf))
         }
     }
 }
@@ -770,6 +848,93 @@ mod tests {
         assert!(format!("{}", e).contains("port busy"));
         let e = WorkerError::AckTimeout;
         assert_eq!(format!("{}", e), "ACK timeout");
+        let e = WorkerError::PortNotOpen;
+        assert_eq!(format!("{}", e), "Serial port is not open");
+    }
+
+    #[test]
+    fn test_new_with_baud_sets_baud_rate() {
+        let (worker, _tx, _rx) = Worker::new_with_baud("/dev/ttyUSB0", 115_200);
+        assert_eq!(worker.baud_rate, 115_200);
+        // Default path stays at the protocol default.
+        let (worker, _tx, _rx) = Worker::new("/dev/ttyUSB0");
+        assert_eq!(worker.baud_rate, protocol::BAUD_RATE);
+        drop(_tx);
+    }
+
+    #[test]
+    fn test_write_frame_returns_port_not_open_when_closed() {
+        // No serial port is open on a fresh Worker: write_frame must return a
+        // structured PortNotOpen error, never panic.
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        let result = worker.write_frame(&[0x57, 0xAB]);
+        assert!(matches!(result, Err(WorkerError::PortNotOpen)), "got {:?}", result);
+        drop(tx);
+    }
+
+    #[test]
+    fn test_read_response_returns_port_not_open_when_closed() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        let result = worker.read_response(Duration::from_millis(10));
+        assert!(matches!(result, Err(WorkerError::PortNotOpen)), "got {:?}", result);
+        drop(tx);
+    }
+
+    #[test]
+    fn test_suppressed_mouse_report_logic() {
+        use crate::protocol::build_mouse_report;
+
+        // Zero motion, no buttons, nothing sent yet -> suppressed no-op.
+        let noop = build_mouse_report(0, 0, 0, 0);
+        assert!(Worker::is_suppressed_mouse_report(&noop, 0));
+
+        // Zero motion but a button pressed vs last-sent 0 -> NOT suppressed
+        // (a press must reach the device).
+        let press = build_mouse_report(0x01, 0, 0, 0);
+        assert!(!Worker::is_suppressed_mouse_report(&press, 0));
+
+        // Zero motion, buttons released (last sent had left button) -> NOT
+        // suppressed: this is the button-release packet the old code dropped.
+        let release = build_mouse_report(0x00, 0, 0, 0);
+        assert!(!Worker::is_suppressed_mouse_report(&release, 0x01));
+
+        // Zero motion, same buttons as last sent -> suppressed.
+        assert!(Worker::is_suppressed_mouse_report(&release, 0x00));
+
+        // Any movement or wheel is never suppressed.
+        let moved = build_mouse_report(0, 0, 1, 0);
+        assert!(!Worker::is_suppressed_mouse_report(&moved, 0));
+        let scrolled = build_mouse_report(0, 0, 0, -2);
+        assert!(!Worker::is_suppressed_mouse_report(&scrolled, 0));
+    }
+
+    #[test]
+    fn test_send_mouse_frame_release_not_dropped_when_port_closed() {
+        // With no port open: a suppressed no-op returns Ok without touching
+        // the port, while a release (mask changed) is not suppressed and
+        // attempts a write — which fails with PortNotOpen surfaced as a
+        // WriteError. The last-sent mask only changes on a successful write.
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        use crate::protocol::build_mouse_report;
+
+        let release = build_mouse_report(0x00, 0, 0, 0);
+        // last_sent_buttons starts at 0, so a zero-motion zero-button report
+        // is suppressed (Ok, no write attempted).
+        let result = worker.send_mouse_frame(&release);
+        assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
+
+        // Simulate a prior press: mask 0x01 was last sent. Now a zero-motion
+        // zero-button report is a release and must NOT be suppressed.
+        worker.last_sent_buttons.set(0x01);
+        let result = worker.send_mouse_frame(&release);
+        assert!(
+            matches!(result, CommandResult::WriteError(_)),
+            "release must not be suppressed, got {:?}",
+            result
+        );
+        // Failed write must not update the mask.
+        assert_eq!(worker.last_sent_buttons.get(), 0x01);
+        drop(tx);
     }
 
     #[test]
@@ -811,5 +976,302 @@ mod tests {
             protocol::ADDR_DEVICE, cmd, 0,
         ];
         assert!(matches!(protocol::parse_ack(&response), Some(AckResult::Error { .. })));
+    }
+
+    // ====================================================================
+    // Test fixtures: in-memory serial port stub (never touches hardware)
+    // ====================================================================
+
+    use serialport::{ClearBuffer, DataBits, Error, ErrorKind, FlowControl, Parity, StopBits};
+    use std::io::{Read, Write};
+
+    /// Build a well-formed 7-byte ACK frame for `cmd` (LEN=1, zero payload).
+    fn ack_frame(cmd: u8) -> Vec<u8> {
+        protocol::Frame::new(protocol::ADDR_DEVICE, cmd | 0x80, &[0u8; 1]).to_bytes()
+    }
+
+    /// In-memory [`SerialPort`] stub: reads come from a pre-loaded queue,
+    /// writes are recorded. Used to exercise the frame read/ACK paths
+    /// without opening real serial hardware.
+    struct MockPort {
+        read_queue: std::collections::VecDeque<u8>,
+        written: Vec<u8>,
+    }
+
+    impl MockPort {
+        fn new(read_bytes: &[u8]) -> Self {
+            Self {
+                read_queue: read_bytes.iter().copied().collect(),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl std::io::Read for MockPort {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut n = 0;
+            for slot in buf.iter_mut() {
+                match self.read_queue.pop_front() {
+                    Some(b) => {
+                        *slot = b;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    impl std::io::Write for MockPort {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SerialPort for MockPort {
+        fn name(&self) -> Option<String> {
+            Some("mock".to_string())
+        }
+        fn baud_rate(&self) -> Result<u32, Error> {
+            Ok(protocol::BAUD_RATE)
+        }
+        fn data_bits(&self) -> Result<DataBits, Error> {
+            Ok(DataBits::Eight)
+        }
+        fn flow_control(&self) -> Result<FlowControl, Error> {
+            Ok(FlowControl::None)
+        }
+        fn parity(&self) -> Result<Parity, Error> {
+            Ok(Parity::None)
+        }
+        fn stop_bits(&self) -> Result<StopBits, Error> {
+            Ok(StopBits::One)
+        }
+        fn timeout(&self) -> Duration {
+            Duration::from_millis(0)
+        }
+        fn set_baud_rate(&mut self, _baud_rate: u32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_data_bits(&mut self, _data_bits: DataBits) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_flow_control(&mut self, _flow_control: FlowControl) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_parity(&mut self, _parity: Parity) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_stop_bits(&mut self, _stop_bits: StopBits) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_timeout(&mut self, _timeout: Duration) -> Result<(), Error> {
+            Ok(())
+        }
+        fn write_request_to_send(&mut self, _level: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn write_data_terminal_ready(&mut self, _level: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn read_clear_to_send(&mut self) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn read_data_set_ready(&mut self) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn read_ring_indicator(&mut self) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn read_carrier_detect(&mut self) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn bytes_to_read(&self) -> Result<u32, Error> {
+            Ok(self.read_queue.len() as u32)
+        }
+        fn bytes_to_write(&self) -> Result<u32, Error> {
+            Ok(0)
+        }
+        fn clear(&self, _buffer_to_clear: ClearBuffer) -> Result<(), Error> {
+            Ok(())
+        }
+        fn try_clone(&self) -> Result<Box<dyn SerialPort>, Error> {
+            Err(Error::new(ErrorKind::Unknown, "mock port cannot be cloned"))
+        }
+        fn set_break(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn clear_break(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_mock_port_fixture_round_trip() {
+        // Sanity-check the fixture itself: writes are recorded, reads pop
+        // the pre-loaded queue.
+        let mut port = MockPort::new(&[7]);
+        port.write_all(&[1, 2, 3]).unwrap();
+        assert_eq!(port.written, vec![1, 2, 3]);
+        let mut buf = [0u8; 4];
+        assert_eq!(port.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], 7);
+        assert_eq!(port.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_new_with_baud_rejects_unsupported_rate() {
+        // 12345 is not a CH9329-supported rate: fall back to 9600, no panic.
+        let (worker, tx, _rx) = Worker::new_with_baud("/dev/ttyUSB0", 12_345);
+        assert_eq!(worker.baud_rate, protocol::BAUD_RATE);
+        drop(tx);
+
+        // Just outside the valid set also falls back.
+        let (worker, tx, _rx) = Worker::new_with_baud("/dev/ttyUSB0", 9601);
+        assert_eq!(worker.baud_rate, protocol::BAUD_RATE);
+        drop(tx);
+
+        // Every documented CH9329 rate is accepted unchanged.
+        for rate in protocol::VALID_BAUDRATES {
+            let (worker, tx, _rx) = Worker::new_with_baud("/dev/ttyUSB0", rate);
+            assert_eq!(worker.baud_rate, rate);
+            drop(tx);
+        }
+    }
+
+    #[test]
+    fn test_mouse_mask_updated_only_after_ack() {
+        use crate::protocol::build_mouse_report;
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        let report = build_mouse_report(0x01, 0, 0, 0);
+
+        // Write succeeds but the device never ACKs: the mask must NOT be
+        // updated — a resend is better than a lost button press.
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&[])) as Box<dyn SerialPort>);
+        let result = worker.send_mouse_frame(&report);
+        assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
+        assert_eq!(
+            worker.last_sent_buttons.get(),
+            0x00,
+            "mask must not advance without an ACK"
+        );
+
+        // With a valid ACK in the queue, the mask advances after the write.
+        let ack = ack_frame(protocol::CMD_SEND_MS_REL_DATA);
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&ack)) as Box<dyn SerialPort>);
+        let result = worker.send_mouse_frame(&report);
+        assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
+        assert_eq!(worker.last_sent_buttons.get(), 0x01);
+        drop(tx);
+    }
+
+    #[test]
+    fn test_disconnect_resets_button_mask() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        worker.last_sent_buttons.set(0x07);
+        // No port is open: the release-keys write fails, but Disconnect must
+        // still clear the port handle and the button mask.
+        let result = worker.cmd_disconnect();
+        assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
+        assert_eq!(worker.last_sent_buttons.get(), 0x00);
+        assert!(!worker.is_connected());
+        drop(tx);
+    }
+
+    #[test]
+    fn test_resync_and_frame_complete_helpers() {
+        // Junk before the header is dropped.
+        let mut buf = vec![
+            0x01, 0x02,
+            protocol::HEAD_HIGH, protocol::HEAD_LOW, 0x05,
+        ];
+        resync_to_frame_header(&mut buf);
+        assert_eq!(buf, vec![protocol::HEAD_HIGH, protocol::HEAD_LOW, 0x05]);
+
+        // Pure junk with no header is dropped entirely.
+        let mut buf = vec![0x01, 0x02, 0x03];
+        resync_to_frame_header(&mut buf);
+        assert!(buf.is_empty());
+
+        // A trailing lone 0x57 is kept — it may be a split header.
+        let mut buf = vec![0x01, protocol::HEAD_HIGH];
+        resync_to_frame_header(&mut buf);
+        assert_eq!(buf, vec![protocol::HEAD_HIGH]);
+
+        // Empty buffer stays empty.
+        let mut buf: Vec<u8> = Vec::new();
+        resync_to_frame_header(&mut buf);
+        assert!(buf.is_empty());
+
+        // Completeness for a LEN=1 frame: header(5) + payload(1) + checksum(1).
+        let mut frame = vec![
+            protocol::HEAD_HIGH, protocol::HEAD_LOW, protocol::ADDR_DEVICE, 0x81, 1,
+        ];
+        assert!(!frame_is_complete(&frame)); // 5 bytes: payload + checksum missing
+        frame.push(0x00);
+        assert!(!frame_is_complete(&frame)); // 6 bytes: checksum missing
+        frame.push(0x00);
+        assert!(frame_is_complete(&frame)); // 7 bytes: complete
+
+        // Junk at the front never counts as complete.
+        let junk = vec![
+            0xFF,
+            protocol::HEAD_HIGH, protocol::HEAD_LOW, 0x81, 1, 0, 0,
+        ];
+        assert!(!frame_is_complete(&junk));
+    }
+
+    #[test]
+    fn test_read_response_resyncs_on_junk() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        // Junk bytes, then a complete frame: read_response must discard the
+        // junk and return exactly the frame starting at the header.
+        let mut bytes = vec![0xDE, 0xAD, 0xBE];
+        let frame = protocol::Frame::new(
+            protocol::ADDR_DEVICE,
+            protocol::CMD_GET_PARA_CFG | 0x80,
+            &[0x42; 3],
+        );
+        bytes.extend_from_slice(&frame.to_bytes());
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&bytes)) as Box<dyn SerialPort>);
+        let buf = worker
+            .read_response(Duration::from_millis(200))
+            .expect("port is open")
+            .expect("frame should arrive");
+        assert_eq!(buf[0], protocol::HEAD_HIGH);
+        assert_eq!(buf[1], protocol::HEAD_LOW);
+        assert_eq!(buf.len(), frame.len());
+        assert_eq!(
+            &buf[protocol::IDX_DATA..protocol::IDX_DATA + frame.data_len as usize],
+            &frame.data[..frame.data_len as usize]
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn test_await_ack_resyncs_junk_and_parses_ack() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        // Junk bytes, then a valid ACK frame: await_ack must resync past the
+        // junk and parse the ACK as Success.
+        let mut bytes = vec![0xFF, 0xFF];
+        bytes.extend_from_slice(&ack_frame(protocol::CMD_SEND_MS_REL_DATA));
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&bytes)) as Box<dyn SerialPort>);
+        assert!(worker.await_ack().is_ok());
+        drop(tx);
+    }
+
+    #[test]
+    fn test_await_ack_timeout_when_device_silent() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        // Open port, device never responds: AckTimeout, no panic.
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&[])) as Box<dyn SerialPort>);
+        assert!(matches!(worker.await_ack(), Err(WorkerError::AckTimeout)));
+        drop(tx);
     }
 }
