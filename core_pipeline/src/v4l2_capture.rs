@@ -61,7 +61,33 @@ pub(crate) fn classify_raw_buffer_layout(data_len: usize, width: u32, height: u3
 /// Struct layouts match the kernel <linux/videodev2.h> on Linux x86_64.
 /// Ioctl numbers verified against kernel headers on build system.
 mod ioctl {
+    use std::mem::size_of;
     use std::os::raw::{c_int, c_ulong};
+
+    // ================================================================
+    // ioctl number encoding — matches _IOC/_IOR/_IOW/_IOWR from
+    // <asm-generic/ioctl.h>: dir<<30 | size<<16 | type<<8 | nr.
+    // Sizes come from size_of::<T>() so they cannot drift from the
+    // struct definitions below.
+    // ================================================================
+    const fn ioc(dir: u64, ty: u8, nr: u8, size: usize) -> u64 {
+        (dir << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
+    }
+
+    /// _IOWR('V', nr, T) — read/write transfer of T.
+    const fn iowr(ty: u8, nr: u8, size: usize) -> u64 {
+        ioc(3, ty, nr, size)
+    }
+
+    /// _IOW('V', nr, T) — write-only transfer of T.
+    const fn iow(ty: u8, nr: u8, size: usize) -> u64 {
+        ioc(1, ty, nr, size)
+    }
+
+    /// _IOR('V', nr, T) — read-only transfer of T.
+    const fn ior(ty: u8, nr: u8, size: usize) -> u64 {
+        ioc(2, ty, nr, size)
+    }
 
     // ================================================================
     // Struct definitions — match kernel <linux/videodev2.h>
@@ -151,59 +177,66 @@ mod ioctl {
     pub const V4L2_FIELD_NONE: u32 = 0;
 
     // ================================================================
-    // V4L2 ioctl numbers — x86_64 Linux
-    // Verified against kernel headers on build system:
-    //   VIDIOC_QUERYCAP=0x80685600, VIDIOC_G_FMT=0xC0D05604,
-    //   VIDIOC_QUERYBUF=0xC0585609, VIDIOC_STREAMON=0x40045612
+    // V4L2 ioctl numbers — computed with the kernel's own encoding
+    // (_IOC in <asm-generic/ioctl.h>) over the struct sizes defined
+    // below, so they match <linux/videodev2.h> on x86_64 by
+    // construction. Spot-checked against kernel headers:
+    //   QUERYCAP=0x80685600, G_FMT=0xc0d05604, QUERYBUF=0xc0585609,
+    //   STREAMON=0x40045612, ENUM_FMT=0xc0405602
     // ================================================================
-    pub const VIDIOC_QUERYCAP: u64 = 0x80685600;  // _IOR  ('V', 0,  104)
-    pub const VIDIOC_G_FMT: u64  = 0xc0d05604;    // _IOWR ('V', 4,  208)
-    pub const VIDIOC_S_FMT: u64  = 0xc0d05605;    // _IOWR ('V', 5,  208)
-    pub const VIDIOC_REQBUFS: u64 = 0xc0145608;   // _IOWR ('V', 8,   20)
-    pub const VIDIOC_QUERYBUF: u64 = 0xc0585609;  // _IOWR ('V', 9,   88)
-    pub const VIDIOC_QBUF: u64   = 0xc058560f;    // _IOWR ('V', 15,  88)
-    pub const VIDIOC_DQBUF: u64  = 0xc0585611;    // _IOWR ('V', 17,  88)
-    pub const VIDIOC_STREAMON: u64 = 0x40045612;  // _IOW  ('V', 18,   4)
+    pub const VIDIOC_QUERYCAP: u64 = ior(b'V', 0, size_of::<v4l2_capability>());
+    pub const VIDIOC_G_FMT: u64 = iowr(b'V', 4, size_of::<v4l2_format>());
+    pub const VIDIOC_S_FMT: u64 = iowr(b'V', 5, size_of::<v4l2_format>());
+    pub const VIDIOC_REQBUFS: u64 = iowr(b'V', 8, size_of::<v4l2_requestbuffers>());
+    pub const VIDIOC_QUERYBUF: u64 = iowr(b'V', 9, size_of::<v4l2_buffer>());
+    pub const VIDIOC_QBUF: u64 = iowr(b'V', 15, size_of::<v4l2_buffer>());
+    pub const VIDIOC_DQBUF: u64 = iowr(b'V', 17, size_of::<v4l2_buffer>());
+    pub const VIDIOC_STREAMON: u64 = iow(b'V', 18, 4); // int buffer type
 
     // ================================================================
     // Format enumeration structs — match kernel <linux/videodev2.h>
     // ================================================================
 
-    /// v4l2_fmtdesc — matches kernel <linux/videodev2.h> layout on x86_64
-    /// Layout: index(4) + type(4) + flags(4) + description(32) + pixelformat(4) + reserved(16) = 64 bytes
+    /// v4l2_fmtdesc — 64 bytes
+    /// Kernel layout: index(4) type(4) flags(4) description(32)
+    ///   pixelformat(4) mbus_code(4) reserved[3](12)
     #[repr(C)]
     pub struct v4l2_fmtdesc {
-        pub index: u32,       // Format number — incremented for enumeration
-        pub ty: u32,
-        pub flags: u32,
-        pub description: [u8; 32],
-        pub pixelformat: u32,
-        pub reserved: [u32; 4],
+        pub index: u32,            // 0: Format number — incremented for enumeration
+        pub ty: u32,               // 4: V4L2_BUF_TYPE_VIDEO_CAPTURE
+        pub flags: u32,            // 8: V4L2_FMT_FLAG_*
+        pub description: [u8; 32], // 12: human-readable description
+        pub pixelformat: u32,      // 44: fourcc of the format
+        pub mbus_code: u32,        // 48: media bus code (parallel buses)
+        pub reserved: [u32; 3],    // 52
     }
 
-    /// v4l2_frmsizeenum — 56 bytes
+    /// v4l2_frmsizeenum — 44 bytes
+    /// Kernel layout: index(4) pixel_format(4) type(4) union(24) reserved[2](8)
     #[repr(C)]
     pub struct v4l2_frmsizeenum {
-        pub _type: u32,
-        pub index: u32,
-        pub pixel_format: u32,
-        pub reserved: [u8; 16],
-        pub size: v4l2_frmsize_discrete_or_stepwise, // union at offset 32
+        pub index: u32,        // 0: Frame size number — incremented for enumeration
+        pub pixel_format: u32, // 4: fourcc of the format being enumerated
+        pub ty: u32,           // 8: V4L2_FRMSIZE_TYPE_*, filled in by the kernel
+        pub size: v4l2_frmsize_discrete_or_stepwise, // 12: frame size union (24 bytes)
+        pub reserved: [u32; 2], // 36
     }
 
-    /// v4l2_frmivalenum — 56 bytes (same layout as frmsizeenum)
+    /// v4l2_frmivalenum — 52 bytes
+    /// Kernel layout: index(4) pixel_format(4) width(4) height(4) type(4)
+    ///   union(24) reserved[2](8)
     #[repr(C)]
     pub struct v4l2_frmivalenum {
-        pub _type: u32,
-        pub index: u32,
-        pub pixel_format: u32,
-        pub width: u32,
-        pub height: v4l2_frameinterval_union, // union at offset 16
-        pub reserved: [u8; 16],
+        pub index: u32,        // 0: Frame interval number
+        pub pixel_format: u32, // 4: fourcc of the format being enumerated
+        pub width: u32,        // 8: frame width to query intervals for
+        pub height: u32,       // 12: frame height to query intervals for
+        pub ty: u32,           // 16: V4L2_FRMIVAL_TYPE_*, filled in by the kernel
+        pub interval: v4l2_frameinterval_union, // 20: frame interval union (24 bytes)
+        pub reserved: [u32; 2], // 44
     }
 
-    /// Tagged union for discrete or stepwise frame sizes.
-    /// We use a tagged union approach — check the 'type' field.
+    /// v4l2_frmsize_discrete — 8 bytes
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub struct v4l2_frmsize_discrete {
@@ -211,6 +244,7 @@ mod ioctl {
         pub height: u32,
     }
 
+    /// v4l2_frmsize_stepwise — 24 bytes (min/max/step for width and height)
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub struct v4l2_frmsize_stepwise {
@@ -222,23 +256,22 @@ mod ioctl {
         pub step_height: u32,
     }
 
-    /// Tagged union for discrete or stepwise frame intervals.
+    /// struct v4l2_fract — 8 bytes; the kernel's type for discrete frame
+    /// intervals and for each min/max/step member of the stepwise variant.
     #[repr(C)]
     #[derive(Copy, Clone)]
-    pub struct v4l2_frameinterval_discrete {
+    pub struct v4l2_fract {
         pub numerator: u32,
         pub denominator: u32,
     }
 
+    /// struct v4l2_frmival_stepwise — 24 bytes (min/max/step intervals)
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub struct v4l2_frameinterval_stepwise {
-        pub numerator: u32,
-        pub denominator: u32,
-        pub min_numerator: u32,
-        pub max_numerator: u32,
-        pub min_denominator: u32,
-        pub max_denominator: u32,
+        pub min: v4l2_fract,
+        pub max: v4l2_fract,
+        pub step: v4l2_fract,
     }
 
     /// Union type for v4l2_frmsizeenum — either discrete or stepwise.
@@ -255,7 +288,7 @@ mod ioctl {
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub union v4l2_frameinterval_union {
-        pub discrete: v4l2_frameinterval_discrete,
+        pub discrete: v4l2_fract,
         pub stepwise: v4l2_frameinterval_stepwise,
     }
 
@@ -269,19 +302,31 @@ mod ioctl {
     pub const V4L2_CID_HUE: u32 = V4L2_CID_BASE + 3;
 
     // ================================================================
-    // Format enumeration ioctl numbers — x86_64 Linux
+    // Format enumeration ioctl numbers — computed like the kernel's
+    // _IOWR('V', nr, T); on x86_64 these are 0xc0405602, 0xc02c564a
+    // and 0xc034564b.
     // ================================================================
-    pub const VIDIOC_ENUM_FMT: u64 = 0xc0105602;   // _IOWR('V', 2, struct v4l2_fmtdesc)
-    pub const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc018560a; // _IOWR('V', 10, struct v4l2_frmsizeenum)
-    pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = 0xc018560b; // _IOWR('V', 11, struct v4l2_frmivalenum)
+    pub const VIDIOC_ENUM_FMT: u64 = iowr(b'V', 2, size_of::<v4l2_fmtdesc>());
+    pub const VIDIOC_ENUM_FRAMESIZES: u64 = iowr(b'V', 74, size_of::<v4l2_frmsizeenum>());
+    pub const VIDIOC_ENUM_FRAMEINTERVALS: u64 = iowr(b'V', 75, size_of::<v4l2_frmivalenum>());
+
+    /// enum v4l2_frmsize_types — reported in v4l2_frmsizeenum.ty
+    pub const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
+    pub const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
+    pub const V4L2_FRMSIZE_TYPE_STEPWISE: u32 = 3;
+
+    /// enum v4l2_frmivaltypes — reported in v4l2_frmivalenum.ty
+    pub const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+    pub const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
+    pub const V4L2_FRMIVAL_TYPE_STEPWISE: u32 = 3;
 
     /// Standard user-class controls (brightness, contrast, saturation, hue).
     /// Equals V4L2_CID_BASE - 1 in <linux/videodev2.h>.
     pub const V4L2_CTRL_CLASS_USER: u32 = 0x00980000;
     /// UVC-specific extensions (bitrate, power line frequency, etc.)
     pub const V4L2_CTRL_CLASS_UVC: u32 = 0x00990000;
-    pub const VIDIOC_G_EXT_CTRLS: u64 = 0xc01c562f; // _IOWR('V', 47, 32)
-    pub const VIDIOC_S_EXT_CTRLS: u64 = 0xc01c5631; // _IOWR('V', 49, 32)
+    pub const VIDIOC_G_EXT_CTRLS: u64 = iowr(b'V', 71, size_of::<v4l2_ext_controls>());
+    pub const VIDIOC_S_EXT_CTRLS: u64 = iowr(b'V', 72, size_of::<v4l2_ext_controls>());
 
 
 
@@ -290,26 +335,41 @@ mod ioctl {
     // standard VIDIOC_G/S_CTRL ioctls (e.g., Elgato HD60 X)
     // ================================================================
 
-    /// v4l2_ext_control — 48 bytes on x86_64
+    /// Value union of v4l2_ext_control — 8 bytes. The kernel declares this
+    /// union (and the whole enclosing struct) as __attribute__((packed)).
     #[repr(C)]
-    pub struct v4l2_ext_control {
-        pub id: u32,
-        pub reserved: [u32; 2],
-        pub size: u32,
-        pub __reserved: [u8; 36],
+    #[derive(Copy, Clone)]
+    pub union v4l2_ext_control_value {
         pub value: i32,
-        pub error: i32,   // Kernel reports per-control errors (ENOTTY, EINVAL, etc.)
-        pub value64: u64, // 64-bit value for large controls
+        pub value64: i64,
+        pub ptr: *mut std::ffi::c_void,
     }
 
-    /// v4l2_ext_controls — 32 bytes on x86_64
+    /// v4l2_ext_control — 20 bytes on x86_64.
+    /// Kernel declares it __attribute__((packed)):
+    ///   id(4) size(4) reserved2[1](4) union(8) — fields at 0/4/8/12.
+    /// Because the struct is packed, read and write its fields by copy;
+    /// never take references to individual fields.
+    #[repr(C, packed)]
+    #[derive(Copy, Clone)]
+    pub struct v4l2_ext_control {
+        pub id: u32,                     // 0: control ID
+        pub size: u32,                   // 4: size of the value in bytes
+        pub reserved2: [u32; 1],         // 8
+        pub value: v4l2_ext_control_value, // 12: value union
+    }
+
+    /// v4l2_ext_controls — 32 bytes on x86_64.
+    /// Kernel layout: ctrl_class(4) count(4) error_idx(4) request_fd(4)
+    ///   reserved[1](4) controls pointer(8)
     #[repr(C)]
     pub struct v4l2_ext_controls {
-        pub ctrl_class: u32,
-        pub count: u32,
-        pub error_idx: u32,
-        pub __reserved: u32,
-        pub controls: *mut v4l2_ext_control,
+        pub ctrl_class: u32,       // 0: control class (union with `which`)
+        pub count: u32,            // 4: number of controls in the array
+        pub error_idx: u32,        // 8: index of the failing control (kernel output)
+        pub request_fd: i32,       // 12: media request fd, -1 when none
+        pub reserved: [u32; 1],    // 16
+        pub controls: *mut v4l2_ext_control, // 24: array of controls
     }
 
     // ================================================================
@@ -354,11 +414,15 @@ pub fn ctrl_class_for_id(control_id: u32) -> u32 {
 /// Get current value of a single V4L2 control using EXT_CTRLS.
 pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
+    // Write to packed-struct fields directly — that is safe; only taking
+    // references to their fields is not.
     ext_ctrl.id = control_id;
+    ext_ctrl.size = 4; // sizeof(i32): the kernel validates this per control type
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
     ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
+    ext_ctrls.request_fd = -1;
     ext_ctrls.controls = &mut ext_ctrl;
 
     if unsafe {
@@ -366,37 +430,33 @@ pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     } < 0
     {
         let err = std::io::Error::last_os_error();
+        // The kernel signals per-control failures through error_idx even
+        // when the ioctl itself returns -1.
+        if ext_ctrls.error_idx < ext_ctrls.count {
+            return Err(format!(
+                "VIDIOC_G_EXT_CTRLS 0x{:08X}: control {} failed: {}",
+                control_id, ext_ctrls.error_idx, err
+            ));
+        }
         return Err(format!("VIDIOC_G_EXT_CTRLS 0x{:08X}: {}", control_id, err));
     }
 
-    // Check the individual control error field — a successful ioctl doesn't guarantee
-    // the kernel wrote back a valid value (it may have silently ignored this control).
-    if ext_ctrl.error != 0 {
-        return Err(format!(
-            "VIDIOC_G_EXT_CTRLS 0x{:08X}: kernel reported error {} ({})",
-            control_id,
-            ext_ctrl.error,
-            match ext_ctrl.error {
-                1 => "Invalid argument",
-                2 => "Access denied (admin only)",
-                3 => "Out of range",
-                _ => "Unknown kernel error",
-            }
-        ));
-    }
-
-    Ok(ext_ctrl.value)
+    // Read the value out of the packed struct by copy.
+    let value = unsafe { ext_ctrl.value.value };
+    Ok(value)
 }
 
 /// Set a V4L2 control value using EXT_CTRLS.
 pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, String> {
     let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
     ext_ctrl.id = control_id;
-    ext_ctrl.value = value;
+    ext_ctrl.size = 4; // sizeof(i32)
+    ext_ctrl.value.value = value;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
     ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
+    ext_ctrls.request_fd = -1;
     ext_ctrls.controls = &mut ext_ctrl;
 
     if unsafe {
@@ -404,10 +464,16 @@ pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, St
     } < 0
     {
         let err = std::io::Error::last_os_error();
+        if ext_ctrls.error_idx < ext_ctrls.count {
+            return Err(format!(
+                "VIDIOC_S_EXT_CTRLS 0x{:08X}: control {} failed: {}",
+                control_id, ext_ctrls.error_idx, err
+            ));
+        }
         return Err(format!("VIDIOC_S_EXT_CTRLS 0x{:08X}: {}", control_id, err));
     }
 
-    Ok(ext_ctrl.value)
+    Ok(unsafe { ext_ctrl.value.value })
 }
 
 /// Set a V4L2 control using v4l2-ctl subprocess (fallback for devices like Elgato
@@ -737,7 +803,8 @@ pub fn enumerate_frame_sizes(
     frame_sizes: &mut Vec<FrameSize>,
 ) -> Result<(), String> {
     let mut size_enum: v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
-    size_enum._type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    // Input fields: index + pixel_format only; the kernel fills in `ty`
+    // and the size union.
     size_enum.index = 0;
     size_enum.pixel_format = pixel_format;
 
@@ -758,26 +825,43 @@ pub fn enumerate_frame_sizes(
             return Err(format!("Failed to enumerate frame size index {}: {}", size_enum.index, err));
         }
 
-        // Check the union type by looking at reserved field — in the kernel,
-        // if the first 4 bytes of reserved are zero it's discrete, otherwise stepwise.
-        // A simpler approach: check if reserved[0..4] is all zeros for discrete.
-        let is_discrete = size_enum.reserved.iter().take(4).all(|&b| b == 0);
-
-        if is_discrete {
-            let discrete = unsafe { size_enum.size.discrete };
-            // Enumerate frame intervals for this resolution
-            let intervals = enumerate_frame_intervals(fd, pixel_format, discrete.width, discrete.height)?;
-            if !intervals.is_empty() {
-                frame_sizes.push(FrameSize {
-                    width: discrete.width,
-                    height: discrete.height,
-                    intervals,
-                });
+        // Dispatch on the type the kernel reported in `ty`.
+        match size_enum.ty {
+            V4L2_FRMSIZE_TYPE_DISCRETE => {
+                let discrete = unsafe { size_enum.size.discrete };
+                // Enumerate frame intervals for this resolution
+                let intervals =
+                    enumerate_frame_intervals(fd, pixel_format, discrete.width, discrete.height)?;
+                if !intervals.is_empty() {
+                    frame_sizes.push(FrameSize {
+                        width: discrete.width,
+                        height: discrete.height,
+                        intervals,
+                    });
+                }
             }
-        } else {
-            // Stepwise — enumerate discrete steps is complex; skip for now.
-            // In practice, most capture cards report discrete sizes.
-            debug!("Skipping stepwise frame size for format 0x{:08X}", pixel_format);
+            V4L2_FRMSIZE_TYPE_STEPWISE => {
+                // Stepwise — enumerate discrete steps is complex; skip for now.
+                // In practice, most capture cards report discrete sizes.
+                debug!(
+                    "Skipping stepwise frame size for format 0x{:08X}",
+                    pixel_format
+                );
+            }
+            V4L2_FRMSIZE_TYPE_CONTINUOUS => {
+                // Continuous range — no discrete steps to enumerate.
+                debug!(
+                    "Skipping continuous frame size range for format 0x{:08X}",
+                    pixel_format
+                );
+            }
+            _ => {
+                debug!(
+                    "Skipping frame size type {} for format 0x{:08X}",
+                    size_enum.ty,
+                    pixel_format
+                );
+            }
         }
 
         size_enum.index += 1;
@@ -794,21 +878,12 @@ pub fn enumerate_frame_intervals(
     height: u32,
 ) -> Result<Vec<Fraction>, String> {
     let mut interval_enum: v4l2_frmivalenum = unsafe { std::mem::zeroed() };
-    interval_enum._type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    // Input fields: index, pixel_format, width, height; the kernel fills in
+    // `ty` and the interval union.
     interval_enum.index = 0;
     interval_enum.pixel_format = pixel_format;
     interval_enum.width = width;
-
-    // Set the height field in the union — for discrete, it's part of the union
-    // but in v4l2_frmivalenum, height is a separate field before the union.
-    // Actually looking at the struct layout: width is at offset 12, height is inside
-    // the union at offset 16. We need to set it through the union.
-    interval_enum.height = v4l2_frameinterval_union {
-        discrete: v4l2_frameinterval_discrete {
-            numerator: height,
-            denominator: 0,
-        },
-    };
+    interval_enum.height = height;
 
     let mut intervals = Vec::new();
 
@@ -829,25 +904,44 @@ pub fn enumerate_frame_intervals(
             return Err(format!("Failed to enumerate frame interval index {}: {}", interval_enum.index, err));
         }
 
-        // Check if discrete or stepwise by looking at reserved
-        let is_discrete = interval_enum.reserved.iter().take(4).all(|&b| b == 0);
-
-        if is_discrete {
-            let discrete = unsafe { interval_enum.height.discrete };
-            if discrete.numerator > 0 && discrete.denominator > 0 {
-                intervals.push(Fraction {
-                    numerator: discrete.numerator,
-                    denominator: discrete.denominator,
-                });
+        // Dispatch on the type the kernel reported in `ty`.
+        match interval_enum.ty {
+            V4L2_FRMIVAL_TYPE_DISCRETE => {
+                let discrete = unsafe { interval_enum.interval.discrete };
+                if discrete.numerator > 0 && discrete.denominator > 0 {
+                    intervals.push(Fraction {
+                        numerator: discrete.numerator,
+                        denominator: discrete.denominator,
+                    });
+                }
             }
-        } else {
-            // Stepwise — use the max values as the available fps
-            let stepwise = unsafe { interval_enum.height.stepwise };
-            if stepwise.max_numerator > 0 && stepwise.max_denominator > 0 {
-                intervals.push(Fraction {
-                    numerator: stepwise.max_numerator,
-                    denominator: stepwise.max_denominator,
-                });
+            V4L2_FRMIVAL_TYPE_STEPWISE => {
+                // Stepwise — use the max values as the available fps
+                let stepwise = unsafe { interval_enum.interval.stepwise };
+                if stepwise.max.numerator > 0 && stepwise.max.denominator > 0 {
+                    intervals.push(Fraction {
+                        numerator: stepwise.max.numerator,
+                        denominator: stepwise.max.denominator,
+                    });
+                }
+            }
+            V4L2_FRMIVAL_TYPE_CONTINUOUS => {
+                // Continuous range — no discrete intervals to enumerate.
+                debug!(
+                    "Skipping continuous frame interval range for {}x{} format 0x{:08X}",
+                    width,
+                    height,
+                    pixel_format
+                );
+            }
+            _ => {
+                debug!(
+                    "Skipping frame interval type {} for {}x{} format 0x{:08X}",
+                    interval_enum.ty,
+                    width,
+                    height,
+                    pixel_format
+                );
             }
         }
 
@@ -2458,7 +2552,8 @@ mod tests {
 
     #[test]
     fn test_v4l2_fmtdesc_size() {
-        // Kernel layout: index(4) + type(4) + flags(4) + description(32) + pixelformat(4) + reserved(16) = 64
+        // Kernel layout: index(4) + type(4) + flags(4) + description(32) +
+        // pixelformat(4) + mbus_code(4) + reserved[3](12) = 64
         assert_eq!(
             mem::size_of::<v4l2_fmtdesc>(),
             64,
@@ -2468,20 +2563,22 @@ mod tests {
 
     #[test]
     fn test_v4l2_frmsizeenum_size() {
-        // Kernel layout: type(4) + index(4) + pixel_format(4) + reserved(16) + union(24) = 52
+        // Kernel layout: index(4) + pixel_format(4) + type(4) + union(24) + reserved[2](8) = 44
         assert_eq!(
             mem::size_of::<v4l2_frmsizeenum>(),
-            52,
-            "v4l2_frmsizeenum should be 52 bytes (kernel x86_64 layout)"
+            44,
+            "v4l2_frmsizeenum should be 44 bytes (kernel x86_64 layout)"
         );
     }
 
     #[test]
     fn test_v4l2_frmivalenum_size() {
+        // Kernel layout: index(4) + pixel_format(4) + width(4) + height(4) +
+        // type(4) + union(24) + reserved[2](8) = 52
         assert_eq!(
             mem::size_of::<v4l2_frmivalenum>(),
-            56,
-            "v4l2_frmivalenum should be 56 bytes"
+            52,
+            "v4l2_frmivalenum should be 52 bytes (kernel x86_64 layout)"
         );
     }
 
@@ -2504,11 +2601,11 @@ mod tests {
     }
 
     #[test]
-    fn test_v4l2_frameinterval_discrete_size() {
+    fn test_v4l2_fract_size() {
         assert_eq!(
-            mem::size_of::<v4l2_frameinterval_discrete>(),
+            mem::size_of::<v4l2_fract>(),
             8,
-            "v4l2_frameinterval_discrete should be 8 bytes"
+            "v4l2_fract should be 8 bytes"
         );
     }
 
@@ -2533,6 +2630,70 @@ mod tests {
             24,
             "frameinterval union should be 24 bytes (stepwise size)"
         );
+    }
+
+    #[test]
+    fn test_v4l2_ext_control_size() {
+        // Kernel declares v4l2_ext_control __attribute__((packed)):
+        // id(4) + size(4) + reserved2[1](4) + union(8) = 20
+        assert_eq!(
+            mem::size_of::<v4l2_ext_control>(),
+            20,
+            "v4l2_ext_control should be 20 bytes (packed, kernel x86_64 layout)"
+        );
+        assert_eq!(
+            mem::align_of::<v4l2_ext_control>(),
+            1,
+            "v4l2_ext_control should be packed (alignment 1)"
+        );
+    }
+
+    #[test]
+    fn test_v4l2_ext_controls_size() {
+        // Kernel layout: ctrl_class(4) + count(4) + error_idx(4) + request_fd(4) +
+        // reserved[1](4) + controls pointer(8) = 32
+        assert_eq!(
+            mem::size_of::<v4l2_ext_controls>(),
+            32,
+            "v4l2_ext_controls should be 32 bytes (kernel x86_64 layout)"
+        );
+    }
+
+    /// Exact ioctl numbers as <linux/videodev2.h> defines them on x86_64.
+    /// These are the values a real kernel expects — the hand-written
+    /// constants used to be wrong and made every enumeration/control call
+    /// fail with ENOTTY.
+    #[test]
+    fn test_v4l2_ioctl_numbers() {
+        let cases: &[(&str, u64, u64)] = &[
+            ("VIDIOC_QUERYCAP", ioctl::VIDIOC_QUERYCAP, 0x8068_5600),
+            ("VIDIOC_ENUM_FMT", ioctl::VIDIOC_ENUM_FMT, 0xc040_5602),
+            ("VIDIOC_G_FMT", ioctl::VIDIOC_G_FMT, 0xc0d0_5604),
+            ("VIDIOC_S_FMT", ioctl::VIDIOC_S_FMT, 0xc0d0_5605),
+            ("VIDIOC_REQBUFS", ioctl::VIDIOC_REQBUFS, 0xc014_5608),
+            ("VIDIOC_QUERYBUF", ioctl::VIDIOC_QUERYBUF, 0xc058_5609),
+            ("VIDIOC_QBUF", ioctl::VIDIOC_QBUF, 0xc058_560f),
+            ("VIDIOC_DQBUF", ioctl::VIDIOC_DQBUF, 0xc058_5611),
+            ("VIDIOC_STREAMON", ioctl::VIDIOC_STREAMON, 0x4004_5612),
+            ("VIDIOC_G_EXT_CTRLS", ioctl::VIDIOC_G_EXT_CTRLS, 0xc020_5647),
+            ("VIDIOC_S_EXT_CTRLS", ioctl::VIDIOC_S_EXT_CTRLS, 0xc020_5648),
+            (
+                "VIDIOC_ENUM_FRAMESIZES",
+                ioctl::VIDIOC_ENUM_FRAMESIZES,
+                0xc02c_564a,
+            ),
+            (
+                "VIDIOC_ENUM_FRAMEINTERVALS",
+                ioctl::VIDIOC_ENUM_FRAMEINTERVALS,
+                0xc034_564b,
+            ),
+        ];
+        for (name, actual, expected) in cases {
+            assert_eq!(
+                *actual, *expected,
+                "{name} mismatch: got 0x{actual:08x}, kernel expects 0x{expected:08x}"
+            );
+        }
     }
 
     // ---- Task 9.0.3: negotiate_format tests ----
