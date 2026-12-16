@@ -367,7 +367,7 @@ mod ioctl {
         pub ctrl_class: u32,       // 0: control class (union with `which`)
         pub count: u32,            // 4: number of controls in the array
         pub error_idx: u32,        // 8: index of the failing control (kernel output)
-        pub request_fd: i32,       // 12: media request fd, -1 when none
+        pub request_fd: i32,       // 12: media request fd, 0 when no request
         pub reserved: [u32; 1],    // 16
         pub controls: *mut v4l2_ext_control, // 24: array of controls
     }
@@ -417,12 +417,17 @@ pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
     // Write to packed-struct fields directly — that is safe; only taking
     // references to their fields is not.
     ext_ctrl.id = control_id;
-    ext_ctrl.size = 4; // sizeof(i32): the kernel validates this per control type
+    // Scalar (non-pointer) controls: `size` must be 0 — the kernel only
+    // validates `size` for pointer (array) controls.
+    ext_ctrl.size = 0;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
     ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
-    ext_ctrls.request_fd = -1;
+    // `request_fd` is only meaningful when the control ID carries
+    // V4L2_CTRL_WHICH_REQUEST_VAL (0x0f010000); we use WHICH_CUR_VAL (0),
+    // so it must be 0.
+    ext_ctrls.request_fd = 0;
     ext_ctrls.controls = &mut ext_ctrl;
 
     if unsafe {
@@ -450,13 +455,18 @@ pub fn get_ext_control(fd: RawFd, control_id: u32) -> Result<i32, String> {
 pub fn set_ext_control(fd: RawFd, control_id: u32, value: i32) -> Result<i32, String> {
     let mut ext_ctrl: v4l2_ext_control = unsafe { std::mem::zeroed() };
     ext_ctrl.id = control_id;
-    ext_ctrl.size = 4; // sizeof(i32)
+    // Scalar (non-pointer) controls: `size` must be 0 — the kernel only
+    // validates `size` for pointer (array) controls.
+    ext_ctrl.size = 0;
     ext_ctrl.value.value = value;
 
     let mut ext_ctrls: v4l2_ext_controls = unsafe { std::mem::zeroed() };
     ext_ctrls.ctrl_class = ctrl_class_for_id(control_id);
     ext_ctrls.count = 1;
-    ext_ctrls.request_fd = -1;
+    // `request_fd` is only meaningful when the control ID carries
+    // V4L2_CTRL_WHICH_REQUEST_VAL (0x0f010000); we use WHICH_CUR_VAL (0),
+    // so it must be 0.
+    ext_ctrls.request_fd = 0;
     ext_ctrls.controls = &mut ext_ctrl;
 
     if unsafe {
@@ -749,10 +759,15 @@ pub fn pixelformat_to_string(pf: u32) -> String {
 /// For each format, enumerates supported frame sizes and intervals.
 pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
     let mut formats = Vec::new();
+    let mut index: u32 = 0;
 
     // Enumerate formats
-    let mut fmtdesc: v4l2_fmtdesc = unsafe { std::mem::zeroed() };
     loop {
+        // Re-zero the whole struct each iteration: leftover fields from the
+        // previous iteration (description, pixelformat, reserved) must not
+        // leak into the next query.
+        let mut fmtdesc: v4l2_fmtdesc = unsafe { std::mem::zeroed() };
+        fmtdesc.index = index;
         fmtdesc.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         fmtdesc.flags = 0;
 
@@ -770,7 +785,7 @@ pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
             if err.raw_os_error() == Some(libc::EINVAL) {
                 break;
             }
-            return Err(format!("Failed to enumerate format index {}: {}", fmtdesc.index, err));
+            return Err(format!("Failed to enumerate format index {}: {}", index, err));
         }
 
         let desc = String::from_utf8_lossy(&fmtdesc.description)
@@ -780,17 +795,27 @@ pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
 
         debug!("Found format: {} (0x{:08X})", desc, pf);
 
-        // Enumerate frame sizes for this format
+        // Enumerate frame sizes for this format. A failed sub-enumeration
+        // for one format must not abort the whole list — skip that format
+        // and continue; only an EINVAL on the outer index ends enumeration.
         let mut frame_sizes = Vec::new();
-        enumerate_frame_sizes(fd, pf, &mut frame_sizes)?;
+        match enumerate_frame_sizes(fd, pf, &mut frame_sizes) {
+            Ok(()) => {
+                formats.push(SupportedFormat {
+                    pixelformat: pf,
+                    description: desc,
+                    frame_sizes,
+                });
+            }
+            Err(e) => {
+                warn!(
+                    "Skipping format {} (0x{:08X}): frame size enumeration failed: {}",
+                    desc, pf, e
+                );
+            }
+        }
 
-        formats.push(SupportedFormat {
-            pixelformat: pf,
-            description: desc,
-            frame_sizes,
-        });
-
-        fmtdesc.index += 1;
+        index += 1;
     }
 
     Ok(formats)
@@ -802,13 +827,18 @@ pub fn enumerate_frame_sizes(
     pixel_format: u32,
     frame_sizes: &mut Vec<FrameSize>,
 ) -> Result<(), String> {
-    let mut size_enum: v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
-    // Input fields: index + pixel_format only; the kernel fills in `ty`
-    // and the size union.
-    size_enum.index = 0;
-    size_enum.pixel_format = pixel_format;
+    let mut index: u32 = 0;
 
     loop {
+        // Re-zero the whole struct each iteration: leftover fields from the
+        // previous iteration (ty, the size union, reserved) must not leak
+        // into the next query.
+        let mut size_enum: v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
+        // Input fields: index + pixel_format only; the kernel fills in `ty`
+        // and the size union.
+        size_enum.index = index;
+        size_enum.pixel_format = pixel_format;
+
         let ret = unsafe {
             v4l2_ioctl(
                 fd,
@@ -822,22 +852,41 @@ pub fn enumerate_frame_sizes(
             if err.raw_os_error() == Some(libc::EINVAL) {
                 break;
             }
-            return Err(format!("Failed to enumerate frame size index {}: {}", size_enum.index, err));
+            return Err(format!("Failed to enumerate frame size index {}: {}", index, err));
         }
 
         // Dispatch on the type the kernel reported in `ty`.
         match size_enum.ty {
             V4L2_FRMSIZE_TYPE_DISCRETE => {
                 let discrete = unsafe { size_enum.size.discrete };
-                // Enumerate frame intervals for this resolution
-                let intervals =
-                    enumerate_frame_intervals(fd, pixel_format, discrete.width, discrete.height)?;
-                if !intervals.is_empty() {
-                    frame_sizes.push(FrameSize {
-                        width: discrete.width,
-                        height: discrete.height,
-                        intervals,
-                    });
+                // Enumerate frame intervals for this resolution. A failure
+                // here must not abort the whole size list — skip this
+                // resolution and continue.
+                match enumerate_frame_intervals(fd, pixel_format, discrete.width, discrete.height) {
+                    Ok(intervals) if !intervals.is_empty() => {
+                        frame_sizes.push(FrameSize {
+                            width: discrete.width,
+                            height: discrete.height,
+                            intervals,
+                        });
+                    }
+                    Ok(_) => {
+                        debug!(
+                            "No frame intervals for {}x{} format 0x{:08X}",
+                            discrete.width,
+                            discrete.height,
+                            pixel_format
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Skipping {}x{} for format 0x{:08X}: frame interval enumeration failed: {}",
+                            discrete.width,
+                            discrete.height,
+                            pixel_format,
+                            e
+                        );
+                    }
                 }
             }
             V4L2_FRMSIZE_TYPE_STEPWISE => {
@@ -864,7 +913,7 @@ pub fn enumerate_frame_sizes(
             }
         }
 
-        size_enum.index += 1;
+        index += 1;
     }
 
     Ok(())
@@ -877,17 +926,21 @@ pub fn enumerate_frame_intervals(
     width: u32,
     height: u32,
 ) -> Result<Vec<Fraction>, String> {
-    let mut interval_enum: v4l2_frmivalenum = unsafe { std::mem::zeroed() };
-    // Input fields: index, pixel_format, width, height; the kernel fills in
-    // `ty` and the interval union.
-    interval_enum.index = 0;
-    interval_enum.pixel_format = pixel_format;
-    interval_enum.width = width;
-    interval_enum.height = height;
-
     let mut intervals = Vec::new();
+    let mut index: u32 = 0;
 
     loop {
+        // Re-zero the whole struct each iteration: leftover fields from the
+        // previous iteration (ty, the interval union, reserved) must not
+        // leak into the next query.
+        let mut interval_enum: v4l2_frmivalenum = unsafe { std::mem::zeroed() };
+        // Input fields: index, pixel_format, width, height; the kernel fills
+        // in `ty` and the interval union.
+        interval_enum.index = index;
+        interval_enum.pixel_format = pixel_format;
+        interval_enum.width = width;
+        interval_enum.height = height;
+
         let ret = unsafe {
             v4l2_ioctl(
                 fd,
@@ -901,28 +954,24 @@ pub fn enumerate_frame_intervals(
             if err.raw_os_error() == Some(libc::EINVAL) {
                 break;
             }
-            return Err(format!("Failed to enumerate frame interval index {}: {}", interval_enum.index, err));
+            return Err(format!("Failed to enumerate frame interval index {}: {}", index, err));
         }
 
         // Dispatch on the type the kernel reported in `ty`.
         match interval_enum.ty {
             V4L2_FRMIVAL_TYPE_DISCRETE => {
                 let discrete = unsafe { interval_enum.interval.discrete };
-                if discrete.numerator > 0 && discrete.denominator > 0 {
-                    intervals.push(Fraction {
-                        numerator: discrete.numerator,
-                        denominator: discrete.denominator,
-                    });
+                if let Some(fps) = interval_to_fps(discrete.numerator, discrete.denominator) {
+                    intervals.push(fps);
                 }
             }
             V4L2_FRMIVAL_TYPE_STEPWISE => {
-                // Stepwise — use the max values as the available fps
+                // Stepwise: the kernel reports a range of intervals; the
+                // fastest rate comes from the *min* interval (shortest time
+                // per frame), so convert that one.
                 let stepwise = unsafe { interval_enum.interval.stepwise };
-                if stepwise.max.numerator > 0 && stepwise.max.denominator > 0 {
-                    intervals.push(Fraction {
-                        numerator: stepwise.max.numerator,
-                        denominator: stepwise.max.denominator,
-                    });
+                if let Some(fps) = interval_to_fps(stepwise.min.numerator, stepwise.min.denominator) {
+                    intervals.push(fps);
                 }
             }
             V4L2_FRMIVAL_TYPE_CONTINUOUS => {
@@ -945,10 +994,25 @@ pub fn enumerate_frame_intervals(
             }
         }
 
-        interval_enum.index += 1;
+        index += 1;
     }
 
     Ok(intervals)
+}
+
+/// Convert a kernel frame-interval fraction (seconds per frame) into an fps
+/// fraction. The kernel reports intervals as time per frame — e.g. 1/60 s
+/// for 60 fps — while the rest of this module reasons in fps, so invert:
+/// fps = denominator / numerator. Returns `None` for degenerate intervals
+/// (numerator or denominator zero).
+fn interval_to_fps(numerator: u32, denominator: u32) -> Option<Fraction> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    Some(Fraction {
+        numerator: denominator,
+        denominator: numerator,
+    })
 }
 
 // ================================================================
@@ -958,13 +1022,34 @@ pub fn enumerate_frame_intervals(
 /// FPS tolerance percentage for NTSC/PAL differences (5%).
 const FPS_TOLERANCE: f64 = 0.05;
 
+/// Pixel formats the capture/convert path can actually decode downstream.
+///
+/// NV12 and YUYV route through the raw YUV pipeline (split planes → GPU
+/// upload → shader conversion); MJPG routes through the FFmpeg MJPEG
+/// decoder. Anything else (P010, H264, …) has no decode path here and must
+/// be filtered out of negotiation rather than offered as a fallback.
+fn is_decodable(pixelformat: u32) -> bool {
+    matches!(
+        CaptureFormatKind::from_pixelformat(pixelformat),
+        CaptureFormatKind::NV12 | CaptureFormatKind::YUYV | CaptureFormatKind::MJPG
+    )
+}
+
 /// Negotiate the best format for a device given its supported formats and user's target spec.
 ///
-/// Strategy:
-/// 1. Iterate formats in device-adjusted priority order (MacroSilicon devices skip MJPG)
-/// 2. For each format, find the closest matching resolution+fps
-/// 3. Return the first format that has at least one compatible combo
-/// 4. If no exact match, pick the highest resolution at the highest fps available
+/// Strategy (selection happens in [`select_best_format`]):
+/// 1. Filter out pixel formats the capture/convert path cannot decode.
+/// 2. Prefer an exact resolution match over any other resolution — a larger
+///    resolution never replaces an exact-resolution candidate.
+/// 3. Among candidates at that resolution, prefer the highest fps that meets
+///    the target (within [`FPS_TOLERANCE`]); if none meets it, the closest
+///    fps below the target.
+/// 4. Break remaining ties by device-adjusted format priority (MacroSilicon
+///    devices rank YUYV above MJPG), then by resolution.
+///
+/// The MacroSilicon special case stays a ranking, not a hard filter: those
+/// cards may lack NV12, and MJPG remains available as a fallback (AGENTS.md:
+/// "MacroSilicon cards may lack NV12 and need the MJPEG fallback").
 pub fn negotiate_format(
     supported: &[SupportedFormat],
     target: &TargetSpec,
@@ -976,145 +1061,16 @@ pub fn negotiate_format(
         .map(|f| f.description.clone())
         .collect();
 
-    // Build a priority map using device-aware priority (skips MJPG for MacroSilicon)
-    let priority_list = device_aware_priority(device_name);
-    let priority_map: std::collections::HashMap<&str, usize> = priority_list
-        .iter()
-        .enumerate()
-        .map(|(i, &name)| (name, i))
-        .collect();
-
-    // Sort supported formats by priority (lower index = higher priority)
-    let mut sorted_formats: Vec<&SupportedFormat> = supported.iter().collect();
-    sorted_formats.sort_by_key(|f| {
-        let name = pixelformat_to_name(f.pixelformat);
-        *priority_map.get(name).unwrap_or(&usize::MAX)
-    });
-
-    // Track the best fallback (highest resolution at highest fps) across all formats
-    let mut best_fallback: Option<NegotiatedFormat> = None;
-
-    for fmt in &sorted_formats {
-        for fs in &fmt.frame_sizes {
-            // Find closest fps to target
-            let best_fps = find_closest_fps(&fs.intervals, target.fps);
-
-            if let Some((num, den)) = best_fps {
-                let is_exact_res = fs.width == target.width && fs.height == target.height;
-                let fps_val = num as f64 / den as f64;
-                let is_exact_fps = (fps_val - target.fps as f64).abs()
-                    < FPS_TOLERANCE * target.fps as f64;
-
-                if is_exact_res {
-                    // Exact resolution match — this is the best we can do for this format
-                    let nf = NegotiatedFormat {
-                        pixelformat: fmt.pixelformat,
-                        description: fmt.description.clone(),
-                        width: fs.width,
-                        height: fs.height,
-                        fps_numerator: num,
-                        fps_denominator: den,
-                        requested: target.clone(),
-                    };
-
-                    // If exact everything, check if we have a better fallback first.
-                    // A higher-priority format with exact resolution is preferred even
-                    // if its fps doesn't match exactly (e.g., YUYV@60fps preferred over
-                    // MJPG@30fps when target is 1920x1080@30fps).
-                    if is_exact_fps {
-                        // If we have a higher-priority fallback with exact resolution,
-                        // prefer that over this lower-priority exact-fps match
-                        let should_return = match &best_fallback {
-                            Some(existing) => {
-                                let existing_name = pixelformat_to_name(existing.pixelformat);
-                                let new_name = pixelformat_to_name(fmt.pixelformat);
-                                let existing_prio = *priority_map.get(existing_name).unwrap_or(&usize::MAX);
-                                let new_prio = *priority_map.get(new_name).unwrap_or(&usize::MAX);
-                                // Only return early if this format is same or higher priority
-                                new_prio <= existing_prio
-                            }
-                            None => true,
-                        };
-
-                        if should_return {
-                            debug!(
-                                "Exact match: {} {}x{} @ {}/{}fps",
-                                nf.description, nf.width, nf.height, num, den
-                            );
-                            return Ok(nf);
-                        }
-                    }
-
-                    // Exact resolution but fps is close — also accept (NTSC/PAL tolerance)
-                    let has_close_fps = fs.intervals.iter().any(|iv| {
-                        let diff = (iv.as_f64() - target.fps as f64).abs();
-                        diff < FPS_TOLERANCE * target.fps as f64
-                    });
-                    if has_close_fps {
-                        // Check priority against existing fallback before returning
-                        let should_return = match &best_fallback {
-                            Some(existing) => {
-                                let existing_name = pixelformat_to_name(existing.pixelformat);
-                                let new_name = pixelformat_to_name(fmt.pixelformat);
-                                let existing_prio = *priority_map.get(existing_name).unwrap_or(&usize::MAX);
-                                let new_prio = *priority_map.get(new_name).unwrap_or(&usize::MAX);
-                                new_prio <= existing_prio
-                            }
-                            None => true,
-                        };
-                        if should_return {
-                            debug!(
-                                "Close match: {} {}x{} @ {}/{}fps (target {}fps)",
-                                nf.description, nf.width, nf.height, num, den, target.fps
-                            );
-                            return Ok(nf);
-                        }
-                    }
-
-                    // Exact resolution but fps doesn't match — store as fallback.
-                    // Prefer higher-priority format over lower-priority exact-fps matches.
-                    if let Some(ref existing) = best_fallback {
-                        let existing_name = pixelformat_to_name(existing.pixelformat);
-                        let new_name = pixelformat_to_name(fmt.pixelformat);
-                        let existing_prio = *priority_map.get(existing_name).unwrap_or(&usize::MAX);
-                        let new_prio = *priority_map.get(new_name).unwrap_or(&usize::MAX);
-                        if new_prio < existing_prio {
-                            best_fallback = Some(nf);
-                        }
-                    } else {
-                        best_fallback = Some(nf);
-                    }
-                } else {
-                    // Resolution doesn't match — store as potential fallback
-                    // Prefer higher resolution (closer to target)
-                    let existing_score = best_fallback.as_ref().map(|nf| nf.width * nf.height);
-                    let new_score = fs.width * fs.height;
-                    if existing_score.is_none() || new_score > existing_score.unwrap() {
-                        let nf = NegotiatedFormat {
-                            pixelformat: fmt.pixelformat,
-                            description: fmt.description.clone(),
-                            width: fs.width,
-                            height: fs.height,
-                            fps_numerator: num,
-                            fps_denominator: den,
-                            requested: target.clone(),
-                        };
-                        best_fallback = Some(nf);
-                    }
-                }
-            }
-        }
-    }
-
-    // Return the best fallback or error
-    match best_fallback {
+    match select_best_format(supported, target, device_name) {
         Some(nf) => {
-            // If the fallback resolution is significantly smaller than target
-            // (less than 50% in either dimension), treat it as incompatible.
+            // If the negotiated resolution is significantly smaller than the
+            // target (less than 50% in either dimension), treat it as
+            // incompatible. Exact-resolution matches are exempt by
+            // construction (w == target.width, h == target.height).
             let res_too_small = nf.width < target.width / 2 || nf.height < target.height / 2;
             if res_too_small {
                 debug!(
-                    "Fallback resolution {}x{} is too small for target {}x{} — treating as no compatible format",
+                    "Negotiated resolution {}x{} is too small for target {}x{} — treating as no compatible format",
                     nf.width, nf.height, target.width, target.height
                 );
                 return Err(NegotiationError {
@@ -1122,7 +1078,7 @@ pub fn negotiate_format(
                 });
             }
             debug!(
-                "Fallback: {} {}x{} @ {}/{}fps (target {}x{} @ {}fps)",
+                "Negotiated: {} {}x{} @ {}/{}fps (target {}x{} @ {}fps)",
                 nf.description, nf.width, nf.height, nf.fps_numerator,
                 nf.fps_denominator, target.width, target.height, target.fps
             );
@@ -1134,30 +1090,82 @@ pub fn negotiate_format(
     }
 }
 
-/// Find the closest fps value to the target from a list of fractions.
-fn find_closest_fps(intervals: &[Fraction], target_fps: u32) -> Option<(u32, u32)> {
-    if intervals.is_empty() {
-        return None;
-    }
+/// Pure format/size selection, split out of [`negotiate_format`] so it can be
+/// unit-tested without hardware. Returns the best [`NegotiatedFormat`], or
+/// `None` when no decodable candidate exists at all.
+///
+/// Candidate ordering (best first):
+/// 1. exact requested resolution (`!exact_res` ascending)
+/// 2. fps meets the target within [`FPS_TOLERANCE`] (`!meets` ascending)
+/// 3. highest fps (`Reverse(fps)`) — for candidates below the target this is
+///    the closest one
+/// 4. device-adjusted format priority (MacroSilicon: YUYV before MJPG)
+/// 5. larger resolution (`Reverse(pixels)`)
+fn select_best_format(
+    supported: &[SupportedFormat],
+    target: &TargetSpec,
+    device_name: Option<&str>,
+) -> Option<NegotiatedFormat> {
+    let priority_list = device_aware_priority(device_name);
+    let priority_map: std::collections::HashMap<&str, usize> = priority_list
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| (name, i))
+        .collect();
+    let priority_of = |pf: u32| -> usize {
+        *priority_map
+            .get(pixelformat_to_name(pf))
+            .unwrap_or(&usize::MAX)
+    };
 
-    let target = target_fps as f64;
-    let mut best: Option<(f64, Fraction)> = None;
+    // A candidate meets the target when its fps is at least the target minus
+    // the NTSC/PAL tolerance (e.g. 59.94 counts as 60).
+    let meets_threshold = target.fps as f64 * (1.0 - FPS_TOLERANCE);
 
-    for iv in intervals {
-        let fps = iv.as_f64();
-        let diff = (fps - target).abs();
-        match &best {
-            Some((best_diff, _)) if diff < *best_diff => {
-                best = Some((diff, iv.clone()));
+    let mut best: Option<(
+        (bool, bool, std::cmp::Reverse<f64>, usize, std::cmp::Reverse<u64>),
+        NegotiatedFormat,
+    )> = None;
+
+    for fmt in supported.iter().filter(|f| is_decodable(f.pixelformat)) {
+        for fs in &fmt.frame_sizes {
+            for iv in &fs.intervals {
+                let fps = iv.as_f64();
+                if fps <= 0.0 {
+                    continue;
+                }
+                let exact_res = fs.width == target.width && fs.height == target.height;
+                let meets = fps >= meets_threshold;
+                let key = (
+                    !exact_res,
+                    !meets,
+                    std::cmp::Reverse(fps),
+                    priority_of(fmt.pixelformat),
+                    std::cmp::Reverse(u64::from(fs.width) * u64::from(fs.height)),
+                );
+                let better = match &best {
+                    Some((best_key, _)) => key < *best_key,
+                    None => true,
+                };
+                if better {
+                    best = Some((
+                        key,
+                        NegotiatedFormat {
+                            pixelformat: fmt.pixelformat,
+                            description: fmt.description.clone(),
+                            width: fs.width,
+                            height: fs.height,
+                            fps_numerator: iv.numerator,
+                            fps_denominator: iv.denominator,
+                            requested: target.clone(),
+                        },
+                    ));
+                }
             }
-            None => {
-                best = Some((diff, iv.clone()));
-            }
-            _ => {}
         }
     }
 
-    best.map(|(_, iv)| (iv.numerator, iv.denominator))
+    best.map(|(_, nf)| nf)
 }
 
 // ================================================================
@@ -2699,6 +2707,12 @@ mod tests {
     // ---- Task 9.0.3: negotiate_format tests ----
 
     /// Helper to create a SupportedFormat with discrete frame sizes.
+    ///
+    /// Interval tuples are KERNEL-shaped — seconds per frame, exactly what
+    /// `VIDIOC_ENUM_FRAMEINTERVALS` reports (e.g. `(1, 60)` for 60 fps).
+    /// They go through the same [`interval_to_fps`] conversion the real
+    /// enumeration uses; degenerate intervals (zero numerator/denominator)
+    /// are dropped.
     fn make_format(
         pf: u32,
         desc: &str,
@@ -2711,7 +2725,7 @@ mod tests {
                 height: h,
                 intervals: intervals
                     .into_iter()
-                    .map(|(n, d)| Fraction { numerator: n, denominator: d })
+                    .filter_map(|(n, d)| interval_to_fps(n, d))
                     .collect(),
             })
             .collect();
@@ -2729,14 +2743,14 @@ mod tests {
                 V4L2_PIX_FMT_NV12,
                 "NV12",
                 vec![
-                    (1920, 1080, vec![(60000, 1001), (60, 1)]),
-                    (2560, 1440, vec![(60, 1)]),
+                    (1920, 1080, vec![(1001, 60000), (1, 60)]),
+                    (2560, 1440, vec![(1, 60)]),
                 ],
             ),
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -2756,7 +2770,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(1920, 1080, vec![(60000, 1001)])], // ~59.94fps
+                vec![(1920, 1080, vec![(1001, 60000)])], // ~59.94fps (kernel interval)
             ),
         ];
 
@@ -2777,7 +2791,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(3840, 2160, vec![(30, 1)])], // 4K30
+                vec![(3840, 2160, vec![(1, 30)])], // 4K30
             ),
         ];
 
@@ -2798,12 +2812,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -2820,7 +2834,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(640, 480, vec![(30, 1)])], // Very low res
+                vec![(640, 480, vec![(1, 30)])], // Very low res
             ),
         ];
 
@@ -2837,12 +2851,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
             make_format(
                 V4L2_PIX_FMT_MJPEG,
                 "MJPEG",
-                vec![(1920, 1080, vec![(30, 1)])],
+                vec![(1920, 1080, vec![(1, 30)])],
             ),
         ];
 
@@ -2890,7 +2904,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(3840, 2160, vec![(30, 1)])],
+                vec![(3840, 2160, vec![(1, 30)])],
             ),
         ];
 
@@ -2910,7 +2924,7 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(3840, 2160, vec![(30, 1)])], // Device only supports 4K30
+                vec![(3840, 2160, vec![(1, 30)])], // Device only supports 4K30
             ),
         ];
 
@@ -2930,12 +2944,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_NV12,
                 "NV12",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
@@ -2944,6 +2958,204 @@ mod tests {
 
         // Even if user targets YUYV, NV12 is preferred by priority
         assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
+    }
+
+    // ---- V4L2 interval conversion + selection tests (format-negotiation fix) ----
+
+    #[test]
+    fn test_interval_to_fps() {
+        // Kernel intervals are time per frame: 1/60 s == 60 fps.
+        let fps = interval_to_fps(1, 60).expect("1/60 s should convert");
+        assert_eq!((fps.numerator, fps.denominator), (60, 1));
+
+        let fps = interval_to_fps(1, 30).expect("1/30 s should convert");
+        assert_eq!((fps.numerator, fps.denominator), (30, 1));
+
+        // NTSC: 1001/60000 s per frame == 60000/1001 ≈ 59.94 fps.
+        let fps = interval_to_fps(1001, 60000).expect("1001/60000 s should convert");
+        assert_eq!((fps.numerator, fps.denominator), (60000, 1001));
+
+        // Degenerate intervals are rejected.
+        assert!(interval_to_fps(0, 60).is_none());
+        assert!(interval_to_fps(60, 0).is_none());
+    }
+
+    #[test]
+    fn test_make_format_converts_kernel_intervals() {
+        // make_format feeds kernel-shaped intervals (seconds per frame);
+        // the stored Fraction must be fps-shaped (60 fps == 1/60 s per
+        // frame) and degenerate intervals must be dropped.
+        let fmt = make_format(
+            V4L2_PIX_FMT_NV12,
+            "NV12",
+            vec![(1920, 1080, vec![(1, 60), (0, 30), (30, 0)])],
+        );
+        assert_eq!(fmt.frame_sizes.len(), 1);
+        assert_eq!(fmt.frame_sizes[0].intervals.len(), 1);
+        let iv = &fmt.frame_sizes[0].intervals[0];
+        assert_eq!((iv.numerator, iv.denominator), (60, 1));
+    }
+
+    #[test]
+    fn test_select_best_format_table() {
+        // Fourcc literals for formats the capture path cannot decode
+        // (next_frame has no decode route for them).
+        const PIX_FMT_P010: u32 = 0x3031_3050; // 'P','0','1','0'
+        const PIX_FMT_H264: u32 = 0x3436_3248; // 'H','2','6','4'
+
+        // Each case: (name, supported formats, target, device, expected pick).
+        // Intervals are kernel-shaped (seconds per frame) via make_format;
+        // the expected pick carries fps-shaped (numerator, denominator).
+        let cases: Vec<(
+            &str,
+            Vec<SupportedFormat>,
+            TargetSpec,
+            Option<&str>,
+            Option<(u32, u32, u32, u32, u32)>,
+        )> = vec![
+            (
+                "Elgato-like: P010 filtered out, exact 1440p60 NV12 beats YUYV",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![
+                            (1280, 720, vec![(1, 30), (1, 60)]),
+                            (1920, 1080, vec![(1, 30), (1, 60)]),
+                            (2560, 1440, vec![(1, 30), (1, 60)]),
+                            (3840, 2160, vec![(1, 30), (1, 60)]),
+                        ],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![
+                            (1280, 720, vec![(1, 30), (1, 60)]),
+                            (1920, 1080, vec![(1, 30), (1, 60)]),
+                            (2560, 1440, vec![(1, 30), (1, 60)]),
+                            (3840, 2160, vec![(1, 30), (1, 60)]),
+                        ],
+                    ),
+                    make_format(PIX_FMT_P010, "P010", vec![(2560, 1440, vec![(1, 60)])]),
+                ],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                Some("Elgato HD60 X"),
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 60, 1)),
+            ),
+            (
+                "MacroSilicon: YUYV capped at 5fps, MJPG 1080p60 wins as fallback",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1280, 720, vec![(1, 5)]), (1920, 1080, vec![(1, 5)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                Some("Macrosilicon USB3 Capture"),
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Exact resolution beats a smaller decodable format",
+                vec![
+                    make_format(V4L2_PIX_FMT_NV12, "NV12", vec![(1280, 720, vec![(1, 60)])]),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 60, 1)),
+            ),
+            (
+                "fps target beats format priority when preferred format can't hit it",
+                vec![
+                    make_format(V4L2_PIX_FMT_YUYV, "YUYV", vec![(1920, 1080, vec![(1, 5)])]),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Exact resolution is never replaced by a larger resolution",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(2560, 1440, vec![(1, 30)]), (3840, 2160, vec![(1, 60)])],
+                )],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 30, 1)),
+            ),
+            (
+                "Undecodable-only device yields no candidate",
+                vec![
+                    make_format(PIX_FMT_P010, "P010", vec![(1920, 1080, vec![(1, 60)])]),
+                    make_format(PIX_FMT_H264, "H264", vec![(1920, 1080, vec![(1, 30)])]),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                None,
+            ),
+            (
+                "Exact resolution wins even when it misses the fps target",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(2560, 1440, vec![(1, 25)]), (1920, 1080, vec![(1, 60)])],
+                )],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 25, 1)),
+            ),
+            (
+                "MacroSilicon: equal-fps MJPG loses to YUYV priority",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                Some("Macrosilicon USB3 Capture"),
+                Some((V4L2_PIX_FMT_YUYV, 1920, 1080, 60, 1)),
+            ),
+        ];
+
+        for (name, supported, target, device, expected) in cases {
+            let result = select_best_format(&supported, &target, device);
+            match expected {
+                Some((pf, w, h, fps_num, fps_den)) => {
+                    let nf = result.unwrap_or_else(|| panic!("{name}: expected a pick, got None"));
+                    assert_eq!(nf.pixelformat, pf, "{name}: wrong pixelformat");
+                    assert_eq!((nf.width, nf.height), (w, h), "{name}: wrong resolution");
+                    assert_eq!(
+                        (nf.fps_numerator, nf.fps_denominator),
+                        (fps_num, fps_den),
+                        "{name}: wrong fps"
+                    );
+                }
+                None => assert!(result.is_none(), "{name}: expected no candidate"),
+            }
+        }
     }
 
     // ---- Task 9.2.1: CaptureFormatKind tests ----
@@ -3410,12 +3622,12 @@ mod tests {
             make_format(
                 V4L2_PIX_FMT_MJPEG,
                 "MJPEG",
-                vec![(1920, 1080, vec![(30, 1)])],
+                vec![(1920, 1080, vec![(1, 30)])],
             ),
             make_format(
                 V4L2_PIX_FMT_YUYV,
                 "YUYV",
-                vec![(1920, 1080, vec![(60, 1)])],
+                vec![(1920, 1080, vec![(1, 60)])],
             ),
         ];
 
