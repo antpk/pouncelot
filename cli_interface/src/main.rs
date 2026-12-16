@@ -836,14 +836,11 @@ fn main() {
 
         let mut pipeline = core_pipeline::audio::AudioPipeline::new(audio_config);
 
-        // Register capture streams for all enabled devices (they start lazily)
+        // Register capture streams for all enabled devices (they start lazily).
+        // Use the same per-device gate as the config loop above, so a device's
+        // own `audio_enabled: false` skips registration here too.
         for device in &config.devices {
-            let per_device_audio = config.audio.per_device.get(&device.name);
-            let is_audio_enabled = per_device_audio
-                .and_then(|d| d.audio_enabled)
-                .unwrap_or(config.audio.enabled);
-
-            if !is_audio_enabled {
+            if !device.is_audio_enabled() {
                 continue;
             }
 
