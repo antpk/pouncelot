@@ -1243,7 +1243,9 @@ fn main() {
         for sig in signals.forever() {
             if sig == signal_hook::consts::SIGTERM || sig == signal_hook::consts::SIGINT {
                 info!("Signal {} received, sending Shutdown event", sig);
-                if let Some(proxy) = &*proxy_holder.lock().unwrap() {
+                // Poison-safe: a panicked writer must not prevent the signal
+                // handler from reading the proxy and shutting the app down.
+                if let Some(proxy) = &*proxy_holder.lock().unwrap_or_else(|e| e.into_inner()) {
                     if proxy.send_event(windowing::WindowCommand::Shutdown).is_ok() {
                         info!("Shutdown event sent to winit event loop");
                     } else {
@@ -1260,11 +1262,14 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    if let Err(e) = wm.run(frame_rx, device_state_rx, redraw_proxy_clone) {
+    let run_result = wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
+    if let Err(e) = &run_result {
         // Event loop could not be created (e.g. no usable display) or failed
-        // to run. Report clearly and exit non-zero instead of panicking.
+        // to run. Report now so the message survives even if the shutdown
+        // sequence below exits without joining the capture thread; the
+        // shutdown itself still runs (capture-thread join, device monitor
+        // stop) and the process exits non-zero at the end.
         error!("Event loop failed to start or run: {}", e);
-        std::process::exit(1);
     }
 
     // Shutdown sequence — execute in reverse dependency order
@@ -1302,7 +1307,7 @@ fn main() {
     }
     if !capture_handle.is_finished() {
         warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
-        std::process::exit(0);
+        std::process::exit(if run_result.is_err() { 1 } else { 0 });
     }
     if let Err(e) = capture_handle.join() {
         error!("Capture thread panicked: {:?}", e);
@@ -1318,6 +1323,12 @@ fn main() {
     // (joined above, with a bounded wait on the capture thread). Never signal
     // other PIDs: the old `pgrep -f project-x` cleanup matched unrelated
     // processes (editors, cargo, other instances) and killed them.
+
+    if run_result.is_err() {
+        // The event loop failed (reported above); shutdown completed, but
+        // the run error still means a non-zero exit.
+        std::process::exit(1);
+    }
 
     info!("Shutdown complete (exit code 0)");
 }
