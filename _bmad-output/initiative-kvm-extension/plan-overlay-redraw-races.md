@@ -3,7 +3,7 @@ title: "Close overlay redraw races and edge cases from review"
 type: bugfix
 ticket: none
 created: 2026-12-16
-status: in-progress
+status: built
 baseline_revision: cc88071
 route: oneshot
 route_source: pinned
@@ -68,10 +68,13 @@ Fixing these closes correctness gaps in the redraw contract that would manifest 
 - Item 5 divergence from spec wording: at HEAD `needs_repaint()` already reaches error expiry indirectly through `has_active_feedback()` (which ORs a 5 s error check). The spec's ask ("add `error_visible()` … to `needs_repaint()`, keep `has_active_feedback()` consistent") is satisfied by extracting `error_visible()` as the single source of truth, using it in both `has_active_feedback()` and as an explicit clause in `needs_repaint()`.
 - Item 2 test impact: existing tests `overlay_redraw_clear_frame_bypasses_throttle` and `overlay_redraw_generation_change_bypasses_throttle` assert the bypass behaviour and must be rewritten to assert throttling within the interval and firing after it. The live-overlay throttle test's 16 ms boundary becomes 15 ms.
 - TelemetryStrip test gotcha: `record()` no-ops within 16 ms of `last_update` (default = construction time), so telemetry tests must age `overlay.telemetry.last_update` first (settable from the in-file test module).
+- Built 2026-12-16 as commits 6fa6487 (item 1), 09abbda (item 2), 1dd219f (item 3), 84a0185 (item 4), 2e151ed (item 5), 304fa66 (item 6), c492ac6 (item 7) on `fix/overlay-redraw-races`, baseline cc88071. No further divergences beyond those noted above.
+- Verification: `make native-check` clean (0 warnings); `make native-test` (single-threaded) all green — windowing 110 passed / 0 failed, incl. rewritten throttle tests, error-overlay repaint lifecycle, generation-bump, telemetry freshness/staleness, and "See-only" pill suppression; full workspace 0 failures.
 
 ## Plan Change Log
 
 - 2026-12-16: Plan created from review findings (7 items), route=oneshot pinned by requester.
+- 2026-12-16: All 7 items implemented, committed, and verified; status → built.
 
 ## Review Triage Log
 
