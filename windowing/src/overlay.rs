@@ -323,39 +323,35 @@ impl Overlay {
     /// painter-based egui areas on top of the video surface.
     pub fn render(&self, ctx: &egui::Context) {
         let viewport = ctx.content_rect();
-        let size = viewport.size();
 
-        egui::Area::new(egui::Id::new("overlay"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::ZERO)
-            .interactable(false)
-            .show(ctx, |ui| {
-                ui.set_min_size(size);
-                self.render_error_overlay(ui, viewport);
-                self.render_instability_border(ui, viewport);
-                self.render_feed_flash(ui, viewport);
-                self.render_pulse(ui, viewport);
-                self.render_osd_panel(ui, viewport);
-                self.render_toggle_indicator(ui, viewport);
-                self.render_kvm_status_pill(ui, viewport);
-                self.telemetry.render(ui);
-            });
+        // A layer painter (not an egui::Area): Areas get an invisible sizing
+        // pass on first show and a fade-in, which would hide or delay
+        // short-lived indicators.
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
+        self.render_error_overlay(&p, viewport);
+        self.render_instability_border(&p, viewport);
+        self.render_feed_flash(&p, viewport);
+        self.render_pulse(&p, viewport);
+        self.render_osd_panel(&p, viewport);
+        self.render_toggle_indicator(&p, viewport);
+        self.render_kvm_status_pill(&p, viewport);
+        self.telemetry.render(&p);
 
         // Note: Edge zone indicators are rendered separately by WindowManager
         // via Overlay::render_active_edges() to avoid borrow conflicts.
     }
 
     /// Full-screen dim + red border + centred panel with the error message.
-    fn render_error_overlay(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_error_overlay(&self, p: &egui::Painter, viewport: Rect) {
         let error = self.get_error_state();
         if error == ErrorState::None {
             return;
         }
 
         // Dim the whole screen.
-        ui.painter().rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
+        p.rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
         // Red border around the window edge.
-        ui.painter().rect_stroke(
+        p.rect_stroke(
             viewport,
             0.0,
             Stroke::new(4.0, COLOR_ERROR),
@@ -364,20 +360,20 @@ impl Overlay {
 
         // Centred panel with the error text.
         let text = error.to_string();
-        let galley = layout_text(ui.ctx(), &text, FontId::proportional(22.0), COLOR_ERROR);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(22.0), COLOR_ERROR);
         let pad = 16.0;
         let center = viewport.center();
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
-        ui.painter().rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        ui.painter().galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
-    fn render_instability_border(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_instability_border(&self, p: &egui::Painter, viewport: Rect) {
         if !self.instability {
             return;
         }
-        ui.painter().rect_stroke(
+        p.rect_stroke(
             viewport,
             0.0,
             Stroke::new(4.0, Color32::from_rgb(255, 216, 64)),
@@ -386,34 +382,34 @@ impl Overlay {
     }
 
     /// Large centred "Feed {n}" panel for a brief period after a feed switch.
-    fn render_feed_flash(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_feed_flash(&self, p: &egui::Painter, viewport: Rect) {
         let flash = match &self.feed_flash {
             Some(f) if f.start.elapsed() < Duration::from_millis(500) => f,
             _ => return,
         };
         let text = format!("Feed {}", flash.feed);
-        let galley = layout_text(ui.ctx(), &text, FontId::proportional(40.0), OVERLAY_TEXT);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(40.0), OVERLAY_TEXT);
         let pad = 20.0;
         let center = viewport.center();
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
-        ui.painter().rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        ui.painter().galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
     /// Pulse confirmation dot in the top-right corner.
-    fn render_pulse(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_pulse(&self, p: &egui::Painter, viewport: Rect) {
         let pulse = match &self.pulse {
             Some(p) if p.start.elapsed() < Duration::from_millis(300) => p,
             _ => return,
         };
         let corner = viewport.max - Vec2::splat(20.0);
-        ui.painter().circle_filled(corner, 8.0, pulse.color.egui_color());
+        p.circle_filled(corner, 8.0, pulse.color.egui_color());
     }
 
     /// Top-right OSD panel: status dot, device name, resolution/format line,
     /// and KVM connection status. Fades out over the last `OSD_FADE_MS` of the
     /// visibility window.
-    fn render_osd_panel(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_osd_panel(&self, p: &egui::Painter, viewport: Rect) {
         if !self.is_osd_visible() {
             return;
         }
@@ -448,12 +444,12 @@ impl Overlay {
         let text_color = with_alpha(OVERLAY_TEXT, fade);
         let dim_color = with_alpha(OVERLAY_TEXT_DIM, fade);
 
-        let name_galley = layout_text(ui.ctx(), name, name_font, text_color);
+        let name_galley = layout_text(p.ctx(), name, name_font, text_color);
         let resolution_galley = resolution_line
             .as_deref()
-            .map(|s| layout_text(ui.ctx(), s, small_font.clone(), dim_color));
+            .map(|s| layout_text(p.ctx(), s, small_font.clone(), dim_color));
         let kvm_galley = kvm_line
-            .map(|s| layout_text(ui.ctx(), s, small_font, with_alpha(kvm_status_color(s), fade)));
+            .map(|s| layout_text(p.ctx(), s, small_font, with_alpha(kvm_status_color(s), fade)));
 
         let pad = 10.0;
         let dot_radius = 5.0;
@@ -478,7 +474,7 @@ impl Overlay {
             ),
             Vec2::new(width, height),
         );
-        ui.painter().rect(
+        p.rect(
             panel,
             OVERLAY_CORNER_RADIUS,
             with_alpha(OVERLAY_PANEL_FILL, fade),
@@ -492,27 +488,27 @@ impl Overlay {
             panel.left() + pad + dot_radius,
             panel.top() + pad + name_galley.size().y / 2.0,
         );
-        ui.painter().circle_filled(dot_center, dot_radius, with_alpha(dot_color, fade));
+        p.circle_filled(dot_center, dot_radius, with_alpha(dot_color, fade));
 
         // Text lines, left-aligned after the dot.
         let text_x = panel.left() + pad + 2.0 * dot_radius + dot_gap;
         let mut y = panel.top() + pad;
         let name_height = name_galley.size().y;
-        ui.painter().galley(Pos2::new(text_x, y), name_galley, text_color);
+        p.galley(Pos2::new(text_x, y), name_galley, text_color);
         y += name_height + line_gap;
         if let Some(galley) = resolution_galley {
             let line_height = galley.size().y;
-            ui.painter().galley(Pos2::new(text_x, y), galley, dim_color);
+            p.galley(Pos2::new(text_x, y), galley, dim_color);
             y += line_height + line_gap;
         }
         if let Some((status, galley)) = kvm_line.zip(kvm_galley) {
-            ui.painter().galley(Pos2::new(text_x, y), galley, with_alpha(kvm_status_color(status), fade));
+            p.galley(Pos2::new(text_x, y), galley, with_alpha(kvm_status_color(status), fade));
         }
     }
 
     /// Top-centre pill announcing KVM state changes: "KVM ACTIVE" (green tint)
     /// or "KVM PASSIVE" (amber tint), with a fade-in/hold/fade-out alpha envelope.
-    fn render_toggle_indicator(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_toggle_indicator(&self, p: &egui::Painter, viewport: Rect) {
         let (color, start) = match self.kvm_toggle_flash {
             Some(v) => v,
             None => return,
@@ -539,19 +535,19 @@ impl Overlay {
         let alpha = alpha.clamp(0.0, 1.0);
         let _ = TOGGLE_HOLD_MS; // hold is the implicit region between the two fades
 
-        let galley = layout_text(ui.ctx(), label, FontId::proportional(18.0), with_alpha(Color32::WHITE, alpha));
+        let galley = layout_text(p.ctx(), label, FontId::proportional(18.0), with_alpha(Color32::WHITE, alpha));
         let pad = Vec2::new(16.0, 8.0);
         let size = galley.size() + pad * 2.0;
         let center = Pos2::new(viewport.center().x, viewport.min.y + OVERLAY_MARGIN + size.y / 2.0);
         let pill = Rect::from_center_size(center, size);
-        ui.painter().rect(pill, size.y / 2.0, with_alpha(tint, alpha), Stroke::NONE, StrokeKind::Middle);
-        ui.painter().galley(center - galley.size() / 2.0, galley, Color32::WHITE);
+        p.rect(pill, size.y / 2.0, with_alpha(tint, alpha), Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, Color32::WHITE);
     }
 
     /// Small bottom-left pill with the KVM connection status, shown only when
     /// the OSD panel is hidden and the status is not "Connected", so problems
     /// stay visible.
-    fn render_kvm_status_pill(&self, ui: &egui::Ui, viewport: Rect) {
+    fn render_kvm_status_pill(&self, p: &egui::Painter, viewport: Rect) {
         if self.is_osd_visible() {
             return;
         }
@@ -560,7 +556,7 @@ impl Overlay {
             _ => return,
         };
         let color = kvm_status_color(status);
-        let galley = layout_text(ui.ctx(), status, FontId::proportional(13.0), color);
+        let galley = layout_text(p.ctx(), status, FontId::proportional(13.0), color);
         let pad = Vec2::new(10.0, 5.0);
         let size = galley.size() + pad * 2.0;
         // Sit above the telemetry strip when it is visible.
@@ -570,8 +566,8 @@ impl Overlay {
             Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y),
             size,
         );
-        ui.painter().rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        ui.painter().galley(pill.min + pad, galley, color);
+        p.rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(pill.min + pad, galley, color);
     }
 
     /// Render edge zone indicators given active edges and window size.
@@ -588,42 +584,37 @@ impl Overlay {
         let edge_color = Color32::from_rgba_premultiplied(0, 255, 255, 60); // Semi-transparent cyan
         let line_thickness = 2.0;
 
-        egui::Area::new(egui::Id::new("edge-indicators"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_min_size(viewport.size());
-                let rect = ui.max_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edge-indicators")));
+        let rect = viewport;
 
-                if active_edges.contains(&crate::input::Edge::Top) {
-                    ui.painter().hline(
-                        egui::Rangef::new(rect.left(), rect.right()),
-                        rect.top() + line_thickness,
-                        Stroke::new(line_thickness, edge_color),
-                    );
-                }
-                if active_edges.contains(&crate::input::Edge::Bottom) {
-                    ui.painter().hline(
-                        egui::Rangef::new(rect.left(), rect.right()),
-                        rect.bottom() - line_thickness,
-                        Stroke::new(line_thickness, edge_color),
-                    );
-                }
-                if active_edges.contains(&crate::input::Edge::Left) {
-                    ui.painter().vline(
-                        rect.left() + line_thickness,
-                        egui::Rangef::new(rect.top(), rect.bottom()),
-                        Stroke::new(line_thickness, edge_color),
-                    );
-                }
-                if active_edges.contains(&crate::input::Edge::Right) {
-                    ui.painter().vline(
-                        rect.right() - line_thickness,
-                        egui::Rangef::new(rect.top(), rect.bottom()),
-                        Stroke::new(line_thickness, edge_color),
-                    );
-                }
-            });
+        if active_edges.contains(&crate::input::Edge::Top) {
+            p.hline(
+                egui::Rangef::new(rect.left(), rect.right()),
+                rect.top() + line_thickness,
+                Stroke::new(line_thickness, edge_color),
+            );
+        }
+        if active_edges.contains(&crate::input::Edge::Bottom) {
+            p.hline(
+                egui::Rangef::new(rect.left(), rect.right()),
+                rect.bottom() - line_thickness,
+                Stroke::new(line_thickness, edge_color),
+            );
+        }
+        if active_edges.contains(&crate::input::Edge::Left) {
+            p.vline(
+                rect.left() + line_thickness,
+                egui::Rangef::new(rect.top(), rect.bottom()),
+                Stroke::new(line_thickness, edge_color),
+            );
+        }
+        if active_edges.contains(&crate::input::Edge::Right) {
+            p.vline(
+                rect.right() - line_thickness,
+                egui::Rangef::new(rect.top(), rect.bottom()),
+                Stroke::new(line_thickness, edge_color),
+            );
+        }
     }
 
     /// Show the toggle indicator — a brief labelled pill at top-centre on KVM
@@ -715,19 +706,19 @@ impl TelemetryStrip {
     }
 
     /// Render the telemetry strip using egui.
-    fn render(&self, ui: &egui::Ui) {
+    fn render(&self, p: &egui::Painter) {
         if self.entries.is_empty() {
             return;
         }
 
-        let viewport = ui.ctx().content_rect();
+        let viewport = p.ctx().content_rect();
         let text = self
             .entries
             .iter()
             .map(|(label, value)| format!("{}: {}", label, value))
             .collect::<Vec<_>>()
             .join("  ");
-        let galley = layout_text(ui.ctx(), &text, FontId::proportional(12.0), OVERLAY_TEXT_DIM);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(12.0), OVERLAY_TEXT_DIM);
         let pad = Vec2::new(10.0, 5.0);
         let size = galley.size() + pad * 2.0;
         let strip = Rect::from_min_size(
@@ -738,8 +729,8 @@ impl TelemetryStrip {
             size,
         );
 
-        ui.painter().rect(strip, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        ui.painter().galley(strip.min + pad, galley, OVERLAY_TEXT_DIM);
+        p.rect(strip, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(strip.min + pad, galley, OVERLAY_TEXT_DIM);
     }
 }
 
@@ -751,9 +742,8 @@ mod tests {
     /// Runs `overlay.render` headlessly on a 1280x720 screen and collects every
     /// text shape with its screen position and size.
     ///
-    /// egui gives every [`egui::Area`] an invisible sizing pass on its first
-    /// frame (all shapes come back as `Shape::Noop`), so we run one priming
-    /// pass first and collect shapes from the second, fully faded-in pass.
+    /// A single pass must be enough: the overlay paints on a layer painter, so
+    /// there is no Area sizing pass or fade-in to hide a first-frame indicator.
     fn rendered_texts(overlay: &Overlay) -> Vec<(String, Pos2, Vec2)> {
         let ctx = egui::Context::default();
         let raw_input = |time: f64| egui::RawInput {
@@ -761,8 +751,7 @@ mod tests {
             time: Some(time),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw_input(0.0), |ctx| overlay.render(ctx.ctx()));
-        let output = ctx.run_ui(raw_input(1.0), |ctx| overlay.render(ctx.ctx()));
+        let output = ctx.run_ui(raw_input(0.0), |ctx| overlay.render(ctx.ctx()));
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect_shape(&clipped.shape, &mut texts);

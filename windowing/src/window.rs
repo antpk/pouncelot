@@ -2047,9 +2047,7 @@ impl WindowAppHandler {
                 // Mark dirty when we received frames, while a timed overlay
                 // element is live (OSD fade, feedback flash, KVM toggle), or on
                 // the live→not-live transition (one extra frame to clear it).
-                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| {
-                    o.is_osd_visible() || o.has_active_feedback() || o.has_kvm_toggle_flash()
-                });
+                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
                 let overlay_transition_off = self.overlay_was_live && !overlay_needs_repaint;
                 self.overlay_was_live = overlay_needs_repaint;
                 self.frame_dirty = collected_count > 0 || overlay_needs_repaint || overlay_transition_off;
@@ -2395,9 +2393,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Mark dirty when we received frames, while a timed overlay
                 // element is live (OSD fade, feedback flash, KVM toggle), or on
                 // the live→not-live transition (one extra frame to clear it).
-                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| {
-                    o.is_osd_visible() || o.has_active_feedback() || o.has_kvm_toggle_flash()
-                });
+                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
                 let overlay_transition_off = self.overlay_was_live && !overlay_needs_repaint;
                 self.overlay_was_live = overlay_needs_repaint;
                 self.frame_dirty = collected_count > 0 || overlay_needs_repaint || overlay_transition_off;
@@ -2669,9 +2665,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Keep redrawing while a timed overlay element is live (OSD fade,
         // feedback flash, KVM toggle indicator) even without new video frames.
         // request_redraw() is cheap: no blocking, no allocation.
-        let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| {
-            o.is_osd_visible() || o.has_active_feedback() || o.has_kvm_toggle_flash()
-        });
+        let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
         if overlay_needs_repaint {
             if let Some(window) = &self.wm.window {
                 window.request_redraw();
