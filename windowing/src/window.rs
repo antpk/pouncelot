@@ -894,14 +894,6 @@ impl WindowManager {
         self.last_frame.is_some()
     }
 
-    /// Draw a texture directly to the surface (for direct texture rendering).
-    /// This bypasses the pending frame queue.
-    pub fn draw_frame(&mut self, texture: &wgpu::Texture) {
-        if let Some(renderer) = &mut self.renderer {
-            renderer.render_texture(texture);
-        }
-    }
-
     /// Run the winit event loop, processing frames from the capture thread
     /// and device state changes from the device monitor.
     ///
@@ -947,20 +939,49 @@ impl WindowManager {
 /// Simple wgpu-based overlay renderer that draws colored rectangles on top of video.
 /// Avoids egui-wgpu's incompatible Rgb10a2Unorm pipeline by using our own shader + pipeline
 /// with the actual surface format. Shows feed info, status indicators as solid-colored rects.
+/// Max overlay rects per frame. Fixed pool so the hot path never allocates;
+/// worst case per frame is ~14 rects (OSD 2 + flash 1 + KVM toggle 1 +
+/// error 5 + telemetry 1 + instability 4).
+const MAX_RECTS: usize = 16;
+/// Bytes per uniform slot — must be a multiple of wgpu's
+/// minUniformBufferOffsetAlignment (256) for dynamic uniform offsets.
+const RECT_UNIFORM_SLOT: u64 = 256;
+/// Bytes per vertex slot: 4 verts × 2 × f32.
+const RECT_VERT_SLOT: u64 = 32;
+
+/// Vertex-buffer offset for a rect slot.
+fn rect_vert_offset(slot: usize) -> u64 {
+    slot as u64 * RECT_VERT_SLOT
+}
+
+/// Uniform-buffer offset for a rect slot — also the dynamic offset passed to
+/// `set_bind_group`.
+fn rect_uniform_offset(slot: usize) -> u64 {
+    slot as u64 * RECT_UNIFORM_SLOT
+}
+
 struct OverlayRenderer {
     /// Shader: simple solid color with optional alpha (no texture sampling)
     shader: wgpu::ShaderModule,
     /// Render pipeline
     pipeline: wgpu::RenderPipeline,
-    /// Vertex buffer - currently unused; overlay renders via temp buffers.
-    #[allow(dead_code)]
+    /// Pooled quad vertex buffer — MAX_RECTS slots of RECT_VERT_SLOT bytes,
+    /// written per rect via `queue.write_buffer` at the slot offset.
     vertex_buffer: wgpu::Buffer,
+    /// Pooled color uniform buffer — MAX_RECTS slots of RECT_UNIFORM_SLOT
+    /// bytes; the bind group selects the slot via a dynamic offset.
+    color_buffer: wgpu::Buffer,
     /// Index buffer
     index_buffer: wgpu::Buffer,
     /// Number of indices per quad
     index_count: usize,
     /// Bind group layout for color uniform
     bind_group_layout: wgpu::BindGroupLayout,
+    /// Cached bind group bound to `color_buffer`; created lazily, dropped and
+    /// recreated when `ensure_pipeline` replaces the bind group layout.
+    bind_group: Option<wgpu::BindGroup>,
+    /// Next free rect slot in the pool; reset by `begin_frame` each frame.
+    next_rect_slot: usize,
     /// Device (for creating temporary buffers)
     device: wgpu::Device,
     /// Queue (for writing buffer data)
@@ -974,22 +995,15 @@ impl OverlayRenderer {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat) -> Self {
         let device = device.clone();
         let queue = queue.clone();
-        // Single quad: 4 vertices in screen space (pixels, y-down)
-        let vertices: &[f32] = &[
-            0.0, 0.0,   // top-left
-            1.0, 0.0,   // top-right
-            0.0, 1.0,   // bottom-left
-            1.0, 1.0,   // bottom-right
-        ];
         let indices: &[u16] = &[0, 1, 2, 1, 3, 2];
 
+        // Pooled buffers: one slot per rect per frame, no per-frame allocation.
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay-vertex-buffer"),
-            size: (vertices.len() * std::mem::size_of::<f32>()) as u64,
+            size: (MAX_RECTS * RECT_VERT_SLOT as usize) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(vertices));
 
         let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay-index-buffer"),
@@ -998,6 +1012,15 @@ impl OverlayRenderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
+
+        // Pooled color uniform buffer — draw_rect writes one 16-byte color
+        // per 256-byte slot; slots are selected via a dynamic offset.
+        let color_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-color-uniform"),
+            size: MAX_RECTS as u64 * RECT_UNIFORM_SLOT,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay-shader"),
@@ -1034,7 +1057,7 @@ impl OverlayRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -1092,13 +1115,22 @@ impl OverlayRenderer {
             shader,
             pipeline,
             vertex_buffer,
+            color_buffer,
             index_buffer,
             index_count: indices.len(),
             bind_group_layout,
+            bind_group: None,
+            next_rect_slot: 0,
             device,
             queue,
             surface_format,
         }
+    }
+
+    /// Reset the rect slot pool. Call once per frame, before the first
+    /// draw_rect of that frame.
+    fn begin_frame(&mut self) {
+        self.next_rect_slot = 0;
     }
 
     /// Ensure the overlay pipeline matches the actual swap chain texture format.
@@ -1115,6 +1147,10 @@ impl OverlayRenderer {
         debug!("Overlay pipeline format mismatch: expected {:?}, got {:?} - recreating", self.surface_format, view_format);
         self.surface_format = view_format;
 
+        // The cached bind group was built against the old layout — drop it so
+        // draw_rect recreates it against the replacement below.
+        self.bind_group = None;
+
         let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("overlay-bgl"),
             entries: &[
@@ -1123,7 +1159,7 @@ impl OverlayRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -1176,6 +1212,10 @@ impl OverlayRenderer {
             cache: None,
             multiview_mask: None,
         });
+
+        // Store the replacement layout so subsequent bind groups match the
+        // new pipeline (the old code dropped it on the floor).
+        self.bind_group_layout = bind_group_layout;
     }
 
     /// Draw a colored rectangle at the given screen position with size.
@@ -1201,35 +1241,42 @@ impl OverlayRenderer {
             x + w, y + h,   // bottom-right
         ];
 
-        let color_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-color-uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&color_buf, 0, bytemuck::cast_slice(&color));
+        // Take the next slot from the fixed pool — no per-rect allocation.
+        // queue.write_buffer applies at submit time, so every rect in a frame
+        // needs its own slot; sharing one buffer would render all rects with
+        // the last rect's vertices/color.
+        let slot = self.next_rect_slot;
+        if slot >= MAX_RECTS {
+            warn!("Overlay rect pool exhausted (MAX_RECTS={}) — skipping rect", MAX_RECTS);
+            return encoder;
+        }
+        self.next_rect_slot = slot + 1;
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("overlay-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &color_buf,
-                    offset: 0,
-                    size: None,
-                }),
-            }],
-        });
+        let vert_off = rect_vert_offset(slot);
+        let uniform_off = rect_uniform_offset(slot);
+        self.queue.write_buffer(&self.vertex_buffer, vert_off, bytemuck::cast_slice(quad_verts));
+        self.queue.write_buffer(&self.color_buffer, uniform_off, bytemuck::cast_slice(&color));
 
-        // Create a temp vertex buffer with transformed positions
-        let vb = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-tmp-vert"),
-            size: (quad_verts.len() * 4) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&vb, 0, bytemuck::cast_slice(quad_verts));
+        // Bind group is created once and reused; ensure_pipeline clears it
+        // when the layout changes. The per-rect uniform slot is selected via
+        // a dynamic offset at set_bind_group time.
+        let bg = self
+            .bind_group
+            .get_or_insert_with(|| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("overlay-bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.color_buffer,
+                            offset: 0,
+                            size: None,
+                        }),
+                    }],
+                })
+            })
+            .clone();
 
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1246,8 +1293,8 @@ impl OverlayRenderer {
                 multiview_mask: None,
             });
             rp.set_pipeline(&self.pipeline);
-            rp.set_bind_group(0, &bg, &[]);
-            rp.set_vertex_buffer(0, vb.slice(..));
+            rp.set_bind_group(0, &bg, &[uniform_off as u32]);
+            rp.set_vertex_buffer(0, self.vertex_buffer.slice(vert_off..vert_off + RECT_VERT_SLOT));
             rp.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             rp.draw_indexed(0..self.index_count as u32, 0, 0..1);
             // rp dropped here, releasing borrow on encoder
@@ -1413,9 +1460,47 @@ impl WindowAppHandler {
             let upload_elapsed = t_upload.elapsed();
 
             // Acquire surface texture ONCE per frame - must present before next acquire.
+            // Every failure mode gets an explicit recovery path: a swallowed
+            // Outdated/Lost used to freeze video until the user manually resized.
+            // (wgpu 29 has no OutOfMemory variant; the closest recovery for a
+            // surface in trouble is reconfigure + redraw below.)
+            let mut reconfigure_after_present = false;
             let surface_texture = match renderer.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t) => t,
-                _ => return,
+                // Texture is usable, but surface config drifted (e.g. scale
+                // change). Present this frame, then reconfigure.
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                    reconfigure_after_present = true;
+                    t
+                }
+                // Nothing to draw this frame; a new frame or unocclusion
+                // will trigger another redraw.
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return;
+                }
+                // Surface config is stale (compositor reconfiguration). The old
+                // code returned here, freezing video until a manual resize.
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    warn!("Surface outdated — reconfiguring to {}x{}", size.width, size.height);
+                    renderer.resize(size.width, size.height);
+                    window.request_redraw();
+                    return;
+                }
+                // Surface is gone (device reset, Wayland session change).
+                // Reconfigure alone cannot fix a lost surface — recreate it.
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    warn!("Surface lost — recreating");
+                    renderer.recreate_surface(window);
+                    window.request_redraw();
+                    return;
+                }
+                // Validation error was caught and reported via the error scope;
+                // ask for another frame and hope the condition cleared.
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    error!("Surface validation error during acquire — requesting redraw");
+                    window.request_redraw();
+                    return;
+                }
             };
             let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1516,6 +1601,7 @@ impl WindowAppHandler {
                     // Render overlay on top of video frame using OverlayRenderer pipeline.
                     let has_frame_data = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
                     if let Some(mut overlay) = self.overlay_renderer.take() {
+                        overlay.begin_frame();
                         let sw = size.width as f32;
                         let sh = size.height as f32;
 
@@ -1632,6 +1718,13 @@ impl WindowAppHandler {
             }
             // Single present call - matches the single get_current_texture() above.
             // (handled above inside if/else)
+
+            // Suboptimal acquire: frame was presented, now realign the surface
+            // config so the next acquire is clean.
+            if reconfigure_after_present {
+                renderer.resize(size.width, size.height);
+                window.request_redraw();
+            }
 
             // Record PipelineEnd telemetry with frame correlation ID (FR14).
             // The frame_id is shared from the capture thread via main.rs wiring;
@@ -2636,10 +2729,33 @@ fn mouse_send_allowed(len: usize, capacity: usize) -> bool {
 mod tests {
     use super::{
         apply_key_press_supersede, clamp_to_i8_with_remainder, cycle_feed_index,
-        local_shortcut_allowed, mouse_send_allowed, next_mouse_report, AppConfig, WindowConfig,
-        WindowManager,
+        local_shortcut_allowed, mouse_send_allowed, next_mouse_report, rect_uniform_offset,
+        rect_vert_offset, AppConfig, WindowConfig, WindowManager, MAX_RECTS, RECT_UNIFORM_SLOT,
+        RECT_VERT_SLOT,
     };
     use winit::event::ElementState;
+
+    #[test]
+    fn test_rect_slot_pool_offsets() {
+        // OverlayRenderer's fixed pool: each rect gets its own vertex slot and
+        // 256-byte-aligned uniform slot so queue.write_buffer updates at submit
+        // time don't clobber earlier rects in the same frame.
+        assert_eq!(rect_vert_offset(0), 0);
+        assert_eq!(rect_vert_offset(1), 32);
+        assert_eq!(rect_vert_offset(MAX_RECTS - 1), 15 * 32);
+        assert_eq!(rect_uniform_offset(0), 0);
+        assert_eq!(rect_uniform_offset(1), 256);
+        assert_eq!(rect_uniform_offset(MAX_RECTS - 1), 15 * 256);
+        // Uniform slots must satisfy wgpu's 256-byte dynamic-offset alignment.
+        for slot in 0..MAX_RECTS {
+            assert_eq!(rect_uniform_offset(slot) % 256, 0);
+        }
+        // Pool size covers every slot exactly.
+        assert_eq!(MAX_RECTS as u64 * RECT_VERT_SLOT, 512);
+        assert_eq!(MAX_RECTS as u64 * RECT_UNIFORM_SLOT, 4096);
+        assert!(rect_vert_offset(MAX_RECTS) >= MAX_RECTS as u64 * RECT_VERT_SLOT);
+        assert!(rect_uniform_offset(MAX_RECTS) >= MAX_RECTS as u64 * RECT_UNIFORM_SLOT);
+    }
 
     #[test]
     fn local_shortcut_fires_only_on_pressed() {
