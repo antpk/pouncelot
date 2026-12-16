@@ -567,6 +567,7 @@ mod tests {
             audio_input_device: None,
             controls: None,
             kvm: None,
+            gamestream: None,
         };
         if kvm_enabled {
             device.kvm = Some(KvmConfig {
