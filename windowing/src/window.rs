@@ -65,6 +65,12 @@ pub enum WindowCommand {
     Screenshot(String),
 }
 
+/// Capacity of the pending button-mask ring in `WindowManager`: button
+/// reports that cannot be sent immediately (channel Full) are queued here
+/// in FIFO order instead of collapsing into one. Fixed size — no heap
+/// allocation on the winit hot path.
+const PENDING_BUTTON_MASK_CAPACITY: usize = 8;
+
 pub struct WindowManager {
     config: WindowConfig,
     window: Option<Arc<winit::window::Window>>,
@@ -147,17 +153,24 @@ pub struct WindowManager {
     /// Latest ToggleForward value that could not be sent (try_send Full).
     /// Retried first in about_to_wait; latest value wins.
     pending_toggle_forward: Option<bool>,
-    /// Set when a mouse button report could not be sent (try_send Full):
-    /// a dropped release would leave a button stuck on the target. Retried
-    /// in about_to_wait with the current button mask.
-    pending_mouse_buttons: bool,
+    /// Fixed-size FIFO of button masks that could not be sent immediately
+    /// (try_send Full, or another report still queued): every distinct
+    /// button-state change keeps its own report, so a quick press→release
+    /// over a saturated channel is never collapsed into one report.
+    /// Retried in order in about_to_wait, one entry per successful try_send.
+    /// Queue non-empty replaces the old pending_mouse_buttons flag.
+    pending_button_masks: [u8; PENDING_BUTTON_MASK_CAPACITY],
+    /// Head (oldest entry) index into pending_button_masks.
+    pending_button_head: usize,
+    /// Number of queued button masks (FIFO length).
+    pending_button_len: usize,
     /// Pre-click motion snapshot: when a button report is latched pending
     /// (try_send Full), the coalesced motion that existed at that moment is
     /// moved here. The retry loop delivers this snapshot (with the OLD
     /// delivered mask) BEFORE retrying the button report, so pre-click
     /// motion is never starved by post-click motion accumulating in the
     /// normal bucket. Invariant: non-zero only while a button report is
-    /// pending; cleared together with pending_mouse_buttons on delivery,
+    /// queued; cleared together with the pending button queue on delivery,
     /// disconnect or reset. Fixed-size — no allocation on the hot path.
     pre_click_motion: (i32, i32),
     /// Scroll-wheel clicks deferred while a mouse button report is pending:
@@ -233,7 +246,9 @@ impl WindowManager {
             pending_release_all: false,
             pending_key_release: false,
             pending_toggle_forward: None,
-            pending_mouse_buttons: false,
+            pending_button_masks: [0; PENDING_BUTTON_MASK_CAPACITY],
+            pending_button_head: 0,
+            pending_button_len: 0,
             pre_click_motion: (0, 0),
             pending_wheel: 0,
             pending_old_target_releases: Vec::new(),
@@ -394,7 +409,7 @@ impl WindowManager {
         // release keys the user is holding right after re-activating.
         self.pending_release_all = false;
         self.pending_key_release = false;
-        self.pending_mouse_buttons = false;
+        self.clear_pending_button_queue();
         self.pre_click_motion = (0, 0);
         self.pending_wheel = 0;
         // A fresh Active session starts with clean button masks: the local
@@ -518,11 +533,11 @@ impl WindowManager {
     /// With `force = true` the headroom gate is bypassed — used before a
     /// mouse button report so the target sees motion in the right order.
     ///
-    /// While a button report is pending retry (`pending_mouse_buttons`), no
-    /// motion is sent here at all: post-click motion must not overtake the
-    /// button report. It accumulates in the normal bucket until the retry
-    /// delivers the button; pre-click motion is delivered separately from
-    /// the `pre_click_motion` snapshot (see `flush_pre_click_motion`).
+    /// While button reports are queued (pending button queue non-empty),
+    /// no motion is sent here at all: post-click motion must not overtake
+    /// the queued reports. It accumulates in the normal bucket until the
+    /// retry drains the queue; pre-click motion is delivered separately
+    /// from the `pre_click_motion` snapshot (see `flush_pre_click_motion`).
     ///
     /// - Ok: pending is replaced by the clamped remainders. The report
     ///   carries the LAST DELIVERED button mask.
@@ -536,13 +551,20 @@ impl WindowManager {
         if self.kvm_target_unavailable {
             return;
         }
-        // While a button report is pending retry, normal motion must not
-        // overtake it: the target would read post-click motion as a drag
-        // with the button state not yet accepted. Pre-click motion is
+        // A ReleaseAll is pending (e.g. after a feed switch onto a shared
+        // channel, until about_to_wait delivers it): motion must not precede
+        // it — it accumulates in the bucket and the retry flushes it once
+        // the ReleaseAll is out.
+        if self.pending_release_all {
+            return;
+        }
+        // While button reports are queued for retry, normal motion must
+        // not overtake them: the target would read post-click motion as a
+        // drag with the button state not yet accepted. Pre-click motion is
         // delivered from the pre_click_motion snapshot instead (see
         // flush_pre_click_motion); post-click motion accumulates in the
-        // normal bucket until the button report is delivered.
-        if self.pending_mouse_buttons {
+        // normal bucket until the queued reports are delivered.
+        if self.pending_button_len > 0 {
             return;
         }
         let pending_dx = self.kvm_pending_mouse_dx;
@@ -603,8 +625,8 @@ impl WindowManager {
 
     /// Drain the pre-click motion snapshot: the coalesced motion that
     /// existed when a button report was latched pending. Unlike
-    /// flush_kvm_mouse this has NO headroom gate and is NOT gated by
-    /// pending_mouse_buttons — the retry loop calls it to deliver pre-click
+    /// flush_kvm_mouse this has NO headroom gate and is NOT gated by the
+    /// pending button queue — the retry loop calls it to deliver pre-click
     /// motion (with the OLD delivered mask) right before retrying the
     /// button report. Steps the ±127 clamp; remainders stay in the
     /// snapshot. Fixed-size — no allocation.
@@ -658,7 +680,7 @@ impl WindowManager {
         self.kvm_pending_mouse_dx = 0;
         self.kvm_pending_mouse_dy = 0;
         self.kvm_last_mouse_pos = None;
-        self.pending_mouse_buttons = false;
+        self.clear_pending_button_queue();
         self.pre_click_motion = (0, 0);
         self.pending_wheel = 0;
     }
@@ -699,9 +721,16 @@ impl WindowManager {
         if wheel_val == 0 || !self.kvm_active_state() {
             return;
         }
-        if self.pending_mouse_buttons {
-            // A button report must not be overtaken — defer the wheel until
-            // it is delivered (the retry loop flushes it afterwards).
+        // Target is gone: drop the wheel instead of accumulating it in a
+        // queue that will never be delivered.
+        if self.kvm_target_unavailable {
+            return;
+        }
+        if self.pending_button_len > 0 || self.pending_release_all {
+            // A queued button report — or a pending ReleaseAll (e.g. after a
+            // feed switch onto a shared channel) — must not be overtaken:
+            // defer the wheel until the queue drains / the ReleaseAll is
+            // delivered (the retry loop flushes it afterwards).
             self.pending_wheel = self.pending_wheel.saturating_add(wheel_val);
             return;
         }
@@ -717,7 +746,7 @@ impl WindowManager {
     /// for a later tick; a disconnected channel clears it and marks the
     /// target unavailable, like every other KVM send.
     fn flush_pending_kvm_wheel(&mut self) {
-        if self.pending_wheel == 0 || self.pending_mouse_buttons {
+        if self.pending_wheel == 0 || self.pending_button_len > 0 {
             return;
         }
         if self.pending_release_all || !self.kvm_active_state() || self.kvm_target_unavailable {
@@ -755,31 +784,53 @@ impl WindowManager {
     /// Forward a mouse button press/release to the target, in the correct
     /// order: (a) update the tracked mask, (b) force-flush ALL pending
     /// motion with the OLD (delivered) button mask, (c) send the
-    /// zero-motion button report with the NEW mask. A dropped button report
-    /// is latched in pending_mouse_buttons for retry in about_to_wait, and
-    /// the pre-click motion is snapshotted into pre_click_motion so the
-    /// retry delivers it BEFORE the button report.
+    /// zero-motion button report with the NEW mask. A report that cannot be
+    /// sent now (channel Full, or another report still queued) is enqueued in
+    /// the pending button queue for retry in about_to_wait — every distinct
+    /// state change keeps its own report, so a quick press→release over a
+    /// saturated channel is never collapsed into one report. The first
+    /// failure also snapshots the coalesced motion into pre_click_motion so
+    /// the retry delivers it BEFORE the queued button reports.
     fn forward_mouse_button(&mut self, bit: u8, pressed: bool) {
         if pressed {
             self.kvm_mouse_buttons |= bit;
         } else {
             self.kvm_mouse_buttons &= !bit;
         }
-        // A button report is already pending (channel Full): keep the
-        // LATEST mask and return. The pending retry sends kvm_mouse_buttons
-        // at delivery time, so multiple button changes while one report is
-        // pending collapse into a single report carrying the current state
-        // — no second report, and the pre-click snapshot taken when the
-        // first report was latched is preserved. (The KeyDown supersede
-        // path can arm pending_mouse_buttons without a snapshot; snapshot
-        // (0,0) then just means the retry re-sends the button report.)
-        if self.pending_mouse_buttons || self.pre_click_motion != (0, 0) {
-            debug!("KVM: button report already pending — latest mask rides the pending report");
+        // Reports are already queued (channel Full, an earlier report still
+        // waiting) or a ReleaseAll is pending (it must go out first, e.g.
+        // after a feed switch onto a shared channel): enqueue this state
+        // change instead of trying to send it — sending now would overtake
+        // the queued reports and break press/release order. The enqueue skips consecutive
+        // duplicates and, when the ring is full, overwrites the newest
+        // entry (the oldest press is never dropped before its release).
+        // The pre-click snapshot taken when the first report failed is
+        // preserved. (The KeyDown supersede path can enqueue without a
+        // snapshot; snapshot (0,0) then just means the retry re-sends the
+        // queued button reports.)
+        if self.pending_button_len > 0 || self.pending_release_all || self.pre_click_motion != (0, 0) {
+            debug!("KVM: button report queued — mask 0x{:02X} enqueued behind the pending queue", self.kvm_mouse_buttons);
+            self.enqueue_pending_button_mask();
             return;
         }
         // Flush pending motion with the OLD delivered mask first so the
         // target sees motion-then-press, never press-then-drag.
         self.force_flush_kvm_mouse();
+        // The force flush can stop early when the channel is Full, leaving
+        // leftover motion in the bucket. If we tried the button now and the
+        // worker had freed a slot in the meantime, the button would OVERTAKE
+        // that leftover pre-click motion (the target would register the
+        // press before the drag that caused it). Snapshot the leftover and
+        // enqueue the button instead: the retry path delivers the snapshot
+        // (old mask) BEFORE the queued masks, preserving motion-then-press.
+        if self.kvm_pending_mouse_dx != 0 || self.kvm_pending_mouse_dy != 0 {
+            debug!("KVM: force flush stopped early (channel full) — snapshotting leftover motion, queueing button 0x{:02X}", self.kvm_mouse_buttons);
+            self.pre_click_motion = (self.kvm_pending_mouse_dx, self.kvm_pending_mouse_dy);
+            self.kvm_pending_mouse_dx = 0;
+            self.kvm_pending_mouse_dy = 0;
+            self.enqueue_pending_button_mask();
+            return;
+        }
         if let Some(ref tx) = self.get_kvm_sender() {
             let buttons = self.kvm_mouse_buttons;
             match tx.try_send(input_forwarder::CH9329Message {
@@ -792,31 +843,73 @@ impl WindowManager {
                 },
             }) {
                 Ok(()) => {
-                    self.pending_mouse_buttons = false;
-                    // The target now holds this mask.
+                    // The target now holds this mask. (The queue was empty
+                    // on this path — the guard above enqueued instead.)
                     self.kvm_delivered_buttons = buttons;
                 }
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
                     debug!("KVM: mouse button report channel FULL — will retry");
-                    self.pending_mouse_buttons = true;
+                    self.enqueue_pending_button_mask();
                     // Snapshot the pre-click motion: the retry delivers it
-                    // (OLD mask) BEFORE the button report, so it cannot be
-                    // starved by post-click motion accumulating in the
-                    // normal bucket. Motion that arrives after the click
-                    // stays in the normal bucket, held by the
-                    // pending_mouse_buttons gate in flush_kvm_mouse.
+                    // (OLD mask) BEFORE the queued button reports, so it
+                    // cannot be starved by post-click motion accumulating
+                    // in the normal bucket. Motion that arrives after the
+                    // click stays in the normal bucket, held by the queue
+                    // gate in flush_kvm_mouse.
                     self.pre_click_motion = (self.kvm_pending_mouse_dx, self.kvm_pending_mouse_dy);
                     self.kvm_pending_mouse_dx = 0;
                     self.kvm_pending_mouse_dy = 0;
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.pending_mouse_buttons = false;
+                    self.clear_pending_button_queue();
                     self.pre_click_motion = (0, 0);
                     self.kvm_target_unavailable = true;
                 }
             }
         }
+    }
+
+    /// Enqueue the current button mask as a pending report (channel Full or
+    /// another report still queued). Consecutive duplicates are skipped:
+    /// the queued tail already carries this exact state. When the ring is
+    /// full, the NEWEST entry is overwritten with the latest mask — the
+    /// oldest (press) entry survives, so a press is never dropped before
+    /// its release; intermediate states collapse but the final state is
+    /// kept. Fixed-size ring — no heap allocation on the hot path.
+    fn enqueue_pending_button_mask(&mut self) {
+        let mask = self.kvm_mouse_buttons;
+        if self.pending_button_len > 0 {
+            let last = (self.pending_button_head + self.pending_button_len - 1) % PENDING_BUTTON_MASK_CAPACITY;
+            if self.pending_button_masks[last] == mask {
+                // Consecutive duplicate: the queued tail already carries it.
+                return;
+            }
+        }
+        if self.pending_button_len == PENDING_BUTTON_MASK_CAPACITY {
+            let last = (self.pending_button_head + PENDING_BUTTON_MASK_CAPACITY - 1) % PENDING_BUTTON_MASK_CAPACITY;
+            self.pending_button_masks[last] = mask;
+            debug!("KVM: pending button queue full — newest entry overwritten with mask 0x{:02X}", mask);
+            return;
+        }
+        let idx = (self.pending_button_head + self.pending_button_len) % PENDING_BUTTON_MASK_CAPACITY;
+        self.pending_button_masks[idx] = mask;
+        self.pending_button_len += 1;
+    }
+
+    /// Pop the OLDEST queued button mask (FIFO order). Callers must check
+    /// `pending_button_len > 0` first.
+    fn dequeue_pending_button_mask(&mut self) -> u8 {
+        let mask = self.pending_button_masks[self.pending_button_head];
+        self.pending_button_head = (self.pending_button_head + 1) % PENDING_BUTTON_MASK_CAPACITY;
+        self.pending_button_len -= 1;
+        mask
+    }
+
+    /// Drop every queued button mask (reset, feed switch, disconnect).
+    fn clear_pending_button_queue(&mut self) {
+        self.pending_button_head = 0;
+        self.pending_button_len = 0;
     }
 
     /// Retry ReleaseAll commands that could not be flushed to an OLD target
@@ -853,16 +946,17 @@ impl WindowManager {
     /// motion. These are critical and must not be dropped; retry until
     /// successful or disconnected. Called from `about_to_wait` each tick.
     ///
-    /// Ordering matters: a pending mouse button report must not overtake
+    /// Ordering matters: a queued mouse button report must not overtake
     /// coalesced motion that precedes the click (the target would see a drag
     /// with the button already held), nor jump ahead of a still-pending
     /// ReleaseAll. The button retry therefore first drains the pre-click
     /// motion snapshot (pre_click_motion, OLD delivered mask), then sends
-    /// the button report. Post-click motion stays in the normal bucket — the
-    /// pending_mouse_buttons gate in flush_kvm_mouse holds it until the
-    /// button report is delivered. A still-pending ReleaseAll, a disconnect
-    /// mid-retry, or a snapshot the channel refuses to accept defers the
-    /// whole button retry to the next tick.
+    /// the queued button reports IN ORDER, one per successful try_send.
+    /// Post-click motion stays in the normal bucket — the pending button
+    /// queue gate in flush_kvm_mouse holds it until the queue drains. A
+    /// still-pending ReleaseAll, a disconnect mid-retry, or a snapshot the
+    /// channel refuses to accept defers the whole button retry to the next
+    /// tick.
     fn retry_pending_kvm_must_deliver(&mut self) {
         // Old-target releases from feed switches are independent of the
         // current target, so retry them before the availability gate.
@@ -875,15 +969,7 @@ impl WindowManager {
         let mut pending_toggle = self.pending_toggle_forward;
         let mut should_retry_release_all = self.pending_release_all;
         let mut should_retry_key_release = self.pending_key_release;
-        let mut should_retry_mouse_buttons = self.pending_mouse_buttons;
-        // Fix #2: the trailing motion flush belongs to the button-retry
-        // pipeline — it may only run when a button retry was armed at
-        // entry, no ReleaseAll is still pending, and the channel is
-        // connected. Captured here because should_retry_mouse_buttons is
-        // cleared when the report delivers (or the channel drops).
-        let buttons_for_retry = self.kvm_mouse_buttons;
         let mut got_disconnected = false;
-        let mut button_delivered = false;
         // Clone the sender out so the borrow of self ends: the mouse-motion
         // flush must run BETWEEN the must-deliver releases and the pending
         // button retry, and flush_kvm_mouse needs &mut self.
@@ -913,7 +999,7 @@ impl WindowManager {
             }
         }
 
-        if should_retry_release_all || should_retry_key_release || should_retry_mouse_buttons {
+        if should_retry_release_all || should_retry_key_release || self.pending_button_len > 0 {
             if let Some(ref tx) = sender {
                 // Retry pending ReleaseAll (highest priority)
                 if should_retry_release_all {
@@ -933,7 +1019,7 @@ impl WindowManager {
                             got_disconnected = true;
                             should_retry_release_all = false;
                             should_retry_key_release = false;
-                            should_retry_mouse_buttons = false;
+                            self.clear_pending_button_queue();
                         }
                     }
                 }
@@ -956,22 +1042,22 @@ impl WindowManager {
                             got_disconnected = true;
                             should_retry_release_all = false;
                             should_retry_key_release = false;
-                            should_retry_mouse_buttons = false;
+                            self.clear_pending_button_queue();
                         }
                     }
                 }
 
-                // Retry a pending button report: first drain the pre-click
-                // motion snapshot (OLD delivered mask), then the button
-                // report. Pre-click motion must reach the target BEFORE the
-                // button (otherwise the target sees the press land before
-                // the drag that preceded it), and post-click motion stays
-                // in the normal bucket — the pending_mouse_buttons gate in
-                // flush_kvm_mouse holds it until the button report is
-                // delivered. A ReleaseAll still pending, a disconnect
-                // mid-retry, or a snapshot the channel refuses to accept
-                // defers the whole button retry to the next tick.
-                if should_retry_mouse_buttons && !should_retry_release_all && !got_disconnected {
+                // Retry queued button reports: first drain the pre-click
+                // motion snapshot (OLD delivered mask), then the queued
+                // button reports IN ORDER. Pre-click motion must reach the
+                // target BEFORE the buttons (otherwise the target sees the
+                // press land before the drag that preceded it), and
+                // post-click motion stays in the normal bucket — the
+                // pending button queue gate in flush_kvm_mouse holds it
+                // until the queue drains. A ReleaseAll still pending, a
+                // disconnect mid-retry, or a snapshot the channel refuses
+                // to accept defers the whole button retry to the next tick.
+                if self.pending_button_len > 0 && !should_retry_release_all && !got_disconnected {
                     let mut snapshot_stuck = false;
                     loop {
                         if self.pre_click_motion == (0, 0) {
@@ -988,26 +1074,39 @@ impl WindowManager {
                         }
                     }
                     if !snapshot_stuck && !self.kvm_target_unavailable {
-                        debug!("KVM: retrying mouse button report (buttons=0x{:02X})", buttons_for_retry);
-                        match tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::SendMouse {
-                                buttons: buttons_for_retry,
-                                dx: 0, dy: 0, wheel: 0,
-                            },
-                        }) {
-                            Ok(()) => {
-                                debug!("KVM: retry mouse button report succeeded");
-                                should_retry_mouse_buttons = false;
-                                button_delivered = true;
-                            }
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                // Still full, will retry next cycle
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
-                                got_disconnected = true;
-                                should_retry_mouse_buttons = false;
+                        // Send the queued masks in order, one per
+                        // successful try_send; stop on Full and continue
+                        // from the same entry next tick. Each delivered
+                        // mask becomes the mask the target holds, so a
+                        // press queued before its release reaches the
+                        // target as press-then-release.
+                        while self.pending_button_len > 0 {
+                            let mask = self.pending_button_masks[self.pending_button_head];
+                            debug!("KVM: retrying mouse button report (buttons=0x{:02X})", mask);
+                            match tx.try_send(input_forwarder::CH9329Message {
+                                id: 0,
+                                command: input_forwarder::Command::SendMouse {
+                                    buttons: mask,
+                                    dx: 0, dy: 0, wheel: 0,
+                                },
+                            }) {
+                                Ok(()) => {
+                                    debug!("KVM: retry mouse button report succeeded");
+                                    self.dequeue_pending_button_mask();
+                                    // The target now holds this mask.
+                                    self.kvm_delivered_buttons = mask;
+                                }
+                                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                    // Still full: keep the rest queued and
+                                    // continue from the same entry next tick.
+                                    break;
+                                }
+                                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                    warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
+                                    got_disconnected = true;
+                                    self.clear_pending_button_queue();
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1016,17 +1115,20 @@ impl WindowManager {
         }
 
         // Update flags after borrow is released
-        if got_disconnected {
+        if got_disconnected || self.kvm_target_unavailable {
             self.kvm_target_unavailable = true;
+            // The target is gone: clear every pending mouse item so the
+            // "nothing is pending when the target is unavailable" invariant
+            // holds — a later re-activation starts from a clean slate.
+            // (Covers disconnects noticed mid-tick by the snapshot flush
+            // too, which sets kvm_target_unavailable without got_disconnected.)
+            self.clear_pending_button_queue();
+            self.pre_click_motion = (0, 0);
+            self.pending_wheel = 0;
         }
         self.pending_toggle_forward = pending_toggle;
         self.pending_release_all = should_retry_release_all;
         self.pending_key_release = should_retry_key_release;
-        self.pending_mouse_buttons = should_retry_mouse_buttons;
-        if button_delivered {
-            // The retry delivered this mask — the target now holds it.
-            self.kvm_delivered_buttons = buttons_for_retry;
-        }
 
         // A wheel deferred while a button report was pending (send_kvm_wheel)
         // goes out now. The helper self-gates (still-pending button, pending
@@ -1202,7 +1304,7 @@ impl WindowManager {
                 || self.kvm_mouse_buttons != 0
                 || self.pending_release_all
                 || self.pending_key_release
-                || self.pending_mouse_buttons;
+                || self.pending_button_len > 0;
             if kvm_busy {
                 // Clone the sender out so the old-target release can be kept
                 // pending without a borrow conflict on self.
@@ -1243,7 +1345,7 @@ impl WindowManager {
             // the switch.
             self.pending_release_all = false;
             self.pending_key_release = false;
-            self.pending_mouse_buttons = false;
+            self.clear_pending_button_queue();
             self.pending_toggle_forward = None;
             self.reset_kvm_mouse_state();
             // Switch KVM target (per-target CH9329 management — Story F.1).
@@ -2534,7 +2636,9 @@ impl WindowAppHandler {
                         // The superseded ReleaseAll also owned the mouse-button
                         // release: re-send the (now all-up) button mask so the
                         // target's mouse buttons are not left stuck down.
-                        self.wm.pending_mouse_buttons = true;
+                        // Enqueued on the pending button queue — the retry
+                        // path in about_to_wait sends it in order.
+                        self.wm.enqueue_pending_button_mask();
                     }
                 } else {
                     // KeyUp — send a release to clear the CH9329's latched key state.
@@ -2575,10 +2679,10 @@ impl WindowAppHandler {
 /// dropped.
 ///
 /// A pending `ReleaseAll` also owns the mouse-button release. When it is
-/// superseded, the keyboard side is cleared but `pending_mouse_buttons` must
-/// be set so `about_to_wait` re-sends the current (all-up after
-/// `reset_kvm_mouse_state`) button mask and the target's mouse buttons are
-/// not left stuck down.
+/// superseded, the keyboard side is cleared but the current (all-up after
+/// `reset_kvm_mouse_state`) button mask must be enqueued on the pending
+/// button queue so `about_to_wait` re-sends it and the target's mouse
+/// buttons are not left stuck down.
 ///
 /// Returns `(pending_release_all, pending_key_release, mouse_buttons_resend)`
 /// — the new values for the three pending flags.
@@ -3368,7 +3472,10 @@ mod tests {
         wm.kvm_mouse_buttons = 0x02;
         wm.pending_release_all = false;
         wm.pending_key_release = false;
-        wm.pending_mouse_buttons = false;
+        // A queued button report that switch_feed must clear (it belongs to
+        // the OLD target; it must not leak into a retry against the new one).
+        wm.kvm_mouse_buttons = 0x02;
+        wm.enqueue_pending_button_mask();
 
         wm.switch_feed(2); // active_feed 0 -> device index 1
 
@@ -3386,7 +3493,7 @@ mod tests {
         assert_eq!(wm.kvm_delivered_buttons, 0);
         assert!(!wm.pending_release_all);
         assert!(!wm.pending_key_release);
-        assert!(!wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 0, "the button queue must not leak to the new target");
         assert_eq!(wm.pre_click_motion, (0, 0), "the pre-click snapshot must not leak to the new target");
         assert!(wm.pending_toggle_forward.is_none());
     }
@@ -3515,7 +3622,7 @@ mod tests {
         // but its button report has not been delivered yet.
         wm.kvm_delivered_buttons = 0x01;
         wm.kvm_mouse_buttons = 0x03;
-        wm.pending_mouse_buttons = true;
+        wm.enqueue_pending_button_mask();
         wm.kvm_pending_mouse_dx = 10;
 
         wm.flush_kvm_mouse(false);
@@ -3528,11 +3635,11 @@ mod tests {
             wm.kvm_pending_mouse_dx, 10,
             "motion stays accumulated until the button is delivered"
         );
-        assert!(wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 1);
 
         // The retry delivers the button report; now the post-click motion
         // may flow, carrying the delivered (new) mask.
-        wm.pending_mouse_buttons = false;
+        wm.clear_pending_button_queue();
         wm.kvm_delivered_buttons = 0x03;
 
         wm.flush_kvm_mouse(false);
@@ -3589,7 +3696,7 @@ mod tests {
         assert_eq!(buttons, vec![0, 0, 0, 0x01]);
         assert_eq!(wm.kvm_mouse_buttons, 0x01);
         assert_eq!(wm.kvm_delivered_buttons, 0x01);
-        assert!(!wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.kvm_pending_mouse_dx, 0);
     }
 
@@ -3630,8 +3737,8 @@ mod tests {
         // armed button report — the exact state that used to let the button
         // overtake the motion under backpressure.
         wm.pre_click_motion = (300, 0);
-        wm.pending_mouse_buttons = true;
         wm.kvm_mouse_buttons = 0x01;
+        wm.enqueue_pending_button_mask();
 
         wm.retry_pending_kvm_must_deliver();
 
@@ -3650,7 +3757,7 @@ mod tests {
         );
         // Both the snapshot and the button report stay armed for a later tick.
         assert_eq!(wm.pre_click_motion, (300, 0));
-        assert!(wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 1);
     }
 
     /// Fix #1 (S2 starvation) regression: a click made while the mouse keeps
@@ -3665,10 +3772,10 @@ mod tests {
     fn test_pre_click_motion_delivered_before_button_then_post_click_motion() {
         // Capacity 8: full at click time (the button report is refused and
         // the pre-click motion is snapshotted). Once the filler drains, the
-        // delivery tick has room for the whole sequence: two clamped
-        // pre-click steps + the button report leave len 3 < limit 4, so the
-        // trailing flush also carries the post-click motion in the same
-        // tick.
+        // delivery tick carries the two clamped pre-click steps plus BOTH
+        // queued button reports (len 4 == limit 4); the trailing post-click
+        // flush is then deferred to the next retry tick, which the loop
+        // below accommodates.
         let cap = 8;
         let (tx, rx) = crossbeam_channel::bounded(cap);
         // Fill the channel so the button report and any motion is refused.
@@ -3695,9 +3802,9 @@ mod tests {
         // Pre-click motion: 200px pending (needs two clamped steps).
         wm.kvm_pending_mouse_dx = 200;
         // Click: the channel is full, so the button report is refused, the
-        // pre-click motion is snapshotted, and the report stays armed.
+        // pre-click motion is snapshotted, and the mask is queued.
         wm.forward_mouse_button(0x01, true);
-        assert!(wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 1);
         assert_eq!(wm.pre_click_motion, (200, 0));
         assert_eq!(
             wm.kvm_pending_mouse_dx, 0,
@@ -3705,16 +3812,18 @@ mod tests {
         );
         // Post-click motion keeps accumulating in the normal bucket.
         wm.kvm_pending_mouse_dx = 50;
-        // A second button change while pending: the latest mask rides the
-        // SAME pending report (documented collapse semantics).
+        // A second button change while pending: the queue keeps BOTH masks
+        // as separate reports — the press (0x01) is never collapsed into
+        // the newer state (0x03).
         wm.forward_mouse_button(0x02, true);
         assert_eq!(wm.kvm_mouse_buttons, 0x03);
+        assert_eq!(wm.pending_button_len, 2, "both button changes are queued");
         assert_eq!(wm.pre_click_motion, (200, 0), "the snapshot is preserved");
 
         // The link drains: the filler leaves the channel, then the retry
         // pipeline delivers on its ticks — pre-click snapshot (OLD mask),
-        // button report, then the post-click motion (NEW mask), in that
-        // order.
+        // the two queued button reports, then the post-click motion
+        // (delivered mask), in that order.
         while rx.try_recv().is_ok() {}
 
         let mut got: Vec<(u8, i8, i8)> = Vec::new();
@@ -3725,7 +3834,7 @@ mod tests {
                     got.push((buttons, dx, dy));
                 }
             }
-            if !wm.pending_mouse_buttons
+            if wm.pending_button_len == 0
                 && wm.pre_click_motion == (0, 0)
                 && wm.kvm_pending_mouse_dx == 0
                 && wm.kvm_pending_mouse_dy == 0
@@ -3740,16 +3849,394 @@ mod tests {
             }
         }
 
-        // Sequence: 200px pre-click (127+73, OLD mask 0), the collapsed
-        // button report with the NEW mask 0x03, then the 50px post-click
-        // motion with the NEW mask.
+        // Sequence: 200px pre-click (127+73, OLD mask 0), the press report
+        // 0x01, the newer report 0x03 (NOT collapsed into the first), then
+        // the 50px post-click motion with the delivered mask.
         assert_eq!(
             got,
-            vec![(0, 127, 0), (0, 73, 0), (0x03, 0, 0), (0x03, 50, 0)],
-            "sequence must be pre-click motion -> button -> post-click motion"
+            vec![(0, 127, 0), (0, 73, 0), (0x01, 0, 0), (0x03, 0, 0), (0x03, 50, 0)],
+            "sequence must be pre-click motion -> press -> newer press -> post-click motion"
         );
-        assert!(!wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.kvm_delivered_buttons, 0x03);
+    }
+
+    /// Button-queue regression (a): a quick press→release made while the
+    /// channel is Full must reach the target as TWO ordered reports — the
+    /// press (buttons=1) first, then the release (buttons=0). The old
+    /// single-pending-flag collapsed both into one buttons=0 report and the
+    /// target never saw the click.
+    #[test]
+    fn test_pending_button_queue_preserves_press_then_release_order() {
+        // Capacity 4: full at click time, so both button changes queue up.
+        let cap = 4;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for _ in 0..cap {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        // Press, then release — both refused by the full channel, both queued.
+        wm.forward_mouse_button(0x01, true);
+        wm.forward_mouse_button(0x01, false);
+        assert_eq!(wm.pending_button_len, 2, "press and release are queued separately");
+        assert_eq!(wm.kvm_mouse_buttons, 0x00);
+
+        // The link drains; one retry tick delivers the queue in order.
+        while rx.try_recv().is_ok() {}
+        wm.retry_pending_kvm_must_deliver();
+
+        let mut got: Vec<(u8, i8, i8, i8)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                got.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(
+            got,
+            vec![(0x01, 0, 0, 0), (0x00, 0, 0, 0)],
+            "the press must reach the target BEFORE the release"
+        );
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(wm.kvm_delivered_buttons, 0x00);
+    }
+
+    /// Button-queue regression (b): press, drag motion, release — all made
+    /// while the channel is Full. GUARANTEE: the queued button reports keep
+    /// their exact order (press before release) and the pre-click snapshot
+    /// precedes all of them; motion that arrives AFTER a queued report
+    /// cannot interleave between the queued reports — it is flushed only
+    /// after the queue drains, tagged with the final delivered mask. A drag
+    /// under backpressure therefore degrades to press→release→motion, but
+    /// no click edge is ever lost.
+    #[test]
+    fn test_pending_button_queue_preserves_button_order_with_motion() {
+        let cap = 8;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for _ in 0..cap {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        // Press (queued), drag motion accumulates, release (queued).
+        wm.forward_mouse_button(0x01, true);
+        wm.kvm_pending_mouse_dx = 50;
+        wm.forward_mouse_button(0x01, false);
+        assert_eq!(wm.pending_button_len, 2);
+
+        // Tick 1 delivers the queued button reports; the post-queue motion
+        // is held by the channel-headroom gate (the queue filled the
+        // channel) and goes out on a later tick.
+        while rx.try_recv().is_ok() {}
+        wm.retry_pending_kvm_must_deliver();
+        wm.retry_pending_kvm_must_deliver();
+
+        let mut got: Vec<(u8, i8, i8, i8)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                got.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(
+            got,
+            vec![(0x01, 0, 0, 0), (0x00, 0, 0, 0), (0x00, 50, 0, 0)],
+            "queued reports keep their order; post-queue motion follows the queue"
+        );
+        assert_eq!(wm.kvm_pending_mouse_dx, 0, "the motion bucket is drained after delivery");
+        assert_eq!(wm.pending_button_len, 0);
+    }
+
+    /// Button-queue regression (c): when the ring is full the NEWEST entry
+    /// is overwritten, never the oldest — the first press survives so a
+    /// release is never reported without its press.
+    #[test]
+    fn test_pending_button_queue_overflow_keeps_first_press() {
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+
+        // Fill the ring with 8 distinct masks (no sender involved).
+        for mask in [0x01u8, 0x03, 0x02, 0x06, 0x04, 0x0C, 0x08, 0x18] {
+            wm.kvm_mouse_buttons = mask;
+            wm.enqueue_pending_button_mask();
+        }
+        assert_eq!(wm.pending_button_len, super::PENDING_BUTTON_MASK_CAPACITY);
+
+        // Overflow: the newest entries are replaced, the first press stays.
+        wm.kvm_mouse_buttons = 0x10;
+        wm.enqueue_pending_button_mask();
+        wm.kvm_mouse_buttons = 0x11;
+        wm.enqueue_pending_button_mask();
+        assert_eq!(wm.pending_button_len, super::PENDING_BUTTON_MASK_CAPACITY, "overflow must not grow the ring");
+        assert_eq!(
+            wm.pending_button_masks[wm.pending_button_head],
+            0x01,
+            "the oldest (press) entry must survive an overflow"
+        );
+        assert_eq!(
+            wm.pending_button_masks[(wm.pending_button_head + super::PENDING_BUTTON_MASK_CAPACITY - 1)
+                % super::PENDING_BUTTON_MASK_CAPACITY],
+            0x11,
+            "the newest entry carries the latest mask"
+        );
+
+        // A consecutive duplicate is skipped, not appended.
+        wm.kvm_mouse_buttons = 0x11;
+        wm.enqueue_pending_button_mask();
+        assert_eq!(wm.pending_button_len, super::PENDING_BUTTON_MASK_CAPACITY);
+    }
+
+    /// Button-queue regression (d): reset_kvm_mouse_state clears the queue
+    /// and the snapshot, and nothing leaks to a later retry.
+    #[test]
+    fn test_reset_kvm_mouse_state_clears_pending_button_queue() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        wm.kvm_mouse_buttons = 0x07;
+        wm.enqueue_pending_button_mask();
+        wm.kvm_mouse_buttons = 0x03;
+        wm.enqueue_pending_button_mask();
+        wm.pre_click_motion = (45, -67);
+        assert_eq!(wm.pending_button_len, 2);
+
+        wm.reset_kvm_mouse_state();
+        assert_eq!(wm.pending_button_len, 0, "the queue must be cleared");
+        assert_eq!(wm.pre_click_motion, (0, 0));
+
+        // A later retry must not leak any report.
+        wm.retry_pending_kvm_must_deliver();
+        let mut leaked = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg.command, input_forwarder::Command::SendMouse { .. }) {
+                leaked = true;
+            }
+        }
+        assert!(!leaked, "no button report may leak after a reset");
+    }
+
+    /// Scope A regression: when force_flush_kvm_mouse stops early on Full
+    /// with leftover motion in the bucket, the button must NOT be sent
+    /// directly (a freed worker slot would let it overtake the leftover
+    /// pre-click motion). The leftover is snapshotted and the button
+    /// enqueued; the retry delivers snapshot-then-button in order.
+    #[test]
+    fn test_forward_mouse_button_snapshots_leftover_when_force_flush_stops_early() {
+        // Capacity 4: three fillers leave exactly one free slot, so the
+        // forced motion flush fills the channel and stops with a remainder.
+        let cap = 4;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for _ in 0..cap - 1 {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        // Leftover motion of 300px: the forced flush sends the clamped 127
+        // and stops Full with 173 left in the bucket.
+        wm.kvm_pending_mouse_dx = 300;
+        wm.forward_mouse_button(0x01, true);
+
+        assert_eq!(wm.pending_button_len, 1, "the button is queued, not sent");
+        assert_eq!(wm.pre_click_motion, (173, 0), "the leftover motion is snapshotted");
+        assert_eq!(wm.kvm_pending_mouse_dx, 0, "the bucket is drained into the snapshot");
+        assert_eq!(wm.kvm_delivered_buttons, 0x00, "the button was not sent directly");
+
+        // The channel holds the 3 fillers plus the one flushed motion report.
+        let mut first_reports: Vec<(u8, i8, i8, i8)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                first_reports.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(first_reports, vec![(0x00, 127, 0, 0)], "only the clamped motion went out on the click path");
+
+        // The retry tick delivers the snapshot BEFORE the queued button.
+        wm.retry_pending_kvm_must_deliver();
+        let mut got: Vec<(u8, i8, i8, i8)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                got.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(
+            got,
+            vec![(0x00, 127, 0, 0), (0x00, 46, 0, 0), (0x01, 0, 0, 0)],
+            "leftover motion (old mask) must precede the queued press"
+        );
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(wm.kvm_delivered_buttons, 0x01);
+    }
+
+    /// Scope B regression: while a ReleaseAll is pending (e.g. after a feed
+    /// switch onto a shared channel, until about_to_wait delivers it), no
+    /// mouse report may go out — motion, wheel and button changes
+    /// accumulate and are delivered in order AFTER the ReleaseAll.
+    #[test]
+    fn test_pending_release_all_holds_motion_wheel_and_buttons() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        wm.pending_release_all = true;
+
+        // A button change is enqueued, not sent.
+        wm.forward_mouse_button(0x01, true);
+        assert_eq!(wm.pending_button_len, 1, "the button waits for the ReleaseAll");
+
+        // Motion accumulates in the bucket, unsent.
+        wm.kvm_pending_mouse_dx = 100;
+        wm.flush_kvm_mouse(false);
+        assert_eq!(wm.kvm_pending_mouse_dx, 100, "motion waits for the ReleaseAll");
+
+        // The wheel accumulates, unsent.
+        wm.send_kvm_wheel(5);
+        assert_eq!(wm.pending_wheel, 5, "the wheel waits for the ReleaseAll");
+
+        // Nothing went out yet.
+        assert!(rx.try_recv().is_err(), "no report may precede the pending ReleaseAll");
+
+        // One retry tick: ReleaseAll first, then the queued button, the
+        // deferred wheel, and the held motion — in that order.
+        wm.retry_pending_kvm_must_deliver();
+        let mut got: Vec<String> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg.command {
+                input_forwarder::Command::ReleaseAll => got.push("release_all".to_string()),
+                input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } => {
+                    got.push(format!("mouse({:#04x},{},{},{})", buttons, dx, dy, wheel));
+                }
+                _ => got.push("other".to_string()),
+            }
+        }
+        assert_eq!(
+            got,
+            vec!["release_all", "mouse(0x01,0,0,0)", "mouse(0x01,0,0,5)", "mouse(0x01,100,0,0)"],
+            "everything held behind the ReleaseAll goes out in order after it"
+        );
+        assert!(!wm.pending_release_all);
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(wm.pending_wheel, 0);
+        assert_eq!(wm.kvm_pending_mouse_dx, 0);
+    }
+
+    /// Scope C regression: when the channel disconnects mid-tick, every
+    /// pending mouse item (button queue, pre-click snapshot, deferred wheel)
+    /// is cleared — the invariant "nothing is pending when the target is
+    /// unavailable" holds. And send_kvm_wheel must not accumulate into
+    /// pending_wheel once the target is known to be gone.
+    #[test]
+    fn test_disconnect_clears_all_pending_mouse_state() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        // Arm every pending mouse item, then kill the channel.
+        wm.enqueue_pending_button_mask();
+        wm.pre_click_motion = (10, 20);
+        wm.pending_wheel = 5;
+        drop(rx);
+
+        wm.retry_pending_kvm_must_deliver();
+
+        assert!(wm.kvm_target_unavailable, "the disconnect is noticed");
+        assert_eq!(wm.pending_button_len, 0, "the button queue is cleared");
+        assert_eq!(wm.pre_click_motion, (0, 0), "the snapshot is cleared");
+        assert_eq!(wm.pending_wheel, 0, "the deferred wheel is cleared");
+
+        // send_kvm_wheel must not accumulate into a queue that will never
+        // be delivered once the target is gone.
+        wm.send_kvm_wheel(7);
+        assert_eq!(wm.pending_wheel, 0, "no wheel accumulates for a gone target");
     }
 
     /// Fix #1 regression (second gate): a pending mouse button report must not
@@ -3786,8 +4273,8 @@ mod tests {
         wm.kvm_pending_mouse_dx = 0;
         wm.kvm_pending_mouse_dy = 0;
         wm.pending_release_all = true;
-        wm.pending_mouse_buttons = true;
         wm.kvm_mouse_buttons = 0x01;
+        wm.enqueue_pending_button_mask();
 
         wm.retry_pending_kvm_must_deliver();
 
@@ -3802,7 +4289,7 @@ mod tests {
             "button report must not overtake a still-pending ReleaseAll"
         );
         assert!(wm.pending_release_all, "ReleaseAll stays armed while the channel is full");
-        assert!(wm.pending_mouse_buttons, "button report stays armed");
+        assert_eq!(wm.pending_button_len, 1, "button report stays armed");
     }
 
     /// Fix #2 regression: the trailing motion flush in the retry belongs to
@@ -3935,7 +4422,7 @@ mod tests {
         // report still pending).
         wm.kvm_delivered_buttons = 0x01;
         wm.kvm_mouse_buttons = 0x03;
-        wm.pending_mouse_buttons = true;
+        wm.enqueue_pending_button_mask();
         // Coalesced motion is pending; while the button report is pending
         // it must NOT be flushed ahead of the button.
         wm.kvm_pending_mouse_dx = 40;
@@ -3978,7 +4465,7 @@ mod tests {
             "sequence must be button -> deferred wheel -> held motion"
         );
         assert_eq!(wm.pending_wheel, 0);
-        assert!(!wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.kvm_delivered_buttons, 0x03);
     }
 
@@ -4192,7 +4679,7 @@ mod tests {
         wm.kvm_pending_mouse_dx = 123;
         wm.kvm_pending_mouse_dy = -456;
         wm.kvm_last_mouse_pos = Some((10, 20));
-        wm.pending_mouse_buttons = true;
+        wm.enqueue_pending_button_mask();
         wm.pre_click_motion = (45, -67);
 
         wm.reset_kvm_mouse_state();
@@ -4201,7 +4688,7 @@ mod tests {
         assert_eq!(wm.kvm_pending_mouse_dx, 0);
         assert_eq!(wm.kvm_pending_mouse_dy, 0);
         assert_eq!(wm.kvm_last_mouse_pos, None);
-        assert!(!wm.pending_mouse_buttons);
+        assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.pre_click_motion, (0, 0));
     }
 
