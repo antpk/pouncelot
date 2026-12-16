@@ -19,7 +19,7 @@ use crate::config::{InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState, forward_keyboard_input};
 use crate::kvm_manager::KvmManager;
-use crate::overlay::{ErrorState, Overlay, TOGGLE_INDICATOR_DURATION_MS};
+use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
@@ -1608,384 +1608,22 @@ impl WindowManager {
     }
 }
 
-/// Simple wgpu-based overlay renderer that draws colored rectangles on top of video.
-/// Avoids egui-wgpu's incompatible Rgb10a2Unorm pipeline by using our own shader + pipeline
-/// with the actual surface format. Shows feed info, status indicators as solid-colored rects.
-/// Max overlay rects per frame. Fixed pool so the hot path never allocates;
-/// worst case per frame is ~14 rects (OSD 2 + flash 1 + KVM toggle 1 +
-/// error 5 + telemetry 1 + instability 4).
-const MAX_RECTS: usize = 16;
-/// Bytes per uniform slot — must be a multiple of wgpu's
-/// minUniformBufferOffsetAlignment (256) for dynamic uniform offsets.
-const RECT_UNIFORM_SLOT: u64 = 256;
-/// Bytes the overlay shader actually reads per rect (`vec4<f32>` color).
-/// The dynamic-offset binding must be this size, not the whole buffer:
-/// wgpu requires `offset + binding_size <= buffer_size`, so a full-buffer
-/// binding fails validation for every slot past 0.
-const RECT_UNIFORM_SIZE: u64 = 16;
-/// Bytes per vertex slot: 4 verts × 2 × f32.
-const RECT_VERT_SLOT: u64 = 32;
-
-/// Vertex-buffer offset for a rect slot.
-fn rect_vert_offset(slot: usize) -> u64 {
-    slot as u64 * RECT_VERT_SLOT
-}
-
-/// Uniform-buffer offset for a rect slot — also the dynamic offset passed to
-/// `set_bind_group`.
-fn rect_uniform_offset(slot: usize) -> u64 {
-    slot as u64 * RECT_UNIFORM_SLOT
-}
-
-struct OverlayRenderer {
-    /// Shader: simple solid color with optional alpha (no texture sampling)
-    shader: wgpu::ShaderModule,
-    /// Render pipeline
-    pipeline: wgpu::RenderPipeline,
-    /// Pooled quad vertex buffer — MAX_RECTS slots of RECT_VERT_SLOT bytes,
-    /// written per rect via `queue.write_buffer` at the slot offset.
-    vertex_buffer: wgpu::Buffer,
-    /// Pooled color uniform buffer — MAX_RECTS slots of RECT_UNIFORM_SLOT
-    /// bytes; the bind group selects the slot via a dynamic offset.
-    color_buffer: wgpu::Buffer,
-    /// Index buffer
-    index_buffer: wgpu::Buffer,
-    /// Number of indices per quad
-    index_count: usize,
-    /// Bind group layout for color uniform
-    bind_group_layout: wgpu::BindGroupLayout,
-    /// Cached bind group bound to `color_buffer`; created lazily, dropped and
-    /// recreated when `ensure_pipeline` replaces the bind group layout.
-    bind_group: Option<wgpu::BindGroup>,
-    /// Next free rect slot in the pool; reset by `begin_frame` each frame.
-    next_rect_slot: usize,
-    /// Device (for creating temporary buffers)
-    device: wgpu::Device,
-    /// Queue (for writing buffer data)
-    queue: wgpu::Queue,
-    /// Surface format - pipeline must match actual swap chain texture format.
-    /// Can change after a compositor switch / display reconfiguration.
-    surface_format: wgpu::TextureFormat,
-}
-
-impl OverlayRenderer {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat) -> Self {
-        let device = device.clone();
-        let queue = queue.clone();
-        let indices: &[u16] = &[0, 1, 2, 1, 3, 2];
-
-        // Pooled buffers: one slot per rect per frame, no per-frame allocation.
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-vertex-buffer"),
-            size: (MAX_RECTS * RECT_VERT_SLOT as usize) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-index-buffer"),
-            size: (indices.len() * std::mem::size_of::<u16>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
-
-        // Pooled color uniform buffer — draw_rect writes one 16-byte color
-        // per 256-byte slot; slots are selected via a dynamic offset.
-        let color_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-color-uniform"),
-            size: MAX_RECTS as u64 * RECT_UNIFORM_SLOT,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("overlay-shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(r#"
-                struct VertexInput {
-                    @location(0) pos: vec2<f32>,  // screen-space (0..1)
-                }
-                struct VertexOutput {
-                    @builtin(position) clip_pos: vec4<f32>,
-                    @location(0) frag_color: vec4<f32>,
-                }
-                @vertex
-                fn vs(input: VertexInput) -> VertexOutput {
-                    var out: VertexOutput;
-                    // Convert from screen-space (0..1, y-down) to clip-space (-1..1, y-up)
-                    let screen = input.pos * 2.0 - 1.0;
-                    out.clip_pos = vec4<f32>(screen.x, -screen.y, 0.0, 1.0);
-                    out.frag_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-                    return out;
-                }
-                @group(0) @binding(0) var<uniform> color: vec4<f32>;
-                @fragment
-                fn fs(@location(0) frag_color: vec4<f32>) -> @location(0) vec4<f32> {
-                    return color;
-                }
-            "#)),
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("overlay-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(RECT_UNIFORM_SIZE),
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("overlay-ppl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("overlay-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 2 * std::mem::size_of::<f32>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        Self {
-            shader,
-            pipeline,
-            vertex_buffer,
-            color_buffer,
-            index_buffer,
-            index_count: indices.len(),
-            bind_group_layout,
-            bind_group: None,
-            next_rect_slot: 0,
-            device,
-            queue,
-            surface_format,
-        }
-    }
-
-    /// Reset the rect slot pool. Call once per frame, before the first
-    /// draw_rect of that frame.
-    fn begin_frame(&mut self) {
-        self.next_rect_slot = 0;
-    }
-
-    /// Ensure the overlay pipeline matches the actual swap chain texture format.
-    /// Recreates the pipeline if the format changed (e.g., after compositor switch).
-    fn ensure_pipeline(&mut self, view_format: wgpu::TextureFormat) {
-        // Only recreate if the actual pixel format and sRGB flag match.
-        // The overlay pipeline is created with Rgba8Unorm (linear), but
-        // swap chain textures can be Rgba8UnormSrgb - these are NOT
-        // render-pass-compatible even though memory layout is identical.
-        let needs_recreate = self.surface_format != view_format;
-        if !needs_recreate {
-            return;
-        }
-        debug!("Overlay pipeline format mismatch: expected {:?}, got {:?} - recreating", self.surface_format, view_format);
-        self.surface_format = view_format;
-
-        // The cached bind group was built against the old layout — drop it so
-        // draw_rect recreates it against the replacement below.
-        self.bind_group = None;
-
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("overlay-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(RECT_UNIFORM_SIZE),
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("overlay-ppl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        self.pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("overlay-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &self.shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 2 * std::mem::size_of::<f32>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: view_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        // Store the replacement layout so subsequent bind groups match the
-        // new pipeline (the old code dropped it on the floor).
-        self.bind_group_layout = bind_group_layout;
-    }
-
-    /// Draw a colored rectangle at the given screen position with size.
-    /// pos/size are in pixels. Takes ownership of encoder and returns it.
-    fn draw_rect(&mut self, mut encoder: wgpu::CommandEncoder,
-                 surface_format: wgpu::TextureFormat,
-                 view: &wgpu::TextureView,
-                 pos: (f32, f32), size: (f32, f32), color: [f32; 4], screen_size: (f32, f32)) -> wgpu::CommandEncoder {
-        // Ensure overlay pipeline matches actual swap chain texture format.
-        // This handles compositor switches / display reconfigurations.
-        self.ensure_pipeline(surface_format);
-
-        let x = pos.0 / screen_size.0;
-        let y = pos.1 / screen_size.1;
-        let w = size.0 / screen_size.0;
-        let h = size.1 / screen_size.1;
-
-        // Transform vertices to clip space for this specific rect
-        let quad_verts: &[f32] = &[
-            x, y,           // top-left
-            x + w, y,       // top-right
-            x, y + h,       // bottom-left
-            x + w, y + h,   // bottom-right
-        ];
-
-        // Take the next slot from the fixed pool — no per-rect allocation.
-        // queue.write_buffer applies at submit time, so every rect in a frame
-        // needs its own slot; sharing one buffer would render all rects with
-        // the last rect's vertices/color.
-        let slot = self.next_rect_slot;
-        if slot >= MAX_RECTS {
-            warn!("Overlay rect pool exhausted (MAX_RECTS={}) — skipping rect", MAX_RECTS);
-            return encoder;
-        }
-        self.next_rect_slot = slot + 1;
-
-        let vert_off = rect_vert_offset(slot);
-        let uniform_off = rect_uniform_offset(slot);
-        self.queue.write_buffer(&self.vertex_buffer, vert_off, bytemuck::cast_slice(quad_verts));
-        self.queue.write_buffer(&self.color_buffer, uniform_off, bytemuck::cast_slice(&color));
-
-        // Bind group is created once and reused; ensure_pipeline clears it
-        // when the layout changes. The per-rect uniform slot is selected via
-        // a dynamic offset at set_bind_group time.
-        let bg = self
-            .bind_group
-            .get_or_insert_with(|| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("overlay-bg"),
-                    layout: &self.bind_group_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.color_buffer,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(RECT_UNIFORM_SIZE),
-                        }),
-                    }],
-                })
-            })
-            .clone();
-
-        {
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("overlay-rect"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(&self.pipeline);
-            rp.set_bind_group(0, &bg, &[uniform_off as u32]);
-            rp.set_vertex_buffer(0, self.vertex_buffer.slice(vert_off..vert_off + RECT_VERT_SLOT));
-            rp.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            rp.draw_indexed(0..self.index_count as u32, 0, 0..1);
-            // rp dropped here, releasing borrow on encoder
-        }
-        encoder
-    }
-}
-
 struct WindowAppHandler {
     wm: WindowManager,
     /// egui context for processing keyboard events (Tab cycling, number keys).
     egui_ctx: egui::Context,
-    /// Simple wgpu overlay renderer (draws textured quad on top of video).
-    overlay_renderer: Option<OverlayRenderer>,
+    /// egui-wgpu renderer for painting the egui overlay output. Created lazily
+    /// on the first frame (needs the actual surface format) and recreated only
+    /// if the surface format changes (compositor switch).
+    egui_renderer: Option<egui_wgpu::Renderer>,
+    /// Surface texture format the cached `egui_renderer` was created for.
+    egui_renderer_format: Option<wgpu::TextureFormat>,
+    /// Monotonic process-start reference for egui's animation clock.
+    egui_start: Instant,
+    /// Whether a timed overlay element (OSD / feedback / KVM toggle flash) was
+    /// live during the previous frame. Used to force one extra redraw on the
+    /// live→not-live transition so the overlay gets cleared.
+    overlay_was_live: bool,
     /// Track whether we have a new frame to render - skip render pass if nothing changed.
     frame_dirty: bool,
     /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
@@ -2002,7 +1640,10 @@ impl WindowAppHandler {
         Self {
             wm,
             egui_ctx,
-            overlay_renderer: None,
+            egui_renderer: None,
+            egui_renderer_format: None,
+            egui_start: Instant::now(),
+            overlay_was_live: false,
             frame_dirty: false,
             last_q_press: Instant::now() - Duration::from_secs(10), // Ensure first 'q' is never a double-tap
         }
@@ -2091,12 +1732,8 @@ impl WindowAppHandler {
             self.wm.yuv_color_range, self.wm.brightness_offset, self.wm.contrast,
         );
 
-        // Create simple wgpu overlay renderer (draws colored rects on top of video).
-        // Use a fallback format - the pipeline will be recreated at render time
-        // if the actual swap chain texture format differs (handles compositor switches).
-        // Linear (no auto-gamma) - overlay UI elements are solid colors, no sRGB needed
-        let overlay_format = wgpu::TextureFormat::Rgba8Unorm;
-        self.overlay_renderer = Some(OverlayRenderer::new(&renderer.device, &renderer.queue, overlay_format));
+        // The egui-wgpu renderer is created lazily in render(), on the actual
+        // surface texture format (see `egui_renderer` field docs).
 
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
@@ -2184,34 +1821,32 @@ impl WindowAppHandler {
             // Only do full render work if we have a new frame or the overlay changed.
             // Otherwise just present the existing surface to maintain vsync.
             if self.frame_dirty {
-                // Phase 2: Process egui keyboard events + render overlay with our wgpu renderer.
-                // Forward mouse position from winit → egui so interactive elements can respond.
+                // Phase 2: Build egui input in logical points (divided by the
+                // window scale factor) and run the overlay UI. The full output
+                // is tessellated and painted via egui-wgpu after the video pass.
+                let ppp = window.scale_factor() as f32;
+                let viewport_points = egui::Vec2::new(size.width as f32 / ppp, size.height as f32 / ppp);
                 let mut raw_input = egui::RawInput::default();
+                raw_input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport_points));
+                raw_input.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+                raw_input.time = Some(self.egui_start.elapsed().as_secs_f64());
+                // Forward mouse position from winit (physical pixels) → egui (logical points).
                 if let Some((mx, my)) = self.wm.last_mouse_pos {
-                    raw_input.events.push(egui::Event::MouseMoved(egui::vec2(mx, my)));
+                    raw_input.events.push(egui::Event::MouseMoved(egui::vec2(mx / ppp, my / ppp)));
                 }
-                let _full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
+                let active_edges = self.wm.input_manager.active_edges();
+                let full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         overlay.render(ctx);
+                        // Edge zone indicators (cyan lines) are drawn in the same
+                        // run_ui pass so their shapes land in the same output.
+                        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport_points);
+                        overlay.render_active_edges(ctx, viewport, active_edges);
                     }
                 });
-
-                // Render edge zone indicators (cyan lines along active edges).
-                // Done separately from overlay.render() to avoid borrow conflicts
-                // with the wgpu render pass encoder.
-                if !self.wm.input_manager.active_edges().is_empty() {
-                    let viewport = egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::Vec2::new(size.width as f32, size.height as f32),
-                    );
-                    if let Some(ref overlay) = self.wm.overlay {
-                        overlay.render_active_edges(&self.egui_ctx, viewport, self.wm.input_manager.active_edges());
-                    }
-                }
-
-                // Tessellate egui shapes and render with our own wgpu pipeline.
-                // (egui-wgpu uses an incompatible Rgb10a2Unorm pipeline - we use the actual surface format.)
-                // Tessellation not used - we render egui shapes via custom renderer (Phase 3).
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -2275,97 +1910,64 @@ impl WindowAppHandler {
                         render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
                     }
 
-                    // Render overlay on top of video frame using OverlayRenderer pipeline.
-                    let has_frame_data = !self.wm.last_frame.as_ref().map_or(false, |(_, _, y, uv)| y.is_empty() && uv.is_empty());
-                    if let Some(mut overlay) = self.overlay_renderer.take() {
-                        overlay.begin_frame();
-                        let sw = size.width as f32;
-                        let sh = size.height as f32;
-
-                        // 1. Feed info bar (top-right, semi-transparent dark bar).
-                        if self.wm.overlay.as_ref().map_or(false, |o| o.is_osd_visible()) {
-                            encoder = overlay.draw_rect(
-                                encoder, surface_texture.texture.format(), &output_view,
-                                (sw - 280.0, 4.0), (280.0, 48.0), [0.0, 0.0, 0.0, 0.5], (sw, sh));
-                            let dot_color = if has_frame_data {
-                                [0.0, 1.0, 0.0, 1.0]  // green
-                            } else {
-                                [1.0, 0.0, 0.0, 1.0]  // red
-                            };
-                            encoder = overlay.draw_rect(
-                                encoder, surface_texture.texture.format(), &output_view,
-                                (sw - 272.0, 8.0), (12.0, 12.0), dot_color, (sw, sh));
+                    // Paint the egui overlay output on top of the video via egui-wgpu,
+                    // in the same encoder. The renderer is created once for the actual
+                    // surface format and recreated only if the format changes
+                    // (compositor switch). egui-wgpu renders to whatever output
+                    // format it is given — there is no incompatible-format issue.
+                    let surface_format = surface_texture.texture.format();
+                    if self.egui_renderer.is_none() || self.egui_renderer_format != Some(surface_format) {
+                        self.egui_renderer = Some(egui_wgpu::Renderer::new(
+                            &renderer.device,
+                            surface_format,
+                            egui_wgpu::RendererOptions::default(),
+                        ));
+                        self.egui_renderer_format = Some(surface_format);
+                    }
+                    let screen_descriptor = egui_wgpu::ScreenDescriptor {
+                        size_in_pixels: [size.width, size.height],
+                        pixels_per_point: ppp,
+                    };
+                    let jobs = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                    if let Some(ref mut egui_renderer) = self.egui_renderer {
+                        // Upload any new/changed font or image textures.
+                        for (id, delta) in &full_output.textures_delta.set {
+                            egui_renderer.update_texture(&renderer.device, &renderer.queue, *id, delta);
                         }
-
-                        // 2. Feed switch flash - centered semi-transparent white rectangle.
-                        if self.wm.overlay.as_ref().map_or(false, |o| o.has_feed_flash()) {
-                            encoder = overlay.draw_rect(
-                                encoder, surface_texture.texture.format(), &output_view,
-                                (sw * 0.3, sh * 0.3), (sw * 0.4, sh * 0.4), [1.0, 1.0, 1.0, 0.15], (sw, sh));
+                        // Buffer/uniform updates produce command buffers that must be
+                        // submitted BEFORE the main encoder (whose render pass below
+                        // reads them), so they go into `encoders` first.
+                        let buffer_updates = egui_renderer.update_buffers(
+                            &renderer.device, &renderer.queue, &mut encoder, &jobs, &screen_descriptor,
+                        );
+                        encoders.extend(buffer_updates);
+                        {
+                            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("egui-overlay-pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &output_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            // egui-wgpu's render() wants a 'static pass; forgetting the
+                            // lifetime is safe here — the pass is dropped before the
+                            // encoder finishes and output_view outlives it.
+                            let mut pass = pass.forget_lifetime();
+                            egui_renderer.render(&mut pass, &jobs, &screen_descriptor);
                         }
-
-                        // 2b. KVM toggle flash — thin colored bar at top-center on KVM state change.
-                        if let Some((color, elapsed)) = self.wm.overlay.as_ref().and_then(|o| o.get_kvm_toggle_flash()) {
-                            if elapsed < Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS) {
-                                // Compute alpha with fast fade-in (30ms), full opacity (1400ms), quick fade-out (70ms)
-                                let fade_in_dur = Duration::from_millis(30);
-                                let visible_dur = Duration::from_millis(1400);
-                                let w: f32;
-                                let alpha_f32: f32;
-                                if elapsed < fade_in_dur {
-                                    alpha_f32 = (elapsed.as_millis() as f32 * 0.8 / 30.0).min(1.0);
-                                } else if elapsed < fade_in_dur + visible_dur {
-                                    alpha_f32 = 1.0;
-                                } else {
-                                    let fade_out = elapsed - (fade_in_dur + visible_dur);
-                                    alpha_f32 = (1.0 - (fade_out.as_millis() as f32 / 70.0)).max(0.0);
-                                }
-                                // Map FeedbackColor to wgpu [r, g, b, a]
-                                let (rc, gc, bc) = match color {
-                                    crate::overlay::FeedbackColor::Green => (0.0, 1.0, 0.0),
-                                    crate::overlay::FeedbackColor::Red => (1.0, 0.0, 0.0),
-                                    crate::overlay::FeedbackColor::Yellow => (1.0, 0.5, 0.0),
-                                    crate::overlay::FeedbackColor::White => (1.0, 1.0, 1.0),
-                                };
-                                let color = [rc, gc, bc, alpha_f32];
-                                // Thin bar: 10% of width, centered, 8px tall
-                                w = sw * 0.10;
-                                encoder = overlay.draw_rect(
-                                    encoder, surface_texture.texture.format(), &output_view,
-                                    (sw * 0.45, 2.0), (w, 8.0), color, (sw, sh));
-                            }
+                        // Release textures egui no longer needs.
+                        for id in &full_output.textures_delta.free {
+                            egui_renderer.free_texture(id);
                         }
-
-                        // 3. Error overlay - dark fill + red border on edges.
-                        if self.wm.overlay.as_ref().map_or(false, |o| o.get_error_state() != crate::overlay::ErrorState::None) {
-                            info!("OVERLAY: error overlay active (state={:?})", self.wm.overlay.as_ref().unwrap().get_error_state());
-                            encoder = overlay.draw_rect(
-                                encoder, surface_texture.texture.format(), &output_view,
-                                (0.0, 0.0), (sw, sh), [0.0, 0.0, 0.0, 0.5], (sw, sh));
-                            let border = 4.0;
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (sw, border), [1.0, 0.0, 0.0, 0.8], (sw, sh));
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (border, sh), [1.0, 0.0, 0.0, 0.8], (sw, sh));
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (sw - border, 0.0), (border, sh), [1.0, 0.0, 0.0, 0.8], (sw, sh));
-                        }
-
-                        // 4. Telemetry strip - left-side dark bar when telemetry is active.
-                        if self.wm.overlay.as_ref().map_or(false, |o| o.has_telemetry()) {
-                            encoder = overlay.draw_rect(
-                                encoder, surface_texture.texture.format(), &output_view,
-                                (0.0, sh - 120.0), (60.0, 120.0), [0.0, 0.0, 0.0, 0.5], (sw, sh));
-                        }
-
-                        // 5. Instability indicator - yellow border on all edges.
-                        if self.wm.overlay.as_ref().map_or(false, |o| o.get_instability()) {
-                            let border = 4.0;
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (sw, border), [1.0, 1.0, 0.0, 0.8], (sw, sh));
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, 0.0), (border, sh), [1.0, 1.0, 0.0, 0.8], (sw, sh));
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (sw - border, 0.0), (border, sh), [1.0, 1.0, 0.0, 0.8], (sw, sh));
-                            encoder = overlay.draw_rect(encoder, surface_texture.texture.format(), &output_view, (0.0, sh - border), (sw, border), [1.0, 1.0, 0.0, 0.8], (sw, sh));
-                        }
-
-                        // Put the renderer back.
-                        self.overlay_renderer = Some(overlay);
                     }
 
                     encoders.push(encoder.finish());
@@ -2442,8 +2044,15 @@ impl WindowAppHandler {
                 }
                 let handle_elapsed = t_handle_start.elapsed();
 
-                // Mark dirty only if we actually received frames
-                self.frame_dirty = collected_count > 0;
+                // Mark dirty when we received frames, while a timed overlay
+                // element is live (OSD fade, feedback flash, KVM toggle), or on
+                // the live→not-live transition (one extra frame to clear it).
+                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| {
+                    o.is_osd_visible() || o.has_active_feedback() || o.has_kvm_toggle_flash()
+                });
+                let overlay_transition_off = self.overlay_was_live && !overlay_needs_repaint;
+                self.overlay_was_live = overlay_needs_repaint;
+                self.frame_dirty = collected_count > 0 || overlay_needs_repaint || overlay_transition_off;
 
                 // Render immediately - don't wait for next about_to_wait
                 self.render();
@@ -2783,8 +2392,15 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
                 let handle_elapsed = t_handle_start.elapsed();
 
-                // Mark dirty only if we actually received frames
-                self.frame_dirty = collected_count > 0;
+                // Mark dirty when we received frames, while a timed overlay
+                // element is live (OSD fade, feedback flash, KVM toggle), or on
+                // the live→not-live transition (one extra frame to clear it).
+                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| {
+                    o.is_osd_visible() || o.has_active_feedback() || o.has_kvm_toggle_flash()
+                });
+                let overlay_transition_off = self.overlay_was_live && !overlay_needs_repaint;
+                self.overlay_was_live = overlay_needs_repaint;
+                self.frame_dirty = collected_count > 0 || overlay_needs_repaint || overlay_transition_off;
                 self.render();
 
                 let redraw_elapsed = redraw_start.elapsed();
@@ -3050,6 +2666,18 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
 
+        // Keep redrawing while a timed overlay element is live (OSD fade,
+        // feedback flash, KVM toggle indicator) even without new video frames.
+        // request_redraw() is cheap: no blocking, no allocation.
+        let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| {
+            o.is_osd_visible() || o.has_active_feedback() || o.has_kvm_toggle_flash()
+        });
+        if overlay_needs_repaint {
+            if let Some(window) = &self.wm.window {
+                window.request_redraw();
+            }
+        }
+
         // Set the next wake-up time to ~16ms from now (one frame at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
         // to check for pending frames. If a redraw is requested via the proxy,
@@ -3258,88 +2886,11 @@ mod tests {
     use super::{
 
         apply_key_press_supersede, clamp_to_i8_with_remainder, cycle_feed_index,
-        local_shortcut_allowed, mouse_send_allowed, next_mouse_report, rect_uniform_offset,
-        rect_vert_offset, AppConfig, WindowConfig, WindowManager, MAX_RECTS, RECT_UNIFORM_SLOT,
-        RECT_VERT_SLOT,
+        local_shortcut_allowed, mouse_send_allowed, next_mouse_report, AppConfig, WindowConfig,
+        WindowManager,
     };
 
-    /// Regression: the overlay uniform binding must be RECT_UNIFORM_SIZE, not
-    /// the whole pool buffer. With a full-buffer binding, any dynamic offset
-    /// past slot 0 fails wgpu validation (`offset + size > buffer size`),
-    /// which panics (abort in release) as soon as a frame draws 2+ rects.
-    /// Uses a real adapter; skips when the host has none.
-    #[test]
-    fn test_overlay_multiple_rects_pass_wgpu_validation() {
-        let instance = wgpu::Instance::default();
-        let adapter = match futures::executor::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        ) {
-            Ok(a) => a,
-            Err(_) => {
-                eprintln!("no wgpu adapter on this host — skipping");
-                return;
-            }
-        };
-        let (device, queue) = futures::executor::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        )
-        .expect("request_device");
-
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("overlay-test-target"),
-            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut overlay = super::OverlayRenderer::new(&device, &queue, format);
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        overlay.begin_frame();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        for i in 0..3 {
-            encoder = overlay.draw_rect(
-                encoder,
-                format,
-                &view,
-                (i as f32 * 10.0, 0.0),
-                (8.0, 8.0),
-                [1.0, 0.0, 0.0, 1.0],
-                (64.0, 64.0),
-            );
-        }
-        queue.submit(Some(encoder.finish()));
-        let err = futures::executor::block_on(scope.pop());
-        assert!(err.is_none(), "overlay rects failed wgpu validation: {err:?}");
-    }
     use winit::event::ElementState;
-
-    #[test]
-    fn test_rect_slot_pool_offsets() {
-        // OverlayRenderer's fixed pool: each rect gets its own vertex slot and
-        // 256-byte-aligned uniform slot so queue.write_buffer updates at submit
-        // time don't clobber earlier rects in the same frame.
-        assert_eq!(rect_vert_offset(0), 0);
-        assert_eq!(rect_vert_offset(1), 32);
-        assert_eq!(rect_vert_offset(MAX_RECTS - 1), 15 * 32);
-        assert_eq!(rect_uniform_offset(0), 0);
-        assert_eq!(rect_uniform_offset(1), 256);
-        assert_eq!(rect_uniform_offset(MAX_RECTS - 1), 15 * 256);
-        // Uniform slots must satisfy wgpu's 256-byte dynamic-offset alignment.
-        for slot in 0..MAX_RECTS {
-            assert_eq!(rect_uniform_offset(slot) % 256, 0);
-        }
-        // Pool size covers every slot exactly.
-        assert_eq!(MAX_RECTS as u64 * RECT_VERT_SLOT, 512);
-        assert_eq!(MAX_RECTS as u64 * RECT_UNIFORM_SLOT, 4096);
-        assert!(rect_vert_offset(MAX_RECTS) >= MAX_RECTS as u64 * RECT_VERT_SLOT);
-        assert!(rect_uniform_offset(MAX_RECTS) >= MAX_RECTS as u64 * RECT_UNIFORM_SLOT);
-    }
 
     #[test]
     fn local_shortcut_fires_only_on_pressed() {
