@@ -2661,7 +2661,18 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     return;
                 }
 
-                let pos = self.wm.last_mouse_pos.unwrap_or((0.0, 0.0));
+                // last_mouse_pos is stored in physical pixels (winit
+                // CursorMoved); egui works in logical points. Convert like the
+                // PointerMoved path in render() does, or clicks land at the
+                // wrong spot on HiDPI displays.
+                let scale = self
+                    .wm
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                let (px, py) = self.wm.last_mouse_pos.unwrap_or((0.0, 0.0));
+                let pos = (px / scale, py / scale);
                 let button_map = match button {
                     winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
                     winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
