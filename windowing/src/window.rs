@@ -825,6 +825,12 @@ impl WindowManager {
         let mut should_retry_release_all = self.pending_release_all;
         let mut should_retry_key_release = self.pending_key_release;
         let mut should_retry_mouse_buttons = self.pending_mouse_buttons;
+        // Fix #2: the trailing motion flush belongs to the button-retry
+        // pipeline — it may only run when a button retry was armed at
+        // entry, no ReleaseAll is still pending, and the channel is
+        // connected. Captured here because should_retry_mouse_buttons is
+        // cleared when the report delivers (or the channel drops).
+        let button_retry_armed = should_retry_mouse_buttons;
         let buttons_for_retry = self.kvm_mouse_buttons;
         let mut got_disconnected = false;
         let mut button_delivered = false;
@@ -972,11 +978,17 @@ impl WindowManager {
             self.kvm_delivered_buttons = buttons_for_retry;
         }
 
-        // Flush leftover coalesced mouse motion: a remainder from an
-        // earlier clamp, or motion deferred while the channel was full.
-        // Mouse is best-effort, so this runs after the must-deliver
-        // retries above have had their chance at the channel.
-        self.flush_kvm_mouse(false);
+        // Flush leftover coalesced mouse motion (a clamp remainder, or
+        // motion deferred while the channel was full) — but ONLY as part
+        // of the button-retry pipeline: a button retry was armed at entry,
+        // no ReleaseAll is still pending (motion must never overtake the
+        // highest-priority release), and the channel is connected. When
+        // the button report delivered this tick, the write-back above
+        // already cleared pending_mouse_buttons, so post-click motion
+        // flows here carrying the fresh delivered mask.
+        if button_retry_armed && !self.pending_release_all && !got_disconnected {
+            self.flush_kvm_mouse(false);
+        }
     }
 
     /// Best-effort flush of pending ReleaseAll/ReleaseKeys — called before a
@@ -3592,7 +3604,13 @@ mod tests {
     /// into the SAME pending report carrying the latest mask.
     #[test]
     fn test_pre_click_motion_delivered_before_button_then_post_click_motion() {
-        let cap = 2;
+        // Capacity 8: full at click time (the button report is refused and
+        // the pre-click motion is snapshotted). Once the filler drains, the
+        // delivery tick has room for the whole sequence: two clamped
+        // pre-click steps + the button report leave len 3 < limit 4, so the
+        // trailing flush also carries the post-click motion in the same
+        // tick.
+        let cap = 8;
         let (tx, rx) = crossbeam_channel::bounded(cap);
         // Fill the channel so the button report and any motion is refused.
         for _ in 0..cap {
@@ -3634,16 +3652,20 @@ mod tests {
         assert_eq!(wm.kvm_mouse_buttons, 0x03);
         assert_eq!(wm.pre_click_motion, (200, 0), "the snapshot is preserved");
 
-        // Drain the channel one slot at a time, retrying between slots,
-        // like the about_to_wait loop does on a slow link.
+        // The link drains: the filler leaves the channel, then the retry
+        // pipeline delivers on its ticks — pre-click snapshot (OLD mask),
+        // button report, then the post-click motion (NEW mask), in that
+        // order.
+        while rx.try_recv().is_ok() {}
+
         let mut got: Vec<(u8, i8, i8)> = Vec::new();
         for _ in 0..40 {
+            wm.retry_pending_kvm_must_deliver();
             while let Ok(msg) = rx.try_recv() {
                 if let input_forwarder::Command::SendMouse { buttons, dx, dy, .. } = msg.command {
                     got.push((buttons, dx, dy));
                 }
             }
-            wm.retry_pending_kvm_must_deliver();
             if !wm.pending_mouse_buttons
                 && wm.pre_click_motion == (0, 0)
                 && wm.kvm_pending_mouse_dx == 0
@@ -3722,6 +3744,80 @@ mod tests {
         );
         assert!(wm.pending_release_all, "ReleaseAll stays armed while the channel is full");
         assert!(wm.pending_mouse_buttons, "button report stays armed");
+    }
+
+    /// Fix #2 regression: the trailing motion flush in the retry belongs to
+    /// the button-retry pipeline. While a ReleaseAll is still pending, and
+    /// when no button retry is armed at all, the retry must not send
+    /// coalesced motion — motion must never overtake the highest-priority
+    /// release.
+    #[test]
+    fn test_retry_sends_no_motion_while_release_all_pending() {
+        // Phase 1: a FULL channel keeps the ReleaseAll pending; nothing —
+        // not even best-effort motion — may go out.
+        let cap = 4;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for _ in 0..cap {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        wm.pending_release_all = true;
+        wm.kvm_pending_mouse_dx = 50;
+
+        wm.retry_pending_kvm_must_deliver();
+
+        // Only the filler may remain; no motion, and the ReleaseAll stays armed.
+        let mut saw_other = false;
+        while let Ok(msg) = rx.try_recv() {
+            if !matches!(msg.command, input_forwarder::Command::ReleaseKeys) {
+                saw_other = true;
+            }
+        }
+        assert!(!saw_other, "no motion while the ReleaseAll is pending");
+        assert!(
+            wm.pending_release_all,
+            "the ReleaseAll stays armed while the channel is full"
+        );
+        assert_eq!(wm.kvm_pending_mouse_dx, 50, "motion is untouched");
+
+        // Phase 2: the filler is drained, so the ReleaseAll delivers this
+        // tick — but with NO button retry armed the retry must not flush
+        // motion behind it either: the trailing flush only belongs to the
+        // button-retry pipeline.
+        wm.retry_pending_kvm_must_deliver();
+
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg.command);
+        }
+        assert_eq!(
+            got.len(),
+            1,
+            "expected only the delivered ReleaseAll, got {:?}",
+            got
+        );
+        assert!(matches!(got[0], input_forwarder::Command::ReleaseAll));
+        assert!(!wm.pending_release_all, "the ReleaseAll delivered");
+        assert_eq!(
+            wm.kvm_pending_mouse_dx, 50,
+            "no motion flush without an armed button retry"
+        );
     }
 
     /// While a button report is pending retry, the wheel must NOT drag the
