@@ -258,6 +258,7 @@ impl Overlay {
             feed,
             start: Instant::now(),
         });
+        self.state_generation += 1;
     }
 
     /// Show a pulse confirmation.
@@ -266,6 +267,7 @@ impl Overlay {
             color,
             start: Instant::now(),
         });
+        self.state_generation += 1;
     }
 
     /// Record a telemetry event.
@@ -304,6 +306,7 @@ impl Overlay {
         let new_until = Instant::now() + Duration::from_millis(OSD_TIMEOUT_MS);
         debug!("OSD show_osd: setting visible until {:?}", new_until);
         self.osd_visible_until = Some(new_until);
+        self.state_generation += 1;
     }
 
     /// Check if the persistent OSD should currently be drawn.
@@ -315,12 +318,19 @@ impl Overlay {
     /// Call this whenever feed resolution or device changes.
     pub fn update_osd_info(&mut self, device_name: &str, width: u32, height: u32, is_yuyv: bool) {
         let format = if is_yuyv { "YUYV" } else { "RGBA" };
-        self.osd_info = OsdInfo {
-            device_name: device_name.to_string(),
-            width,
-            height,
-            format: format.to_string(),
-        };
+        let changed = self.osd_info.device_name != device_name
+            || self.osd_info.width != width
+            || self.osd_info.height != height
+            || self.osd_info.format != format;
+        if changed {
+            self.osd_info = OsdInfo {
+                device_name: device_name.to_string(),
+                width,
+                height,
+                format: format.to_string(),
+            };
+            self.state_generation += 1;
+        }
     }
 
     /// Get the formatted OSD info string for rendering.
@@ -657,6 +667,7 @@ impl Overlay {
     pub fn show_toggle_indicator(&mut self, active: bool) {
         let color = if active { FeedbackColor::Green } else { FeedbackColor::Yellow };
         self.kvm_toggle_flash = Some((color, Instant::now()));
+        self.state_generation += 1;
     }
 
     /// Check if any visual feedback is active.
