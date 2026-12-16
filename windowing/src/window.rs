@@ -597,6 +597,29 @@ impl WindowManager {
         }
     }
 
+    /// Send a KVM scroll-wheel report. Flushes coalesced motion first (same
+    /// order as forward_mouse_button) so the target sees the motion that
+    /// preceded the scroll, and carries the delivered button mask (what the
+    /// target actually holds), not the newer local mask which may be ahead on
+    /// a pending button retry.
+    fn send_kvm_wheel(&mut self, wheel_val: i8) {
+        if wheel_val == 0 || !self.kvm_active_state() {
+            return;
+        }
+        self.force_flush_kvm_mouse();
+        if let Some(ref tx) = self.get_kvm_sender() {
+            let _ = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::SendMouse {
+                    buttons: self.kvm_delivered_buttons,
+                    dx: 0,
+                    dy: 0,
+                    wheel: wheel_val,
+                },
+            });
+        }
+    }
+
     /// Forward a mouse button press/release to the target, in the correct
     /// order: (a) force-flush ALL pending motion with the OLD (delivered)
     /// button mask, (b) update the tracked mask, (c) send the zero-motion
@@ -2541,17 +2564,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                             (pos.y as i32 * 4).max(-127_i32).min(127) as i8
                         }
                     };
-                    if wheel_val != 0 {
-                        if let Some(ref tx) = self.wm.get_kvm_sender() {
-                            let _ = tx.try_send(input_forwarder::CH9329Message {
-                                id: 0,
-                                command: input_forwarder::Command::SendMouse {
-                                    buttons: self.wm.kvm_mouse_buttons,
-                                    dx: 0, dy: 0, wheel: wheel_val,
-                                },
-                            });
-                        }
-                    }
+                    self.wm.send_kvm_wheel(wheel_val);
                     // KVM consumes the scroll — don't pass to egui
                     return;
                 }
@@ -3315,6 +3328,65 @@ mod tests {
         );
         assert!(wm.pending_release_all, "ReleaseAll stays armed while the channel is full");
         assert!(wm.pending_mouse_buttons, "button report stays armed");
+    }
+
+    #[test]
+    fn test_wheel_report_flushes_motion_and_uses_delivered_mask() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        // The target holds L (0x01); the local mask is ahead (R also held,
+        // report still pending), so the wheel must NOT carry the newer mask.
+        wm.kvm_delivered_buttons = 0x01;
+        wm.kvm_mouse_buttons = 0x03;
+        wm.pending_mouse_buttons = true;
+        // Coalesced motion is pending and must be flushed before the wheel.
+        wm.kvm_pending_mouse_dx = 40;
+        wm.kvm_pending_mouse_dy = 0;
+
+        wm.send_kvm_wheel(-40);
+
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        assert!(
+            msgs.len() >= 2,
+            "expected a flushed motion report before the wheel, got {}",
+            msgs.len()
+        );
+        match &msgs[0].command {
+            input_forwarder::Command::SendMouse { dx, dy, wheel, .. } => {
+                assert_ne!(*dx, 0, "first report must be the flushed motion");
+                assert_eq!(*dy, 0);
+                assert_eq!(*wheel, 0);
+            }
+            other => panic!("expected flushed motion first, got {:?}", other),
+        }
+        match &msgs[msgs.len() - 1].command {
+            input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } => {
+                assert_eq!(
+                    *buttons,
+                    0x01,
+                    "wheel must carry the delivered mask, not the newer local mask"
+                );
+                assert_eq!(*dx, 0);
+                assert_eq!(*dy, 0);
+                assert_eq!(*wheel, -40);
+            }
+            other => panic!("expected wheel report last, got {:?}", other),
+        }
     }
 
     #[test]
