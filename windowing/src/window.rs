@@ -1645,6 +1645,9 @@ struct WindowAppHandler {
     /// (bit 0 = Top, 1 = Bottom, 2 = Left, 3 = Right). A cheap edges-changed
     /// check without per-tick HashSet allocation.
     last_active_edges_mask: u8,
+    /// Consecutive swapchain acquire timeouts; caps the immediate retry so a
+    /// compositor stuck in Timeout cannot stall the event loop indefinitely.
+    acquire_timeouts: u8,
 }
 
 impl WindowAppHandler {
@@ -1671,6 +1674,7 @@ impl WindowAppHandler {
             last_overlay_redraw: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
             last_overlay_generation: 0,
             last_active_edges_mask: 0,
+            acquire_timeouts: 0,
         }
     }
 
@@ -1833,7 +1837,10 @@ impl WindowAppHandler {
                 // ask again — the overlay scheduler may already have consumed
                 // the one-shot trigger that led here (no video to retry for us).
                 wgpu::CurrentSurfaceTexture::Timeout => {
-                    window.request_redraw();
+                    self.acquire_timeouts = self.acquire_timeouts.saturating_add(1);
+                    if self.acquire_timeouts <= 3 {
+                        window.request_redraw();
+                    }
                     return;
                 }
                 // Surface config is stale (compositor reconfiguration). The old
@@ -2086,6 +2093,7 @@ impl WindowAppHandler {
                 // repainted the overlay, so the overlay throttle counts from here
                 // — avoids a second render per tick while video is flowing.
                 self.last_overlay_redraw = Instant::now();
+                self.acquire_timeouts = 0;
 
                 // The frame was drawn and presented; the next redraw needs a
                 // fresh reason (new frame, live overlay, state change).
@@ -2131,6 +2139,9 @@ impl WindowAppHandler {
                 // mark dirty so the next render picks it up even if no further
                 // redraw event is delivered.
                 self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
             }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
