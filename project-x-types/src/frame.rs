@@ -113,8 +113,8 @@ impl BufferPool {
 
         PoolBuffer {
             id,
-            buffer: Some(buffer),
-            pool: self.inner.clone(),
+            buffer,
+            pool: Some(self.inner.clone()),
         }
     }
 
@@ -125,8 +125,8 @@ impl BufferPool {
         let buffer = inner.buffers[id as usize].take().expect("try_acquire: slot empty");
         Some(PoolBuffer {
             id,
-            buffer: Some(buffer),
-            pool: self.inner.clone(),
+            buffer,
+            pool: Some(self.inner.clone()),
         })
     }
 
@@ -152,10 +152,13 @@ impl Clone for BufferPool {
 
 /// A borrowed buffer from the pool.
 /// Wraps the frame handle and provides automatic release on drop.
+///
+/// `pool` is `None` for standalone buffers created via [`PoolBuffer::from_video`];
+/// those are not tied to any pool and their drop performs no write-back.
 pub struct PoolBuffer {
     id: u32,
-    buffer: Option<FrameHandle>,
-    pool: Arc<Mutex<PoolInner>>,
+    buffer: FrameHandle,
+    pool: Option<Arc<Mutex<PoolInner>>>,
 }
 
 impl PoolBuffer {
@@ -165,51 +168,56 @@ impl PoolBuffer {
     }
 
     /// Create a standalone `PoolBuffer` from a raw Video frame (not tied to a pool).
-    /// When dropped, the frame is NOT returned to any pool — it is lost.
+    /// When dropped, the frame is NOT returned to any pool — it is simply freed.
     /// Useful for non-pool code paths (e.g., FfmpegProvider returning frames).
+    ///
+    /// `id` is metadata only: standalone buffers allocate nothing per id and
+    /// never write back on drop, so any id value is safe (including huge ones).
     pub fn from_video(id: u32, frame: Video) -> Self {
-        // Pre-size the buffers Vec so Drop can safely write back to buffers[id].
-        // The frame will be overwritten (lost) on drop — that's intentional,
-        // since standalone PoolBuffers are not tied to a real pool.
-        let buf = FrameHandle::new(id, frame);
         Self {
             id,
-            buffer: Some(buf),
-            pool: Arc::new(Mutex::new(PoolInner {
-                buffers: vec![None; (id + 1) as usize],
-                available: Vec::new(),
-            })),
+            buffer: FrameHandle::new(id, frame),
+            pool: None,
         }
     }
 
     /// Get a mutable reference to the underlying Video frame.
     pub fn as_mut_video(&mut self) -> &mut Video {
-        self.buffer.as_mut().unwrap().as_mut_video()
+        self.buffer.as_mut_video()
     }
 
     /// Get an immutable reference to the underlying Video frame.
     pub fn as_video(&self) -> &Video {
-        self.buffer.as_ref().unwrap().as_video()
+        self.buffer.as_video()
     }
 
     /// Consume the PoolBuffer and return the underlying Video frame.
     /// The buffer is NOT returned to the pool — the caller owns it now.
     pub fn into_video(mut self) -> Video {
-        std::mem::take(&mut self.buffer).unwrap().frame
+        // Detach from the pool first so Drop performs no write-back.
+        self.pool = None;
+        // PoolBuffer implements Drop, so fields cannot be moved out directly.
+        // Swap in an empty placeholder (no pixel allocation) and move the real
+        // frame out; the placeholder is discarded with `self`.
+        std::mem::replace(&mut self.buffer, FrameHandle::new(self.id, Video::empty())).frame
     }
 }
 
 impl Drop for PoolBuffer {
     fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
-            let id = buffer.id;
-            let frame = buffer.frame;
-            // Single lock acquisition to release both buffer and availability.
-            // Pool outlive is enforced by Arc lifetime — Drop runs after pool is gone.
-            let mut pool_inner = self.pool.lock().unwrap();
-            pool_inner.buffers[id as usize] = Some(FrameHandle::new(id, frame));
-            pool_inner.available.push(id);
-        }
+        // Standalone buffers (from_video) have no pool — nothing to write back.
+        let Some(pool) = self.pool.take() else {
+            return;
+        };
+        let id = self.buffer.id;
+        // PoolBuffer implements Drop, so the handle cannot be moved out directly;
+        // swap in an empty placeholder (no pixel allocation) and move the frame out.
+        let buffer = std::mem::replace(&mut self.buffer, FrameHandle::new(id, Video::empty()));
+        // Single lock acquisition to release both buffer and availability.
+        // Pool outlive is enforced by Arc lifetime — Drop runs after pool is gone.
+        let mut pool_inner = pool.lock().unwrap();
+        pool_inner.buffers[id as usize] = Some(buffer);
+        pool_inner.available.push(id);
     }
 }
 
@@ -308,5 +316,66 @@ mod tests {
         assert!(video.width() == 0 || video.height() == 0); // empty
 
         drop(buf);
+    }
+
+    #[test]
+    fn test_pooled_buffer_writes_frame_back_on_drop() {
+        let pool = BufferPool::new(2);
+        let buf = pool.acquire();
+        let id = buf.id();
+        assert!(pool.available_count() < 2);
+
+        // After drop, the slot must hold a handle with the original id and the
+        // id must be available again (single lock acquisition in Drop).
+        drop(buf);
+        assert_eq!(pool.available_count(), 2);
+
+        let inner = pool.inner.lock().unwrap();
+        let slot = inner.buffers[id as usize].as_ref().expect("slot not written back");
+        assert_eq!(slot.id(), id);
+    }
+
+    #[test]
+    fn test_into_video_on_pooled_buffer_does_not_write_back() {
+        let pool = BufferPool::new(1);
+        let buf = pool.acquire();
+        let id = buf.id();
+        let _video = buf.into_video();
+
+        // into_video transfers ownership to the caller — the slot stays empty
+        // and the id is NOT made available again.
+        assert_eq!(pool.available_count(), 0);
+        assert!(pool.inner.lock().unwrap().buffers[id as usize].is_none());
+    }
+
+    #[test]
+    fn test_from_video_huge_id_does_not_allocate_or_panic() {
+        // Regression: from_video used to build a throwaway pool with a Vec of
+        // size id + 1, so a monotonically increasing frame counter caused
+        // unbounded allocation per frame (OOM after ~an hour at 60 fps).
+        let buf = PoolBuffer::from_video(u32::MAX - 1, Video::empty());
+        assert_eq!(buf.id(), u32::MAX - 1);
+        assert!(buf.as_video().width() == 0 || buf.as_video().height() == 0);
+        // Drop must not panic or write back anywhere.
+        drop(buf);
+    }
+
+    #[test]
+    fn test_from_video_into_video_returns_frame() {
+        let mut frame = Video::new(ffmpeg_next::format::Pixel::YUV420P, 32, 24);
+        frame.data_mut(0)[0] = 0x42;
+        let buf = PoolBuffer::from_video(7, frame);
+        let out = buf.into_video();
+        assert_eq!(out.width(), 32);
+        assert_eq!(out.height(), 24);
+        assert_eq!(out.data(0)[0], 0x42);
+    }
+
+    #[test]
+    fn test_from_video_mutators_work() {
+        let mut buf = PoolBuffer::from_video(0, Video::new(ffmpeg_next::format::Pixel::YUV420P, 8, 8));
+        buf.as_mut_video().data_mut(0)[0] = 0x99;
+        assert_eq!(buf.as_video().data(0)[0], 0x99);
+        assert_eq!(buf.id(), 0);
     }
 }

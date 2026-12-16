@@ -410,6 +410,11 @@ fn spawn_capture_thread(
             match core_pipeline::capture_and_split_planes(&mut capture) {
                 Ok(Some((width, height, y_plane, uv_plane))) => {
                     capture_count += 1;
+                    // A successful frame clears the consecutive-error budget.
+                    // Without this, `errors` accumulated over the whole thread
+                    // lifetime and the >10 check below killed the thread after
+                    // 11 cumulative (not consecutive) errors.
+                    errors = 0;
 
                     let phase_a_elapsed = t_phase_a.elapsed();
 
@@ -478,9 +483,22 @@ fn spawn_capture_thread(
                     }
                 }
                 Ok(None) => {
-                    // EOF — capture ended
-                    info!("Capture thread: EOF after {} captures, {} sent", capture_count, send_count);
-                    break;
+                    // No frame available right now — e.g. the capture card has
+                    // no HDMI signal (target PC asleep/rebooting), which is a
+                    // normal state for a KVM tool. This is NOT an error: do not
+                    // count it toward `errors`. The loop top re-checks the
+                    // shutdown flag and feed-switch requests each iteration, so
+                    // switching away from a dead feed and quitting still work.
+                    debug!(
+                        "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
+                        capture_count, send_count
+                    );
+                    // Real V4L2 devices already block ~1s inside dqbuf before
+                    // reporting no frame; this short sleep only prevents a busy
+                    // spin on sources that return None immediately (mock/EOF).
+                    frame_accumulator = Duration::ZERO;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
                 }
                 Err(e) => {
                     errors += 1;

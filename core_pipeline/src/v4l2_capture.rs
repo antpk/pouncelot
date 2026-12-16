@@ -10,7 +10,51 @@ use project_x_types::PoolBuffer;
 use std::os::unix::io::RawFd;
 
 use crate::buffer_pool::FramePool;
-use crate::VideoCaptureProvider;
+use crate::{RawNv12Outcome, VideoCaptureProvider};
+
+/// Raw buffer layout detected in the MJPEG raw-YUV fallback path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawBufferLayout {
+    /// Packed YUYV422: width × height × 2 bytes.
+    Yuyv422,
+    /// Semi-planar NV12: width × height + ((width/2) × (height/2) × 2) bytes.
+    Nv12,
+    /// Buffer is smaller than either layout — unusable.
+    TooSmall,
+}
+
+/// Classify a raw V4L2 buffer by size against the negotiated capture dimensions.
+///
+/// Used by the MJPEG raw-YUV fallback: some MJPG-capable devices (MacroSilicon
+/// USB3) report MJPG but actually output uncompressed YUYV422 or NV12 data.
+/// Pure function — unit-testable without hardware.
+///
+/// YUYV422 is checked first (same precedence as the original inline
+/// heuristic): a buffer large enough for packed YUYV422 is treated as such.
+pub(crate) fn classify_raw_buffer_layout(data_len: usize, width: u32, height: u32) -> RawBufferLayout {
+    let w = width as usize;
+    let h = height as usize;
+
+    // YUYV422: width × height × 2 bytes.
+    if let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(2)) {
+        if data_len >= expected {
+            return RawBufferLayout::Yuyv422;
+        }
+    }
+
+    // NV12: width × height + interleaved UV.
+    // Keep the exact left-to-right integer expression from the original
+    // heuristic: ((width / 2) * height / 2 * 2).
+    let y_size = w.saturating_mul(h);
+    let uv_size = (w / 2) * h / 2 * 2;
+    if let Some(expected) = y_size.checked_add(uv_size) {
+        if data_len >= expected {
+            return RawBufferLayout::Nv12;
+        }
+    }
+
+    RawBufferLayout::TooSmall
+}
 
 /// Raw V4L2 ioctls — structs and ioctl numbers.
 ///
@@ -1708,7 +1752,12 @@ impl V4l2CaptureProvider {
     }
 
     /// Wait for and dequeue a buffer. Drains any accumulated stale buffers to return the newest.
-    fn dqbuf(&self) -> Result<usize, String> {
+    ///
+    /// Returns `Ok(None)` when no frame is available (e.g. the capture card
+    /// has no HDMI signal and the 1 s poll timed out). This is a non-error
+    /// outcome: the caller should check shutdown/feed-switch state and retry.
+    /// On `Ok(None)` no buffer is outstanding — nothing needs re-queuing.
+    fn dqbuf(&self) -> Result<Option<usize>, String> {
         let mut buf: v4l2_buffer = unsafe { std::mem::zeroed() };
         buf.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
@@ -1735,12 +1784,12 @@ impl V4l2CaptureProvider {
                     // Another buffer is ready — dequeue the fresher one and drop the older one
                     continue;
                 }
-                return Ok(current_idx.unwrap());
+                return Ok(Some(current_idx.unwrap()));
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 if let Some(idx) = current_idx {
-                    return Ok(idx);
+                    return Ok(Some(idx));
                 }
                 // No buffer available — poll the V4L2 fd (not stdin!) for readability
                 let mut pollfd = libc::pollfd {
@@ -1755,8 +1804,11 @@ impl V4l2CaptureProvider {
                     return Err(format!("Poll failed while waiting for buffer: {}", poll_err));
                 }
                 if ret == 0 {
-                    // Timeout — no frame available, retry dqbuf
-                    continue;
+                    // Timeout — no frame available (e.g. no HDMI signal on the
+                    // capture card). Report it as a non-error "no frame yet"
+                    // outcome so the capture loop can check shutdown / feed-switch
+                    // state and retry, instead of spinning here forever.
+                    return Ok(None);
                 }
                 if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                     return Err(format!(
@@ -1766,7 +1818,7 @@ impl V4l2CaptureProvider {
                 }
             } else {
                 if let Some(idx) = current_idx {
-                    return Ok(idx);
+                    return Ok(Some(idx));
                 }
                 return Err(format!("Failed to dequeue buffer: {} (errno={})", err, err.raw_os_error().unwrap_or(-1)));
             }
@@ -1789,18 +1841,27 @@ impl V4l2CaptureProvider {
 
 impl VideoCaptureProvider for V4l2CaptureProvider {
     fn next_frame(&mut self) -> Result<Option<PoolBuffer>, crate::ffmpeg::Error> {
-        let count = self.frame_count.get();
-        self.frame_count.set(count + 1);
-
-        // Dequeue a buffer
+        // Dequeue a buffer. Buffer-ownership rule for this whole function:
+        // every buffer dequeued via dqbuf() is re-queued exactly once, and
+        // only after all reads of its mmap data are finished. On the
+        // no-frame path dqbuf() returns Ok(None) with nothing outstanding.
         let mut buf_idx = match self.dqbuf() {
-            Ok(idx) => idx,
+            Ok(Some(idx)) => idx,
+            Ok(None) => {
+                // No frame available (e.g. no HDMI signal). Non-error outcome:
+                // let the capture loop check shutdown/feed-switch and retry.
+                debug!("V4L2 dqbuf: no frame available (no signal?), returning None");
+                return Ok(None);
+            }
             Err(e) => {
-                eprintln!("V4L2 dqbuf error on frame {}: {}", count, e);
                 error!("V4L2 dequeue error: {}", e);
                 return Err(ffmpeg_next::Error::Unknown);
             }
         };
+
+        // Only count frames actually dequeued.
+        let count = self.frame_count.get();
+        self.frame_count.set(count + 1);
 
         let buf = &self.buffers[buf_idx];
         let mut data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
@@ -1871,8 +1932,9 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                             let copy_v = std::cmp::min(v_plane.len(), v_dst.len());
                             v_dst[..copy_v].copy_from_slice(&v_plane[..copy_v]);
 
+                            // All mmap reads are done — safe to return the buffer now.
                             if let Err(e) = self.qbuf(buf_idx) {
-                                eprintln!("V4L2 qbuf error on MJPEG frame {}: {}", count, e);
+                                error!("V4L2 qbuf error on MJPEG frame {}: {}", count, e);
                             }
 
                             return Ok(Some(PoolBuffer::from_video(count as u32, video)));
@@ -1894,17 +1956,25 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                                 {
                                     mjpeg_detected = true;
                                 }
-                                self.qbuf(buf_idx).ok();
+                                // Do NOT re-queue here: the raw-YUV extraction
+                                // below still needs to read this buffer's mmap
+                                // data. It owns the single re-queue.
                                 break; // Exit retry loop immediately
                             }
-                            // Decode failed — dequeue next buffer and retry.
+                            // Decode failed — re-queue this buffer (its data is
+                            // done being read) and dequeue the next one.
                             log::warn!("MJPEG decode failed on frame {}, trying next buffer: {}", count, e);
                             self.qbuf(buf_idx).ok();
                             match self.dqbuf() {
-                                Ok(new_idx) => {
+                                Ok(Some(new_idx)) => {
                                     buf_idx = new_idx;
                                     let buf = &self.buffers[buf_idx];
                                     data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+                                }
+                                Ok(None) => {
+                                    // No more frames (e.g. signal lost mid-retry).
+                                    debug!("V4L2 MJPEG retry: no frame available, returning None");
+                                    return Ok(None);
                                 }
                                 Err(e) => {
                                     log::error!("Failed to dequeue next buffer for MJPEG retry: {}", e);
@@ -1922,10 +1992,13 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                     "MJPEG decode failed after {} retries on frame {}, falling back to raw YUV extraction",
                     max_retries, count
                 );
-                self.qbuf(buf_idx).ok();
+                // Do NOT re-queue buf_idx here — the extraction below reads
+                // the mmap data and re-queues the buffer exactly once itself
+                // on every path (see extract_raw_yuv_from_mjpg_buffer).
                 if let Some(result) = self.extract_raw_yuv_from_mjpg_buffer(buf_idx, data) {
                     return result;
                 }
+                // Extraction found the buffer unusable but already re-queued it.
                 Err(ffmpeg_next::Error::InvalidData)
             }
             CaptureFormatKind::Unknown(fmt) => {
@@ -1936,27 +2009,35 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         }
     }
 
-    fn next_frame_raw_nv12(&mut self) -> Option<Result<(u32, u32, Vec<u8>, Vec<u8>), String>> {
+    fn next_frame_raw_nv12(&mut self) -> RawNv12Outcome {
         if self.format_kind != CaptureFormatKind::NV12 {
-            return None;
+            return RawNv12Outcome::Unavailable;
         }
-        let count = self.frame_count.get();
-        self.frame_count.set(count + 1);
 
         let buf_idx = match self.dqbuf() {
-            Ok(idx) => idx,
+            Ok(Some(idx)) => idx,
+            Ok(None) => {
+                // No frame available yet (e.g. no HDMI signal on the card).
+                // Non-error outcome: the capture loop checks shutdown /
+                // feed-switch state and retries.
+                return RawNv12Outcome::NoFrame;
+            }
             Err(e) => {
                 error!("V4L2 dequeue error (fast path): {}", e);
-                return Some(Err(format!("V4L2 dequeue error: {}", e)));
+                return RawNv12Outcome::Failed(format!("V4L2 dequeue error: {}", e));
             }
         };
+
+        // Only count frames actually dequeued.
+        let count = self.frame_count.get();
+        self.frame_count.set(count + 1);
 
         let buf = &self.buffers[buf_idx];
         let data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
 
         match self.next_frame_nv12_fast(buf_idx, data, count) {
-            Ok((_w, _h, y, uv)) => Some(Ok((self.width, self.height, y, uv))),
-            Err(e) => Some(Err(e.to_string())),
+            Ok((_w, _h, y, uv)) => RawNv12Outcome::Frame(self.width, self.height, y, uv),
+            Err(e) => RawNv12Outcome::Failed(e.to_string()),
         }
     }
 }
@@ -1966,39 +2047,55 @@ impl V4l2CaptureProvider {
     /// Tries YUYV422 layout first (most common for MacroSilicon cards that report MJPG
     /// but output uncompressed data), then falls back to NV12 layout.
     ///
-    /// **Detection heuristic:** The V4L2 buffer size tells us the format:
+    /// **Detection heuristic:** The V4L2 buffer size tells us the format
+    /// (see [`classify_raw_buffer_layout`]):
     /// - YUYV422: width × height × 2 bytes (4 bytes per pixel, 4:2:2 packed)
     /// - NV12: width × height × 3/2 bytes (Y plane + interleaved UV)
+    ///
+    /// **Buffer ownership:** this function takes ownership of re-queuing
+    /// `buf_idx`. It copies all needed data out of the mmap slice first, then
+    /// calls `qbuf` exactly once on every path (success, unusable buffer,
+    /// delegated YUYV422 extraction). Callers must NOT re-queue the buffer
+    /// before or after calling this.
     fn extract_raw_yuv_from_mjpg_buffer(
         &mut self,
         buf_idx: usize,
         data: &[u8],
     ) -> Option<Result<Option<PoolBuffer>, crate::ffmpeg::Error>> {
-        let expected_yuyv = (self.width * self.height * 2) as usize;
-
-        // Try YUYV422 first — MacroSilicon cards that report MJPG typically output YUYV422
-        if data.len() >= expected_yuyv {
-            log::info!(
-                "MJPEG fallback: buffer size {} matches YUYV422 ({}x{}×2). \
-                 Extracting as uncompressed YUYV422.",
-                data.len(), self.width, self.height
-            );
-            return self.extract_yuyv422_from_buffer(buf_idx, data);
+        match classify_raw_buffer_layout(data.len(), self.width, self.height) {
+            // YUYV422 first — MacroSilicon cards that report MJPG typically
+            // output YUYV422. extract_yuyv422_from_buffer re-queues the
+            // buffer itself on every path.
+            RawBufferLayout::Yuyv422 => {
+                log::info!(
+                    "MJPEG fallback: buffer size {} matches YUYV422 ({}x{}×2). \
+                     Extracting as uncompressed YUYV422.",
+                    data.len(), self.width, self.height
+                );
+                return self.extract_yuyv422_from_buffer(buf_idx, data);
+            }
+            RawBufferLayout::TooSmall => {
+                log::warn!(
+                    "Raw YUV extraction: buffer too small ({} bytes) for {}x{}",
+                    data.len(),
+                    self.width,
+                    self.height
+                );
+                // The buffer is unusable, but it still belongs to the kernel —
+                // re-queue it exactly once so capture can continue.
+                if let Err(e) = self.qbuf(buf_idx) {
+                    error!("V4L2 qbuf error in raw-YUV fallback (buffer too small): {}", e);
+                }
+                return None;
+            }
+            RawBufferLayout::Nv12 => {
+                // Fall through to NV12 extraction below.
+            }
         }
 
-        // Fall back to NV12 layout
+        // NV12 layout
         let y_size = (self.width * self.height) as usize;
         let uv_size = ((self.width / 2) * self.height / 2 * 2) as usize;
-        let expected_size = y_size + uv_size;
-
-        if data.len() < expected_size {
-            log::warn!(
-                "Raw YUV extraction: buffer too small ({} < {} bytes)",
-                data.len(),
-                expected_size
-            );
-            return None;
-        }
 
         // Extract Y plane
         let y_plane = data[..y_size].to_vec();
@@ -2035,6 +2132,12 @@ impl V4l2CaptureProvider {
         let v_dst = video.data_mut(2);
         for i in 0..uv_half_len {
             v_dst[i] = uv_data[i * 2 + 1];
+        }
+
+        // All mmap reads are finished — now (and only now) return the buffer
+        // to the kernel for DMA. Exactly one qbuf per dqbuf on this path.
+        if let Err(e) = self.qbuf(buf_idx) {
+            error!("V4L2 qbuf error in raw-YUV NV12 fallback: {}", e);
         }
 
         Some(Ok(Some(PoolBuffer::from_video(
@@ -2219,8 +2322,7 @@ impl V4l2CaptureProvider {
 
         // Re-queue the V4L2 buffer
         if let Err(e) = self.qbuf(buf_idx) {
-            eprintln!("V4L2 qbuf error on frame {}: {}", count, e);
-            error!("Failed to re-queue NV12 buffer: {}", e);
+            error!("V4L2 qbuf error on frame {}: failed to re-queue NV12 buffer: {}", count, e);
         }
 
         // Wrap the allocated Video frame in a PoolBuffer for downstream consumption.
@@ -2336,8 +2438,7 @@ impl V4l2CaptureProvider {
 
         // Re-queue the buffer
         if let Err(e) = self.qbuf(buf_idx) {
-            eprintln!("V4L2 qbuf error on frame {}: {}", count, e);
-            error!("Failed to re-queue YUYV buffer: {}", e);
+            error!("V4L2 qbuf error on frame {}: failed to re-queue YUYV buffer: {}", count, e);
         }
 
         Ok(Some(pool_buf))
@@ -3246,6 +3347,64 @@ mod tests {
     fn test_ctrl_class_zero_id() {
         // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
         assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
+    }
+
+    // ---- MJPEG raw-YUV fallback: buffer layout classification ----
+
+    #[test]
+    fn test_classify_raw_buffer_layout_yuyv422() {
+        // 4x4: YUYV422 needs 4*4*2 = 32 bytes
+        assert_eq!(
+            classify_raw_buffer_layout(32, 4, 4),
+            RawBufferLayout::Yuyv422
+        );
+        // Larger-than-needed buffer still classifies as YUYV422 (>= check)
+        assert_eq!(
+            classify_raw_buffer_layout(1024, 4, 4),
+            RawBufferLayout::Yuyv422
+        );
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_nv12() {
+        // 4x4: NV12 needs 4*4 + (4/2 * 4/2 * 2) = 16 + 8 = 24 bytes.
+        // Anything in [24, 32) is too small for YUYV422 but big enough for NV12.
+        for len in 24..32 {
+            assert_eq!(
+                classify_raw_buffer_layout(len, 4, 4),
+                RawBufferLayout::Nv12,
+                "len {} should classify as NV12 for 4x4",
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_too_small() {
+        // Below the NV12 requirement for 4x4 (24 bytes)
+        for len in 0..24 {
+            assert_eq!(
+                classify_raw_buffer_layout(len, 4, 4),
+                RawBufferLayout::TooSmall,
+                "len {} should classify as TooSmall for 4x4",
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_raw_buffer_layout_1080p_boundaries() {
+        // 1920x1080: YUYV422 = 4,147,200 bytes; NV12 = 2,073,600 + 1,036,800 = 3,110,400
+        const YUYV: usize = 1920 * 1080 * 2;
+        const NV12: usize = 1920 * 1080 + (1920 / 2) * 1080 / 2 * 2;
+        assert_eq!(NV12, 3_110_400);
+        assert_eq!(YUYV, 4_147_200);
+
+        assert_eq!(classify_raw_buffer_layout(YUYV - 1, 1920, 1080), RawBufferLayout::Nv12);
+        assert_eq!(classify_raw_buffer_layout(NV12, 1920, 1080), RawBufferLayout::Nv12);
+        assert_eq!(classify_raw_buffer_layout(NV12 - 1, 1920, 1080), RawBufferLayout::TooSmall);
+        assert_eq!(classify_raw_buffer_layout(YUYV, 1920, 1080), RawBufferLayout::Yuyv422);
+        assert_eq!(classify_raw_buffer_layout(YUYV + 1, 1920, 1080), RawBufferLayout::Yuyv422);
     }
 
 }
