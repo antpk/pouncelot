@@ -90,6 +90,17 @@ fn frame_is_complete(buf: &[u8]) -> bool {
     buf.len() >= expected
 }
 
+/// Whether the complete frame at the start of `buf` acknowledges `cmd`.
+///
+/// CH9329 response CMD bytes echo the request with bit 7 set: success is
+/// `cmd | 0x80`, error is `cmd | 0xC0` (see [`protocol::parse_ack`]). A
+/// frame matching neither encoding is a stray response to a different
+/// command and must not satisfy an ACK wait for `cmd`.
+fn ack_matches_cmd(buf: &[u8], cmd: u8) -> bool {
+    let resp = buf[protocol::IDX_CMD];
+    resp == cmd | 0x80 || resp == cmd | 0xC0
+}
+
 /// How long to wait between auto-reconnect attempts (seconds).
 const RECONNECT_INTERVAL_SECS: u64 = 5;
 
@@ -434,7 +445,7 @@ impl Worker {
         // ACK timeout is non-fatal — data was written to serial port.
         // CH9329 may not send ACKs, or may be in transparent/raw mode.
         std::thread::sleep(std::time::Duration::from_millis(5));
-        match self.await_ack() {
+        match self.await_ack_cmd(Some(cmd)) {
             Ok(()) => info!("Worker[{}] keyboard frame ACK OK", self.serial_path),
             Err(e) => debug!("Worker[{}] keyboard sent (ACK timeout: {})", self.serial_path, e),
         }
@@ -464,28 +475,50 @@ impl Worker {
             return CommandResult::WriteError("Failed to send multi-key keyboard report".to_string());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
-        match self.await_ack() {
+        match self.await_ack_cmd(Some(cmd)) {
             Ok(()) => info!("Worker[{}] multi-key ACK OK", self.serial_path),
             Err(e) => debug!("Worker[{}] multi-key sent (ACK timeout: {})", self.serial_path, e),
         }
         CommandResult::Ok
     }
 
-    /// Send a release-all-keys frame (zeroed modifier and keys).
+    /// Send a release-all frame: releases every keyboard key AND every mouse
+    /// button held on the chip.
+    ///
+    /// The keyboard all-up frame alone does NOT release mouse buttons — the
+    /// chip tracks them separately — so a zeroed relative-mouse report (the
+    /// same packet builder `send_mouse_frame` uses) is written as well. The
+    /// button mask is cleared only after BOTH writes succeed, so a later
+    /// zero-motion release can never be suppressed against state the chip
+    /// may still hold.
     fn send_release_all_frame(&self) -> CommandResult {
+        // Keyboard all-up: zeroed modifier and keys.
         let data = [0u8; 8]; // modifier=0, reserved=0, all 6 keys=0
         let frame = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &data);
         let bytes = frame.to_bytes();
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send release-all command".to_string());
         }
-        // The device now holds no buttons or keys — nothing may be
-        // suppressed against stale state.
+        // Mouse all-up: buttons=0, dx=dy=wheel=0. Without this frame the chip
+        // can keep a mouse button held while the worker believes it is
+        // released — and then suppress the real release as a no-op.
+        let mouse_up = protocol::build_mouse_report(0, 0, 0, 0);
+        let mouse_frame = protocol::build_ms_rel_data_packet(&mouse_up);
+        if self.write_frame(&mouse_frame.to_bytes()).is_err() {
+            return CommandResult::WriteError("Failed to send release-all mouse command".to_string());
+        }
+        // Both all-up frames are on the wire: the device holds no keys and no
+        // buttons — nothing may be suppressed against stale state.
         self.last_sent_buttons.set(0);
-        // Best-effort ACK for release operations
+        // Best-effort ACKs for both frames, in write order (the chip answers
+        // keyboard first, then mouse). A device that never ACKs just costs
+        // the timeout; the release state is already committed on the wire.
         std::thread::sleep(std::time::Duration::from_millis(5));
-        self.await_ack().unwrap_or_else(|e| {
-            warn!("Release-all ACK failed (best-effort): {}", e);
+        self.await_ack_cmd(Some(protocol::CMD_SEND_KB_GENERAL_DATA)).unwrap_or_else(|e| {
+            warn!("Release-all keyboard ACK failed (best-effort): {}", e);
+        });
+        self.await_ack_cmd(Some(protocol::CMD_SEND_MS_REL_DATA)).unwrap_or_else(|e| {
+            warn!("Release-all mouse ACK failed (best-effort): {}", e);
         });
         CommandResult::Ok
     }
@@ -505,7 +538,7 @@ impl Worker {
         }
         // Best-effort ACK for release — don't fail the caller.
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let _ = self.await_ack();
+        let _ = self.await_ack_cmd(Some(protocol::CMD_SEND_KB_GENERAL_DATA));
         CommandResult::Ok
     }
 
@@ -526,17 +559,20 @@ impl Worker {
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send mouse command".to_string());
         }
+        // Advance the suppression mask as soon as the WRITE succeeds: the
+        // chip has the bytes and almost certainly applied them. Updating the
+        // mask only after a successful ACK (the old rule) left it stale when
+        // an ACK timed out — a later zero-motion release (buttons=0, no
+        // movement) then compared equal to the stale mask and was suppressed,
+        // leaving the button stuck down on the target. The write-based rule's
+        // worst case is a redundant release of a button the chip never saw
+        // (a no-op there); the old rule's worst case was a stuck button.
+        self.last_sent_buttons.set(report.buttons);
+        // ACK timeout is non-fatal — the frame was written. Match the ACK to
+        // this command so a stray response to an earlier frame is skipped.
         std::thread::sleep(std::time::Duration::from_millis(5));
-        match self.await_ack() {
-            Ok(()) => {
-                // Remember the button state only after the device ACKed the
-                // frame, so a following identical no-op report can be
-                // suppressed while a release (mask changed) is not. Without
-                // the ACK the mask stays stale, and the report is sent again
-                // rather than lost.
-                self.last_sent_buttons.set(report.buttons);
-                info!("Worker[{}] mouse frame ACK OK", self.serial_path)
-            }
+        match self.await_ack_cmd(Some(protocol::CMD_SEND_MS_REL_DATA)) {
+            Ok(()) => info!("Worker[{}] mouse frame ACK OK", self.serial_path),
             Err(e) => debug!("Worker[{}] mouse sent (ACK timeout: {})", self.serial_path, e),
         }
         CommandResult::Ok
@@ -545,17 +581,27 @@ impl Worker {
     /// Whether a mouse report can be suppressed as a no-op.
     ///
     /// True only when there is no movement, no wheel, and the button mask is
-    /// identical to `last_buttons` (the mask of the last report actually
-    /// sent). A zero-motion report with a changed mask is not suppressed.
+    /// identical to `last_buttons` (the mask of the last report successfully
+    /// WRITTEN to the device). A zero-motion report with a changed mask is
+    /// not suppressed.
     fn is_suppressed_mouse_report(report: &MouseReport, last_buttons: u8) -> bool {
         report.dx == 0 && report.dy == 0 && report.wheel == 0 && report.buttons == last_buttons
     }
 
-    /// Wait for an ACK response from the CH9329 after writing a frame.
+    /// Wait for the ACK of a specific command from the CH9329.
     ///
     /// Increased from 50ms → 100ms to accommodate CH9329 response latency,
     /// especially when the device is under load forwarding keyboard/mouse.
-    fn await_ack(&self) -> Result<(), WorkerError> {
+    ///
+    /// CH9329 responses echo the request's CMD byte with bit 7 set (success:
+    /// `cmd | 0x80`, error: `cmd | 0xC0` — see [`protocol::parse_ack`]). When
+    /// `expected_cmd` is `Some`, a complete frame whose CMD matches neither
+    /// encoding is a stray response to an earlier write (e.g. the keyboard
+    /// ACK arriving while waiting for the mouse ACK): it is drained from the
+    /// buffer and skipped, and waiting continues until a matching frame
+    /// arrives or the timeout expires. `None` accepts the first complete
+    /// frame regardless of its CMD.
+    fn await_ack_cmd(&self, expected_cmd: Option<u8>) -> Result<(), WorkerError> {
         let ack_timeout = Duration::from_millis(100);
         let start = std::time::Instant::now();
 
@@ -595,6 +641,20 @@ impl Worker {
             // complete frame (header + payload + checksum) has arrived.
             resync_to_frame_header(&mut buf);
             if frame_is_complete(&buf) {
+                // A complete frame that does not acknowledge `expected_cmd`
+                // is a stray response to an earlier write: drain it and keep
+                // waiting for the real ACK.
+                if let Some(expected) = expected_cmd {
+                    if !ack_matches_cmd(&buf, expected) {
+                        let frame_len = protocol::FRAME_HEADER_SIZE
+                            + buf[protocol::IDX_LEN] as usize
+                            + protocol::CHECKSUM_SIZE;
+                        debug!("Worker[{}] await_ack: skipping stray frame (cmd=0x{:02X}, waiting for ACK of 0x{:02X})",
+                               self.serial_path, buf[protocol::IDX_CMD], expected);
+                        buf.drain(..frame_len);
+                        continue;
+                    }
+                }
                 break;
             }
 
@@ -995,15 +1055,23 @@ mod tests {
     /// without opening real serial hardware.
     struct MockPort {
         read_queue: std::collections::VecDeque<u8>,
-        written: Vec<u8>,
+        /// Write log, shared so tests can inspect the bytes the worker wrote
+        /// after the port has been boxed into the `Worker`.
+        written: Arc<Mutex<Vec<u8>>>,
     }
 
     impl MockPort {
         fn new(read_bytes: &[u8]) -> Self {
             Self {
                 read_queue: read_bytes.iter().copied().collect(),
-                written: Vec::new(),
+                written: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        /// Handle to the write log: clone it before boxing the port into the
+        /// worker, then lock and inspect what was written.
+        fn write_log(&self) -> Arc<Mutex<Vec<u8>>> {
+            self.written.clone()
         }
     }
 
@@ -1025,7 +1093,10 @@ mod tests {
 
     impl std::io::Write for MockPort {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.written.extend_from_slice(buf);
+            self.written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -1118,7 +1189,7 @@ mod tests {
         // the pre-loaded queue.
         let mut port = MockPort::new(&[7]);
         port.write_all(&[1, 2, 3]).unwrap();
-        assert_eq!(port.written, vec![1, 2, 3]);
+        assert_eq!(*port.write_log().lock().unwrap(), vec![1, 2, 3]);
         let mut buf = [0u8; 4];
         assert_eq!(port.read(&mut buf).unwrap(), 1);
         assert_eq!(buf[0], 7);
@@ -1146,28 +1217,52 @@ mod tests {
     }
 
     #[test]
-    fn test_mouse_mask_updated_only_after_ack() {
+    fn test_mouse_press_ack_timeout_then_release_still_written() {
         use crate::protocol::build_mouse_report;
         let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
-        let report = build_mouse_report(0x01, 0, 0, 0);
+        // Silent device: writes succeed, ACKs never arrive.
+        let port = MockPort::new(&[]);
+        let writes = port.write_log();
+        *lock_port(&worker.port) = Some(Box::new(port) as Box<dyn SerialPort>);
 
-        // Write succeeds but the device never ACKs: the mask must NOT be
-        // updated — a resend is better than a lost button press.
-        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&[])) as Box<dyn SerialPort>);
-        let result = worker.send_mouse_frame(&report);
+        // Press: written, ACK times out — but the mask advances on the
+        // write, not on an ACK that may never come.
+        let press = build_mouse_report(0x01, 0, 0, 0);
+        let result = worker.send_mouse_frame(&press);
         assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
         assert_eq!(
             worker.last_sent_buttons.get(),
-            0x00,
-            "mask must not advance without an ACK"
+            0x01,
+            "mask must advance when the write succeeds, even without an ACK"
         );
+
+        // Release (zero motion, buttons=0): differs from the written mask,
+        // so it must NOT be suppressed — otherwise the button stays stuck
+        // down on the target (the bug the write-based mask fixes).
+        let release = build_mouse_report(0x00, 0, 0, 0);
+        let result = worker.send_mouse_frame(&release);
+        assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
+        assert_eq!(worker.last_sent_buttons.get(), 0x00);
+
+        // Both frames actually reached the wire, press first.
+        let mut expected = protocol::build_ms_rel_data_packet(&press).to_bytes();
+        expected.extend_from_slice(&protocol::build_ms_rel_data_packet(&release).to_bytes());
+        assert_eq!(*writes.lock().unwrap(), expected);
+        drop(tx);
+    }
+
+    #[test]
+    fn test_mouse_mask_updated_with_ack() {
+        use crate::protocol::build_mouse_report;
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        let report = build_mouse_report(0x02, 0, 0, 0);
 
         // With a valid ACK in the queue, the mask advances after the write.
         let ack = ack_frame(protocol::CMD_SEND_MS_REL_DATA);
         *lock_port(&worker.port) = Some(Box::new(MockPort::new(&ack)) as Box<dyn SerialPort>);
         let result = worker.send_mouse_frame(&report);
         assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
-        assert_eq!(worker.last_sent_buttons.get(), 0x01);
+        assert_eq!(worker.last_sent_buttons.get(), 0x02);
         drop(tx);
     }
 
@@ -1262,7 +1357,7 @@ mod tests {
         let mut bytes = vec![0xFF, 0xFF];
         bytes.extend_from_slice(&ack_frame(protocol::CMD_SEND_MS_REL_DATA));
         *lock_port(&worker.port) = Some(Box::new(MockPort::new(&bytes)) as Box<dyn SerialPort>);
-        assert!(worker.await_ack().is_ok());
+        assert!(worker.await_ack_cmd(None).is_ok());
         drop(tx);
     }
 
@@ -1271,7 +1366,75 @@ mod tests {
         let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
         // Open port, device never responds: AckTimeout, no panic.
         *lock_port(&worker.port) = Some(Box::new(MockPort::new(&[])) as Box<dyn SerialPort>);
-        assert!(matches!(worker.await_ack(), Err(WorkerError::AckTimeout)));
+        assert!(matches!(
+            worker.await_ack_cmd(None),
+            Err(WorkerError::AckTimeout)
+        ));
+        drop(tx);
+    }
+
+    #[test]
+    fn test_await_ack_cmd_skips_mismatched_frame() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+
+        // A keyboard ACK arrives while waiting for the mouse ACK: its CMD
+        // (0x82) matches neither 0x85 nor 0xC5, so it is drained as a stray —
+        // with no mouse ACK behind it, the wait ends in AckTimeout.
+        let stray = ack_frame(protocol::CMD_SEND_KB_GENERAL_DATA);
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&stray)) as Box<dyn SerialPort>);
+        assert!(matches!(
+            worker.await_ack_cmd(Some(protocol::CMD_SEND_MS_REL_DATA)),
+            Err(WorkerError::AckTimeout)
+        ));
+
+        // Stray keyboard ACK followed by the matching mouse ACK: the stray is
+        // skipped and the real ACK returned.
+        let mut bytes = ack_frame(protocol::CMD_SEND_KB_GENERAL_DATA);
+        bytes.extend_from_slice(&ack_frame(protocol::CMD_SEND_MS_REL_DATA));
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&bytes)) as Box<dyn SerialPort>);
+        assert!(worker
+            .await_ack_cmd(Some(protocol::CMD_SEND_MS_REL_DATA))
+            .is_ok());
+
+        // Without an expected command, the first complete frame is accepted
+        // regardless of its CMD (legacy behavior).
+        let mut bytes = ack_frame(protocol::CMD_SEND_KB_GENERAL_DATA);
+        bytes.extend_from_slice(&ack_frame(protocol::CMD_SEND_MS_REL_DATA));
+        *lock_port(&worker.port) = Some(Box::new(MockPort::new(&bytes)) as Box<dyn SerialPort>);
+        assert!(worker.await_ack_cmd(None).is_ok());
+        drop(tx);
+    }
+
+    #[test]
+    fn test_release_all_sends_keyboard_and_mouse_up_frames() {
+        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        worker.last_sent_buttons.set(0x01);
+        // ACKs for both frames, in write order (keyboard first).
+        let mut acks = ack_frame(protocol::CMD_SEND_KB_GENERAL_DATA);
+        acks.extend_from_slice(&ack_frame(protocol::CMD_SEND_MS_REL_DATA));
+        let port = MockPort::new(&acks);
+        let writes = port.write_log();
+        *lock_port(&worker.port) = Some(Box::new(port) as Box<dyn SerialPort>);
+
+        let result = worker.send_release_all_frame();
+        assert!(matches!(result, CommandResult::Ok), "got {:?}", result);
+
+        // Both all-up frames were written: the keyboard zeroed report, then a
+        // zeroed relative-mouse report (the fix: the mouse frame used to be
+        // missing, leaving buttons stuck down on the chip).
+        let kb_up = Frame::new(
+            protocol::ADDR_HOST,
+            protocol::CMD_SEND_KB_GENERAL_DATA,
+            &[0u8; 8],
+        )
+        .to_bytes();
+        let mouse_up =
+            protocol::build_ms_rel_data_packet(&protocol::build_mouse_report(0, 0, 0, 0))
+                .to_bytes();
+        let mut expected = kb_up;
+        expected.extend_from_slice(&mouse_up);
+        assert_eq!(*writes.lock().unwrap(), expected);
+        assert_eq!(worker.last_sent_buttons.get(), 0x00);
         drop(tx);
     }
 }
