@@ -894,14 +894,6 @@ impl WindowManager {
         self.last_frame.is_some()
     }
 
-    /// Draw a texture directly to the surface (for direct texture rendering).
-    /// This bypasses the pending frame queue.
-    pub fn draw_frame(&mut self, texture: &wgpu::Texture) {
-        if let Some(renderer) = &mut self.renderer {
-            renderer.render_texture(texture);
-        }
-    }
-
     /// Run the winit event loop, processing frames from the capture thread
     /// and device state changes from the device monitor.
     ///
@@ -952,15 +944,20 @@ struct OverlayRenderer {
     shader: wgpu::ShaderModule,
     /// Render pipeline
     pipeline: wgpu::RenderPipeline,
-    /// Vertex buffer - currently unused; overlay renders via temp buffers.
-    #[allow(dead_code)]
+    /// Cached quad vertex buffer — rewritten per rect via `queue.write_buffer`
+    /// instead of allocating a temp buffer per rectangle per frame.
     vertex_buffer: wgpu::Buffer,
+    /// Cached color uniform buffer — rewritten per rect via `queue.write_buffer`.
+    color_buffer: wgpu::Buffer,
     /// Index buffer
     index_buffer: wgpu::Buffer,
     /// Number of indices per quad
     index_count: usize,
     /// Bind group layout for color uniform
     bind_group_layout: wgpu::BindGroupLayout,
+    /// Cached bind group bound to `color_buffer`; created lazily, dropped and
+    /// recreated when `ensure_pipeline` replaces the bind group layout.
+    bind_group: Option<wgpu::BindGroup>,
     /// Device (for creating temporary buffers)
     device: wgpu::Device,
     /// Queue (for writing buffer data)
@@ -998,6 +995,14 @@ impl OverlayRenderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
+
+        // Cached color uniform buffer — draw_rect only writes into it.
+        let color_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-color-uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay-shader"),
@@ -1092,9 +1097,11 @@ impl OverlayRenderer {
             shader,
             pipeline,
             vertex_buffer,
+            color_buffer,
             index_buffer,
             index_count: indices.len(),
             bind_group_layout,
+            bind_group: None,
             device,
             queue,
             surface_format,
@@ -1114,6 +1121,10 @@ impl OverlayRenderer {
         }
         debug!("Overlay pipeline format mismatch: expected {:?}, got {:?} - recreating", self.surface_format, view_format);
         self.surface_format = view_format;
+
+        // The cached bind group was built against the old layout — drop it so
+        // draw_rect recreates it against the replacement below.
+        self.bind_group = None;
 
         let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("overlay-bgl"),
@@ -1176,6 +1187,10 @@ impl OverlayRenderer {
             cache: None,
             multiview_mask: None,
         });
+
+        // Store the replacement layout so subsequent bind groups match the
+        // new pipeline (the old code dropped it on the floor).
+        self.bind_group_layout = bind_group_layout;
     }
 
     /// Draw a colored rectangle at the given screen position with size.
@@ -1201,35 +1216,29 @@ impl OverlayRenderer {
             x + w, y + h,   // bottom-right
         ];
 
-        let color_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-color-uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&color_buf, 0, bytemuck::cast_slice(&color));
+        // Update the cached buffers in place — no per-rect allocation.
+        self.queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(quad_verts));
+        self.queue.write_buffer(&self.color_buffer, 0, bytemuck::cast_slice(&color));
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("overlay-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &color_buf,
-                    offset: 0,
-                    size: None,
-                }),
-            }],
-        });
-
-        // Create a temp vertex buffer with transformed positions
-        let vb = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-tmp-vert"),
-            size: (quad_verts.len() * 4) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&vb, 0, bytemuck::cast_slice(quad_verts));
+        // Bind group is created once and reused; ensure_pipeline clears it
+        // when the layout changes.
+        let bg = self
+            .bind_group
+            .get_or_insert_with(|| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("overlay-bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.color_buffer,
+                            offset: 0,
+                            size: None,
+                        }),
+                    }],
+                })
+            })
+            .clone();
 
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1247,7 +1256,7 @@ impl OverlayRenderer {
             });
             rp.set_pipeline(&self.pipeline);
             rp.set_bind_group(0, &bg, &[]);
-            rp.set_vertex_buffer(0, vb.slice(..));
+            rp.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             rp.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             rp.draw_indexed(0..self.index_count as u32, 0, 0..1);
             // rp dropped here, releasing borrow on encoder
@@ -1413,9 +1422,47 @@ impl WindowAppHandler {
             let upload_elapsed = t_upload.elapsed();
 
             // Acquire surface texture ONCE per frame - must present before next acquire.
+            // Every failure mode gets an explicit recovery path: a swallowed
+            // Outdated/Lost used to freeze video until the user manually resized.
+            // (wgpu 29 has no OutOfMemory variant; the closest recovery for a
+            // surface in trouble is reconfigure + redraw below.)
+            let mut reconfigure_after_present = false;
             let surface_texture = match renderer.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t) => t,
-                _ => return,
+                // Texture is usable, but surface config drifted (e.g. scale
+                // change). Present this frame, then reconfigure.
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                    reconfigure_after_present = true;
+                    t
+                }
+                // Nothing to draw this frame; a new frame or unocclusion
+                // will trigger another redraw.
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return;
+                }
+                // Surface config is stale (compositor reconfiguration). The old
+                // code returned here, freezing video until a manual resize.
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    warn!("Surface outdated — reconfiguring to {}x{}", size.width, size.height);
+                    renderer.resize(size.width, size.height);
+                    window.request_redraw();
+                    return;
+                }
+                // Surface is gone (device reset, Wayland session change).
+                // Reconfigure alone cannot fix a lost surface — recreate it.
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    warn!("Surface lost — recreating");
+                    renderer.recreate_surface(window);
+                    window.request_redraw();
+                    return;
+                }
+                // Validation error was caught and reported via the error scope;
+                // ask for another frame and hope the condition cleared.
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    error!("Surface validation error during acquire — requesting redraw");
+                    window.request_redraw();
+                    return;
+                }
             };
             let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1632,6 +1679,13 @@ impl WindowAppHandler {
             }
             // Single present call - matches the single get_current_texture() above.
             // (handled above inside if/else)
+
+            // Suboptimal acquire: frame was presented, now realign the surface
+            // config so the next acquire is clean.
+            if reconfigure_after_present {
+                renderer.resize(size.width, size.height);
+                window.request_redraw();
+            }
 
             // Record PipelineEnd telemetry with frame correlation ID (FR14).
             // The frame_id is shared from the capture thread via main.rs wiring;
