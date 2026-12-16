@@ -56,6 +56,62 @@ pub(crate) fn classify_raw_buffer_layout(data_len: usize, width: u32, height: u3
     RawBufferLayout::TooSmall
 }
 
+/// V4L2 buffer flag marking a frame the driver could not capture correctly.
+const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
+
+/// Effective source row stride for a plane: the driver's `bytesperline` when
+/// it is at least `row_bytes`, otherwise `row_bytes` (drivers that report 0
+/// or a meaningless stride for the layout in use).
+fn effective_stride(bytesperline: usize, row_bytes: usize) -> usize {
+    if bytesperline >= row_bytes {
+        bytesperline
+    } else {
+        row_bytes
+    }
+}
+
+/// Unpadded row size in bytes for a pixel format: 2 bytes/px for packed
+/// YUYV422, 1 byte/px for NV12 luma (and its interleaved UV) and MJPG.
+/// Used as the fallback row size when the driver reports `bytesperline = 0`.
+fn default_row_bytes(pixelformat: u32, width: u32) -> usize {
+    let w = width as usize;
+    if pixelformat == V4L2_PIX_FMT_YUYV {
+        w * 2
+    } else {
+        w
+    }
+}
+
+/// Copy `rows` rows of `row_bytes` bytes from `src` to `dst`, honoring the
+/// separate source and destination row strides (V4L2 `bytesperline` and
+/// ffmpeg AVFrame `linesize` both pad rows; a flat copy shears the image).
+///
+/// Pure and panic-free: row offsets grow monotonically, so the first row
+/// that does not fit in `src` or `dst` stops the copy — at most `rows` rows
+/// are copied, possibly fewer when either buffer is short.
+fn copy_plane(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) {
+    for row in 0..rows {
+        let src_off = row.saturating_mul(src_stride);
+        let dst_off = row.saturating_mul(dst_stride);
+        if src_off.saturating_add(row_bytes) > src.len()
+            || dst_off.saturating_add(row_bytes) > dst.len()
+        {
+            // Row does not fit (short buffer or overflow): stop. copy_plane
+            // never panics and copies at most `rows` rows.
+            break;
+        }
+        dst[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+}
+
 /// Raw V4L2 ioctls — structs and ioctl numbers.
 ///
 /// Struct layouts match the kernel <linux/videodev2.h> on Linux x86_64.
@@ -1371,6 +1427,15 @@ pub struct V4l2CaptureProvider {
     /// Human-readable description of the negotiated format.
     #[allow(dead_code)]
     format_description: String,
+    /// Driver row stride in bytes for the luma/packed plane (`bytesperline`
+    /// from the G_FMT readback after S_FMT). May exceed `width * bytes_per_pixel`
+    /// when the driver pads rows. Falls back to the unpadded row size when the
+    /// driver reports 0 or G_FMT is unavailable.
+    bytesperline: usize,
+    /// Driver-reported plane size in bytes (`sizeimage` from the G_FMT readback).
+    /// Stored for diagnostics; 0 when G_FMT is unavailable.
+    #[allow(dead_code)]
+    sizeimage: usize,
     /// Memory-mapped buffers.
     buffers: Vec<BufferMapping>,
     /// Frame counter for debug output.
@@ -1634,7 +1699,7 @@ impl V4l2CaptureProvider {
         fmt_rb.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         let actual_pix = unsafe { &mut *(fmt_rb.fmt.as_mut_ptr() as *mut v4l2_pix_format) };
 
-        let (final_width, final_height, final_pf, final_desc) =
+        let (final_width, final_height, final_pf, final_desc, final_bytesperline, final_sizeimage) =
             if unsafe { v4l2_ioctl(fd, VIDIOC_G_FMT, &mut fmt_rb as *mut _ as *mut libc::c_void) } >= 0 {
                 // Driver confirmed the format — use driver-reported values.
                 // CRITICAL: Some drivers silently change the format (e.g., accept NV12
@@ -1690,6 +1755,11 @@ impl V4l2CaptureProvider {
                             actual_pix2.pixelformat,
                             format!("{} (driver-confirmed YUYV fallback)",
                                     pixelformat_to_string(actual_pix2.pixelformat)),
+                            effective_stride(
+                                actual_pix2.bytesperline as usize,
+                                (actual_pix2.width * 2) as usize,
+                            ),
+                            actual_pix2.sizeimage as usize,
                         )
                     } else {
                         (
@@ -1697,6 +1767,8 @@ impl V4l2CaptureProvider {
                             actual_pix.height,
                             V4L2_PIX_FMT_YUYV,
                             yuyv_desc,
+                            default_row_bytes(V4L2_PIX_FMT_YUYV, actual_pix.width),
+                            0,
                         )
                     }
                 } else {
@@ -1711,6 +1783,11 @@ impl V4l2CaptureProvider {
                         actual_pix.height,
                         actual_pix.pixelformat,
                         confirmed_desc,
+                        effective_stride(
+                            actual_pix.bytesperline as usize,
+                            default_row_bytes(actual_pix.pixelformat, actual_pix.width),
+                        ),
+                        actual_pix.sizeimage as usize,
                     )
                 }
             } else {
@@ -1721,6 +1798,8 @@ impl V4l2CaptureProvider {
                     negotiated.height,
                     negotiated.pixelformat,
                     negotiated.description.clone(),
+                    default_row_bytes(negotiated.pixelformat, negotiated.width),
+                    0,
                 )
             };
 
@@ -1838,6 +1917,8 @@ impl V4l2CaptureProvider {
             pixelformat: final_pf,
             format_kind,
             format_description: final_desc,
+            bytesperline: final_bytesperline,
+            sizeimage: final_sizeimage,
             buffers,
             frame_count: std::cell::Cell::new(0),
             mjpeg_decoder: if final_pf == V4L2_PIX_FMT_MJPEG {
@@ -1859,7 +1940,11 @@ impl V4l2CaptureProvider {
     /// has no HDMI signal and the 1 s poll timed out). This is a non-error
     /// outcome: the caller should check shutdown/feed-switch state and retry.
     /// On `Ok(None)` no buffer is outstanding — nothing needs re-queuing.
-    fn dqbuf(&self) -> Result<Option<usize>, String> {
+    ///
+    /// Returns the buffer index and the driver-reported valid data length
+    /// (`bytesused`). Buffers flagged `V4L2_BUF_FLAG_ERROR` are skipped and
+    /// re-queued here, so they never surface to the caller.
+    fn dqbuf(&self) -> Result<Option<(usize, usize)>, String> {
         let mut buf: v4l2_buffer = unsafe { std::mem::zeroed() };
         buf.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
@@ -1869,6 +1954,16 @@ impl V4l2CaptureProvider {
         loop {
             let ret = unsafe { v4l2_ioctl(self.fd, VIDIOC_DQBUF, &mut buf as *mut _ as *mut libc::c_void) };
             if ret == 0 {
+                // Skip frames the driver flagged as bad: re-queue this buffer
+                // right away (dqbuf owns the re-queue, so exactly once) and
+                // keep draining for a good frame.
+                if buf.flags & V4L2_BUF_FLAG_ERROR != 0 {
+                    if let Some(old_idx) = current_idx {
+                        let _ = self.qbuf(old_idx);
+                    }
+                    let _ = self.qbuf(buf.index as usize);
+                    continue;
+                }
                 // If we already dequeued a buffer in this cycle, requeue the older one immediately
                 if let Some(old_idx) = current_idx {
                     let _ = self.qbuf(old_idx);
@@ -1886,12 +1981,12 @@ impl V4l2CaptureProvider {
                     // Another buffer is ready — dequeue the fresher one and drop the older one
                     continue;
                 }
-                return Ok(Some(current_idx.unwrap()));
+                return Ok(Some((current_idx.unwrap(), buf.bytesused as usize)));
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 if let Some(idx) = current_idx {
-                    return Ok(Some(idx));
+                    return Ok(Some((idx, buf.bytesused as usize)));
                 }
                 // No buffer available — poll the V4L2 fd (not stdin!) for readability
                 let mut pollfd = libc::pollfd {
@@ -1920,7 +2015,7 @@ impl V4l2CaptureProvider {
                 }
             } else {
                 if let Some(idx) = current_idx {
-                    return Ok(Some(idx));
+                    return Ok(Some((idx, buf.bytesused as usize)));
                 }
                 return Err(format!("Failed to dequeue buffer: {} (errno={})", err, err.raw_os_error().unwrap_or(-1)));
             }
@@ -1947,8 +2042,8 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         // every buffer dequeued via dqbuf() is re-queued exactly once, and
         // only after all reads of its mmap data are finished. On the
         // no-frame path dqbuf() returns Ok(None) with nothing outstanding.
-        let mut buf_idx = match self.dqbuf() {
-            Ok(Some(idx)) => idx,
+        let (mut buf_idx, data_len) = match self.dqbuf() {
+            Ok(Some((idx, bytesused))) => (idx, bytesused),
             Ok(None) => {
                 // No frame available (e.g. no HDMI signal). Non-error outcome:
                 // let the capture loop check shutdown/feed-switch and retry.
@@ -1966,7 +2061,10 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         self.frame_count.set(count + 1);
 
         let buf = &self.buffers[buf_idx];
-        let mut data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+        // Use the driver-reported valid length (bytesused) when it is within
+        // the mapping; fall back to the full buffer length otherwise.
+        let valid_len = if data_len > 0 && data_len <= buf.length { data_len } else { buf.length };
+        let mut data = unsafe { std::slice::from_raw_parts(buf.addr, valid_len) };
 
         if count < 5 || count % 60 == 0 {
             debug!(
@@ -2019,20 +2117,43 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                                 self.height,
                             );
 
-                            // Copy Y plane (full resolution)
-                            let y_dst = video.data_mut(0);
-                            let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
-                            y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+                            // Copy planes row-by-row: the decoded planes are
+                            // contiguous (extract_plane already de-pads the
+                            // JPEG), but destination AVFrame rows are
+                            // linesize-padded — a flat copy shears them.
+                            let w = self.width as usize;
+                            let h = self.height as usize;
+                            let uv_w = (w / 2).max(1);
 
-                            // Copy U plane (half resolution)
-                            let u_dst = video.data_mut(1);
-                            let copy_u = std::cmp::min(u_plane.len(), u_dst.len());
-                            u_dst[..copy_u].copy_from_slice(&u_plane[..copy_u]);
+                            let y_stride = video.stride(0) as usize;
+                            copy_plane(
+                                &y_plane,
+                                w,
+                                video.data_mut(0),
+                                y_stride,
+                                w,
+                                std::cmp::min(y_plane.len() / w.max(1), h),
+                            );
 
-                            // Copy V plane (half resolution)
-                            let v_dst = video.data_mut(2);
-                            let copy_v = std::cmp::min(v_plane.len(), v_dst.len());
-                            v_dst[..copy_v].copy_from_slice(&v_plane[..copy_v]);
+                            let u_stride = video.stride(1) as usize;
+                            copy_plane(
+                                &u_plane,
+                                uv_w,
+                                video.data_mut(1),
+                                u_stride,
+                                uv_w,
+                                std::cmp::min(u_plane.len() / uv_w, h / 2),
+                            );
+
+                            let v_stride = video.stride(2) as usize;
+                            copy_plane(
+                                &v_plane,
+                                uv_w,
+                                video.data_mut(2),
+                                v_stride,
+                                uv_w,
+                                std::cmp::min(v_plane.len() / uv_w, h / 2),
+                            );
 
                             // All mmap reads are done — safe to return the buffer now.
                             if let Err(e) = self.qbuf(buf_idx) {
@@ -2068,10 +2189,11 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                             log::warn!("MJPEG decode failed on frame {}, trying next buffer: {}", count, e);
                             self.qbuf(buf_idx).ok();
                             match self.dqbuf() {
-                                Ok(Some(new_idx)) => {
+                                Ok(Some((new_idx, used))) => {
                                     buf_idx = new_idx;
                                     let buf = &self.buffers[buf_idx];
-                                    data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+                                    let len = if used > 0 && used <= buf.length { used } else { buf.length };
+                                    data = unsafe { std::slice::from_raw_parts(buf.addr, len) };
                                 }
                                 Ok(None) => {
                                     // No more frames (e.g. signal lost mid-retry).
@@ -2116,8 +2238,8 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
             return RawNv12Outcome::Unavailable;
         }
 
-        let buf_idx = match self.dqbuf() {
-            Ok(Some(idx)) => idx,
+        let (buf_idx, data_len) = match self.dqbuf() {
+            Ok(Some((idx, bytesused))) => (idx, bytesused),
             Ok(None) => {
                 // No frame available yet (e.g. no HDMI signal on the card).
                 // Non-error outcome: the capture loop checks shutdown /
@@ -2135,7 +2257,10 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
         self.frame_count.set(count + 1);
 
         let buf = &self.buffers[buf_idx];
-        let data = unsafe { std::slice::from_raw_parts(buf.addr, buf.length) };
+        // Use the driver-reported valid length (bytesused) when it is within
+        // the mapping; fall back to the full buffer length otherwise.
+        let valid_len = if data_len > 0 && data_len <= buf.length { data_len } else { buf.length };
+        let data = unsafe { std::slice::from_raw_parts(buf.addr, valid_len) };
 
         match self.next_frame_nv12_fast(buf_idx, data, count) {
             Ok((_w, _h, y, uv)) => RawNv12Outcome::Frame(self.width, self.height, y, uv),
@@ -2198,12 +2323,28 @@ impl V4l2CaptureProvider {
         // NV12 layout
         let y_size = (self.width * self.height) as usize;
         let uv_size = ((self.width / 2) * self.height / 2 * 2) as usize;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let src_stride = effective_stride(self.bytesperline, w);
 
-        // Extract Y plane
-        let y_plane = data[..y_size].to_vec();
+        // Extract Y plane row-by-row, honoring the source stride.
+        let mut y_plane = vec![0u8; y_size];
+        copy_plane(data, src_stride, &mut y_plane, w, w, h);
 
-        // Extract UV plane (interleaved UV pairs)
-        let uv_plane = data[y_size..y_size + uv_size].to_vec();
+        // Extract UV plane (interleaved UV pairs). UV rows are w bytes wide
+        // (w/2 UV pairs) and start after h luma rows in the source.
+        let uv_offset = src_stride * h;
+        let mut uv_plane = vec![0u8; uv_size];
+        copy_plane(
+            &data[uv_offset.min(data.len())..],
+            src_stride,
+            &mut uv_plane,
+            w,
+            w,
+            h / 2,
+        );
 
         log::info!(
             "Raw YUV fallback: {}x{} Y={}B UV={}B",
@@ -2219,21 +2360,39 @@ impl V4l2CaptureProvider {
             self.height,
         );
 
-        let y_dst = video.data_mut(0);
-        let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
-        y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+        // Copy Y plane row-by-row: y_plane is contiguous, but destination
+        // AVFrame rows are linesize-padded.
+        let y_stride = video.stride(0) as usize;
+        copy_plane(&y_plane, w, video.data_mut(0), y_stride, w, h);
 
+        // UV plane is interleaved (UVUV...), need to deinterleave for
+        // planar U/V. uv_plane rows are w bytes wide; destination rows are
+        // linesize-padded — iterate row by row with bounds checks.
+        let uv_cols = w / 2;
+        let uv_rows = h / 2;
+        let u_stride = video.stride(1) as usize;
+        let v_stride = video.stride(2) as usize;
+        // U plane: deinterleave row by row (UVUV... -> planar U).
         let u_dst = video.data_mut(1);
-        // UV plane is interleaved (UVUV...), need to deinterleave for planar U
-        let uv_data = &uv_plane;
-        let uv_half_len = uv_data.len() / 2;
-        for i in 0..uv_half_len {
-            u_dst[i] = uv_data[i * 2];
+        for row in 0..uv_rows {
+            for col in 0..uv_cols {
+                let si = row * w + col * 2;
+                let di = row * u_stride + col;
+                if si < uv_plane.len() && di < u_dst.len() {
+                    u_dst[di] = uv_plane[si];
+                }
+            }
         }
-
+        // V plane: deinterleave row by row (UVUV... -> planar V).
         let v_dst = video.data_mut(2);
-        for i in 0..uv_half_len {
-            v_dst[i] = uv_data[i * 2 + 1];
+        for row in 0..uv_rows {
+            for col in 0..uv_cols {
+                let si = row * w + col * 2 + 1;
+                let di = row * v_stride + col;
+                if si < uv_plane.len() && di < v_dst.len() {
+                    v_dst[di] = uv_plane[si];
+                }
+            }
         }
 
         // All mmap reads are finished — now (and only now) return the buffer
@@ -2273,14 +2432,21 @@ impl V4l2CaptureProvider {
             return None;
         }
 
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let src_stride = effective_stride(self.bytesperline, w * 2);
+
         // Extract Y plane (full resolution) — every even-indexed byte in each 4-byte group
         let y_size = w * h;
         let mut y_plane = Vec::with_capacity(y_size);
-        for row in 0..h {
-            let row_start = row * w * 2;
+        let rows_avail = data.len() / src_stride;
+        for row in 0..std::cmp::min(h, rows_avail) {
+            let row_start = row * src_stride;
             for col in 0..w {
                 let src = row_start + col * 2; // Y0 is at even positions
-                y_plane.push(data[src]);
+                if src < data.len() {
+                    y_plane.push(data[src]);
+                }
             }
         }
 
@@ -2295,13 +2461,14 @@ impl V4l2CaptureProvider {
         for row in 0..uv_h {
             for col in 0..uv_w {
                 // Map YUV420P (row,col) to YUYV422 source position
-                // Each YUYV422 row has w*2 bytes, each 4-byte group = 2 pixels
+                // Each YUYV422 row is src_stride bytes (possibly padded);
+                // each 4-byte group = 2 pixels
                 let yuyv_row = row * 2; // Every other YUYV422 row maps to one YUV420P row
-                let src = yuyv_row * w * 2 + col * 4 + 1; // U is at offset 1 in each group
-                u_plane.push(data[src]);
+                let src = yuyv_row * src_stride + col * 4 + 1; // U is at offset 1 in each group
+                u_plane.push(data.get(src).copied().unwrap_or(0));
 
-                let src_v = yuyv_row * w * 2 + col * 4 + 3; // V is at offset 3
-                v_plane.push(data[src_v]);
+                let src_v = yuyv_row * src_stride + col * 4 + 3; // V is at offset 3
+                v_plane.push(data.get(src_v).copied().unwrap_or(0));
             }
         }
 
@@ -2317,32 +2484,34 @@ impl V4l2CaptureProvider {
             self.height,
         );
 
-        let y_dst = video.data_mut(0);
-        let copy_y = std::cmp::min(y_plane.len(), y_dst.len());
+        // Copy planes row-by-row: the extracted planes are contiguous, but
+        // destination AVFrame rows are linesize-padded — a flat copy shears them.
+        let y_stride = video.stride(0) as usize;
+        let copy_y = std::cmp::min(y_plane.len(), video.data(0).len());
         if copy_y == 0 {
             error!("YUYV422 Y plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return None;
         }
-        y_dst[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+        copy_plane(&y_plane, w, video.data_mut(0), y_stride, w, h);
 
-        let u_dst = video.data_mut(1);
-        let copy_u = std::cmp::min(u_plane.len(), u_dst.len());
+        let u_stride = video.stride(1) as usize;
+        let copy_u = std::cmp::min(u_plane.len(), video.data(1).len());
         if copy_u == 0 {
             error!("YUYV422 U plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return None;
         }
-        u_dst[..copy_u].copy_from_slice(&u_plane[..copy_u]);
+        copy_plane(&u_plane, uv_w, video.data_mut(1), u_stride, uv_w, uv_h);
 
-        let v_dst = video.data_mut(2);
-        let copy_v = std::cmp::min(v_plane.len(), v_dst.len());
+        let v_stride = video.stride(2) as usize;
+        let copy_v = std::cmp::min(v_plane.len(), video.data(2).len());
         if copy_v == 0 {
             error!("YUYV422 V plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return None;
         }
-        v_dst[..copy_v].copy_from_slice(&v_plane[..copy_v]);
+        copy_plane(&v_plane, uv_w, video.data_mut(2), v_stride, uv_w, uv_h);
 
         self.qbuf(buf_idx).ok();
 
@@ -2388,25 +2557,41 @@ impl V4l2CaptureProvider {
         let t_alloc = t_alloc_start.elapsed();
         let t_copy_start = std::time::Instant::now();
 
-        // Copy Y plane (full resolution)
-        let y_dst = video.data_mut(0);
-        let copy_y = std::cmp::min(y_size, y_dst.len());
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = effective_stride(self.bytesperline, w);
+        let uv_offset = src_stride * h;
+
+        // Copy Y plane (full resolution) row-by-row: source rows may be
+        // padded and destination AVFrame rows are linesize-padded.
+        let y_stride = video.stride(0) as usize;
+        let copy_y = std::cmp::min(y_size, video.data(0).len());
         if copy_y == 0 {
             error!("NV12 Y plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return Err(ffmpeg_next::Error::InvalidData);
         }
-        y_dst[..copy_y].copy_from_slice(&data[..copy_y]);
+        copy_plane(data, src_stride, video.data_mut(0), y_stride, w, h);
 
-        // Copy UV plane (half resolution, interleaved UV pairs)
-        let uv_dst = video.data_mut(1);
-        let copy_uv = std::cmp::min(uv_size, uv_dst.len());
+        // Copy UV plane (half resolution, interleaved UV pairs). UV rows are
+        // w bytes wide and start after h luma rows in the source.
+        let uv_stride = video.stride(1) as usize;
+        let copy_uv = std::cmp::min(uv_size, video.data(1).len());
         if copy_uv == 0 {
             error!("NV12 UV plane has zero length at {}x{}", self.width, self.height);
             self.qbuf(buf_idx).ok();
             return Err(ffmpeg_next::Error::InvalidData);
         }
-        uv_dst[..copy_uv].copy_from_slice(&data[y_size..y_size + copy_uv]);
+        copy_plane(
+            &data[uv_offset.min(data.len())..],
+            src_stride,
+            video.data_mut(1),
+            uv_stride,
+            w,
+            h / 2,
+        );
         let t_copy = t_copy_start.elapsed();
 
         if count < 5 || count % 60 == 0 {
@@ -2455,11 +2640,17 @@ impl V4l2CaptureProvider {
             return Err(ffmpeg_next::Error::InvalidData);
         }
 
+        // The driver may pad source rows (bytesperline); use the negotiated
+        // stride when it is at least the visible row size.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = effective_stride(self.bytesperline, w);
+
         // Build contiguous Y plane directly from V4L2 buffer (no Video frame).
         debug!("NV12 fast: y_size={} data.len()={} self.w={} self.h={}",
             y_size, data.len(), self.width, self.height);
-        let mut y_plane = Vec::with_capacity(y_size);
-        y_plane.extend_from_slice(&data[..y_size]);
+        let mut y_plane = vec![0u8; y_size];
+        copy_plane(data, src_stride, &mut y_plane, w, w, h);
 
         // Build expanded UV plane directly from V4L2 buffer.
         // NV12 UV: height/2 rows × width bytes (interleaved UV pairs).
@@ -2469,10 +2660,11 @@ impl V4l2CaptureProvider {
         let uv_row_bytes = self.width as usize;
         let mut uv_plane = Vec::with_capacity(uv_out_rows * uv_row_bytes);
 
-        // UV data starts at offset y_size in the V4L2 buffer
-        let uv_base = &data[y_size..];
+        // UV data starts after h luma rows in the V4L2 buffer; source UV
+        // rows use the negotiated stride (may be padded).
+        let uv_base = &data[(src_stride * h).min(data.len())..];
         for row in 0..uv_in_rows {
-            let row_start = row * uv_row_bytes;
+            let row_start = row * src_stride;
             let copy_len = std::cmp::min(uv_row_bytes, uv_base.len().saturating_sub(row_start));
             if copy_len > 0 {
                 let chunk = &uv_base[row_start..row_start + copy_len];
@@ -2516,10 +2708,15 @@ impl V4l2CaptureProvider {
             );
         }
 
-        // Copy YUYV data into the frame (single plane)
-        let yuyv_plane = video.data_mut(0);
-        let copy_len = std::cmp::min(data.len(), yuyv_plane.len());
-        yuyv_plane[..copy_len].copy_from_slice(&data[..copy_len]);
+        // Copy YUYV data into the frame (single plane). Source rows may be
+        // padded (bytesperline) and destination AVFrame rows are
+        // linesize-padded — copy row by row honoring both strides.
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = effective_stride(self.bytesperline, w * 2);
+        let dst_stride = video.stride(0) as usize;
+        let copy_len = std::cmp::min(data.len(), h.saturating_mul(src_stride));
+        copy_plane(data, src_stride, video.data_mut(0), dst_stride, w * 2, h);
 
         // Log raw first 16 bytes of YUYV422 data for diagnostics (Y0,U,Y1,V,...).
         // This verifies the V4L2 capture delivers actual color content.
@@ -3778,6 +3975,62 @@ mod tests {
         assert_eq!(classify_raw_buffer_layout(NV12 - 1, 1920, 1080), RawBufferLayout::TooSmall);
         assert_eq!(classify_raw_buffer_layout(YUYV, 1920, 1080), RawBufferLayout::Yuyv422);
         assert_eq!(classify_raw_buffer_layout(YUYV + 1, 1920, 1080), RawBufferLayout::Yuyv422);
+    }
+
+    #[test]
+    fn test_copy_plane_equal_strides() {
+        let src = [1u8, 2, 3, 4, 5, 6];
+        let mut dst = [0u8; 6];
+        copy_plane(&src, 3, &mut dst, 3, 3, 2);
+        assert_eq!(dst, [1u8, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_copy_plane_padded_src_and_dst() {
+        // width 1366 (a shearing-prone width): the driver pads source rows
+        // to 1376 bytes; the destination AVFrame pads rows to 1408 bytes.
+        let w = 1366usize;
+        let src_stride = 1376usize;
+        let dst_stride = 1408usize;
+        let rows = 4usize;
+        let mut src = vec![0xAAu8; src_stride * rows];
+        for r in 0..rows {
+            for c in 0..w {
+                src[r * src_stride + c] = (r * 7 + c) as u8;
+            }
+        }
+        let mut dst = vec![0xAAu8; dst_stride * rows];
+        copy_plane(&src, src_stride, &mut dst, dst_stride, w, rows);
+        for r in 0..rows {
+            for c in 0..w {
+                assert_eq!(dst[r * dst_stride + c], (r * 7 + c) as u8, "row {} col {}", r, c);
+            }
+            // Destination row padding must stay untouched.
+            for p in w..dst_stride {
+                assert_eq!(dst[r * dst_stride + p], 0xAA, "row {} pad byte {}", r, p);
+            }
+        }
+    }
+
+    #[test]
+    fn test_copy_plane_short_source_no_panic() {
+        // Source holds only 1 full row plus 1 byte: copy what fits, never panic.
+        let src = [9u8, 8, 7, 6, 5];
+        let mut dst = [0u8; 12];
+        copy_plane(&src, 4, &mut dst, 4, 4, 3);
+        assert_eq!(&dst[0..4], &[9, 8, 7, 6]);
+        assert_eq!(&dst[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_copy_plane_short_dst_no_panic() {
+        // Destination holds only 1 full row plus 2 bytes: stop at the first
+        // row that does not fit, never panic.
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut dst = [0u8; 6];
+        copy_plane(&src, 4, &mut dst, 4, 4, 3);
+        assert_eq!(&dst[0..4], &[1, 2, 3, 4]);
+        assert_eq!(&dst[4..6], &[0, 0]);
     }
 
 }
