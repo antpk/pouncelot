@@ -192,8 +192,10 @@ impl OsdInfo {
 /// Manages feed flash, error overlay, pulse, telemetry, instability indicator,
 /// and a persistent OSD that fades out after inactivity.
 pub struct Overlay {
-    /// Bumped whenever persistent (non-timed) overlay state changes, so the
-    /// window can redraw once even when no video frames are arriving.
+    /// Bumped whenever overlay state changes — persistent (error state,
+    /// instability, KVM status) and timed triggers (OSD start, toggle
+    /// indicator, feed flash, pulse) — so the window can redraw once even
+    /// when no video frames are arriving.
     state_generation: u64,
     /// Error state (disconnected, reconnecting).
     error_state: ErrorState,
@@ -293,8 +295,9 @@ impl Overlay {
         }
     }
 
-    /// Counter bumped on every persistent overlay state change (error state,
-    /// instability, KVM connection status). Compare with the last rendered
+    /// Counter bumped on overlay state changes: persistent ones (error state,
+    /// instability, KVM connection status) and timed triggers (OSD start,
+    /// toggle indicator, feed flash, pulse). Compare with the last rendered
     /// value to decide whether a redraw is needed without video frames.
     pub fn state_generation(&self) -> u64 {
         self.state_generation
@@ -305,8 +308,16 @@ impl Overlay {
     pub fn show_osd(&mut self) {
         let new_until = Instant::now() + Duration::from_millis(OSD_TIMEOUT_MS);
         debug!("OSD show_osd: setting visible until {:?}", new_until);
+        // Only bump on the hidden -> visible transition ("OSD start"): the
+        // window calls this on every mouse-move while the cursor sits in an
+        // edge zone, and bumping unconditionally would make each of those
+        // calls look like a fresh overlay change, bypassing the redraw
+        // throttle. While the OSD is already visible the redraw path is
+        // covered by is_osd_visible() anyway.
+        if !self.is_osd_visible() {
+            self.state_generation += 1;
+        }
         self.osd_visible_until = Some(new_until);
-        self.state_generation += 1;
     }
 
     /// Check if the persistent OSD should currently be drawn.
@@ -951,6 +962,22 @@ mod tests {
         let mut overlay = Overlay::default();
         overlay.flash_feed_id(0);
         assert!(overlay.needs_repaint(), "feed flash needs repaint");
+    }
+
+    #[test]
+    fn show_osd_bumps_generation_only_on_start() {
+        // Regression: window.rs calls show_osd() on every mouse-move while the
+        // cursor is in an edge zone; repeated calls while already visible must
+        // only re-arm the timer, not bump the generation (which would bypass
+        // the window's redraw throttle).
+        let mut o = Overlay::default();
+        let g0 = o.state_generation();
+        o.show_osd(); // hidden -> visible: bump
+        assert_eq!(o.state_generation(), g0 + 1);
+        o.show_osd(); // already visible: re-arm only
+        assert_eq!(o.state_generation(), g0 + 1);
+        o.show_osd();
+        assert_eq!(o.state_generation(), g0 + 1);
     }
 
     #[test]
