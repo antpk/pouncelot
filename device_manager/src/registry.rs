@@ -55,6 +55,7 @@ impl DeviceRegistry {
                     kvm: None,
                     audio_input_device: None,
                     controls: None,
+                    gamestream: None,
                 })
                 .collect(),
         };
@@ -222,6 +223,15 @@ impl DeviceRegistry {
     ) -> Result<(), Box<dyn std::error::Error>> {
         if name.is_empty() {
             return Err("Device name cannot be empty".into());
+        }
+
+        if by_id_path.is_empty() {
+            // Gamestream network feeds have no local V4L2 path — register
+            // with an empty path rather than failing.
+            log::warn!(
+                "Registering device '{}' without a by_id path (gamestream network feed?)",
+                name
+            );
         }
 
         let mapping = crate::device::DeviceMapping {

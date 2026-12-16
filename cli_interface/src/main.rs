@@ -246,6 +246,20 @@ fn create_capture_for_feed(
     let device = app_config.devices.get(feed_index)
         .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
 
+    // GameStream network feeds are not V4L2 devices — the network feed
+    // implementation is a later story. Skip with a clear error instead of
+    // trying to open a V4L2 device that does not exist.
+    if device.gamestream.is_some() {
+        warn!(
+            "Device '{}' is a GameStream network feed — video capture for network feeds is not yet supported; skipping",
+            device.name
+        );
+        return Err(format!(
+            "Device '{}' is a GameStream network feed (video capture not yet supported)",
+            device.name
+        ));
+    }
+
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
     // numbers reorder between boots, the by-id path does not (AGENTS.md).
     // Fall back to video_node only when by_id is unset/empty; when neither
@@ -830,6 +844,16 @@ fn main() {
         };
 
         for device in &config.devices {
+            // GameStream network feeds have no local audio path — skip them
+            // (the network audio pipeline is a later story).
+            if device.gamestream.is_some() {
+                warn!(
+                    "Skipping audio pre-mapping for GameStream network feed '{}'",
+                    device.name
+                );
+                continue;
+            }
+
             let is_audio_enabled = config.audio_enabled_for(device);
 
             if !is_audio_enabled {
@@ -894,6 +918,10 @@ fn main() {
         // device-level setting, then the per-device map), so a device skipped
         // there is skipped here too.
         for device in &config.devices {
+            // GameStream network feeds were skipped in the mapping loop above.
+            if device.gamestream.is_some() {
+                continue;
+            }
             if !config.audio_enabled_for(device) {
                 continue;
             }
