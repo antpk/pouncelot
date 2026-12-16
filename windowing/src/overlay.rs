@@ -143,6 +143,15 @@ fn with_alpha(color: Color32, factor: f32) -> Color32 {
     color.gamma_multiply(factor.clamp(0.0, 1.0))
 }
 
+/// Edge zone indicator colour: semi-transparent cyan. Must be built from
+/// unmultiplied components — premultiplied storage requires rgb <= a, and
+/// building it with `from_rgba_premultiplied` would store rgb 255 > a 60,
+/// an invalid premultiplied colour that renders additively (too bright).
+/// A pure fn so a regression test can pin the construction.
+fn edge_indicator_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(0, 255, 255, 60)
+}
+
 /// Color for a KVM connection status string.
 fn kvm_status_color(status: &str) -> Color32 {
     if status == "Connected" {
@@ -633,9 +642,7 @@ impl Overlay {
             return;
         }
 
-        // Semi-transparent cyan: rgb must not exceed alpha in premultiplied
-        // form, so build from unmultiplied components.
-        let edge_color = Color32::from_rgba_unmultiplied(0, 255, 255, 60);
+        let edge_color = edge_indicator_color();
         let line_thickness = 2.0;
 
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edge-indicators")));
@@ -1047,5 +1054,29 @@ mod tests {
         assert!((faded.r() as f32 - translucent.r() as f32 * 0.5).abs() <= 1.0);
         assert!((faded.g() as f32 - translucent.g() as f32 * 0.5).abs() <= 1.0);
         assert!((faded.b() as f32 - translucent.b() as f32 * 0.5).abs() <= 1.0);
+    }
+
+    #[test]
+    fn edge_indicator_color_is_valid_premultiplied() {
+        // Regression: the edge indicator must be built from unmultiplied
+        // components. Building it with from_rgba_premultiplied would store
+        // rgb (255) > alpha (60), an invalid premultiplied color that
+        // renders additively (too bright).
+        let color = edge_indicator_color();
+        let expected = Color32::from_rgba_unmultiplied(0, 255, 255, 60);
+        assert_eq!(color.r(), expected.r());
+        assert_eq!(color.g(), expected.g());
+        assert_eq!(color.b(), expected.b());
+        assert_eq!(color.a(), expected.a());
+
+        // The premultiplied construction would keep g/b at 255 — assert the
+        // colour is NOT that.
+        let bad = Color32::from_rgba_premultiplied(0, 255, 255, 60);
+        assert_ne!(color.g(), bad.g());
+
+        // Premultiplied invariant: stored rgb must not exceed alpha.
+        assert!(color.r() <= color.a());
+        assert!(color.g() <= color.a());
+        assert!(color.b() <= color.a());
     }
 }
