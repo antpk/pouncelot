@@ -881,7 +881,6 @@ impl WindowManager {
         // entry, no ReleaseAll is still pending, and the channel is
         // connected. Captured here because should_retry_mouse_buttons is
         // cleared when the report delivers (or the channel drops).
-        let button_retry_armed = should_retry_mouse_buttons;
         let buttons_for_retry = self.kvm_mouse_buttons;
         let mut got_disconnected = false;
         let mut button_delivered = false;
@@ -1035,15 +1034,14 @@ impl WindowManager {
         // whose button was delivered elsewhere is picked up here too.
         self.flush_pending_kvm_wheel();
 
-        // Flush leftover coalesced mouse motion (a clamp remainder, or
-        // motion deferred while the channel was full) — but ONLY as part
-        // of the button-retry pipeline: a button retry was armed at entry,
-        // no ReleaseAll is still pending (motion must never overtake the
-        // highest-priority release), and the channel is connected. When
-        // the button report delivered this tick, the write-back above
-        // already cleared pending_mouse_buttons, so post-click motion
-        // flows here carrying the fresh delivered mask.
-        if button_retry_armed && !self.pending_release_all && !got_disconnected {
+        // Flush leftover coalesced mouse motion every tick: a >127 clamp
+        // remainder and motion held back by the channel-headroom gate ONLY
+        // drain here, so gating this on a button retry left the remote
+        // cursor short of where the user stopped until the next mouse event.
+        // Two guards stay: never overtake a still-pending ReleaseAll, and
+        // stop on a disconnect. flush_kvm_mouse itself holds motion while a
+        // button report is pending (pre-click motion goes via the snapshot).
+        if !self.pending_release_all && !got_disconnected {
             self.flush_kvm_mouse(false);
         }
     }
@@ -3858,27 +3856,59 @@ mod tests {
         assert_eq!(wm.kvm_pending_mouse_dx, 50, "motion is untouched");
 
         // Phase 2: the filler is drained, so the ReleaseAll delivers this
-        // tick — but with NO button retry armed the retry must not flush
-        // motion behind it either: the trailing flush only belongs to the
-        // button-retry pipeline.
+        // tick FIRST, and only then does the leftover motion follow it.
         wm.retry_pending_kvm_must_deliver();
 
         let mut got = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             got.push(msg.command);
         }
-        assert_eq!(
-            got.len(),
-            1,
-            "expected only the delivered ReleaseAll, got {:?}",
+        assert!(
+            matches!(got.first(), Some(input_forwarder::Command::ReleaseAll)),
+            "the ReleaseAll must go out before any motion, got {:?}",
             got
         );
-        assert!(matches!(got[0], input_forwarder::Command::ReleaseAll));
         assert!(!wm.pending_release_all, "the ReleaseAll delivered");
-        assert_eq!(
-            wm.kvm_pending_mouse_dx, 50,
-            "no motion flush without an armed button retry"
+        assert!(
+            got.iter().skip(1).any(|c| matches!(c, input_forwarder::Command::SendMouse { .. })),
+            "leftover motion follows the delivered ReleaseAll, got {:?}",
+            got
         );
+    }
+
+    /// Regression (R4 B1): a single large move leaves a >127 remainder that
+    /// only the per-tick flush drains. With no button retry armed and no
+    /// further mouse events, successive ticks must still deliver all of it.
+    #[test]
+    fn test_large_move_remainder_drains_without_new_events() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        wm.kvm_pending_mouse_dx = 400;
+
+        for _ in 0..8 {
+            wm.retry_pending_kvm_must_deliver();
+        }
+
+        let mut total_dx: i32 = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { dx, .. } = msg.command {
+                total_dx += dx as i32;
+            }
+        }
+        assert_eq!(total_dx, 400, "the whole move reaches the target");
+        assert_eq!(wm.kvm_pending_mouse_dx, 0, "nothing left pending");
     }
 
     /// Fix #3: while a button report is pending, a wheel event must NOT
