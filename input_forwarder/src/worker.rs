@@ -499,6 +499,18 @@ impl Worker {
         if self.write_frame(&bytes).is_err() {
             return CommandResult::WriteError("Failed to send release-all command".to_string());
         }
+        // Await the keyboard ACK BEFORE writing the mouse frame. Writing both
+        // frames back to back and then awaiting two ACKs let the first await
+        // drain BOTH ACKs into its local buffer and discard the second — the
+        // mouse wait then always timed out (a 100 ms stall plus a false
+        // AckTimeout on the error channel). Sequential write -> await ->
+        // write -> await keeps each ACK paired with its frame. A device that
+        // never ACKs just costs the timeout; the release state is committed
+        // on the wire either way.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        self.await_ack_cmd(Some(protocol::CMD_SEND_KB_GENERAL_DATA)).unwrap_or_else(|e| {
+            warn!("Release-all keyboard ACK failed (best-effort): {}", e);
+        });
         // Mouse all-up: buttons=0, dx=dy=wheel=0. Without this frame the chip
         // can keep a mouse button held while the worker believes it is
         // released — and then suppress the real release as a no-op.
@@ -510,13 +522,7 @@ impl Worker {
         // Both all-up frames are on the wire: the device holds no keys and no
         // buttons — nothing may be suppressed against stale state.
         self.last_sent_buttons.set(0);
-        // Best-effort ACKs for both frames, in write order (the chip answers
-        // keyboard first, then mouse). A device that never ACKs just costs
-        // the timeout; the release state is already committed on the wire.
         std::thread::sleep(std::time::Duration::from_millis(5));
-        self.await_ack_cmd(Some(protocol::CMD_SEND_KB_GENERAL_DATA)).unwrap_or_else(|e| {
-            warn!("Release-all keyboard ACK failed (best-effort): {}", e);
-        });
         self.await_ack_cmd(Some(protocol::CMD_SEND_MS_REL_DATA)).unwrap_or_else(|e| {
             warn!("Release-all mouse ACK failed (best-effort): {}", e);
         });
@@ -664,6 +670,21 @@ impl Worker {
         // Resync once more before parsing: on timeout the buffer may still
         // hold junk that arrived after the last loop iteration.
         resync_to_frame_header(&mut buf);
+        // Apply the same cmd matching the loop uses: a complete frame that
+        // does not acknowledge `expected_cmd` is a stray response to an
+        // earlier write — drain it so it cannot be parsed as this command's
+        // ACK. A matching frame behind strays is still accepted.
+        if let Some(expected) = expected_cmd {
+            while frame_is_complete(&buf) && !ack_matches_cmd(&buf, expected) {
+                let frame_len = protocol::FRAME_HEADER_SIZE
+                    + buf[protocol::IDX_LEN] as usize
+                    + protocol::CHECKSUM_SIZE;
+                debug!("Worker[{}] await_ack: draining stray frame after timeout (cmd=0x{:02X}, expected 0x{:02X})",
+                       self.serial_path, buf[protocol::IDX_CMD], expected);
+                buf.drain(..frame_len);
+                resync_to_frame_header(&mut buf);
+            }
+        }
         let ack_result = protocol::parse_ack(&buf);
         if buf.is_empty() {
             let elapsed = ack_timeout.as_millis();
@@ -1058,6 +1079,10 @@ mod tests {
         /// Write log, shared so tests can inspect the bytes the worker wrote
         /// after the port has been boxed into the `Worker`.
         written: Arc<Mutex<Vec<u8>>>,
+        /// When true, every written frame is acknowledged immediately with
+        /// its ACK frame (cmd | 0x80), simulating a healthy CH9329 that
+        /// answers each write in order.
+        auto_ack: bool,
     }
 
     impl MockPort {
@@ -1065,6 +1090,17 @@ mod tests {
             Self {
                 read_queue: read_bytes.iter().copied().collect(),
                 written: Arc::new(Mutex::new(Vec::new())),
+                auto_ack: false,
+            }
+        }
+
+        /// Port that acknowledges every written frame as the real chip does,
+        /// so each `await_ack_cmd` sees exactly one matching ACK.
+        fn with_auto_ack() -> Self {
+            Self {
+                read_queue: std::collections::VecDeque::new(),
+                written: Arc::new(Mutex::new(Vec::new())),
+                auto_ack: true,
             }
         }
 
@@ -1097,6 +1133,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .extend_from_slice(buf);
+            if self.auto_ack
+                && buf.len() >= protocol::FRAME_HEADER_SIZE + protocol::CHECKSUM_SIZE
+            {
+                // Simulate the CH9329: acknowledge the written command so
+                // each write is paired with exactly one ACK, in write order.
+                let cmd = buf[protocol::IDX_CMD];
+                self.read_queue.extend(ack_frame(cmd));
+            }
             Ok(buf.len())
         }
 
@@ -1407,12 +1451,11 @@ mod tests {
 
     #[test]
     fn test_release_all_sends_keyboard_and_mouse_up_frames() {
-        let (worker, tx, _rx) = Worker::new("/dev/ttyUSB0");
+        let (worker, tx, err_rx) = Worker::new("/dev/ttyUSB0");
         worker.last_sent_buttons.set(0x01);
-        // ACKs for both frames, in write order (keyboard first).
-        let mut acks = ack_frame(protocol::CMD_SEND_KB_GENERAL_DATA);
-        acks.extend_from_slice(&ack_frame(protocol::CMD_SEND_MS_REL_DATA));
-        let port = MockPort::new(&acks);
+        // Echoing port: each written frame is acknowledged as the real chip
+        // does, so every await sees exactly one matching ACK.
+        let port = MockPort::with_auto_ack();
         let writes = port.write_log();
         *lock_port(&worker.port) = Some(Box::new(port) as Box<dyn SerialPort>);
 
@@ -1435,6 +1478,15 @@ mod tests {
         expected.extend_from_slice(&mouse_up);
         assert_eq!(*writes.lock().unwrap(), expected);
         assert_eq!(worker.last_sent_buttons.get(), 0x00);
+
+        // Both ACKs matched. The old shape wrote both frames back to back and
+        // then awaited two ACKs: the first await drained BOTH ACKs into its
+        // local buffer and discarded the second, so the mouse wait always
+        // ended in a false AckTimeout on the error channel.
+        assert!(
+            matches!(err_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)),
+            "a healthy device must not produce AckTimeout (or any error) for release-all"
+        );
         drop(tx);
     }
 }
