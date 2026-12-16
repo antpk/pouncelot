@@ -1234,7 +1234,12 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
+    if let Err(e) = wm.run(frame_rx, device_state_rx, redraw_proxy_clone) {
+        // Event loop could not be created (e.g. no usable display) or failed
+        // to run. Report clearly and exit non-zero instead of panicking.
+        error!("Event loop failed to start or run: {}", e);
+        std::process::exit(1);
+    }
 
     // Shutdown sequence — execute in reverse dependency order
     info!("Shutting down...");

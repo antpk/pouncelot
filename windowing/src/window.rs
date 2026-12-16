@@ -1194,11 +1194,13 @@ impl WindowManager {
         frame_receiver: Receiver<IncomingFrame>,
         device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>,
         redraw_proxy_holder: std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>,
-    ) {
+    ) -> Result<(), winit::error::EventLoopError> {
         info!("Starting winit event loop (WaitUntil mode - timeout-based idle)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
-        let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
+        // Propagate rather than .expect: without a usable display, build()
+        // fails and panicking here gives the user no actionable message.
+        let event_loop = EventLoop::with_user_event().build()?;
         // Use WaitUntil with a ~16ms timeout (one frame interval at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
         // to check for pending frames. Combined with request_redraw() from
@@ -1212,8 +1214,9 @@ impl WindowManager {
         *super::SIGNAL_PROXY.lock().unwrap() = Some(proxy.clone());
 
         let mut handler = WindowAppHandler::new(self);
-        event_loop.run_app(&mut handler).expect("Event loop failed");
+        event_loop.run_app(&mut handler)?;
         info!("Event loop exited");
+        Ok(())
     }
 }
 
