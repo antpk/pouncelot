@@ -2118,6 +2118,10 @@ impl WindowAppHandler {
             WindowCommand::Frame(frame) => {
                 self.wm.handle_frame(frame);
                 self.new_frame_pending = true;
+                // A captured frame arrived outside the RedrawRequested wake:
+                // mark dirty so the next render picks it up even if no further
+                // redraw event is delivered.
+                self.frame_dirty = true;
             }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
@@ -2147,7 +2151,13 @@ impl WindowAppHandler {
                 // Dirty when we received frames, while a timed overlay element
                 // is live (OSD fade, feedback flash, KVM toggle), on the
                 // live→not-live transition (one extra frame to clear it), or
-                // when overlay state changed (state_generation). overlay_was_live and
+                // when overlay state changed (state_generation). Accumulate
+                // instead of assigning: frame_dirty is only cleared after a
+                // successful present, and new_frame_pending survives wakes in
+                // which render() returned before the texture upload (e.g.
+                // zero size). A second wake that finds the frame channel
+                // empty must not clear those still-owed presents the way the
+                // old assignment did. overlay_was_live and
                 // last_overlay_generation are owned by render() — never
                 // written here.
                 let overlay_live = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
@@ -2156,8 +2166,8 @@ impl WindowAppHandler {
                     .overlay
                     .as_ref()
                     .map_or(false, |o| o.state_generation() != self.last_overlay_generation);
-                self.frame_dirty =
-                    collected_count > 0 || overlay_live || self.overlay_was_live || generation_changed;
+                self.frame_dirty |=
+                    self.new_frame_pending || overlay_live || self.overlay_was_live || generation_changed;
 
                 // Render immediately - don't wait for next about_to_wait
                 self.render();
