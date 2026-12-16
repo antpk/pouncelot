@@ -3513,6 +3513,103 @@ mod tests {
         }
     }
 
+    /// Mode lists captured with `v4l2-ctl --list-formats-ext` from the real
+    /// cards on my-desktop (2026-12-16), trimmed to the sizes that matter,
+    /// with the targets from the user's live config. Locks in what each card
+    /// negotiates so a ranking change cannot silently regress a real setup.
+    #[test]
+    fn test_select_best_format_real_my_desktop_cards() {
+        const PIX_FMT_P010: u32 = 0x3031_3050; // 'P','0','1','0'
+        let ntsc = (1001, 60000); // 59.94 fps interval
+        let elgato_4k_x = vec![
+            make_format(
+                V4L2_PIX_FMT_YUYV,
+                "YUYV",
+                vec![
+                    (1280, 720, vec![(1, 120), (1, 60), ntsc, (1, 50)]),
+                    (1920, 1080, vec![(1, 144), (1, 120), (1, 60), ntsc, (1, 50), (1, 30)]),
+                    (2560, 1440, vec![(1, 60), ntsc, (1, 50), (1, 30)]),
+                    (3840, 2160, vec![(1, 50), (1, 30)]),
+                ],
+            ),
+            make_format(
+                V4L2_PIX_FMT_MJPEG,
+                "MJPG",
+                vec![
+                    (1920, 1080, vec![(1, 144), (1, 120), (1, 60), ntsc]),
+                    (2560, 1440, vec![(1, 144), (1, 120), (1, 60), ntsc, (1, 30)]),
+                    (3840, 2160, vec![(1, 144), (1, 120), (1, 60)]),
+                ],
+            ),
+        ];
+        let hd60_x = vec![
+            make_format(
+                V4L2_PIX_FMT_YUYV,
+                "YUYV",
+                vec![
+                    (1920, 1080, vec![(1, 60), (1, 50), (1, 30), (1, 25)]),
+                    (1280, 720, vec![(1, 60), (1, 50), (1, 30), (1, 25)]),
+                ],
+            ),
+            make_format(
+                V4L2_PIX_FMT_NV12,
+                "NV12",
+                vec![
+                    (3840, 2160, vec![(1, 30), (1, 25)]),
+                    (2560, 1440, vec![(1, 60), (1, 50), (1, 30), (1, 25)]),
+                    (1920, 1080, vec![(1, 120), (1, 60), (1, 50), (1, 30)]),
+                ],
+            ),
+            make_format(PIX_FMT_P010, "P010", vec![(1920, 1080, vec![(1, 60)])]),
+        ];
+        let macrosilicon = vec![
+            make_format(
+                V4L2_PIX_FMT_YUYV,
+                "YUYV",
+                vec![
+                    (3840, 2160, vec![(1, 18)]),
+                    (2560, 1440, vec![(1, 30), (1, 25), (1, 20), (1, 10)]),
+                    (1920, 1200, vec![(1, 60), (1, 50), (1, 30)]),
+                    (1920, 1080, vec![(1, 60), (1, 50), (1, 30), (1, 20), (1, 10)]),
+                    (1280, 720, vec![(1, 60), (1, 50), (1, 30)]),
+                ],
+            ),
+            make_format(V4L2_PIX_FMT_MJPEG, "MJPG", vec![(1920, 1080, vec![(1, 60)])]),
+        ];
+
+        let cases: Vec<(&str, Vec<SupportedFormat>, TargetSpec, &str, (u32, u32, u32, u32))> = vec![
+            (
+                "Elgato 4K X: no NV12, YUYV 1440p60 beats MJPG 1440p144",
+                elgato_4k_x,
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                "Elgato 4K X",
+                (V4L2_PIX_FMT_YUYV, 2560, 1440, 60),
+            ),
+            (
+                "Elgato HD60 X: NV12 1440p60 (YUYV has no 1440p, P010 ignored)",
+                hd60_x,
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                "Elgato HD60 X",
+                (V4L2_PIX_FMT_NV12, 2560, 1440, 60),
+            ),
+            (
+                "MacroSilicon: YUYV 1080p60 exact",
+                macrosilicon,
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                "MacroSilicon Camera 1",
+                (V4L2_PIX_FMT_YUYV, 1920, 1080, 60),
+            ),
+        ];
+
+        for (name, supported, target, device, (pf, w, h, fps)) in cases {
+            let nf = select_best_format(&supported, &target, Some(device))
+                .unwrap_or_else(|| panic!("{name}: expected a pick, got None"));
+            assert_eq!(nf.pixelformat, pf, "{name}: wrong pixelformat");
+            assert_eq!((nf.width, nf.height), (w, h), "{name}: wrong resolution");
+            assert_eq!((nf.fps_numerator, nf.fps_denominator), (fps, 1), "{name}: wrong fps");
+        }
+    }
+
     // ---- dqbuf error-buffer decision tests ----
 
     #[test]
