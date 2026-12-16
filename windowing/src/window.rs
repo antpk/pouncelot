@@ -721,6 +721,11 @@ impl WindowManager {
         if wheel_val == 0 || !self.kvm_active_state() {
             return;
         }
+        // Target is gone: drop the wheel instead of accumulating it in a
+        // queue that will never be delivered.
+        if self.kvm_target_unavailable {
+            return;
+        }
         if self.pending_button_len > 0 || self.pending_release_all {
             // A queued button report — or a pending ReleaseAll (e.g. after a
             // feed switch onto a shared channel) — must not be overtaken:
@@ -1110,8 +1115,16 @@ impl WindowManager {
         }
 
         // Update flags after borrow is released
-        if got_disconnected {
+        if got_disconnected || self.kvm_target_unavailable {
             self.kvm_target_unavailable = true;
+            // The target is gone: clear every pending mouse item so the
+            // "nothing is pending when the target is unavailable" invariant
+            // holds — a later re-activation starts from a clean slate.
+            // (Covers disconnects noticed mid-tick by the snapshot flush
+            // too, which sets kvm_target_unavailable without got_disconnected.)
+            self.clear_pending_button_queue();
+            self.pre_click_motion = (0, 0);
+            self.pending_wheel = 0;
         }
         self.pending_toggle_forward = pending_toggle;
         self.pending_release_all = should_retry_release_all;
@@ -4183,6 +4196,47 @@ mod tests {
         assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.pending_wheel, 0);
         assert_eq!(wm.kvm_pending_mouse_dx, 0);
+    }
+
+    /// Scope C regression: when the channel disconnects mid-tick, every
+    /// pending mouse item (button queue, pre-click snapshot, deferred wheel)
+    /// is cleared — the invariant "nothing is pending when the target is
+    /// unavailable" holds. And send_kvm_wheel must not accumulate into
+    /// pending_wheel once the target is known to be gone.
+    #[test]
+    fn test_disconnect_clears_all_pending_mouse_state() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        // Arm every pending mouse item, then kill the channel.
+        wm.enqueue_pending_button_mask();
+        wm.pre_click_motion = (10, 20);
+        wm.pending_wheel = 5;
+        drop(rx);
+
+        wm.retry_pending_kvm_must_deliver();
+
+        assert!(wm.kvm_target_unavailable, "the disconnect is noticed");
+        assert_eq!(wm.pending_button_len, 0, "the button queue is cleared");
+        assert_eq!(wm.pre_click_motion, (0, 0), "the snapshot is cleared");
+        assert_eq!(wm.pending_wheel, 0, "the deferred wheel is cleared");
+
+        // send_kvm_wheel must not accumulate into a queue that will never
+        // be delivered once the target is gone.
+        wm.send_kvm_wheel(7);
+        assert_eq!(wm.pending_wheel, 0, "no wheel accumulates for a gone target");
     }
 
     /// Fix #1 regression (second gate): a pending mouse button report must not
