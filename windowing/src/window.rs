@@ -1826,7 +1826,14 @@ impl WindowAppHandler {
                 }
                 // Nothing to draw this frame; a new frame or unocclusion
                 // will trigger another redraw.
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                wgpu::CurrentSurfaceTexture::Occluded => {
+                    return;
+                }
+                // Visible window, acquire timed out: frame_dirty stays set, so
+                // ask again — the overlay scheduler may already have consumed
+                // the one-shot trigger that led here (no video to retry for us).
+                wgpu::CurrentSurfaceTexture::Timeout => {
+                    window.request_redraw();
                     return;
                 }
                 // Surface config is stale (compositor reconfiguration). The old
@@ -2834,8 +2841,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 self.overlay_was_live = false;
             }
             self.last_overlay_generation = overlay_generation;
+            // Only consume an edge change once its redraw is requested; a change
+            // inside the throttle window must survive to the next tick.
+            self.last_active_edges_mask = edges_mask;
         }
-        self.last_active_edges_mask = edges_mask;
 
         // Set the next wake-up time to ~16ms from now (one frame at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
