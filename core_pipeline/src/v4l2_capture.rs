@@ -1265,7 +1265,7 @@ fn select_best_format(
     let target_fps = target.fps as f64;
 
     let mut best: Option<(
-        (bool, bool, usize, u64, std::cmp::Reverse<u64>, f64),
+        (bool, bool, u64, usize, std::cmp::Reverse<u64>, f64),
         NegotiatedFormat,
     )> = None;
 
@@ -1287,11 +1287,15 @@ fn select_best_format(
                 } else {
                     target_pixels - pixels
                 };
+                // Resolution closeness ranks ahead of format priority: for an
+                // exact match res_dist is 0 for every candidate, so priority
+                // still decides there; for non-exact candidates the closest
+                // resolution wins before format preference is considered.
                 let key = (
                     !exact_res,
                     !meets,
-                    priority_of(fmt.pixelformat),
                     res_dist,
+                    priority_of(fmt.pixelformat),
                     std::cmp::Reverse(pixels),
                     (fps - target_fps).abs(),
                 );
