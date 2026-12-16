@@ -252,7 +252,7 @@ fn create_capture_for_feed(
     // is set there is no path to open, so fail with an actionable message
     // instead of handing an empty string down to the V4L2 open.
     let device_path = if device.by_id.is_empty() {
-        device.video_node.as_deref().ok_or_else(|| {
+        device.video_node.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
             format!(
                 "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
                 device.name
