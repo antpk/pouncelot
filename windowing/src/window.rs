@@ -1041,6 +1041,11 @@ const MAX_RECTS: usize = 16;
 /// Bytes per uniform slot — must be a multiple of wgpu's
 /// minUniformBufferOffsetAlignment (256) for dynamic uniform offsets.
 const RECT_UNIFORM_SLOT: u64 = 256;
+/// Bytes the overlay shader actually reads per rect (`vec4<f32>` color).
+/// The dynamic-offset binding must be this size, not the whole buffer:
+/// wgpu requires `offset + binding_size <= buffer_size`, so a full-buffer
+/// binding fails validation for every slot past 0.
+const RECT_UNIFORM_SIZE: u64 = 16;
 /// Bytes per vertex slot: 4 verts × 2 × f32.
 const RECT_VERT_SLOT: u64 = 32;
 
@@ -1153,7 +1158,7 @@ impl OverlayRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: None,
+                        min_binding_size: wgpu::BufferSize::new(RECT_UNIFORM_SIZE),
                     },
                     count: None,
                 },
@@ -1255,7 +1260,7 @@ impl OverlayRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: None,
+                        min_binding_size: wgpu::BufferSize::new(RECT_UNIFORM_SIZE),
                     },
                     count: None,
                 },
@@ -1366,7 +1371,7 @@ impl OverlayRenderer {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.color_buffer,
                             offset: 0,
-                            size: None,
+                            size: wgpu::BufferSize::new(RECT_UNIFORM_SIZE),
                         }),
                     }],
                 })
@@ -2822,11 +2827,67 @@ fn mouse_send_allowed(len: usize, capacity: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
+
         apply_key_press_supersede, clamp_to_i8_with_remainder, cycle_feed_index,
         local_shortcut_allowed, mouse_send_allowed, next_mouse_report, rect_uniform_offset,
         rect_vert_offset, AppConfig, WindowConfig, WindowManager, MAX_RECTS, RECT_UNIFORM_SLOT,
         RECT_VERT_SLOT,
     };
+
+    /// Regression: the overlay uniform binding must be RECT_UNIFORM_SIZE, not
+    /// the whole pool buffer. With a full-buffer binding, any dynamic offset
+    /// past slot 0 fails wgpu validation (`offset + size > buffer size`),
+    /// which panics (abort in release) as soon as a frame draws 2+ rects.
+    /// Uses a real adapter; skips when the host has none.
+    #[test]
+    fn test_overlay_multiple_rects_pass_wgpu_validation() {
+        let instance = wgpu::Instance::default();
+        let adapter = match futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) {
+            Ok(a) => a,
+            Err(_) => {
+                eprintln!("no wgpu adapter on this host — skipping");
+                return;
+            }
+        };
+        let (device, queue) = futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("request_device");
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay-test-target"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut overlay = super::OverlayRenderer::new(&device, &queue, format);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        overlay.begin_frame();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for i in 0..3 {
+            encoder = overlay.draw_rect(
+                encoder,
+                format,
+                &view,
+                (i as f32 * 10.0, 0.0),
+                (8.0, 8.0),
+                [1.0, 0.0, 0.0, 1.0],
+                (64.0, 64.0),
+            );
+        }
+        queue.submit(Some(encoder.finish()));
+        let err = futures::executor::block_on(scope.pop());
+        assert!(err.is_none(), "overlay rects failed wgpu validation: {err:?}");
+    }
     use winit::event::ElementState;
 
     #[test]
