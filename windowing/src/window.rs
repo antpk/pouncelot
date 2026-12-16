@@ -128,11 +128,13 @@ pub struct WindowManager {
     /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
     kvm_mouse_buttons: u8,
     /// Accumulated mouse delta waiting to be sent (coalescing).
-    /// Only one mouse report in flight at a time; accumulate the rest.
+    /// Flushed in clamped i8 steps by flush_kvm_mouse while the channel
+    /// has headroom for must-deliver commands; remainders carry over.
     kvm_pending_mouse_dx: i32,
     kvm_pending_mouse_dy: i32,
-    /// Whether a mouse report is currently in flight (waiting to be sent).
-    kvm_mouse_in_flight: bool,
+    /// Reused scratch buffer for device state requests drained in about_to_wait.
+    /// Avoids a per-tick Vec allocation on the event-loop hot path.
+    device_request_scratch: Vec<DeviceStateRequest>,
     /// Must-deliver pending flags for critical commands that must not be dropped.
     /// Set when try_send returns Full; retried on next event or AboutToWait.
     pending_release_all: bool,
@@ -194,7 +196,7 @@ impl WindowManager {
             kvm_mouse_buttons: 0,
             kvm_pending_mouse_dx: 0,
             kvm_pending_mouse_dy: 0,
-            kvm_mouse_in_flight: false,
+            device_request_scratch: Vec::new(),
             pending_release_all: false,
             pending_key_release: false,
             kvm_target_unavailable: false,
@@ -279,12 +281,20 @@ impl WindowManager {
             if current != active {
                 manager.set_active_kvm_state(if active { KvmState::Active } else { KvmState::Passive });
                 debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
+                if active {
+                    // Re-activating clears a previous disconnect latch —
+                    // one stale failure must not disable KVM forever.
+                    self.kvm_target_unavailable = false;
+                }
             }
         } else {
             // Fallback: legacy single-target path.
             if self.kvm_active != active {
                 debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
                 self.kvm_active = active;
+                if active {
+                    self.kvm_target_unavailable = false;
+                }
             }
         }
     }
@@ -337,6 +347,9 @@ impl WindowManager {
 
     /// Transition to Active: enable forwarding and notify the input forwarder.
     fn toggle_to_active(&mut self) {
+        // Re-activating KVM clears the disconnect latch: one stale failure
+        // must not disable KVM forever.
+        self.kvm_target_unavailable = false;
         let has_manager = self.kvm_manager.is_some();
         let feed_idx = self.active_feed;
         info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
@@ -366,6 +379,11 @@ impl WindowManager {
     /// Transition to Passive: disable forwarding, send ReleaseAll (safety net), and notify the input forwarder.
     fn toggle_to_passive(&mut self) {
         info!("KVM: entering PASSIVE — forwarding disabled, releasing keys");
+        // Clear accumulated mouse state: while Passive, cursor moves are not
+        // tracked, so the last position and any pending delta are stale.
+        self.kvm_pending_mouse_dx = 0;
+        self.kvm_pending_mouse_dy = 0;
+        self.kvm_last_mouse_pos = None;
         // Release cursor capture — mouse returns to host OS control.
         if let Some(ref window) = self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -404,6 +422,70 @@ impl WindowManager {
             overlay.show_toggle_indicator(false);
         }
         self.update_kvm_connection_status();
+    }
+
+    /// Flush accumulated mouse deltas to the KVM target in clamped i8 steps.
+    ///
+    /// Called from CursorMoved (after accumulating) and from AboutToWait (to
+    /// drain remainders and motion deferred while the channel was full).
+    /// Sends only when the channel has headroom for must-deliver commands
+    /// (key releases, ReleaseAll) — mouse motion is best-effort and must
+    /// never crowd out critical input.
+    ///
+    /// - Ok: pending is replaced by the clamped remainders.
+    /// - Full: pending is left UNCHANGED (full original totals), retried later.
+    /// - Disconnected: the target is marked unavailable and pending is cleared.
+    fn flush_kvm_mouse(&mut self) {
+        if !self.kvm_active_state() {
+            return;
+        }
+        let pending_dx = self.kvm_pending_mouse_dx;
+        let pending_dy = self.kvm_pending_mouse_dy;
+        if pending_dx == 0 && pending_dy == 0 {
+            return;
+        }
+        let Some(tx) = self.get_kvm_sender() else {
+            return;
+        };
+        // Keep headroom for must-deliver commands (key releases, ReleaseAll):
+        // only send while the channel is less than half full.
+        let capacity = tx.capacity().unwrap_or(32);
+        if tx.len() >= capacity / 2 {
+            debug!("KVM mouse channel {} nearly full — deferring mouse flush", tx.len());
+            return;
+        }
+        let Some((dx, dy, remainder_dx, remainder_dy)) = next_mouse_report(pending_dx, pending_dy) else {
+            return;
+        };
+        let buttons = self.kvm_mouse_buttons;
+        let send_result = tx.try_send(input_forwarder::CH9329Message {
+            id: 0,
+            command: input_forwarder::Command::SendMouse {
+                buttons,
+                dx,
+                dy,
+                wheel: 0,
+            },
+        });
+        // Apply the outcome after the sender borrow ends.
+        match send_result {
+            Ok(()) => {
+                debug!("KVM mouse sent");
+                self.kvm_pending_mouse_dx = remainder_dx;
+                self.kvm_pending_mouse_dy = remainder_dy;
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                // Channel filled between the headroom check and the send:
+                // leave pending untouched so nothing is lost; retried later.
+                debug!("KVM mouse channel FULL — will retry");
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                warn!("KVM mouse channel DISCONNECTED — target unavailable");
+                self.kvm_target_unavailable = true;
+                self.kvm_pending_mouse_dx = 0;
+                self.kvm_pending_mouse_dy = 0;
+            }
+        }
     }
 
     /// Update the triple-Ctrl gesture time window.
@@ -492,6 +574,14 @@ impl WindowManager {
             if let Some(ref mut manager) = self.kvm_manager {
                 manager.reset_mouse_state(device_index);
             }
+
+            // Target changed: clear accumulated mouse state (the stale
+            // position and pending deltas belong to the previous target) and
+            // reset the disconnect latch so the new target can be used again.
+            self.kvm_pending_mouse_dx = 0;
+            self.kvm_pending_mouse_dy = 0;
+            self.kvm_last_mouse_pos = None;
+            self.kvm_target_unavailable = false;
 
             self.active_feed = device_index;
             // Update device name and YUV matrix for OSD if we have names configured
@@ -1774,70 +1864,17 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::CursorMoved { device_id: _, position } => {
                 // KVM cursor tracking and forwarding (only when active + window has focus).
                 // Cursor moves relative to the last position, forwarded to target system.
-                // Uses coalescing: accumulate delta, send only when previous was accepted.
+                // Coalescing: accumulate the delta into pending fields, then flush in
+                // clamped i8 steps while the channel has headroom for must-deliver commands.
                 if self.wm.kvm_active_state() {
                     let px = position.x as i32;
                     let py = position.y as i32;
                     if let Some((old_x, old_y)) = self.wm.kvm_last_mouse_pos {
-                        // Accumulate delta in pending fields
                         self.wm.kvm_pending_mouse_dx += px - old_x;
                         self.wm.kvm_pending_mouse_dy += py - old_y;
-                        
-                        // Try to send if not already in flight
-                        if !self.wm.kvm_mouse_in_flight {
-                            // Copy state to avoid borrow conflicts
-                            let mut pending_dx = self.wm.kvm_pending_mouse_dx;
-                            let mut pending_dy = self.wm.kvm_pending_mouse_dy;
-                            let mut in_flight = true;
-                            let mut send_result = None;
-                            
-                            if let Some(ref tx) = self.wm.get_kvm_sender() {
-                                // Clamp to i8 range and carry remainder
-                                let (dx, dx_remainder) = clamp_to_i8_with_remainder(pending_dx);
-                                let (dy, dy_remainder) = clamp_to_i8_with_remainder(pending_dy);
-                                
-                                if dx != 0 || dy != 0 {
-                                    // Update pending state with remainders
-                                    pending_dx = dx_remainder;
-                                    pending_dy = dy_remainder;
-                                    
-                                    // Try to send
-                                    send_result = Some(tx.try_send(input_forwarder::CH9329Message {
-                                        id: 0,
-                                        command: input_forwarder::Command::SendMouse {
-                                            buttons: self.wm.kvm_mouse_buttons,
-                                            dx, dy, wheel: 0,
-                                        },
-                                    }));
-                                } else {
-                                    in_flight = false;
-                                }
-                            } else {
-                                in_flight = false;
-                            }
-                            
-                            // Update fields after borrow is released
-                            self.wm.kvm_pending_mouse_dx = pending_dx;
-                            self.wm.kvm_pending_mouse_dy = pending_dy;
-                            self.wm.kvm_mouse_in_flight = in_flight;
-                            
-                            // Handle send result
-                            if let Some(Ok(())) = send_result {
-                                debug!("KVM mouse sent");
-                            } else if let Some(Err(crossbeam_channel::TrySendError::Full(_))) = send_result {
-                                // Channel full: carry the delta back and retry later
-                                debug!("KVM mouse channel FULL — will retry");
-                                self.wm.kvm_pending_mouse_dx += pending_dx;
-                                self.wm.kvm_pending_mouse_dy += pending_dy;
-                                self.wm.kvm_mouse_in_flight = false;
-                            } else if let Some(Err(crossbeam_channel::TrySendError::Disconnected(_))) = send_result {
-                                warn!("KVM mouse channel DISCONNECTED — target unavailable");
-                                self.wm.kvm_target_unavailable = true;
-                                self.wm.kvm_mouse_in_flight = false;
-                            }
-                        }
                     }
                     self.wm.kvm_last_mouse_pos = Some((px, py));
+                    self.wm.flush_kvm_mouse();
                 }
 
                 let window_size = if let Some(ref window) = self.wm.window {
@@ -1975,16 +2012,25 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // With WaitUntil mode, this fires when the event loop wakes up.
         // Frame draining is handled in RedrawRequested handlers.
 
-        // Process device state changes from the monitor channel
-        let mut device_requests: Vec<DeviceStateRequest> = Vec::new();
+        // Process device state changes from the monitor channel.
+        // Requests are collected into a reused scratch buffer: set_device_status
+        // mutably borrows all of WindowManager, so it cannot run while the
+        // receiver borrow is alive. The buffer is reused across ticks, so the
+        // hot path does not allocate.
         if let Some(ref receiver) = self.wm.device_state_receiver {
+            self.wm.device_request_scratch.clear();
             while let Ok(request) = receiver.try_recv() {
                 info!("Device state change: {} -> {:?}", request.device_name, request.new_status);
-                device_requests.push(request);
+                self.wm.device_request_scratch.push(request);
             }
         }
-        for request in device_requests {
-            self.wm.set_device_status(request.new_status);
+        if !self.wm.device_request_scratch.is_empty() {
+            let count = self.wm.device_request_scratch.len();
+            for i in 0..count {
+                let status = self.wm.device_request_scratch[i].new_status;
+                self.wm.set_device_status(status);
+            }
+            self.wm.device_request_scratch.clear();
         }
 
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll)
@@ -2049,6 +2095,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             }
             self.wm.pending_release_all = should_retry_release_all;
             self.wm.pending_key_release = should_retry_key_release;
+
+            // Flush leftover coalesced mouse motion: a remainder from an
+            // earlier clamp, or motion deferred while the channel was full.
+            // Mouse is best-effort, so this runs after the must-deliver
+            // retries above have had their chance at the channel.
+            self.wm.flush_kvm_mouse();
         }
 
         // Update instability indicator based on recent frame drop rate
@@ -2220,9 +2272,34 @@ fn clamp_to_i8_with_remainder(value: i32) -> (i8, i32) {
     }
 }
 
+/// Compute the next coalesced mouse report from the accumulated pending deltas.
+///
+/// Returns `Some((dx, dy, remainder_dx, remainder_dy))`: `(dx, dy)` are the
+/// values to send this flush (each within the i8 range the CH9329 protocol
+/// accepts) and the remainders stay pending for the next flush. Returns `None`
+/// when there is nothing to send (both deltas are zero). Pure helper — no
+/// state, unit-testable in isolation.
+///
+/// # Examples
+/// ```ignore
+/// assert_eq!(next_mouse_report(0, 0), None);
+/// assert_eq!(next_mouse_report(300, -300), Some((127, -128, 173, -172)));
+/// ```
+fn next_mouse_report(pending_dx: i32, pending_dy: i32) -> Option<(i8, i8, i32, i32)> {
+    if pending_dx == 0 && pending_dy == 0 {
+        return None;
+    }
+    let (dx, remainder_dx) = clamp_to_i8_with_remainder(pending_dx);
+    let (dy, remainder_dy) = clamp_to_i8_with_remainder(pending_dy);
+    Some((dx, dy, remainder_dx, remainder_dy))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clamp_to_i8_with_remainder, cycle_feed_index, local_shortcut_allowed};
+    use super::{
+        clamp_to_i8_with_remainder, cycle_feed_index, local_shortcut_allowed,
+        next_mouse_report, AppConfig, WindowConfig, WindowManager,
+    };
     use winit::event::ElementState;
 
     #[test]
@@ -2437,6 +2514,90 @@ mod tests {
         
         // Verify total
         assert_eq!(dx1 as i32 + dx2 as i32 + dx3 as i32, -300);
+    }
+
+    #[test]
+    fn test_next_mouse_report_zero_returns_none() {
+        assert_eq!(next_mouse_report(0, 0), None);
+    }
+
+    #[test]
+    fn test_next_mouse_report_small_values_pass_through() {
+        assert_eq!(next_mouse_report(10, -20), Some((10, -20, 0, 0)));
+    }
+
+    #[test]
+    fn test_next_mouse_report_positive_overflow_carries_remainder() {
+        // 300 sends 127 now, carries 173 for the next flush.
+        assert_eq!(next_mouse_report(300, 0), Some((127, 0, 173, 0)));
+        // One past the boundary: sends 127, carries 1.
+        assert_eq!(next_mouse_report(128, 0), Some((127, 0, 1, 0)));
+    }
+
+    #[test]
+    fn test_next_mouse_report_negative_overflow_carries_remainder() {
+        // -300 sends -128 now, carries -172 for the next flush.
+        assert_eq!(next_mouse_report(0, -300), Some((0, -128, 0, -172)));
+        // One past the negative boundary: sends -128, carries -1.
+        assert_eq!(next_mouse_report(0, -129), Some((0, -128, 0, -1)));
+    }
+
+    #[test]
+    fn test_next_mouse_report_mixed_axes() {
+        // Both axes overflow independently.
+        assert_eq!(next_mouse_report(200, -200), Some((127, -128, 73, -72)));
+    }
+
+    #[test]
+    fn test_flush_kvm_mouse_drains_large_pending_delta() {
+        // Repeated flushes drain a large pending delta to zero in successive
+        // clamped steps, without losing or doubling any part of it.
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_sender(tx);
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.kvm_pending_mouse_dx = 1000;
+        wm.kvm_pending_mouse_dy = -1000;
+
+        let mut sent_dx: i32 = 0;
+        let mut sent_dy: i32 = 0;
+        let mut steps = 0;
+        while wm.kvm_pending_mouse_dx != 0 || wm.kvm_pending_mouse_dy != 0 {
+            wm.flush_kvm_mouse();
+            steps += 1;
+            assert!(steps <= 100, "flush did not converge");
+            // Drain the channel so the headroom gate stays open (the worker
+            // consumes messages just as realistically).
+            while let Ok(msg) = rx.try_recv() {
+                if let input_forwarder::Command::SendMouse { dx, dy, .. } = msg.command {
+                    sent_dx += dx as i32;
+                    sent_dy += dy as i32;
+                }
+            }
+        }
+        // Pick up whatever the final flush left in the channel.
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { dx, dy, .. } = msg.command {
+                sent_dx += dx as i32;
+                sent_dy += dy as i32;
+            }
+        }
+
+        assert_eq!(sent_dx, 1000);
+        assert_eq!(sent_dy, -1000);
+        // 1000 needs at least 8 clamped steps of 127; make sure the delta was
+        // actually sent in steps rather than one report.
+        assert!(steps >= 8, "expected multiple clamped steps, got {}", steps);
     }
 }
 
