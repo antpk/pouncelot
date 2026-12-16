@@ -248,9 +248,16 @@ fn create_capture_for_feed(
 
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
     // numbers reorder between boots, the by-id path does not (AGENTS.md).
-    // Fall back to video_node only when by_id is unset/empty.
+    // Fall back to video_node only when by_id is unset/empty; when neither
+    // is set there is no path to open, so fail with an actionable message
+    // instead of handing an empty string down to the V4L2 open.
     let device_path = if device.by_id.is_empty() {
-        device.video_node.as_deref().unwrap_or(&device.by_id)
+        device.video_node.as_deref().ok_or_else(|| {
+            format!(
+                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+                device.name
+            )
+        })?
     } else {
         &device.by_id
     };
