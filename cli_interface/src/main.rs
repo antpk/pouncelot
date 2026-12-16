@@ -384,6 +384,9 @@ fn spawn_capture_thread(
                             // Reset pacing accumulator on feed switch — debt from old feed's
                             // frame timing would corrupt pacing for the new feed's fps target.
                             frame_accumulator = Duration::ZERO;
+                            // Reset the error budget on feed switch — the old feed's
+                            // accumulated errors must not kill the thread after a switch.
+                            errors = 0;
                             info!("Capture reinitialized for feed {}", current_feed);
 
                             // Switch audio to match the new video feed
