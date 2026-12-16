@@ -1,12 +1,13 @@
 /// egui-based visual overlay for feed flash, error state, and telemetry.
 ///
-/// Uses egui Area widgets for rendering on top of the wgpu video surface.
-/// Compatible with egui 0.28 + wgpu 0.20.
+/// All overlay visuals are painted through egui Areas in `Order::Foreground`;
+/// the caller is responsible for tessellating the resulting `FullOutput`
+/// shapes and presenting them on the video surface.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, FontId, Pos2, Stroke, StrokeKind, Vec2};
+use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 
 /// Error state for the overlay.
@@ -67,8 +68,53 @@ impl FeedbackColor {
 /// How long the persistent OSD (feed info bar + status dot) stays visible after last trigger.
 const OSD_TIMEOUT_MS: u64 = 3000;
 
-/// Total duration for the toggle indicator (fade-in + visible + fade-out).
+/// Fade-out duration at the end of the OSD visibility window.
+const OSD_FADE_MS: u64 = 300;
+
+/// Total duration for the toggle indicator (fade-in + hold + fade-out).
 pub const TOGGLE_INDICATOR_DURATION_MS: u64 = 1500;
+
+/// Toggle indicator alpha envelope: fade-in, hold, fade-out (sums to
+/// `TOGGLE_INDICATOR_DURATION_MS`).
+const TOGGLE_FADE_IN_MS: u64 = 30;
+const TOGGLE_HOLD_MS: u64 = 1400;
+const TOGGLE_FADE_OUT_MS: u64 = 70;
+
+/// Shared overlay styling: margins, corner radius, panel fill and text colors.
+const OVERLAY_MARGIN: f32 = 12.0;
+const OVERLAY_CORNER_RADIUS: f32 = 8.0;
+const OVERLAY_PANEL_FILL: Color32 = Color32::from_black_alpha(170);
+const OVERLAY_TEXT: Color32 = Color32::from_gray(235);
+const OVERLAY_TEXT_DIM: Color32 = Color32::from_gray(170);
+
+/// Status dot / KVM status colors.
+const COLOR_OK: Color32 = Color32::from_rgb(80, 220, 100);
+const COLOR_WARN: Color32 = Color32::from_rgb(240, 180, 60);
+const COLOR_ERROR: Color32 = Color32::from_rgb(240, 80, 80);
+
+/// Lays out `text` without wrapping so callers can measure and paint it.
+fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
+    ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, color))
+}
+
+/// Scales a color's alpha channel by `factor` (clamped to 0..=1).
+fn with_alpha(color: Color32, factor: f32) -> Color32 {
+    let alpha = ((color.a() as f32) * factor.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Color for a KVM connection status string.
+fn kvm_status_color(status: &str) -> Color32 {
+    if status == "Connected" {
+        COLOR_OK
+    } else if status == "Disconnected" {
+        COLOR_ERROR
+    } else if status.starts_with("Err") {
+        COLOR_WARN
+    } else {
+        OVERLAY_TEXT
+    }
+}
 
 /// OSD capture information displayed in the top-right info bar.
 #[derive(Debug, Clone, Default)]
@@ -123,9 +169,7 @@ pub struct Overlay {
     osd_visible_until: Option<Instant>,
     /// Current capture info shown in the OSD info bar.
     osd_info: OsdInfo,
-    /// KVM toggle flash — brief colored bar at top of screen on state change.
-    /// Rendered via Phase 3 draw_rect() in window.rs (not egui, which is never
-    /// tessellated through wgpu in this project).
+    /// KVM toggle flash — brief labelled pill at top-centre on state change.
     kvm_toggle_flash: Option<(FeedbackColor, Instant)>,
     /// KVM connection status displayed in the bottom-left of the screen.
 
@@ -237,7 +281,7 @@ impl Overlay {
         self.osd_info.display_string()
     }
 
-    // --- Getters for OSD state (used by window renderer for colored-rect overlays) ---
+    // --- Getters for overlay state (used by window.rs to drive redraws) ---
 
     /// Check if there is an active feed flash overlay.
     pub fn has_feed_flash(&self) -> bool {
@@ -267,182 +311,267 @@ impl Overlay {
         self.instability
     }
 
+    /// Whether any timed overlay element is currently live and needs repainting.
+    pub fn needs_repaint(&self) -> bool {
+        self.is_osd_visible() || self.has_active_feedback() || self.has_kvm_toggle_flash()
+    }
+
     /// Render the overlay using egui.
     ///
-    /// Draws error overlay, feed flash, pulse, and telemetry strip
-    /// using egui Area widgets for proper layering.
+    /// Draws the OSD info panel, KVM toggle indicator, feed flash, pulse, error
+    /// overlay, instability border, KVM status pill, and telemetry strip as
+    /// painter-based egui areas on top of the video surface.
     pub fn render(&self, ctx: &egui::Context) {
         let viewport = ctx.content_rect();
         let size = viewport.size();
-        // NOTE: Toggle indicator is rendered via Phase 3 wgpu pipeline (draw_rect), not here.
-        // Egui Area/Panel widgets are never tessellated through wgpu in this project.
 
-        // Error overlay (centered, semi-transparent with red border)
-        if self.error_state != ErrorState::None {
-            let show_error = match self.error_timestamp {
-                Some(ts) => ts.elapsed() < Duration::from_secs(5),
-                None => false,
-            };
-
-            if show_error {
-                let text = format!("{}", self.error_state);
-                let font_id = FontId::monospace(24.0);
-                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
-                let text_size = galley.rect.size();
-                let text_pos = Pos2::new(
-                    (size.x - text_size.x) / 2.0,
-                    (size.y - text_size.y) / 2.0,
-                );
-
-                // Use an Area for the error overlay — draws on top of video
-                egui::Area::new(egui::Id::new("error-overlay"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::ZERO)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(size);
-                        ui.painter().rect_filled(
-                            ui.max_rect(),
-                            0.0,
-                            Color32::from_rgba_premultiplied(0, 0, 0, 180),
-                        );
-                        // Red border around the window edge (8px thick)
-                        ui.painter().rect_stroke(
-                            ui.max_rect(),
-                            0.0,
-                            Stroke::new(8.0, Color32::from_rgb(255, 0, 0)),
-                            StrokeKind::Middle,
-                        );
-                        // Centered error text
-                        ui.painter().text(
-                            text_pos,
-                            Align2::CENTER_CENTER,
-                            &text,
-                            font_id,
-                            Color32::from_rgb(255, 0, 0),
-                        );
-                    });
-            }
-        }
-
-        // Feed ID flash (centered, brief)
-        if let Some(ref flash) = self.feed_flash {
-            if flash.start.elapsed() < Duration::from_millis(500) {
-                let text = format!("Feed {}", flash.feed);
-                let font_id = FontId::monospace(32.0);
-                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id.clone(), Color32::WHITE));
-                let text_size = galley.rect.size();
-                let text_pos = Pos2::new(
-                    (size.x - text_size.x) / 2.0,
-                    (size.y - text_size.y) / 2.0,
-                );
-
-                egui::Area::new(egui::Id::new("feed-flash"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::ZERO)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(size);
-                        ui.painter().text(
-                            text_pos,
-                            Align2::CENTER_CENTER,
-                            &text,
-                            font_id,
-                            Color32::WHITE,
-                        );
-                    });
-            }
-        }
-
-        // Pulse confirmation (corner indicator)
-        if let Some(ref pulse) = self.pulse {
-            if pulse.start.elapsed() < Duration::from_millis(300) {
-                let corner = Pos2::new(viewport.max.x - 20.0, viewport.min.y + 20.0);
-                egui::Area::new(egui::Id::new("pulse"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(corner)
-                    .show(ctx, |ui| {
-                        ui.painter().circle_filled(corner, 8.0, pulse.color.egui_color());
-                    });
-            }
-        }
-
-        // Telemetry strip (bottom-left)
-        self.telemetry.render(ctx);
-
-        // Instability indicator — yellow border when frame drops exceed threshold
-        if self.instability {
-            egui::Area::new(egui::Id::new("instability-border"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(Pos2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_min_size(size);
-                    // Yellow border around the window edge (4px thick)
-                    ui.painter().rect_stroke(
-                        ui.max_rect(),
-                        0.0,
-                        Stroke::new(4.0, Color32::from_rgb(255, 255, 0)),
-                        StrokeKind::Middle,
-                    );
-                });
-        }
-
-        // Persistent OSD info bar (device name, resolution, format)
-        // Drawn as egui text on top of the wgpu dark background rect.
-        if self.is_osd_visible() {
-            let display_text = self.get_osd_display_string();
-            debug!("OSD render: visible={}, text='{}', device='{}', {}x{}, format={}",
-                self.is_osd_visible(), display_text,
-                self.osd_info.device_name, self.osd_info.width, self.osd_info.height, self.osd_info.format);
-            if !display_text.is_empty() {
-                let bar_w = 280.0;
-                let bar_h = 48.0;
-                let font_id = FontId::monospace(13.0);
-                let text_color = Color32::from_rgb(220, 220, 220);
-
-                egui::Area::new(egui::Id::new("osd-info-bar"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::ZERO)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(size);
-                        let text_rect = egui::Rect::from_min_size(
-                            Pos2::new(viewport.max.x - bar_w - 4.0, 8.0),
-                            Vec2::new(bar_w - 12.0, bar_h - 4.0),
-                        );
-                        ui.painter().text(
-                            text_rect.min + Vec2::new(6.0, 2.0),
-                            Align2::LEFT_TOP,
-                            &display_text,
-                            font_id,
-                            text_color,
-                        );
-                    });
-            }
-        }
-
-        // KVM connection status (bottom-left, above telemetry strip)
-        if let Some(ref status) = self.kvm_connection_status {
-            let font_id = FontId::monospace(14.0);
-            let color = if status == "Connected" {
-                Color32::from_rgb(0, 255, 0)       // green
-            } else if status == "Disconnected" {
-                Color32::from_rgb(255, 0, 0)        // red
-            } else if status.starts_with("Err") {
-                Color32::from_rgb(255, 128, 0)      // yellow/amber
-            } else {
-                Color32::WHITE
-            };
-
-            egui::Area::new(egui::Id::new("kvm-connection-status"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(Pos2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_min_size(size);
-                    let pos = Pos2::new(16.0, size.y - 50.0);
-                    ui.painter().text(pos, Align2::LEFT_BOTTOM, status.clone(), font_id, color);
-                });
-        }
+        egui::Area::new(egui::Id::new("overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::ZERO)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(size);
+                self.render_error_overlay(ui, viewport);
+                self.render_instability_border(ui, viewport);
+                self.render_feed_flash(ui, viewport);
+                self.render_pulse(ui, viewport);
+                self.render_osd_panel(ui, viewport);
+                self.render_toggle_indicator(ui, viewport);
+                self.render_kvm_status_pill(ui, viewport);
+                self.telemetry.render(ui);
+            });
 
         // Note: Edge zone indicators are rendered separately by WindowManager
         // via Overlay::render_active_edges() to avoid borrow conflicts.
+    }
+
+    /// Full-screen dim + red border + centred panel with the error message.
+    fn render_error_overlay(&self, ui: &egui::Ui, viewport: Rect) {
+        let error = self.get_error_state();
+        if error == ErrorState::None {
+            return;
+        }
+
+        // Dim the whole screen.
+        ui.painter().rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
+        // Red border around the window edge.
+        ui.painter().rect_stroke(
+            viewport,
+            0.0,
+            Stroke::new(4.0, COLOR_ERROR),
+            StrokeKind::Inside,
+        );
+
+        // Centred panel with the error text.
+        let text = error.to_string();
+        let galley = layout_text(ui.ctx(), &text, FontId::proportional(22.0), COLOR_ERROR);
+        let pad = 16.0;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        ui.painter().rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        ui.painter().galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+    }
+
+    /// Yellow border on all four edges when frame drops exceed threshold.
+    fn render_instability_border(&self, ui: &egui::Ui, viewport: Rect) {
+        if !self.instability {
+            return;
+        }
+        ui.painter().rect_stroke(
+            viewport,
+            0.0,
+            Stroke::new(4.0, Color32::from_rgb(255, 216, 64)),
+            StrokeKind::Inside,
+        );
+    }
+
+    /// Large centred "Feed {n}" panel for a brief period after a feed switch.
+    fn render_feed_flash(&self, ui: &egui::Ui, viewport: Rect) {
+        let flash = match &self.feed_flash {
+            Some(f) if f.start.elapsed() < Duration::from_millis(500) => f,
+            _ => return,
+        };
+        let text = format!("Feed {}", flash.feed);
+        let galley = layout_text(ui.ctx(), &text, FontId::proportional(40.0), OVERLAY_TEXT);
+        let pad = 20.0;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        ui.painter().rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        ui.painter().galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+    }
+
+    /// Pulse confirmation dot in the top-right corner.
+    fn render_pulse(&self, ui: &egui::Ui, viewport: Rect) {
+        let pulse = match &self.pulse {
+            Some(p) if p.start.elapsed() < Duration::from_millis(300) => p,
+            _ => return,
+        };
+        let corner = viewport.max - Vec2::splat(20.0);
+        ui.painter().circle_filled(corner, 8.0, pulse.color.egui_color());
+    }
+
+    /// Top-right OSD panel: status dot, device name, resolution/format line,
+    /// and KVM connection status. Fades out over the last `OSD_FADE_MS` of the
+    /// visibility window.
+    fn render_osd_panel(&self, ui: &egui::Ui, viewport: Rect) {
+        if !self.is_osd_visible() {
+            return;
+        }
+
+        // Fade alpha over the last OSD_FADE_MS of the visible window.
+        let fade = match self.osd_visible_until {
+            Some(until) => {
+                let remaining = Duration::from_millis(OSD_TIMEOUT_MS).saturating_sub(until.elapsed());
+                (remaining.as_secs_f32() / (OSD_FADE_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+            }
+            None => 1.0,
+        };
+
+        let name = self.osd_info.device_name.as_str();
+        let has_resolution = self.osd_info.width > 0 && self.osd_info.height > 0;
+        let resolution_line = if has_resolution {
+            Some(format!(
+                "{}×{} · {}",
+                self.osd_info.width, self.osd_info.height, self.osd_info.format
+            ))
+        } else {
+            None
+        };
+        let kvm_line = self.kvm_connection_status.as_deref();
+
+        if name.is_empty() && resolution_line.is_none() && kvm_line.is_none() {
+            return;
+        }
+
+        let name_font = FontId::proportional(15.0);
+        let small_font = FontId::proportional(13.0);
+        let text_color = with_alpha(OVERLAY_TEXT, fade);
+        let dim_color = with_alpha(OVERLAY_TEXT_DIM, fade);
+
+        let name_galley = layout_text(ui.ctx(), name, name_font, text_color);
+        let resolution_galley = resolution_line
+            .as_deref()
+            .map(|s| layout_text(ui.ctx(), s, small_font.clone(), dim_color));
+        let kvm_galley = kvm_line
+            .map(|s| layout_text(ui.ctx(), s, small_font, with_alpha(kvm_status_color(s), fade)));
+
+        let pad = 10.0;
+        let dot_radius = 5.0;
+        let dot_gap = 8.0;
+        let line_gap = 4.0;
+
+        let text_width = name_galley
+            .size()
+            .x
+            .max(resolution_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0))
+            .max(kvm_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0));
+        let width = 2.0 * pad + 2.0 * dot_radius + dot_gap + text_width;
+        let height = 2.0 * pad
+            + name_galley.size().y.max(2.0 * dot_radius)
+            + resolution_galley.as_ref().map(|g| g.size().y + line_gap).unwrap_or(0.0)
+            + kvm_galley.as_ref().map(|g| g.size().y + line_gap).unwrap_or(0.0);
+
+        let panel = Rect::from_min_size(
+            Pos2::new(
+                viewport.max.x - OVERLAY_MARGIN - width,
+                viewport.min.y + OVERLAY_MARGIN,
+            ),
+            Vec2::new(width, height),
+        );
+        ui.painter().rect(
+            panel,
+            OVERLAY_CORNER_RADIUS,
+            with_alpha(OVERLAY_PANEL_FILL, fade),
+            Stroke::NONE,
+            StrokeKind::Middle,
+        );
+
+        // Status dot: green when a capture resolution is known, red otherwise.
+        let dot_color = if has_resolution { COLOR_OK } else { COLOR_ERROR };
+        let dot_center = Pos2::new(
+            panel.left() + pad + dot_radius,
+            panel.top() + pad + name_galley.size().y / 2.0,
+        );
+        ui.painter().circle_filled(dot_center, dot_radius, with_alpha(dot_color, fade));
+
+        // Text lines, left-aligned after the dot.
+        let text_x = panel.left() + pad + 2.0 * dot_radius + dot_gap;
+        let mut y = panel.top() + pad;
+        let name_height = name_galley.size().y;
+        ui.painter().galley(Pos2::new(text_x, y), name_galley, text_color);
+        y += name_height + line_gap;
+        if let Some(galley) = resolution_galley {
+            let line_height = galley.size().y;
+            ui.painter().galley(Pos2::new(text_x, y), galley, dim_color);
+            y += line_height + line_gap;
+        }
+        if let Some((status, galley)) = kvm_line.zip(kvm_galley) {
+            ui.painter().galley(Pos2::new(text_x, y), galley, with_alpha(kvm_status_color(status), fade));
+        }
+    }
+
+    /// Top-centre pill announcing KVM state changes: "KVM ACTIVE" (green tint)
+    /// or "KVM PASSIVE" (amber tint), with a fade-in/hold/fade-out alpha envelope.
+    fn render_toggle_indicator(&self, ui: &egui::Ui, viewport: Rect) {
+        let (color, start) = match self.kvm_toggle_flash {
+            Some(v) => v,
+            None => return,
+        };
+        let elapsed = start.elapsed();
+        let total = Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS);
+        if elapsed >= total {
+            return;
+        }
+
+        let (label, tint) = match color {
+            FeedbackColor::Green => ("KVM ACTIVE", Color32::from_rgb(30, 140, 60)),
+            _ => ("KVM PASSIVE", Color32::from_rgb(180, 120, 20)),
+        };
+
+        // Alpha envelope: fade in, hold, fade out.
+        let alpha = if elapsed < Duration::from_millis(TOGGLE_FADE_IN_MS) {
+            elapsed.as_secs_f32() / (TOGGLE_FADE_IN_MS as f32 / 1000.0)
+        } else if elapsed < total - Duration::from_millis(TOGGLE_FADE_OUT_MS) {
+            1.0
+        } else {
+            (total - elapsed).as_secs_f32() / (TOGGLE_FADE_OUT_MS as f32 / 1000.0)
+        };
+        let alpha = alpha.clamp(0.0, 1.0);
+        let _ = TOGGLE_HOLD_MS; // hold is the implicit region between the two fades
+
+        let galley = layout_text(ui.ctx(), label, FontId::proportional(18.0), with_alpha(Color32::WHITE, alpha));
+        let pad = Vec2::new(16.0, 8.0);
+        let size = galley.size() + pad * 2.0;
+        let center = Pos2::new(viewport.center().x, viewport.min.y + OVERLAY_MARGIN + size.y / 2.0);
+        let pill = Rect::from_center_size(center, size);
+        ui.painter().rect(pill, size.y / 2.0, with_alpha(tint, alpha), Stroke::NONE, StrokeKind::Middle);
+        ui.painter().galley(center - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+
+    /// Small bottom-left pill with the KVM connection status, shown only when
+    /// the OSD panel is hidden and the status is not "Connected", so problems
+    /// stay visible.
+    fn render_kvm_status_pill(&self, ui: &egui::Ui, viewport: Rect) {
+        if self.is_osd_visible() {
+            return;
+        }
+        let status = match &self.kvm_connection_status {
+            Some(s) if s != "Connected" => s.as_str(),
+            _ => return,
+        };
+        let color = kvm_status_color(status);
+        let galley = layout_text(ui.ctx(), status, FontId::proportional(13.0), color);
+        let pad = Vec2::new(10.0, 5.0);
+        let size = galley.size() + pad * 2.0;
+        // Sit above the telemetry strip when it is visible.
+        let telemetry_offset = if self.has_telemetry() { 30.0 } else { 0.0 };
+        let bottom = viewport.max.y - OVERLAY_MARGIN - telemetry_offset;
+        let pill = Rect::from_min_size(
+            Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y),
+            size,
+        );
+        ui.painter().rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        ui.painter().galley(pill.min + pad, galley, color);
     }
 
     /// Render edge zone indicators given active edges and window size.
@@ -497,10 +626,12 @@ impl Overlay {
             });
     }
 
-    /// Show the toggle indicator — brief colored bar at top-center on KVM state change.
-    /// The actual text label is not rendered (egui Area widgets are never tessellated
-    /// through wgpu in this project); the color flash communicates Active (green) vs
-    /// Passive (amber/yellow) state to the user.
+    /// Show the toggle indicator — a brief labelled pill at top-centre on KVM
+    /// state change.
+    ///
+    /// Renders "KVM ACTIVE" (green tint) or "KVM PASSIVE" (amber tint) with an
+    /// alpha envelope over `TOGGLE_INDICATOR_DURATION_MS`: fade in over
+    /// `TOGGLE_FADE_IN_MS`, hold, then fade out over `TOGGLE_FADE_OUT_MS`.
     pub fn show_toggle_indicator(&mut self, active: bool) {
         let color = if active { FeedbackColor::Green } else { FeedbackColor::Yellow };
         self.kvm_toggle_flash = Some((color, Instant::now()));
@@ -548,8 +679,6 @@ struct Pulse {
     start: Instant,
 }
 
-
-
 /// Telemetry strip displayed at the bottom of the screen.
 struct TelemetryStrip {
     /// Last recorded telemetry values.
@@ -586,42 +715,143 @@ impl TelemetryStrip {
     }
 
     /// Render the telemetry strip using egui.
-    fn render(&self, ctx: &egui::Context) {
+    fn render(&self, ui: &egui::Ui) {
         if self.entries.is_empty() {
             return;
         }
 
-        let viewport = ctx.content_rect();
-        let _strip_height = 24.0;
+        let viewport = ui.ctx().content_rect();
+        let text = self
+            .entries
+            .iter()
+            .map(|(label, value)| format!("{}: {}", label, value))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let galley = layout_text(ui.ctx(), &text, FontId::proportional(12.0), OVERLAY_TEXT_DIM);
+        let pad = Vec2::new(10.0, 5.0);
+        let size = galley.size() + pad * 2.0;
+        let strip = Rect::from_min_size(
+            Pos2::new(
+                viewport.min.x + OVERLAY_MARGIN,
+                viewport.max.y - OVERLAY_MARGIN - size.y,
+            ),
+            size,
+        );
 
-        egui::Area::new(egui::Id::new("telemetry-strip"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::ZERO)
-            .show(ctx, |ui| {
-                let strip_size = Vec2::new(viewport.width(), 24.0);
-                ui.set_min_size(strip_size);
-                // Semi-transparent background
-                ui.painter().rect_filled(
-                    ui.max_rect(),
-                    0.0,
-                    Color32::from_rgba_premultiplied(0, 0, 0, 128),
-                );
+        ui.painter().rect(strip, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        ui.painter().galley(strip.min + pad, galley, OVERLAY_TEXT_DIM);
+    }
+}
 
-                // Telemetry text
-                let font_id = FontId::monospace(12.0);
-                let text = self.entries
-                    .iter()
-                    .map(|(label, value)| format!("{}: {}", label, value))
-                    .collect::<Vec<_>>()
-                    .join("  ");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::epaint::Shape;
 
-                ui.painter().text(
-                    Pos2::new(8.0, 4.0),
-                    Align2::LEFT_TOP,
-                    &text,
-                    font_id,
-                    Color32::from_rgb(180, 180, 180),
-                );
-            });
+    /// Runs `overlay.render` headlessly on a 1280x720 screen and collects every
+    /// text shape with its screen position and size.
+    ///
+    /// egui gives every [`egui::Area`] an invisible sizing pass on its first
+    /// frame (all shapes come back as `Shape::Noop`), so we run one priming
+    /// pass first and collect shapes from the second, fully faded-in pass.
+    fn rendered_texts(overlay: &Overlay) -> Vec<(String, Pos2, Vec2)> {
+        let ctx = egui::Context::default();
+        let raw_input = |time: f64| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw_input(0.0), |ctx| overlay.render(ctx.ctx()));
+        let output = ctx.run_ui(raw_input(1.0), |ctx| overlay.render(ctx.ctx()));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// Walks the shape tree collecting text galleys.
+    fn collect_shape(shape: &Shape, out: &mut Vec<(String, Pos2, Vec2)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos, t.galley.size())),
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_shape(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn joined(texts: &[(String, Pos2, Vec2)]) -> String {
+        texts
+            .iter()
+            .map(|(t, _, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn toggle_indicator_active_shows_label() {
+        let mut overlay = Overlay::default();
+        overlay.show_toggle_indicator(true);
+        let texts = rendered_texts(&overlay);
+        assert!(joined(&texts).contains("KVM ACTIVE"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn toggle_indicator_passive_shows_label() {
+        let mut overlay = Overlay::default();
+        overlay.show_toggle_indicator(false);
+        let texts = rendered_texts(&overlay);
+        assert!(joined(&texts).contains("KVM PASSIVE"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn osd_panel_shows_device_and_resolution() {
+        let mut overlay = Overlay::default();
+        overlay.update_osd_info("Cam", 1920, 1080, true);
+        overlay.show_osd();
+        let texts = rendered_texts(&overlay);
+        let all = joined(&texts);
+        assert!(all.contains("Cam"), "shapes: {texts:?}");
+        assert!(all.contains("1920×1080"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn feed_flash_shows_label() {
+        let mut overlay = Overlay::default();
+        overlay.flash_feed_id(1);
+        let texts = rendered_texts(&overlay);
+        assert!(joined(&texts).contains("Feed"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn error_overlay_shows_error_text() {
+        let mut overlay = Overlay::default();
+        overlay.set_error_state(ErrorState::Disconnected);
+        let texts = rendered_texts(&overlay);
+        assert!(
+            joined(&texts).contains(&ErrorState::Disconnected.to_string()),
+            "shapes: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn osd_text_stays_within_screen() {
+        let mut overlay = Overlay::default();
+        overlay.update_osd_info("A very long capture device name", 3840, 2160, false);
+        overlay.set_kvm_connection_status("Err(serial): timeout".to_string());
+        overlay.show_osd();
+        let texts = rendered_texts(&overlay);
+        assert!(!texts.is_empty(), "no text shapes emitted");
+        for (text, pos, size) in &texts {
+            assert!(
+                pos.x >= 0.0 && pos.x + size.x <= 1280.0,
+                "text {:?} at {:?} escapes the 1280px screen",
+                text,
+                pos
+            );
+        }
     }
 }
