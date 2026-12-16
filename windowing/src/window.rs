@@ -2573,6 +2573,15 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 if let Some(renderer) = &mut self.wm.renderer {
                     renderer.resize(size.width, size.height);
                 }
+                // A resize invalidates what was on screen: mark dirty and ask
+                // for a repaint so a resized-while-idle window does not show a
+                // stale or stretched frame.
+                if size.width > 0 && size.height > 0 {
+                    self.frame_dirty = true;
+                    if let Some(window) = &self.wm.window {
+                        window.request_redraw();
+                    }
+                }
             }
             WindowEvent::Destroyed => {
                 // Bug 3: Best-effort ReleaseAll on exit to prevent stuck keys on target.
