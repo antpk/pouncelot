@@ -786,12 +786,15 @@ fn main() {
         };
 
         for device in &config.devices {
-            let is_audio_enabled = device.is_audio_enabled();
+            let is_audio_enabled = config.audio_enabled_for(device);
 
             if !is_audio_enabled {
                 debug!(
-                    "Audio disabled for device '{}' (config: audio_enabled=false)",
-                    device.name
+                    "Audio disabled for device '{}' (audio.enabled={}, audio_enabled={:?}, per_device={:?})",
+                    device.name,
+                    config.audio.enabled,
+                    device.audio_enabled,
+                    config.audio.per_device.get(&device.name).map(|s| s.audio_enabled),
                 );
                 continue;
             }
@@ -843,10 +846,11 @@ fn main() {
         let mut pipeline = core_pipeline::audio::AudioPipeline::new(audio_config);
 
         // Register capture streams for all enabled devices (they start lazily).
-        // Use the same per-device gate as the config loop above, so a device's
-        // own `audio_enabled: false` skips registration here too.
+        // Use the same precedence gate as the config loop above (global switch,
+        // device-level setting, then the per-device map), so a device skipped
+        // there is skipped here too.
         for device in &config.devices {
-            if !device.is_audio_enabled() {
+            if !config.audio_enabled_for(device) {
                 continue;
             }
 
