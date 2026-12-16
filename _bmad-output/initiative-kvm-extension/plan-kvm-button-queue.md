@@ -3,7 +3,7 @@ title: 'KVM: FIFO queue for undelivered mouse button reports'
 type: bugfix
 ticket: ''
 created: '2026-12-16'
-status: in-progress
+status: complete
 baseline_revision: '3a8c22567a2fa3666d3517bdbd4ddd238ca2dbaf'
 route: oneshot
 route_source: pinned
@@ -30,10 +30,26 @@ Oneshot route: this section starts with the why, then records implementation dec
 
 ## Plan Change Log
 
+- 2026-12-16: Implemented on `fix/kvm-button-queue` exactly per the frozen approach (commits 59667a4 → eab37c8 → 8c005bc → 5da1362). Added scope beyond the original bug, each its own commit + test:
+  - Scope A (eab37c8): `forward_mouse_button` no longer sends the button directly when the forced pre-click flush stopped early on Full with leftover bucket motion — the leftover is snapshotted into `pre_click_motion` and the mask enqueued, so retry delivers motion-then-press in order.
+  - Scope B (8c005bc): `flush_kvm_mouse`, `send_kvm_wheel` and `forward_mouse_button` are gated on `pending_release_all` (after a feed switch onto a shared channel the ReleaseAll is pending until `about_to_wait`); motion accumulates in the bucket, wheel in `pending_wheel`, button changes enqueue — all delivered after the ReleaseAll, in order.
+  - Scope C (5da1362): retry's Disconnected writeback clears the button queue, `pre_click_motion` and `pending_wheel` (also covers mid-tick disconnects noticed by the snapshot flush); `send_kvm_wheel` drops the wheel when `kvm_target_unavailable` instead of accumulating it.
+
 ## Review Triage Log
 
 ## Verification
 
 **Commands:**
-- `make native-check` -- expected: SUCCESS (no errors)
-- `DISPLAY=:99 make native-test` -- expected: ALL windowing tests pass, 0 failed
+- `make native-check` -- expected: SUCCESS (no errors) ✅
+- `DISPLAY=:99 make native-test` -- expected: ALL windowing tests pass, 0 failed ✅ (496 passed, 0 failed, 5 ignored across all crates; windowing 85 passed, 0 failed)
+
+**Tests added (7):**
+- `test_pending_button_queue_preserves_press_then_release_order` — press+release over a full channel arrive as two ordered reports.
+- `test_pending_button_queue_preserves_button_order_with_motion` — queued button order preserved; documented guarantee: pre-click snapshot precedes all queued reports, post-queue drag motion cannot interleave (flushed after the queue with the final delivered mask).
+- `test_pending_button_queue_overflow_keeps_first_press` — ring full overwrites the NEWEST slot; the oldest press survives; consecutive duplicates skipped.
+- `test_reset_kvm_mouse_state_clears_pending_button_queue` — reset clears the queue; no SendMouse leaks on a later retry tick.
+- `test_forward_mouse_button_snapshots_leftover_when_force_flush_stops_early` — Scope A: leftover motion snapshotted, button queued, retry delivers snapshot-then-press.
+- `test_pending_release_all_holds_motion_wheel_and_buttons` — Scope B: nothing goes out while ReleaseAll is pending; after delivery the order is ReleaseAll → button → wheel → held motion.
+- `test_disconnect_clears_all_pending_mouse_state` — Scope C: disconnect clears queue + snapshot + wheel; wheel does not accumulate for a gone target.
+
+**Tests updated (legitimate expectation changes):** `test_retry_pending_mouse_button_skipped_while_motion_pending`, `test_pre_click_motion_delivered_before_button_then_post_click_motion` (now 5 reports: the two press masks are separate instead of collapsing), `test_retry_pending_mouse_button_skipped_while_release_all_pending`, `test_wheel_during_pending_button_delivered_after_button`, `test_reset_kvm_mouse_state_clears_everything`, `test_flush_kvm_mouse_holds_motion_while_button_pending`, `test_forward_mouse_button_flushes_motion_before_press`, `test_switch_feed_*` — all migrated from the `pending_mouse_buttons` flag to the queue API.
