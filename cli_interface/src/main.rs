@@ -496,8 +496,11 @@ fn spawn_capture_thread(
                             }
                         }
                         Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
-                            // Channel disconnected — renderer has shut down
-                            error!("Frame channel closed");
+                            // Channel disconnected — the renderer's event loop has
+                            // exited, which only happens when the app is ending
+                            // (on a normal Ctrl-C this fires before the shutdown
+                            // flag is set). Expected, so not an error.
+                            info!("Frame channel closed — renderer exited, stopping capture");
                             break;
                         }
                     }
