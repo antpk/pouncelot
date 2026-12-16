@@ -1,7 +1,14 @@
 # Arch Linux base: SteamOS (the target machine) is Arch-based, and Arch ships
 # the same FFmpeg 9.x (libavcodec.so.63) that ffmpeg-next 9.1 binds against.
 # The previous Debian trixie image only had FFmpeg 7.1.
-FROM archlinux:base-devel
+# Pinned: the AppImage does not bundle glibc, so the build must never link a
+# newer glibc than the SteamOS target ships. Both the base image (digest) and
+# the package set (Arch Linux Archive snapshot) are frozen; bump them together,
+# deliberately, after checking the target's glibc (`ldd --version`).
+# Snapshot 2026-12-16: glibc 2.44, FFmpeg 9.1 (libavcodec.so.63).
+FROM docker.io/library/archlinux:base-devel@sha256:3dde0fca7dc76d464db92f9efeeb5a2d0559719c94b7dbb646b52f73fc1bff5e
+ARG ARCH_SNAPSHOT=2026/12/16
+RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
 
 # System dependencies for building Rust crates and video processing.
 # Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs.
