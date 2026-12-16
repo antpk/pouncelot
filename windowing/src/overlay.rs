@@ -152,6 +152,9 @@ impl OsdInfo {
 /// Manages feed flash, error overlay, pulse, telemetry, instability indicator,
 /// and a persistent OSD that fades out after inactivity.
 pub struct Overlay {
+    /// Bumped whenever persistent (non-timed) overlay state changes, so the
+    /// window can redraw once even when no video frames are arriving.
+    state_generation: u64,
     /// Error state (disconnected, reconnecting).
     error_state: ErrorState,
     /// Error state timestamp (for timeout).
@@ -179,6 +182,7 @@ pub struct Overlay {
 impl Default for Overlay {
     fn default() -> Self {
         Self {
+            state_generation: 0,
             error_state: ErrorState::None,
             error_timestamp: None,
             feed_flash: None,
@@ -197,6 +201,7 @@ impl Overlay {
     /// Set the error state.
     pub fn set_error_state(&mut self, state: ErrorState) {
         if self.error_state != state {
+            self.state_generation += 1;
             self.error_state = state;
             self.error_timestamp = if state != ErrorState::None {
                 Some(Instant::now())
@@ -233,13 +238,24 @@ impl Overlay {
     pub fn set_instability(&mut self, active: bool) {
         if self.instability != active {
             debug!("Overlay instability: {}", active);
+            self.state_generation += 1;
             self.instability = active;
         }
     }
 
     /// Set the KVM connection status text shown in the bottom-left overlay.
     pub fn set_kvm_connection_status(&mut self, status: String) {
-        self.kvm_connection_status = Some(status);
+        if self.kvm_connection_status.as_deref() != Some(status.as_str()) {
+            self.state_generation += 1;
+            self.kvm_connection_status = Some(status);
+        }
+    }
+
+    /// Counter bumped on every persistent overlay state change (error state,
+    /// instability, KVM connection status). Compare with the last rendered
+    /// value to decide whether a redraw is needed without video frames.
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation
     }
 
     /// Show the persistent OSD (feed info bar + status dot) for a brief period.
