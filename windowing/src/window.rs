@@ -151,6 +151,12 @@ pub struct WindowManager {
     /// a dropped release would leave a button stuck on the target. Retried
     /// in about_to_wait with the current button mask.
     pending_mouse_buttons: bool,
+    /// ReleaseAll commands that could not be flushed to an OLD target during
+    /// a feed switch (its channel was Full). Each entry is that old target's
+    /// sender; retried every tick until delivered or the channel disconnects,
+    /// so a held key is never left stuck on the old target. Independent of the
+    /// current target's pending flags and of kvm_target_unavailable.
+    pending_old_target_releases: Vec<ChannelSender<input_forwarder::CH9329Message>>,
     /// Set to true when the KVM target is disconnected; stops retrying pending commands.
     kvm_target_unavailable: bool,
     /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
@@ -214,6 +220,7 @@ impl WindowManager {
             pending_key_release: false,
             pending_toggle_forward: None,
             pending_mouse_buttons: false,
+            pending_old_target_releases: Vec::new(),
             kvm_target_unavailable: false,
             kvm_state: KvmState::Passive,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
@@ -597,6 +604,29 @@ impl WindowManager {
         }
     }
 
+    /// Send a KVM scroll-wheel report. Flushes coalesced motion first (same
+    /// order as forward_mouse_button) so the target sees the motion that
+    /// preceded the scroll, and carries the delivered button mask (what the
+    /// target actually holds), not the newer local mask which may be ahead on
+    /// a pending button retry.
+    fn send_kvm_wheel(&mut self, wheel_val: i8) {
+        if wheel_val == 0 || !self.kvm_active_state() {
+            return;
+        }
+        self.force_flush_kvm_mouse();
+        if let Some(ref tx) = self.get_kvm_sender() {
+            let _ = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::SendMouse {
+                    buttons: self.kvm_delivered_buttons,
+                    dx: 0,
+                    dy: 0,
+                    wheel: wheel_val,
+                },
+            });
+        }
+    }
+
     /// Forward a mouse button press/release to the target, in the correct
     /// order: (a) force-flush ALL pending motion with the OLD (delivered)
     /// button mask, (b) update the tracked mask, (c) send the zero-motion
@@ -636,6 +666,207 @@ impl WindowManager {
                 }
             }
         }
+    }
+
+    /// Retry ReleaseAll commands that could not be flushed to an OLD target
+    /// during a feed switch (its channel was Full). Each pending sender gets
+    /// one non-blocking try_send per tick; delivered or disconnected senders
+    /// are removed. Independent of the current target, so it runs before the
+    /// kvm_target_unavailable gate in retry_pending_kvm_must_deliver.
+    fn retry_old_target_releases(&mut self) {
+        if self.pending_old_target_releases.is_empty() {
+            return;
+        }
+        // Take the list so senders can be sent while the field is rebuilt;
+        // avoids a borrow conflict. The empty case never allocates (early return).
+        let senders = std::mem::take(&mut self.pending_old_target_releases);
+        let mut still_pending: Vec<ChannelSender<input_forwarder::CH9329Message>> =
+            Vec::with_capacity(senders.len());
+        for tx in senders {
+            match tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseAll,
+            }) {
+                Ok(()) => {
+                    debug!("KVM: old-target ReleaseAll retry succeeded");
+                }
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    // Still full — keep it pending and retry next tick.
+                    still_pending.push(tx);
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("KVM: old-target channel DISCONNECTED — pending release dropped");
+                }
+            }
+        }
+        self.pending_old_target_releases = still_pending;
+    }
+
+    /// Retry pending must-deliver KVM commands and leftover coalesced mouse
+    /// motion. These are critical and must not be dropped; retry until
+    /// successful or disconnected. Called from `about_to_wait` each tick.
+    ///
+    /// Ordering matters: a pending mouse button report must not overtake
+    /// coalesced motion that precedes the click (the target would see a drag
+    /// with the button already held), nor jump ahead of a still-pending
+    /// ReleaseAll. So the button retry is skipped this tick while motion or a
+    /// ReleaseAll remains undelivered.
+    fn retry_pending_kvm_must_deliver(&mut self) {
+        // Old-target releases from feed switches are independent of the
+        // current target, so retry them before the availability gate.
+        self.retry_old_target_releases();
+
+        if self.kvm_target_unavailable {
+            return;
+        }
+        // Copy pending flags to avoid borrow conflicts
+        let mut pending_toggle = self.pending_toggle_forward;
+        let mut should_retry_release_all = self.pending_release_all;
+        let mut should_retry_key_release = self.pending_key_release;
+        let mut should_retry_mouse_buttons = self.pending_mouse_buttons;
+        let buttons_for_retry = self.kvm_mouse_buttons;
+        let mut got_disconnected = false;
+        let mut button_delivered = false;
+        // Clone the sender out so the borrow of self ends: the mouse-motion
+        // flush must run BETWEEN the must-deliver releases and the pending
+        // button retry, and flush_kvm_mouse needs &mut self.
+        let sender = self.get_kvm_sender().cloned();
+
+        // Retry the pending ToggleForward FIRST: the forwarding state
+        // gates every other command, so it must not wait behind them.
+        if let Some(value) = pending_toggle {
+            if let Some(ref tx) = sender {
+                match tx.try_send(input_forwarder::CH9329Message {
+                    id: 0,
+                    command: input_forwarder::Command::ToggleForward(value),
+                }) {
+                    Ok(()) => {
+                        debug!("KVM: retry ToggleForward({}) succeeded", value);
+                        pending_toggle = None;
+                    }
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        // Still full, will retry next cycle
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        warn!("KVM: channel DISCONNECTED — target unavailable, giving up on ToggleForward retry");
+                        got_disconnected = true;
+                        pending_toggle = None;
+                    }
+                }
+            }
+        }
+
+        if should_retry_release_all || should_retry_key_release || should_retry_mouse_buttons {
+            if let Some(ref tx) = sender {
+                // Retry pending ReleaseAll (highest priority)
+                if should_retry_release_all {
+                    match tx.try_send(input_forwarder::CH9329Message {
+                        id: 0,
+                        command: input_forwarder::Command::ReleaseAll,
+                    }) {
+                        Ok(()) => {
+                            debug!("KVM: retry ReleaseAll succeeded");
+                            should_retry_release_all = false;
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            // Still full, will retry next cycle
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
+                            got_disconnected = true;
+                            should_retry_release_all = false;
+                            should_retry_key_release = false;
+                            should_retry_mouse_buttons = false;
+                        }
+                    }
+                }
+
+                // Retry pending key release
+                if should_retry_key_release && !should_retry_release_all {
+                    match tx.try_send(input_forwarder::CH9329Message {
+                        id: 0,
+                        command: input_forwarder::Command::ReleaseKeys,
+                    }) {
+                        Ok(()) => {
+                            debug!("KVM: retry ReleaseKeys succeeded");
+                            should_retry_key_release = false;
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            // Still full, will retry next cycle
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
+                            got_disconnected = true;
+                            should_retry_release_all = false;
+                            should_retry_key_release = false;
+                            should_retry_mouse_buttons = false;
+                        }
+                    }
+                }
+
+                // Force-flush leftover coalesced mouse motion BEFORE the
+                // button retry: the motion carries the LAST-DELIVERED button
+                // mask (flush_kvm_mouse reads kvm_delivered_buttons), so the
+                // target sees the pre-click drag with the state it already
+                // holds, and only then does the button report update the
+                // state. Unlike the gated flush, this steps the ±127 clamp
+                // until the channel refuses, so under backpressure the motion
+                // is pushed as far as it will go before any button report.
+                self.force_flush_kvm_mouse();
+                let motion_still_pending =
+                    self.kvm_pending_mouse_dx != 0 || self.kvm_pending_mouse_dy != 0;
+
+                // Retry the pending mouse button report with the CURRENT
+                // button mask: a dropped release would otherwise leave a
+                // button stuck on the target. But only once NO coalesced
+                // motion is pending and NO ReleaseAll is still pending — a
+                // button report that overtakes earlier motion reads as a drag
+                // with the button already held, and one that overtakes a
+                // pending ReleaseAll would re-press a button just released.
+                if should_retry_mouse_buttons && !should_retry_release_all && !motion_still_pending {
+                    match tx.try_send(input_forwarder::CH9329Message {
+                        id: 0,
+                        command: input_forwarder::Command::SendMouse {
+                            buttons: buttons_for_retry,
+                            dx: 0, dy: 0, wheel: 0,
+                        },
+                    }) {
+                        Ok(()) => {
+                            debug!("KVM: retry mouse button report succeeded");
+                            should_retry_mouse_buttons = false;
+                            button_delivered = true;
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            // Still full, will retry next cycle
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
+                            got_disconnected = true;
+                            should_retry_mouse_buttons = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Update flags after borrow is released
+        if got_disconnected {
+            self.kvm_target_unavailable = true;
+        }
+        self.pending_toggle_forward = pending_toggle;
+        self.pending_release_all = should_retry_release_all;
+        self.pending_key_release = should_retry_key_release;
+        self.pending_mouse_buttons = should_retry_mouse_buttons;
+        if button_delivered {
+            // The retry delivered this mask — the target now holds it.
+            self.kvm_delivered_buttons = buttons_for_retry;
+        }
+
+        // Flush leftover coalesced mouse motion: a remainder from an
+        // earlier clamp, or motion deferred while the channel was full.
+        // Mouse is best-effort, so this runs after the must-deliver
+        // retries above have had their chance at the channel.
+        self.flush_kvm_mouse(false);
     }
 
     /// Best-effort flush of pending ReleaseAll/ReleaseKeys — called before a
@@ -796,7 +1027,10 @@ impl WindowManager {
                 || self.pending_key_release
                 || self.pending_mouse_buttons;
             if kvm_busy {
-                if let Some(ref tx) = self.get_kvm_sender() {
+                // Clone the sender out so the old-target release can be kept
+                // pending without a borrow conflict on self.
+                let old_sender = self.get_kvm_sender().cloned();
+                if let Some(ref tx) = old_sender {
                     match tx.try_send(input_forwarder::CH9329Message {
                         id: 0,
                         command: input_forwarder::Command::ReleaseAll,
@@ -805,7 +1039,12 @@ impl WindowManager {
                             debug!("KVM: feed switch — ReleaseAll flushed to old target");
                         }
                         Err(crossbeam_channel::TrySendError::Full(_)) => {
-                            warn!("KVM: feed switch — channel FULL, old-target release DROPPED (never deliver stale releases to the new target)");
+                            // Do NOT drop it: a held key would stay stuck on
+                            // the old target. Keep the release for the OLD
+                            // target's sender and retry it every tick until
+                            // it is delivered or that channel disconnects.
+                            warn!("KVM: feed switch — channel FULL, old-target ReleaseAll kept pending for retry");
+                            self.pending_old_target_releases.push(tx.clone());
                         }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                             warn!("KVM: feed switch — channel DISCONNECTED, old-target release dropped");
@@ -1008,11 +1247,13 @@ impl WindowManager {
         frame_receiver: Receiver<IncomingFrame>,
         device_state_receiver: std::sync::mpsc::Receiver<DeviceStateRequest>,
         redraw_proxy_holder: std::sync::Arc<std::sync::Mutex<Option<winit::event_loop::EventLoopProxy<WindowCommand>>>>,
-    ) {
+    ) -> Result<(), winit::error::EventLoopError> {
         info!("Starting winit event loop (WaitUntil mode - timeout-based idle)");
         self.frame_receiver = Some(frame_receiver);
         self.device_state_receiver = Some(device_state_receiver);
-        let event_loop = EventLoop::with_user_event().build().expect("Failed to create event loop");
+        // Propagate rather than .expect: without a usable display, build()
+        // fails and panicking here gives the user no actionable message.
+        let event_loop = EventLoop::with_user_event().build()?;
         // Use WaitUntil with a ~16ms timeout (one frame interval at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
         // to check for pending frames. Combined with request_redraw() from
@@ -1026,8 +1267,9 @@ impl WindowManager {
         *super::SIGNAL_PROXY.lock().unwrap() = Some(proxy.clone());
 
         let mut handler = WindowAppHandler::new(self);
-        event_loop.run_app(&mut handler).expect("Event loop failed");
+        event_loop.run_app(&mut handler)?;
         info!("Event loop exited");
+        Ok(())
     }
 }
 
@@ -2378,17 +2620,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                             (pos.y as i32 * 4).max(-127_i32).min(127) as i8
                         }
                     };
-                    if wheel_val != 0 {
-                        if let Some(ref tx) = self.wm.get_kvm_sender() {
-                            let _ = tx.try_send(input_forwarder::CH9329Message {
-                                id: 0,
-                                command: input_forwarder::Command::SendMouse {
-                                    buttons: self.wm.kvm_mouse_buttons,
-                                    dx: 0, dy: 0, wheel: wheel_val,
-                                },
-                            });
-                        }
-                    }
+                    self.wm.send_kvm_wheel(wheel_val);
                     // KVM consumes the scroll — don't pass to egui
                     return;
                 }
@@ -2472,151 +2704,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             self.wm.device_request_scratch.clear();
         }
 
-        // Retry pending must-deliver KVM commands (key releases, ReleaseAll)
-        // These are critical and must not be dropped; retry until successful or disconnected.
-        if !self.wm.kvm_target_unavailable {
-            // Copy pending flags to avoid borrow conflicts
-            let mut pending_toggle = self.wm.pending_toggle_forward;
-            let mut should_retry_release_all = self.wm.pending_release_all;
-            let mut should_retry_key_release = self.wm.pending_key_release;
-            let mut should_retry_mouse_buttons = self.wm.pending_mouse_buttons;
-            let buttons_for_retry = self.wm.kvm_mouse_buttons;
-            let mut got_disconnected = false;
-            let mut button_delivered = false;
-            // Clone the sender out so the borrow of self.wm ends: the
-            // mouse-motion flush must run BETWEEN the must-deliver releases
-            // and the pending button retry, and flush_kvm_mouse needs
-            // &mut self.wm.
-            let sender = self.wm.get_kvm_sender().cloned();
-
-            // Retry the pending ToggleForward FIRST: the forwarding state
-            // gates every other command, so it must not wait behind them.
-            if let Some(value) = pending_toggle {
-                if let Some(ref tx) = sender {
-                    match tx.try_send(input_forwarder::CH9329Message {
-                        id: 0,
-                        command: input_forwarder::Command::ToggleForward(value),
-                    }) {
-                        Ok(()) => {
-                            debug!("KVM: retry ToggleForward({}) succeeded", value);
-                            pending_toggle = None;
-                        }
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
-                            // Still full, will retry next cycle
-                        }
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                            warn!("KVM: channel DISCONNECTED — target unavailable, giving up on ToggleForward retry");
-                            got_disconnected = true;
-                            pending_toggle = None;
-                        }
-                    }
-                }
-            }
-
-            if should_retry_release_all || should_retry_key_release || should_retry_mouse_buttons {
-                if let Some(ref tx) = sender {
-                    // Retry pending ReleaseAll (highest priority)
-                    if should_retry_release_all {
-                        match tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ReleaseAll,
-                        }) {
-                            Ok(()) => {
-                                debug!("KVM: retry ReleaseAll succeeded");
-                                should_retry_release_all = false;
-                            }
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                // Still full, will retry next cycle
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
-                                got_disconnected = true;
-                                should_retry_release_all = false;
-                                should_retry_key_release = false;
-                                should_retry_mouse_buttons = false;
-                            }
-                        }
-                    }
-                    
-                    // Retry pending key release
-                    if should_retry_key_release && !should_retry_release_all {
-                        match tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ReleaseKeys,
-                        }) {
-                            Ok(()) => {
-                                debug!("KVM: retry ReleaseKeys succeeded");
-                                should_retry_key_release = false;
-                            }
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                // Still full, will retry next cycle
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
-                                got_disconnected = true;
-                                should_retry_release_all = false;
-                                should_retry_key_release = false;
-                                should_retry_mouse_buttons = false;
-                            }
-                        }
-                    }
-
-                    // Flush leftover coalesced mouse motion BEFORE the button
-                    // retry: the motion carries the LAST-DELIVERED button
-                    // mask (flush_kvm_mouse reads kvm_delivered_buttons), so
-                    // the target sees the drag with the state it already
-                    // holds, and only then the button report updates the
-                    // state. Best-effort: a Full channel just defers it.
-                    self.wm.flush_kvm_mouse(false);
-
-                    // Retry the pending mouse button report with the CURRENT
-                    // button mask: a dropped release would otherwise leave a
-                    // button stuck on the target.
-                    if should_retry_mouse_buttons {
-                        match tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::SendMouse {
-                                buttons: buttons_for_retry,
-                                dx: 0, dy: 0, wheel: 0,
-                            },
-                        }) {
-                            Ok(()) => {
-                                debug!("KVM: retry mouse button report succeeded");
-                                should_retry_mouse_buttons = false;
-                                button_delivered = true;
-                            }
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                // Still full, will retry next cycle
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
-                                got_disconnected = true;
-                                should_retry_mouse_buttons = false;
-                            }
-                        }
-                    }
-                }
-            }
-            
-            // Update flags after borrow is released
-            if got_disconnected {
-                self.wm.kvm_target_unavailable = true;
-            }
-            self.wm.pending_toggle_forward = pending_toggle;
-            self.wm.pending_release_all = should_retry_release_all;
-            self.wm.pending_key_release = should_retry_key_release;
-            self.wm.pending_mouse_buttons = should_retry_mouse_buttons;
-            if button_delivered {
-                // The retry delivered this mask — the target now holds it.
-                self.wm.kvm_delivered_buttons = buttons_for_retry;
-            }
-
-            // Flush leftover coalesced mouse motion: a remainder from an
-            // earlier clamp, or motion deferred while the channel was full.
-            // Mouse is best-effort, so this runs after the must-deliver
-            // retries above have had their chance at the channel.
-            self.wm.flush_kvm_mouse(false);
-        }
+        // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
+        // mouse button reports) and leftover coalesced mouse motion. These are
+        // critical and must not be dropped; retry until successful or
+        // disconnected.
+        self.wm.retry_pending_kvm_must_deliver();
 
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
@@ -3093,6 +3185,65 @@ mod tests {
         assert!(wm.pending_toggle_forward.is_none());
     }
 
+    /// Regression (fix #5): when the old target's channel is FULL during a
+    /// feed switch, its ReleaseAll must not be dropped — a held key would
+    /// stay stuck on the old target. The release is kept pending for the OLD
+    /// target's sender and retried until it is delivered.
+    #[test]
+    fn test_switch_feed_keeps_release_all_pending_when_old_channel_full() {
+        // Bounded channel with capacity 1, already filled: the ReleaseAll
+        // switch_feed tries to flush to the old target cannot fit.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.try_send(input_forwarder::CH9329Message {
+            id: 0,
+            command: input_forwarder::Command::ReleaseKeys,
+        })
+        .expect("filler send");
+
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            2,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        // A button is held on the old target, so switch_feed tries to flush
+        // ReleaseAll — but the channel is full.
+        wm.kvm_mouse_buttons = 0x01;
+
+        wm.switch_feed(2); // active_feed 0 -> device index 1
+
+        // The release must be kept pending for the OLD target, not dropped.
+        assert_eq!(
+            wm.pending_old_target_releases.len(),
+            1,
+            "ReleaseAll to a full old-target channel must stay pending"
+        );
+
+        // Drain the filler so the old channel has room, then a single retry
+        // tick must deliver the kept ReleaseAll and clear the pending list.
+        let filler = rx.try_recv().expect("filler message");
+        assert!(matches!(filler.command, input_forwarder::Command::ReleaseKeys));
+
+        wm.retry_pending_kvm_must_deliver();
+
+        match rx.try_recv() {
+            Ok(msg) => assert!(
+                matches!(msg.command, input_forwarder::Command::ReleaseAll),
+                "expected retried ReleaseAll, got {:?}",
+                msg.command
+            ),
+            Err(e) => panic!("expected retried ReleaseAll on the old target's channel: {:?}", e),
+        }
+        assert!(wm.pending_old_target_releases.is_empty());
+    }
+
     /// Regression: a pending mouse button report must not leak a newer
     /// mask onto motion reports. While a button report is pending retry,
     /// flush_kvm_mouse must carry the LAST-DELIVERED mask, not the newer
@@ -3179,6 +3330,178 @@ mod tests {
         assert_eq!(wm.kvm_delivered_buttons, 0x01);
         assert!(!wm.pending_mouse_buttons);
         assert_eq!(wm.kvm_pending_mouse_dx, 0);
+    }
+
+    /// Fix #1 regression: under channel backpressure a pending mouse button
+    /// report must NOT overtake coalesced motion that precedes the click.
+    /// The about_to_wait retry force-flushes motion first; if motion is still
+    /// pending afterwards (the channel refused it), the button report stays
+    /// armed for a later tick instead of being sent out of order — which the
+    /// target would read as a drag with the button already held.
+    #[test]
+    fn test_retry_pending_mouse_button_skipped_while_motion_pending() {
+        // A FULL bounded channel: force-flush cannot push the pending motion,
+        // so the button report must stay armed rather than overtake it.
+        let cap = 4;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        // Fill the channel to capacity so any mouse send is refused.
+        for _ in 0..cap {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        // Pending coalesced motion (300px needs several clamped steps) plus an
+        // armed button report — the exact state that used to let the button
+        // overtake the motion under backpressure.
+        wm.kvm_pending_mouse_dx = 300;
+        wm.kvm_pending_mouse_dy = 0;
+        wm.pending_mouse_buttons = true;
+        wm.kvm_mouse_buttons = 0x01;
+
+        wm.retry_pending_kvm_must_deliver();
+
+        // The channel was full, so NOTHING may have been sent: no motion (it
+        // could not fit) and, critically, no button report overtaking it.
+        let mut saw_send_mouse = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg.command, input_forwarder::Command::SendMouse { .. }) {
+                saw_send_mouse = true;
+            }
+        }
+        assert!(
+            !saw_send_mouse,
+            "button report must not overtake pending motion under backpressure"
+        );
+        // Both the motion and the button report stay armed for a later tick.
+        assert_eq!(wm.kvm_pending_mouse_dx, 300);
+        assert!(wm.pending_mouse_buttons);
+    }
+
+    /// Fix #1 regression (second gate): a pending mouse button report must not
+    /// be retried ahead of a still-pending ReleaseAll. When the channel is
+    /// full the ReleaseAll retry fails and stays armed; the button report is
+    /// then held for a later tick rather than jumping the release.
+    #[test]
+    fn test_retry_pending_mouse_button_skipped_while_release_all_pending() {
+        let cap = 4;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for _ in 0..cap {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        // No pending motion; both a ReleaseAll and a button report are armed.
+        // The full channel makes the ReleaseAll retry fail, so it stays
+        // pending and must gate the button report.
+        wm.kvm_pending_mouse_dx = 0;
+        wm.kvm_pending_mouse_dy = 0;
+        wm.pending_release_all = true;
+        wm.pending_mouse_buttons = true;
+        wm.kvm_mouse_buttons = 0x01;
+
+        wm.retry_pending_kvm_must_deliver();
+
+        let mut saw_send_mouse = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg.command, input_forwarder::Command::SendMouse { .. }) {
+                saw_send_mouse = true;
+            }
+        }
+        assert!(
+            !saw_send_mouse,
+            "button report must not overtake a still-pending ReleaseAll"
+        );
+        assert!(wm.pending_release_all, "ReleaseAll stays armed while the channel is full");
+        assert!(wm.pending_mouse_buttons, "button report stays armed");
+    }
+
+    #[test]
+    fn test_wheel_report_flushes_motion_and_uses_delivered_mask() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        // The target holds L (0x01); the local mask is ahead (R also held,
+        // report still pending), so the wheel must NOT carry the newer mask.
+        wm.kvm_delivered_buttons = 0x01;
+        wm.kvm_mouse_buttons = 0x03;
+        wm.pending_mouse_buttons = true;
+        // Coalesced motion is pending and must be flushed before the wheel.
+        wm.kvm_pending_mouse_dx = 40;
+        wm.kvm_pending_mouse_dy = 0;
+
+        wm.send_kvm_wheel(-40);
+
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        assert!(
+            msgs.len() >= 2,
+            "expected a flushed motion report before the wheel, got {}",
+            msgs.len()
+        );
+        match &msgs[0].command {
+            input_forwarder::Command::SendMouse { dx, dy, wheel, .. } => {
+                assert_ne!(*dx, 0, "first report must be the flushed motion");
+                assert_eq!(*dy, 0);
+                assert_eq!(*wheel, 0);
+            }
+            other => panic!("expected flushed motion first, got {:?}", other),
+        }
+        match &msgs[msgs.len() - 1].command {
+            input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } => {
+                assert_eq!(
+                    *buttons,
+                    0x01,
+                    "wheel must carry the delivered mask, not the newer local mask"
+                );
+                assert_eq!(*dx, 0);
+                assert_eq!(*dy, 0);
+                assert_eq!(*wheel, -40);
+            }
+            other => panic!("expected wheel report last, got {:?}", other),
+        }
     }
 
     #[test]
