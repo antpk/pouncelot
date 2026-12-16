@@ -735,6 +735,11 @@ impl WindowManager {
             return;
         }
         self.force_flush_kvm_mouse();
+        // The force flush may have found the channel Disconnected; don't
+        // park a wheel value against a target that is gone.
+        if self.kvm_target_unavailable {
+            return;
+        }
         self.pending_wheel = self.pending_wheel.saturating_add(wheel_val);
         self.flush_pending_kvm_wheel();
     }
@@ -796,6 +801,13 @@ impl WindowManager {
             self.kvm_mouse_buttons |= bit;
         } else {
             self.kvm_mouse_buttons &= !bit;
+        }
+        // Target gone (disconnected / unavailable): track the local state
+        // only — nothing is queued or sent against a dead channel. Leaving
+        // the unavailable state goes through toggle_to_active or a feed
+        // switch, and both reset the local and delivered button masks.
+        if self.kvm_target_unavailable {
+            return;
         }
         // Reports are already queued (channel Full, an earlier report still
         // waiting) or a ReleaseAll is pending (it must go out first, e.g.
@@ -4260,6 +4272,35 @@ mod tests {
         assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.pre_click_motion, (0, 0));
         assert_eq!(wm.kvm_pending_mouse_dx, 0);
+    }
+
+    /// R5 (Neon SF-2): with the target marked unavailable, a click queues
+    /// nothing and sends nothing, and a wheel is not parked.
+    #[test]
+    fn test_unavailable_target_queues_no_button_or_wheel() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        wm.kvm_target_unavailable = true;
+
+        wm.forward_mouse_button(0x01, true);
+        wm.send_kvm_wheel(3);
+
+        assert!(rx.try_recv().is_err(), "nothing is sent to an unavailable target");
+        assert_eq!(wm.pending_button_len, 0, "no button report is queued");
+        assert_eq!(wm.pending_wheel, 0, "no wheel is parked");
+        assert_eq!(wm.pre_click_motion, (0, 0));
     }
 
     /// Scope C regression: when the channel disconnects mid-tick, every
