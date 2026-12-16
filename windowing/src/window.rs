@@ -551,6 +551,13 @@ impl WindowManager {
         if self.kvm_target_unavailable {
             return;
         }
+        // A ReleaseAll is pending (e.g. after a feed switch onto a shared
+        // channel, until about_to_wait delivers it): motion must not precede
+        // it — it accumulates in the bucket and the retry flushes it once
+        // the ReleaseAll is out.
+        if self.pending_release_all {
+            return;
+        }
         // While button reports are queued for retry, normal motion must
         // not overtake them: the target would read post-click motion as a
         // drag with the button state not yet accepted. Pre-click motion is
@@ -714,10 +721,11 @@ impl WindowManager {
         if wheel_val == 0 || !self.kvm_active_state() {
             return;
         }
-        if self.pending_button_len > 0 {
-            // A queued button report must not be overtaken — defer the
-            // wheel until the queue drains (the retry loop flushes it
-            // afterwards).
+        if self.pending_button_len > 0 || self.pending_release_all {
+            // A queued button report — or a pending ReleaseAll (e.g. after a
+            // feed switch onto a shared channel) — must not be overtaken:
+            // defer the wheel until the queue drains / the ReleaseAll is
+            // delivered (the retry loop flushes it afterwards).
             self.pending_wheel = self.pending_wheel.saturating_add(wheel_val);
             return;
         }
@@ -784,17 +792,18 @@ impl WindowManager {
         } else {
             self.kvm_mouse_buttons &= !bit;
         }
-        // Reports are already queued (channel Full, or an earlier report
-        // still waiting): enqueue this state change instead of trying to
-        // send it — sending now would overtake the queued reports and
-        // break press/release order. The enqueue skips consecutive
+        // Reports are already queued (channel Full, an earlier report still
+        // waiting) or a ReleaseAll is pending (it must go out first, e.g.
+        // after a feed switch onto a shared channel): enqueue this state
+        // change instead of trying to send it — sending now would overtake
+        // the queued reports and break press/release order. The enqueue skips consecutive
         // duplicates and, when the ring is full, overwrites the newest
         // entry (the oldest press is never dropped before its release).
         // The pre-click snapshot taken when the first report failed is
         // preserved. (The KeyDown supersede path can enqueue without a
         // snapshot; snapshot (0,0) then just means the retry re-sends the
         // queued button reports.)
-        if self.pending_button_len > 0 || self.pre_click_motion != (0, 0) {
+        if self.pending_button_len > 0 || self.pending_release_all || self.pre_click_motion != (0, 0) {
             debug!("KVM: button report queued — mask 0x{:02X} enqueued behind the pending queue", self.kvm_mouse_buttons);
             self.enqueue_pending_button_mask();
             return;
@@ -4112,6 +4121,68 @@ mod tests {
         );
         assert_eq!(wm.pending_button_len, 0);
         assert_eq!(wm.kvm_delivered_buttons, 0x01);
+    }
+
+    /// Scope B regression: while a ReleaseAll is pending (e.g. after a feed
+    /// switch onto a shared channel, until about_to_wait delivers it), no
+    /// mouse report may go out — motion, wheel and button changes
+    /// accumulate and are delivered in order AFTER the ReleaseAll.
+    #[test]
+    fn test_pending_release_all_holds_motion_wheel_and_buttons() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+        wm.pending_release_all = true;
+
+        // A button change is enqueued, not sent.
+        wm.forward_mouse_button(0x01, true);
+        assert_eq!(wm.pending_button_len, 1, "the button waits for the ReleaseAll");
+
+        // Motion accumulates in the bucket, unsent.
+        wm.kvm_pending_mouse_dx = 100;
+        wm.flush_kvm_mouse(false);
+        assert_eq!(wm.kvm_pending_mouse_dx, 100, "motion waits for the ReleaseAll");
+
+        // The wheel accumulates, unsent.
+        wm.send_kvm_wheel(5);
+        assert_eq!(wm.pending_wheel, 5, "the wheel waits for the ReleaseAll");
+
+        // Nothing went out yet.
+        assert!(rx.try_recv().is_err(), "no report may precede the pending ReleaseAll");
+
+        // One retry tick: ReleaseAll first, then the queued button, the
+        // deferred wheel, and the held motion — in that order.
+        wm.retry_pending_kvm_must_deliver();
+        let mut got: Vec<String> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg.command {
+                input_forwarder::Command::ReleaseAll => got.push("release_all".to_string()),
+                input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } => {
+                    got.push(format!("mouse({:#04x},{},{},{})", buttons, dx, dy, wheel));
+                }
+                _ => got.push("other".to_string()),
+            }
+        }
+        assert_eq!(
+            got,
+            vec!["release_all", "mouse(0x01,0,0,0)", "mouse(0x01,0,0,5)", "mouse(0x01,100,0,0)"],
+            "everything held behind the ReleaseAll goes out in order after it"
+        );
+        assert!(!wm.pending_release_all);
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(wm.pending_wheel, 0);
+        assert_eq!(wm.kvm_pending_mouse_dx, 0);
     }
 
     /// Fix #1 regression (second gate): a pending mouse button report must not
