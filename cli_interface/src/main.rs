@@ -259,11 +259,13 @@ fn create_capture_for_feed(
         feed_index, device.name, device_path
     );
 
-    // Build target spec from config (or use defaults)
+    // Build target spec from config (or use defaults). A missing or zero
+    // target_fps falls back to 60.
+    let fps = device.target_fps.filter(|&f| f > 0).unwrap_or(60);
     let target = if let Some(res) = &device.target_resolution {
-        V4l2TargetSpec { width: res.width, height: res.height, fps: 60 }
+        V4l2TargetSpec { width: res.width, height: res.height, fps }
     } else {
-        V4l2TargetSpec { width: 1920, height: 1080, fps: 60 }
+        V4l2TargetSpec { width: 1920, height: 1080, fps }
     };
 
     // Build V4L2 controls from config (or use defaults)
