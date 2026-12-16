@@ -1,0 +1,23 @@
+# Stories for epic-network-audio. Ids are 1-based (story 4.1 = entry id 1).
+
+[[entry]]
+id = 1
+type = "story"
+title = "Opus Audio Decode into AudioPipeline"
+description = """
+`gamestream_client/src/audio.rs` + core_pipeline. The `AUDIO_RENDERER_CALLBACKS.init` receives the `OPUS_MULTISTREAM_CONFIGURATION`; support stereo (2ch, 48 kHz) using the `opus` (audiopus) crate. The `decodeAndPlaySample` callback decodes to i16 and writes into a RingBuffer registered with `AudioPipeline` (core_pipeline/src/audio.rs:1177) under the feed's name, so `set_active_device(name)` (core_pipeline/src/audio.rs:1256) on feed switch works unchanged. ALL of this is behind `#[cfg(feature = "audio")]`; cpal code stays feature-gated. Callbacks never panic across FFI and never block — decode errors are logged and decoding continues. Audio plays only while the network feed is active; V4L2 audio behaviour is unchanged.
+
+Acceptance criteria:
+- Unit test decodes a fixture Opus packet set to i16 and writes it into the RingBuffer.
+- Real-host check: stream audio is audible with the network feed active and silent when switched away.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: gate ALL `cpal` code behind `#[cfg(feature = "audio")]`; one file per module; no `.unwrap()` in production code; `log` not `println!`; callbacks never unwind or block across FFI.
+"""
+verify = "make native-test with the audio feature enabled passes the decode-to-RingBuffer unit test; on the user's real Sunshine host: audio plays with the network feed active and stops when switched away"
+covers = ["R5"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Assumption: the RingBuffer is registered under the feed name so the existing AudioPipeline device-switching path needs no new logic.", "Assumption: OPUS_MULTISTREAM_CONFIGURATION is handled for the common stereo case; multichannel is out of scope."]

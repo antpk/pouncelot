@@ -1,0 +1,67 @@
+# Stories for epic-network-video-feed. Ids are 1-based (story 2.1 = entry id 1).
+
+[[entry]]
+id = 1
+type = "story"
+title = "GameStream Session Thread (LiStartConnection / LiStopConnection)"
+description = """
+`session.rs` in gamestream_client. Host control: /launch, /resume, /cancel with the full query (uniqueid, uuid, appid, mode=WxHxFPS, additionalStates=1, sops=0, rikey = 16-byte hex AES key, rikeyid = i32 IV seed, localAudioPlayMode=0, surroundAudioInfo, remoteControllersBitmap=0, gcmap=0, plus LiGetLaunchUrlQueryParameters()); response `sessionUrl0` carries the HTTPS port. The session thread owns `LiStartConnection(SERVER_INFORMATION, STREAM_CONFIGURATION, CONNECTION_LISTENER_CALLBACKS, DECODER_RENDERER_CALLBACKS, AUDIO_RENDERER_CALLBACKS, ...)` and blocks until connected — it runs on a dedicated thread because moonlight-common-c holds one global connection per process. Stop via `LiStopConnection`; interrupt a pending start via `LiInterruptConnection`. STREAM_CONFIGURATION from config: w/h/fps/bitrate, H264|H265(|AV1) per ServerCodecModeSupport and available FFmpeg decoders, colorSpace REC_709, colorRange LIMITED, stereo audio, ENCFLG_ALL, remoteInputAesKey/Iv matching rikey/rikeyid, STREAM_CFG_AUTO, packetSize 1392. Callbacks are `extern "C"` trampolines through a process-global `OnceLock<Mutex<..>>`/channels installed before start; they never unwind (catch_unwind → error code) and never block; connection-listener status events (client info, connection terminated) surface to callers via channels.
+
+Acceptance criteria:
+- Unit tests: launch query construction (all fields incl. rikey/rikeyid hex), trampolines survive a panicking callback without unwinding across FFI, one-session-at-a-time enforced.
+- Start/resume/cancel against a real host exercised in story 2.3.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: no `.unwrap()` in production code; `log` not `println!` in library crates; one file per module; deps in member Cargo.toml; the event-loop thread never blocks on this thread — status arrives via channels.
+"""
+verify = "make native-test passes the session unit tests (query params, panic-safe trampolines, single-session guard); a real LiStartConnection against the user's Sunshine host is verified end-to-end in story 2.3"
+covers = ["R3"]
+after = []
+hitl = true
+risk = "high"
+notes = ["Assumption: rikey/rikeyid are generated once per launch and reused for resume so the host accepts the stream restart.", "Assumption: the global-connection constraint means a second network feed cannot start while one is live; switching stops the first first."]
+
+[[entry]]
+id = 2
+type = "story"
+title = "GameStreamProvider (VideoCaptureProvider)"
+description = """
+`video.rs` in gamestream_client. `GameStreamProvider` implements the existing `VideoCaptureProvider` trait (core_pipeline/src/lib.rs:47). `submitDecodeUnit` (PDECODE_UNIT) concatenates the bufferList into one packet and pushes it to a bounded channel; on overflow drop and request an IDR via `LiRequestIdrFrame`. Owns an ffmpeg-next decoder (h264/hevc/av1 chosen from the setup videoFormat), decodes on the existing capture thread, converts to NV12 via the existing converter path, and returns PoolBuffers from the existing pools — no per-frame allocation outside the pools. Any decode error → `LiRequestIdrFrame`. Colour defaults: BT.709 limited (set the feed's yuv color matrix/range accordingly). CAPABILITY_DIRECT_SUBMIT is not required.
+
+Acceptance criteria:
+- Unit tests: packet assembly from bufferList; bounded-channel overflow triggers an IDR request; decoder error path triggers an IDR request; output PoolBuffers come from the pool (no fresh allocation per frame).
+- No `.unwrap()` on FFmpeg device/decode calls — propagate with `?`.
+
+Real decode is verified with the live session in story 2.3; fixture-based unit tests here are not a substitute for it.
+
+AGENTS.md constraints: no `.unwrap()` in production code, especially FFmpeg calls; `log` not `println!`; one file per module; deps in member Cargo.toml; use ffmpeg-next bindings, never the ffmpeg CLI; keep the event-loop hot path non-blocking.
+"""
+verify = "make native-test passes the provider unit tests (packet assembly, overflow → IDR request, decode-error → IDR request)"
+covers = ["R3"]
+after = [1]
+hitl = false
+risk = "medium"
+notes = ["Assumption: the provider is driven from the existing capture thread, so decode cost lands there and never on the winit thread."]
+
+[[entry]]
+id = 3
+type = "story"
+title = "Feed Lifecycle Wiring in cli_interface"
+description = """
+Wire gamestream devices into the existing feed path: `create_capture_for_feed` (cli_interface/src/main.rs:232) and `spawn_capture_thread` (cli_interface/src/main.rs:327, switch path :388–425). A device with a `gamestream` block becomes a network feed. Switch-to: session thread does serverinfo → /resume if currentgame matches our app, else /launch → LiStartConnection; GameStreamProvider feeds the capture thread; the renderer is unchanged. Switch-away: LiStopConnection but NO /cancel (so a later switch-back resumes fast). Only one network feed streams at a time; switching between two network feeds stops the first before starting the second. V4L2 feed behaviour is unchanged. Status events flow to a channel the overlay can consume in story 5.1.
+
+Acceptance criteria:
+- Switching to a network feed shows video; switching away stops the session without /cancel; switching back resumes quickly.
+- Two network feeds never stream simultaneously; V4L2 feeds keep working exactly as before.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: keep the winit event-loop hot path non-blocking (no disk I/O, no per-frame allocation, cached bind groups); no `.unwrap()` in production code; `log` not `println!`; one file per module.
+"""
+verify = "make native-build succeeds; on the user's real Sunshine host: switch to the network feed → video appears, switch away → session stops without /cancel, switch back → resumes; V4L2 feeds unaffected"
+covers = ["R3"]
+after = [1, 2]
+hitl = true
+risk = "medium"
+notes = ["Assumption: resume-vs-launch decision uses /serverinfo currentgame matching the configured app name.", "Assumption: the status channel is added here and only consumed by the overlay in story 5.1."]

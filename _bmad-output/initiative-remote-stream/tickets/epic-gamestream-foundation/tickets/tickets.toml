@@ -1,0 +1,85 @@
+# Stories for epic-gamestream-foundation. Ids are 1-based (story 1.1 = entry id 1).
+
+[[entry]]
+id = 1
+type = "story"
+title = "moonlight_sys FFI Crate"
+description = """
+New workspace member `moonlight_sys` vendoring moonlight-common-c. Add the repo as a git submodule at `moonlight_sys/moonlight-common-c` pinned to commit 10f876bf14af75a18e43d4ff71c3724139b466a2, with its submodules (enet cgutman fork, nanors) initialized. `build.rs` builds the C library with the `cmake` crate (static, OPENSSL_BACKEND, BUILD_SHARED_LIBS=OFF), links OpenSSL and expat, then runs `bindgen` over `src/Limelight.h` (allowlist `Li*`, `LI_*`, `DR_*`, `CAPABILITY_*`, `VIDEO_FORMAT_*`, `AUDIO_CONFIGURATION_*` and the structs in use). Expose raw FFI only — no safe wrappers in this story. Add `cmake clang expat openssl opus git` to the Dockerfile pacman list; document the native deps in the crate README. License: add a root LICENSE (GPL-3.0) and `license = "GPL-3.0-or-later"` to the workspace and member Cargo.tomls (decision D1 — linking moonlight-common-c makes Project X GPL-3.0).
+
+Acceptance criteria:
+- `git submodule` at the pinned commit builds via build.rs on the native path and inside the podman image.
+- Smoke test calls `LiGetLaunchUrlQueryParameters()` and `LiGeneratePairingPin()` and asserts sane results (non-empty strings).
+- Workspace `license` fields and root LICENSE declare GPL-3.0.
+
+AGENTS.md constraints: deps in the member Cargo.toml, never root; one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates.
+"""
+verify = "make native-test passes including the moonlight_sys smoke test (LiGetLaunchUrlQueryParameters + LiGeneratePairingPin); make check builds inside the podman image with the vendored static library"
+covers = ["R8"]
+after = []
+hitl = false
+risk = "high"
+notes = ["Assumption: moonlight-common-c submodules (enet, nanors) are checked out via `git submodule update --init --recursive` and committed as a pinned tree.", "Assumption: GPL-3.0 declaration lands in this story so every later story inherits it."]
+
+[[entry]]
+id = 2
+type = "story"
+title = "GameStream Config Schema"
+description = """
+Extend `project-x-config` (`ConfigDevice` at project-x-config/src/lib.rs:224) with an optional `gamestream` block: `host` (required when the block is present), `port` (default 47989), `app` (default "Desktop"), `apps` (optional ordered list), `resolution` (default 1920x1080), `fps` (default 60), `bitrate_kbps` (default 20000), `codec` (auto|h264|hevc|av1, default auto). Make `by_id` `#[serde(default)]`. Validation: exactly one of non-empty `by_id` or `gamestream` per device, error naming the offending device; `kvm.serial_port` is ignored (not an error) when `gamestream` is set. Update sample_config.yaml with a commented gamestream device example.
+
+Acceptance criteria:
+- New block parses with the documented defaults; missing/both `by_id` and `gamestream` rejected with a clear error.
+- The existing sample_config.yaml and old-style configs load unchanged (backward-compat test).
+- `deny_unknown_fields` behaviour preserved.
+
+AGENTS.md constraints: one file per module; no `.unwrap()` in production code (validation returns structured errors); missing fields silently fall back to defaults — check a field's default before relying on it.
+"""
+verify = "make native-test passes the new project-x-config tests, including the existing sample_config.yaml loading unchanged"
+covers = ["R2"]
+after = []
+hitl = false
+risk = "low"
+notes = ["Assumption: `apps` ordering in config is the display/filter order used later by the app menu (story 5.2)."]
+
+[[entry]]
+id = 3
+type = "story"
+title = "gamestream_client Identity and HTTP"
+description = """
+New workspace crate `gamestream_client` (deps in its own Cargo.toml). `identity.rs`: generate the client keypair once via `LiGenerateClientKeyPair` (moonlight_sys) plus a random 16-hex uniqueid; persist to the app's runtime dir (`$XDG_CONFIG_HOME/project-x/gamestream/`): `client.crt`, `client.key` (mode 0600), `uniqueid`; per-host pinned certificate at `gamestream/hosts/<host>.crt`. These are runtime-created files — do not edit config.yaml or any existing file under ~/.config/project-x/. `http.rs`: blocking mTLS HTTP client (client cert + pinned server verification) that rejects any cert not matching the pinned PEM — no accept-any fallback; prefer the HTTPS port advertised by /serverinfo (default base−5). `host.rs`: parse `/serverinfo` (PairStatus, HttpsPort, currentgame, codec support) and `/applist` (AppTitle, ID) with quick-xml, checking status codes. The API is blocking and owned by the caller — never call it from the winit event-loop thread.
+
+Acceptance criteria:
+- Identity generated once, reloaded on restart; files created with correct permissions.
+- Unit tests: /serverinfo and /applist parsed from XML fixtures (paired/unpaired, multiple apps, currentgame running); wrong server cert rejected; identity round-trip persists.
+
+AGENTS.md constraints: one file per module; no `.unwrap()` in production code — propagate with `?`; `log` not `println!`; blocking network off the event-loop hot path.
+"""
+verify = "make native-test passes gamestream_client unit tests against XML fixtures and a local TLS fixture that rejects a wrong server certificate"
+covers = ["R1"]
+after = [1]
+hitl = false
+risk = "medium"
+notes = ["Assumption: runtime identity files live under $XDG_CONFIG_HOME/project-x/gamestream/, separate from config.yaml; on my-desktop this dir is created by the app at runtime, not hand-edited (policy: never edit ~/.config/project-x/ without asking)."]
+
+[[entry]]
+id = 4
+type = "story"
+title = "`project-x pair` CLI Subcommand"
+description = """
+`pairing.rs` in gamestream_client implements the Sans-IO pairing state machine: `LiAllocatePairingContext` with PAIRING_CONFIG { pin from `LiGeneratePairingPin`, client cert, client key, uniqueId, clientDeviceName }, loop `LiNextPairingStep` issuing HTTP_REQUEST_DATA against the host (temporary pin from unverifiedCertPem, timeoutMs 0 while waiting for the PIN), feeding the response body back until LI_PS_OK or a negative code; on OK persist the host certificate to `gamestream/hosts/<host>.crt`. `cli_interface`: `project-x pair <host[:port]>` subcommand — prints the PIN and tells the user to enter it at https://host:47990 (Sunshine web UI), streams progress, exits non-zero with actionable errors on failure.
+
+Acceptance criteria:
+- CLI prints PIN, completes pairing when the user enters it, persists the host certificate; re-running against a paired host reports already paired.
+- Errors are structured and actionable (host unreachable, wrong PIN, cancelled).
+
+Real-host verification REQUIRES the user's Sunshine host and the user typing the PIN into the web UI — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates (the CLI binary may print for the user); never crash on serial/network failure.
+"""
+verify = "On the user's real Sunshine host: `project-x pair <host>` prints a PIN; pairing completes after the user enters it at https://host:47990; the host certificate is persisted; re-run reports already paired"
+covers = ["R1"]
+after = [1, 2, 3]
+hitl = true
+risk = "medium"
+notes = ["Assumption: pairing port 47990 is the Sunshine web UI default; non-default ports come from the <host[:port]> argument.", "Assumption: the CLI may print directly (binary, not library crate)."]

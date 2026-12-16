@@ -1,0 +1,67 @@
+# Stories for epic-app-menu-and-resilience. Ids are 1-based (story 5.1 = entry id 1).
+
+[[entry]]
+id = 1
+type = "story"
+title = "Overlay Status Line and Reconnect with Backoff"
+description = """
+Overlay status line for network feeds (windowing/src/overlay.rs): Connecting / Streaming / Not paired (run `project-x pair <host>`) / Host offline / Reconnecting in Ns. Fed by the session/connection-listener status events surfaced by story 2.1 over a channel. On the connection-terminated callback, reconnect with exponential backoff 1s→30s while the feed stays active (resume/launch per the feed lifecycle); the backoff resets on a successful connection. No crash, no event-loop stall — status updates arrive via channels read in the event loop; no disk I/O per frame.
+
+Acceptance criteria:
+- Unit test covers the backoff schedule (1, 2, 4, 8, 16, 30 cap, reset on success).
+- Each status state renders in the overlay; killing the host mid-stream shows the reconnect countdown and the stream recovers when the host returns.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: keep the winit event-loop hot path non-blocking; one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates.
+"""
+verify = "make native-test passes the backoff-schedule unit test; on the user's real Sunshine host: stopping the host mid-stream shows the reconnect countdown and the stream recovers when the host returns"
+covers = ["R7"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Assumption: reconnect reuses the feed lifecycle (resume if the app is still running, else launch) rather than a separate path.", "Assumption: backoff cap is 30s and resets only on a fully connected session."]
+
+[[entry]]
+id = 2
+type = "story"
+title = "Overlay App Menu"
+description = """
+egui overlay menu opened by a hotkey (default F9, configurable in InputConfig) while a network feed is active. Lists apps from /applist fetched off-thread via gamestream_client and cached; filtered and ordered by the config `apps` list when given (empty = all); marks the currently streamed app. Selecting an app does /cancel + /launch + reconnect (session restart via the feed lifecycle). The menu renders without blocking the event loop — no HTTP on the event-loop thread. The menu only appears for gamestream feeds.
+
+Acceptance criteria:
+- Unit tests: apps filter/order logic (given list → filtered+ordered; empty → all, in fetched order).
+- Real-host check: F9 opens/closes the menu, the list matches the host's apps, selecting another app cancels the current one and streams the new app.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: keep the winit event-loop hot path non-blocking (no HTTP/disk on the event-loop thread); one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates; deps in member Cargo.toml.
+"""
+verify = "make native-test passes the apps filter/order unit test; on the user's real Sunshine host: F9 opens the app list, selecting another app cancels the current one and streams the new app"
+covers = ["R6"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Assumption: the hotkey default is F9 and lives in InputConfig; config changes need an app restart (documented).", "Assumption: /applist is fetched once when the menu opens (or on feed start) and cached until the next fetch."]
+
+[[entry]]
+id = 3
+type = "story"
+title = "Packaging, Docs and Real-Host Test Checklist"
+description = """
+Make the feature shippable. AppImage (`make appimage`) bundles the native libraries moonlight-common-c needs at runtime — verify with ldd which of libopus, expat, OpenSSL (and any others) the binary needs and bundle them (or document why they are system-provided). Confirm the podman image carries the build deps added in story 1.1 (cmake, clang, expat, openssl, opus, git). Confirm the repo declares GPL-3.0 (root LICENSE + Cargo.toml license fields from story 1.1). Docs: README section covering the gamestream config block and `project-x pair`. A manual real-host test checklist file (docs/ or _bmad-output/) covering pairing, video switch, KVM forwarding, audio, app switching, and reconnect — the user runs it against their Sunshine hosts.
+
+Acceptance criteria:
+- Fresh AppImage runs on a clean machine and completes the manual real-host checklist (user-run).
+- README documents config + pairing; checklist file committed.
+
+Real-host verification REQUIRES the user's Sunshine hosts — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: never replace the AppImage or edit ~/.config/project-x/ on my-desktop without asking; one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates.
+"""
+verify = "make appimage succeeds; the AppImage runs on a clean machine and the user completes the manual real-host checklist against their Sunshine hosts"
+covers = ["R8"]
+after = [1, 2]
+hitl = true
+risk = "low"
+notes = ["Assumption: bundling wins over documenting system libs for the AppImage, since the target machine may lack libopus/expat.", "Assumption: the checklist is a committed markdown file the user executes, not an automated test."]
