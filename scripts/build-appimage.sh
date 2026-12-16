@@ -99,8 +99,13 @@ cat > AppDir/usr/share/icons/hicolor/scalable/apps/${BINARY_NAME}.svg <<'SVG'
 SVG
 
 # ── Step 4: Bundle dependencies with linuxdeploy ────────────────────
-echo "📦 Deploying dependencies with linuxdeploy..."
-if ! "$LINUXDEPLOY" \
+echo "📦 Deploying dependencies with linuxdeploy (inside the build container)..."
+# Run linuxdeploy in the same image that linked the binary, so the bundled
+# libraries are the exact ones it was built against. Running it on the host
+# bundled the host's libraries instead, and that AppImage crashed in ld.so
+# on the target (SteamOS). linuxdeploy is a static binary under tools/.
+if ! podman run --rm -v "$(pwd)":/app:Z -w /app -e APPIMAGE_EXTRACT_AND_RUN=1 \
+  project-x-build tools/linuxdeploy \
   --appdir AppDir \
   --executable AppDir/usr/bin/${BINARY_NAME} \
   --desktop-file AppDir/${BINARY_NAME}.desktop \

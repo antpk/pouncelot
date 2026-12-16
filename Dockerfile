@@ -24,6 +24,8 @@ RUN pacman -Syu --noconfirm --needed \
     systemd-libs \
     v4l-utils \
     rustup \
+    patchelf \
+    file \
     && pacman -Scc --noconfirm
 
 # Rust toolchain pinned to the version the Debian image used (rust:1.95).
