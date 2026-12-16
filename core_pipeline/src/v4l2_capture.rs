@@ -1174,14 +1174,18 @@ fn is_decodable(pixelformat: u32) -> bool {
 /// 1. Filter out pixel formats the capture/convert path cannot decode.
 /// 2. Prefer an exact resolution match over any other resolution — a larger
 ///    resolution never replaces an exact-resolution candidate.
-/// 3. Among candidates at that resolution, prefer the device-adjusted format
-///    priority (MacroSilicon devices rank YUYV above MJPG) — a higher-than-
-///    target fps never outranks a better format (NV12@60 beats MJPG@120).
+/// 3. Prefer candidates whose fps meets the target — a candidate "meets"
+///    the target when fps ≥ target × (1 − [`FPS_TOLERANCE`]), so 59.94
+///    meets 60 — over candidates that fall short.
 /// 4. Then the resolution closest to the target (minimal |pixels −
-///    target_pixels| among non-exact candidates, ties to the larger), then
-///    the fps closest to the target. A candidate "meets" the target when
-///    fps ≥ target × (1 − [`FPS_TOLERANCE`]) — 59.94 meets 60 — and meeting
-///    the target outranks format priority.
+///    target_pixels| among non-exact candidates, ties to the larger).
+/// 5. Among candidates that meet the target fps, the device-adjusted format
+///    priority decides (MacroSilicon devices rank YUYV above MJPG), then the
+///    larger resolution, then fps closeness — a higher-than-target fps never
+///    outranks a better format (NV12@60 beats MJPG@120).
+/// 6. Among candidates that fall short of the target fps, fps closeness
+///    outranks format priority: for a 60fps target, MJPG@50 beats YUYV@10
+///    even though YUYV ranks higher on these devices.
 ///
 /// The MacroSilicon special case stays a ranking, not a hard filter: those
 /// cards may lack NV12, and MJPG remains available as a fallback (AGENTS.md:
@@ -1234,13 +1238,18 @@ pub fn negotiate_format(
 /// 1. exact requested resolution (`!exact_res` ascending)
 /// 2. fps meets the target within [`FPS_TOLERANCE`] (`!meets` ascending) —
 ///    59.94 counts as meeting 60
-/// 3. device-adjusted format priority (MacroSilicon: YUYV before MJPG) —
-///    exceeding the target fps is never a reason to prefer a worse format
-///    (NV12@60 beats MJPG@120)
-/// 4. among non-exact resolutions, closeness to the target: minimal
-///    |pixels − target_pixels| (a 1080p candidate beats 2160p for a 1440p
+/// 3. resolution closeness: minimal |pixels − target_pixels| among
+///    non-exact candidates (a 1080p candidate beats 2160p for a 1440p
 ///    target), ties to the larger resolution (`Reverse(pixels)`)
-/// 5. fps closest to the target
+/// 4. The remaining keys depend on whether the candidate meets the target
+///    fps:
+///    - meeting candidates: device-adjusted format priority (MacroSilicon:
+///      YUYV before MJPG), then the larger resolution, then fps closest to
+///      the target. Exceeding the target fps is never a reason to prefer a
+///      worse format (NV12@60 beats MJPG@120).
+///    - falling-short candidates: fps closest to the target first (for a
+///      60fps target, MJPG@50 beats YUYV@10 despite YUYV's higher format
+///      priority), then format priority, then the larger resolution.
 fn select_best_format(
     supported: &[SupportedFormat],
     target: &TargetSpec,
@@ -1265,7 +1274,7 @@ fn select_best_format(
     let target_fps = target.fps as f64;
 
     let mut best: Option<(
-        (bool, bool, u64, usize, std::cmp::Reverse<u64>, f64),
+        (bool, bool, u64, f64, usize, std::cmp::Reverse<u64>, f64),
         NegotiatedFormat,
     )> = None;
 
@@ -1287,18 +1296,36 @@ fn select_best_format(
                 } else {
                     target_pixels - pixels
                 };
-                // Resolution closeness ranks ahead of format priority: for an
-                // exact match res_dist is 0 for every candidate, so priority
-                // still decides there; for non-exact candidates the closest
-                // resolution wins before format preference is considered.
-                let key = (
-                    !exact_res,
-                    !meets,
-                    res_dist,
-                    priority_of(fmt.pixelformat),
-                    std::cmp::Reverse(pixels),
-                    (fps - target_fps).abs(),
-                );
+                let fps_dist = (fps - target_fps).abs();
+                // Candidates that meet the fps target keep the historical
+                // order: resolution closeness, format priority, larger
+                // resolution, fps closeness. Candidates that fall short rank
+                // fps closeness ahead of format priority, so e.g. MJPG@50
+                // beats YUYV@10 for a 60fps target. Both branches share one
+                // tuple type; the unused fps slot is constant within each
+                // branch and never breaks a tie.
+                let key: (bool, bool, u64, f64, usize, std::cmp::Reverse<u64>, f64) =
+                    if meets {
+                        (
+                            !exact_res,
+                            !meets,
+                            res_dist,
+                            0.0,
+                            priority_of(fmt.pixelformat),
+                            std::cmp::Reverse(pixels),
+                            fps_dist,
+                        )
+                    } else {
+                        (
+                            !exact_res,
+                            !meets,
+                            res_dist,
+                            fps_dist,
+                            priority_of(fmt.pixelformat),
+                            std::cmp::Reverse(pixels),
+                            0.0,
+                        )
+                    };
                 let better = match &best {
                     Some((best_key, _)) => key < *best_key,
                     None => true,
@@ -3492,6 +3519,24 @@ mod tests {
                 TargetSpec { width: 2560, height: 1440, fps: 60 },
                 None,
                 Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
+            (
+                "Falling short of the fps target: closeness outranks format priority (MJPG@50 over YUYV@10)",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 10)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 50)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 50, 1)),
             ),
         ];
 
