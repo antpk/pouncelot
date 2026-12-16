@@ -802,6 +802,21 @@ impl WindowManager {
         // Flush pending motion with the OLD delivered mask first so the
         // target sees motion-then-press, never press-then-drag.
         self.force_flush_kvm_mouse();
+        // The force flush can stop early when the channel is Full, leaving
+        // leftover motion in the bucket. If we tried the button now and the
+        // worker had freed a slot in the meantime, the button would OVERTAKE
+        // that leftover pre-click motion (the target would register the
+        // press before the drag that caused it). Snapshot the leftover and
+        // enqueue the button instead: the retry path delivers the snapshot
+        // (old mask) BEFORE the queued masks, preserving motion-then-press.
+        if self.kvm_pending_mouse_dx != 0 || self.kvm_pending_mouse_dy != 0 {
+            debug!("KVM: force flush stopped early (channel full) — snapshotting leftover motion, queueing button 0x{:02X}", self.kvm_mouse_buttons);
+            self.pre_click_motion = (self.kvm_pending_mouse_dx, self.kvm_pending_mouse_dy);
+            self.kvm_pending_mouse_dx = 0;
+            self.kvm_pending_mouse_dy = 0;
+            self.enqueue_pending_button_mask();
+            return;
+        }
         if let Some(ref tx) = self.get_kvm_sender() {
             let buttons = self.kvm_mouse_buttons;
             match tx.try_send(input_forwarder::CH9329Message {
@@ -4029,6 +4044,74 @@ mod tests {
             }
         }
         assert!(!leaked, "no button report may leak after a reset");
+    }
+
+    /// Scope A regression: when force_flush_kvm_mouse stops early on Full
+    /// with leftover motion in the bucket, the button must NOT be sent
+    /// directly (a freed worker slot would let it overtake the leftover
+    /// pre-click motion). The leftover is snapshotted and the button
+    /// enqueued; the retry delivers snapshot-then-button in order.
+    #[test]
+    fn test_forward_mouse_button_snapshots_leftover_when_force_flush_stops_early() {
+        // Capacity 4: three fillers leave exactly one free slot, so the
+        // forced motion flush fills the channel and stops with a remainder.
+        let cap = 4;
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for _ in 0..cap - 1 {
+            let sent = tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            });
+            assert!(sent.is_ok(), "test setup: filling the channel should succeed");
+        }
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            1,
+        );
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.set_kvm_sender(tx);
+
+        // Leftover motion of 300px: the forced flush sends the clamped 127
+        // and stops Full with 173 left in the bucket.
+        wm.kvm_pending_mouse_dx = 300;
+        wm.forward_mouse_button(0x01, true);
+
+        assert_eq!(wm.pending_button_len, 1, "the button is queued, not sent");
+        assert_eq!(wm.pre_click_motion, (173, 0), "the leftover motion is snapshotted");
+        assert_eq!(wm.kvm_pending_mouse_dx, 0, "the bucket is drained into the snapshot");
+        assert_eq!(wm.kvm_delivered_buttons, 0x00, "the button was not sent directly");
+
+        // The channel holds the 3 fillers plus the one flushed motion report.
+        let mut first_reports: Vec<(u8, i8, i8, i8)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                first_reports.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(first_reports, vec![(0x00, 127, 0, 0)], "only the clamped motion went out on the click path");
+
+        // The retry tick delivers the snapshot BEFORE the queued button.
+        wm.retry_pending_kvm_must_deliver();
+        let mut got: Vec<(u8, i8, i8, i8)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                got.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(
+            got,
+            vec![(0x00, 127, 0, 0), (0x00, 46, 0, 0), (0x01, 0, 0, 0)],
+            "leftover motion (old mask) must precede the queued press"
+        );
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(wm.kvm_delivered_buttons, 0x01);
     }
 
     /// Fix #1 regression (second gate): a pending mouse button report must not
