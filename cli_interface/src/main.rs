@@ -245,10 +245,17 @@ fn create_capture_for_feed(
     let device = app_config.devices.get(feed_index)
         .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
 
-    let video_node = device.video_node.as_deref().unwrap_or(&device.by_id);
+    // Prefer the persistent by-id symlink over the /dev/videoN node: node
+    // numbers reorder between boots, the by-id path does not (AGENTS.md).
+    // Fall back to video_node only when by_id is unset/empty.
+    let device_path = if device.by_id.is_empty() {
+        device.video_node.as_deref().unwrap_or(&device.by_id)
+    } else {
+        &device.by_id
+    };
     info!(
         "Creating capture from feed {} — device: {} ({})",
-        feed_index, device.name, video_node
+        feed_index, device.name, device_path
     );
 
     // Build target spec from config (or use defaults)
@@ -275,14 +282,14 @@ fn create_capture_for_feed(
     };
 
     // Try V4L2 first with full config, fall back to auto-detection
-    let mut capture = match VideoCapture::new_v4l2_with_config(video_node, target, controls) {
+    let mut capture = match VideoCapture::new_v4l2_with_config(device_path, target, controls) {
         Ok(capture) => {
             info!("V4L2 capture initialized successfully");
             capture
         }
         Err(e) => {
             warn!("V4L2 init failed, falling back: {}", e);
-            VideoCapture::new_auto(video_node).map_err(|e| format!("Auto-capture failed: {}", e))?
+            VideoCapture::new_auto(device_path).map_err(|e| format!("Auto-capture failed: {}", e))?
         }
     };
 

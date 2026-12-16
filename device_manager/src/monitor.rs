@@ -167,20 +167,23 @@ impl DeviceMonitor {
         };
 
         let thread = std::thread::spawn(move || {
-            let mut state_map = last_known_states.lock().unwrap();
-
-            // Initialize last-known states on first start
-            if state_map.is_empty() {
-                for device_name in registry.device_names() {
-                    if let Some(mapping) = registry.resolve(device_name) {
-                        let state = mapping.state();
-                        state_map.insert(
-                            device_name.to_string(),
-                            DeviceStateRecord::new(state),
-                        );
+            // Initialize last-known states on first start.
+            // The guard MUST be dropped before the loop: scan_and_notify locks
+            // the same mutex, so holding the guard across it self-deadlocks
+            // whenever last_known_states is non-empty at start.
+            {
+                let mut state_map = last_known_states.lock().unwrap();
+                if state_map.is_empty() {
+                    for device_name in registry.device_names() {
+                        if let Some(mapping) = registry.resolve(device_name) {
+                            let state = mapping.state();
+                            state_map.insert(
+                                device_name.to_string(),
+                                DeviceStateRecord::new(state),
+                            );
+                        }
                     }
                 }
-                drop(state_map);
             }
 
             loop {
@@ -332,6 +335,7 @@ fn scan_and_notify(
         // Check for state transition
         if previous_state != current_state {
             // Auto-rebind: update registry paths if device is reconnecting
+            let mut handled_by_rebind = false;
             if auto_rebind
                 && matches!(current_state, DeviceState::Connected)
                 && record.is_ready_for_rescan(reconnect_wait)
@@ -362,10 +366,15 @@ fn scan_and_notify(
                                 old_state: previous_state.clone(),
                                 new_state: current_state.clone(),
                             });
+                            handled_by_rebind = true;
                         }
                     }
                 }
-            } else {
+            }
+            // Devices configured without a video_node (by-id only) never satisfy
+            // the rebind branch above; they must still get the normal transition
+            // handling (state update + callback), not a silent no-op.
+            if !handled_by_rebind {
                 // Normal state transition
                 record.state = current_state.clone();
                 record.last_change = std::time::Instant::now();
@@ -432,6 +441,7 @@ mod tests {
     use crate::registry::DeviceRegistry;
     use std::sync::mpsc;
     use std::time::Duration;
+    use tempfile::TempDir;
 
     /// Helper to create a registry with a device
     fn create_test_registry() -> DeviceRegistry {
@@ -749,5 +759,93 @@ mod tests {
         // Resolve should work
         let mapping = reg_ref.resolve("Test Camera");
         assert!(mapping.is_some());
+    }
+
+    // ============================================================
+    // by-id transition tests (auto-rebind without video_node)
+    // ============================================================
+
+    #[test]
+    fn test_scan_rebind_without_video_node_still_notifies() {
+        let dir = TempDir::new().unwrap();
+        let by_id_dir = dir.path().join("v4l").join("by-id");
+        std::fs::create_dir_all(&by_id_dir).unwrap();
+
+        let link = by_id_dir.join("usb-Cam_12345678-video-index0");
+        // Start dangling so the first scan records Disconnected.
+        std::os::unix::fs::symlink("../../video0", &link).unwrap();
+
+        let mut registry = DeviceRegistry::new();
+        registry
+            .register_from_by_id("Cam".to_string(), link.to_string_lossy().into_owned())
+            .unwrap();
+
+        let config = MonitorConfig {
+            poll_interval: Duration::from_millis(10),
+            // Always "ready for rescan" so the auto-rebind branch is entered.
+            reconnect_wait: Duration::ZERO,
+            auto_rebind: true,
+        };
+        let monitor = DeviceMonitor::new(registry, config);
+
+        // First scan: dangling link → Disconnected recorded, no events.
+        let first = monitor.scan_once();
+        assert!(first.is_empty());
+        assert_eq!(
+            monitor.last_known_state("Cam"),
+            Some(DeviceState::Disconnected)
+        );
+
+        // Now the device "appears". With auto_rebind=true and video_node=None
+        // this used to enter the rebind branch and do nothing: no state update,
+        // no event. It must fall through to the normal transition path.
+        std::fs::write(dir.path().join("video0"), b"dummy").unwrap();
+
+        let events = monitor.scan_once();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].old_state, DeviceState::Disconnected);
+        assert_eq!(events[0].new_state, DeviceState::Connected);
+        assert_eq!(
+            monitor.last_known_state("Cam"),
+            Some(DeviceState::Connected)
+        );
+    }
+
+    #[test]
+    fn test_start_with_prepopulated_states_does_not_deadlock() {
+        let mut registry = DeviceRegistry::new();
+        registry
+            .register_from_by_id(
+                "Test Camera".to_string(),
+                "/dev/v4l/by-id/usb-Test_12345678-video-index0".to_string(),
+            )
+            .unwrap();
+
+        let config = MonitorConfig {
+            poll_interval: Duration::from_millis(10),
+            reconnect_wait: Duration::ZERO,
+            auto_rebind: true,
+        };
+        let monitor = DeviceMonitor::new(registry, config);
+
+        // Pre-populate last_known_states (as a restart with remembered states
+        // would leave it).
+        let _ = monitor.scan_once();
+
+        // Before the fix, start() held the state_map guard while calling
+        // scan_and_notify, which re-locks the same mutex — a self-deadlock
+        // whenever last_known_states was non-empty at start.
+        let handle = monitor.start();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.stop_and_join().is_ok());
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect(
+                "monitor thread did not exit within 5s — start() likely \
+                 deadlocked on the state_map mutex",
+            );
+        assert!(ok);
     }
 }
