@@ -1662,11 +1662,13 @@ impl WindowAppHandler {
             egui_start: Instant::now(),
             overlay_was_live: false,
             frame_dirty: false,
-            last_q_press: Instant::now() - Duration::from_secs(10), // Ensure first 'q' is never a double-tap
+            last_q_press: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now), // Ensure first 'q' is never a double-tap
             new_frame_pending: false,
             // Start "stale" so the first overlay-driven redraw is not delayed
             // by the throttle (same trick as last_q_press).
-            last_overlay_redraw: Instant::now() - Duration::from_secs(10),
+            // checked_sub: Instant subtraction panics if the monotonic clock is
+            // younger than 10 s (autostart right after boot; panic = abort).
+            last_overlay_redraw: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
             last_overlay_generation: 0,
             last_active_edges_mask: 0,
         }
@@ -2823,6 +2825,15 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 window.request_redraw();
             }
             self.last_overlay_redraw = Instant::now();
+            // Consume the one-shot triggers once the redraw is requested. If
+            // render() then bails out (minimised / occluded / acquire failure)
+            // the window is not visible anyway and the OS sends a forced-dirty
+            // RedrawRequested when it is shown again; without this the clear
+            // frame or generation change would re-request every interval forever.
+            if !overlay_live {
+                self.overlay_was_live = false;
+            }
+            self.last_overlay_generation = overlay_generation;
         }
         self.last_active_edges_mask = edges_mask;
 
