@@ -110,6 +110,26 @@ fn osd_alpha(until: Option<Instant>, now: Instant) -> f32 {
     }
 }
 
+/// Alpha envelope of the toggle indicator over its lifetime: linear fade-in
+/// over `TOGGLE_FADE_IN_MS`, hold at 1.0 for `TOGGLE_HOLD_MS`, linear
+/// fade-out over `TOGGLE_FADE_OUT_MS`, and 0.0 once
+/// `TOGGLE_INDICATOR_DURATION_MS` has elapsed. Pure function of `elapsed`
+/// so the envelope boundaries can be tested without sleeping.
+fn toggle_envelope_alpha(elapsed: Duration) -> f32 {
+    let fade_in = Duration::from_millis(TOGGLE_FADE_IN_MS);
+    let hold_end = fade_in + Duration::from_millis(TOGGLE_HOLD_MS);
+    let total = Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS);
+    if elapsed >= total {
+        0.0
+    } else if elapsed < fade_in {
+        (elapsed.as_secs_f32() / (TOGGLE_FADE_IN_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+    } else if elapsed < hold_end {
+        1.0
+    } else {
+        ((total - elapsed).as_secs_f32() / (TOGGLE_FADE_OUT_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+    }
+}
+
 /// Lays out `text` without wrapping so callers can measure and paint it.
 fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
     ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, color))
@@ -533,9 +553,9 @@ impl Overlay {
             Some(v) => v,
             None => return,
         };
-        let elapsed = start.elapsed();
-        let total = Duration::from_millis(TOGGLE_INDICATOR_DURATION_MS);
-        if elapsed >= total {
+        // Alpha envelope: fade in, hold, fade out; 0.0 once finished.
+        let alpha = toggle_envelope_alpha(start.elapsed());
+        if alpha <= 0.0 {
             return;
         }
 
@@ -543,17 +563,6 @@ impl Overlay {
             FeedbackColor::Green => ("KVM ACTIVE", Color32::from_rgb(30, 140, 60)),
             _ => ("KVM PASSIVE", Color32::from_rgb(180, 120, 20)),
         };
-
-        // Alpha envelope: fade in, hold, fade out.
-        let alpha = if elapsed < Duration::from_millis(TOGGLE_FADE_IN_MS) {
-            elapsed.as_secs_f32() / (TOGGLE_FADE_IN_MS as f32 / 1000.0)
-        } else if elapsed < total - Duration::from_millis(TOGGLE_FADE_OUT_MS) {
-            1.0
-        } else {
-            (total - elapsed).as_secs_f32() / (TOGGLE_FADE_OUT_MS as f32 / 1000.0)
-        };
-        let alpha = alpha.clamp(0.0, 1.0);
-        let _ = TOGGLE_HOLD_MS; // hold is the implicit region between the two fades
 
         let galley = layout_text(p.ctx(), label, FontId::proportional(18.0), with_alpha(Color32::WHITE, alpha));
         let pad = Vec2::new(16.0, 8.0);
