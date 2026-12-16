@@ -912,6 +912,23 @@ mod tests {
     }
 
     #[test]
+    fn device_audio_enabled_defaults_to_true_and_honors_explicit_values() {
+        // A device with no `audio_enabled` key falls back to enabled, matching
+        // the audio config default; an explicit value must win in both
+        // directions. The capture-registration path relies on this.
+        let device = ConfigDevice::with_defaults("Test Device", "/dev/v4l/by-id/test-video");
+        assert!(device.is_audio_enabled());
+
+        let yaml = "devices:\n  - name: \"Muted\"\n    by_id: \"/dev/v4l/by-id/muted\"\n    audio_enabled: false\n";
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(!config.devices[0].is_audio_enabled());
+
+        let yaml = "devices:\n  - name: \"Loud\"\n    by_id: \"/dev/v4l/by-id/loud\"\n    audio_enabled: true\n";
+        let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(config.devices[0].is_audio_enabled());
+    }
+
+    #[test]
     fn kvm_block_with_missing_fields_uses_documented_defaults() {
         let yaml = "devices:\n  - name: \"KVM Target\"\n    by_id: \"/dev/v4l/by-id/usb-test-video\"\n    kvm:\n      enabled: true\n";
         let config: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();

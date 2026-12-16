@@ -259,11 +259,13 @@ fn create_capture_for_feed(
         feed_index, device.name, device_path
     );
 
-    // Build target spec from config (or use defaults)
+    // Build target spec from config (or use defaults). A missing or zero
+    // target_fps falls back to 60.
+    let fps = device.target_fps.filter(|&f| f > 0).unwrap_or(60);
     let target = if let Some(res) = &device.target_resolution {
-        V4l2TargetSpec { width: res.width, height: res.height, fps: 60 }
+        V4l2TargetSpec { width: res.width, height: res.height, fps }
     } else {
-        V4l2TargetSpec { width: 1920, height: 1080, fps: 60 }
+        V4l2TargetSpec { width: 1920, height: 1080, fps }
     };
 
     // Build V4L2 controls from config (or use defaults)
@@ -745,8 +747,12 @@ fn main() {
         }
     };
 
-    // Run conversion benchmarks (non-blocking, informational)
-    run_benchmarks();
+    // Conversion benchmarks cost ~150 CPU conversions and would delay the
+    // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
+    if std::env::var("PROJECT_X_STARTUP_BENCHMARK").as_deref() == Ok("1") {
+        info!("PROJECT_X_STARTUP_BENCHMARK=1 set — running startup conversion benchmarks");
+        run_benchmarks();
+    }
 
     // Build device registry from config
     let mut registry = DeviceRegistry::new();
@@ -836,14 +842,11 @@ fn main() {
 
         let mut pipeline = core_pipeline::audio::AudioPipeline::new(audio_config);
 
-        // Register capture streams for all enabled devices (they start lazily)
+        // Register capture streams for all enabled devices (they start lazily).
+        // Use the same per-device gate as the config loop above, so a device's
+        // own `audio_enabled: false` skips registration here too.
         for device in &config.devices {
-            let per_device_audio = config.audio.per_device.get(&device.name);
-            let is_audio_enabled = per_device_audio
-                .and_then(|d| d.audio_enabled)
-                .unwrap_or(config.audio.enabled);
-
-            if !is_audio_enabled {
+            if !device.is_audio_enabled() {
                 continue;
             }
 
@@ -1021,14 +1024,16 @@ fn main() {
     }
 
     // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
-    // Runs every ~10 seconds with CAS-based dedup to avoid double-flush.
-    // Also calls compact() after each flush to prevent unbounded HashMap growth.
+    // Runs every ~10 seconds on a single reporter thread; an elapsed-time check
+    // avoids double-flush. Also calls compact() after each flush to prevent
+    // unbounded HashMap growth.
     #[cfg(feature = "telemetry")]
     {
         use std::sync::{atomic::AtomicU64, Arc};
         let logger_clone = telemetry_logger.clone();
 
-        // CAS counter — initialized with current time to avoid first-run spam.
+        // Last-flush timestamp — initialized with current time to avoid first-run
+        // spam. Written only by this single reporter thread.
         let last_report = Arc::new(AtomicU64::new(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1051,19 +1056,18 @@ fn main() {
                         std::thread::sleep(sleep_duration);
                     }
 
-                    // CAS-based dedup: only one thread gets to flush per 10s window.
-                    // Initialized with current time avoids first-run spam. Clock jumps
-                    // handled because we init last_report with the actual time at startup.
+                    // Elapsed-time dedup: this reporter thread is the only writer of
+                    // last_report and next_flush paces it, so a plain load/store is
+                    // enough. (The old CAS required last_report to equal exactly
+                    // now - 10_000 ms, which never matched after the first window,
+                    // so nothing ever flushed.) Initializing last_report with the
+                    // startup time avoids first-run spam.
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
-                    if last_report.compare_exchange_weak(
-                        now_ms.saturating_sub(10_000),
-                        now_ms,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ).is_ok() {
+                    if now_ms.saturating_sub(last_report.load(Ordering::Relaxed)) >= 10_000 {
+                        last_report.store(now_ms, Ordering::Relaxed);
                         // Acquire the logger and flush to both stdout and file
                         if let Ok(mut logger) = logger_clone.lock() {
                             // Stdout flush (parseable format for benchmarking)
