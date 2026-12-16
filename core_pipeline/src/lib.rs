@@ -21,6 +21,9 @@ pub mod frame_converter;
 pub mod v4l2_capture;
 pub mod cli_discovery;
 
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+
 pub use frame_converter::benchmark_yuv420_to_rgb24;
 pub use frame_converter::YuvPlanePool;
 pub use frame_converter::VideoConverter;

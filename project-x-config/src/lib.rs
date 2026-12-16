@@ -859,6 +859,33 @@ pub struct AppConfig {
     pub state: Option<State>,
 }
 
+impl AppConfig {
+    /// Resolve whether audio is enabled for a device, applying the full
+    /// precedence chain:
+    ///
+    /// 1. global `audio.enabled == false` disables audio for every device;
+    /// 2. otherwise the device's own `audio_enabled` (if set);
+    /// 3. otherwise `audio.per_device[<name>].audio_enabled` (if set);
+    /// 4. otherwise enabled.
+    ///
+    /// [`ConfigDevice::is_audio_enabled`] alone only sees level 2 and ignores
+    /// the global switch and the per-device map; call this instead.
+    pub fn audio_enabled_for(&self, device: &ConfigDevice) -> bool {
+        if !self.audio.enabled {
+            return false;
+        }
+        if let Some(en) = device.audio_enabled {
+            return en;
+        }
+        if let Some(settings) = self.audio.per_device.get(&device.name) {
+            if let Some(en) = settings.audio_enabled {
+                return en;
+            }
+        }
+        true
+    }
+}
+
 // ============================================================
 // Tests
 // ============================================================
@@ -939,5 +966,85 @@ mod tests {
         assert_eq!(kvm.default_mode, "relative");
         assert_eq!(kvm.keyboard_release_delay_ms, 1);
         assert!(kvm.validate().is_ok());
+    }
+
+    fn device_audio_settings(en: Option<bool>) -> DeviceAudioSettings {
+        DeviceAudioSettings {
+            audio_enabled: en,
+            audio_input_device: None,
+            sample_rate: None,
+        }
+    }
+
+    #[test]
+    fn audio_enabled_for_global_disabled_overrides_everything() {
+        let mut config = AppConfig::default();
+        config.audio.enabled = false;
+        // Device explicitly enables audio — global switch still wins.
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.audio_enabled = Some(true);
+        assert!(!config.audio_enabled_for(&device));
+
+        // per-device map also loses to the global switch.
+        config.audio.per_device.insert(
+            "Cam".to_string(),
+            device_audio_settings(Some(true)),
+        );
+        assert!(!config.audio_enabled_for(&device));
+    }
+
+    #[test]
+    fn audio_enabled_for_device_level_setting_wins() {
+        let mut config = AppConfig::default();
+        config.audio.per_device.insert(
+            "Cam".to_string(),
+            device_audio_settings(Some(true)),
+        );
+
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.audio_enabled = Some(false);
+        assert!(!config.audio_enabled_for(&device));
+
+        device.audio_enabled = Some(true);
+        assert!(config.audio_enabled_for(&device));
+    }
+
+    #[test]
+    fn audio_enabled_for_per_device_map_used_when_device_level_unset() {
+        let mut config = AppConfig::default();
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.audio_enabled = None;
+
+        // No per-device entry at all → enabled.
+        assert!(config.audio_enabled_for(&device));
+
+        // per-device entry disables audio for this device only.
+        config.audio.per_device.insert(
+            "Cam".to_string(),
+            device_audio_settings(Some(false)),
+        );
+        assert!(!config.audio_enabled_for(&device));
+
+        // per-device entry present but audio_enabled unset → enabled.
+        config
+            .audio
+            .per_device
+            .insert("Cam".to_string(), device_audio_settings(None));
+        assert!(config.audio_enabled_for(&device));
+
+        // A different device's entry must not apply.
+        config.audio.per_device.clear();
+        config.audio.per_device.insert(
+            "Other".to_string(),
+            device_audio_settings(Some(false)),
+        );
+        assert!(config.audio_enabled_for(&device));
+    }
+
+    #[test]
+    fn audio_enabled_for_defaults_to_enabled() {
+        let config = AppConfig::default();
+        let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        assert!(config.audio_enabled_for(&device));
     }
 }

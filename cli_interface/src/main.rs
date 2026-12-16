@@ -248,9 +248,16 @@ fn create_capture_for_feed(
 
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
     // numbers reorder between boots, the by-id path does not (AGENTS.md).
-    // Fall back to video_node only when by_id is unset/empty.
+    // Fall back to video_node only when by_id is unset/empty; when neither
+    // is set there is no path to open, so fail with an actionable message
+    // instead of handing an empty string down to the V4L2 open.
     let device_path = if device.by_id.is_empty() {
-        device.video_node.as_deref().unwrap_or(&device.by_id)
+        device.video_node.as_deref().ok_or_else(|| {
+            format!(
+                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+                device.name
+            )
+        })?
     } else {
         &device.by_id
     };
@@ -589,6 +596,36 @@ fn run_benchmarks() {
     }
 }
 
+/// Returns true when the command line asks for help/usage output.
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
+}
+
+/// Print a short usage summary and exit. Runs before any device or window
+/// initialization so `--help` never touches hardware or the config file.
+fn handle_help_if_requested(args: &[String]) {
+    if wants_help(args) {
+        print!(
+            "project-x — GPU-accelerated V4L2 capture pipeline\n\
+             \n\
+             Usage:\n\
+             \x20 project-x [OPTIONS]\n\
+             \n\
+             Options:\n\
+             \x20 --list-devices        List detected V4L2 capture devices and exit\n\
+             \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
+             \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
+             \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
+             \x20 -h, --help            Print this help and exit\n\
+             \n\
+             Environment:\n\
+             \x20 PROJECT_X_CONFIG      Config file path (default: ~/.config/project-x/config.yaml)\n\
+             \x20 PROJECT_X_MOCK        Use a mock capture source instead of real devices\n"
+        );
+        std::process::exit(0);
+    }
+}
+
 /// Main entry point for the Project X application.
 ///
 /// # Flow
@@ -611,8 +648,12 @@ fn main() {
     env_logger::init();
     info!("Project X — GPU-Accelerated Frame Pipeline");
 
-    // Early CLI flag check: --list-devices (before any config loading)
     let args: Vec<String> = std::env::args().collect();
+
+    // Early CLI flag check: --help / -h (before any device or window init)
+    handle_help_if_requested(&args);
+
+    // Early CLI flag check: --list-devices (before any config loading)
     if args.iter().any(|a| a == "--list-devices") {
         info!("Listing V4L2 devices (--list-devices flag detected)");
         let devices = cli_discovery::enumerate_v4l2_devices();
@@ -786,12 +827,15 @@ fn main() {
         };
 
         for device in &config.devices {
-            let is_audio_enabled = device.is_audio_enabled();
+            let is_audio_enabled = config.audio_enabled_for(device);
 
             if !is_audio_enabled {
                 debug!(
-                    "Audio disabled for device '{}' (config: audio_enabled=false)",
-                    device.name
+                    "Audio disabled for device '{}' (audio.enabled={}, audio_enabled={:?}, per_device={:?})",
+                    device.name,
+                    config.audio.enabled,
+                    device.audio_enabled,
+                    config.audio.per_device.get(&device.name).map(|s| s.audio_enabled),
                 );
                 continue;
             }
@@ -843,10 +887,11 @@ fn main() {
         let mut pipeline = core_pipeline::audio::AudioPipeline::new(audio_config);
 
         // Register capture streams for all enabled devices (they start lazily).
-        // Use the same per-device gate as the config loop above, so a device's
-        // own `audio_enabled: false` skips registration here too.
+        // Use the same precedence gate as the config loop above (global switch,
+        // device-level setting, then the per-device map), so a device skipped
+        // there is skipped here too.
         for device in &config.devices {
-            if !device.is_audio_enabled() {
+            if !config.audio_enabled_for(device) {
                 continue;
             }
 
@@ -1024,28 +1069,17 @@ fn main() {
     }
 
     // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
-    // Runs every ~10 seconds on a single reporter thread; an elapsed-time check
-    // avoids double-flush. Also calls compact() after each flush to prevent
-    // unbounded HashMap growth.
+    // Runs every 10 seconds on a single reporter thread; next_flush paces the
+    // loop, so each iteration flushes exactly once. Also calls compact() after
+    // each flush to prevent unbounded HashMap growth.
     #[cfg(feature = "telemetry")]
     {
-        use std::sync::{atomic::AtomicU64, Arc};
         let logger_clone = telemetry_logger.clone();
-
-        // Last-flush timestamp — initialized with current time to avoid first-run
-        // spam. Written only by this single reporter thread.
-        let last_report = Arc::new(AtomicU64::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        ));
 
         std::thread::Builder::new()
             .name("telemetry-reporter".into())
             .spawn(move || {
-                use std::sync::atomic::Ordering;
-                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                use std::time::Duration;
 
                 let mut next_flush = std::time::Instant::now() + Duration::from_secs(10);
 
@@ -1056,37 +1090,29 @@ fn main() {
                         std::thread::sleep(sleep_duration);
                     }
 
-                    // Elapsed-time dedup: this reporter thread is the only writer of
-                    // last_report and next_flush paces it, so a plain load/store is
-                    // enough. (The old CAS required last_report to equal exactly
-                    // now - 10_000 ms, which never matched after the first window,
-                    // so nothing ever flushed.) Initializing last_report with the
-                    // startup time avoids first-run spam.
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    if now_ms.saturating_sub(last_report.load(Ordering::Relaxed)) >= 10_000 {
-                        last_report.store(now_ms, Ordering::Relaxed);
-                        // Acquire the logger and flush to both stdout and file
-                        if let Ok(mut logger) = logger_clone.lock() {
-                            // Stdout flush (parseable format for benchmarking)
-                            logger.report_to_stdout();
+                    // next_flush paces this loop, so every iteration flushes
+                    // exactly once — no elapsed-time dedup needed. (The old
+                    // wall-clock check compared against a 10_000 ms threshold
+                    // that Instant/wall-clock drift could keep just out of
+                    // reach, silently skipping flushes.)
+                    // Acquire the logger and flush to both stdout and file
+                    if let Ok(mut logger) = logger_clone.lock() {
+                        // Stdout flush (parseable format for benchmarking)
+                        logger.report_to_stdout();
 
-                            // File flush (JSONL for post-hoc analysis)
-                            let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
-                                Some(p) => p.into_os_string().into_string().unwrap_or_else(
-                                    |_| String::from("~/.config/project-x/telemetry.jsonl"),
-                                ),
-                                None => String::from("~/.config/project-x/telemetry.jsonl"),
-                            };
-                            if let Err(e) = logger.flush_to_file(&path) {
-                                eprintln!("telemetry: file flush failed: {}", e);
-                            }
-
-                            // Compact to prevent unbounded HashMap growth
-                            logger.compact();
+                        // File flush (JSONL for post-hoc analysis)
+                        let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
+                            Some(p) => p.into_os_string().into_string().unwrap_or_else(
+                                |_| String::from("~/.config/project-x/telemetry.jsonl"),
+                            ),
+                            None => String::from("~/.config/project-x/telemetry.jsonl"),
+                        };
+                        if let Err(e) = logger.flush_to_file(&path) {
+                            eprintln!("telemetry: file flush failed: {}", e);
                         }
+
+                        // Compact to prevent unbounded HashMap growth
+                        logger.compact();
                     }
 
                     // Schedule next flush (drift-corrected)
@@ -1299,6 +1325,17 @@ mod tests {
     fn test_resolve_config_path_default() {
         let path = resolve_config_path();
         assert!(path.ends_with("config.yaml"));
+    }
+
+    #[test]
+    fn test_wants_help() {
+        let s = |v: &str| vec![v.to_string()];
+        assert!(wants_help(&s("project-x")) == false);
+        assert!(wants_help(&["project-x".into(), "--help".into()]));
+        assert!(wants_help(&["project-x".into(), "-h".into()]));
+        // Flags that merely contain "help" must not trigger usage output.
+        assert!(wants_help(&s("--list-devices")) == false);
+        assert!(wants_help(&s("-hacked")) == false);
     }
 
     #[test]
