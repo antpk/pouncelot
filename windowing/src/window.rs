@@ -1465,9 +1465,13 @@ impl WindowManager {
         let proxy = event_loop.create_proxy();
         self.event_loop_proxy = Some(proxy.clone());
         // Make the proxy available to the capture thread via the shared holder.
-        *redraw_proxy_holder.lock().unwrap() = Some(proxy.clone());
+        // Poison-safe: a poisoned lock still carries a valid proxy option.
+        *redraw_proxy_holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
         // Also expose to the global signal handler (for graceful `kill` shutdown).
-        *super::SIGNAL_PROXY.lock().unwrap() = Some(proxy.clone());
+        // Poison-safe: if a previous writer panicked, the stored proxy is
+        // still usable — recover it instead of panicking the event-loop
+        // setup path (no .unwrap() in production code).
+        *super::SIGNAL_PROXY.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
 
         let mut handler = WindowAppHandler::new(self);
         event_loop.run_app(&mut handler)?;
