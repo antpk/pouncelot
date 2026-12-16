@@ -624,14 +624,16 @@ impl Overlay {
     }
 
     /// Small bottom-left pill with the KVM connection status, shown only when
-    /// the OSD panel is hidden and the status is not "Connected", so problems
-    /// stay visible.
+    /// the OSD panel is hidden and the status reports a problem ("Disconnected"
+    /// or an "Err..." message from window.rs), so problems stay visible. Other
+    /// statuses ("Connected", "See-only") are not problems — drawing them here
+    /// would leave the pill on screen permanently on see-only targets.
     fn render_kvm_status_pill(&self, p: &egui::Painter, viewport: Rect) {
         if self.is_osd_visible() {
             return;
         }
         let status = match &self.kvm_connection_status {
-            Some(s) if s != "Connected" => s.as_str(),
+            Some(s) if s == "Disconnected" || s.starts_with("Err") => s.as_str(),
             _ => return,
         };
         let color = kvm_status_color(status);
@@ -1052,6 +1054,23 @@ mod tests {
         overlay.set_kvm_connection_status("Connected".to_string());
         let texts = rendered_texts(&overlay);
         assert!(!joined(&texts).contains("Connected"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn kvm_status_pill_hidden_when_see_only() {
+        // "See-only" is not a problem: showing it would leave the pill on
+        // screen permanently on see-only targets. Only "Disconnected" and
+        // "Err..." strings qualify.
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("See-only".to_string());
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("See-only"), "shapes: {texts:?}");
+
+        // Error strings still show.
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Err(serial): timeout".to_string());
+        let texts = rendered_texts(&overlay);
+        assert!(joined(&texts).contains("Err(serial): timeout"), "shapes: {texts:?}");
     }
 
     #[test]
