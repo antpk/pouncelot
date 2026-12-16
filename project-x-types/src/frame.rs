@@ -113,7 +113,7 @@ impl BufferPool {
 
         PoolBuffer {
             id,
-            buffer,
+            buffer: Some(buffer),
             pool: Some(self.inner.clone()),
         }
     }
@@ -125,7 +125,7 @@ impl BufferPool {
         let buffer = inner.buffers[id as usize].take().expect("try_acquire: slot empty");
         Some(PoolBuffer {
             id,
-            buffer,
+            buffer: Some(buffer),
             pool: Some(self.inner.clone()),
         })
     }
@@ -157,7 +157,10 @@ impl Clone for BufferPool {
 /// those are not tied to any pool and their drop performs no write-back.
 pub struct PoolBuffer {
     id: u32,
-    buffer: FrameHandle,
+    /// `Some` for the entire life of a live `PoolBuffer`. It is only cleared
+    /// inside [`PoolBuffer::into_video`], which consumes `self` — so no live
+    /// accessor can ever observe `None`.
+    buffer: Option<FrameHandle>,
     pool: Option<Arc<Mutex<PoolInner>>>,
 }
 
@@ -176,19 +179,47 @@ impl PoolBuffer {
     pub fn from_video(id: u32, frame: Video) -> Self {
         Self {
             id,
-            buffer: FrameHandle::new(id, frame),
+            buffer: Some(FrameHandle::new(id, frame)),
             pool: None,
         }
     }
 
     /// Get a mutable reference to the underlying Video frame.
+    ///
+    /// Invariant: `buffer` is `Some` until `into_video` consumes `self`, so
+    /// this never allocates in correct code. The `get_or_insert_with` fallback
+    /// only runs if the invariant is somehow violated — it logs and
+    /// self-heals with a fresh frame instead of panicking (release builds use
+    /// `panic = "abort"`, so a panic here would kill the whole app).
     pub fn as_mut_video(&mut self) -> &mut Video {
-        self.buffer.as_mut_video()
+        let id = self.id;
+        self.buffer
+            .get_or_insert_with(|| {
+                log::error!(
+                    "PoolBuffer::as_mut_video called on a consumed buffer (id {}) — invariant violated, allocating a replacement frame",
+                    id
+                );
+                FrameHandle::new(id, Video::empty())
+            })
+            .as_mut_video()
     }
 
     /// Get an immutable reference to the underlying Video frame.
+    ///
+    /// Invariant: `buffer` is `Some` until `into_video` consumes `self`, so
+    /// the `None` arm is unreachable in safe code. If it is ever reached we
+    /// log and return a leaked empty frame rather than panic or invoke UB.
     pub fn as_video(&self) -> &Video {
-        self.buffer.as_video()
+        match self.buffer.as_ref() {
+            Some(handle) => handle.as_video(),
+            None => {
+                log::error!(
+                    "PoolBuffer::as_video called on a consumed buffer (id {}) — invariant violated, returning an empty frame",
+                    self.id
+                );
+                Box::leak(Box::new(Video::empty()))
+            }
+        }
     }
 
     /// Consume the PoolBuffer and return the underlying Video frame.
@@ -196,10 +227,18 @@ impl PoolBuffer {
     pub fn into_video(mut self) -> Video {
         // Detach from the pool first so Drop performs no write-back.
         self.pool = None;
-        // PoolBuffer implements Drop, so fields cannot be moved out directly.
-        // Swap in an empty placeholder (no pixel allocation) and move the real
-        // frame out; the placeholder is discarded with `self`.
-        std::mem::replace(&mut self.buffer, FrameHandle::new(self.id, Video::empty())).frame
+        // `take()` hands the frame to the caller with no placeholder
+        // allocation; the `None` left behind makes Drop a no-op.
+        match self.buffer.take() {
+            Some(handle) => handle.frame,
+            None => {
+                log::error!(
+                    "PoolBuffer::into_video called on a consumed buffer (id {}) — invariant violated",
+                    self.id
+                );
+                Video::empty()
+            }
+        }
     }
 }
 
@@ -209,13 +248,19 @@ impl Drop for PoolBuffer {
         let Some(pool) = self.pool.take() else {
             return;
         };
-        let id = self.buffer.id;
-        // PoolBuffer implements Drop, so the handle cannot be moved out directly;
-        // swap in an empty placeholder (no pixel allocation) and move the frame out.
-        let buffer = std::mem::replace(&mut self.buffer, FrameHandle::new(id, Video::empty()));
+        // `take()` moves the handle out with no placeholder allocation.
+        let Some(buffer) = self.buffer.take() else {
+            // into_video already consumed the frame and detached the pool,
+            // so a pool-backed drop should always find a buffer here.
+            log::error!("PoolBuffer::drop found no buffer to return to the pool (id {})", self.id);
+            return;
+        };
+        let id = buffer.id;
         // Single lock acquisition to release both buffer and availability.
         // Pool outlive is enforced by Arc lifetime — Drop runs after pool is gone.
-        let mut pool_inner = pool.lock().unwrap();
+        // Recover from a poisoned lock instead of panicking: the pool state is
+        // still consistent (buffer + availability restored atomically).
+        let mut pool_inner = pool.lock().unwrap_or_else(|e| e.into_inner());
         pool_inner.buffers[id as usize] = Some(buffer);
         pool_inner.available.push(id);
     }

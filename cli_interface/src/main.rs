@@ -41,6 +41,7 @@
 use core_pipeline::{
     benchmark_yuv420_to_rgb24,
     cli_discovery,
+    CaptureOutcome,
     VideoCapture,
 };
 #[cfg(feature = "telemetry")]
@@ -415,7 +416,7 @@ fn spawn_capture_thread(
             // Phase A: Capture + split planes
             let t_phase_a = std::time::Instant::now();
             match core_pipeline::capture_and_split_planes(&mut capture) {
-                Ok(Some((width, height, y_plane, uv_plane))) => {
+                Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane)) => {
                     capture_count += 1;
                     // A successful frame clears the consecutive-error budget.
                     // Without this, `errors` accumulated over the whole thread
@@ -489,7 +490,7 @@ fn spawn_capture_thread(
                         }
                     }
                 }
-                Ok(None) => {
+                Ok(CaptureOutcome::NoFrameYet) => {
                     // No frame available right now — e.g. the capture card has
                     // no HDMI signal (target PC asleep/rebooting), which is a
                     // normal state for a KVM tool. This is NOT an error: do not
@@ -502,10 +503,20 @@ fn spawn_capture_thread(
                     );
                     // Real V4L2 devices already block ~1s inside dqbuf before
                     // reporting no frame; this short sleep only prevents a busy
-                    // spin on sources that return None immediately (mock/EOF).
+                    // spin on sources that return no frame immediately.
                     frame_accumulator = Duration::ZERO;
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
+                }
+                Ok(CaptureOutcome::EndOfStream) => {
+                    // The source is permanently exhausted (file/mock EOF) —
+                    // retrying will never produce a frame again. Exit cleanly
+                    // instead of spinning forever.
+                    info!(
+                        "Capture thread: end of stream after {} captures ({} sent), exiting",
+                        capture_count, send_count
+                    );
+                    break;
                 }
                 Err(e) => {
                     errors += 1;

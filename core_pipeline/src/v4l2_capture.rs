@@ -1407,7 +1407,6 @@ impl V4l2CaptureProvider {
         target: TargetSpec,
         controls: V4l2Controls,
     ) -> Result<Self, String> {
-        eprintln!("V4L2CaptureProvider::new called for {}", device_path);
         info!("Opening V4L2 device: {}", device_path);
 
         // Open device with O_NONBLOCK (some V4L2 drivers require it) + O_CLOEXEC
@@ -1417,20 +1416,20 @@ impl V4l2CaptureProvider {
         };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to open '{}': {}", device_path, err);
+            error!("Failed to open '{}': {}", device_path, err);
             return Err(format!("Failed to open '{}': {}", device_path, err));
         }
-        eprintln!("Device opened, fd={}", fd);
+        debug!("Device opened, fd={}", fd);
 
         // Query capabilities — use syscall-based ioctl to avoid libc variadic-arg issues
         let mut caps: v4l2_capability = unsafe { std::mem::zeroed() };
         if unsafe { v4l2_ioctl(fd, VIDIOC_QUERYCAP, &mut caps as *mut _ as *mut libc::c_void) } < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to query caps (ioctl 0x{:08X}): {}", VIDIOC_QUERYCAP, err);
+            error!("Failed to query caps (ioctl 0x{:08X}): {}", VIDIOC_QUERYCAP, err);
             unsafe { libc::close(fd) };
             return Err(format!("Failed to query device capabilities: {}", err));
         }
-        eprintln!(
+        debug!(
             "Caps queried: {} (caps=0x{:08X}, device_caps=0x{:08X})",
             String::from_utf8_lossy(&caps.card).trim_matches('\0'),
             caps.capabilities,
@@ -1451,12 +1450,12 @@ impl V4l2CaptureProvider {
         info!("Device: {}", card);
 
         // Enumerate device-supported formats
-        eprintln!("Enumerating supported formats...");
+        debug!("Enumerating supported formats...");
         let supported_formats = match enumerate_formats(fd) {
             Ok(formats) => {
-                eprintln!("Found {} supported format(s)", formats.len());
+                debug!("Found {} supported format(s)", formats.len());
                 for fmt in &formats {
-                    eprintln!(
+                    debug!(
                         "  - {} (0x{:08X}): {} size(s)",
                         fmt.description, fmt.pixelformat, fmt.frame_sizes.len()
                     );
@@ -1464,7 +1463,7 @@ impl V4l2CaptureProvider {
                         let fps_strs: Vec<String> = fs.intervals.iter()
                             .map(|iv| format!("{}/{}", iv.numerator, iv.denominator))
                             .collect();
-                        eprintln!(
+                        debug!(
                             "    {}x{} @ [{}]",
                             fs.width, fs.height, fps_strs.join(", ")
                         );
@@ -1473,7 +1472,6 @@ impl V4l2CaptureProvider {
                 formats
             }
             Err(e) => {
-                eprintln!("Format enumeration FAILED: {}", e);
                 log::warn!("Format enumeration failed: {}. Falling back to default negotiation.", e);
                 // Fall through to minimal format negotiation below
                 Vec::new()
@@ -1578,11 +1576,6 @@ impl V4l2CaptureProvider {
             fps_str,
             card
         );
-        eprintln!(
-            "Negotiated format: {} {}x{} @ {}",
-            negotiated.description, negotiated.width, negotiated.height, fps_str
-        );
-
         // Set the negotiated format via VIDIOC_S_FMT
         let mut fmt: v4l2_format = unsafe { std::mem::zeroed() };
         fmt.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1592,7 +1585,7 @@ impl V4l2CaptureProvider {
         pix.pixelformat = negotiated.pixelformat;
         pix.field = V4L2_FIELD_NONE;
 
-        eprintln!("Setting format to {} {}x{}", negotiated.description, negotiated.width, negotiated.height);
+        debug!("Setting format to {} {}x{}", negotiated.description, negotiated.width, negotiated.height);
         if unsafe { v4l2_ioctl(fd, VIDIOC_S_FMT, &mut fmt as *mut _ as *mut libc::c_void) } < 0 {
             // Driver rejected the negotiated format — try YUYV fallback.
             // This commonly happens when:
@@ -1602,10 +1595,6 @@ impl V4l2CaptureProvider {
             let err = std::io::Error::last_os_error();
             warn!("Driver rejected format '{}': {}. Trying YUYV fallback.",
                   negotiated.description, err);
-            eprintln!(
-                "Driver rejected {} — trying YUYV fallback: {}",
-                negotiated.description, err
-            );
 
             // Retry with YUYV at the same resolution
             pix.pixelformat = V4L2_PIX_FMT_YUYV;
@@ -1615,7 +1604,7 @@ impl V4l2CaptureProvider {
 
             if unsafe { v4l2_ioctl(fd, VIDIOC_S_FMT, &mut fmt as *mut _ as *mut libc::c_void) } < 0 {
                 let err2 = std::io::Error::last_os_error();
-                eprintln!("YUYV fallback also failed: {}", err2);
+                error!("YUYV fallback also failed: {}", err2);
                 unsafe { libc::close(fd) };
                 return Err(format!(
                     "Neither {} nor YUYV fallback accepted by driver. {} (NV12), {} (YUYV)",
@@ -1626,8 +1615,8 @@ impl V4l2CaptureProvider {
             // fmt now contains YUYV — G_FMT below will read it back and
             // use the driver-confirmed description path automatically.
         }
-        eprintln!("Format set successfully");
-        eprintln!("V4L2 init: requesting buffers...");
+        debug!("Format set successfully");
+        debug!("V4L2 init: requesting buffers...");
 
         // Read back the actual format the driver accepted via VIDIOC_G_FMT
         let mut fmt_rb: v4l2_format = unsafe { std::mem::zeroed() };
@@ -1650,11 +1639,6 @@ impl V4l2CaptureProvider {
                         actual_desc,
                         actual_pix.pixelformat
                     );
-                    eprintln!(
-                        "Driver changed format {} → {} — retrying with YUYV",
-                        pixelformat_to_string(negotiated.pixelformat),
-                        actual_desc
-                    );
 
                     // Retry with YUYV at the same resolution
                     let yuyv_desc = format!("YUYV (driver changed from {})", negotiated.description);
@@ -1666,7 +1650,7 @@ impl V4l2CaptureProvider {
                     } < 0
                     {
                         let err = std::io::Error::last_os_error();
-                        eprintln!("YUYV fallback also failed: {}", err);
+                        error!("YUYV fallback also failed: {}", err);
                         unsafe { libc::close(fd) };
                         return Err(format!(
                             "Format mismatch and YUYV fallback failed. {} → {}, then YUYV failed: {}",
@@ -1701,7 +1685,7 @@ impl V4l2CaptureProvider {
                     }
                 } else {
                     // Format matches — no change needed
-                    eprintln!(
+                    debug!(
                         "V4L2 init: driver accepted format: {}x{} fmt={} (0x{:08X})",
                         actual_pix.width, actual_pix.height, actual_desc, actual_pix.pixelformat
                     );
@@ -1715,7 +1699,7 @@ impl V4l2CaptureProvider {
                 }
             } else {
                 // G_FMT failed — fall back to negotiated values
-                eprintln!("V4L2 init: VIDIOC_G_FMT not available, using negotiated format");
+                warn!("V4L2 init: VIDIOC_G_FMT not available, using negotiated format");
                 (
                     negotiated.width,
                     negotiated.height,
@@ -1732,12 +1716,12 @@ impl V4l2CaptureProvider {
 
         if unsafe { v4l2_ioctl(fd, VIDIOC_REQBUFS, &mut req as *mut _ as *mut libc::c_void) } < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to request buffers: {}", err);
+            error!("Failed to request buffers: {}", err);
             unsafe { libc::close(fd) };
             return Err(format!("Failed to request buffers: {}", err));
         }
 
-        eprintln!("V4L2 init: requested {} buffers (got {})", 2, req.count);
+        debug!("V4L2 init: requested {} buffers (got {})", 2, req.count);
 
         // Map buffers
         let mut buffers = Vec::with_capacity(req.count as usize);
@@ -1752,7 +1736,7 @@ impl V4l2CaptureProvider {
             } < 0
             {
                 let err = std::io::Error::last_os_error();
-                eprintln!("Failed to query buffer {}: {}", i, err);
+                error!("Failed to query buffer {}: {}", i, err);
                 unsafe { libc::close(fd) };
                 return Err(format!("Failed to query buffer {}: {}", i, err));
             }
@@ -1787,7 +1771,6 @@ impl V4l2CaptureProvider {
                 final_height,
                 pixelformat_to_string(final_pf)
             );
-            eprintln!("V4L2 init: buffer {} mapped: {:p} ({} bytes)", i, addr, buf.length);
         }
 
         // Queue buffers
@@ -1802,12 +1785,12 @@ impl V4l2CaptureProvider {
             } < 0
             {
                 let err = std::io::Error::last_os_error();
-                eprintln!("Failed to queue buffer {}: {}", i, err);
+                error!("Failed to queue buffer {}: {}", i, err);
                 unsafe { libc::close(fd) };
                 return Err(format!("Failed to queue buffer {}: {}", i, err));
             }
         }
-        eprintln!("V4L2 init: all buffers queued");
+        debug!("V4L2 init: all buffers queued");
 
         // Apply V4L2 hardware controls (brightness, contrast, etc.)
         if let Err(e) = apply_controls(fd, device_path, &controls) {
@@ -1821,12 +1804,12 @@ impl V4l2CaptureProvider {
         } < 0
         {
             let err = std::io::Error::last_os_error();
-            eprintln!("Failed to start streaming: {}", err);
+            error!("Failed to start streaming: {}", err);
             unsafe { libc::close(fd) };
             return Err(format!("Failed to start streaming: {}", err));
         }
 
-        eprintln!("V4L2 init: streaming started, ready to capture");
+        info!("V4L2 init: streaming started, ready to capture");
 
         let format_kind = CaptureFormatKind::from_pixelformat(final_pf);
 
@@ -1873,7 +1856,8 @@ impl V4l2CaptureProvider {
                 if let Some(old_idx) = current_idx {
                     let _ = self.qbuf(old_idx);
                 }
-                current_idx = Some(buf.index as usize);
+                let idx = buf.index as usize;
+                current_idx = Some(idx);
 
                 // Drain to latest: check if another completed buffer is immediately available without blocking
                 let mut pollfd = libc::pollfd {
@@ -1886,7 +1870,10 @@ impl V4l2CaptureProvider {
                     // Another buffer is ready — dequeue the fresher one and drop the older one
                     continue;
                 }
-                return Ok(Some(current_idx.unwrap()));
+                // `idx` was just assigned from this successful dequeue, so it
+                // is always Some here — carry the value directly instead of
+                // unwrapping the Option (no panic path, even in release).
+                return Ok(Some(idx));
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::WouldBlock {
