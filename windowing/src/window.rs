@@ -2055,6 +2055,10 @@ impl WindowAppHandler {
                     self.overlay_was_live = overlay.needs_repaint();
                     self.last_overlay_generation = overlay.state_generation();
                 }
+                // Any presented frame (video-driven or overlay-driven) already
+                // repainted the overlay, so the overlay throttle counts from here
+                // — avoids a second render per tick while video is flowing.
+                self.last_overlay_redraw = Instant::now();
 
                 // The frame was drawn and presented; the next redraw needs a
                 // fresh reason (new frame, live overlay, state change).
