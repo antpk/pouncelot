@@ -59,6 +59,43 @@ pub(crate) fn classify_raw_buffer_layout(data_len: usize, width: u32, height: u3
 /// V4L2 buffer flag marking a frame the driver could not capture correctly.
 const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
 
+/// Maximum number of `V4L2_BUF_FLAG_ERROR` buffers `dqbuf` skips within one
+/// call while a good buffer is held. Bounds the worst case where the driver
+/// completes error buffers at frame rate (so the 1 s poll never times out)
+/// while a good frame is already available to return.
+const MAX_ERROR_SKIPS_PER_CALL: usize = 4;
+
+/// What to do when a dequeued buffer carries `V4L2_BUF_FLAG_ERROR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorBufDecision {
+    /// Re-queue the bad buffer and keep draining for a good frame.
+    SkipAndKeepDraining,
+    /// Re-queue the bad buffer and report "no frame yet" — no good buffer is
+    /// held, so never spin forever on a stream of error buffers.
+    SkipAndYieldNoFrame,
+    /// Too many error buffers were skipped while a good one was held — stop
+    /// and hand the held buffer to the caller.
+    StopAndReturnHeld,
+}
+
+/// Pure decision helper for the `V4L2_BUF_FLAG_ERROR` path in `dqbuf`,
+/// extracted so it is unit-testable without hardware.
+///
+/// * `holding_good` — a good (non-error) buffer is currently held and must
+///   NOT be re-queued; it belongs to the caller's next frame.
+/// * `skipped_errors` — how many error buffers this dqbuf call has skipped.
+fn error_buf_decision(holding_good: bool, skipped_errors: usize) -> ErrorBufDecision {
+    if !holding_good {
+        // Nothing good to return: yield immediately so the capture loop can
+        // check shutdown / feed-switch state.
+        ErrorBufDecision::SkipAndYieldNoFrame
+    } else if skipped_errors >= MAX_ERROR_SKIPS_PER_CALL {
+        ErrorBufDecision::StopAndReturnHeld
+    } else {
+        ErrorBufDecision::SkipAndKeepDraining
+    }
+}
+
 /// Effective source row stride for a plane: the driver's `bytesperline` when
 /// it is at least `row_bytes`, otherwise `row_bytes` (drivers that report 0
 /// or a meaningless stride for the layout in use).
@@ -1097,11 +1134,14 @@ fn is_decodable(pixelformat: u32) -> bool {
 /// 1. Filter out pixel formats the capture/convert path cannot decode.
 /// 2. Prefer an exact resolution match over any other resolution — a larger
 ///    resolution never replaces an exact-resolution candidate.
-/// 3. Among candidates at that resolution, prefer the highest fps that meets
-///    the target (within [`FPS_TOLERANCE`]); if none meets it, the closest
-///    fps below the target.
-/// 4. Break remaining ties by device-adjusted format priority (MacroSilicon
-///    devices rank YUYV above MJPG), then by resolution.
+/// 3. Among candidates at that resolution, prefer the device-adjusted format
+///    priority (MacroSilicon devices rank YUYV above MJPG) — a higher-than-
+///    target fps never outranks a better format (NV12@60 beats MJPG@120).
+/// 4. Then the resolution closest to the target (minimal |pixels −
+///    target_pixels| among non-exact candidates, ties to the larger), then
+///    the fps closest to the target. A candidate "meets" the target when
+///    fps ≥ target × (1 − [`FPS_TOLERANCE`]) — 59.94 meets 60 — and meeting
+///    the target outranks format priority.
 ///
 /// The MacroSilicon special case stays a ranking, not a hard filter: those
 /// cards may lack NV12, and MJPG remains available as a fallback (AGENTS.md:
@@ -1152,11 +1192,15 @@ pub fn negotiate_format(
 ///
 /// Candidate ordering (best first):
 /// 1. exact requested resolution (`!exact_res` ascending)
-/// 2. fps meets the target within [`FPS_TOLERANCE`] (`!meets` ascending)
-/// 3. highest fps (`Reverse(fps)`) — for candidates below the target this is
-///    the closest one
-/// 4. device-adjusted format priority (MacroSilicon: YUYV before MJPG)
-/// 5. larger resolution (`Reverse(pixels)`)
+/// 2. fps meets the target within [`FPS_TOLERANCE`] (`!meets` ascending) —
+///    59.94 counts as meeting 60
+/// 3. device-adjusted format priority (MacroSilicon: YUYV before MJPG) —
+///    exceeding the target fps is never a reason to prefer a worse format
+///    (NV12@60 beats MJPG@120)
+/// 4. among non-exact resolutions, closeness to the target: minimal
+///    |pixels − target_pixels| (a 1080p candidate beats 2160p for a 1440p
+///    target), ties to the larger resolution (`Reverse(pixels)`)
+/// 5. fps closest to the target
 fn select_best_format(
     supported: &[SupportedFormat],
     target: &TargetSpec,
@@ -1177,9 +1221,11 @@ fn select_best_format(
     // A candidate meets the target when its fps is at least the target minus
     // the NTSC/PAL tolerance (e.g. 59.94 counts as 60).
     let meets_threshold = target.fps as f64 * (1.0 - FPS_TOLERANCE);
+    let target_pixels = u64::from(target.width) * u64::from(target.height);
+    let target_fps = target.fps as f64;
 
     let mut best: Option<(
-        (bool, bool, std::cmp::Reverse<f64>, usize, std::cmp::Reverse<u64>),
+        (bool, bool, usize, u64, std::cmp::Reverse<u64>, f64),
         NegotiatedFormat,
     )> = None;
 
@@ -1192,12 +1238,22 @@ fn select_best_format(
                 }
                 let exact_res = fs.width == target.width && fs.height == target.height;
                 let meets = fps >= meets_threshold;
+                let pixels = u64::from(fs.width) * u64::from(fs.height);
+                // Distance from the target resolution in pixel count. Only
+                // decisive among non-exact candidates (exact_res leads the
+                // key); ties go to the larger resolution via Reverse(pixels).
+                let res_dist = if pixels >= target_pixels {
+                    pixels - target_pixels
+                } else {
+                    target_pixels - pixels
+                };
                 let key = (
                     !exact_res,
                     !meets,
-                    std::cmp::Reverse(fps),
                     priority_of(fmt.pixelformat),
-                    std::cmp::Reverse(u64::from(fs.width) * u64::from(fs.height)),
+                    res_dist,
+                    std::cmp::Reverse(pixels),
+                    (fps - target_fps).abs(),
                 );
                 let better = match &best {
                     Some((best_key, _)) => key < *best_key,
@@ -1925,8 +1981,11 @@ impl V4l2CaptureProvider {
     /// On `Ok(None)` no buffer is outstanding — nothing needs re-queuing.
     ///
     /// Returns the buffer index and the driver-reported valid data length
-    /// (`bytesused`). Buffers flagged `V4L2_BUF_FLAG_ERROR` are skipped and
-    /// re-queued here, so they never surface to the caller.
+    /// (`bytesused`). Buffers flagged `V4L2_BUF_FLAG_ERROR` are re-queued
+    /// here — never the held buffer, which belongs to the caller — and
+    /// skipped, so they never surface to the caller. A stream of error
+    /// buffers yields `Ok(None)` after [`MAX_ERROR_SKIPS_PER_CALL`] skips
+    /// without a good frame, so the capture loop regains control.
     fn dqbuf(&self) -> Result<Option<(usize, usize)>, String> {
         let mut buf: v4l2_buffer = unsafe { std::mem::zeroed() };
         buf.ty = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1934,19 +1993,37 @@ impl V4l2CaptureProvider {
 
         let mut current_idx: Option<usize> = None;
         let mut current_used: usize = 0;
+        let mut skipped_errors: usize = 0;
 
         loop {
             let ret = unsafe { v4l2_ioctl(self.fd, VIDIOC_DQBUF, &mut buf as *mut _ as *mut libc::c_void) };
             if ret == 0 {
-                // Skip frames the driver flagged as bad: re-queue this buffer
+                // Skip frames the driver flagged as bad: re-queue THIS buffer
                 // right away (dqbuf owns the re-queue, so exactly once) and
-                // keep draining for a good frame.
+                // keep draining for a good frame. The held buffer — if any —
+                // is NOT re-queued here: it belongs to the caller's next
+                // frame, and handing it back to the kernel would allow a
+                // double QBUF and a torn frame when the driver DMAs into it
+                // again.
                 if buf.flags & V4L2_BUF_FLAG_ERROR != 0 {
-                    if let Some(old_idx) = current_idx {
-                        let _ = self.qbuf(old_idx);
-                    }
                     let _ = self.qbuf(buf.index as usize);
-                    continue;
+                    skipped_errors += 1;
+                    match error_buf_decision(current_idx.is_some(), skipped_errors) {
+                        ErrorBufDecision::SkipAndKeepDraining => continue,
+                        // No good buffer held: report "no frame yet" so the
+                        // capture loop can check shutdown / feed-switch state
+                        // instead of spinning forever on error buffers.
+                        ErrorBufDecision::SkipAndYieldNoFrame => return Ok(None),
+                        // Error buffers keep arriving at frame rate while a
+                        // good one is held — hand the held buffer to the
+                        // caller instead of spinning forever.
+                        ErrorBufDecision::StopAndReturnHeld => {
+                            if let Some(idx) = current_idx {
+                                return Ok(Some((idx, current_used)));
+                            }
+                            return Ok(None);
+                        }
+                    }
                 }
                 // If we already dequeued a buffer in this cycle, requeue the older one immediately
                 if let Some(old_idx) = current_idx {
@@ -2005,7 +2082,10 @@ impl V4l2CaptureProvider {
                 }
             } else {
                 if let Some(idx) = current_idx {
-                    return Ok(Some((idx, buf.bytesused as usize)));
+                    // `buf` was reused by the DQBUF that just failed and may
+                    // hold stale fields — report the held buffer's remembered
+                    // payload size, not `buf.bytesused`.
+                    return Ok(Some((idx, current_used)));
                 }
                 return Err(format!("Failed to dequeue buffer: {} (errno={})", err, err.raw_os_error().unwrap_or(-1)));
             }
@@ -3325,6 +3405,57 @@ mod tests {
                 Some("Macrosilicon USB3 Capture"),
                 Some((V4L2_PIX_FMT_YUYV, 1920, 1080, 60, 1)),
             ),
+            (
+                "Higher-than-target fps never beats format priority (NV12@60 over MJPG@120)",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 120)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
+            (
+                "59.94 fps meets a 60 fps target, so priority decides (NV12 over MJPG@60)",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1001, 60000)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60000, 1001)),
+            ),
+            (
+                "No exact resolution: closest pixel count wins (1080p60 for a 1440p60 target)",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![
+                        (1280, 720, vec![(1, 120)]),
+                        (1920, 1080, vec![(1, 60)]),
+                        (3840, 2160, vec![(1, 60)]),
+                    ],
+                )],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
         ];
 
         for (name, supported, target, device, expected) in cases {
@@ -3343,6 +3474,46 @@ mod tests {
                 None => assert!(result.is_none(), "{name}: expected no candidate"),
             }
         }
+    }
+
+    // ---- dqbuf error-buffer decision tests ----
+
+    #[test]
+    fn test_error_buf_decision_no_good_buffer_yields() {
+        // With no good buffer held, the first skipped error buffer must yield
+        // Ok(None) so the capture loop regains control — a stream of error
+        // buffers would otherwise spin forever (frames keep arriving, so the
+        // 1 s poll never times out).
+        assert_eq!(
+            error_buf_decision(false, 1),
+            ErrorBufDecision::SkipAndYieldNoFrame
+        );
+        assert_eq!(
+            error_buf_decision(false, MAX_ERROR_SKIPS_PER_CALL + 100),
+            ErrorBufDecision::SkipAndYieldNoFrame
+        );
+    }
+
+    #[test]
+    fn test_error_buf_decision_holding_good_buffer_is_bounded() {
+        // While a good buffer is held, skip a bounded number of error buffers
+        // and keep draining for a fresh good frame...
+        for n in 1..MAX_ERROR_SKIPS_PER_CALL {
+            assert_eq!(
+                error_buf_decision(true, n),
+                ErrorBufDecision::SkipAndKeepDraining,
+                "skip {n} of {MAX_ERROR_SKIPS_PER_CALL} should keep draining"
+            );
+        }
+        // ...then return the held buffer instead of spinning forever.
+        assert_eq!(
+            error_buf_decision(true, MAX_ERROR_SKIPS_PER_CALL),
+            ErrorBufDecision::StopAndReturnHeld
+        );
+        assert_eq!(
+            error_buf_decision(true, MAX_ERROR_SKIPS_PER_CALL + 1),
+            ErrorBufDecision::StopAndReturnHeld
+        );
     }
 
     // ---- Task 9.2.1: CaptureFormatKind tests ----
