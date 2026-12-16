@@ -1,5 +1,6 @@
 /// Window management using winit + wgpu.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use winit::{
     window::{CursorGrabMode, WindowId},
 };
 
-use crate::config::{InputConfig as AppConfig, WindowConfig};
+use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState, forward_keyboard_input};
 use crate::kvm_manager::KvmManager;
@@ -1628,6 +1629,21 @@ struct WindowAppHandler {
     frame_dirty: bool,
     /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
     last_q_press: Instant,
+    /// Set when a new capture frame was collected this tick; cleared by
+    /// render() after the frame textures are uploaded. Re-renders that only
+    /// repaint the overlay must NOT re-upload the (unchanged) frame textures.
+    new_frame_pending: bool,
+    /// Reference instant for the 16ms overlay-redraw throttle: the last time
+    /// an overlay-driven redraw was requested.
+    last_overlay_redraw: Instant,
+    /// Overlay `state_generation` as of the last render. A change means
+    /// persistent overlay state changed (error / instability / KVM status),
+    /// which must trigger a repaint even without video frames.
+    last_overlay_generation: u64,
+    /// Bitmask of the active edge indicators at the last about_to_wait tick
+    /// (bit 0 = Top, 1 = Bottom, 2 = Left, 3 = Right). A cheap edges-changed
+    /// check without per-tick HashSet allocation.
+    last_active_edges_mask: u8,
 }
 
 impl WindowAppHandler {
@@ -1646,6 +1662,12 @@ impl WindowAppHandler {
             overlay_was_live: false,
             frame_dirty: false,
             last_q_press: Instant::now() - Duration::from_secs(10), // Ensure first 'q' is never a double-tap
+            new_frame_pending: false,
+            // Start "stale" so the first overlay-driven redraw is not delayed
+            // by the throttle (same trick as last_q_press).
+            last_overlay_redraw: Instant::now() - Duration::from_secs(10),
+            last_overlay_generation: 0,
+            last_active_edges_mask: 0,
         }
     }
 
@@ -1753,6 +1775,13 @@ impl WindowAppHandler {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
 
+            // Nothing to draw: return BEFORE acquiring a swapchain texture.
+            // Acquire-and-present without drawing shows stale or undefined
+            // swapchain contents (e.g. ghosted expired overlays).
+            if !self.frame_dirty {
+                return;
+            }
+
             // Update persistent frame texture(s) if new frame available.
             // YUV path: uv_plane non-empty → two-plane upload + GPU-side conversion.
             // RGBA fallback: uv_plane empty → existing single-texture upload.
@@ -1762,13 +1791,18 @@ impl WindowAppHandler {
                 false
             };
 
-            // Phase 1: Texture upload timing
+            // Phase 1: Texture upload timing. Only upload when a NEW frame
+            // was actually received this tick; overlay-only re-renders reuse
+            // the already uploaded frame textures.
             let t_upload = std::time::Instant::now();
-            if let Some((width, height, ref y_data, ref uv_data)) = self.wm.last_frame {
-                if use_yuv_path {
-                    renderer.update_frame_yuv(width, height, y_data, uv_data);
-                } else {
-                    renderer.update_frame_texture(width, height, y_data);
+            if self.new_frame_pending {
+                self.new_frame_pending = false;
+                if let Some((width, height, ref y_data, ref uv_data)) = self.wm.last_frame {
+                    if use_yuv_path {
+                        renderer.update_frame_yuv(width, height, y_data, uv_data);
+                    } else {
+                        renderer.update_frame_texture(width, height, y_data);
+                    }
                 }
             }
             let upload_elapsed = t_upload.elapsed();
@@ -1818,9 +1852,27 @@ impl WindowAppHandler {
             };
             let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-            // Only do full render work if we have a new frame or the overlay changed.
-            // Otherwise just present the existing surface to maintain vsync.
-            if self.frame_dirty {
+            // Check the surface format BEFORE run_ui: the surface texture was
+            // acquired above, and if the format changed (compositor switch)
+            // the egui renderer AND the egui context must be recreated
+            // together. Keeping the old context would never re-upload the
+            // font atlas into the fresh renderer (missing text, or a panic on
+            // partial texture update). The fresh context with default fonts
+            // mirrors WindowAppHandler::new so run_ui emits a full atlas
+            // upload on the next frame.
+            let surface_format = surface_texture.texture.format();
+            if self.egui_renderer.is_none() || self.egui_renderer_format != Some(surface_format) {
+                self.egui_renderer = Some(egui_wgpu::Renderer::new(
+                    &renderer.device,
+                    surface_format,
+                    egui_wgpu::RendererOptions::default(),
+                ));
+                self.egui_renderer_format = Some(surface_format);
+                self.egui_ctx = egui::Context::default();
+                self.egui_ctx.set_fonts(egui::FontDefinitions::default());
+            }
+
+            {
                 // Phase 2: Build egui input in logical points (divided by the
                 // window scale factor) and run the overlay UI. The full output
                 // is tessellated and painted via egui-wgpu after the video pass.
@@ -1833,9 +1885,11 @@ impl WindowAppHandler {
                     .or_default()
                     .native_pixels_per_point = Some(ppp);
                 raw_input.time = Some(self.egui_start.elapsed().as_secs_f64());
-                // Forward mouse position from winit (physical pixels) → egui (logical points).
+                // Forward mouse position from winit (physical pixels) → egui
+                // (logical points). egui's MouseMoved is a RELATIVE delta, so
+                // feed the absolute position via PointerMoved instead.
                 if let Some((mx, my)) = self.wm.last_mouse_pos {
-                    raw_input.events.push(egui::Event::MouseMoved(egui::vec2(mx / ppp, my / ppp)));
+                    raw_input.events.push(egui::Event::PointerMoved(egui::pos2(mx / ppp, my / ppp)));
                 }
                 let active_edges = self.wm.input_manager.active_edges();
                 let full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
@@ -1862,6 +1916,7 @@ impl WindowAppHandler {
                     );
 
                     // Render video frame if available
+                    let mut video_drawn = false;
                     if use_yuv_path {
                         if let Some(bg) = &renderer.yuv_bind_group {
                             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1885,6 +1940,7 @@ impl WindowAppHandler {
                             render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
                             render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                             render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
+                            video_drawn = true;
                         }
                     } else if let Some(bg) = &renderer.video_bind_group {
                         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1908,6 +1964,7 @@ impl WindowAppHandler {
                         render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
                         render_pass.set_index_buffer(renderer.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                         render_pass.draw_indexed(0..renderer.index_count as u32, 0, 0..1);
+                        video_drawn = true;
                     }
 
                     // Paint the egui overlay output on top of the video via egui-wgpu,
@@ -1915,18 +1972,13 @@ impl WindowAppHandler {
                     // surface format and recreated only if the format changes
                     // (compositor switch). egui-wgpu renders to whatever output
                     // format it is given — there is no incompatible-format issue.
-                    let surface_format = surface_texture.texture.format();
-                    if self.egui_renderer.is_none() || self.egui_renderer_format != Some(surface_format) {
-                        self.egui_renderer = Some(egui_wgpu::Renderer::new(
-                            &renderer.device,
-                            surface_format,
-                            egui_wgpu::RendererOptions::default(),
-                        ));
-                        self.egui_renderer_format = Some(surface_format);
-                    }
                     let screen_descriptor = egui_wgpu::ScreenDescriptor {
                         size_in_pixels: [size.width, size.height],
-                        pixels_per_point: ppp,
+                        // egui's own idea of the output resolution/points ratio:
+                        // full_output.pixels_per_point is what run_ui computed
+                        // from native_pixels_per_point, so geometry and the
+                        // tessellated output stay consistent.
+                        pixels_per_point: full_output.pixels_per_point,
                     };
                     let jobs = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                     if let Some(ref mut egui_renderer) = self.egui_renderer {
@@ -1948,7 +2000,15 @@ impl WindowAppHandler {
                                     view: &output_view,
                                     resolve_target: None,
                                     ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Load,
+                                        // No video pass ran this frame (no frame
+                                        // yet / no signal): the attachment holds
+                                        // undefined swapchain contents, so clear
+                                        // instead of loading them.
+                                        load: if video_drawn {
+                                            wgpu::LoadOp::Load
+                                        } else {
+                                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                                        },
                                         store: wgpu::StoreOp::Store,
                                     },
                                     depth_slice: None,
@@ -1964,10 +2024,6 @@ impl WindowAppHandler {
                             let mut pass = pass.forget_lifetime();
                             egui_renderer.render(&mut pass, &jobs, &screen_descriptor);
                         }
-                        // Release textures egui no longer needs.
-                        for id in &full_output.textures_delta.free {
-                            egui_renderer.free_texture(id);
-                        }
                     }
 
                     encoders.push(encoder.finish());
@@ -1978,8 +2034,31 @@ impl WindowAppHandler {
                 let t_submit = std::time::Instant::now();
                 renderer.queue.submit(encoders.into_iter());
 
+                // Release textures egui no longer needs AFTER the submit: the
+                // command buffers referencing them may still be in flight.
+                // Destroying them before submit invalidates those buffers
+                // (egui-wgpu's own winit backend frees after submit for the
+                // same reason).
+                if let Some(ref mut egui_renderer) = self.egui_renderer {
+                    for id in &full_output.textures_delta.free {
+                        egui_renderer.free_texture(id);
+                    }
+                }
+
                 surface_texture.present();
                 let submit_elapsed = t_submit.elapsed();
+
+                // One place owns the overlay liveness/generation bookkeeping
+                // used by the redraw scheduler (about_to_wait) and the
+                // RedrawRequested handlers: record it after a successful draw.
+                if let Some(ref overlay) = self.wm.overlay {
+                    self.overlay_was_live = overlay.needs_repaint();
+                    self.last_overlay_generation = overlay.state_generation();
+                }
+
+                // The frame was drawn and presented; the next redraw needs a
+                // fresh reason (new frame, live overlay, state change).
+                self.frame_dirty = false;
 
                 // Periodic detailed timing log (every 30 frames)
                 if FRAME_COUNTER.load(Ordering::Relaxed) % 30 == 0 {
@@ -1991,12 +2070,7 @@ impl WindowAppHandler {
                         size.width, size.height,
                         if use_yuv_path { "YUV" } else { "RGBA" });
                 }
-            } else {
-                // No new frame - just present the existing surface (vsync only, minimal GPU work)
-                surface_texture.present();
             }
-            // Single present call - matches the single get_current_texture() above.
-            // (handled above inside if/else)
 
             // Suboptimal acquire: frame was presented, now realign the surface
             // config so the next acquire is clean.
@@ -2019,7 +2093,10 @@ impl WindowAppHandler {
 
     fn handle_window_command(&mut self, cmd: WindowCommand) {
         match cmd {
-            WindowCommand::Frame(frame) => { self.wm.handle_frame(frame); }
+            WindowCommand::Frame(frame) => {
+                self.wm.handle_frame(frame);
+                self.new_frame_pending = true;
+            }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
             WindowCommand::Hide => { self.wm.hide(); }
@@ -2042,15 +2119,23 @@ impl WindowAppHandler {
                 if let Some(latest_frame) = collected.pop() {
                     self.wm.handle_frame(latest_frame);
                 }
+                self.new_frame_pending |= collected_count > 0;
                 let handle_elapsed = t_handle_start.elapsed();
 
-                // Mark dirty when we received frames, while a timed overlay
-                // element is live (OSD fade, feedback flash, KVM toggle), or on
-                // the live→not-live transition (one extra frame to clear it).
-                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
-                let overlay_transition_off = self.overlay_was_live && !overlay_needs_repaint;
-                self.overlay_was_live = overlay_needs_repaint;
-                self.frame_dirty = collected_count > 0 || overlay_needs_repaint || overlay_transition_off;
+                // Dirty when we received frames, while a timed overlay element
+                // is live (OSD fade, feedback flash, KVM toggle), on the
+                // live→not-live transition (one extra frame to clear it), or
+                // when persistent overlay state changed. overlay_was_live and
+                // last_overlay_generation are owned by render() — never
+                // written here.
+                let overlay_live = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
+                let generation_changed = self
+                    .wm
+                    .overlay
+                    .as_ref()
+                    .map_or(false, |o| o.state_generation() != self.last_overlay_generation);
+                self.frame_dirty =
+                    collected_count > 0 || overlay_live || self.overlay_was_live || generation_changed;
 
                 // Render immediately - don't wait for next about_to_wait
                 self.render();
@@ -2388,15 +2473,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 if let Some(latest_frame) = collected.pop() {
                     self.wm.handle_frame(latest_frame);
                 }
+                self.new_frame_pending |= collected_count > 0;
                 let handle_elapsed = t_handle_start.elapsed();
 
-                // Mark dirty when we received frames, while a timed overlay
-                // element is live (OSD fade, feedback flash, KVM toggle), or on
-                // the live→not-live transition (one extra frame to clear it).
-                let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
-                let overlay_transition_off = self.overlay_was_live && !overlay_needs_repaint;
-                self.overlay_was_live = overlay_needs_repaint;
-                self.frame_dirty = collected_count > 0 || overlay_needs_repaint || overlay_transition_off;
+                // An OS expose (or any winit-originated redraw) always needs a
+                // real repaint — never acquire-and-present a stale surface.
+                // Overlay liveness bookkeeping lives in render().
+                self.frame_dirty = true;
                 self.render();
 
                 let redraw_elapsed = redraw_start.elapsed();
@@ -2662,19 +2745,39 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
 
-        // Keep redrawing while a timed overlay element is live (OSD fade,
-        // feedback flash, KVM toggle indicator) even without new video frames.
-        // request_redraw() is cheap: no blocking, no allocation.
-        let overlay_needs_repaint = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
-        if overlay_needs_repaint {
+        // Throttled overlay repaint scheduling: while a timed overlay element
+        // is live (OSD fade, feedback flash, KVM toggle), request redraws at
+        // most every 16ms — requesting on every event-loop pass while an
+        // overlay is live spins a core under Mailbox/Immediate present modes.
+        // Also request the final clear frame when an overlay expires (which
+        // used to leave a frozen overlay on screen when no video arrives),
+        // and redraw when persistent overlay state changed (error /
+        // instability / KVM status via state_generation, or the edge
+        // indicators via the cheap bitmask).
+        let overlay_live = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
+        let overlay_generation = self.wm.overlay.as_ref().map_or(0, |o| o.state_generation());
+        let edges_mask = active_edges_mask(self.wm.input_manager.active_edges());
+        let generation_changed =
+            overlay_generation != self.last_overlay_generation
+                || edges_mask != self.last_active_edges_mask;
+        if overlay_redraw_due(
+            overlay_live,
+            self.overlay_was_live,
+            generation_changed,
+            self.last_overlay_redraw.elapsed(),
+        ) {
             if let Some(window) = &self.wm.window {
                 window.request_redraw();
             }
+            self.last_overlay_redraw = Instant::now();
         }
+        self.last_active_edges_mask = edges_mask;
 
         // Set the next wake-up time to ~16ms from now (one frame at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
-        // to check for pending frames. If a redraw is requested via the proxy,
+        // — within the 16ms overlay-redraw throttle interval, so throttled
+        // overlay repaints still happen while an overlay is live — and checks
+        // for pending frames. If a redraw is requested via the proxy,
         // it will wake immediately.
         let next_wake = std::time::Instant::now() + std::time::Duration::from_millis(16);
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_wake));
@@ -2875,15 +2978,74 @@ fn mouse_send_allowed(len: usize, capacity: usize) -> bool {
     len < limit
 }
 
+/// Minimum spacing between overlay-driven repaints (one frame at 60Hz).
+/// Requesting a redraw on every event-loop pass while an overlay is live
+/// spins a full core under Mailbox/Immediate present modes; throttling to
+/// this interval keeps the fade/flash animations smooth without the spin.
+const OVERLAY_REDRAW_INTERVAL_MS: u64 = 16;
+
+/// Pure decision helper for overlay-driven redraw scheduling.
+///
+/// A redraw is due when:
+/// - a timed overlay element is live (`live`), throttled to at most one
+///   redraw per 16ms so a Mailbox/Immediate present mode cannot spin a core;
+/// - the previous frame had a live element and this one does not
+///   (`was_live && !live`) — the one-shot clear frame that wipes the expired
+///   overlay, never throttled away;
+/// - persistent overlay state changed (`generation_changed`: error /
+///   instability / KVM status via `state_generation`, or edge indicators),
+///   which also bypasses the throttle because it is a one-shot change.
+///
+/// Pure helper — no state, unit-testable in isolation.
+fn overlay_redraw_due(
+    live: bool,
+    was_live: bool,
+    generation_changed: bool,
+    since_last_overlay_redraw: Duration,
+) -> bool {
+    if !(live || was_live || generation_changed) {
+        return false;
+    }
+    // The clear frame (overlay just expired) and persistent-state changes
+    // must never be throttled away.
+    if (was_live && !live) || generation_changed {
+        return true;
+    }
+    since_last_overlay_redraw >= Duration::from_millis(OVERLAY_REDRAW_INTERVAL_MS)
+}
+
+/// Cheap bitmask over the active edge set (max 4 bits) so the redraw
+/// scheduler can detect edge-indicator changes without a per-tick
+/// allocation. Pure helper — no state, unit-testable in isolation.
+fn active_edges_mask(edges: &HashSet<Edge>) -> u8 {
+    let mut mask = 0u8;
+    if edges.contains(&Edge::Top) {
+        mask |= 1;
+    }
+    if edges.contains(&Edge::Bottom) {
+        mask |= 2;
+    }
+    if edges.contains(&Edge::Left) {
+        mask |= 4;
+    }
+    if edges.contains(&Edge::Right) {
+        mask |= 8;
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
 
-        apply_key_press_supersede, clamp_to_i8_with_remainder, cycle_feed_index,
-        local_shortcut_allowed, mouse_send_allowed, next_mouse_report, AppConfig, WindowConfig,
-        WindowManager,
+        active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
+        cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
+        overlay_redraw_due, AppConfig, WindowConfig, WindowManager,
     };
 
+    use crate::config::Edge;
+    use std::collections::HashSet;
+    use std::time::Duration;
     use winit::event::ElementState;
 
     #[test]
@@ -4491,6 +4653,74 @@ mod tests {
         assert!(wm.kvm_target_unavailable);
         assert!(!wm.pending_release_all);
         assert!(!wm.pending_key_release);
+    }
+
+    #[test]
+    fn overlay_redraw_throttles_live_overlay() {
+        // Live within the throttle window: no redraw due yet.
+        assert!(!overlay_redraw_due(
+            true, true, false, Duration::from_millis(5)
+        ));
+        // Live after 16ms have passed: redraw due.
+        assert!(overlay_redraw_due(
+            true, true, false, Duration::from_millis(16)
+        ));
+        // First frame of a newly live overlay is still throttled (spaced out
+        // like every other live-overlay redraw).
+        assert!(!overlay_redraw_due(
+            true, false, false, Duration::from_millis(0)
+        ));
+    }
+
+    #[test]
+    fn overlay_redraw_clear_frame_bypasses_throttle() {
+        // Overlay just expired (was live, not live now): the one-shot clear
+        // frame must be requested even at 0ms since the last redraw.
+        assert!(overlay_redraw_due(
+            false, true, false, Duration::from_millis(0)
+        ));
+        assert!(overlay_redraw_due(
+            false, true, false, Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn overlay_redraw_generation_change_bypasses_throttle() {
+        // Persistent overlay state changed: redraw immediately, even while
+        // throttled and even with nothing live.
+        assert!(overlay_redraw_due(
+            true, true, true, Duration::from_millis(0)
+        ));
+        assert!(overlay_redraw_due(
+            false, false, true, Duration::from_millis(0)
+        ));
+    }
+
+    #[test]
+    fn overlay_redraw_idle_never_fires() {
+        // Nothing live, no transition, no state change: never request a
+        // redraw, no matter how much time passed.
+        assert!(!overlay_redraw_due(
+            false, false, false, Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn active_edges_mask_encodes_all_four_edges() {
+        assert_eq!(active_edges_mask(&HashSet::new()), 0);
+
+        let mut edges = HashSet::new();
+        edges.insert(Edge::Top);
+        assert_eq!(active_edges_mask(&edges), 1);
+
+        edges.insert(Edge::Bottom);
+        assert_eq!(active_edges_mask(&edges), 3);
+
+        edges.insert(Edge::Left);
+        assert_eq!(active_edges_mask(&edges), 7);
+
+        edges.insert(Edge::Right);
+        assert_eq!(active_edges_mask(&edges), 15);
     }
 }
 
