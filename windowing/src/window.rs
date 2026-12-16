@@ -160,6 +160,11 @@ pub struct WindowManager {
     /// pending; cleared together with pending_mouse_buttons on delivery,
     /// disconnect or reset. Fixed-size — no allocation on the hot path.
     pre_click_motion: (i32, i32),
+    /// Scroll-wheel clicks deferred while a mouse button report is pending:
+    /// a wheel report sent now would overtake the button report on the
+    /// wire. Accumulated (saturating) here and delivered after the button
+    /// report goes out. Fixed-size — no allocation on the hot path.
+    pending_wheel: i8,
     /// ReleaseAll commands that could not be flushed to an OLD target during
     /// a feed switch (its channel was Full). Each entry is that old target's
     /// sender; retried every tick until delivered or the channel disconnects,
@@ -230,6 +235,7 @@ impl WindowManager {
             pending_toggle_forward: None,
             pending_mouse_buttons: false,
             pre_click_motion: (0, 0),
+            pending_wheel: 0,
             pending_old_target_releases: Vec::new(),
             kvm_target_unavailable: false,
             kvm_state: KvmState::Passive,
@@ -390,6 +396,7 @@ impl WindowManager {
         self.pending_key_release = false;
         self.pending_mouse_buttons = false;
         self.pre_click_motion = (0, 0);
+        self.pending_wheel = 0;
         // A fresh Active session starts with clean button masks: the local
         // mask and the delivered mask both reset, so the first motion report
         // of the new session cannot carry a stale press.
@@ -653,6 +660,7 @@ impl WindowManager {
         self.kvm_last_mouse_pos = None;
         self.pending_mouse_buttons = false;
         self.pre_click_motion = (0, 0);
+        self.pending_wheel = 0;
     }
 
     /// Force-flush ALL pending coalesced mouse motion (past the headroom
@@ -678,26 +686,69 @@ impl WindowManager {
         }
     }
 
-    /// Send a KVM scroll-wheel report. Flushes coalesced motion first (same
-    /// order as forward_mouse_button) so the target sees the motion that
-    /// preceded the scroll, and carries the delivered button mask (what the
-    /// target actually holds), not the newer local mask which may be ahead on
-    /// a pending button retry.
+    /// Send a KVM scroll-wheel report. While a mouse button report is
+    /// pending, the wheel is deferred into `pending_wheel` instead: a wheel
+    /// report sent now would overtake the button report on the wire. The
+    /// deferred value is delivered by retry_pending_kvm_must_deliver once
+    /// the button report is out. Otherwise flushes coalesced motion first
+    /// (same order as forward_mouse_button) so the target sees the motion
+    /// that preceded the scroll, then delivers the accumulated wheel with
+    /// the delivered button mask (what the target actually holds), not the
+    /// newer local mask which may be ahead on a pending button retry.
     fn send_kvm_wheel(&mut self, wheel_val: i8) {
         if wheel_val == 0 || !self.kvm_active_state() {
             return;
         }
+        if self.pending_mouse_buttons {
+            // A button report must not be overtaken — defer the wheel until
+            // it is delivered (the retry loop flushes it afterwards).
+            self.pending_wheel = self.pending_wheel.saturating_add(wheel_val);
+            return;
+        }
         self.force_flush_kvm_mouse();
-        if let Some(ref tx) = self.get_kvm_sender() {
-            let _ = tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::SendMouse {
-                    buttons: self.kvm_delivered_buttons,
-                    dx: 0,
-                    dy: 0,
-                    wheel: wheel_val,
-                },
-            });
+        self.pending_wheel = self.pending_wheel.saturating_add(wheel_val);
+        self.flush_pending_kvm_wheel();
+    }
+
+    /// Deliver the wheel accumulated in `pending_wheel` (see send_kvm_wheel).
+    /// Best-effort: a full channel or a still-pending button report / a
+    /// pending ReleaseAll (a SendMouse report carries the button mask and
+    /// must never precede the release that clears it) keeps the value armed
+    /// for a later tick; a disconnected channel clears it and marks the
+    /// target unavailable, like every other KVM send.
+    fn flush_pending_kvm_wheel(&mut self) {
+        if self.pending_wheel == 0 || self.pending_mouse_buttons {
+            return;
+        }
+        if self.pending_release_all || !self.kvm_active_state() || self.kvm_target_unavailable {
+            return;
+        }
+        let Some(tx) = self.get_kvm_sender() else {
+            return;
+        };
+        let send_result = tx.try_send(input_forwarder::CH9329Message {
+            id: 0,
+            command: input_forwarder::Command::SendMouse {
+                buttons: self.kvm_delivered_buttons,
+                dx: 0,
+                dy: 0,
+                wheel: self.pending_wheel,
+            },
+        });
+        // The sender borrow ends with try_send; the match arms may mutate self.
+        match send_result {
+            Ok(()) => {
+                debug!("KVM: deferred wheel delivered");
+                self.pending_wheel = 0;
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                debug!("KVM: deferred wheel channel FULL — will retry");
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                warn!("KVM: deferred wheel channel DISCONNECTED — target unavailable");
+                self.kvm_target_unavailable = true;
+                self.pending_wheel = 0;
+            }
         }
     }
 
@@ -977,6 +1028,12 @@ impl WindowManager {
             // The retry delivered this mask — the target now holds it.
             self.kvm_delivered_buttons = buttons_for_retry;
         }
+
+        // A wheel deferred while a button report was pending (send_kvm_wheel)
+        // goes out now. The helper self-gates (still-pending button, pending
+        // ReleaseAll, disconnect, inactive) and runs every tick, so a wheel
+        // whose button was delivered elsewhere is picked up here too.
+        self.flush_pending_kvm_wheel();
 
         // Flush leftover coalesced mouse motion (a clamp remainder, or
         // motion deferred while the channel was full) — but ONLY as part
@@ -3820,12 +3877,12 @@ mod tests {
         );
     }
 
-    /// While a button report is pending retry, the wheel must NOT drag the
-    /// coalesced motion out ahead of it (that motion would overtake the
-    /// button report); only the wheel report goes out, carrying the
-    /// DELIVERED mask — not the newer local mask.
+    /// Fix #3: while a button report is pending, a wheel event must NOT
+    /// overtake it — the wheel defers into pending_wheel and goes out only
+    /// after the button report is delivered, carrying the fresh delivered
+    /// mask. The held coalesced motion stays gated until then too.
     #[test]
-    fn test_wheel_report_uses_delivered_mask_while_button_pending() {
+    fn test_wheel_during_pending_button_delivered_after_button() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut wm = WindowManager::new(
             WindowConfig::default(),
@@ -3841,7 +3898,7 @@ mod tests {
         }
         wm.set_kvm_sender(tx);
         // The target holds L (0x01); the local mask is ahead (R also held,
-        // report still pending), so the wheel must NOT carry the newer mask.
+        // report still pending).
         wm.kvm_delivered_buttons = 0x01;
         wm.kvm_mouse_buttons = 0x03;
         wm.pending_mouse_buttons = true;
@@ -3850,33 +3907,45 @@ mod tests {
         wm.kvm_pending_mouse_dx = 40;
         wm.kvm_pending_mouse_dy = 0;
 
-        wm.send_kvm_wheel(-40);
-
+        // Two wheel ticks during the pending button: deferred, nothing sent.
+        wm.send_kvm_wheel(-2);
+        wm.send_kvm_wheel(-2);
+        assert_eq!(
+            wm.pending_wheel,
+            -4,
+            "wheel clicks accumulate while the button report is pending"
+        );
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             msgs.push(msg);
         }
         assert_eq!(
             msgs.len(),
-            1,
-            "expected only the wheel report (motion held while a button is pending), got {}",
+            0,
+            "the wheel must not overtake the pending button report, got {} message(s)",
             msgs.len()
         );
-        match &msgs[0].command {
-            input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } => {
-                assert_eq!(
-                    *buttons,
-                    0x01,
-                    "wheel must carry the delivered mask, not the newer local mask"
-                );
-                assert_eq!(*dx, 0);
-                assert_eq!(*dy, 0);
-                assert_eq!(*wheel, -40);
-            }
-            other => panic!("expected wheel report, got {:?}", other),
-        }
         // The held motion stays accumulated for after the button delivery.
         assert_eq!(wm.kvm_pending_mouse_dx, 40);
+
+        // The retry delivers the pending button report (latest mask), then
+        // the deferred wheel (fresh delivered mask), then the held motion.
+        wm.retry_pending_kvm_must_deliver();
+
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let input_forwarder::Command::SendMouse { buttons, dx, dy, wheel } = msg.command {
+                got.push((buttons, dx, dy, wheel));
+            }
+        }
+        assert_eq!(
+            got,
+            vec![(0x03, 0, 0, 0), (0x03, 0, 0, -4), (0x03, 40, 0, 0)],
+            "sequence must be button -> deferred wheel -> held motion"
+        );
+        assert_eq!(wm.pending_wheel, 0);
+        assert!(!wm.pending_mouse_buttons);
+        assert_eq!(wm.kvm_delivered_buttons, 0x03);
     }
 
     #[test]
