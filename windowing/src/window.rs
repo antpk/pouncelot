@@ -127,6 +127,18 @@ pub struct WindowManager {
     kvm_last_mouse_pos: Option<(i32, i32)>,
     /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
     kvm_mouse_buttons: u8,
+    /// Accumulated mouse delta waiting to be sent (coalescing).
+    /// Only one mouse report in flight at a time; accumulate the rest.
+    kvm_pending_mouse_dx: i32,
+    kvm_pending_mouse_dy: i32,
+    /// Whether a mouse report is currently in flight (waiting to be sent).
+    kvm_mouse_in_flight: bool,
+    /// Must-deliver pending flags for critical commands that must not be dropped.
+    /// Set when try_send returns Full; retried on next event or AboutToWait.
+    pending_release_all: bool,
+    pending_key_release: bool,
+    /// Set to true when the KVM target is disconnected; stops retrying pending commands.
+    kvm_target_unavailable: bool,
     /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
     /// Legacy: deprecated, use kvm_manager for per-target state tracking.
     /// KVM toggle state — legacy backing field.
@@ -180,6 +192,12 @@ impl WindowManager {
             kvm_sender: None,
             kvm_last_mouse_pos: None,
             kvm_mouse_buttons: 0,
+            kvm_pending_mouse_dx: 0,
+            kvm_pending_mouse_dy: 0,
+            kvm_mouse_in_flight: false,
+            pending_release_all: false,
+            pending_key_release: false,
+            kvm_target_unavailable: false,
             kvm_state: KvmState::Passive,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
             focused: false,
@@ -330,7 +348,7 @@ impl WindowManager {
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
         if let Some(ref tx) = self.get_kvm_sender() {
             info!("KVM: sent ToggleForward(true) via sender");
-            let _ = tx.send(input_forwarder::CH9329Message {
+            let _ = tx.try_send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ToggleForward(true),
             });
@@ -355,17 +373,30 @@ impl WindowManager {
         }
         // Send ToggleForward(false) to stop relaying input to target.
         if let Some(ref tx) = self.get_kvm_sender() {
-            let _ = tx.send(input_forwarder::CH9329Message {
+            let _ = tx.try_send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ToggleForward(false),
             });
         }
         // Send ReleaseAll to clear any stuck keys on the target (safety net).
+        // This is a must-deliver command: if Full, set pending flag for retry.
         if let Some(ref tx) = self.get_kvm_sender() {
-            let _ = tx.send(input_forwarder::CH9329Message {
+            match tx.try_send(input_forwarder::CH9329Message {
                 id: 0,
                 command: input_forwarder::Command::ReleaseAll,
-            });
+            }) {
+                Ok(()) => {
+                    debug!("KVM: ReleaseAll sent on toggle to passive");
+                }
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    debug!("KVM: ReleaseAll channel FULL — will retry");
+                    self.pending_release_all = true;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("KVM: channel DISCONNECTED — target unavailable");
+                    self.kvm_target_unavailable = true;
+                }
+            }
         }
         // Amber/yellow pulse overlay to confirm passive state.
         if let Some(ref mut overlay) = self.overlay {
@@ -1590,13 +1621,24 @@ impl WindowAppHandler {
                     }
                 } else {
                     // KeyUp — send a release to clear the CH9329's latched key state.
-                    if self.wm.get_kvm_sender().is_some() {
-                        let _ = self.wm.get_kvm_sender().unwrap().try_send(
-                            input_forwarder::CH9329Message {
-                                id: 0,
-                                command: input_forwarder::Command::ReleaseKeys,
+                    // This is a must-deliver command: if Full, set pending flag for retry.
+                    if let Some(ref tx) = self.wm.get_kvm_sender() {
+                        match tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ReleaseKeys,
+                        }) {
+                            Ok(()) => {
+                                debug!("KVM: ReleaseKeys sent on key up");
                             }
-                        );
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                debug!("KVM: ReleaseKeys channel FULL — will retry");
+                                self.wm.pending_key_release = true;
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                warn!("KVM: channel DISCONNECTED — target unavailable");
+                                self.wm.kvm_target_unavailable = true;
+                            }
+                        }
                     }
                 }
             } else if event.state == winit::event::ElementState::Pressed {
@@ -1684,6 +1726,30 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Track whether the Project X window has focus.
                 // The triple-Ctrl gesture only fires when this is true.
                 debug!("Window focused: {}", focused);
+                
+                // Bug 3: Release keys on focus loss while KVM is Active to prevent stuck modifiers.
+                if !*focused && self.wm.kvm_active_state() {
+                    debug!("KVM: focus lost while Active — queuing ReleaseAll to prevent stuck keys");
+                    if let Some(ref tx) = self.wm.get_kvm_sender() {
+                        match tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ReleaseAll,
+                        }) {
+                            Ok(()) => {
+                                debug!("KVM: ReleaseAll sent on focus loss");
+                            }
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                debug!("KVM: ReleaseAll channel FULL — will retry");
+                                self.wm.pending_release_all = true;
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                warn!("KVM: channel DISCONNECTED — target unavailable");
+                                self.wm.kvm_target_unavailable = true;
+                            }
+                        }
+                    }
+                }
+                
                 self.wm.focused = *focused;
             }
             WindowEvent::Resized(size) => {
@@ -1691,27 +1757,83 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     renderer.resize(size.width, size.height);
                 }
             }
-            WindowEvent::Destroyed => { event_loop.exit(); }
+            WindowEvent::Destroyed => {
+                // Bug 3: Best-effort ReleaseAll on exit to prevent stuck keys on target.
+                if self.wm.kvm_active_state() {
+                    debug!("KVM: app exiting — best-effort ReleaseAll to prevent stuck keys");
+                    if let Some(ref tx) = self.wm.get_kvm_sender() {
+                        let _ = tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ReleaseAll,
+                        });
+                    }
+                }
+                event_loop.exit();
+            }
             // Forward mouse events for edge detection, cursor visibility, and egui.
             WindowEvent::CursorMoved { device_id: _, position } => {
                 // KVM cursor tracking and forwarding (only when active + window has focus).
                 // Cursor moves relative to the last position, forwarded to target system.
+                // Uses coalescing: accumulate delta, send only when previous was accepted.
                 if self.wm.kvm_active_state() {
                     let px = position.x as i32;
                     let py = position.y as i32;
                     if let Some((old_x, old_y)) = self.wm.kvm_last_mouse_pos {
-                        // Calculate delta, saturating to i8 range (-127..127)
-                        let dx = (px - old_x).max(-127_i32).min(127) as i8;
-                        let dy = (py - old_y).max(-127_i32).min(127) as i8;
-                        if dx != 0 || dy != 0 {
+                        // Accumulate delta in pending fields
+                        self.wm.kvm_pending_mouse_dx += px - old_x;
+                        self.wm.kvm_pending_mouse_dy += py - old_y;
+                        
+                        // Try to send if not already in flight
+                        if !self.wm.kvm_mouse_in_flight {
+                            // Copy state to avoid borrow conflicts
+                            let mut pending_dx = self.wm.kvm_pending_mouse_dx;
+                            let mut pending_dy = self.wm.kvm_pending_mouse_dy;
+                            let mut in_flight = true;
+                            let mut send_result = None;
+                            
                             if let Some(ref tx) = self.wm.get_kvm_sender() {
-                                let _ = tx.try_send(input_forwarder::CH9329Message {
-                                    id: 0,
-                                    command: input_forwarder::Command::SendMouse {
-                                        buttons: self.wm.kvm_mouse_buttons,
-                                        dx, dy, wheel: 0,
-                                    },
-                                });
+                                // Clamp to i8 range and carry remainder
+                                let (dx, dx_remainder) = clamp_to_i8_with_remainder(pending_dx);
+                                let (dy, dy_remainder) = clamp_to_i8_with_remainder(pending_dy);
+                                
+                                if dx != 0 || dy != 0 {
+                                    // Update pending state with remainders
+                                    pending_dx = dx_remainder;
+                                    pending_dy = dy_remainder;
+                                    
+                                    // Try to send
+                                    send_result = Some(tx.try_send(input_forwarder::CH9329Message {
+                                        id: 0,
+                                        command: input_forwarder::Command::SendMouse {
+                                            buttons: self.wm.kvm_mouse_buttons,
+                                            dx, dy, wheel: 0,
+                                        },
+                                    }));
+                                } else {
+                                    in_flight = false;
+                                }
+                            } else {
+                                in_flight = false;
+                            }
+                            
+                            // Update fields after borrow is released
+                            self.wm.kvm_pending_mouse_dx = pending_dx;
+                            self.wm.kvm_pending_mouse_dy = pending_dy;
+                            self.wm.kvm_mouse_in_flight = in_flight;
+                            
+                            // Handle send result
+                            if let Some(Ok(())) = send_result {
+                                debug!("KVM mouse sent");
+                            } else if let Some(Err(crossbeam_channel::TrySendError::Full(_))) = send_result {
+                                // Channel full: carry the delta back and retry later
+                                debug!("KVM mouse channel FULL — will retry");
+                                self.wm.kvm_pending_mouse_dx += pending_dx;
+                                self.wm.kvm_pending_mouse_dy += pending_dy;
+                                self.wm.kvm_mouse_in_flight = false;
+                            } else if let Some(Err(crossbeam_channel::TrySendError::Disconnected(_))) = send_result {
+                                warn!("KVM mouse channel DISCONNECTED — target unavailable");
+                                self.wm.kvm_target_unavailable = true;
+                                self.wm.kvm_mouse_in_flight = false;
                             }
                         }
                     }
@@ -1865,6 +1987,70 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             self.wm.set_device_status(request.new_status);
         }
 
+        // Retry pending must-deliver KVM commands (key releases, ReleaseAll)
+        // These are critical and must not be dropped; retry until successful or disconnected.
+        if !self.wm.kvm_target_unavailable {
+            // Copy pending flags to avoid borrow conflicts
+            let mut should_retry_release_all = self.wm.pending_release_all;
+            let mut should_retry_key_release = self.wm.pending_key_release;
+            let mut got_disconnected = false;
+            
+            if should_retry_release_all || should_retry_key_release {
+                if let Some(ref tx) = self.wm.get_kvm_sender() {
+                    // Retry pending ReleaseAll (highest priority)
+                    if should_retry_release_all {
+                        match tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ReleaseAll,
+                        }) {
+                            Ok(()) => {
+                                debug!("KVM: retry ReleaseAll succeeded");
+                                should_retry_release_all = false;
+                            }
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                // Still full, will retry next cycle
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
+                                got_disconnected = true;
+                                should_retry_release_all = false;
+                                should_retry_key_release = false;
+                            }
+                        }
+                    }
+                    
+                    // Retry pending key release
+                    if should_retry_key_release && !should_retry_release_all {
+                        match tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ReleaseKeys,
+                        }) {
+                            Ok(()) => {
+                                debug!("KVM: retry ReleaseKeys succeeded");
+                                should_retry_key_release = false;
+                            }
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                // Still full, will retry next cycle
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
+                                got_disconnected = true;
+                                should_retry_release_all = false;
+                                should_retry_key_release = false;
+                            }
+                        }
+                    }
+                }
+            }
+            
+            // Update flags after borrow is released
+            if got_disconnected {
+                self.wm.kvm_target_unavailable = true;
+            }
+            self.wm.pending_release_all = should_retry_release_all;
+            self.wm.pending_key_release = should_retry_key_release;
+        }
+
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
 
@@ -2012,9 +2198,31 @@ fn cycle_feed_index(active_feed: usize, device_count: usize, next: bool) -> Opti
     Some(dev + 1)
 }
 
+/// Clamp a value to the i8 range (-128..=127) and return the clamped value plus the remainder.
+/// Used for mouse motion coalescing: accumulate large deltas, send clamped portions.
+///
+/// # Examples
+/// ```ignore
+/// let (clamped, remainder) = clamp_to_i8_with_remainder(200);
+/// assert_eq!(clamped, 127);
+/// assert_eq!(remainder, 73);
+/// ```
+fn clamp_to_i8_with_remainder(value: i32) -> (i8, i32) {
+    const MAX: i32 = 127;
+    const MIN: i32 = -128;
+    
+    if value > MAX {
+        (MAX as i8, value - MAX)
+    } else if value < MIN {
+        (MIN as i8, value - MIN)
+    } else {
+        (value as i8, 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cycle_feed_index, local_shortcut_allowed};
+    use super::{clamp_to_i8_with_remainder, cycle_feed_index, local_shortcut_allowed};
     use winit::event::ElementState;
 
     #[test]
@@ -2076,6 +2284,159 @@ mod tests {
         assert_eq!(cycle_feed_index(3, 2, false), Some(2));
         assert_eq!(cycle_feed_index(2, 2, true), Some(2));
         assert_eq!(cycle_feed_index(99, 1, false), Some(1));
+    }
+
+    #[test]
+    fn test_clamp_to_i8_with_remainder_zero() {
+        let (clamped, remainder) = clamp_to_i8_with_remainder(0);
+        assert_eq!(clamped, 0);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn test_clamp_to_i8_with_remainder_within_range() {
+        let (clamped, remainder) = clamp_to_i8_with_remainder(50);
+        assert_eq!(clamped, 50);
+        assert_eq!(remainder, 0);
+
+        let (clamped, remainder) = clamp_to_i8_with_remainder(-50);
+        assert_eq!(clamped, -50);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn test_clamp_to_i8_with_remainder_positive_overflow() {
+        // 200 exceeds MAX (127) by 73
+        let (clamped, remainder) = clamp_to_i8_with_remainder(200);
+        assert_eq!(clamped, 127);
+        assert_eq!(remainder, 73);
+
+        // 128 is just over the boundary
+        let (clamped, remainder) = clamp_to_i8_with_remainder(128);
+        assert_eq!(clamped, 127);
+        assert_eq!(remainder, 1);
+
+        // 255 exceeds by 128
+        let (clamped, remainder) = clamp_to_i8_with_remainder(255);
+        assert_eq!(clamped, 127);
+        assert_eq!(remainder, 128);
+    }
+
+    #[test]
+    fn test_clamp_to_i8_with_remainder_negative_overflow() {
+        // -200 exceeds MIN (-128) by -72
+        let (clamped, remainder) = clamp_to_i8_with_remainder(-200);
+        assert_eq!(clamped, -128);
+        assert_eq!(remainder, -72);
+
+        // -129 is just under the boundary
+        let (clamped, remainder) = clamp_to_i8_with_remainder(-129);
+        assert_eq!(clamped, -128);
+        assert_eq!(remainder, -1);
+
+        // -256 exceeds by -128
+        let (clamped, remainder) = clamp_to_i8_with_remainder(-256);
+        assert_eq!(clamped, -128);
+        assert_eq!(remainder, -128);
+    }
+
+    #[test]
+    fn test_clamp_to_i8_with_remainder_at_boundaries() {
+        // Exactly at MAX
+        let (clamped, remainder) = clamp_to_i8_with_remainder(127);
+        assert_eq!(clamped, 127);
+        assert_eq!(remainder, 0);
+
+        // Exactly at MIN
+        let (clamped, remainder) = clamp_to_i8_with_remainder(-128);
+        assert_eq!(clamped, -128);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn test_mouse_coalescing_remainder_carry() {
+        // Simulate accumulating a large delta over multiple events.
+        // First event: accumulate 200px rightward.
+        let mut pending_dx: i32 = 200;
+        
+        // First send attempt: clamp to 127, carry 73.
+        let (dx1, remainder1) = clamp_to_i8_with_remainder(pending_dx);
+        assert_eq!(dx1, 127);
+        assert_eq!(remainder1, 73);
+        
+        // Carry the remainder back for the next send.
+        pending_dx = remainder1;
+        
+        // Second send attempt: send the remaining 73.
+        let (dx2, remainder2) = clamp_to_i8_with_remainder(pending_dx);
+        assert_eq!(dx2, 73);
+        assert_eq!(remainder2, 0);
+        
+        // Total sent: 127 + 73 = 200 ✓
+        assert_eq!(dx1 as i32 + dx2 as i32, 200);
+    }
+
+    #[test]
+    fn test_mouse_coalescing_multiple_clamped_sends() {
+        // Simulate a very large delta requiring multiple sends.
+        let mut pending_dx: i32 = 400;
+        let mut total_sent: i32 = 0;
+        
+        // First send: 127, carry 273.
+        let (dx1, rem1) = clamp_to_i8_with_remainder(pending_dx);
+        pending_dx = rem1;
+        total_sent += dx1 as i32;
+        
+        // Second send: 127, carry 146.
+        let (dx2, rem2) = clamp_to_i8_with_remainder(pending_dx);
+        pending_dx = rem2;
+        total_sent += dx2 as i32;
+        
+        // Third send: 127, carry 19.
+        let (dx3, rem3) = clamp_to_i8_with_remainder(pending_dx);
+        pending_dx = rem3;
+        total_sent += dx3 as i32;
+        
+        // Fourth send: 19, done.
+        let (dx4, rem4) = clamp_to_i8_with_remainder(pending_dx);
+        pending_dx = rem4;
+        total_sent += dx4 as i32;
+        
+        // Verify all sent correctly
+        assert_eq!(total_sent, 400);
+        assert_eq!(pending_dx, 0);
+        assert_eq!(dx1, 127);
+        assert_eq!(dx2, 127);
+        assert_eq!(dx3, 127);
+        assert_eq!(dx4, 19);
+    }
+
+    #[test]
+    fn test_mouse_coalescing_negative_delta() {
+        // Simulate accumulating a large negative delta.
+        let mut pending_dx: i32 = -300;
+        
+        // First send: -128, carry -172.
+        let (dx1, rem1) = clamp_to_i8_with_remainder(pending_dx);
+        assert_eq!(dx1, -128);
+        assert_eq!(rem1, -172);
+        
+        pending_dx = rem1;
+        
+        // Second send: -128, carry -44.
+        let (dx2, rem2) = clamp_to_i8_with_remainder(pending_dx);
+        assert_eq!(dx2, -128);
+        assert_eq!(rem2, -44);
+        
+        pending_dx = rem2;
+        
+        // Third send: -44, done.
+        let (dx3, rem3) = clamp_to_i8_with_remainder(pending_dx);
+        assert_eq!(dx3, -44);
+        assert_eq!(rem3, 0);
+        
+        // Verify total
+        assert_eq!(dx1 as i32 + dx2 as i32 + dx3 as i32, -300);
     }
 }
 

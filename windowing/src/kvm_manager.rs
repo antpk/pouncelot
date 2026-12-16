@@ -504,7 +504,7 @@ impl KvmManager {
                     // CH9329 may still have forwarding active.
                     if new_state == KvmState::Passive {
                         // Send ReleaseAll to current target as safety net
-                        let _ = self.targets[idx].sender.send(CH9329Message {
+                        let _ = self.targets[idx].sender.try_send(CH9329Message {
                             id: 0,
                             command: Command::ReleaseAll,
                         });
