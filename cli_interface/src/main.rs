@@ -1028,28 +1028,17 @@ fn main() {
     }
 
     // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
-    // Runs every ~10 seconds on a single reporter thread; an elapsed-time check
-    // avoids double-flush. Also calls compact() after each flush to prevent
-    // unbounded HashMap growth.
+    // Runs every 10 seconds on a single reporter thread; next_flush paces the
+    // loop, so each iteration flushes exactly once. Also calls compact() after
+    // each flush to prevent unbounded HashMap growth.
     #[cfg(feature = "telemetry")]
     {
-        use std::sync::{atomic::AtomicU64, Arc};
         let logger_clone = telemetry_logger.clone();
-
-        // Last-flush timestamp — initialized with current time to avoid first-run
-        // spam. Written only by this single reporter thread.
-        let last_report = Arc::new(AtomicU64::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        ));
 
         std::thread::Builder::new()
             .name("telemetry-reporter".into())
             .spawn(move || {
-                use std::sync::atomic::Ordering;
-                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                use std::time::Duration;
 
                 let mut next_flush = std::time::Instant::now() + Duration::from_secs(10);
 
@@ -1060,37 +1049,29 @@ fn main() {
                         std::thread::sleep(sleep_duration);
                     }
 
-                    // Elapsed-time dedup: this reporter thread is the only writer of
-                    // last_report and next_flush paces it, so a plain load/store is
-                    // enough. (The old CAS required last_report to equal exactly
-                    // now - 10_000 ms, which never matched after the first window,
-                    // so nothing ever flushed.) Initializing last_report with the
-                    // startup time avoids first-run spam.
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    if now_ms.saturating_sub(last_report.load(Ordering::Relaxed)) >= 10_000 {
-                        last_report.store(now_ms, Ordering::Relaxed);
-                        // Acquire the logger and flush to both stdout and file
-                        if let Ok(mut logger) = logger_clone.lock() {
-                            // Stdout flush (parseable format for benchmarking)
-                            logger.report_to_stdout();
+                    // next_flush paces this loop, so every iteration flushes
+                    // exactly once — no elapsed-time dedup needed. (The old
+                    // wall-clock check compared against a 10_000 ms threshold
+                    // that Instant/wall-clock drift could keep just out of
+                    // reach, silently skipping flushes.)
+                    // Acquire the logger and flush to both stdout and file
+                    if let Ok(mut logger) = logger_clone.lock() {
+                        // Stdout flush (parseable format for benchmarking)
+                        logger.report_to_stdout();
 
-                            // File flush (JSONL for post-hoc analysis)
-                            let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
-                                Some(p) => p.into_os_string().into_string().unwrap_or_else(
-                                    |_| String::from("~/.config/project-x/telemetry.jsonl"),
-                                ),
-                                None => String::from("~/.config/project-x/telemetry.jsonl"),
-                            };
-                            if let Err(e) = logger.flush_to_file(&path) {
-                                eprintln!("telemetry: file flush failed: {}", e);
-                            }
-
-                            // Compact to prevent unbounded HashMap growth
-                            logger.compact();
+                        // File flush (JSONL for post-hoc analysis)
+                        let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
+                            Some(p) => p.into_os_string().into_string().unwrap_or_else(
+                                |_| String::from("~/.config/project-x/telemetry.jsonl"),
+                            ),
+                            None => String::from("~/.config/project-x/telemetry.jsonl"),
+                        };
+                        if let Err(e) = logger.flush_to_file(&path) {
+                            eprintln!("telemetry: file flush failed: {}", e);
                         }
+
+                        // Compact to prevent unbounded HashMap growth
+                        logger.compact();
                     }
 
                     // Schedule next flush (drift-corrected)
