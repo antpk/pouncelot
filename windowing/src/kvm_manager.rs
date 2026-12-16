@@ -499,16 +499,16 @@ impl KvmManager {
                     );
                     self.targets[idx].set_kvm_state(new_state);
 
-                    // If transitioning to passive, also release all keys on the OLD target's worker.
-                    // This handles the case where we switch feeds mid-toggle: the previous feed's
-                    // CH9329 may still have forwarding active.
-                    if new_state == KvmState::Passive {
-                        // Send ReleaseAll to current target as safety net
-                        let _ = self.targets[idx].sender.try_send(CH9329Message {
-                            id: 0,
-                            command: Command::ReleaseAll,
-                        });
-                    }
+                    // NOTE: ReleaseAll on the Passive transition is owned by
+                    // window.rs — WindowManager::toggle_to_passive sends it
+                    // via the active sender and latches pending_release_all
+                    // for retry when the channel is Full (must-deliver
+                    // path). Do NOT duplicate it here: a second best-effort
+                    // ReleaseAll would race the window's retry path and could
+                    // arrive after a newer key press. WindowManager is the
+                    // only caller of this method, and it always follows the
+                    // Active → Passive transition with toggle_to_passive,
+                    // which owns the release.
                 }
             }
         }

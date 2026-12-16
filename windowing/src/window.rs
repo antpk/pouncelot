@@ -359,6 +359,13 @@ impl WindowManager {
         // Re-activating KVM clears the disconnect latch: one stale failure
         // must not disable KVM forever.
         self.kvm_target_unavailable = false;
+        // Pending must-deliver releases belong to the PREVIOUS Active
+        // session: toggle_to_passive already sent (or latched for retry) a
+        // ReleaseAll for it. Carrying them into the new session could
+        // release keys the user is holding right after re-activating.
+        self.pending_release_all = false;
+        self.pending_key_release = false;
+        self.pending_mouse_buttons = false;
         let has_manager = self.kvm_manager.is_some();
         let feed_idx = self.active_feed;
         info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
@@ -550,6 +557,72 @@ impl WindowManager {
         self.pending_mouse_buttons = false;
     }
 
+    /// Best-effort flush of pending ReleaseAll/ReleaseKeys — called before a
+    /// new key press is forwarded so the pending release for the PREVIOUS
+    /// key state reaches the target before the new press replaces its state
+    /// (an accepted SendKeys report REPLACES the chip's latched keyboard
+    /// state, so a release that arrives after a newer press would release
+    /// the key the user is now holding).
+    ///
+    /// Never blocks: try_send only. On `Full` the flags stay set and
+    /// `about_to_wait` keeps retrying; the press-side supersede rule (see
+    /// `apply_key_press_supersede`) then handles the case where the retry
+    /// would arrive too late. On `Disconnected` the target is latched
+    /// unavailable and both flags clear.
+    fn flush_pending_key_releases(&mut self) {
+        if !self.kvm_active_state() || self.kvm_target_unavailable {
+            return;
+        }
+        if !self.pending_release_all && !self.pending_key_release {
+            return;
+        }
+        // Clone the sender handle (an Rc-like bump) so the borrow of `self`
+        // ends here — the match arms below assign pending flags.
+        let Some(tx) = self.get_kvm_sender().cloned() else {
+            return;
+        };
+        if self.pending_release_all {
+            match tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseAll,
+            }) {
+                Ok(()) => {
+                    debug!("KVM: pending ReleaseAll flushed before key press");
+                    self.pending_release_all = false;
+                }
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    debug!("KVM: pending ReleaseAll still FULL — leaving for about_to_wait retry");
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("KVM: channel DISCONNECTED — target unavailable");
+                    self.kvm_target_unavailable = true;
+                    self.pending_release_all = false;
+                    self.pending_key_release = false;
+                }
+            }
+        }
+        if self.pending_key_release {
+            match tx.try_send(input_forwarder::CH9329Message {
+                id: 0,
+                command: input_forwarder::Command::ReleaseKeys,
+            }) {
+                Ok(()) => {
+                    debug!("KVM: pending ReleaseKeys flushed before key press");
+                    self.pending_key_release = false;
+                }
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    debug!("KVM: pending ReleaseKeys still FULL — leaving for about_to_wait retry");
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("KVM: channel DISCONNECTED — target unavailable");
+                    self.kvm_target_unavailable = true;
+                    self.pending_release_all = false;
+                    self.pending_key_release = false;
+                }
+            }
+        }
+    }
+
     /// Update the triple-Ctrl gesture time window.
     pub fn set_toggle_window(&mut self, duration: Duration) {
         self.gesture_detector.set_window_duration(duration);
@@ -625,6 +698,35 @@ impl WindowManager {
             let now = Instant::now();
             debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
 
+            // Ordering fix: the pending must-deliver flags (ReleaseAll /
+            // ReleaseKeys / mouse-button resend) belong to the OLD target.
+            // Best-effort flush them to the current sender NOW — while
+            // get_kvm_sender() still points at the old target — then drop
+            // them. A retry after the switch would deliver a stale release
+            // to the NEW target, which never saw the key presses.
+            if self.pending_release_all || self.pending_key_release || self.pending_mouse_buttons {
+                if let Some(ref tx) = self.get_kvm_sender() {
+                    match tx.try_send(input_forwarder::CH9329Message {
+                        id: 0,
+                        command: input_forwarder::Command::ReleaseAll,
+                    }) {
+                        Ok(()) => {
+                            debug!("KVM: feed switch — pending ReleaseAll flushed to old target");
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            warn!("KVM: feed switch — channel FULL, old-target release DROPPED (never deliver stale releases to the new target)");
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            warn!("KVM: feed switch — channel DISCONNECTED, old-target release dropped");
+                        }
+                    }
+                }
+                self.pending_release_all = false;
+                self.pending_key_release = false;
+                self.pending_mouse_buttons = false;
+                self.pending_toggle_forward = None;
+                self.reset_kvm_mouse_state();
+            }
             // Switch KVM target (per-target CH9329 management — Story F.1).
             if let Some(ref mut manager) = self.kvm_manager {
                 if let Err(e) = manager.switch_target(device_index) {
@@ -1767,9 +1869,32 @@ impl WindowAppHandler {
             let focused = self.wm.is_focused();
             if kvm_active && focused {
                 if event.state == winit::event::ElementState::Pressed {
+                    // Ordering fix: a pending ReleaseAll/ReleaseKeys refers to
+                    // the PREVIOUS key state. Flush it to the target BEFORE
+                    // the new press goes out, so the target sees
+                    // release-then-press and a late retry in about_to_wait
+                    // can never release the key the user is now holding.
+                    self.wm.flush_pending_key_releases();
+                    let mut press_accepted = false;
                     if let Some(sender) = self.wm.get_kvm_sender() {
                         let mod_byte = self.wm.input_manager.modifiers().to_mod_byte();
-                        forward_keyboard_input(&code, mod_byte, sender);
+                        press_accepted = forward_keyboard_input(&code, mod_byte, sender);
+                    }
+                    // An ACCEPTED press report replaced the chip's keyboard
+                    // state, so any release still pending is stale: supersede
+                    // it (see apply_key_press_supersede for the rule).
+                    let (release_all, key_release, mouse_buttons) = apply_key_press_supersede(
+                        press_accepted,
+                        self.wm.pending_release_all,
+                        self.wm.pending_key_release,
+                    );
+                    self.wm.pending_release_all = release_all;
+                    self.wm.pending_key_release = key_release;
+                    if mouse_buttons {
+                        // The superseded ReleaseAll also owned the mouse-button
+                        // release: re-send the (now all-up) button mask so the
+                        // target's mouse buttons are not left stuck down.
+                        self.wm.pending_mouse_buttons = true;
                     }
                 } else {
                     // KeyUp — send a release to clear the CH9329's latched key state.
@@ -1797,6 +1922,41 @@ impl WindowAppHandler {
                 debug!("handle_keyboard_input: key {:?} NOT forwarded — kvm_active={}, focused={}", code, kvm_active, focused);
             }
         }
+    }
+}
+
+/// Decide how a freshly ACCEPTED key press supersedes pending must-deliver
+/// releases (pure — no side effects, unit-tested).
+///
+/// A `SendKeys` report REPLACES the CH9329's latched keyboard state with the
+/// new key. If a `ReleaseKeys` or `ReleaseAll` is still pending delivery when
+/// a newer press is accepted, retrying it later would release the key the
+/// user is now holding — so the pending keyboard release is stale and must be
+/// dropped.
+///
+/// A pending `ReleaseAll` also owns the mouse-button release. When it is
+/// superseded, the keyboard side is cleared but `pending_mouse_buttons` must
+/// be set so `about_to_wait` re-sends the current (all-up after
+/// `reset_kvm_mouse_state`) button mask and the target's mouse buttons are
+/// not left stuck down.
+///
+/// Returns `(pending_release_all, pending_key_release, mouse_buttons_resend)`
+/// — the new values for the three pending flags.
+fn apply_key_press_supersede(
+    press_accepted: bool,
+    pending_release_all: bool,
+    pending_key_release: bool,
+) -> (bool, bool, bool) {
+    if !press_accepted {
+        // The press never reached the target — the chip state is unchanged,
+        // so the pending releases are still valid. Leave everything as is.
+        (pending_release_all, pending_key_release, false)
+    } else {
+        // The accepted press replaced the chip's keyboard state: any pending
+        // keyboard release is stale. A pending ReleaseAll is also superseded
+        // for the keyboard, but its mouse-button release must survive as a
+        // button-mask resend.
+        (false, false, pending_release_all)
     }
 }
 
@@ -2094,7 +2254,26 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, cmd: WindowCommand) {
         match cmd {
-            WindowCommand::Shutdown => { _event_loop.exit(); }
+            WindowCommand::Shutdown => {
+                // Best-effort KVM cleanup before exit: release any keys the
+                // user may still be holding down and stop forwarding on the
+                // current target. Errors are ignored (the app is exiting);
+                // never block the event loop — try_send only.
+                if self.wm.kvm_active_state() {
+                    if let Some(ref tx) = self.wm.get_kvm_sender() {
+                        let _ = tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ReleaseAll,
+                        });
+                        let _ = tx.try_send(input_forwarder::CH9329Message {
+                            id: 0,
+                            command: input_forwarder::Command::ToggleForward(false),
+                        });
+                        debug!("KVM: Shutdown — best-effort ReleaseAll + ToggleForward(false) sent");
+                    }
+                }
+                _event_loop.exit();
+            }
             _ => { self.handle_window_command(cmd); }
         }
     }
@@ -2456,8 +2635,9 @@ fn mouse_send_allowed(len: usize, capacity: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_to_i8_with_remainder, cycle_feed_index, local_shortcut_allowed,
-        mouse_send_allowed, next_mouse_report, AppConfig, WindowConfig, WindowManager,
+        apply_key_press_supersede, clamp_to_i8_with_remainder, cycle_feed_index,
+        local_shortcut_allowed, mouse_send_allowed, next_mouse_report, AppConfig, WindowConfig,
+        WindowManager,
     };
     use winit::event::ElementState;
 
@@ -2834,6 +3014,129 @@ mod tests {
 
         assert_eq!(wm.kvm_pending_mouse_dx, 50);
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn test_apply_key_press_supersede_not_accepted_keeps_pending() {
+        // The press never reached the chip (Full/Disconnected/skipped key):
+        // the latched keyboard state is unchanged, so pending releases stay
+        // valid and nothing becomes a mouse resend.
+        assert_eq!(apply_key_press_supersede(false, true, true), (true, true, false));
+        assert_eq!(apply_key_press_supersede(false, true, false), (true, false, false));
+        assert_eq!(apply_key_press_supersede(false, false, true), (false, true, false));
+        assert_eq!(apply_key_press_supersede(false, false, false), (false, false, false));
+    }
+
+    #[test]
+    fn test_apply_key_press_supersede_accepted_drops_stale_release() {
+        // An accepted press REPLACED the chip's keyboard state: a pending
+        // ReleaseKeys is stale (retrying it would release the key the user
+        // is now holding) and must be dropped, with no mouse resend.
+        assert_eq!(apply_key_press_supersede(true, false, true), (false, false, false));
+        assert_eq!(apply_key_press_supersede(true, false, false), (false, false, false));
+    }
+
+    #[test]
+    fn test_apply_key_press_supersede_accepted_release_all_becomes_mouse_resend() {
+        // An accepted press supersedes the pending ReleaseAll's keyboard
+        // half, but its mouse-button release survives as a button-mask
+        // resend so the target's mouse buttons are not left stuck down.
+        assert_eq!(apply_key_press_supersede(true, true, false), (false, false, true));
+        assert_eq!(apply_key_press_supersede(true, true, true), (false, false, true));
+    }
+
+    #[test]
+    fn test_flush_pending_key_releases_sends_and_clears() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_sender(tx);
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+
+        wm.flush_pending_key_releases();
+
+        assert!(!wm.pending_release_all);
+        assert!(!wm.pending_key_release);
+        // ReleaseAll goes out first, then ReleaseKeys (same priority as the
+        // about_to_wait retry path) — the target sees the old key state
+        // released before the new press lands.
+        let mut commands = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            commands.push(msg.command);
+        }
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(commands[0], input_forwarder::Command::ReleaseAll));
+        assert!(matches!(commands[1], input_forwarder::Command::ReleaseKeys));
+    }
+
+    #[test]
+    fn test_flush_pending_key_releases_full_leaves_flags_for_retry() {
+        // Bounded channel filled: the flush must never block — on Full the
+        // flag stays set and about_to_wait keeps retrying.
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let filler = input_forwarder::CH9329Message {
+            id: 0,
+            command: input_forwarder::Command::ReleaseAll,
+        };
+        assert!(tx.try_send(filler).is_ok());
+
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_sender(tx);
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.pending_release_all = true;
+
+        wm.flush_pending_key_releases();
+
+        assert!(wm.pending_release_all);
+    }
+
+    #[test]
+    fn test_flush_pending_key_releases_disconnected_latches_unavailable() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(rx);
+
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_sender(tx);
+        #[allow(deprecated)]
+        {
+            wm.kvm_active = true;
+        }
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+
+        wm.flush_pending_key_releases();
+
+        assert!(wm.kvm_target_unavailable);
+        assert!(!wm.pending_release_all);
+        assert!(!wm.pending_key_release);
     }
 }
 
