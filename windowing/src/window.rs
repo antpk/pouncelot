@@ -1893,6 +1893,21 @@ impl WindowAppHandler {
                     raw_input.events.push(egui::Event::PointerMoved(egui::pos2(mx / ppp, my / ppp)));
                 }
                 let active_edges = self.wm.input_manager.active_edges();
+                // Capture overlay liveness/generation AT DRAW TIME: run_ui
+                // evaluates the overlay's timers, so an element that was drawn
+                // here but expires before the post-present bookkeeping runs
+                // would otherwise never get its clear frame — the redraw
+                // scheduler only requests one when it sees was_live=true.
+                let overlay_live_at_draw = self
+                    .wm
+                    .overlay
+                    .as_ref()
+                    .map_or(false, |o| o.needs_repaint());
+                let overlay_gen_at_draw = self
+                    .wm
+                    .overlay
+                    .as_ref()
+                    .map_or(self.last_overlay_generation, |o| o.state_generation());
                 let full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         overlay.render(ctx);
@@ -2052,10 +2067,12 @@ impl WindowAppHandler {
                 // One place owns the overlay liveness/generation bookkeeping
                 // used by the redraw scheduler (about_to_wait) and the
                 // RedrawRequested handlers: record it after a successful draw.
-                if let Some(ref overlay) = self.wm.overlay {
-                    self.overlay_was_live = overlay.needs_repaint();
-                    self.last_overlay_generation = overlay.state_generation();
-                }
+                // Use the values captured right before run_ui, not fresh ones:
+                // an overlay element that was drawn here and expired in the
+                // interim still owes the screen its clear frame, which the
+                // scheduler only requests when was_live is true.
+                self.overlay_was_live = overlay_live_at_draw;
+                self.last_overlay_generation = overlay_gen_at_draw;
                 // Any presented frame (video-driven or overlay-driven) already
                 // repainted the overlay, so the overlay throttle counts from here
                 // — avoids a second render per tick while video is flowing.
