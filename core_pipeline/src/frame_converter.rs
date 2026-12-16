@@ -28,50 +28,39 @@ use ffmpeg_next::software::scaling::flag::Flags;
 use ffmpeg_next::format::pixel::Pixel;
 use log::{debug, error};
 
-/// RAII guard that temporarily takes ownership of source/destination Video frames
-/// from a converter during processing. On Drop (normal scope exit or panic),
-/// frames are restored so they can be reused on the next call.
-pub struct FrameGuard {
+/// RAII guard that temporarily takes ownership of the source/destination Video
+/// frames from a converter during processing. The guard holds a mutable
+/// reference to the converter, so Drop restores the frames on every exit path
+/// — normal scope exit, early return, or panic/unwind. Frames are never leaked
+/// or deallocated mid-conversion; `ensure_frames()` can always re-allocate if
+/// they are missing.
+pub struct FrameGuard<'a> {
+    converter: &'a mut VideoConverter,
     src: Option<ffmpeg_next::frame::Video>,
     dst: Option<ffmpeg_next::frame::Video>,
 }
 
-impl FrameGuard {
-    /// Take frames from converter into guard. The caller is responsible for validating
-    /// input parameters (yuv_data size, dimensions > 0) and calling ensure_frames()
-    /// before this point.
-    pub fn take(converter: &mut VideoConverter) -> Self {
+impl<'a> FrameGuard<'a> {
+    /// Take frames from the converter into the guard. The caller is responsible
+    /// for validating input parameters (yuv_data size, dimensions > 0) and for
+    /// calling ensure_frames() before this point.
+    pub fn take(converter: &'a mut VideoConverter) -> Self {
         let src = converter.src_frame.take();
         let dst = converter.dst_frame.take();
-        Self { src, dst }
-    }
-
-    /// Get mutable references to both frames for processing.
-    pub fn as_mut_pair(&mut self) -> (&mut ffmpeg_next::frame::Video, &mut ffmpeg_next::frame::Video) {
-        (self.src.as_mut().expect("src_frame should be allocated"),
-         self.dst.as_mut().expect("dst_frame should be allocated"))
-    }
-
-    /// Commit frames back into the converter. Prevents Drop from running.
-    pub fn restore(mut self, converter: &mut VideoConverter) {
-        let src = self.src.take();
-        let dst = self.dst.take();
-        std::mem::forget(self); // Skip Drop — frames already moved out
-        if src.is_some() { converter.src_frame = src; }
-        if dst.is_some() { converter.dst_frame = dst; }
+        Self { converter, src, dst }
     }
 }
 
-impl Drop for FrameGuard {
-    /// Restore frames to the converter on panic/unwind. On normal scope exit
-    /// (when `restore()` has already been called), this is a no-op since
-    /// `src` and `dst` have been moved out via `mem::forget`.
+impl Drop for FrameGuard<'_> {
+    /// Restore frames into the converter on every exit path. Slots already
+    /// emptied (None) are skipped; there is no path where frames are lost.
     fn drop(&mut self) {
-        // We can't reach back into VideoConverter from Drop, so we just let the
-        // frames be dropped (deallocated). The real safety comes from bounds-checking
-        // in the copy loops — they cannot panic with valid input dimensions.
-        // On unwind: frames are deallocated and must be re-allocated by ensure_frames().
-        // This is a controlled, rare path (OOM or unexpected kernel error).
+        if let Some(src) = self.src.take() {
+            self.converter.src_frame = Some(src);
+        }
+        if let Some(dst) = self.dst.take() {
+            self.converter.dst_frame = Some(dst);
+        }
     }
 }
 
@@ -264,12 +253,13 @@ impl VideoConverter {
             Pixel::RGB24, width, height,
         );
 
-        // Bounds-checked copy loops cannot panic with valid dimensions. If a panic
-        // does occur (e.g., OOM during ensure_frames), frames are deallocated and
-        // must be re-allocated on the next call — a rare, controlled path.
-        let mut _guard = FrameGuard::take(self);
-        let src = _guard.src.as_mut().expect("src_frame should be allocated");
-        let dst = _guard.dst.as_mut().expect("dst_frame should be allocated");
+        // The guard holds the converter reference and restores both frames on
+        // every exit path (normal, early return, or panic) via Drop.
+        let mut guard = FrameGuard::take(self);
+        let (Some(src), Some(dst)) = (guard.src.as_mut(), guard.dst.as_mut()) else {
+            error!("FrameGuard: frames missing after take — ensure_frames() must run first");
+            return None;
+        };
 
         let y_stride = src.stride(0) as usize;
         let u_stride = src.stride(1) as usize;
@@ -319,10 +309,11 @@ impl VideoConverter {
 
         let phase1_elapsed = t_phase1.elapsed();
 
-        // Phase 2: Get cached or create new swscale context (self not borrowed by frames anymore)
+        // Phase 2: Get cached or create new swscale context (the guard.converter
+        // borrow is disjoint from the frame borrows held above)
         let t_phase2 = std::time::Instant::now();
 
-        let context = match self.get_context(
+        let context = match guard.converter.get_context(
             Pixel::YUV420P,
             width, height,
             Pixel::RGB24,
@@ -335,8 +326,7 @@ impl VideoConverter {
                     "swscale context failed for {}x{} YUV420P→RGB24: {}",
                     width, height, e
                 );
-                _guard.restore(self);
-                return None;
+                return None; // guard Drop restores the frames
             }
         };
 
@@ -350,9 +340,7 @@ impl VideoConverter {
                 "sws_scale failed for {}x{} frame: {}",
                 width, height, e
             );
-            // FrameGuard.restore() moves frames back into the converter; Drop will be a no-op
-            _guard.restore(self);
-            return None;
+            return None; // guard Drop restores the frames
         }
 
         let phase3_elapsed = t_phase3.elapsed();
@@ -370,7 +358,7 @@ impl VideoConverter {
             result.extend_from_slice(&rgb_data[row_start..row_start + width as usize * 3]);
         }
 
-        // FrameGuard handles restoration; Drop is a no-op (frames dropped, not leaked).
+        // The guard's Drop restores both frames into the converter here.
 
         let phase4_elapsed = t_phase4.elapsed();
         let total_elapsed = phase1_elapsed + phase2_elapsed + phase3_elapsed + phase4_elapsed;
@@ -445,11 +433,13 @@ impl VideoConverter {
             Pixel::RGBA, width, height,
         );
 
-        // Bounds-checked copy loops cannot panic with valid dimensions. If a panic
-        // does occur, frames are deallocated and re-allocated by ensure_frames().
-        let mut _guard = FrameGuard::take(self);
-        let src = _guard.src.as_mut().expect("src_frame should be allocated");
-        let dst = _guard.dst.as_mut().expect("dst_frame should be allocated");
+        // The guard holds the converter reference and restores both frames on
+        // every exit path (normal, early return, or panic) via Drop.
+        let mut guard = FrameGuard::take(self);
+        let (Some(src), Some(dst)) = (guard.src.as_mut(), guard.dst.as_mut()) else {
+            error!("FrameGuard: frames missing after take — ensure_frames() must run first");
+            return None;
+        };
 
         let y_stride = src.stride(0) as usize;
         let u_stride = src.stride(1) as usize;
@@ -503,7 +493,7 @@ impl VideoConverter {
         // Phase 2: Get cached or create new swscale context for RGBA output
         let t_phase2 = std::time::Instant::now();
 
-        let context = match self.get_context(
+        let context = match guard.converter.get_context(
             Pixel::YUV420P,
             width, height,
             Pixel::RGBA,
@@ -516,8 +506,7 @@ impl VideoConverter {
                     "swscale context failed for {}x{} YUV420P→RGBA: {}",
                     width, height, e
                 );
-                _guard.restore(self);
-                return None;
+                return None; // guard Drop restores the frames
             }
         };
 
@@ -531,8 +520,7 @@ impl VideoConverter {
                 "sws_scale failed for {}x{} YUV→RGBA frame: {}",
                 width, height, e
             );
-            _guard.restore(self);
-            return None;
+            return None; // guard Drop restores the frames
         }
 
         let phase3_elapsed = t_phase3.elapsed();
@@ -551,7 +539,7 @@ impl VideoConverter {
             result.extend_from_slice(&rgba_data[row_start..row_start + width as usize * 4]);
         }
 
-        // FrameGuard handles restoration; Drop is a no-op (frames dropped, not leaked).
+        // The guard's Drop restores both frames into the converter here.
 
         let phase4_elapsed = t_phase4.elapsed();
         let total_elapsed = phase1_elapsed + phase2_elapsed + phase3_elapsed + phase4_elapsed;
@@ -627,11 +615,13 @@ impl VideoConverter {
             Pixel::YUV420P, width, height,
         );
 
-        // Bounds-checked copy loops cannot panic with valid dimensions. If a panic
-        // does occur, frames are deallocated and re-allocated by ensure_frames().
-        let mut _guard = FrameGuard::take(self);
-        let src = _guard.src.as_mut().expect("src_frame should be allocated");
-        let dst = _guard.dst.as_mut().expect("dst_frame should be allocated");
+        // The guard holds the converter reference and restores both frames on
+        // every exit path (normal, early return, or panic) via Drop.
+        let mut guard = FrameGuard::take(self);
+        let (Some(src), Some(dst)) = (guard.src.as_mut(), guard.dst.as_mut()) else {
+            error!("FrameGuard: frames missing after take — ensure_frames() must run first");
+            return None;
+        };
 
         // Copy YUYV data into pre-allocated src_frame (single contiguous plane)
         let yuyv_plane = src.data_mut(0);
@@ -639,7 +629,7 @@ impl VideoConverter {
         yuyv_plane[..src_bytes].copy_from_slice(&yuyv_data[..src_bytes]);
 
         // Use cached context — only created when dimensions/format changed
-        let context = match self.get_context(
+        let context = match guard.converter.get_context(
             Pixel::YUYV422,
             width, height,
             Pixel::YUV420P,
@@ -652,8 +642,7 @@ impl VideoConverter {
                     "swscale context failed for {}x{} YUYV422→YUV420P: {}",
                     width, height, e
                 );
-                _guard.restore(self);
-                return None;
+                return None; // guard Drop restores the frames
             }
         };
 
@@ -662,8 +651,7 @@ impl VideoConverter {
                 "sws_scale failed for {}x{} YUYV→YUV420P: {}",
                 width, height, e
             );
-            _guard.restore(self);
-            return None;
+            return None; // guard Drop restores the frames
         }
 
         // Extract YUV420P data from pre-allocated dst_frame BEFORE putting it back
@@ -696,7 +684,7 @@ impl VideoConverter {
             width, height, result.len()
         );
 
-        // FrameGuard handles restoration; Drop is a no-op (frames dropped, not leaked).
+        // The guard's Drop restores both frames into the converter here.
 
         Some(result)
     }
@@ -1309,9 +1297,10 @@ mod tests {
 
     // ================================================================
     // Story 12.3: FrameConverter Panic Leak Tests
-    // Verify that .take()/.restore() pattern prevents frame leaks on panic.
-    // All three convert functions (YUV420→RGB24, YUV420→RGBA8, YUYV422→YUV420P)
-    // use FrameGuard consistently — these tests verify the safety guarantee.
+    // Verify that the FrameGuard pattern prevents frame leaks on every exit
+    // path (normal, early return, panic). All three convert functions
+    // (YUV420→RGB24, YUV420→RGBA8, YUYV422→YUV420P) use FrameGuard
+    // consistently — these tests verify the safety guarantee.
     // ================================================================
 
     #[test]
@@ -1327,20 +1316,16 @@ mod tests {
         assert!(converter.src_frame.is_some());
         assert!(converter.dst_frame.is_some());
 
-        // Take frames into guard
-        let mut guard = FrameGuard::take(&mut converter);
+        // Take frames into guard — the guard holds a mutable borrow of the
+        // converter and owns the frames while alive
+        let guard = FrameGuard::take(&mut converter);
+        assert!(guard.src.is_some());
+        assert!(guard.dst.is_some());
 
-        // After take, the converter's frames should be None (taken by guard)
-        assert!(converter.src_frame.is_none());
-        assert!(converter.dst_frame.is_none());
+        // Dropping the guard restores frames into the converter
+        drop(guard);
 
-        // Get mutable references to process
-        let (_src, _dst) = guard.as_mut_pair();
-
-        // Commit back via restore — frames should be restored
-        guard.restore(&mut converter);
-
-        // After restore, frames should be available again
+        // After drop, frames should be available again
         assert!(converter.src_frame.is_some());
         assert!(converter.dst_frame.is_some());
     }
@@ -1360,10 +1345,9 @@ mod tests {
         assert!(converter.src_frame.is_some());
         assert!(converter.dst_frame.is_some());
 
-        // Simulate FrameGuard take-and-restore (normal path)
-        let mut guard = FrameGuard::take(&mut converter);
-        assert!(converter.src_frame.is_none());
-        guard.restore(&mut converter);
+        // Simulate FrameGuard take-and-restore (normal path): take, then drop
+        let guard = FrameGuard::take(&mut converter);
+        drop(guard);
         assert!(converter.src_frame.is_some());
 
         // Now call ensure_frames again — should NOT reallocate (same params)
@@ -1380,9 +1364,9 @@ mod tests {
     #[test]
     fn test_ensure_frames_allocates_when_frames_none() {
         // Verify that ensure_frames allocates new frames when they're None.
-        // This is the critical self-heal path after a failed FrameGuard cycle.
-        // We simulate Drop behavior via FrameGuard::take + drop (no restore)
-        // rather than artificial direct field assignment.
+        // With the converter-ref FrameGuard, Drop always restores the frames,
+        // so "frames missing" can now only arise outside a guard cycle (e.g. a
+        // future path clearing the slots). ensure_frames must still self-heal.
         let mut converter = VideoConverter::new();
 
         // Initial allocation
@@ -1392,13 +1376,9 @@ mod tests {
         );
         assert!(converter.src_frame.is_some());
 
-        // Simulate a failed guard cycle: take frames, then drop without restore.
-        // This mirrors what happens when the guard's Drop fires during an unwind.
-        let mut guard = FrameGuard::take(&mut converter);
-        // Verify frames were actually taken
-        assert!(converter.src_frame.is_none());
-        assert!(converter.dst_frame.is_none());
-        drop(guard); // No restore — simulates panic/abort path
+        // Simulate frames going missing outside a guard cycle
+        converter.src_frame = None;
+        converter.dst_frame = None;
 
         // ensure_frames should reallocate (self-heal)
         converter.ensure_frames(
@@ -1478,7 +1458,7 @@ mod tests {
         // Frames are initially None from new()
 
         // Take should return guard with None frames
-        let mut guard = FrameGuard::take(&mut converter);
+        let guard = FrameGuard::take(&mut converter);
         assert!(guard.src.is_none());
         assert!(guard.dst.is_none());
 
@@ -1559,9 +1539,10 @@ mod tests {
 
     #[test]
     fn test_frameguard_drop_restores_frames_on_unwind() {
-        // Verify that FrameGuard Drop properly returns frames to the converter.
-        // This uses catch_unwind to actually trigger Drop with allocated frames,
-        // exercising the same code path as a panic during conversion.
+        // Verify that FrameGuard Drop returns frames to the converter even when
+        // the surrounding scope unwinds. The converter-ref design lets Drop
+        // always reach the converter — unlike the old take/restore API, there
+        // is no path where frames are lost mid-conversion.
         let mut converter = VideoConverter::new();
 
         // Allocate frames first
@@ -1572,29 +1553,18 @@ mod tests {
         assert!(converter.src_frame.is_some());
         assert!(converter.dst_frame.is_some());
 
-        // Take frames into guard (simulating conversion starting)
-        let mut guard = FrameGuard::take(&mut converter);
-        assert!(converter.src_frame.is_none());
-        assert!(converter.dst_frame.is_none());
+        // Take frames into a guard inside a scope that unwinds mid-conversion.
+        // The guard's Drop runs during the unwind and must restore both frames.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = FrameGuard::take(&mut converter);
+            assert!(guard.src.is_some());
+            assert!(guard.dst.is_some());
 
-        // Get references to the frames (simulating processing)
-        let (_src, _dst) = guard.as_mut_pair();
+            panic!("simulated conversion panic");
+        }));
+        assert!(result.is_err(), "catch_unwind should report the panic");
 
-        // Now drop the guard WITHOUT calling restore() — simulates panic path
-        // FrameGuard Drop deallocates frames but since they were take()d,
-        // the converter's src_frame/dst_frame remain None.
-        // The self-heal property is that ensure_frames() will re-allocate them.
-        drop(guard);
-
-        // After drop, frames are None in the converter (taken during guard creation)
-        assert!(converter.src_frame.is_none());
-        assert!(converter.dst_frame.is_none());
-
-        // Self-heal: next ensure_frames call should re-allocate
-        converter.ensure_frames(
-            Pixel::YUV420P, 4, 4,
-            Pixel::RGB24, 4, 4,
-        );
+        // After unwind, Drop restored the frames into the converter
         assert!(converter.src_frame.is_some());
         assert!(converter.dst_frame.is_some());
     }
