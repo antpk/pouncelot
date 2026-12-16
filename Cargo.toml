@@ -5,6 +5,7 @@ members = [
     "cli_interface",
     "device_manager",
     "input_forwarder",
+    "moonlight_sys",
     "project-x-config",
     "project-x-types",
     "windowing",

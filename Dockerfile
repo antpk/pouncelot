@@ -14,7 +14,11 @@ RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/o
 # Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs.
 RUN pacman -Syu --noconfirm --needed \
     pkgconf \
+    cmake \
+    git \
     openssl \
+    expat \
+    opus \
     ffmpeg \
     wayland \
     libx11 \

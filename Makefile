@@ -12,7 +12,7 @@ define ensure_volume
 	fi
 endef
 
-.PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes \
+.PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes submodules \
 	native-check native-test native-build native-release
 
 # Native (host) builds — for hosts with rustup and the system FFmpeg 9.x
@@ -21,16 +21,23 @@ endef
 # never mixes with container builds.
 NATIVE_ENV  := CARGO_TARGET_DIR=target/host
 
-native-check:
+# Initialize/refresh git submodules (vendored moonlight-common-c and its
+# enet/nanors submodules). Native builds compile the sources from the working
+# tree, so they must exist before cargo runs. Container targets bind-mount the
+# repo and need no equivalent step.
+submodules:
+	git submodule update --init --recursive
+
+native-check: submodules
 	$(NATIVE_ENV) cargo check --all
 
-native-test:
+native-test: submodules
 	$(NATIVE_ENV) cargo test --all -- --test-threads=1
 
-native-build:
+native-build: submodules
 	$(NATIVE_ENV) cargo build --all
 
-native-release:
+native-release: submodules
 	$(NATIVE_ENV) cargo build --release
 
 build:
