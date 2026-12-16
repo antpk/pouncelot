@@ -1,6 +1,6 @@
 # Fix: overlay text never renders (egui output discarded)
 
-Status: in progress — 2026-12-16 — branch `fix/ui-overlay-text-visibility`
+Status: built — 2026-12-16 — branch `fix/ui-overlay-text-visibility` (3 fix batches, each reviewed by Qwen4 + Opus + Neon; needs on-device check on my-desktop)
 
 ## Problem
 

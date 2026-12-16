@@ -1646,7 +1646,8 @@ struct WindowAppHandler {
     /// check without per-tick HashSet allocation.
     last_active_edges_mask: u8,
     /// Consecutive swapchain acquire timeouts; caps the immediate retry so a
-    /// compositor stuck in Timeout cannot stall the event loop indefinitely.
+    /// compositor stuck in Timeout does not get back-to-back blocking acquires;
+    /// after the cap, about_to_wait's throttled `present_owed` retry takes over.
     acquire_timeouts: u8,
 }
 
@@ -1831,6 +1832,7 @@ impl WindowAppHandler {
                 // Nothing to draw this frame; a new frame or unocclusion
                 // will trigger another redraw.
                 wgpu::CurrentSurfaceTexture::Occluded => {
+                    self.acquire_timeouts = 0;
                     return;
                 }
                 // Visible window, acquire timed out: frame_dirty stays set, so
@@ -2178,8 +2180,9 @@ impl WindowAppHandler {
                 // zero size). A second wake that finds the frame channel
                 // empty must not clear those still-owed presents the way the
                 // old assignment did. overlay_was_live and
-                // last_overlay_generation are owned by render() — never
-                // written here.
+                // last_overlay_generation are written by render() (draw-time
+                // values, after present) and by about_to_wait (consumed when a
+                // redraw is requested) — not here.
                 let overlay_live = self.wm.overlay.as_ref().map_or(false, |o| o.needs_repaint());
                 let generation_changed = self
                     .wm
@@ -2833,10 +2836,15 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         let generation_changed =
             overlay_generation != self.last_overlay_generation
                 || edges_mask != self.last_active_edges_mask;
+        // A present is still owed (frame_dirty is cleared only after a
+        // successful present): keep retrying at the throttled rate, so a
+        // trigger consumed below is not stranded if render() bailed out on a
+        // still-visible window (acquire Timeout after the retry cap).
+        let present_owed = self.frame_dirty;
         if overlay_redraw_due(
             overlay_live,
             self.overlay_was_live,
-            generation_changed,
+            generation_changed || present_owed,
             self.last_overlay_redraw.elapsed(),
         ) {
             if let Some(window) = &self.wm.window {
@@ -2844,10 +2852,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             }
             self.last_overlay_redraw = Instant::now();
             // Consume the one-shot triggers once the redraw is requested. If
-            // render() then bails out (minimised / occluded / acquire failure)
-            // the window is not visible anyway and the OS sends a forced-dirty
-            // RedrawRequested when it is shown again; without this the clear
-            // frame or generation change would re-request every interval forever.
+            // render() then bails out before presenting, frame_dirty stays set
+            // and `present_owed` above keeps re-requesting at the throttled
+            // rate until a present succeeds.
             if !overlay_live {
                 self.overlay_was_live = false;
             }
