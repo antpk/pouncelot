@@ -43,7 +43,7 @@ pub use trigger_latency::{
     TriggerLatencySample, measure_trigger_latency,
 };
 pub use window::DeviceStatus;
-pub use state_saver::StateSaver;
+pub use state_saver::{initial_feed_index, state_path_for, StateSaver};
 pub use overlay::{BarHits, Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
 pub use network_status::NetworkFeedStatus;
 pub use app_menu::{AppMenuItem, AppMenuState};

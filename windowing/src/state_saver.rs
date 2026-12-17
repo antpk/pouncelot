@@ -252,6 +252,23 @@ impl Drop for StateSaver {
 // Tests
 // ============================================================
 
+/// Path of `state.yaml`: next to the config file (same rule as the settings
+/// save worker in `config_save`).
+pub fn state_path_for(config_path: &std::path::Path) -> std::path::PathBuf {
+    config_path.with_file_name("state.yaml")
+}
+
+/// Pick the feed to start on from the saved index.
+///
+/// Returns the saved index when it is within the runtime device list, else 0
+/// (also for a missing state, or an empty list).
+pub fn initial_feed_index(saved: Option<usize>, device_count: usize) -> usize {
+    match saved {
+        Some(index) if index < device_count => index,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +366,21 @@ mod tests {
         saver.request_save(3);
         thread::sleep(Duration::from_millis(200));
         saver.stop();
+    }
+
+    #[test]
+    fn initial_feed_index_clamps_to_device_list() {
+        assert_eq!(initial_feed_index(None, 3), 0);
+        assert_eq!(initial_feed_index(Some(2), 3), 2);
+        assert_eq!(initial_feed_index(Some(3), 3), 0);
+        assert_eq!(initial_feed_index(Some(99), 3), 0);
+        assert_eq!(initial_feed_index(Some(0), 0), 0);
+        assert_eq!(initial_feed_index(Some(1), 0), 0);
+    }
+
+    #[test]
+    fn state_path_sits_next_to_config() {
+        let p = state_path_for(std::path::Path::new("/a/b/config.yaml"));
+        assert_eq!(p, std::path::PathBuf::from("/a/b/state.yaml"));
     }
 }
