@@ -1,0 +1,411 @@
+//! GameStream network feed lifecycle (story 3).
+//!
+//! [`NetworkFeed`] owns one live `Session` for a gamestream-configured
+//! device. [`NetworkFeed::start`] runs the whole handshake — identity,
+//! pinned-certificate check (offline, first), `serverinfo`, `applist`,
+//! resume-or-launch, `Session::start` — and spawns a pump thread that
+//! forwards every `SessionEvent` to the status channel (R3-i; story 5.1's
+//! overlay consumes it). Dropping the feed stops the session via
+//! `Session::stop` (LiStopConnection — never `/cancel`, R3-d), so the host
+//! app keeps running and switching back resumes fast.
+//!
+//! [`IdleProvider`] is the no-frame capture used on the error path
+//! (R3-a/R3-b/R3-c): `next_frame` returns `Ok(None)` forever, which
+//! `capture_and_split_planes` treats as retryable `NoFrameYet`, so the
+//! capture thread keeps running, pacing sleeps normally, and the error
+//! budget never trips until a real feed replaces it.
+//!
+//! Everything here blocks (identity RSA keygen on first use, HTTP, enet
+//! FFI) and must only run on the capture thread or the pump thread — never
+//! on the winit event-loop thread.
+
+use std::fmt;
+use std::path::Path;
+
+use crossbeam::channel::Sender;
+use log::{debug, info, warn};
+
+use core_pipeline::VideoCaptureProvider;
+use ffmpeg_next as ffmpeg;
+use gamestream_client::{App, ClientIdentity, HostClient, Session, SessionConfig, SessionEvent};
+use project_x_config::{ConfigDevice, GameStreamConfig, YuvColorMatrix, YuvColorRange};
+use project_x_types::PoolBuffer;
+
+/// Why a network feed could not be started. Each variant maps to an
+/// actionable log line for the operator (R3-a/R3-b/R3-c).
+#[derive(Debug)]
+pub enum NetworkFeedError {
+    /// Identity files could not be loaded, created, or read.
+    Identity(String),
+    /// No pinned certificate for the host — run `project-x pair <host>`.
+    NotPaired { host: String },
+    /// HTTP failure talking to the host (offline, timeout, TLS, ...).
+    Http(String),
+    /// The configured app title is not in the host's app list (R3-c).
+    AppNotFound { app: String, available: Vec<String> },
+    /// The host refused launch/resume.
+    Launch(String),
+    /// `Session::start` or its event pump failed.
+    SessionStart(String),
+}
+
+impl fmt::Display for NetworkFeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identity(e) => write!(f, "client identity error: {e}"),
+            Self::NotPaired { host } => {
+                write!(f, "host '{host}' is not paired — run `project-x pair {host}` first")
+            }
+            Self::Http(e) => write!(f, "host communication failed: {e}"),
+            Self::AppNotFound { app, available } => {
+                write!(f, "app '{app}' not found on the host")?;
+                if available.is_empty() {
+                    write!(f, " (host reports no apps)")
+                } else {
+                    write!(f, " (available: {})", available.join(", "))
+                }
+            }
+            Self::Launch(e) => write!(f, "launch/resume failed: {e}"),
+            Self::SessionStart(e) => write!(f, "session start failed: {e}"),
+        }
+    }
+}
+
+/// Identifier passed as `rikeyid` on launch/resume. The rikey itself is
+/// freshly generated per start; Sunshine keys the running app's rikey by
+/// this id, and only one session runs at a time.
+const RIKEY_ID: i32 = 0;
+
+/// Select the configured app from the host's app list — case-insensitive
+/// title match (R3-c).
+pub fn select_app<'a>(apps: &'a [App], name: &str) -> Option<&'a App> {
+    apps.iter()
+        .find(|app| app.title.eq_ignore_ascii_case(name))
+}
+
+/// Resume only when the host is already running the configured app.
+/// `None` (or a different app id) means launch: Sunshine replaces the
+/// running app on launch, and the brief prefers launch when unsure.
+/// Never `/cancel`.
+pub fn decide_resume(currentgame: Option<u32>, app_id: u32) -> bool {
+    currentgame == Some(app_id)
+}
+
+/// Map the config's gamestream block plus the resolved app id to a
+/// [`SessionConfig`].
+pub fn session_config(gs: &GameStreamConfig, app_id: u32) -> SessionConfig {
+    SessionConfig {
+        width: gs.resolution.width,
+        height: gs.resolution.height,
+        fps: gs.fps,
+        bitrate_kbps: gs.bitrate_kbps,
+        app_id,
+    }
+}
+
+/// R3-h: gamestream feeds always convert with BT.709 limited range, because
+/// GameStreamProvider emits NV12 tagged that way — regardless of the device's
+/// configured (V4L2-oriented) defaults. Other devices keep their config.
+pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
+    if device.gamestream.is_some() {
+        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
+    } else {
+        (device.yuv_color_matrix, device.yuv_color_range)
+    }
+}
+
+/// One live GameStream session for a single device, owned by the capture
+/// thread. Switching away (or capture-thread exit) drops it, and `Drop`
+/// stops the session via LiStopConnection — never `/cancel` (R3-d/R3-g).
+pub struct NetworkFeed {
+    /// The live session; video flows via [`Session::video_receiver`].
+    pub session: Session,
+    /// Device name (for logs).
+    pub name: String,
+}
+
+impl NetworkFeed {
+    /// Run the full network-feed handshake on the CALLER (capture) thread:
+    /// identity → pinned cert (offline, first) → serverinfo → applist →
+    /// resume-or-launch → `Session::start` → event pump thread.
+    ///
+    /// Blocks (RSA keygen on first use, HTTP, enet FFI) — never call from
+    /// the winit event-loop thread. On failure returns an actionable
+    /// [`NetworkFeedError`]; the caller logs it and falls back to an idle
+    /// capture (R3-a/R3-b/R3-c).
+    pub fn start(
+        gs: &GameStreamConfig,
+        device_name: &str,
+        identity_dir: &Path,
+        status_tx: Sender<SessionEvent>,
+    ) -> Result<Self, NetworkFeedError> {
+        let identity = ClientIdentity::load_or_create(identity_dir)
+            .map_err(|e| NetworkFeedError::Identity(e.to_string()))?;
+
+        // R3-b: check the pinned certificate BEFORE any network call — this
+        // is offline-testable and the error names the fix.
+        match identity.load_pinned_cert(&gs.host) {
+            Ok(Some(_cert)) => {}
+            Ok(None) => return Err(NetworkFeedError::NotPaired { host: gs.host.clone() }),
+            Err(e) => {
+                return Err(NetworkFeedError::Identity(format!(
+                    "failed to read pinned certificate for '{}': {e}",
+                    gs.host
+                )));
+            }
+        }
+
+        let mut client = HostClient::new(&identity, &gs.host, gs.port)
+            .map_err(|e| NetworkFeedError::Http(e.to_string()))?;
+
+        let server_info = client
+            .server_info()
+            .map_err(|e| NetworkFeedError::Http(format!("serverinfo: {e}")))?;
+
+        let apps = client
+            .app_list()
+            .map_err(|e| NetworkFeedError::Http(format!("applist: {e}")))?;
+
+        // R3-c: resolve the configured app title (case-insensitive); the
+        // error lists what the host actually offers.
+        let app = select_app(&apps, &gs.app).ok_or_else(|| NetworkFeedError::AppNotFound {
+            app: gs.app.clone(),
+            available: apps.iter().map(|a| a.title.clone()).collect(),
+        })?;
+
+        // Resume only when the host is already running the configured app;
+        // otherwise launch. Never cancel (R3-d).
+        let rikey = ClientIdentity::generate_rikey();
+        let session_url = if decide_resume(server_info.currentgame, app.id) {
+            info!(
+                "Feed '{}': host is already running '{}' — resuming",
+                device_name, app.title
+            );
+            client
+                .resume(
+                    app.id,
+                    gs.resolution.width,
+                    gs.resolution.height,
+                    gs.fps,
+                    &rikey,
+                    RIKEY_ID,
+                )
+                .map_err(|e| NetworkFeedError::Launch(format!("resume: {e}")))?
+        } else {
+            client
+                .launch(
+                    app.id,
+                    gs.resolution.width,
+                    gs.resolution.height,
+                    gs.fps,
+                    &rikey,
+                    RIKEY_ID,
+                )
+                .map_err(|e| NetworkFeedError::Launch(format!("launch: {e}")))?
+        };
+
+        let mut session =
+            Session::start(&server_info, &session_url, &session_config(gs, app.id), &rikey)
+                .map_err(|e| NetworkFeedError::SessionStart(e.to_string()))?;
+
+        // R3-i: pump thread — log every event and forward it to the status
+        // channel (story 5.1's overlay consumes it). `try_send` never
+        // blocks, so the pump can never stall the session thread; the pump
+        // exits when the session's senders close (session stopped/dropped).
+        let event_rx = session.event_receiver();
+        let pump_name = format!("gs-events-{device_name}");
+        let pump_result = std::thread::Builder::new()
+            .name(pump_name)
+            .spawn(move || {
+                let mut dropped: u64 = 0;
+                for event in event_rx {
+                    info!("GameStream session event: {event:?}");
+                    if status_tx.try_send(event).is_err() {
+                        dropped += 1;
+                    }
+                }
+                if dropped > 0 {
+                    debug!(
+                        "dropped {dropped} session event(s): status channel full or closed"
+                    );
+                }
+            });
+
+        match pump_result {
+            Ok(_) => {}
+            Err(e) => {
+                // The session is already up; without a pump its events would
+                // pile up. Stop it so the single-session guard never trips on
+                // the next attempt, then report the failure.
+                warn!(
+                    "Feed '{}': event pump spawn failed: {e} — stopping session",
+                    device_name
+                );
+                if let Err(stop_err) = session.stop() {
+                    warn!(
+                        "Feed '{}': session stop after pump failure also failed: {stop_err}",
+                        device_name
+                    );
+                }
+                return Err(NetworkFeedError::SessionStart(format!(
+                    "event pump spawn failed: {e}"
+                )));
+            }
+        }
+
+        info!(
+            "Feed '{}': GameStream session active ({}x{} @ {} fps)",
+            device_name, gs.resolution.width, gs.resolution.height, gs.fps
+        );
+        Ok(Self {
+            session,
+            name: device_name.to_string(),
+        })
+    }
+}
+
+impl Drop for NetworkFeed {
+    fn drop(&mut self) {
+        // R3-d/R3-g: LiStopConnection (or interrupt while starting) — never
+        // `/cancel`. `Session::stop` is idempotent, so the additional stop
+        // from `Session`'s own Drop is harmless.
+        info!("Feed '{}': stopping GameStream session", self.name);
+        if let Err(e) = self.session.stop() {
+            warn!("Feed '{}': session stop failed: {e}", self.name);
+        }
+    }
+}
+
+/// Capture provider for the network-feed error path (R3-a/R3-b/R3-c):
+/// never produces a frame. `Ok(None)` maps to `NoFrameYet` in
+/// `capture_and_split_planes`, which the capture loop treats as retryable —
+/// the thread keeps running, pacing sleeps normally, and the error budget
+/// never trips. Returning `Ok(IdleCapture)` (instead of `Err`) on a broken
+/// network feed is deliberate: an `Err` from `create_capture_for_feed` on
+/// switch keeps the OLD feed active — but the old session was already
+/// stopped, leaving a frozen frame with no owner.
+pub struct IdleProvider;
+
+impl VideoCaptureProvider for IdleProvider {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        Ok(None)
+    }
+
+    fn is_end_of_stream(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_x_config::TargetResolution;
+
+    fn app(id: u32, title: &str) -> App {
+        App {
+            id,
+            title: title.to_string(),
+            hdr_supported: false,
+        }
+    }
+
+    #[test]
+    fn test_select_app_case_insensitive() {
+        let apps = vec![app(1, "Desktop"), app(2, "Big Picture")];
+        assert_eq!(select_app(&apps, "Desktop").map(|a| a.id), Some(1));
+        assert_eq!(select_app(&apps, "desktop").map(|a| a.id), Some(1));
+        assert_eq!(select_app(&apps, "BIG PICTURE").map(|a| a.id), Some(2));
+        assert_eq!(select_app(&apps, "Steam"), None);
+        assert!(select_app(&[], "Desktop").is_none());
+    }
+
+    #[test]
+    fn test_decide_resume_matrix() {
+        // Resume only when the host runs exactly the configured app.
+        assert!(decide_resume(Some(5), 5));
+        assert!(!decide_resume(None, 5)); // nothing running
+        assert!(!decide_resume(Some(7), 5)); // a different app
+        assert!(!decide_resume(Some(0), 5)); // 0 = none per ServerInfo docs
+    }
+
+    #[test]
+    fn test_session_config_mapping() {
+        let gs = GameStreamConfig {
+            resolution: TargetResolution {
+                width: 2560,
+                height: 1440,
+            },
+            fps: 120,
+            bitrate_kbps: 15000,
+            ..Default::default()
+        };
+        let cfg = session_config(&gs, 42);
+        assert_eq!(cfg.width, 2560);
+        assert_eq!(cfg.height, 1440);
+        assert_eq!(cfg.fps, 120);
+        assert_eq!(cfg.bitrate_kbps, 15000);
+        assert_eq!(cfg.app_id, 42);
+    }
+
+    #[test]
+    fn test_unpaired_host_is_actionable_error() {
+        // R3-b: with a fresh identity dir (no pinned cert for any host) the
+        // handshake fails BEFORE any network call, with a message naming the
+        // fix. 192.0.2.1 is TEST-NET-1 — unroutable, so even an accidental
+        // network attempt could not reach a real host.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (status_tx, status_rx) = crossbeam::channel::bounded(1);
+        let gs = GameStreamConfig {
+            host: "192.0.2.1".to_string(),
+            ..Default::default()
+        };
+
+        // Match instead of expect_err: NetworkFeed holds a Session that has
+        // no Debug impl (and shouldn't need one).
+        let err = match NetworkFeed::start(&gs, "Test Feed", dir.path(), status_tx) {
+            Ok(_) => panic!("unpaired host must fail"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("project-x pair"),
+            "error must name the fix, got: {msg}"
+        );
+        assert!(msg.contains("192.0.2.1"), "error must name the host, got: {msg}");
+        drop(status_rx);
+    }
+
+    #[test]
+    fn test_idle_provider_is_retryable() {
+        let mut provider = IdleProvider;
+        // Ok(None) forever, never end-of-stream: the capture loop treats
+        // this as retryable NoFrameYet and keeps running.
+        for _ in 0..3 {
+            assert!(provider.next_frame().unwrap().is_none());
+        }
+        assert!(!provider.is_end_of_stream());
+    }
+
+    #[test]
+    fn test_feed_color_override() {
+        // R3-h: gamestream devices always convert BT.709 limited, regardless
+        // of their configured (V4L2-oriented) defaults.
+        let mut gs_dev = ConfigDevice::with_defaults("net", "");
+        gs_dev.yuv_color_matrix = YuvColorMatrix::Bt601;
+        gs_dev.yuv_color_range = YuvColorRange::Full;
+        gs_dev.gamestream = Some(GameStreamConfig::default());
+        assert_eq!(
+            feed_color_override(&gs_dev),
+            (YuvColorMatrix::Bt709, YuvColorRange::Limited)
+        );
+
+        // V4L2 devices keep their configured values.
+        let mut v4l2_dev = ConfigDevice::with_defaults("cam", "/dev/v4l/by-id/cam");
+        v4l2_dev.yuv_color_matrix = YuvColorMatrix::Bt601;
+        v4l2_dev.yuv_color_range = YuvColorRange::Full;
+        assert_eq!(
+            feed_color_override(&v4l2_dev),
+            (YuvColorMatrix::Bt601, YuvColorRange::Full)
+        );
+    }
+}

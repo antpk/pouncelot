@@ -302,8 +302,10 @@ impl KvmManager {
                     // process-global and safe from the event-loop thread.
                     // Until a live session exists every LiSend* returns -2;
                     // the sink logs at debug level and never panics.
-                    // TODO(story-2.3): feed lifecycle — replace the placeholder
-                    // error channel if the session object ever needs one.
+                    // Resolved (story 3): the session needs no error channel
+                    // here — session lifecycle events flow through the
+                    // capture thread's SessionEvent status channel instead,
+                    // and input is fire-and-forget on a best-effort basis.
                     let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
                     info!(
                         "Target '{}' KVM: GameStream network input (no serial worker)",

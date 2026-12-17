@@ -316,6 +316,29 @@ impl VideoCapture {
         }
     }
 
+    /// Create a VideoCapture around an arbitrary external provider.
+    ///
+    /// The provider supplies frames itself (e.g. `GameStreamProvider` from
+    /// `gamestream_client`, which decodes a live network session); pool and
+    /// conversion setup are identical to [`VideoCapture::new_mock`], and the
+    /// given `fps` is stored for telemetry/monitoring only.
+    pub fn new_with_provider(
+        provider: Box<dyn VideoCaptureProvider>,
+        pool: FramePool,
+        fps: u32,
+    ) -> Self {
+        Self {
+            provider,
+            pool,
+            converter: frame_converter::VideoConverter::new(),
+            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
+            fps,
+            latency_target_ms: 0,
+            #[cfg(feature = "telemetry")]
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
+        }
+    }
+
     /// Create a mock VideoCapture with a custom pool capacity.
     pub fn new_mock_with_pool(max_frames: usize, pool_capacity: usize) -> Self {
         Self {

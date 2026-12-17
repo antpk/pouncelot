@@ -57,6 +57,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windowing::{kvm_manager::KvmManager, WindowManager};
 
+mod network_feed;
+
+use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
+use gamestream_client::{GameStreamProvider, SessionEvent};
+use network_feed::{IdleProvider, NetworkFeed};
 
 /// Resolve the config file path from environment or default.
 fn resolve_config_path() -> PathBuf {
@@ -232,6 +237,8 @@ fn use_mock_capture() -> bool {
 fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
+    network_feed: &mut Option<NetworkFeed>,
+    status_tx: &crossbeam::channel::Sender<SessionEvent>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<VideoCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
@@ -240,24 +247,66 @@ fn create_capture_for_feed(
         let mut capture = VideoCapture::new_mock(10000);
         #[cfg(feature = "telemetry")]
         capture.set_logger(telemetry_logger);
+        stop_session_if_any(network_feed);
         return Ok(capture);
     }
 
     let device = app_config.devices.get(feed_index)
         .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
 
-    // GameStream network feeds are not V4L2 devices — the network feed
-    // implementation is a later story. Skip with a clear error instead of
-    // trying to open a V4L2 device that does not exist.
-    if device.gamestream.is_some() {
-        warn!(
-            "Device '{}' is a GameStream network feed — video capture for network feeds is not yet supported; skipping",
-            device.name
-        );
-        return Err(format!(
-            "Device '{}' is a GameStream network feed (video capture not yet supported)",
-            device.name
-        ));
+    // GameStream network feed (story 3): build the session on this thread
+    // and wrap it in a GameStreamProvider. Never return Err from here — an
+    // Err on a feed switch would keep the OLD feed active even though its
+    // session was just stopped below, freezing the last frame; the error
+    // path returns an idle capture instead (R3-a/R3-b/R3-c).
+    if let Some(gs) = &device.gamestream {
+        // Stop the previous session before starting a new one (Session has
+        // a single-session guard). Dropping the slot runs NetworkFeed::Drop
+        // → Session::stop — never /cancel (R3-d), so the host app keeps
+        // running and switching back resumes fast.
+        if network_feed.take().is_some() {
+            info!("Stopped previous GameStream session before starting feed '{}'", device.name);
+        }
+
+        // Identity + pinned host certificates live under project-x/gamestream
+        // (the same directory `project-x pair` writes to).
+        let identity_dir = match dirs::config_dir() {
+            Some(dir) => dir.join("project-x").join("gamestream"),
+            None => {
+                error!(
+                    "GameStream feed '{}': no config directory available — cannot load client identity; showing no frames",
+                    device.name
+                );
+                return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
+            }
+        };
+
+        match NetworkFeed::start(gs, &device.name, &identity_dir, status_tx.clone()) {
+            Ok(feed) => {
+                let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
+                let provider = GameStreamProvider::new(
+                    feed.session.video_receiver(),
+                    pool.clone(),
+                    // Ask the host for a keyframe when the decoder hits an
+                    // error (channel overflow, lost IDR) — R3 recovery path.
+                    || unsafe { moonlight_sys::LiRequestIdrFrame() },
+                );
+                let mut capture =
+                    VideoCapture::new_with_provider(Box::new(provider), pool, gs.fps);
+                #[cfg(feature = "telemetry")]
+                capture.set_logger(telemetry_logger);
+                *network_feed = Some(feed);
+                info!("Feed '{}': GameStream network feed active", device.name);
+                return Ok(capture);
+            }
+            Err(e) => {
+                // R3-a/R3-b/R3-c: log the actionable error and fall back to
+                // an idle capture — the switch still succeeds, the capture
+                // thread keeps running, and no frames are shown.
+                error!("GameStream feed '{}' setup failed: {}", device.name, e);
+                return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
+            }
+        }
     }
 
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
@@ -321,7 +370,40 @@ fn create_capture_for_feed(
     #[cfg(feature = "telemetry")]
     capture.set_logger(telemetry_logger);
 
+    stop_session_if_any(network_feed);
     Ok(capture)
+}
+
+/// R3-d/R3-f: stop any active GameStream session when switching to a local
+/// (V4L2/mock) feed. Dropping the slot runs `NetworkFeed::Drop` →
+/// `Session::stop` (LiStopConnection, never `/cancel` — the host app keeps
+/// running so switching back resumes fast). Called only after the new
+/// capture is built successfully, so a failed V4L2 open keeps the old feed —
+/// session included — alive instead of freezing it (an `Err` on switch keeps
+/// the old feed active; see the design note on the gamestream branch).
+fn stop_session_if_any(network_feed: &mut Option<NetworkFeed>) {
+    if network_feed.take().is_some() {
+        info!("Stopped GameStream session — switching to a local capture feed");
+    }
+}
+
+/// Idle capture for the GameStream error path (R3-a/R3-b/R3-c): an
+/// [`IdleProvider`] never produces frames, so the capture loop treats every
+/// iteration as retryable `NoFrameYet` — the thread keeps running, pacing
+/// sleeps normally, and the error budget never trips.
+#[allow(unused_mut)]
+fn idle_capture(
+    fps: u32,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> VideoCapture {
+    let mut capture = VideoCapture::new_with_provider(
+        Box::new(IdleProvider),
+        FramePool::new(DEFAULT_POOL_CAPACITY),
+        fps,
+    );
+    #[cfg(feature = "telemetry")]
+    capture.set_logger(telemetry_logger);
+    capture
 }
 
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
@@ -345,6 +427,7 @@ fn spawn_capture_thread(
     drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     feed_switch_rx: crossbeam::channel::Receiver<usize>,
+    status_tx: crossbeam::channel::Sender<SessionEvent>,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
@@ -352,9 +435,14 @@ fn spawn_capture_thread(
 
         // Create the capture source using the full app config
         let mut current_feed = 0;
+        // Live GameStream session slot (story 3): switching to a network
+        // feed starts one here; switching away drops it (Session::stop,
+        // never /cancel — R3-d). Owned by this thread so provider setup and
+        // session lifecycle never touch the winit event-loop thread.
+        let mut network_feed: Option<NetworkFeed> = None;
         #[cfg(feature = "telemetry")]
         let telemetry_clone = telemetry_logger.clone();
-        let mut capture = match create_capture_for_feed(&app_config, current_feed, #[cfg(feature = "telemetry")] telemetry_clone) {
+        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, #[cfg(feature = "telemetry")] telemetry_clone) {
             Ok(c) => c,
             Err(e) => {
                 error!("Failed to create capture: {}", e);
@@ -396,11 +484,16 @@ fn spawn_capture_thread(
         loop {
             // Check for feed switch commands (non-blocking — check between frames)
             while let Ok(new_feed) = feed_switch_rx.try_recv() {
-                if new_feed != current_feed && new_feed < app_config.devices.len() {
+                // Re-selecting the current feed is a no-op, except for a
+                // GameStream feed whose session has died: that reconnects.
+                let reconnect = new_feed == current_feed
+                    && network_feed.is_none()
+                    && app_config.devices.get(new_feed).is_some_and(|d| d.gamestream.is_some());
+                if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
                     info!("Feed switch requested: {} → {}", current_feed, new_feed);
                     #[cfg(feature = "telemetry")]
                     let telemetry_clone = telemetry_logger.clone();
-                    match create_capture_for_feed(&app_config, new_feed, #[cfg(feature = "telemetry")] telemetry_clone) {
+                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, #[cfg(feature = "telemetry")] telemetry_clone) {
                         Ok(new_capture) => {
                             capture = new_capture;
                             current_feed = new_feed;
@@ -535,6 +628,29 @@ fn spawn_capture_thread(
                     // spin on sources that return no frame immediately.
                     frame_accumulator = Duration::ZERO;
                     std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Ok(CaptureOutcome::EndOfStream) if network_feed.is_some() => {
+                    // The GameStream session died mid-stream (host reboot,
+                    // network drop). Unlike a file/mock EOF this must NOT end
+                    // the capture thread — that would freeze the window and
+                    // turn every later feed switch into a no-op. Stop the dead
+                    // session, show no signal, and keep serving feed switches.
+                    // Re-selecting this feed reconnects; automatic
+                    // reconnect-with-backoff is story 5.1 (R7).
+                    warn!(
+                        "Feed {}: GameStream session ended (host disconnected?) — showing no signal; re-select the feed to reconnect",
+                        current_feed
+                    );
+                    network_feed.take();
+                    let fps = app_config
+                        .devices
+                        .get(current_feed)
+                        .and_then(|d| d.gamestream.as_ref())
+                        .map(|g| g.fps)
+                        .unwrap_or(60);
+                    capture = idle_capture(fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
+                    frame_accumulator = Duration::ZERO;
                     continue;
                 }
                 Ok(CaptureOutcome::EndOfStream) => {
@@ -941,8 +1057,10 @@ fn main() {
         };
 
         for device in &config.devices {
-            // GameStream network feeds have no local audio path — skip them
-            // (the network audio pipeline is a later story).
+            // GameStream network feeds have no local audio path — skip them.
+            // story 4.1 hook: the Opus worker would take
+            // Session::audio_receiver() + Session::opus_config() from the
+            // feed's NetworkFeed session instead of a V4L2 ALSA capture.
             if device.gamestream.is_some() {
                 warn!(
                     "Skipping audio pre-mapping for GameStream network feed '{}'",
@@ -1016,6 +1134,8 @@ fn main() {
         // there is skipped here too.
         for device in &config.devices {
             // GameStream network feeds were skipped in the mapping loop above.
+            // story 4.1 hook: register the session's Opus stream here instead
+            // of a V4L2 capture stream.
             if device.gamestream.is_some() {
                 continue;
             }
@@ -1054,7 +1174,7 @@ fn main() {
     let device_matrices: Vec<device_manager::YuvColorMatrix> = config
         .devices
         .iter()
-        .map(|d| d.yuv_color_matrix)
+        .map(|d| network_feed::feed_color_override(d).0)
         .collect();
     info!("YUV conversion: range={:?}, matrices=[{:?}]", yuv_color_range, device_matrices);
     let brightness_offset = config
@@ -1114,7 +1234,7 @@ fn main() {
     let device_ranges: Vec<device_manager::YuvColorRange> = config
         .devices
         .iter()
-        .map(|d| d.yuv_color_range)
+        .map(|d| network_feed::feed_color_override(d).1)
         .collect();
     wm.set_device_ranges(device_ranges);
     if let Some(first_name) = device_names.first() {
@@ -1250,6 +1370,11 @@ fn main() {
             .expect("Failed to spawn telemetry reporter thread");
     }
 
+    // GameStream session status channel (story 3): the capture thread's
+    // network-feed pump forwards SessionEvents here. `_status_rx` is kept
+    // alive in main for story 5.1 (overlay status line); unused until then.
+    let (status_tx, _status_rx) = crossbeam::channel::bounded::<SessionEvent>(64);
+
     // Spawn capture thread — it will send frames through frame_tx
     // Clone config for the capture thread (devices + pipeline settings)
     let capture_handle = spawn_capture_thread(
@@ -1259,6 +1384,7 @@ fn main() {
         drop_counter.clone(),
         redraw_proxy_holder.clone(),
         feed_switch_rx,
+        status_tx,
         #[cfg(feature = "audio")]
         audio_pipeline.as_ref().expect("audio pipeline should be initialized").clone(),
         #[cfg(feature = "telemetry")]
@@ -1716,6 +1842,8 @@ mod tests {
 
         let (frame_tx, _frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
         let (_feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(1);
+        let (status_tx, _status_rx) =
+            crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
         let app_config = device_manager::AppConfig { devices: vec![], ..Default::default() };
         let redraw_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
             Arc::new(Mutex::new(None));
@@ -1735,7 +1863,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, status_tx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
             std::thread::sleep(Duration::from_millis(300));
@@ -1753,7 +1881,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, status_tx, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
             std::thread::sleep(Duration::from_millis(300));
