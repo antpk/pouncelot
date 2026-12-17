@@ -426,6 +426,7 @@ dependencies = [
  "device_manager",
  "dirs",
  "env_logger",
+ "gamestream_client",
  "input_forwarder",
  "log",
  "project-x-config",

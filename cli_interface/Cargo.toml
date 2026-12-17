@@ -26,6 +26,7 @@ env_logger = "0.11"
 winit = "0.30"
 crossbeam = "0.8"
 input_forwarder = { path = "../input_forwarder" }
+gamestream_client = { path = "../gamestream_client" }
 dirs = "6"
 signal-hook = "0.3"
 

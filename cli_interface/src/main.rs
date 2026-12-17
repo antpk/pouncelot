@@ -635,11 +635,96 @@ fn handle_help_if_requested(args: &[String]) {
              \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
              \x20 -h, --help            Print this help and exit\n\
              \n\
+             Commands:\n\
+             \x20 pair <host[:port]>    Pair with a Sunshine host and exit\n\
+             \n\
              Environment:\n\
              \x20 PROJECT_X_CONFIG      Config file path (default: ~/.config/project-x/config.yaml)\n\
              \x20 PROJECT_X_MOCK        Use a mock capture source instead of real devices\n"
         );
         std::process::exit(0);
+    }
+}
+
+/// Runs `project-x pair <host[:port]>`: generates a PIN, drives the
+/// GameStream pairing state machine against the host, and exits non-zero
+/// on failure. Runs before any config loading or device initialization.
+fn run_pair(args: &[String]) -> i32 {
+    let Some(target) = args.first() else {
+        eprintln!("Usage: project-x pair <host[:port]>");
+        return 1;
+    };
+    let (host, port) = match target.rsplit_once(':') {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) => (host, port),
+            Err(_) => {
+                eprintln!("Error: invalid port in '{target}'");
+                return 1;
+            }
+        },
+        None => (target.as_str(), gamestream_client::DEFAULT_HTTP_PORT),
+    };
+    if host.is_empty() {
+        eprintln!("Error: no host given");
+        return 1;
+    }
+
+    let pin = match gamestream_client::generate_pin() {
+        Ok(pin) => pin,
+        Err(e) => {
+            eprintln!("Error: could not generate a pairing PIN: {e}");
+            return 1;
+        }
+    };
+    println!("Pairing PIN: {pin}");
+    println!("Enter this PIN in Sunshine's web UI: https://{host}:47990 → {pin}");
+
+    // $XDG_CONFIG_HOME (dirs respects it) or ~/.config; the GameStream
+    // identity and pinned host certificates live under project-x/gamestream.
+    let Some(config_dir) = dirs::config_dir() else {
+        eprintln!("Error: could not determine the config directory (set $XDG_CONFIG_HOME)");
+        return 1;
+    };
+    let base_dir = config_dir.join("project-x").join("gamestream");
+
+    let identity = match gamestream_client::ClientIdentity::load_or_create(&base_dir) {
+        Ok(identity) => identity,
+        Err(e) => {
+            eprintln!(
+                "Error: could not load the client identity from {}: {e}",
+                base_dir.display()
+            );
+            return 1;
+        }
+    };
+    let client = match gamestream_client::HttpClient::new(&identity) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("Error: could not build the GameStream client: {e}");
+            return 1;
+        }
+    };
+
+    // The host shows this name next to the client; avoid spaces, which the
+    // state machine rejects (it falls back to its own default).
+    let hostname = std::env::var("HOSTNAME").unwrap_or_default();
+    let device_name = if hostname.is_empty() { "Project-X" } else { hostname.as_str() };
+
+    match gamestream_client::pair(&client, &identity, host, port, &pin, device_name, |message| {
+        println!("{message}");
+    }) {
+        Ok(gamestream_client::PairOutcome::Paired) => {
+            println!("Paired with {host}; the host certificate was saved to {}", base_dir.display());
+            0
+        }
+        Ok(gamestream_client::PairOutcome::AlreadyPaired) => {
+            println!("Already paired with {host}; nothing to do.");
+            0
+        }
+        Err(e) => {
+            eprintln!("Error: pairing with {host} failed: {e}");
+            1
+        }
     }
 }
 
@@ -669,6 +754,11 @@ fn main() {
 
     // Early CLI flag check: --help / -h (before any device or window init)
     handle_help_if_requested(&args);
+
+    // Early CLI subcommand: pair (before any config loading or device init)
+    if args.get(1).map(String::as_str) == Some("pair") {
+        std::process::exit(run_pair(&args[2..]));
+    }
 
     // Early CLI flag check: --list-devices (before any config loading)
     if args.iter().any(|a| a == "--list-devices") {
