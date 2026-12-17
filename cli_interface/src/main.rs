@@ -1659,6 +1659,7 @@ fn main() {
         },
         feed_menu_key: config.input.feed_menu_key.clone(),
         app_menu_key: config.input.app_menu_key.clone(),
+        settings_key: config.input.settings_key.clone(),
         edge_detection: windowing::config::EdgeDetectionConfig {
             enabled: config.input.edge_detection.enabled,
             sensitivity: config.input.edge_detection.sensitivity,
@@ -1692,6 +1693,8 @@ fn main() {
     // Wire all device names, matrices, and ranges to WindowManager.
     let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
     wm.set_device_names(device_names.clone());
+    // Seed for the in-app settings panel's working copy.
+    wm.set_app_config(config.clone());
     wm.set_device_matrices(device_matrices);
     let device_ranges: Vec<device_manager::YuvColorRange> = config
         .devices
