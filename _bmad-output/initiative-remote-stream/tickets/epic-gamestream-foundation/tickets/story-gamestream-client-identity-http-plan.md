@@ -3,14 +3,14 @@ title: 'gamestream_client Identity and HTTP'
 type: feature
 ticket: 3
 created: '2026-12-16'
-status: in-progress
-baseline_revision: '539aa6cabb52b956ec35b7de3b1fc7cd51320ac3'
+status: built
+baseline_revision: '93ebcbf5d70f435657b165cfef90825ea9772d0a'
 route: 'full'
 route_source: 'auto'
 risk: 'medium'
 review: quick
 review_source: pinned
-lenses_ran: []
+lenses_ran: [quick]
 review_loop_iteration: 0
 followup_review_recommended: false
 context:
@@ -69,19 +69,67 @@ deferred: []
 
 ## Tasks & Implementation Plan
 
-- [ ] Task 1: `git submodule update --init --recursive`; add crate skeleton + workspace member
-- [ ] Task 2: `error.rs` — thiserror enum covering identity, HTTP, TLS/pin, server status
-- [ ] Task 3: `identity.rs` — load-or-create + pinned cert store + tests (tempdir)
-- [ ] Task 4: `http.rs` — ureq agent + PinnedTlsConnector + PinningVerifier + tests
-- [ ] Task 5: `host.rs` — ServerInfo/App parsing + server_info/app_list + fixture tests
-- [ ] Task 6: local rustls TLS server fixture proving wrong-cert rejection and pin acceptance
-- [ ] Task 7: `make native-check` + `make native-test` green; review pass
+- [x] Task 1: `git submodule update --init --recursive`; add crate skeleton + workspace member
+- [x] Task 2: `error.rs` — thiserror enum covering identity, HTTP, TLS/pin, server status
+- [x] Task 3: `identity.rs` — load-or-create + pinned cert store + tests (tempdir)
+- [x] Task 4: `http.rs` — ureq agent + PinnedTlsConnector + PinningVerifier + tests
+- [x] Task 5: `host.rs` — ServerInfo/App parsing + server_info/app_list + fixture tests
+- [x] Task 6: local rustls TLS server fixture proving wrong-cert rejection and pin acceptance
+- [x] Task 7: `make native-check` + `make native-test` green; review pass
 
 ## Acceptance Checklist (from story ACs)
 
-- [ ] Identity generated once, reloaded on restart; files created with correct permissions (0600 key)
-- [ ] /serverinfo + /applist parsed from XML fixtures (paired/unpaired, multiple apps, currentgame running)
-- [ ] Wrong server cert rejected (local TLS fixture); right cert accepted
-- [ ] Identity round-trip persists
-- [ ] No `.unwrap()` in production code; `log` not `println!`; one file per module
-- [ ] `make native-check` and `make native-test` pass
+- [x] Identity generated once, reloaded on restart; files created with correct permissions (0600 key)
+- [x] /serverinfo + /applist parsed from XML fixtures (paired/unpaired, multiple apps, currentgame running)
+- [x] Wrong server cert rejected (local TLS fixture); right cert accepted
+- [x] Identity round-trip persists
+- [x] No `.unwrap()` in production code; `log` not `println!`; one file per module
+- [x] `make native-check` and `make native-test` pass
+
+## Implementation Notes
+
+- HTTP stack is reqwest 0.13 (blocking, `rustls-no-provider`, `tls_backend_preconfigured`), not ureq 3: ureq has no hook for a custom `ServerCertVerifier`. The invocation directed this and the architecture allows either. PEM parsing uses `rustls-pki-types`, so `rustls-pemfile` is not a dependency.
+- R1-3 asks for both "non-alnum -> `_`" and a collision-free name, which a plain replacement cannot do. Each non-alphanumeric byte becomes `_` + two hex digits (`fd00::1` -> `fd00_3a_3a1.crt`); letters are lowercased.
+- Every request builds its own client and TLS config (no pooling or resumption, which would skip the pin check). Redirects and environment proxies are disabled.
+- For a pinned host with no known-good HTTPS port, plain `/serverinfo` is read only to discover `HttpsPort`; its body is never returned for that host.
+- `Cargo.lock`: socket2 held at 0.6.3 and mio at 1.2.0 so the existing `libc` 0.2.186 pin did not move.
+- Note left on entry 4: pairing requests already carry `uniqueid`/`uuid`, so pairing needs a send path that does not append them.
+
+## Review Triage Log
+
+### 2026-12-17 — Review pass
+- verdicts: 8 findings — high 0, medium 1, low 5, false 2, maybe-false 0
+- findings:
+  - `[medium]` `[patch]` `server_info` replaced the HTTPS port that just worked with the advertised one — confirmed; behind a port forward the next request would fail. Deleted the overwrite and extended `pinned_host_uses_https_on_the_advertised_port` with a second request.
+  - `[low]` `[reject]` Failure between the key and cert writes leaves a half-present keypair — real, but needs a crash or ENOSPC between two adjacent writes on first run; it fails loudly, and rollback or pair staging adds complexity.
+  - `[low]` `[reject]` Missing `uniqueid` is regenerated beside an existing keypair — real only after manual deletion or a partial restore; Sunshine identifies clients by certificate, and the fix adds cross-file state checks.
+  - `[low]` `[reject]` Mismatched cert and key pass `load_or_create` — needs a mixed restore or concurrent first runs; it still surfaces as structured `Error::Tls` on the first pinned request, and earlier detection adds validation code.
+  - `[low]` `[reject]` Host names near the DNS length limit exceed NAME_MAX after escaping — unlikely for a LAN Sunshine host, and the fix needs a hashing or truncation scheme.
+  - `[low]` `[reject]` One app with an empty `AppTitle` fails the whole list — Sunshine apps are named; skipping entries adds a partial-result policy.
+  - `[false]` `[reject]` reqwest instead of the contract's ureq — no bad outcome: the invocation directed reqwest, the architecture allows it, and ureq cannot meet the mandatory pinning requirement. Recorded in Implementation Notes.
+  - `[false]` `[reject]` Sanitized names differ from the literal "non-alnum -> `_`" — the same matrix row requires collision-free names, which the literal rule fails; nothing depends on the literal file name. Recorded in Implementation Notes.
+
+## Auto Run Result
+
+Status: built
+
+**Summary:** New workspace crate `gamestream_client`: persistent client identity with per-host certificate pins, blocking mTLS HTTP client with strict pinning, and typed `/serverinfo` + `/applist` access.
+
+**Files changed:**
+- `gamestream_client/Cargo.toml` - crate manifest
+- `gamestream_client/src/lib.rs` - module wiring, threading contract
+- `gamestream_client/src/error.rs` - structured errors
+- `gamestream_client/src/identity.rs` - load-or-create identity, pin store
+- `gamestream_client/src/http.rs` - pinned-verifier HTTP/HTTPS client
+- `gamestream_client/src/host.rs` - XML parsing and `HostClient`
+- `gamestream_client/src/test_support.rs` - loopback HTTP and rustls test servers (test-only)
+- `Cargo.toml`, `Cargo.lock` - workspace member and new dependencies
+- `tickets.toml` - note for entry 4 (pairing)
+
+**Review:** quick lens, 8 findings. 1 patch applied (medium), 0 deferred, 7 rejected (reasons in Review Triage Log).
+
+**Follow-up review recommended:** false (patched: high 0, medium 1, low 0).
+
+**Verification:** `make native-check` exit 0, no warnings. `make native-test` exit 0: 601 passed, 0 failed, 5 ignored; all 33 `gamestream_client` tests ran and passed.
+
+**Residual risks:** Not exercised against a real Sunshine host (story 1.4 does that). Container build (`make check`) and `make appimage` were not run.
