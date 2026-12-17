@@ -1,5 +1,7 @@
 //! Safe Rust client for the GameStream protocol as served by Sunshine.
 //!
+//! - [`audio`]: Opus multistream decode worker feeding an `AudioPipeline`
+//!   ring buffer (behind the `audio` feature).
 //! - [`identity`]: persistent client certificate, key, unique id, and the
 //!   per-host pinned server certificates.
 //! - [`http`]: blocking HTTP and mTLS HTTPS requests with strict certificate
@@ -15,6 +17,9 @@
 //! **Every network and identity call in this crate blocks** (identity
 //! creation generates an RSA-4096 key). The caller owns the thread: never
 //! call into this crate from the winit event-loop thread.
+
+#[cfg(feature = "audio")]
+pub mod audio;
 
 pub mod error;
 pub mod host;
