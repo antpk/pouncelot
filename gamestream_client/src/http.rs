@@ -84,6 +84,31 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+/// One HTTP request exactly as the pairing state machine emitted it.
+///
+/// The path and query are sent verbatim — moonlight-common-c already
+/// includes `uniqueid` and `uuid` in the query, so [`HttpClient`] must not
+/// append them again.
+#[derive(Debug)]
+pub struct PairRequest<'a> {
+    /// Path with a leading `/`, e.g. `/serverinfo` or `/pair`.
+    pub path: &'a str,
+    /// Query string without a leading `?`, if any.
+    pub query: Option<&'a str>,
+    /// Send over HTTPS (mTLS) instead of plain HTTP.
+    pub use_https: bool,
+    /// Server certificate to accept for this request only; required when
+    /// `use_https` is set. During pairing this is the host certificate
+    /// handed over by the state machine, which is not trusted until the
+    /// pairing completes.
+    pub unverified_cert_pem: Option<&'a [u8]>,
+    /// Total request timeout; `None` waits indefinitely (the state machine
+    /// uses `timeoutMs == 0` while the user types the PIN into the host).
+    pub timeout: Option<Duration>,
+    /// `(content type, body)`; `None` sends a GET.
+    pub post: Option<(&'a str, &'a [u8])>,
+}
+
 /// Blocking HTTP/HTTPS client bound to one [`ClientIdentity`].
 ///
 /// All methods block; never call them from the winit event-loop thread.
@@ -160,6 +185,61 @@ impl HttpClient {
                 e
             }
         })
+    }
+
+    /// Send a pairing request verbatim and return the raw response body.
+    ///
+    /// Unlike [`Self::get_http`] and [`Self::get_https`], `uniqueid` and
+    /// `uuid` are NOT appended: moonlight-common-c already includes them in
+    /// [`PairRequest::query`]. The URL uses `https_port` when
+    /// [`PairRequest::use_https`] is set and `http_port` otherwise. For
+    /// HTTPS the server must present exactly `unverified_cert_pem`; any
+    /// other certificate fails with [`Error::PinMismatch`].
+    pub fn send_pair_request(
+        &self,
+        host: &str,
+        http_port: u16,
+        https_port: u16,
+        req: &PairRequest<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let (scheme, port) = if req.use_https {
+            ("https", https_port)
+        } else {
+            ("http", http_port)
+        };
+        let path_and_query = match req.query {
+            Some(query) if !query.is_empty() => format!("{}?{}", req.path, query),
+            _ => req.path.to_owned(),
+        };
+        let url = build_url(scheme, host, port, &path_and_query)?;
+        let post = req
+            .post
+            .map(|(content_type, body)| (content_type.to_owned(), body.to_vec()));
+
+        if req.use_https {
+            let pem = req.unverified_cert_pem.ok_or_else(|| {
+                Error::InvalidPin("pairing HTTPS request carried no server certificate".to_owned())
+            })?;
+            let verifier = self.verifier(Some(parse_pin(pem)?));
+            let mut tls = self
+                .tls_builder(verifier.clone())?
+                .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())
+                .map_err(|e| Error::Tls(e.to_string()))?;
+            tls.resumption = Resumption::disabled();
+            send_raw(url, tls, true, req.timeout, post).map_err(|e| {
+                if verifier.mismatch.load(Ordering::SeqCst) {
+                    Error::PinMismatch {
+                        host: host.to_owned(),
+                    }
+                } else {
+                    e
+                }
+            })
+        } else {
+            let verifier = self.verifier(None);
+            let tls = self.tls_builder(verifier)?.with_no_client_auth();
+            send_raw(url, tls, false, req.timeout, post)
+        }
     }
 
     fn verifier(&self, pinned: Option<CertificateDer<'static>>) -> Arc<PinnedVerifier> {
@@ -254,6 +334,24 @@ fn send(url: Url, tls: ClientConfig, https: bool, timeout: Option<Duration>) -> 
     let mut display = url.clone();
     display.set_query(None);
     let display = display.to_string();
+    let body = send_raw(url, tls, https, timeout, None)?;
+    String::from_utf8(body).map_err(|e| http_error(display, e))
+}
+
+/// Send a request and return the raw response body.
+///
+/// `post` carries `(content type, body)`; `None` sends a GET. Error
+/// messages never include the query string.
+fn send_raw(
+    url: Url,
+    tls: ClientConfig,
+    https: bool,
+    timeout: Option<Duration>,
+    post: Option<(String, Vec<u8>)>,
+) -> Result<Vec<u8>, Error> {
+    let mut display = url.clone();
+    display.set_query(None);
+    let display = display.to_string();
     let fail = |e: reqwest::Error| http_error(display.clone(), e.without_url());
 
     let client = reqwest::blocking::Client::builder()
@@ -267,11 +365,18 @@ fn send(url: Url, tls: ClientConfig, https: bool, timeout: Option<Duration>) -> 
         .timeout(None)
         .build()
         .map_err(fail)?;
-    let mut request = client.get(url);
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
-    let response = request.send().map_err(fail)?;
+    let builder = match post {
+        Some((content_type, body)) => client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body),
+        None => client.get(url),
+    };
+    let builder = match timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    };
+    let response = builder.send().map_err(fail)?;
     let status = response.status();
     if !status.is_success() {
         return Err(http_error(display, format!("unexpected HTTP status {status}")));
@@ -284,7 +389,7 @@ fn send(url: Url, tls: ClientConfig, https: bool, timeout: Option<Duration>) -> 
     if body.len() as u64 > MAX_BODY_BYTES {
         return Err(http_error(display, "response body too large"));
     }
-    String::from_utf8(body).map_err(|e| http_error(display, e))
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -452,6 +557,113 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Http { .. })), "{result:?}");
         assert!(start.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[test]
+    fn pair_request_sends_the_query_verbatim() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let client = HttpClient::new(&identity)?;
+        let server = support::http_server("200 OK", "", "body")?;
+        let req = PairRequest {
+            path: "/serverinfo",
+            query: Some("uniqueid=abc&uuid=0123456789abcdef0123456789abcdef"),
+            use_https: false,
+            unverified_cert_pem: None,
+            timeout: TIMEOUT,
+            post: None,
+        };
+        // Both ports are the same server here; only http_port is used.
+        client.send_pair_request("127.0.0.1", server.port, server.port, &req)?;
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        // The state machine already appended uniqueid/uuid; the client must
+        // not add a second pair.
+        assert!(
+            requests[0].starts_with("GET /serverinfo?uniqueid=abc&uuid="),
+            "{requests:?}"
+        );
+        assert_eq!(requests[0].matches("uniqueid=").count(), 1, "{requests:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn pair_https_request_pins_the_unverified_cert() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let client = HttpClient::new(&identity)?;
+        let server_cert = TestCert::generate()?;
+        let server = support::tls_server(&server_cert, &identity, &TLS13, "<ok/>")?;
+        let req = PairRequest {
+            path: "/servercertificate",
+            query: Some("uniqueid=abc"),
+            use_https: true,
+            unverified_cert_pem: Some(server_cert.pem.as_bytes()),
+            timeout: TIMEOUT,
+            post: None,
+        };
+        let body = client.send_pair_request("127.0.0.1", 1, server.port, &req)?;
+        assert_eq!(body, b"<ok/>");
+        Ok(())
+    }
+
+    #[test]
+    fn pair_https_with_a_different_cert_is_a_pin_mismatch() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let client = HttpClient::new(&identity)?;
+        let server_cert = TestCert::generate()?;
+        let other = TestCert::generate()?;
+        let server = support::tls_server(&server_cert, &identity, &TLS13, "<ok/>")?;
+        let req = PairRequest {
+            path: "/servercertificate",
+            query: None,
+            use_https: true,
+            unverified_cert_pem: Some(other.pem.as_bytes()),
+            timeout: TIMEOUT,
+            post: None,
+        };
+        let result = client.send_pair_request("127.0.0.1", 1, server.port, &req);
+        assert!(matches!(result, Err(Error::PinMismatch { .. })), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn pair_https_without_a_cert_is_an_invalid_pin() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let client = HttpClient::new(&identity)?;
+        let req = PairRequest {
+            path: "/servercertificate",
+            query: None,
+            use_https: true,
+            unverified_cert_pem: None,
+            timeout: TIMEOUT,
+            post: None,
+        };
+        let result = client.send_pair_request("127.0.0.1", 1, 1, &req);
+        assert!(matches!(result, Err(Error::InvalidPin(_))), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn pair_post_request_uses_the_post_method() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let client = HttpClient::new(&identity)?;
+        let server = support::http_server("200 OK", "", "body")?;
+        let req = PairRequest {
+            path: "/pair",
+            query: Some("uniqueid=abc"),
+            use_https: false,
+            unverified_cert_pem: None,
+            timeout: TIMEOUT,
+            post: Some(("application/octet-stream", &[0x01u8, 0x02, 0x03])),
+        };
+        client.send_pair_request("127.0.0.1", server.port, server.port, &req)?;
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /pair?uniqueid=abc"),
+            "{requests:?}"
+        );
         Ok(())
     }
 }

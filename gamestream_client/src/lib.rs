@@ -5,6 +5,7 @@
 //! - [`http`]: blocking HTTP and mTLS HTTPS requests with strict certificate
 //!   pinning.
 //! - [`host`]: typed `/serverinfo` and `/applist` access.
+//! - [`pairing`]: Sans-IO pairing state machine driver (`pair`, `generate_pin`).
 //!
 //! **Every network and identity call in this crate blocks** (identity
 //! creation generates an RSA-4096 key). The caller owns the thread: never
@@ -14,11 +15,13 @@ pub mod error;
 pub mod host;
 pub mod http;
 pub mod identity;
+pub mod pairing;
 
 #[cfg(test)]
 mod test_support;
 
-pub use error::{Error, IdentityError};
+pub use error::{Error, IdentityError, PairError};
 pub use host::{App, HostClient, ServerInfo, DEFAULT_HTTP_PORT};
-pub use http::HttpClient;
+pub use http::{HttpClient, PairRequest};
 pub use identity::ClientIdentity;
+pub use pairing::{generate_pin, pair, PairOutcome};
