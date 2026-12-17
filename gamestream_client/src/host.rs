@@ -293,7 +293,6 @@ impl<'a> HostClient<'a> {
         rikeyid: i32,
     ) -> Result<String, crate::error::SessionError> {
         let query = build_launch_query(
-            self.identity,
             app_id,
             width,
             height,
@@ -318,7 +317,6 @@ impl<'a> HostClient<'a> {
         rikeyid: i32,
     ) -> Result<String, crate::error::SessionError> {
         let query = build_launch_query(
-            self.identity,
             app_id,
             width,
             height,
@@ -332,11 +330,8 @@ impl<'a> HostClient<'a> {
 
     /// Cancel a running or pending app. Fails if the server reports non-200.
     pub fn cancel(&mut self, app_id: u32) -> Result<(), crate::error::SessionError> {
-        let query = format!(
-            "uniqueid={}&uuid={}&appid={app_id}",
-            self.identity.unique_id(),
-            self.identity.unique_id()
-        );
+        // HttpClient::url appends uniqueid and a fresh uuid to every request.
+        let query = format!("appid={app_id}");
         let path = format!("/cancel?{query}");
         self.get_pinned_session_void(&path)
     }
@@ -387,7 +382,6 @@ impl<'a> HostClient<'a> {
 /// Includes all required parameters plus the output of
 /// `LiGetLaunchUrlQueryParameters()`.
 fn build_launch_query(
-    identity: &ClientIdentity,
     app_id: u32,
     width: u32,
     height: u32,
@@ -395,7 +389,6 @@ fn build_launch_query(
     rikey: &[u8; 16],
     rikeyid: i32,
 ) -> String {
-    let uniqueid = identity.unique_id();
     let rikey_hex = crate::identity::hex_encode(rikey);
     // surroundAudioInfo: (0x3 << 16) | 2 for stereo (0x3 = channel layout, 2 = stereo).
     let surround_audio_info = (0x3u32 << 16) | 2;
@@ -411,7 +404,7 @@ fn build_launch_query(
     };
 
     format!(
-        "uniqueid={uniqueid}&uuid={uniqueid}&appid={app_id}&mode={width}x{height}x{fps}\
+        "appid={app_id}&mode={width}x{height}x{fps}\
          &additionalStates=1&sops=0&rikey={rikey_hex}&rikeyid={rikeyid}\
          &localAudioPlayMode=0&surroundAudioInfo={surround_audio_info}\
          &remoteControllersBitmap=0&gcmap=0{extra}"
@@ -743,12 +736,12 @@ mod tests {
         let (_dir, identity) = support::identity()?;
         let rikey = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
                      0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
-        let query = build_launch_query(&identity, 1234, 1920, 1080, 60, &rikey, 7);
+        let query = build_launch_query(1234, 1920, 1080, 60, &rikey, 7);
         let params = params_of(&query);
 
-        let uniqueid = identity.unique_id();
-        assert_eq!(params.get("uniqueid").map(String::as_str), Some(uniqueid));
-        assert_eq!(params.get("uuid").map(String::as_str), Some(uniqueid));
+        // uniqueid/uuid are appended once by HttpClient::url, not here.
+        assert!(!params.contains_key("uniqueid"));
+        assert!(!params.contains_key("uuid"));
         assert_eq!(params.get("appid").map(String::as_str), Some("1234"));
         assert_eq!(params.get("mode").map(String::as_str), Some("1920x1080x60"));
         assert_eq!(params.get("additionalStates").map(String::as_str), Some("1"));

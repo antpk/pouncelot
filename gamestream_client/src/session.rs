@@ -94,7 +94,30 @@ struct SessionHandlers {
     video_tx: Sender<VideoFrame>,
     audio_tx: Sender<Vec<u8>>,
     event_tx: Sender<SessionEvent>,
-    opus_config: moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION,
+    /// The Opus configuration moonlight negotiated, set in `ar_init`. `None`
+    /// until the audio stream is set up, so callers wait for the real one
+    /// (including its channel `mapping`) instead of using a guess.
+    opus_config: Option<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>,
+}
+
+/// Resets the process-wide session state when the session thread exits by
+/// any path, so a failed or finished session never blocks the next one.
+struct SessionThreadCleanup;
+
+impl Drop for SessionThreadCleanup {
+    fn drop(&mut self) {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(mut lock) = cell.lock() {
+                *lock = None;
+            }
+        }
+        if let Some(guard) = ACTIVE_SESSION.get() {
+            if let Ok(mut lock) = guard.lock() {
+                *lock = None;
+            }
+        }
+        SESSION_STATE.store(2, Ordering::SeqCst);
+    }
 }
 
 /// Process-wide handler registry (single-session invariant).
@@ -141,10 +164,25 @@ impl Session {
     /// cloned CStrings internally.
     pub fn start(
         host_info: &ServerInfo,
+        address: &str,
         session_url: &str,
         config: &SessionConfig,
         rikey: &[u8; 16],
     ) -> Result<Self, SessionError> {
+        // Build every C string up front, before taking the single-session
+        // guard, so a bad value fails cleanly instead of stranding the guard.
+        // `address` is the host the user configured (IP or DNS name) — not
+        // /serverinfo's <hostname>, which the client may not be able to resolve.
+        let to_c = |what: &str, value: &str| {
+            CString::new(value).map_err(|_| {
+                SessionError::ConnectionFailed(format!("{what} contains a NUL byte"))
+            })
+        };
+        let address = to_c("address", address)?;
+        let app_version = to_c("appversion", &host_info.appversion)?;
+        let gfe_version = to_c("gfe_version", host_info.gfe_version.as_deref().unwrap_or("3.0.0"))?;
+        let rtsp_url = to_c("session_url", session_url)?;
+
         // Enforce single-session guard.
         let guard = ACTIVE_SESSION.get_or_init(|| Mutex::new(None));
         let mut guard_lock = guard
@@ -160,78 +198,40 @@ impl Session {
         SESSION_STATE.store(0, Ordering::SeqCst);
         STOP_FLAG.store(false, Ordering::SeqCst);
         TERMINATED.store(false, Ordering::SeqCst);
+        VIDEO_FORMAT.store(0, Ordering::SeqCst);
 
         // Create channels.
         let (video_tx, video_rx) = crossbeam::channel::bounded(8);
         let (audio_tx, audio_rx) = crossbeam::channel::bounded(16);
         let (event_tx, event_rx) = crossbeam::channel::unbounded();
 
-        // Initialize opus config (stereo, 48kHz, 1ms frame size).
-        // SAFETY: OPUS_MULTISTREAM_CONFIGURATION is a POD struct; zeroing then
-        // setting fields is sound.
-        let mut opus_config = unsafe { std::mem::zeroed::<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>() };
-        opus_config.channelCount = 2;
-        opus_config.streams = 1;
-        opus_config.coupledStreams = 1;
-        opus_config.sampleRate = 48000;
-        opus_config.samplesPerFrame = 48;
-
         // Install handlers for trampolines.
         let handlers = SessionHandlers {
             video_tx,
             audio_tx,
             event_tx,
-            opus_config,
+            opus_config: None,
         };
         let handlers_cell = HANDLERS.get_or_init(|| Mutex::new(None));
-        let mut handlers_lock = handlers_cell
-            .lock()
-            .map_err(|_| SessionError::ConnectionFailed("handlers lock poisoned".into()))?;
-        *handlers_lock = Some(handlers);
-        drop(handlers_lock);
+        match handlers_cell.lock() {
+            Ok(mut handlers_lock) => *handlers_lock = Some(handlers),
+            Err(_) => {
+                if let Ok(mut lock) = guard.lock() {
+                    *lock = None;
+                }
+                return Err(SessionError::ConnectionFailed("handlers lock poisoned".into()));
+            }
+        }
 
-        // Spawn the session thread. All CString creation and struct building
-        // happens inside the thread to avoid Send issues with raw pointers.
+        // Spawn the session thread. The CStrings move in (CString is Send);
+        // the raw-pointer structs are built inside the thread.
         let host_info_clone = host_info.clone();
-        let session_url_clone = session_url.to_owned();
         let config_clone = config.clone();
         let rikey_clone = *rikey;
 
         let join_handle = std::thread::spawn(move || {
-            // Build CStrings inside the thread.
-            let address = match CString::new(host_info_clone.hostname.clone()) {
-                Ok(c) => c,
-                Err(_) => {
-                    log::error!("address contains null byte");
-                    return;
-                }
-            };
-            let app_version = match CString::new(host_info_clone.appversion.clone()) {
-                Ok(c) => c,
-                Err(_) => {
-                    log::error!("appversion contains null byte");
-                    return;
-                }
-            };
-            let gfe_version = match CString::new(
-                host_info_clone
-                    .gfe_version
-                    .as_deref()
-                    .unwrap_or("3.0.0"),
-            ) {
-                Ok(c) => c,
-                Err(_) => {
-                    log::error!("gfe_version contains null byte");
-                    return;
-                }
-            };
-            let rtsp_url = match CString::new(session_url_clone) {
-                Ok(c) => c,
-                Err(_) => {
-                    log::error!("session_url contains null byte");
-                    return;
-                }
-            };
+            // Reset shared state on every exit path (early return included).
+            let _cleanup = SessionThreadCleanup;
 
             // Build SERVER_INFORMATION.
             // SAFETY: SERVER_INFORMATION is a POD struct; zeroing then setting
@@ -306,6 +306,10 @@ impl Session {
             // The CStrings (address, app_version, gfe_version, rtsp_url) are owned
             // by this thread and dropped after LiStartConnection returns.
             // The bindgen binding expects *mut pointers.
+            if STOP_FLAG.load(Ordering::SeqCst) {
+                log::debug!("session stopped before LiStartConnection; not connecting");
+                return;
+            }
             let result = unsafe {
                 moonlight_sys::LiStartConnection(
                     &mut server_info,
@@ -334,6 +338,9 @@ impl Session {
             }
 
             if result == 0 {
+                // Connected: from here stop() no longer interrupts; this
+                // thread calls LiStopConnection when it sees STOP_FLAG.
+                SESSION_STATE.store(1, Ordering::SeqCst);
                 // LiStartConnection returns once the stream is up; moonlight
                 // keeps streaming on its own threads and calls our callbacks.
                 // Keep the handlers (and so the frame channels) alive until
@@ -349,22 +356,8 @@ impl Session {
                 unsafe { moonlight_sys::LiStopConnection() };
             }
 
-            // Clear handlers.
-            if let Some(cell) = HANDLERS.get() {
-                if let Ok(mut lock) = cell.lock() {
-                    *lock = None;
-                }
-            }
-
-            // Clear guard.
-            if let Some(guard) = ACTIVE_SESSION.get() {
-                if let Ok(mut lock) = guard.lock() {
-                    *lock = None;
-                }
-            }
-
-            SESSION_STATE.store(2, Ordering::SeqCst);
-            // CStrings are dropped here.
+            // `_cleanup` resets HANDLERS, ACTIVE_SESSION and SESSION_STATE
+            // here; the CStrings outlive LiStopConnection and drop after it.
         });
 
         Ok(Self {
@@ -382,18 +375,19 @@ impl Session {
     pub fn stop(&mut self) -> Result<(), SessionError> {
         STOP_FLAG.store(true, Ordering::SeqCst);
 
-        let state = SESSION_STATE.load(Ordering::SeqCst);
-        if state == 0 {
-            // Still starting: interrupt.
-            log::debug!("interrupting pending LiStartConnection");
-            // SAFETY: LiInterruptConnection is safe to call at any time.
-            unsafe { moonlight_sys::LiInterruptConnection() };
-        }
-        // Once connected, the session thread sees STOP_FLAG and calls
-        // LiStopConnection itself.
-
-        // Join the thread.
         if let Some(handle) = self.join_handle.take() {
+            // While the session is not yet connected (state 0) the thread may
+            // be about to enter, or blocked inside, LiStartConnection.
+            // LiStartConnection clears the interrupt flag on entry, so a single
+            // LiInterruptConnection can be lost; repeat it until the thread
+            // either finishes or reports connected (state 1), at which point
+            // it sees STOP_FLAG and calls LiStopConnection itself.
+            while !handle.is_finished() && SESSION_STATE.load(Ordering::SeqCst) == 0 {
+                // SAFETY: LiInterruptConnection only sets an atomic flag and is
+                // safe to call at any time, connected or not.
+                unsafe { moonlight_sys::LiInterruptConnection() };
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let _ = handle.join();
         }
 
@@ -425,7 +419,7 @@ impl Session {
         HANDLERS
             .get()
             .and_then(|cell| cell.lock().ok())
-            .and_then(|opt| opt.as_ref().map(|h| h.opus_config))
+            .and_then(|opt| opt.as_ref().and_then(|h| h.opus_config))
     }
 }
 
@@ -462,7 +456,6 @@ extern "C" fn dr_setup(
 extern "C" fn dr_start() {
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
         log::debug!("dr_start");
-        SESSION_STATE.store(1, Ordering::SeqCst);
     }));
 }
 
@@ -487,11 +480,14 @@ extern "C" fn dr_cleanup() {
 /// `DR_NEED_IDR` to request a keyframe.
 extern "C" fn dr_submit_decode_unit(decode_unit: moonlight_sys::PDECODE_UNIT) -> i32 {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: decode_unit is valid for the duration of this callback.
+        if decode_unit.is_null() {
+            return -1; // DR_NEED_IDR
+        }
+        // SAFETY: non-null and valid for the duration of this callback.
         let du = unsafe { &*decode_unit };
 
         // Concatenate all LENTRY buffers into one Vec.
-        let mut data = Vec::with_capacity(du.fullLength as usize);
+        let mut data = Vec::with_capacity(usize::try_from(du.fullLength).unwrap_or(0));
         let mut entry = du.bufferList;
         while !entry.is_null() {
             // SAFETY: entry is valid and data/length are consistent.
@@ -543,15 +539,29 @@ extern "C" fn ar_init(
 ) -> i32 {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: opus_config is non-null and valid for the duration of the callback.
-        if !opus_config.is_null() {
-            let config = unsafe { &*opus_config };
-            log::debug!(
-                "ar_init: audioConfiguration={audio_configuration}, channels={}, sampleRate={}",
-                config.channelCount,
-                config.sampleRate
-            );
+        if opus_config.is_null() {
+            log::error!("ar_init: no Opus configuration from moonlight");
+            return -1;
         }
-        // Store opus config in handlers (already stored at session start).
+        // SAFETY: non-null and valid for the duration of the callback; the
+        // struct is POD, so copying it out is sound.
+        let config = unsafe { *opus_config };
+        log::debug!(
+            "ar_init: audioConfiguration={audio_configuration}, channels={}, streams={}, coupled={}, sampleRate={}",
+            config.channelCount,
+            config.streams,
+            config.coupledStreams,
+            config.sampleRate
+        );
+        // Record the negotiated config (with its channel mapping) for
+        // Session::opus_config() and the Opus decoder worker.
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(mut lock) = cell.lock() {
+                if let Some(handlers) = lock.as_mut() {
+                    handlers.opus_config = Some(config);
+                }
+            }
+        }
         0
     }));
     result.unwrap_or(-1)
@@ -810,6 +820,7 @@ mod tests {
 
         let result = Session::start(
             &dummy_server_info(),
+            "127.0.0.1",
             "rtsp://127.0.0.1:47989/",
             &dummy_config(),
             &[0u8; 16],
@@ -908,8 +919,6 @@ mod tests {
         let (video_tx, video_rx) = crossbeam::channel::bounded(8);
         let (audio_tx, _audio_rx) = crossbeam::channel::bounded(16);
         let (event_tx, _event_rx) = crossbeam::channel::unbounded();
-        let opus = unsafe { std::mem::zeroed::<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>() };
-
         let cell = HANDLERS.get_or_init(|| Mutex::new(None));
         {
             let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -917,7 +926,7 @@ mod tests {
                 video_tx,
                 audio_tx,
                 event_tx,
-                opus_config: opus,
+                opus_config: None,
             });
         }
 

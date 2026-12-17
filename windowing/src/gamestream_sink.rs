@@ -170,7 +170,11 @@ impl InputSink for GameStreamSink {
             return Ok(false);
         }
         if self.send_key(key_code, KEY_ACTION_DOWN, modifiers) {
-            self.held_keys.push(key_code);
+            // OS auto-repeat sends repeated downs for a held key; track it once
+            // so release_tracked sends a single KEY_ACTION_UP.
+            if !self.held_keys.contains(&key_code) {
+                self.held_keys.push(key_code);
+            }
             Ok(true)
         } else {
             // A dropped press is never retried (per the InputSink contract).

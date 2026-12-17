@@ -313,7 +313,7 @@ impl NetworkFeed {
         };
 
         let mut session =
-            Session::start(&server_info, &session_url, &session_config(gs, app.id), &rikey)
+            Session::start(&server_info, &gs.host, &session_url, &session_config(gs, app.id), &rikey)
                 .map_err(|e| NetworkFeedError::SessionStart(e.to_string()))?;
 
         // R3-i: pump thread — log every event and forward it to the status
