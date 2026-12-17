@@ -125,6 +125,8 @@ pub struct SettingsPanel {
     sources: SourcesUi,
     /// Off-thread device-picker cache for the source card editor.
     picker: crate::source_editor::PickerCache,
+    /// Where the config lives, shown read-only in the Advanced section.
+    config_path: Option<std::path::PathBuf>,
 }
 
 /// UI state of the Sources section (the model lives in `sources_list`).
@@ -311,10 +313,24 @@ impl SettingsPanel {
         self.status = None;
     }
 
+    /// Tell the panel where the config file lives (Advanced section).
+    pub fn set_config_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.config_path = path;
+    }
+
     /// Esc / close button. Closes at once when clean, else asks.
     pub fn request_close(&mut self) -> PanelAction {
         if !self.open {
             return PanelAction::None;
+        }
+        if self.saving {
+            // A save is in flight: closing or discarding now would race the
+            // worker's result. Wait for it.
+            return PanelAction::None;
+        }
+        if self.conflict {
+            // The visible prompt is "Overwrite / Cancel": Esc cancels it.
+            return self.resolve_conflict(false);
         }
         if self.confirming {
             // A second Esc on the prompt keeps editing.
@@ -576,7 +592,13 @@ impl SettingsPanel {
             }
             Section::Audio => settings_sections::render_audio(ui, s, &mut self.working, errors),
             Section::Advanced => {
-                settings_sections::render_advanced(ui, s, &mut self.working, None, errors)
+                settings_sections::render_advanced(
+                    ui,
+                    s,
+                    &mut self.working,
+                    self.config_path.as_deref(),
+                    errors,
+                )
             }
             Section::Kvm => {
                 crate::source_editor::render_kvm_overview(ui, s, &self.working.devices)
@@ -789,10 +811,22 @@ impl SettingsPanel {
     fn apply_sources_action(&mut self, action: SourcesAction) {
         // A pending rename belongs to the row as it is now.
         self.commit_name();
-        let Some(selected) = self.selected_index() else {
-            if action == SourcesAction::Add {
+        // These two work with no source selected (an empty list).
+        match action {
+            SourcesAction::Add => {
                 self.open_add_chooser();
+                return;
             }
+            SourcesAction::UndoRemove => {
+                if let Some(removed) = self.sources.removed.take() {
+                    self.sources.selected = sources_list::undo_remove(&mut self.working.devices, removed);
+                    self.after_sources_edit();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(selected) = self.selected_index() else {
             return;
         };
         let devices = &mut self.working.devices;
@@ -959,14 +993,16 @@ impl SettingsPanel {
         );
         let ctx = ui.ctx().clone();
 
-        // Keys: Up/Down select, Alt+Up/Down reorder; not while typing.
+        // Keys: Up/Down select, Alt+Up/Down reorder, Delete asks to remove;
+        // not while typing.
         if !ctx.egui_wants_keyboard_input() {
-            let (alt_up, alt_down, up, down) = ctx.input_mut(|i| {
+            let (alt_up, alt_down, up, down, delete) = ctx.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp),
                     i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
                 )
             });
             let current = self.selected_index().unwrap_or(0);
@@ -978,6 +1014,9 @@ impl SettingsPanel {
                 actions.push(SourcesAction::Select(current - 1));
             } else if down && current + 1 < self.working.devices.len() {
                 actions.push(SourcesAction::Select(current + 1));
+            } else if delete && !self.working.devices.is_empty() {
+                // Asks first; the confirmation row does the removal.
+                actions.push(SourcesAction::AskRemove);
             }
         }
 
@@ -2026,6 +2065,71 @@ mod tests {
             ModifiersState::new(true, false, false, false),
             false
         ));
+    }
+
+    #[test]
+    fn undo_works_after_the_last_source_is_removed() {
+        let mut cfg = AppConfig::default();
+        cfg.devices = vec![project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a")];
+        let mut panel = SettingsPanel::default();
+        panel.open(&cfg, Section::Sources);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert!(panel.working().devices.is_empty());
+        assert!(panel.is_dirty());
+        panel.apply_sources_action(SourcesAction::UndoRemove);
+        assert_eq!(panel.working().devices.len(), 1);
+        assert_eq!(panel.working().devices[0].name, "A");
+        assert!(!panel.is_dirty());
+    }
+
+    #[test]
+    fn close_is_ignored_while_saving() {
+        let mut panel = opened_abc();
+        panel.working_mut().input.cursor_dot = !panel.working().input.cursor_dot;
+        panel.mark_edited();
+        panel.set_saving();
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_confirming(), "no hidden prompt appears");
+        assert!(panel.is_open() && panel.is_dirty());
+    }
+
+    #[test]
+    fn esc_during_a_conflict_cancels_it_without_a_hidden_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().input.cursor_dot = !panel.working().input.cursor_dot;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_conflict();
+        assert!(panel.is_conflict());
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_conflict());
+        assert!(!panel.is_confirming());
+        assert!(panel.is_open() && panel.is_dirty());
+    }
+
+    #[test]
+    fn delete_key_asks_before_removing() {
+        let delete = |panel: &mut SettingsPanel| {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                panel.render(ctx);
+            });
+        };
+        let mut panel = opened_abc();
+        delete(&mut panel);
+        assert!(panel.sources.confirm_remove, "Delete only asks");
+        assert_eq!(panel.working().devices.len(), 3);
     }
 
     #[test]

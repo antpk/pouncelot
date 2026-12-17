@@ -378,6 +378,7 @@ impl WindowManager {
         path: std::path::PathBuf,
         snapshot: Option<device_manager::ConfigFingerprint>,
     ) {
+        self.settings_panel.set_config_path(Some(path.clone()));
         self.config_path = Some(path);
         self.config_snapshot = snapshot;
     }
