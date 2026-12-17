@@ -887,7 +887,7 @@ fn spawn_capture_thread(
                     Err(e) => {
                         error!("Feed {}: app switch to '{}' failed: {}", current_feed, app_title, e);
                         // Keep the thread alive with an idle capture rather
-                        // than killing video; the menu clears (active=false).
+                        // than killing video.
                         if let Some(gs) = app_config.devices.get(current_feed).and_then(|d| d.gamestream.as_ref()) {
                             capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
                         }

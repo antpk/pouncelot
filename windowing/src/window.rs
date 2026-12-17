@@ -446,6 +446,10 @@ impl WindowManager {
                 }
             }
             Some(Pick::App(title)) => {
+                // Nothing is "current" while the switch is in flight: a
+                // successful switch republishes the new app; a failed one
+                // must leave every app pickable, including the old one.
+                self.app_menu.current = None;
                 // The capture thread does the /cancel + /launch off this thread.
                 if let Some(tx) = &self.app_switch_tx {
                     if let Err(e) = tx.send(title) {
@@ -3035,7 +3039,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     .as_ref()
                     .map(|w| w.scale_factor() as f32)
                     .unwrap_or(1.0);
-                let (px, py) = self.wm.last_mouse_pos.unwrap_or((0.0, 0.0));
+                // No CursorMoved yet: the pointer position is unknown, and
+                // guessing (0,0) would hit the bar's feeds button.
+                let Some((px, py)) = self.wm.last_mouse_pos else {
+                    return;
+                };
                 let pos = (px / scale, py / scale);
                 let button_map = match button {
                     winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
