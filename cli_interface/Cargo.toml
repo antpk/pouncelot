@@ -27,6 +27,14 @@ winit = "0.30"
 crossbeam = "0.8"
 input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
+# Network-feed wiring (story 3): the IDR-recovery closure calls
+# LiRequestIdrFrame directly; IdleProvider implements core_pipeline's
+# VideoCaptureProvider, whose signature names ffmpeg::Error and PoolBuffer.
+# (FramePool itself comes from core_pipeline::buffer_pool — there is no
+# separate buffer_pool crate.)
+moonlight_sys = { path = "../moonlight_sys" }
+ffmpeg-next = "9.1"
+project-x-types = { path = "../project-x-types" }
 dirs = "6"
 signal-hook = "0.3"
 

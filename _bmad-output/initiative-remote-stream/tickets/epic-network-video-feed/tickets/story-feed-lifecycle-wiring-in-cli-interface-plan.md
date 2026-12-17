@@ -3,7 +3,7 @@ title: 'Feed Lifecycle Wiring in cli_interface'
 type: feature
 ticket: '3'
 created: '2026-12-17'
-status: blocked
+status: built
 baseline_revision: 25f4202 # HEAD at planning; confirmed at step-03 baseline before any code change
 route: full
 route_source: auto
@@ -18,8 +18,6 @@ context:
   - _bmad-output/initiative-remote-stream/architecture-remote-stream.md
 warnings: []
 deferred: []
-blocked_at: "2026-12-17"
-blocked_reason: "intent gap: mid-stream GameStream disconnect kills the capture thread; intent contract has no row for runtime disconnect behavior"
 ---
 
 <intent-contract>
@@ -173,3 +171,11 @@ Files changed (in the preserved patch): cli_interface/src/network_feed.rs (new),
 Residual risks: the preserved patch was never re-verified after the intent decision; the two deferred maybe-false items (unbounded stop-join at app exit; RIKEY_ID=0 with fresh rikey across restarts) need real-host checks regardless of how the intent gap is resolved.
 
 Follow-up review recommendation: false
+
+## Orchestrator Resolution (2026-12-17)
+
+Intent gap resolved as **(a)**: story 2.3 keeps the capture thread alive and leaves automatic reconnect-with-backoff to story 5.1 (R7), per architecture-remote-stream.md. Applied the preserved patch, plus:
+- `cli_interface/src/main.rs`: `EndOfStream` while a `NetworkFeed` is active stops the dead session, swaps in `idle_capture` (no signal), and continues; it no longer exits the thread. File/mock EOF still exits as before.
+- Re-selecting the active feed reconnects a GameStream feed whose session died (`windowing/src/window.rs` now forwards same-feed selects; the capture thread ignores them otherwise). Test `switch_feed_notifies_capture_thread` updated for the new contract.
+- Verification: `make native-check` clean; `make native-test` 672 passed, 0 failed.
+- Still to check on the real host (deferred): `Session::stop()` join time inside the shutdown grace; `RIKEY_ID = 0` with a fresh rikey on `/resume` after a client restart.

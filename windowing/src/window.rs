@@ -1488,6 +1488,11 @@ impl WindowManager {
             if let Some(ref tx) = self.feed_switch_tx {
                 let _ = tx.try_send(device_index);
             }
+        } else if let Some(ref tx) = self.feed_switch_tx {
+            // Re-selecting the active feed: forward it anyway. The capture
+            // thread ignores it unless the feed is a GameStream feed whose
+            // session has died, in which case it reconnects.
+            let _ = tx.try_send(device_index);
         }
     }
 
