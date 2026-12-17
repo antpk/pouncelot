@@ -792,6 +792,44 @@ fn default_settings_key() -> String { "F12".to_string() }
 
 fn default_cursor_dot() -> bool { true }
 
+impl InputConfig {
+    /// The five hotkey bindings as (field path, configured string).
+    pub fn key_bindings(&self) -> [(&'static str, &str); 5] {
+        [
+            ("input.feed_menu_key", self.feed_menu_key.as_str()),
+            ("input.app_menu_key", self.app_menu_key.as_str()),
+            ("input.settings_key", self.settings_key.as_str()),
+            ("input.cycling.next_key", self.cycling.next_key.as_str()),
+            ("input.cycling.prev_key", self.cycling.prev_key.as_str()),
+        ]
+    }
+
+    /// Hotkey rules: every binding must parse, and no two may be the same
+    /// key. The later binding of a clashing pair carries the error.
+    pub fn validate_key_bindings(&self) -> Vec<FieldError> {
+        let mut errors = Vec::new();
+        let mut seen: Vec<(&'static str, String)> = Vec::new();
+        for (path, value) in self.key_bindings() {
+            let Some(canonical) = normalize_key_binding(value) else {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("'{value}' is not a valid key (e.g. F2, Shift+F6, Ctrl+F10, Tab)"),
+                });
+                continue;
+            };
+            if let Some((first, _)) = seen.iter().find(|(_, c)| *c == canonical) {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("'{canonical}' is already used by {first}"),
+                });
+            } else {
+                seen.push((path, canonical));
+            }
+        }
+        errors
+    }
+}
+
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
@@ -806,6 +844,47 @@ impl Default for InputConfig {
             cursor_dot_in_kvm: default_cursor_dot(),
         }
     }
+}
+
+// ============================================================
+// Key binding syntax
+// ============================================================
+
+/// Key names a hotkey binding may use, in canonical spelling. Mirrors the key
+/// table of `windowing::input::parse_key_name` (a windowing test keeps the two
+/// in sync); the config crate cannot depend on windowing.
+pub const KEY_BINDING_KEYS: [&str; 27] = [
+    "Tab", "Escape", "Enter", "Space", "Left", "Right", "Up", "Down", "Home", "End",
+    "PageUp", "PageDown", "Insert", "Delete", "Backspace", "F1", "F2", "F3", "F4",
+    "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+];
+
+/// Canonical form of a key binding string ("Control+Return" -> "Ctrl+Enter"),
+/// or `None` when it is not valid syntax: an optional single modifier
+/// (Shift, Ctrl/Control, Alt, Meta/Super) followed by one key name. Two
+/// bindings that normalize equal are the same key.
+pub fn normalize_key_binding(name: &str) -> Option<String> {
+    let (modifier, key) = match name.split_once('+') {
+        Some((before, after)) => {
+            let m = match before.trim() {
+                "Shift" => "Shift",
+                "Ctrl" | "Control" => "Ctrl",
+                "Alt" => "Alt",
+                "Meta" | "Super" => "Meta",
+                _ => return None,
+            };
+            (Some(m), after.trim())
+        }
+        None => (None, name.trim()),
+    };
+    let key = if key == "Return" { "Enter" } else { key };
+    if !KEY_BINDING_KEYS.contains(&key) {
+        return None;
+    }
+    Some(match modifier {
+        Some(m) => format!("{m}+{key}"),
+        None => key.to_string(),
+    })
 }
 
 // ============================================================
@@ -1094,6 +1173,10 @@ impl AppConfig {
     ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
     ///   two devices → `"devices[i].by_id"` on the duplicate.
     ///
+    /// - hotkeys: each of `input.feed_menu_key`, `app_menu_key`, `settings_key`,
+    ///   `cycling.next_key`, `cycling.prev_key` must parse and no two may be
+    ///   equal -> `"input.<field>"` (e.g. `"input.cycling.next_key"`)
+    ///
     /// Empty names are skipped by the uniqueness check — the non-empty-name
     /// rule already reports them.
     pub fn validate_all(&self) -> Vec<FieldError> {
@@ -1111,6 +1194,8 @@ impl AppConfig {
                 message,
             }));
         }
+
+        errors.extend(self.input.validate_key_bindings());
 
         for (i, device) in self.devices.iter().enumerate() {
             if let Some(ref kvm) = device.kvm {
@@ -1792,5 +1877,43 @@ gamestream:
             device.enabled = false;
         }
         assert!(config.active_device_indices().is_empty());
+    }
+
+    #[test]
+    fn normalize_key_binding_canonicalizes_and_rejects() {
+        assert_eq!(normalize_key_binding("F2").as_deref(), Some("F2"));
+        assert_eq!(normalize_key_binding("Control+Return").as_deref(), Some("Ctrl+Enter"));
+        assert_eq!(normalize_key_binding(" Shift + Tab ").as_deref(), Some("Shift+Tab"));
+        assert_eq!(normalize_key_binding("Super+F1").as_deref(), Some("Meta+F1"));
+        assert_eq!(normalize_key_binding("F13"), None);
+        assert_eq!(normalize_key_binding("Hyper+F1"), None);
+        assert_eq!(normalize_key_binding(""), None);
+        assert_eq!(normalize_key_binding("Ctrl+Shift+F1"), None);
+    }
+
+    #[test]
+    fn validate_all_accepts_default_hotkeys() {
+        assert!(AppConfig::default().validate_all().is_empty());
+    }
+
+    #[test]
+    fn validate_all_reports_invalid_and_duplicate_hotkeys() {
+        let mut config = AppConfig::default();
+        config.input.app_menu_key = "F13".to_string();
+        let errors = config.validate_all();
+        assert!(errors.iter().any(|e| e.path == "input.app_menu_key"), "got: {errors:?}");
+
+        let mut config = AppConfig::default();
+        config.input.settings_key = "F2".to_string(); // clashes with feed_menu_key
+        let errors = config.validate_all();
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert_eq!(errors[0].path, "input.settings_key");
+
+        // Aliases of the same key clash too; cycling keys are checked.
+        let mut config = AppConfig::default();
+        config.input.feed_menu_key = "Control+Return".to_string();
+        config.input.cycling.next_key = "Ctrl+Enter".to_string();
+        let errors = config.validate_all();
+        assert!(errors.iter().any(|e| e.path == "input.cycling.next_key"), "got: {errors:?}");
     }
 }
