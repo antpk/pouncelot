@@ -123,6 +123,7 @@ devices:
   #   by_id: "/dev/v4l/by-id/usb-XXXX-video-index0"
   #   target_resolution: { width: 1920, height: 1080 }
   #   target_fps: 60
+  # - enabled: false  hides the source from F2 and number keys but keeps its settings
 
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
   # When kvm.enabled is true, CH9329 serial port opens at startup and
@@ -1451,7 +1452,7 @@ fn main() {
             std::process::exit(1);
         });
 
-    let config = match device_manager::load_config(config_str) {
+    let mut config = match device_manager::load_config(config_str) {
         Ok(cfg) => {
             info!("Configuration loaded successfully");
             cfg
@@ -1477,6 +1478,20 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    // Disabled sources (enabled: false) are dropped from the runtime device
+    // list: they keep their settings in the config file but stay absent from
+    // the feed list (F2), number keys and cycling.
+    let total_devices = config.devices.len();
+    config.devices.retain(|d| d.enabled);
+    let skipped = total_devices - config.devices.len();
+    if skipped > 0 {
+        info!(
+            "Skipped {} disabled device(s) (enabled: false); {} active",
+            skipped,
+            config.devices.len()
+        );
+    }
 
     // Conversion benchmarks cost ~150 CPU conversions and would delay the
     // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
