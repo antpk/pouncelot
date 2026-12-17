@@ -230,7 +230,6 @@ fn use_mock_capture() -> bool {
     env::var("PROJECT_X_MOCK").is_ok()
 }
 
-/// Create a VideoCapture from the config or mock.
 /// Name and kind of one configured feed, as the overlay's feeds list shows it.
 fn feed_info(device: &project_x_config::ConfigDevice) -> windowing::FeedInfo {
     use project_x_config::GameStreamCodec;
@@ -558,15 +557,20 @@ fn publish_app_list(
 /// Returns the new capture on success, or `None` when interrupted or
 /// terminal. While waiting, publishes a `Reconnecting` status once per
 /// elapsed second so the overlay shows a live countdown.
+/// Failed reconnect attempts with a menu-picked app before falling back to
+/// the feed's configured app (see [`reconnect_network_feed`]).
+const OVERRIDE_RETRY_LIMIT: u32 = 3;
+
 #[allow(unused_mut)]
 fn reconnect_network_feed(
     app_config: &device_manager::AppConfig,
     current_feed: usize,
     network_feed: &mut Option<NetworkFeed>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
-    app_overrides: &std::collections::HashMap<String, String>,
+    app_overrides: &mut std::collections::HashMap<String, String>,
     shutdown: &AtomicBool,
     feed_switch_rx: &crossbeam::channel::Receiver<usize>,
+    app_switch_rx: &crossbeam::channel::Receiver<String>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     backoff: &mut ReconnectBackoff,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
@@ -591,6 +595,12 @@ fn reconnect_network_feed(
             }
             if !feed_switch_rx.is_empty() {
                 info!("Feed {}: reconnect aborted — feed switch pending", current_feed);
+                return None;
+            }
+            // A new app pick supersedes this retry; the capture loop handles
+            // it (and un-parks) as soon as we return.
+            if !app_switch_rx.is_empty() {
+                info!("Feed {}: reconnect aborted — app switch pending", current_feed);
                 return None;
             }
             publish_network_status(
@@ -636,6 +646,18 @@ fn reconnect_network_feed(
                     current_feed, attempt, e
                 );
                 publish_network_status(proxy, Some(e.status()));
+                // A menu pick counts as an explicit choice, so every attempt
+                // with it /cancels whatever the host runs. Don't do that
+                // forever: after a few failures fall back to the configured
+                // app, which resumes a running app instead of cancelling it.
+                if attempt >= OVERRIDE_RETRY_LIMIT {
+                    if let Some(pick) = app_overrides.remove(&device.name) {
+                        warn!(
+                            "Feed {}: '{}' failed {} times — falling back to the configured app",
+                            current_feed, pick, attempt
+                        );
+                    }
+                }
             }
         }
     }
@@ -870,7 +892,10 @@ fn spawn_capture_thread(
                             capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
                         }
                         frame_accumulator = Duration::ZERO;
-                        publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
+                        // Keep the app list published (unlike a failed feed
+                        // setup): the host and its apps are known, and the
+                        // user must be able to pick another app while the
+                        // retry below runs — it yields to a pending pick.
                         publish_network_status(&redraw_proxy_holder, Some(e.status()));
                         // A failed switch is usually transient: Sunshine
                         // stops answering HTTP while it runs the old app's
@@ -897,9 +922,10 @@ fn spawn_capture_thread(
                     current_feed,
                     &mut network_feed,
                     &status_tx,
-                    &app_overrides,
+                    &mut app_overrides,
                     &shutdown,
                     &feed_switch_rx,
+                    &app_switch_rx,
                     &redraw_proxy_holder,
                     &mut reconnect_backoff,
                     #[cfg(feature = "telemetry")] telemetry_logger.clone(),
@@ -1047,9 +1073,10 @@ fn spawn_capture_thread(
                         current_feed,
                         &mut network_feed,
                         &status_tx,
-                        &app_overrides,
+                        &mut app_overrides,
                         &shutdown,
                         &feed_switch_rx,
+                        &app_switch_rx,
                         &redraw_proxy_holder,
                         &mut reconnect_backoff,
                         #[cfg(feature = "telemetry")] telemetry_logger.clone(),
