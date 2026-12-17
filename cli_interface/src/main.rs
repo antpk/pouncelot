@@ -836,14 +836,39 @@ fn spawn_capture_thread(
                     }
                     Err(e) => {
                         error!("Feed {}: app switch to '{}' failed: {}", current_feed, app_title, e);
-                        // Fall back like create_capture_for_feed does — keep
-                        // the thread alive with an idle capture rather than
-                        // killing video; the menu clears (active=false below).
+                        // Keep the thread alive with an idle capture rather
+                        // than killing video; the menu clears (active=false).
                         if let Some(gs) = app_config.devices.get(current_feed).and_then(|d| d.gamestream.as_ref()) {
                             capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
                         }
+                        frame_accumulator = Duration::ZERO;
                         publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
                         publish_network_status(&redraw_proxy_holder, Some(e.status()));
+                        // A failed switch is usually transient: Sunshine
+                        // stops answering HTTP while it runs the old app's
+                        // undo command (e.g. closing Big Picture). Retry
+                        // through the reconnect backoff — the pick is
+                        // recorded, so each attempt cancels and launches it.
+                        // Unpaired hosts are terminal and are not retried.
+                        if !matches!(e, NetworkFeedError::NotPaired { .. }) {
+                            if let Some(new_capture) = reconnect_network_feed(
+                                &app_config,
+                                current_feed,
+                                &mut network_feed,
+                                &status_tx,
+                                &app_overrides,
+                                &shutdown,
+                                &feed_switch_rx,
+                                &redraw_proxy_holder,
+                                &mut reconnect_backoff,
+                                #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                            ) {
+                                capture = new_capture;
+                                frame_accumulator = Duration::ZERO;
+                                errors = 0;
+                                info!("Feed {} switched to app '{}' after retry", current_feed, app_title);
+                            }
+                        }
                     }
                 }
             }

@@ -224,8 +224,8 @@ pub struct WindowManager {
     /// Parsed app-menu hotkey from the input config (default F9). None when
     /// the configured key name is unrecognized.
     app_menu_key: Option<winit::keyboard::KeyCode>,
-    /// Keyboard events queued for egui while the app menu is open; drained
-    /// into raw_input at render. Empty (no allocation) when the menu is closed.
+    /// Input events queued for egui (menu keys, pointer buttons); drained
+    /// into raw_input at render, so the Vec's capacity is reused.
     pending_egui_events: Vec<egui::Event>,
 }
 
@@ -2390,9 +2390,12 @@ impl WindowAppHandler {
 
         // Story 5.2: app-menu hotkey (default F9) and input routing while the
         // menu is open. Both run before the triple-Ctrl gesture and before any
-        // KVM forwarding or local shortcut handling.
+        // KVM forwarding or local shortcut handling. While KVM is forwarding,
+        // the hotkey belongs to the target like every other key — it only
+        // opens the menu with KVM off (it can still close an open menu).
         if event.state == winit::event::ElementState::Pressed {
-            if let Some(code) = self.wm.app_menu_key {
+            let menu_hotkey_local = !self.wm.kvm_active_state() || self.wm.app_menu_open();
+            if let Some(code) = self.wm.app_menu_key.filter(|_| menu_hotkey_local) {
                 if matches!(event.physical_key, PhysicalKey::Code(c) if c == code) {
                     self.wm.toggle_app_menu();
                     self.frame_dirty = true;
@@ -2874,14 +2877,19 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 };
                 if let Some(egui_button) = button_map {
                     let pressed = matches!(state, winit::event::ElementState::Pressed);
-                    self.egui_ctx.input_mut(|input| {
-                        input.events.push(egui::Event::PointerButton {
-                            pos: egui::pos2(pos.0, pos.1),
-                            button: egui_button,
-                            pressed,
-                            modifiers: egui::Modifiers::default(),
-                        });
+                    // Queue for the next run_ui: render() builds a fresh
+                    // RawInput each frame, so pushing into egui_ctx.input_mut
+                    // here was overwritten before egui ever saw the click.
+                    self.wm.pending_egui_events.push(egui::Event::PointerButton {
+                        pos: egui::pos2(pos.0, pos.1),
+                        button: egui_button,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
                     });
+                    self.frame_dirty = true;
+                    if let Some(window) = &self.wm.window {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
