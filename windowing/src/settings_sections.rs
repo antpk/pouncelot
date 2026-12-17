@@ -351,8 +351,10 @@ fn section(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.style_mut().override_font_id = Some(FontId::proportional(21.0 * s));
-            ui.spacing_mut().interact_size.y = 34.0 * s;
-            ui.spacing_mut().item_spacing = Vec2::new(12.0 * s, 8.0 * s);
+            ui.spacing_mut().interact_size.y = 32.0 * s;
+            ui.spacing_mut().item_spacing = Vec2::new(12.0 * s, 6.0 * s);
+            // Always-visible scrollbar: long sections must not look clipped.
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             for e in errors {
                 error_line(ui, s, &format!("{}: {}", e.path, e.message));
             }
@@ -368,7 +370,7 @@ fn grid(ui: &mut egui::Ui, s: f32, id: &str, rows: impl FnOnce(&mut egui::Ui) ->
     egui::Grid::new(id)
         .num_columns(2)
         .min_col_width(250.0 * s)
-        .spacing(Vec2::new(16.0 * s, 10.0 * s))
+        .spacing(Vec2::new(16.0 * s, 6.0 * s))
         .show(ui, rows)
         .inner
 }
@@ -498,7 +500,7 @@ fn binding_row(
         } else {
             OVERLAY_TEXT
         }))
-        .min_size(Vec2::new(260.0 * s, 34.0 * s));
+        .min_size(Vec2::new(260.0 * s, 32.0 * s));
         if armed {
             button = button.stroke(egui::Stroke::new(2.0 * s, ACCENT));
         }
@@ -534,11 +536,11 @@ pub fn render_input(ui: &mut egui::Ui, s: f32, config: &mut AppConfig, state: &m
                 binding_row(ui, s, state, &config.input, binding, &hotkey_errors);
             }
             ui.label(text(s, "Number keys"));
-            ui.label(RichText::new("1\u{2013}9, 0 \u{2192} sources 1\u{2013}10").size(21.0 * s).color(OVERLAY_TEXT_DIM));
+            ui.label(RichText::new("1\u{2013}9, 0 map to sources 1\u{2013}10").size(21.0 * s).color(OVERLAY_TEXT_DIM));
             ui.end_row();
             ui.label(text(s, "KVM toggle window"));
             ui.label(
-                RichText::new("Set per source under Sources \u{2192} KVM")
+                RichText::new("Set per source under Sources > KVM")
                     .size(21.0 * s)
                     .color(OVERLAY_TEXT_DIM),
             );
@@ -546,10 +548,10 @@ pub fn render_input(ui: &mut egui::Ui, s: f32, config: &mut AppConfig, state: &m
 
             let e = &mut config.input.edge_detection;
             ui.label(text(s, "Edge sidebar"));
-            c |= ui.checkbox(&mut e.enabled, text(s, "Show when the pointer hits an edge")).changed();
-            ui.end_row();
-            ui.label(text(s, "Edge sensitivity"));
-            c |= drag(ui, &mut e.sensitivity, 1..=200, " px");
+            ui.horizontal(|ui| {
+                c |= ui.checkbox(&mut e.enabled, text(s, "On, sensitivity")).changed();
+                c |= drag(ui, &mut e.sensitivity, 1..=200, " px");
+            });
             ui.end_row();
             ui.label(text(s, "Active edges"));
             ui.horizontal(|ui| {
@@ -569,19 +571,18 @@ pub fn render_input(ui: &mut egui::Ui, s: f32, config: &mut AppConfig, state: &m
 
             let p = &mut config.input.pulse_confirmation;
             ui.label(text(s, "Pulse confirmation"));
-            c |= ui.checkbox(&mut p.enabled, text(s, "Flash on feed switch")).changed();
-            ui.end_row();
-            ui.label(text(s, "Pulse duration"));
-            c |= drag(ui, &mut p.duration_ms, 50..=5000, " ms");
-            ui.end_row();
-            ui.label(text(s, "Pulse colour"));
-            c |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut p.color)
-                        .font(FontId::proportional(21.0 * s))
-                        .desired_width(200.0 * s),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                c |= ui.checkbox(&mut p.enabled, text(s, "On")).changed();
+                c |= drag(ui, &mut p.duration_ms, 50..=5000, " ms");
+                c |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut p.color)
+                            .hint_text("colour")
+                            .font(FontId::proportional(21.0 * s))
+                            .desired_width(110.0 * s),
+                    )
+                    .changed();
+            });
             ui.end_row();
             c
         })
