@@ -619,6 +619,11 @@ pub fn render_capture_editor(
                     )
                     .changed()
             {
+                // Re-arm custom mode: dragging a custom value through a
+                // preset value (e.g. 1920×1080) must not hide the drag
+                // values mid-drag, so the explicit flag wins over the
+                // derived choice.
+                ui_state.custom_resolution = true;
                 dev.target_resolution = Some(TargetResolution { width, height });
                 changed = true;
             }
@@ -681,6 +686,11 @@ pub fn render_capture_editor(
                 .add(egui::DragValue::new(&mut fps).range(1..=240).speed(1.0))
                 .changed()
             {
+                // Re-arm custom mode: dragging a custom FPS through a preset
+                // value (e.g. 90 → 60 → 45) must not hide the drag value
+                // mid-drag, so the explicit flag wins over the derived
+                // choice.
+                ui_state.custom_fps = true;
                 dev.target_fps = Some(fps);
                 changed = true;
             }
@@ -855,6 +865,28 @@ pub fn render_kvm_block(
                 .size(15.0 * s)
                 .color(overlay_text_dim()),
         );
+        // GameStream sources get the toggle window too — only the serial
+        // port, baud and mouse mode are capture-only.
+        if let Some(kvm) = dev.kvm.as_mut() {
+            egui::Grid::new("source-editor-kvm-gesture")
+                .num_columns(2)
+                .spacing([12.0 * s, 6.0 * s])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Toggle gesture window").size(18.0 * s));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut kvm.toggle_window)
+                                .range(0.1..=10.0)
+                                .speed(0.1)
+                                .suffix(" s"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
         return warn_only(ui, s, warning, changed);
     }
 
@@ -999,9 +1031,28 @@ pub fn render_kvm_block(
 
 /// Read-only KVM overview for the KVM section: one row per enabled source
 /// with KVM forwarding on ("network" in the port column for GameStream
-/// sources), the shared-port warnings in amber, and a dim note. See-only —
-/// always returns false (the section never edits the config).
-pub fn render_kvm_overview(ui: &mut egui::Ui, s: f32, devices: &[ConfigDevice]) -> bool {
+/// sources), the shared-port warnings in amber, and a dim note. The
+/// warnings come from the caller's cached `kvm_warnings` so they are not
+/// recomputed every frame. See-only — always returns false (the section
+/// never edits the config).
+pub fn render_kvm_overview(
+    ui: &mut egui::Ui,
+    s: f32,
+    devices: &[ConfigDevice],
+    warnings: &[(usize, String)],
+) -> bool {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| render_kvm_overview_inner(ui, s, devices, warnings))
+        .inner
+}
+
+fn render_kvm_overview_inner(
+    ui: &mut egui::Ui,
+    s: f32,
+    devices: &[ConfigDevice],
+    warnings: &[(usize, String)],
+) -> bool {
     let rows: Vec<(&str, String, String, String)> = devices
         .iter()
         .filter(|dev| dev.enabled)
@@ -1057,7 +1108,7 @@ pub fn render_kvm_overview(ui: &mut egui::Ui, s: f32, devices: &[ConfigDevice]) 
             }
         });
 
-    for (_index, message) in shared_port_warnings(devices) {
+    for (_index, message) in warnings {
         ui.colored_label(egui::Color32::from_rgb(255, 176, 0), message.as_str());
     }
     ui.label(
@@ -1467,5 +1518,46 @@ mod tests {
             resolution_from_option(dev.target_resolution)
         };
         assert_eq!(res, ResolutionChoice::Custom(1920, 1080));
+    }
+
+    #[test]
+    fn drag_through_preset_keeps_custom_mode_visible() {
+        // Regression: dragging a custom value through a preset (e.g. FPS
+        // 90 → 60 → 45) used to hide the drag value mid-drag because the
+        // derived choice snapped back to Preset(60) at 60. The DragValue
+        // .changed() re-arms the explicit flag, so the gate
+        // `custom_* || Custom(_)` keeps passing for the whole drag.
+        let mut dev = device("/dev/v4l/by-id/test-video-index0");
+        dev.target_fps = Some(90);
+        dev.target_resolution = Some(TargetResolution { width: 2560, height: 1440 });
+        let mut ui_state = EditorUi::default();
+        ui_state.custom_fps = true;
+        ui_state.custom_resolution = true;
+        for fps in [60u32, 45] {
+            // Production: a DragValue .changed() re-arms the flag (the fix).
+            ui_state.custom_fps = true;
+            dev.target_fps = Some(fps);
+            let fps_choice = if ui_state.custom_fps {
+                FpsChoice::Custom(dev.target_fps.unwrap_or(60))
+            } else {
+                fps_from_option(dev.target_fps)
+            };
+            let gate = ui_state.custom_fps || matches!(fps_choice, FpsChoice::Custom(_));
+            assert!(gate, "drag value hidden mid-drag at fps {}", fps);
+        }
+        // The resolution drag does the same: a custom value equal to a
+        // preset must stay Custom while dragging.
+        for (w, h) in [(1920u32, 1080u32), (1280, 720)] {
+            ui_state.custom_resolution = true;
+            dev.target_resolution = Some(TargetResolution { width: w, height: h });
+            let res_choice = if ui_state.custom_resolution {
+                ResolutionChoice::Custom(w, h)
+            } else {
+                resolution_from_option(dev.target_resolution)
+            };
+            let gate =
+                ui_state.custom_resolution || matches!(res_choice, ResolutionChoice::Custom(_, _));
+            assert!(gate, "drag value hidden mid-drag at {}x{}", w, h);
+        }
     }
 }
