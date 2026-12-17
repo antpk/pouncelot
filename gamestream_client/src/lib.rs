@@ -9,6 +9,8 @@
 //! - [`keymap`]: pure winit KeyCode -> Windows virtual-key mapping.
 //! - [`input`]: FFI wrapper for the moonlight input queue and the pure
 //!   letterbox/mouse-report translation helpers (no session required).
+//! - [`video`]: [`GameStreamProvider`] — a [`core_pipeline::VideoCaptureProvider`]
+//!   that decodes the session's `VideoFrame` channel into NV12 `PoolBuffer`s.
 //!
 //! **Every network and identity call in this crate blocks** (identity
 //! creation generates an RSA-4096 key). The caller owns the thread: never
@@ -22,6 +24,7 @@ pub mod input;
 pub mod keymap;
 pub mod pairing;
 pub mod session;
+pub mod video;
 
 #[cfg(test)]
 mod test_support;
@@ -32,3 +35,4 @@ pub use http::{HttpClient, PairRequest};
 pub use identity::ClientIdentity;
 pub use pairing::{already_paired, generate_pin, pair, PairOutcome};
 pub use session::{Session, SessionConfig, SessionEvent, VideoFrame};
+pub use video::GameStreamProvider;
