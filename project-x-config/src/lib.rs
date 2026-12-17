@@ -223,6 +223,11 @@ pub struct V4l2Controls {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDevice {
     pub name: String,
+    /// Whether this source is active. Disabled sources are dropped from the
+    /// runtime device list (absent from F2, number keys and cycling) but keep
+    /// their settings. Default: true; omitted from serialized YAML when true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     /// V4L2 stable device path from /dev/v4l/by-id/ (empty for gamestream devices).
     #[serde(default)]
     pub by_id: String,
@@ -259,10 +264,19 @@ pub struct ConfigDevice {
     pub gamestream: Option<GameStreamConfig>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 impl ConfigDevice {
     pub fn with_defaults(name: &str, by_id: &str) -> Self {
         Self {
             name: name.to_string(),
+            enabled: true,
             by_id: by_id.to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
@@ -989,6 +1003,22 @@ impl GameStreamConfig {
 }
 
 // ============================================================
+// FieldError
+// ============================================================
+
+/// A single validation failure with a dotted field path, e.g. `"pipeline"`,
+/// `"audio"`, `"devices[0]"`, `"devices[1].name"`, `"devices[0].kvm"`.
+/// Produced by [`AppConfig::validate_all`] so a settings panel can show
+/// inline errors per field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    /// Path of the offending field within the config document.
+    pub path: String,
+    /// Human-readable description of the problem.
+    pub message: String,
+}
+
+// ============================================================
 // AppConfig
 // ============================================================
 
@@ -1038,6 +1068,131 @@ impl AppConfig {
             }
         }
         true
+    }
+
+    /// Collect every configuration problem at once. Never panics and never
+    /// stops at the first error — a settings panel needs the full list to
+    /// mark every offending field.
+    ///
+    /// Rules checked:
+    /// - [`PipelineConfig::validate`] → path `"pipeline"`
+    /// - [`AudioConfig::validate`] → path `"audio"`
+    /// - per device `i`: [`KvmConfig::validate`] (if present) →
+    ///   `"devices[i].kvm"`; [`GameStreamConfig::validate`] (if present) →
+    ///   `"devices[i].gamestream"`; exactly one of a non-empty `by_id` or a
+    ///   `gamestream` block → `"devices[i]"`; non-empty name →
+    ///   `"devices[i].name"`
+    /// - across devices: unique non-empty names (case-sensitive) →
+    ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
+    ///   two devices → `"devices[i].by_id"` on the duplicate.
+    ///
+    /// Empty names are skipped by the uniqueness check — the non-empty-name
+    /// rule already reports them.
+    pub fn validate_all(&self) -> Vec<FieldError> {
+        let mut errors = Vec::new();
+
+        if let Err(messages) = self.pipeline.validate() {
+            errors.extend(messages.into_iter().map(|message| FieldError {
+                path: "pipeline".to_string(),
+                message,
+            }));
+        }
+        if let Err(messages) = self.audio.validate() {
+            errors.extend(messages.into_iter().map(|message| FieldError {
+                path: "audio".to_string(),
+                message,
+            }));
+        }
+
+        for (i, device) in self.devices.iter().enumerate() {
+            if let Some(ref kvm) = device.kvm {
+                if let Err(messages) = kvm.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].kvm", i),
+                        message,
+                    }));
+                }
+            }
+            if let Some(ref gamestream) = device.gamestream {
+                if let Err(messages) = gamestream.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].gamestream", i),
+                        message,
+                    }));
+                }
+            }
+
+            let has_by_id = !device.by_id.trim().is_empty();
+            let has_gamestream = device.gamestream.is_some();
+            if has_by_id == has_gamestream {
+                let message = if has_by_id {
+                    "specify either by_id (V4L2 capture card) or a gamestream block (network feed), not both".to_string()
+                } else {
+                    "missing feed source — set by_id (V4L2 capture card) or a gamestream block".to_string()
+                };
+                errors.push(FieldError {
+                    path: format!("devices[{}]", i),
+                    message,
+                });
+            }
+
+            if device.name.trim().is_empty() {
+                errors.push(FieldError {
+                    path: format!("devices[{}].name", i),
+                    message: "name must not be empty".to_string(),
+                });
+            }
+        }
+
+        // Cross-device uniqueness (case-sensitive names; non-empty by_id only).
+        let mut seen_names: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut seen_by_ids: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for (i, device) in self.devices.iter().enumerate() {
+            if !device.name.trim().is_empty() {
+                match seen_names.get(device.name.as_str()) {
+                    Some(&first) => errors.push(FieldError {
+                        path: format!("devices[{}].name", i),
+                        message: format!(
+                            "duplicate device name '{}' (first used by devices[{}])",
+                            device.name, first
+                        ),
+                    }),
+                    None => {
+                        seen_names.insert(device.name.as_str(), i);
+                    }
+                }
+            }
+            let by_id = device.by_id.trim();
+            if !by_id.is_empty() {
+                match seen_by_ids.get(by_id) {
+                    Some(&first) => errors.push(FieldError {
+                        path: format!("devices[{}].by_id", i),
+                        message: format!(
+                            "by_id '{}' is already used by devices[{}]",
+                            device.by_id, first
+                        ),
+                    }),
+                    None => {
+                        seen_by_ids.insert(by_id, i);
+                    }
+                }
+            }
+        }
+
+        errors
+    }
+
+    /// Indices (into `self.devices`) of the enabled devices — the runtime
+    /// feed order once disabled sources are dropped.
+    pub fn active_device_indices(&self) -> Vec<usize> {
+        self.devices
+            .iter()
+            .enumerate()
+            .filter(|(_, device)| device.enabled)
+            .map(|(i, _)| i)
+            .collect()
     }
 }
 
@@ -1388,5 +1543,237 @@ gamestream:
         let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(device.by_id, "");
         assert!(device.gamestream.is_some());
+    }
+
+    // ============================================================
+    // Story 0 (epic 8): enabled flag, validate_all, active_device_indices
+    // ============================================================
+
+    #[test]
+    fn device_enabled_defaults_to_true_and_round_trips() {
+        // Omitted → true.
+        let yaml = "name: \"Cam\"\nby_id: \"/dev/v4l/by-id/cam\"\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(device.enabled);
+        assert!(ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam").enabled);
+
+        // Explicit false parses back as false.
+        let yaml = "name: \"Cam\"\nby_id: \"/dev/v4l/by-id/cam\"\nenabled: false\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(!device.enabled);
+    }
+
+    #[test]
+    fn device_enabled_true_is_not_serialized() {
+        // enabled: true is the default, so it must never appear in YAML output.
+        let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        let yaml = serde_yaml_ng::to_string(&device).expect("serialize");
+        assert!(
+            !yaml.contains("enabled"),
+            "enabled: true must be skipped in serialization, got:\n{}",
+            yaml
+        );
+
+        // enabled: false IS emitted.
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.enabled = false;
+        let yaml = serde_yaml_ng::to_string(&device).expect("serialize");
+        assert!(yaml.contains("enabled: false"), "got:\n{}", yaml);
+
+        // ... and survives a round trip.
+        let parsed: ConfigDevice = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.name, "Cam");
+        assert_eq!(parsed.by_id, "/dev/v4l/by-id/cam");
+    }
+
+    fn test_device(name: &str, by_id: &str) -> ConfigDevice {
+        ConfigDevice::with_defaults(name, by_id)
+    }
+
+    #[test]
+    fn validate_all_reports_pipeline_and_audio_errors() {
+        let mut config = AppConfig::default();
+        assert!(config.validate_all().is_empty());
+
+        config.pipeline.fps = 0;
+        config.audio.sample_rate = 1_000;
+        let errors = config.validate_all();
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"pipeline"), "got paths: {:?}", paths);
+        assert!(paths.contains(&"audio"), "got paths: {:?}", paths);
+        assert!(errors.iter().all(|e| !e.message.is_empty()));
+    }
+
+    #[test]
+    fn validate_all_reports_kvm_and_gamestream_errors() {
+        // KVM with an invalid baud rate.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Cam", "/dev/v4l/by-id/cam");
+        let mut kvm = KvmConfig::default();
+        kvm.enabled = true;
+        kvm.baud_rate = 1234;
+        device.kvm = Some(kvm);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].kvm"),
+            "got: {:?}",
+            errors
+        );
+
+        // GameStream with a zero bitrate.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Office PC", "");
+        let mut gs = GameStreamConfig::default();
+        gs.host = "192.168.1.50".to_string();
+        gs.bitrate_kbps = 0;
+        device.gamestream = Some(gs);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].gamestream"),
+            "got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn validate_all_enforces_by_id_xor_gamestream_and_names() {
+        // Both by_id and gamestream → error on the device itself.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Cam", "/dev/v4l/by-id/cam");
+        let mut gs = GameStreamConfig::default();
+        gs.host = "192.168.1.50".to_string();
+        device.gamestream = Some(gs);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0]"),
+            "both sources set, got: {:?}",
+            errors
+        );
+
+        // Neither by_id nor gamestream → error on the device itself.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Empty", ""));
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0]"),
+            "no source set, got: {:?}",
+            errors
+        );
+
+        // Empty name → error on devices[i].name.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("", "/dev/v4l/by-id/cam"));
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].name"),
+            "got: {:?}",
+            errors
+        );
+
+        // Duplicate names (case-sensitive) → error on the later device.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Cam", "/dev/v4l/by-id/cam"));
+        config.devices.push(test_device("cam", "/dev/v4l/by-id/cam2"));
+        assert!(
+            config.validate_all().is_empty(),
+            "'Cam' and 'cam' differ case-sensitively and must not clash"
+        );
+        config.devices.push(test_device("CAM", "/dev/v4l/by-id/cam3"));
+        config.devices.push(test_device("Cam", "/dev/v4l/by-id/cam4"));
+        let errors = config.validate_all();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "devices[4].name" && e.message.contains("Cam")),
+            "duplicate name not reported, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn validate_all_reports_duplicate_by_id() {
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Cam A", "/dev/v4l/by-id/shared"));
+        config.devices.push(test_device("Cam B", "/dev/v4l/by-id/shared"));
+        let errors = config.validate_all();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "devices[1].by_id" && e.message.contains("shared")),
+            "got: {:?}",
+            errors
+        );
+
+        // GameStream devices have empty by_id — two of them must not clash.
+        let mut config = AppConfig::default();
+        let mut a = test_device("PC A", "");
+        a.gamestream = Some(GameStreamConfig::default());
+        let mut b = test_device("PC B", "");
+        b.gamestream = Some(GameStreamConfig::default());
+        config.devices.push(a);
+        config.devices.push(b);
+        assert!(config.validate_all().is_empty());
+    }
+
+    #[test]
+    fn validate_all_collects_every_rule_at_once() {
+        // One broken config exercising every rule; all paths must appear.
+        let mut config = AppConfig::default();
+        config.pipeline.buffer_count = 0;
+        config.audio.channels = 0;
+
+        let mut bad_kvm = test_device("Bad KVM", "/dev/v4l/by-id/kvm");
+        let mut kvm = KvmConfig::default();
+        kvm.enabled = true;
+        kvm.baud_rate = 7;
+        bad_kvm.kvm = Some(kvm);
+        config.devices.push(bad_kvm);
+
+        let mut both = test_device("Both", "/dev/v4l/by-id/both");
+        both.gamestream = Some(GameStreamConfig::default());
+        config.devices.push(both);
+
+        config.devices.push(test_device("Dup", "/dev/v4l/by-id/dup"));
+        config.devices.push(test_device("Dup", "/dev/v4l/by-id/dup"));
+        config.devices.push(test_device("", "/dev/v4l/by-id/dup3"));
+        config.devices.push(test_device("No Source", ""));
+
+        let errors = config.validate_all();
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        for expected in [
+            "pipeline",
+            "audio",
+            "devices[0].kvm",
+            "devices[1]",
+            "devices[3].name",
+            "devices[3].by_id",
+            "devices[4].name",
+            "devices[5]",
+        ] {
+            assert!(paths.contains(&expected), "missing {:?} in {:?}", expected, paths);
+        }
+    }
+
+    #[test]
+    fn active_device_indices_skips_disabled_devices() {
+        let mut config = AppConfig::default();
+        let mut a = test_device("A", "/dev/v4l/by-id/a");
+        let mut b = test_device("B", "/dev/v4l/by-id/b");
+        let mut c = test_device("C", "/dev/v4l/by-id/c");
+        b.enabled = false;
+        config.devices.push(a);
+        config.devices.push(b);
+        config.devices.push(c);
+        assert_eq!(config.active_device_indices(), vec![0, 2]);
+
+        // All disabled → empty.
+        for device in &mut config.devices {
+            device.enabled = false;
+        }
+        assert!(config.active_device_indices().is_empty());
     }
 }
