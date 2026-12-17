@@ -4,7 +4,6 @@
 //! translates them into CH9329 protocol frames sent over UART.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::Arc;
@@ -104,8 +103,33 @@ fn ack_matches_cmd(buf: &[u8], cmd: u8) -> bool {
 
 /// How long to wait between auto-reconnect attempts (seconds).
 const RECONNECT_INTERVAL_SECS: u64 = 5;
-/// Max commands buffered while the port is closed (matches channel capacity).
-const PENDING_CAP: usize = 32;
+
+/// How a command is treated while the serial port is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisconnectedAction {
+    /// Keyboard/mouse input: stale once the port returns, so discarded.
+    DiscardInput,
+    /// Non-input control command that still takes effect.
+    Control,
+    /// CH9329 config/reset: never executed from the disconnected path.
+    DropConfig,
+}
+
+fn disconnected_action(cmd: &Command) -> DisconnectedAction {
+    match cmd {
+        Command::SendKeys { .. }
+        | Command::SendKeysMulti { .. }
+        | Command::ReleaseKeys
+        | Command::ReleaseAll
+        | Command::SendMouse { .. } => DisconnectedAction::DiscardInput,
+        Command::Connect(_) | Command::Disconnect | Command::ToggleForward(_) => {
+            DisconnectedAction::Control
+        }
+        Command::GetConfig | Command::SetConfig(_) | Command::Reset => {
+            DisconnectedAction::DropConfig
+        }
+    }
+}
 
 /// Background worker responsible for serial communication with a CH9329 device.
 ///
@@ -134,10 +158,10 @@ pub struct Worker {
     /// device. Used to suppress no-op mouse packets without dropping
     /// button-release packets (which have zero motion but a changed mask).
     last_sent_buttons: Cell<u8>,
-    /// Commands received while the port was still closed (initial connect
-    /// retry loop). They are replayed by `handle_loop` once a port opens, the
-    /// same as when they used to sit in the channel during the retry sleep.
-    pending: VecDeque<CH9329Message>,
+    /// Set when the port was lost (or input was discarded while it was
+    /// absent), so keys/buttons may be held on the target. Cleared once an
+    /// all-up keyboard + mouse report has been sent after a (re)open.
+    needs_release: bool,
 }
 
 impl fmt::Debug for Worker {
@@ -196,7 +220,7 @@ impl Worker {
                 config_tx: None,
                 port: Arc::new(Mutex::new(None)),
                 last_sent_buttons: Cell::new(0),
-                pending: VecDeque::new(),
+                needs_release: false,
             },
             tx,
             error_rx,
@@ -241,6 +265,9 @@ impl Worker {
                     // last sent, so no report may be suppressed until a new
                     // ACK confirms its button state.
                     self.last_sent_buttons.set(0);
+                    // Stale input is never replayed; instead make sure the
+                    // target holds nothing before anything else is sent.
+                    self.release_after_reconnect();
 
                     // If we connected after a previous failure (retry), restore forwarding state.
                     if self.forwarding_enabled {
@@ -254,11 +281,14 @@ impl Worker {
                     warn!("Failed to open serial port {}: {} — retrying in {}s",
                         self.serial_path, e, RECONNECT_INTERVAL_SECS);
                     let _ = self.error_tx.send(WorkerError::SerialOpen(format!("{}", e)));
+                    // While the port is absent a key/button may still be held
+                    // on the target; release on the next successful open.
+                    self.needs_release = true;
 
                     // Wait out the retry interval on the command channel rather
                     // than sleeping, so a dropped sender (shutdown) is noticed
                     // immediately instead of after the full interval.
-                    if !self.wait_for_retry() {
+                    if !self.wait_for_retry(Duration::from_secs(RECONNECT_INTERVAL_SECS)) {
                         info!("Worker channel closed before port opened, shutting down");
                         return;
                     }
@@ -267,29 +297,83 @@ impl Worker {
         }
     }
 
-    /// Block for up to `RECONNECT_INTERVAL_SECS` while the port is closed.
+    /// Block for up to `interval` while the port is closed.
     ///
     /// Returns `false` as soon as the command channel is disconnected (no
-    /// more commands can ever arrive, so retrying is pointless). Commands
-    /// that arrive meanwhile are queued in `pending` (bounded like the
-    /// channel itself) and handled once a port opens, preserving the old
-    /// behaviour where they waited in the channel. Returns `true` on timeout.
-    fn wait_for_retry(&mut self) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(RECONNECT_INTERVAL_SECS);
+    /// more commands can ever arrive, so retrying is pointless). Returns
+    /// `true` when the caller should retry the open (interval elapsed, or a
+    /// `Connect` changed the target path).
+    ///
+    /// Commands arriving meanwhile are never queued or replayed: input from
+    /// before a reconnect is stale. Keyboard/mouse commands are discarded
+    /// (setting `needs_release`); control commands are handled by
+    /// [`Worker::handle_disconnected_command`].
+    fn wait_for_retry(&mut self, interval: Duration) -> bool {
+        let deadline = Instant::now() + interval;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            // Once the deadline has passed, retry the open even if commands
+            // keep arriving (recv_timeout(ZERO) would still return queued
+            // messages and starve the retry).
+            if remaining.is_zero() {
+                return true;
+            }
             match self.rx.recv_timeout(remaining) {
                 Ok(msg) => {
-                    if self.pending.len() < PENDING_CAP {
-                        self.pending.push_back(msg);
-                    } else {
-                        debug!("Dropping command {} (id={}): port closed, queue full",
-                               msg.command, msg.id);
+                    if self.handle_disconnected_command(&msg) {
+                        return true;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => return true,
                 Err(RecvTimeoutError::Disconnected) => return false,
             }
+        }
+    }
+
+    /// Handle one command received while the port is absent.
+    ///
+    /// Returns `true` if the open should be retried immediately.
+    fn handle_disconnected_command(&mut self, msg: &CH9329Message) -> bool {
+        match disconnected_action(&msg.command) {
+            DisconnectedAction::DiscardInput => {
+                debug!("Discarding {} (id={}): port closed", msg.command, msg.id);
+                self.needs_release = true;
+                false
+            }
+            DisconnectedAction::Control => match &msg.command {
+                Command::Connect(path) => {
+                    let changed = *path != self.serial_path;
+                    if changed {
+                        info!("Connect to {} received while port closed; retargeting", path);
+                        self.serial_path = path.clone();
+                    }
+                    changed
+                }
+                Command::ToggleForward(enabled) => {
+                    self.forwarding_enabled = *enabled;
+                    false
+                }
+                // Already disconnected; nothing to close.
+                _ => false,
+            },
+            DisconnectedAction::DropConfig => {
+                warn!("Dropping {} (id={}): CH9329 config commands are never run while disconnected",
+                      msg.command, msg.id);
+                false
+            }
+        }
+    }
+
+    /// After a (re)open, send the normal all-up keyboard and no-button mouse
+    /// reports if anything may have been held. Failures are logged only.
+    fn release_after_reconnect(&mut self) {
+        if !self.needs_release {
+            return;
+        }
+        self.needs_release = false;
+        info!("Releasing all keys and buttons after (re)connect");
+        if let CommandResult::WriteError(e) = self.send_release_all_frame() {
+            error!("Release-all after reconnect failed: {}", e);
         }
     }
 
@@ -308,11 +392,7 @@ impl Worker {
     /// a reconnection event. Up to one reconnect attempt per failed command.
     fn handle_loop(mut self) {
         loop {
-            let next = match self.pending.pop_front() {
-                Some(msg) => Ok(msg),
-                None => self.rx.recv(),
-            };
-            match next {
+            match self.rx.recv() {
                 Ok(msg) => {
                     info!("Worker[{}] received command: {} (id={})",
                           self.serial_path, msg.command, msg.id);
@@ -324,6 +404,9 @@ impl Worker {
 
                     // If the command failed with a write error, try to reconnect.
                     if matches!(result, CommandResult::WriteError(_)) {
+                        // Keys/buttons may be held on the target; release
+                        // them once the port is back.
+                        self.needs_release = true;
                         warn!("Command {} (id={}) failed — attempting reconnect...",
                               msg.command, msg.id);
                         match self.reconnect_port() {
@@ -335,6 +418,7 @@ impl Worker {
                                 // may be suppressed until a new ACK confirms
                                 // its button state.
                                 self.last_sent_buttons.set(0);
+                                self.release_after_reconnect();
                                 // Restore forwarding state if it was active.
                                 if self.forwarding_enabled {
                                     debug!("Restoring forwarding state after reconnect");
@@ -1547,5 +1631,116 @@ mod tests {
             "a healthy device must not produce AckTimeout (or any error) for release-all"
         );
         drop(tx);
+    }
+
+    #[test]
+    fn disconnected_action_classifies_every_variant() {
+        use DisconnectedAction::*;
+        assert_eq!(disconnected_action(&Command::SendKeys { key_code: 4, modifier: 0 }), DiscardInput);
+        assert_eq!(disconnected_action(&Command::SendKeysMulti { modifier: 0, keys: [0; MAX_KEYS_PER_REPORT] }), DiscardInput);
+        assert_eq!(disconnected_action(&Command::ReleaseKeys), DiscardInput);
+        assert_eq!(disconnected_action(&Command::ReleaseAll), DiscardInput);
+        assert_eq!(disconnected_action(&Command::SendMouse { buttons: 1, dx: 0, dy: 0, wheel: 0 }), DiscardInput);
+        assert_eq!(disconnected_action(&Command::Connect("x".into())), Control);
+        assert_eq!(disconnected_action(&Command::Disconnect), Control);
+        assert_eq!(disconnected_action(&Command::ToggleForward(true)), Control);
+        assert_eq!(disconnected_action(&Command::GetConfig), DropConfig);
+        assert_eq!(disconnected_action(&Command::SetConfig(vec![0; 50])), DropConfig);
+        assert_eq!(disconnected_action(&Command::Reset), DropConfig);
+    }
+
+    #[test]
+    fn wait_for_retry_honours_deadline_under_continuous_stream() {
+        let (mut worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let feeder = std::thread::spawn(move || {
+            let mut id = 0u64;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let msg = CH9329Message {
+                    id,
+                    command: Command::SendKeys { key_code: 4, modifier: 0 },
+                };
+                if tx.send_timeout(msg, Duration::from_millis(10)).is_err()
+                    && stop2.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    break;
+                }
+                id += 1;
+            }
+            tx
+        });
+        let started = Instant::now();
+        let retry = worker.wait_for_retry(Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _tx = feeder.join().expect("feeder panicked");
+        assert!(retry, "deadline must ask for an open retry");
+        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
+        assert!(worker.needs_release, "discarded input must mark needs_release");
+    }
+
+    #[test]
+    fn wait_for_retry_zero_interval_returns_without_receiving() {
+        let (mut worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        tx.send(CH9329Message { id: 1, command: Command::ReleaseAll }).unwrap();
+        assert!(worker.wait_for_retry(Duration::ZERO));
+        // The queued message was not consumed.
+        assert_eq!(worker.rx.len(), 1);
+    }
+
+    #[test]
+    fn input_while_disconnected_is_discarded_not_replayed() {
+        let (mut worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        for id in 0..40u64 {
+            tx.send(CH9329Message {
+                id,
+                command: if id % 2 == 0 {
+                    Command::SendKeys { key_code: 4, modifier: 0 }
+                } else {
+                    Command::SendMouse { buttons: 1, dx: 1, dy: 1, wheel: 0 }
+                },
+            })
+            .ok();
+            if tx.len() >= 30 {
+                // Drain via the worker so the bounded channel never blocks.
+                let _ = worker.wait_for_retry(Duration::from_millis(20));
+            }
+        }
+        let _ = worker.wait_for_retry(Duration::from_millis(20));
+        assert!(worker.rx.is_empty(), "nothing may stay queued");
+        assert!(worker.needs_release);
+
+        // Connect a mock port: only the release-all pair is written.
+        let port = MockPort::with_auto_ack();
+        let writes = port.write_log();
+        *lock_port(&worker.port) = Some(Box::new(port) as Box<dyn SerialPort>);
+        worker.release_after_reconnect();
+        let kb_up = Frame::new(protocol::ADDR_HOST, protocol::CMD_SEND_KB_GENERAL_DATA, &[0u8; 8]).to_bytes();
+        let mouse_up = protocol::build_ms_rel_data_packet(&protocol::build_mouse_report(0, 0, 0, 0)).to_bytes();
+        let mut expected = kb_up;
+        expected.extend_from_slice(&mouse_up);
+        assert_eq!(*writes.lock().unwrap(), expected, "release-all must be the only traffic, first");
+        assert!(!worker.needs_release);
+
+        // A second reconnect with nothing held sends nothing more.
+        worker.release_after_reconnect();
+        assert_eq!(writes.lock().unwrap().len(), expected.len());
+    }
+
+    #[test]
+    fn control_commands_take_effect_while_disconnected() {
+        let (mut worker, _tx, _errors) = Worker::new("/dev/old");
+        let connect = CH9329Message { id: 1, command: Command::Connect("/dev/new".into()) };
+        assert!(worker.handle_disconnected_command(&connect), "path change retries now");
+        assert_eq!(worker.serial_path(), "/dev/new");
+        let tog = CH9329Message { id: 2, command: Command::ToggleForward(true) };
+        assert!(!worker.handle_disconnected_command(&tog));
+        assert!(worker.forwarding_enabled);
+        for c in [Command::GetConfig, Command::SetConfig(vec![0; 50]), Command::Reset] {
+            let m = CH9329Message { id: 3, command: c };
+            assert!(!worker.handle_disconnected_command(&m));
+        }
+        assert!(!worker.needs_release, "config drops are not input");
     }
 }
