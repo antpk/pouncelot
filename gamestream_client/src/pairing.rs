@@ -340,7 +340,7 @@ fn finish(
 /// Returns true when the host already has a pinned certificate for this
 /// client and reports itself paired. Any failure (missing cert, unreachable
 /// host, parse error) counts as "not paired" and pairing proceeds.
-fn already_paired(identity: &ClientIdentity, host: &str, http_port: u16) -> bool {
+pub fn already_paired(identity: &ClientIdentity, host: &str, http_port: u16) -> bool {
     let Ok(Some(_pinned)) = identity.load_pinned_cert(host) else {
         return false;
     };

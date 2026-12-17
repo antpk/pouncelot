@@ -30,5 +30,5 @@ pub use error::{Error, IdentityError, PairError, SessionError};
 pub use host::{App, HostClient, ServerInfo, DEFAULT_HTTP_PORT};
 pub use http::{HttpClient, PairRequest};
 pub use identity::ClientIdentity;
-pub use pairing::{generate_pin, pair, PairOutcome};
+pub use pairing::{already_paired, generate_pin, pair, PairOutcome};
 pub use session::{Session, SessionConfig, SessionEvent, VideoFrame};

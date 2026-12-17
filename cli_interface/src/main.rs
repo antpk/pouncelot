@@ -669,16 +669,6 @@ fn run_pair(args: &[String]) -> i32 {
         return 1;
     }
 
-    let pin = match gamestream_client::generate_pin() {
-        Ok(pin) => pin,
-        Err(e) => {
-            eprintln!("Error: could not generate a pairing PIN: {e}");
-            return 1;
-        }
-    };
-    println!("Pairing PIN: {pin}");
-    println!("Enter this PIN in Sunshine's web UI: https://{host}:47990 → {pin}");
-
     // $XDG_CONFIG_HOME (dirs respects it) or ~/.config; the GameStream
     // identity and pinned host certificates live under project-x/gamestream.
     let Some(config_dir) = dirs::config_dir() else {
@@ -704,6 +694,23 @@ fn run_pair(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    // Check before showing a PIN, so re-running against a paired host does
+    // not ask the user to enter a PIN that will never be used.
+    if gamestream_client::already_paired(&identity, host, port) {
+        println!("Already paired with {host}; nothing to do.");
+        return 0;
+    }
+
+    let pin = match gamestream_client::generate_pin() {
+        Ok(pin) => pin,
+        Err(e) => {
+            eprintln!("Error: could not generate a pairing PIN: {e}");
+            return 1;
+        }
+    };
+    println!("Pairing PIN: {pin}");
+    println!("Enter this PIN in Sunshine's web UI: https://{host}:47990 → {pin}");
 
     // The host shows this name next to the client; avoid spaces, which the
     // state machine rejects (it falls back to its own default).
