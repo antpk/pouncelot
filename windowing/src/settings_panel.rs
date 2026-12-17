@@ -123,6 +123,8 @@ pub struct SettingsPanel {
     sections: SectionsState,
     /// State of the Sources section.
     sources: SourcesUi,
+    /// Off-thread device-picker cache for the source card editor.
+    picker: crate::source_editor::PickerCache,
 }
 
 /// UI state of the Sources section (the model lives in `sources_list`).
@@ -260,6 +262,15 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
+        // Kick off off-thread device discovery for the card editor.
+        let by_ids: Vec<String> = self
+            .working
+            .devices
+            .iter()
+            .map(|d| d.by_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.picker.refresh(by_ids);
     }
 
     pub fn select_section(&mut self, section: Section) {
@@ -425,6 +436,8 @@ impl SettingsPanel {
 
     /// Draw the panel (when open) and return what the user clicked.
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
+        // Apply any pending device-picker reply off the render path.
+        self.picker.poll();
         if !self.open {
             return PanelAction::None;
         }
@@ -1077,11 +1090,40 @@ impl SettingsPanel {
             ui.label(egui::RichText::new(error.message.as_str()).size(17.0 * s).color(ERROR_COLOR));
         }
         ui.add_space(12.0 * s);
-        ui.label(
-            egui::RichText::new("Card settings \u{2014} coming in the next story")
-                .size(19.0 * s)
-                .color(OVERLAY_TEXT_DIM),
+        // Card editor + KVM block. The warning is computed before the
+        // mutable borrow of the device so both can coexist.
+        let warning = crate::source_editor::shared_port_warnings(&self.working.devices)
+            .into_iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, message)| message);
+        let is_remote = self.working.devices[index].gamestream.is_some();
+        let mut changed = false;
+        let dev = &mut self.working.devices[index];
+        egui::ScrollArea::vertical()
+            .max_height(420.0 * s)
+            .show(ui, |ui| {
+                if is_remote {
+                    ui.label(
+                        egui::RichText::new("Remote PC settings come in a later story")
+                            .size(19.0 * s)
+                            .color(OVERLAY_TEXT_DIM),
+                    );
+                } else {
+                    changed |= crate::source_editor::render_capture_editor(
+                        ui, s, dev, &self.picker,
+                    );
+                }
+            });
+        changed |= crate::source_editor::render_kvm_block(
+            ui,
+            s,
+            dev,
+            &self.picker,
+            warning.as_deref(),
         );
+        if changed {
+            self.mark_edited();
+        }
     }
 }
 
