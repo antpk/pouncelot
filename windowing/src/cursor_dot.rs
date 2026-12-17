@@ -17,9 +17,9 @@ pub const FADE: Duration = Duration::from_millis(300);
 
 /// Dot radius in physical pixels at 1× scale; divided by the window scale
 /// factor when painting so the dot keeps the same on-screen size on HiDPI.
-const RADIUS_PX: f32 = 6.0;
+const RADIUS_PX: f32 = 3.0;
 /// Outline width in physical pixels at 1× scale (same scale conversion).
-const STROKE_PX: f32 = 2.0;
+const STROKE_PX: f32 = 1.0;
 /// Outline base opacity (dark ring), scaled by the fade alpha when painting.
 const OUTLINE_ALPHA: f32 = 200.0;
 
