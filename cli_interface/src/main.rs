@@ -672,6 +672,11 @@ fn spawn_capture_thread(
         // (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; reset
         // after a successful connection.
         let mut reconnect_backoff = ReconnectBackoff::default();
+        // Set when automatic reconnect gave up (unpaired host, or interrupted
+        // by a feed switch/shutdown). Cleared by any user-driven (re)start of
+        // the feed, so re-selecting it or picking an app tries again.
+        // Mock capture never opens a session, so it must not auto-reconnect.
+        let mut reconnect_parked = use_mock_capture();
         #[cfg(feature = "telemetry")]
         let telemetry_clone = telemetry_logger.clone();
         let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, #[cfg(feature = "telemetry")] telemetry_clone) {
@@ -752,6 +757,8 @@ fn spawn_capture_thread(
                         Ok(new_capture) => {
                             capture = new_capture;
                             current_feed = new_feed;
+                            reconnect_parked = use_mock_capture();
+                            reconnect_backoff.reset();
                             // Reset pacing accumulator on feed switch — debt from old feed's
                             // frame timing would corrupt pacing for the new feed's fps target.
                             frame_accumulator = Duration::ZERO;
@@ -800,6 +807,8 @@ fn spawn_capture_thread(
                     continue;
                 }
                 info!("Feed {} app switch requested: '{}'", current_feed, app_title);
+                reconnect_parked = use_mock_capture();
+                reconnect_backoff.reset();
                 app_overrides.insert(device_name.clone(), app_title.clone());
                 publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Connecting));
                 // /cancel the running app (best effort — the host may already
@@ -846,30 +855,43 @@ fn spawn_capture_thread(
                         publish_network_status(&redraw_proxy_holder, Some(e.status()));
                         // A failed switch is usually transient: Sunshine
                         // stops answering HTTP while it runs the old app's
-                        // undo command (e.g. closing Big Picture). Retry
-                        // through the reconnect backoff — the pick is
-                        // recorded, so each attempt cancels and launches it.
-                        // Unpaired hosts are terminal and are not retried.
-                        if !matches!(e, NetworkFeedError::NotPaired { .. }) {
-                            if let Some(new_capture) = reconnect_network_feed(
-                                &app_config,
-                                current_feed,
-                                &mut network_feed,
-                                &status_tx,
-                                &app_overrides,
-                                &shutdown,
-                                &feed_switch_rx,
-                                &redraw_proxy_holder,
-                                &mut reconnect_backoff,
-                                #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                            ) {
-                                capture = new_capture;
-                                frame_accumulator = Duration::ZERO;
-                                errors = 0;
-                                info!("Feed {} switched to app '{}' after retry", current_feed, app_title);
-                            }
-                        }
+                        // undo command (e.g. closing Big Picture). The
+                        // auto-reconnect below retries it with backoff — the
+                        // pick is recorded, so each attempt cancels and
+                        // launches it.
                     }
+                }
+            }
+
+            // Story 5.1: a GameStream feed with no live session (setup
+            // failed at startup or on a switch, or an app switch failed)
+            // reconnects with backoff instead of staying black. Pending feed
+            // switches go first — reconnect_network_feed bails out on them.
+            if network_feed.is_none()
+                && !reconnect_parked
+                && feed_switch_rx.is_empty()
+                && !shutdown.load(Ordering::Relaxed)
+                && app_config.devices.get(current_feed).is_some_and(|d| d.gamestream.is_some())
+            {
+                match reconnect_network_feed(
+                    &app_config,
+                    current_feed,
+                    &mut network_feed,
+                    &status_tx,
+                    &app_overrides,
+                    &shutdown,
+                    &feed_switch_rx,
+                    &redraw_proxy_holder,
+                    &mut reconnect_backoff,
+                    #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                ) {
+                    Some(new_capture) => {
+                        capture = new_capture;
+                        frame_accumulator = Duration::ZERO;
+                        errors = 0;
+                        info!("Capture reinitialized for feed {} after reconnect", current_feed);
+                    }
+                    None => reconnect_parked = true,
                 }
             }
 
@@ -1017,6 +1039,8 @@ fn spawn_capture_thread(
                         frame_accumulator = Duration::ZERO;
                         errors = 0;
                         info!("Capture reinitialized for feed {} after reconnect", current_feed);
+                    } else {
+                        reconnect_parked = true;
                     }
                     continue;
                 }
