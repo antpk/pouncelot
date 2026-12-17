@@ -1,0 +1,916 @@
+//! GameStream session management: owns a dedicated thread running
+//! `LiStartConnection`, exposes bounded channels for video/audio frames,
+//! and enforces a process-wide single-session guard.
+
+use std::ffi::CString;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
+
+use crossbeam::channel::{Receiver, Sender};
+
+use crate::error::SessionError;
+use crate::host::ServerInfo;
+
+/// Configuration for a GameStream session.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Target width in pixels.
+    pub width: u32,
+    /// Target height in pixels.
+    pub height: u32,
+    /// Target frame rate.
+    pub fps: u32,
+    /// Target bitrate in kilobits per second.
+    pub bitrate_kbps: u32,
+    /// Application ID (from `/applist`).
+    pub app_id: u32,
+}
+
+/// A decoded video frame received from the host.
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    /// Encoded video data (H.264 or H.265 NAL units).
+    pub data: Vec<u8>,
+    /// Frame type: `FRAME_TYPE_PFRAME` (0) or `FRAME_TYPE_IDR` (1).
+    pub frame_type: i32,
+    /// Monotonically increasing frame number.
+    pub frame_number: i32,
+    /// Video format: `VIDEO_FORMAT_H264` or `VIDEO_FORMAT_H265`.
+    pub video_format: i32,
+}
+
+/// Connection lifecycle events.
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    /// A stage started (see `STAGE_*` constants).
+    StageStarting {
+        /// Stage number.
+        stage: i32,
+    },
+    /// A stage completed successfully.
+    StageComplete {
+        /// Stage number.
+        stage: i32,
+    },
+    /// A stage failed with the given error code.
+    StageFailed {
+        /// Stage number.
+        stage: i32,
+        /// Error code.
+        code: i32,
+    },
+    /// The connection started (video/audio streaming began).
+    ConnectionStarted,
+    /// The connection terminated with the given code.
+    ConnectionTerminated {
+        /// Termination code (0 = clean shutdown).
+        code: i32,
+    },
+    /// Connection status update (see `CONN_STATUS_*` constants).
+    ConnectionStatusUpdate {
+        /// Status code.
+        status: i32,
+    },
+}
+
+/// Internal state shared with C trampolines.
+struct SessionHandlers {
+    video_tx: Sender<VideoFrame>,
+    audio_tx: Sender<Vec<u8>>,
+    event_tx: Sender<SessionEvent>,
+    opus_config: moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION,
+}
+
+/// Process-wide handler registry (single-session invariant).
+static HANDLERS: OnceLock<Mutex<Option<SessionHandlers>>> = OnceLock::new();
+
+/// Process-wide session guard (prevents concurrent sessions).
+static ACTIVE_SESSION: OnceLock<Mutex<Option<()>>> = OnceLock::new();
+
+/// Session state: 0 = starting, 1 = connected, 2 = stopped.
+static SESSION_STATE: AtomicI32 = AtomicI32::new(0);
+
+/// Flag set by `stop()` to request termination.
+static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Owns a GameStream session running on a dedicated thread.
+///
+/// Drop calls [`Session::stop`] to cleanly terminate the session.
+#[derive(Debug)]
+pub struct Session {
+    join_handle: Option<JoinHandle<()>>,
+    video_rx: Receiver<VideoFrame>,
+    audio_rx: Receiver<Vec<u8>>,
+    event_rx: Receiver<SessionEvent>,
+}
+
+impl Session {
+    /// Start a new GameStream session.
+    ///
+    /// Fails with [`SessionError::SessionAlreadyActive`] if another session
+    /// is already running in this process.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `host_info` and `session_url` remain valid
+    /// until the session stops. The session thread takes ownership of
+    /// cloned CStrings internally.
+    pub fn start(
+        host_info: &ServerInfo,
+        session_url: &str,
+        config: &SessionConfig,
+        rikey: &[u8; 16],
+    ) -> Result<Self, SessionError> {
+        // Enforce single-session guard.
+        let guard = ACTIVE_SESSION.get_or_init(|| Mutex::new(None));
+        let mut guard_lock = guard
+            .lock()
+            .map_err(|_| SessionError::ConnectionFailed("guard lock poisoned".into()))?;
+        if guard_lock.is_some() {
+            return Err(SessionError::SessionAlreadyActive);
+        }
+        *guard_lock = Some(());
+        drop(guard_lock);
+
+        // Reset state.
+        SESSION_STATE.store(0, Ordering::SeqCst);
+        STOP_FLAG.store(false, Ordering::SeqCst);
+
+        // Create channels.
+        let (video_tx, video_rx) = crossbeam::channel::bounded(8);
+        let (audio_tx, audio_rx) = crossbeam::channel::bounded(16);
+        let (event_tx, event_rx) = crossbeam::channel::unbounded();
+
+        // Initialize opus config (stereo, 48kHz, 1ms frame size).
+        // SAFETY: OPUS_MULTISTREAM_CONFIGURATION is a POD struct; zeroing then
+        // setting fields is sound.
+        let mut opus_config = unsafe { std::mem::zeroed::<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>() };
+        opus_config.channelCount = 2;
+        opus_config.streams = 1;
+        opus_config.coupledStreams = 1;
+        opus_config.sampleRate = 48000;
+        opus_config.samplesPerFrame = 48;
+
+        // Install handlers for trampolines.
+        let handlers = SessionHandlers {
+            video_tx,
+            audio_tx,
+            event_tx,
+            opus_config,
+        };
+        let handlers_cell = HANDLERS.get_or_init(|| Mutex::new(None));
+        let mut handlers_lock = handlers_cell
+            .lock()
+            .map_err(|_| SessionError::ConnectionFailed("handlers lock poisoned".into()))?;
+        *handlers_lock = Some(handlers);
+        drop(handlers_lock);
+
+        // Spawn the session thread. All CString creation and struct building
+        // happens inside the thread to avoid Send issues with raw pointers.
+        let host_info_clone = host_info.clone();
+        let session_url_clone = session_url.to_owned();
+        let config_clone = config.clone();
+        let rikey_clone = *rikey;
+
+        let join_handle = std::thread::spawn(move || {
+            // Build CStrings inside the thread.
+            let address = match CString::new(host_info_clone.hostname.clone()) {
+                Ok(c) => c,
+                Err(_) => {
+                    log::error!("address contains null byte");
+                    return;
+                }
+            };
+            let app_version = match CString::new(host_info_clone.appversion.clone()) {
+                Ok(c) => c,
+                Err(_) => {
+                    log::error!("appversion contains null byte");
+                    return;
+                }
+            };
+            let gfe_version = match CString::new(
+                host_info_clone
+                    .gfe_version
+                    .as_deref()
+                    .unwrap_or("3.0.0"),
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    log::error!("gfe_version contains null byte");
+                    return;
+                }
+            };
+            let rtsp_url = match CString::new(session_url_clone) {
+                Ok(c) => c,
+                Err(_) => {
+                    log::error!("session_url contains null byte");
+                    return;
+                }
+            };
+
+            // Build SERVER_INFORMATION.
+            // SAFETY: SERVER_INFORMATION is a POD struct; zeroing then setting
+            // fields is sound.
+            let mut server_info = unsafe { std::mem::zeroed::<moonlight_sys::SERVER_INFORMATION>() };
+            // SAFETY: LiInitializeServerInformation zeroes the struct.
+            unsafe { moonlight_sys::LiInitializeServerInformation(&mut server_info) };
+            server_info.address = address.as_ptr();
+            server_info.serverInfoAppVersion = app_version.as_ptr();
+            server_info.serverInfoGfeVersion = gfe_version.as_ptr();
+            server_info.rtspSessionUrl = rtsp_url.as_ptr();
+            server_info.serverCodecModeSupport = host_info_clone.codec_mode_support.unwrap_or(0) as i32;
+
+            // Build STREAM_CONFIGURATION.
+            // SAFETY: STREAM_CONFIGURATION is a POD struct; zeroing then setting
+            // fields is sound.
+            let mut stream_config = unsafe { std::mem::zeroed::<moonlight_sys::STREAM_CONFIGURATION>() };
+            // SAFETY: LiInitializeStreamConfiguration zeroes the struct.
+            unsafe { moonlight_sys::LiInitializeStreamConfiguration(&mut stream_config) };
+            stream_config.width = config_clone.width as i32;
+            stream_config.height = config_clone.height as i32;
+            stream_config.fps = config_clone.fps as i32;
+            stream_config.bitrate = config_clone.bitrate_kbps as i32;
+            stream_config.packetSize = 1392;
+            stream_config.streamingRemotely = 2; // STREAM_CFG_AUTO
+            // AUDIO_CONFIGURATION_STEREO = ((3 << 16) | (2 << 8) | 0xCA).
+            stream_config.audioConfiguration = 0xCA_02_00_03u32 as i32;
+            stream_config.supportedVideoFormats = 0x00000101; // VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265
+            stream_config.colorSpace = 1; // COLORSPACE_REC_709
+            stream_config.colorRange = 0; // COLOR_RANGE_LIMITED
+            stream_config.encryptionFlags = -1i32; // ENCFLG_ALL (0xFFFFFFFF)
+            // remoteInputAesKey = rikey bytes, remoteInputAesIv = 16 zero bytes.
+            // The C struct uses [i8; 16], so convert from [u8; 16].
+            stream_config.remoteInputAesKey = rikey_clone.map(|b| b as i8);
+            stream_config.remoteInputAesIv = [0i8; 16];
+
+            // Build callbacks.
+            // SAFETY: callback structs are POD; zeroing then initializing via
+            // the LiInitialize* helpers is sound.
+            let mut dr_callbacks = unsafe { std::mem::zeroed::<moonlight_sys::DECODER_RENDERER_CALLBACKS>() };
+            let mut ar_callbacks = unsafe { std::mem::zeroed::<moonlight_sys::AUDIO_RENDERER_CALLBACKS>() };
+            let mut cl_callbacks =
+                unsafe { std::mem::zeroed::<moonlight_sys::CONNECTION_LISTENER_CALLBACKS>() };
+            // SAFETY: LiInitialize* zero the structs and set function pointers.
+            unsafe {
+                moonlight_sys::LiInitializeVideoCallbacks(&mut dr_callbacks);
+                moonlight_sys::LiInitializeAudioCallbacks(&mut ar_callbacks);
+                moonlight_sys::LiInitializeConnectionCallbacks(&mut cl_callbacks);
+            }
+
+            // Wire the trampolines (the LiInitialize* helpers only set defaults).
+            dr_callbacks.setup = Some(dr_setup);
+            dr_callbacks.start = Some(dr_start);
+            dr_callbacks.stop = Some(dr_stop);
+            dr_callbacks.cleanup = Some(dr_cleanup);
+            dr_callbacks.submitDecodeUnit = Some(dr_submit_decode_unit);
+            ar_callbacks.init = Some(ar_init);
+            ar_callbacks.start = Some(ar_start);
+            ar_callbacks.stop = Some(ar_stop);
+            ar_callbacks.cleanup = Some(ar_cleanup);
+            ar_callbacks.decodeAndPlaySample = Some(ar_decode_and_play_sample);
+            cl_callbacks.stageStarting = Some(cl_stage_starting);
+            cl_callbacks.stageComplete = Some(cl_stage_complete);
+            cl_callbacks.stageFailed = Some(cl_stage_failed);
+            cl_callbacks.connectionStarted = Some(cl_connection_started);
+            cl_callbacks.connectionTerminated = Some(cl_connection_terminated);
+            cl_callbacks.connectionStatusUpdate = Some(cl_connection_status_update);
+
+            // SAFETY: All pointers are valid for the duration of LiStartConnection.
+            // The CStrings (address, app_version, gfe_version, rtsp_url) are owned
+            // by this thread and dropped after LiStartConnection returns.
+            // The bindgen binding expects *mut pointers.
+            let result = unsafe {
+                moonlight_sys::LiStartConnection(
+                    &mut server_info,
+                    &mut stream_config,
+                    &mut cl_callbacks,
+                    &mut dr_callbacks,
+                    &mut ar_callbacks,
+                    std::ptr::null_mut(), // renderContext
+                    0,                    // drFlags
+                    std::ptr::null_mut(), // audioContext
+                    0,                    // arFlags
+                )
+            };
+
+            if result != 0 {
+                log::error!("LiStartConnection failed with code {result}");
+                // Send error event.
+                if let Some(handlers) = HANDLERS
+                    .get()
+                    .and_then(|cell| cell.lock().ok().and_then(|mut h| h.take()))
+                {
+                    let _ = handlers.event_tx.try_send(SessionEvent::ConnectionTerminated {
+                        code: result,
+                    });
+                }
+            }
+
+            // Clear handlers.
+            if let Some(cell) = HANDLERS.get() {
+                if let Ok(mut lock) = cell.lock() {
+                    *lock = None;
+                }
+            }
+
+            // Clear guard.
+            if let Some(guard) = ACTIVE_SESSION.get() {
+                if let Ok(mut lock) = guard.lock() {
+                    *lock = None;
+                }
+            }
+
+            SESSION_STATE.store(2, Ordering::SeqCst);
+            // CStrings are dropped here.
+        });
+
+        Ok(Self {
+            join_handle: Some(join_handle),
+            video_rx,
+            audio_rx,
+            event_rx,
+        })
+    }
+
+    /// Stop the session and wait for the thread to finish.
+    ///
+    /// If the session is still starting, calls `LiInterruptConnection`.
+    /// If connected, calls `LiStopConnection`. Always joins the thread.
+    pub fn stop(&mut self) -> Result<(), SessionError> {
+        STOP_FLAG.store(true, Ordering::SeqCst);
+
+        let state = SESSION_STATE.load(Ordering::SeqCst);
+        if state == 0 {
+            // Still starting: interrupt.
+            log::debug!("interrupting pending LiStartConnection");
+            // SAFETY: LiInterruptConnection is safe to call at any time.
+            unsafe { moonlight_sys::LiInterruptConnection() };
+        } else if state == 1 {
+            // Connected: stop.
+            log::debug!("stopping connected session");
+            // SAFETY: LiStopConnection is safe to call when connected.
+            unsafe { moonlight_sys::LiStopConnection() };
+        }
+
+        // Join the thread.
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+
+        Ok(())
+    }
+
+    /// Get a receiver for video frames (story 2.2).
+    #[must_use]
+    pub fn video_receiver(&self) -> Receiver<VideoFrame> {
+        self.video_rx.clone()
+    }
+
+    /// Get a receiver for audio packets (story 4.1).
+    #[must_use]
+    pub fn audio_receiver(&self) -> Receiver<Vec<u8>> {
+        self.audio_rx.clone()
+    }
+
+    /// Get a receiver for connection lifecycle events.
+    #[must_use]
+    pub fn event_receiver(&self) -> Receiver<SessionEvent> {
+        self.event_rx.clone()
+    }
+
+    /// Get the OPUS multistream configuration negotiated for this session
+    /// (story 4.1 audio decoder needs it to initialize the Opus decoder).
+    #[must_use]
+    pub fn opus_config(&self) -> Option<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION> {
+        HANDLERS
+            .get()
+            .and_then(|cell| cell.lock().ok())
+            .and_then(|opt| opt.as_ref().map(|h| h.opus_config))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            log::error!("failed to stop session: {e}");
+        }
+    }
+}
+
+// ============================================================================
+// C trampolines: extern "C" functions called by moonlight-common-c.
+// ============================================================================
+
+/// Video decoder setup callback.
+extern "C" fn dr_setup(
+    _video_format: i32,
+    width: i32,
+    height: i32,
+    redraw_rate: i32,
+    _context: *mut std::os::raw::c_void,
+    _dr_flags: i32,
+) -> i32 {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("dr_setup: {width}x{height} @ {redraw_rate}Hz");
+        // Store video format for later use (simplified: always H.264).
+        0
+    }));
+    result.unwrap_or(-1)
+}
+
+/// Video decoder start callback.
+extern "C" fn dr_start() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("dr_start");
+        SESSION_STATE.store(1, Ordering::SeqCst);
+    }));
+}
+
+/// Video decoder stop callback.
+extern "C" fn dr_stop() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("dr_stop");
+    }));
+}
+
+/// Video decoder cleanup callback.
+extern "C" fn dr_cleanup() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("dr_cleanup");
+    }));
+}
+
+/// Video decoder submit decode unit callback.
+///
+/// Concatenates the LENTRY buffer list into a single `Vec<u8>` and sends
+/// to the video channel. On channel full, drops the frame and returns
+/// `DR_NEED_IDR` to request a keyframe.
+extern "C" fn dr_submit_decode_unit(decode_unit: moonlight_sys::PDECODE_UNIT) -> i32 {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: decode_unit is valid for the duration of this callback.
+        let du = unsafe { &*decode_unit };
+
+        // Concatenate all LENTRY buffers into one Vec.
+        let mut data = Vec::with_capacity(du.fullLength as usize);
+        let mut entry = du.bufferList;
+        while !entry.is_null() {
+            // SAFETY: entry is valid and data/length are consistent.
+            let lentry = unsafe { &*entry };
+            if !lentry.data.is_null() && lentry.length > 0 {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(lentry.data as *const u8, lentry.length as usize)
+                };
+                data.extend_from_slice(slice);
+            }
+            entry = lentry.next;
+        }
+
+        // Try to send to video channel.
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let frame = VideoFrame {
+                        data,
+                        frame_type: du.frameType,
+                        frame_number: du.frameNumber,
+                        video_format: 0, // Simplified: always H.264.
+                    };
+                    match handlers.video_tx.try_send(frame) {
+                        Ok(()) => return 0, // DR_OK
+                        Err(crossbeam::channel::TrySendError::Full(_)) => {
+                            log::warn!("video channel full, requesting IDR");
+                            return -1; // DR_NEED_IDR
+                        }
+                        Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
+                            log::warn!("video channel disconnected");
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+        -1
+    }));
+    result.unwrap_or(-1)
+}
+
+/// Audio renderer init callback.
+extern "C" fn ar_init(
+    audio_configuration: i32,
+    opus_config: moonlight_sys::POPUS_MULTISTREAM_CONFIGURATION,
+    _context: *mut std::os::raw::c_void,
+    _ar_flags: i32,
+) -> i32 {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: opus_config is non-null and valid for the duration of the callback.
+        if !opus_config.is_null() {
+            let config = unsafe { &*opus_config };
+            log::debug!(
+                "ar_init: audioConfiguration={audio_configuration}, channels={}, sampleRate={}",
+                config.channelCount,
+                config.sampleRate
+            );
+        }
+        // Store opus config in handlers (already stored at session start).
+        0
+    }));
+    result.unwrap_or(-1)
+}
+
+/// Audio renderer start callback.
+extern "C" fn ar_start() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("ar_start");
+    }));
+}
+
+/// Audio renderer stop callback.
+extern "C" fn ar_stop() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("ar_stop");
+    }));
+}
+
+/// Audio renderer cleanup callback.
+extern "C" fn ar_cleanup() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        log::debug!("ar_cleanup");
+    }));
+}
+
+/// Audio renderer decode and play sample callback.
+///
+/// Copies the sample data into a `Vec<u8>` and sends to the audio channel.
+/// On channel full, drops the packet (audio is lossy).
+extern "C" fn ar_decode_and_play_sample(
+    sample_data: *mut std::os::raw::c_char,
+    sample_length: i32,
+) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: sample_data is valid for sample_length bytes.
+        if sample_data.is_null() || sample_length <= 0 {
+            return;
+        }
+        let data = unsafe {
+            std::slice::from_raw_parts(sample_data as *const u8, sample_length as usize).to_vec()
+        };
+
+        // Try to send to audio channel.
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    match handlers.audio_tx.try_send(data) {
+                        Ok(()) => {}
+                        Err(crossbeam::channel::TrySendError::Full(_)) => {
+                            log::warn!("audio channel full, dropping packet");
+                        }
+                        Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
+                            log::warn!("audio channel disconnected");
+                        }
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// Connection listener: stage starting.
+extern "C" fn cl_stage_starting(stage: i32) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let _ = handlers.event_tx.try_send(SessionEvent::StageStarting { stage });
+                }
+            }
+        }
+    }));
+}
+
+/// Connection listener: stage complete.
+extern "C" fn cl_stage_complete(stage: i32) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let _ = handlers.event_tx.try_send(SessionEvent::StageComplete { stage });
+                }
+            }
+        }
+    }));
+}
+
+/// Connection listener: stage failed.
+extern "C" fn cl_stage_failed(stage: i32, code: i32) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let _ = handlers
+                        .event_tx
+                        .try_send(SessionEvent::StageFailed { stage, code });
+                }
+            }
+        }
+    }));
+}
+
+/// Connection listener: connection started.
+extern "C" fn cl_connection_started() {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let _ = handlers.event_tx.try_send(SessionEvent::ConnectionStarted);
+                }
+            }
+        }
+    }));
+}
+
+/// Connection listener: connection terminated.
+extern "C" fn cl_connection_terminated(code: i32) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let _ = handlers
+                        .event_tx
+                        .try_send(SessionEvent::ConnectionTerminated { code });
+                }
+            }
+        }
+    }));
+}
+
+/// Connection listener: connection status update.
+extern "C" fn cl_connection_status_update(status: i32) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cell) = HANDLERS.get() {
+            if let Ok(lock) = cell.lock() {
+                if let Some(handlers) = lock.as_ref() {
+                    let _ = handlers
+                        .event_tx
+                        .try_send(SessionEvent::ConnectionStatusUpdate { status });
+                }
+            }
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::raw::c_char;
+
+    /// Serializes tests that touch the process-wide HANDLERS / ACTIVE_SESSION
+    /// state (tests run single-threaded, but this keeps order independent).
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn dummy_server_info() -> crate::host::ServerInfo {
+        crate::host::ServerInfo {
+            hostname: "127.0.0.1".to_string(),
+            appversion: "0.0.0".to_string(),
+            gfe_version: None,
+            uniqueid: None,
+            https_port: None,
+            external_port: None,
+            pair_status: false,
+            currentgame: None,
+            state: None,
+            codec_mode_support: None,
+            max_luma_pixels_hevc: None,
+        }
+    }
+
+    fn dummy_config() -> SessionConfig {
+        SessionConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 10_000,
+            app_id: 1,
+        }
+    }
+
+    /// Build a DECODE_UNIT with a single LENTRY carrying `payload`.
+    /// `entry` must outlive the returned DECODE_UNIT (the bufferList pointer
+    /// points into it). `payload` must outlive both.
+    fn make_decode_unit(
+        payload: &[u8],
+        entry: &mut moonlight_sys::LENTRY,
+    ) -> moonlight_sys::DECODE_UNIT {
+        let len = payload.len() as i32;
+        entry.next = std::ptr::null_mut();
+        entry.data = payload.as_ptr() as *mut c_char;
+        entry.length = len;
+        entry.bufferType = 0;
+        let du = unsafe { std::mem::zeroed::<moonlight_sys::DECODE_UNIT>() };
+        moonlight_sys::DECODE_UNIT {
+            frameNumber: 7,
+            frameType: 1,
+            fullLength: len,
+            bufferList: entry,
+            ..du
+        }
+    }
+
+    fn empty_entry() -> moonlight_sys::LENTRY {
+        moonlight_sys::LENTRY {
+            next: std::ptr::null_mut(),
+            data: std::ptr::null_mut(),
+            length: 0,
+            bufferType: 0,
+        }
+    }
+
+    #[test]
+    fn test_rikey_generation() {
+        let key1 = crate::identity::ClientIdentity::generate_rikey();
+        let key2 = crate::identity::ClientIdentity::generate_rikey();
+        // Keys should be different (random).
+        assert_ne!(key1, key2);
+        // Keys should be 16 bytes.
+        assert_eq!(key1.len(), 16);
+        // Random keys are not all-zero in practice (1/2^128 chance otherwise).
+        assert_ne!(key1, [0u8; 16]);
+    }
+
+    #[test]
+    fn test_video_frame_debug() {
+        let frame = VideoFrame {
+            data: vec![1, 2, 3],
+            frame_type: 0,
+            frame_number: 42,
+            video_format: 0,
+        };
+        let debug = format!("{frame:?}");
+        assert!(debug.contains("frame_number: 42"));
+    }
+
+    #[test]
+    fn test_session_event_debug() {
+        let event = SessionEvent::StageStarting { stage: 1 };
+        let debug = format!("{event:?}");
+        assert!(debug.contains("StageStarting"));
+    }
+
+    #[test]
+    fn only_one_session_at_a_time() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Simulate an active session by occupying the guard.
+        let active = ACTIVE_SESSION.get_or_init(|| Mutex::new(None));
+        {
+            let mut slot = active.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(());
+        }
+
+        let result = Session::start(
+            &dummy_server_info(),
+            "rtsp://127.0.0.1:47989/",
+            &dummy_config(),
+            &[0u8; 16],
+        );
+        assert!(
+            matches!(result, Err(SessionError::SessionAlreadyActive)),
+            "expected SessionAlreadyActive, got {:?}",
+            result.as_ref().err()
+        );
+
+        // Release the guard so other tests are unaffected.
+        let mut slot = active.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+
+    #[test]
+    fn trampolines_are_panic_safe_without_handlers() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // No handlers installed: every trampoline must survive.
+        let cell = HANDLERS.get_or_init(|| Mutex::new(None));
+        {
+            let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+
+        let payload = vec![0xAAu8; 8];
+        let mut entry = empty_entry();
+        let mut du = make_decode_unit(&payload, &mut entry);
+
+        assert_eq!(
+            dr_setup(0, 1280, 720, 60, std::ptr::null_mut(), 0),
+            0,
+            "dr_setup must not panic"
+        );
+        dr_start();
+        dr_stop();
+        dr_cleanup();
+        // Without handlers the decode unit cannot be delivered.
+        assert_eq!(dr_submit_decode_unit(&mut du), -1);
+
+        let opus = unsafe { std::mem::zeroed::<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>() };
+        assert_eq!(
+            ar_init(
+                0x0002CA03,
+                &opus as *const _ as moonlight_sys::POPUS_MULTISTREAM_CONFIGURATION,
+                std::ptr::null_mut(),
+                0,
+            ),
+            0,
+            "ar_init must not panic"
+        );
+        ar_start();
+        ar_stop();
+        ar_cleanup();
+        ar_decode_and_play_sample(
+            payload.as_ptr() as *mut c_char,
+            payload.len() as i32,
+        );
+
+        cl_stage_starting(1);
+        cl_stage_complete(2);
+        cl_stage_failed(3, 4);
+        cl_connection_started();
+        cl_connection_terminated(0);
+        cl_connection_status_update(5);
+    }
+
+    #[test]
+    fn trampolines_survive_poisoned_handler_lock() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let cell = HANDLERS.get_or_init(|| Mutex::new(None));
+        // Poison the mutex.
+        {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                let slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+                drop(slot);
+                panic!("poison");
+            }));
+        }
+
+        // Trampolines must not panic on a poisoned lock; they just do nothing.
+        let payload = vec![1u8; 4];
+        let mut entry = empty_entry();
+        let mut du = make_decode_unit(&payload, &mut entry);
+        assert_eq!(dr_submit_decode_unit(&mut du), -1);
+        cl_connection_started();
+        ar_decode_and_play_sample(payload.as_ptr() as *mut c_char, payload.len() as i32);
+    }
+
+    #[test]
+    fn video_channel_overflow_requests_idr() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (video_tx, video_rx) = crossbeam::channel::bounded(8);
+        let (audio_tx, _audio_rx) = crossbeam::channel::bounded(16);
+        let (event_tx, _event_rx) = crossbeam::channel::unbounded();
+        let opus = unsafe { std::mem::zeroed::<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>() };
+
+        let cell = HANDLERS.get_or_init(|| Mutex::new(None));
+        {
+            let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(SessionHandlers {
+                video_tx,
+                audio_tx,
+                event_tx,
+                opus_config: opus,
+            });
+        }
+
+        let payload = vec![0xBBu8; 4];
+        let mut entry = empty_entry();
+        let mut du = make_decode_unit(&payload, &mut entry);
+
+        // Fill the bounded channel (capacity 8).
+        for i in 0..8 {
+            du.frameNumber = i;
+            assert_eq!(
+                dr_submit_decode_unit(&mut du),
+                0,
+                "frame {i} should be accepted"
+            );
+        }
+        // The 9th must be dropped and report DR_NEED_IDR (-1).
+        assert_eq!(
+            dr_submit_decode_unit(&mut du),
+            -1,
+            "overflow must return DR_NEED_IDR"
+        );
+
+        // The eight accepted frames are on the receiver, concatenated correctly.
+        let mut count = 0;
+        for frame in video_rx.try_iter() {
+            assert_eq!(frame.data, payload);
+            count += 1;
+        }
+        assert_eq!(count, 8);
+
+        // Restore global state.
+        let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+}

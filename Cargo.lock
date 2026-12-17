@@ -1128,6 +1128,7 @@ dependencies = [
 name = "gamestream_client"
 version = "0.1.0"
 dependencies = [
+ "crossbeam",
  "log",
  "moonlight_sys",
  "quick-xml",
