@@ -1197,6 +1197,25 @@ impl AppConfig {
 
         errors.extend(self.input.validate_key_bindings());
 
+        if self.window.width == 0 {
+            errors.push(FieldError {
+                path: "window.width".to_string(),
+                message: "window width must be greater than 0".to_string(),
+            });
+        }
+        if self.window.height == 0 {
+            errors.push(FieldError {
+                path: "window.height".to_string(),
+                message: "window height must be greater than 0".to_string(),
+            });
+        }
+        if self.monitor.poll_interval_ms == 0 {
+            errors.push(FieldError {
+                path: "monitor.poll_interval_ms".to_string(),
+                message: "poll interval must be greater than 0 ms".to_string(),
+            });
+        }
+
         for (i, device) in self.devices.iter().enumerate() {
             if let Some(ref kvm) = device.kvm {
                 if let Err(messages) = kvm.validate() {
@@ -1212,6 +1231,32 @@ impl AppConfig {
                         path: format!("devices[{}].gamestream", i),
                         message,
                     }));
+                }
+            }
+
+            if let Some(res) = device.target_resolution {
+                if res.width == 0 || res.height == 0 {
+                    errors.push(FieldError {
+                        path: format!("devices[{}].target_resolution", i),
+                        message: "resolution width and height must be greater than 0".to_string(),
+                    });
+                }
+            }
+            if let Some(fps) = device.target_fps {
+                if !(1..=240).contains(&fps) {
+                    errors.push(FieldError {
+                        path: format!("devices[{}].target_fps", i),
+                        message: format!("target_fps must be between 1 and 240 (got {fps})"),
+                    });
+                }
+            }
+            if let Some(ref gamestream) = device.gamestream {
+                let res = gamestream.resolution;
+                if res.width == 0 || res.height == 0 {
+                    errors.push(FieldError {
+                        path: format!("devices[{}].gamestream.resolution", i),
+                        message: "resolution width and height must be greater than 0".to_string(),
+                    });
                 }
             }
 
@@ -1790,6 +1835,47 @@ gamestream:
             "duplicate name not reported, got: {:?}",
             errors
         );
+    }
+
+    #[test]
+    fn validate_all_rejects_zero_sizes_rates_and_intervals() {
+        let mut config = AppConfig::default();
+        config.devices = vec![ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a")];
+        assert!(config.validate_all().is_empty());
+
+        config.window.width = 0;
+        config.window.height = 0;
+        config.monitor.poll_interval_ms = 0;
+        config.devices[0].target_resolution = Some(TargetResolution { width: 0, height: 1080 });
+        config.devices[0].target_fps = Some(0);
+        let paths: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        for expected in [
+            "window.width",
+            "window.height",
+            "monitor.poll_interval_ms",
+            "devices[0].target_resolution",
+            "devices[0].target_fps",
+        ] {
+            assert!(paths.iter().any(|p| p == expected), "missing {expected}: {paths:?}");
+        }
+
+        config.devices[0].target_fps = Some(241);
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0].target_fps"));
+        config.devices[0].target_fps = Some(240);
+        config.devices[0].target_resolution = Some(TargetResolution { width: 1920, height: 0 });
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0].target_resolution"));
+    }
+
+    #[test]
+    fn validate_all_rejects_zero_gamestream_resolution() {
+        let mut config = AppConfig::default();
+        let mut dev = ConfigDevice::with_defaults("N", "");
+        let mut gs = GameStreamConfig::default();
+        gs.host = "10.0.0.2".to_string();
+        gs.resolution = TargetResolution { width: 0, height: 0 };
+        dev.gamestream = Some(gs);
+        config.devices = vec![dev];
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0].gamestream.resolution"));
     }
 
     #[test]
