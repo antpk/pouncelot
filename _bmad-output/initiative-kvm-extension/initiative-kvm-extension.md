@@ -33,6 +33,9 @@ An operator controls the machine they are watching — including boot and login 
 - R11 (NFR2): Keyboard and mouse work on BIOS/UEFI, Windows, Linux and macOS targets
 - R12 (NFR3): Serial errors never crash Project X; graceful messages and auto-reconnect
 - R13 (NFR4): input_forwarder exposes an extensible adapter interface
+- R14 (2026-12-17): Every source (capture card or remote PC) and every config.yaml setting can be added, edited, reordered, disabled and removed from an in-app settings panel, without editing YAML
+- R15 (2026-12-17): With no config file, Project X starts on a welcome screen that creates config.yaml from detected devices, instead of writing a sample and exiting
+- R16 (2026-12-17): The settings panel never writes CH9329 device configuration (no SET_PARA_CFG, no config sync)
 
 ## Constraints
 
