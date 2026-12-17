@@ -325,6 +325,15 @@ impl Overlay {
     /// (story 5.1). `None` clears it — V4L2 and mock feeds show nothing.
     /// The generation is bumped only on an actual change so the event loop's
     /// redraw scheduling does not spin on repeated identical statuses.
+    /// The network status to draw, if any. A healthy stream ("Streaming")
+    /// draws nothing so the pill never covers the remote desktop; it only
+    /// appears while connecting, reconnecting, or when something is wrong.
+    fn visible_network_status(&self) -> Option<&NetworkFeedStatus> {
+        self.network_status
+            .as_ref()
+            .filter(|s| !matches!(s, NetworkFeedStatus::Streaming))
+    }
+
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
         if self.network_status != status {
             self.state_generation += 1;
@@ -674,7 +683,7 @@ impl Overlay {
         // pill's height is measured the same way its own renderer measures
         // it, so the two pills stack without a hard-coded constant.
         let mut bottom_offset = if self.has_telemetry() { 30.0 } else { 0.0 };
-        if let Some(net_status) = &self.network_status {
+        if let Some(net_status) = self.visible_network_status() {
             let net_galley = layout_text(
                 p.ctx(),
                 &net_status.display(),
@@ -695,12 +704,10 @@ impl Overlay {
     /// Small bottom-left pill with the active network feed's status
     /// (story 5.1): "Connecting…", "Streaming", a reconnect countdown, or a
     /// pairing / reachability error. `None` (V4L2 and mock feeds) renders
-    /// nothing. Drawn unconditionally when set — the status must stay visible
-    /// while the OSD panel is hidden.
+    /// nothing, and so does a healthy "Streaming" state (see `visible_network_status`).
     fn render_network_status_pill(&self, p: &egui::Painter, viewport: Rect) {
-        let status = match &self.network_status {
-            Some(s) => s,
-            None => return,
+        let Some(status) = self.visible_network_status() else {
+            return;
         };
         let color = network_status_color(status);
         let galley = layout_text(p.ctx(), &status.display(), FontId::proportional(13.0), color);
@@ -1242,10 +1249,19 @@ mod tests {
     }
 
     #[test]
+    fn network_status_streaming_renders_nothing() {
+        // A healthy stream must not cover the remote desktop (live test,
+        // 2026-12-17): the pill only shows for transient and error states.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("Streaming"), "Streaming pill drawn: {texts:?}");
+    }
+
+    #[test]
     fn network_status_renders_each_state() {
-        let states: [(NetworkFeedStatus, &str); 5] = [
+        let states: [(NetworkFeedStatus, &str); 4] = [
             (NetworkFeedStatus::Connecting, "Connecting…"),
-            (NetworkFeedStatus::Streaming, "Streaming"),
             (
                 NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
                 "Not paired — run project-x pair 10.0.0.9",
@@ -1281,7 +1297,7 @@ mod tests {
     fn kvm_and_network_pills_stack_without_overlap() {
         let mut overlay = Overlay::default();
         overlay.set_kvm_connection_status("Disconnected".to_string());
-        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        overlay.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
         let texts = rendered_texts(&overlay);
         let kvm = texts
             .iter()
@@ -1289,7 +1305,7 @@ mod tests {
             .expect("KVM pill text");
         let net = texts
             .iter()
-            .find(|(t, _, _)| t == "Streaming")
+            .find(|(t, _, _)| t == "Host unreachable")
             .expect("network pill text");
         // egui y grows downward: the network pill sits at the very bottom,
         // the KVM pill is pushed above it — so net y > kvm y.

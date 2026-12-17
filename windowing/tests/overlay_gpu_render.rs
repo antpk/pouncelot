@@ -181,7 +181,6 @@ fn network_status_pill_reaches_pixels() {
 
     let states = [
         NetworkFeedStatus::Connecting,
-        NetworkFeedStatus::Streaming,
         NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
         NetworkFeedStatus::HostUnreachable,
         NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 },
