@@ -27,6 +27,10 @@ pub enum NetworkFeedStatus {
     /// The host could not be reached (offline, timeout, or TLS failure).
     /// The capture thread keeps retrying with exponential backoff.
     HostUnreachable,
+    /// The host answered but the stream could not start (it refused the
+    /// launch, the app is missing, or the session failed). Details are in
+    /// the log; the short reason is shown.
+    StreamFailed { reason: String },
     /// A previous session died; the capture thread is waiting out the
     /// current backoff delay before the next attempt.
     Reconnecting {
@@ -47,6 +51,7 @@ impl NetworkFeedStatus {
                 format!("Not paired — run project-x pair {}", host)
             }
             Self::HostUnreachable => "Host unreachable".to_string(),
+            Self::StreamFailed { reason } => format!("Stream failed: {reason}"),
             Self::Reconnecting {
                 attempt,
                 retry_in_secs,

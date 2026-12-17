@@ -289,17 +289,7 @@ fn create_capture_for_feed(
                 error!("GameStream feed '{}' setup failed: {}", device.name, e);
                 // Story 5.2: no session, no menu — clear the app list.
                 publish_app_list(proxy, false, Vec::new(), None);
-                match &e {
-                    NetworkFeedError::NotPaired { host } => {
-                        publish_network_status(
-                            proxy,
-                            Some(NetworkFeedStatus::NotPaired { host: host.clone() }),
-                        );
-                    }
-                    _ => {
-                        publish_network_status(proxy, Some(NetworkFeedStatus::HostUnreachable));
-                    }
-                }
+                publish_network_status(proxy, Some(e.status()));
                 return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
             }
         }
@@ -626,7 +616,7 @@ fn reconnect_network_feed(
                     "Feed {}: reconnect attempt {} failed: {}",
                     current_feed, attempt, e
                 );
-                publish_network_status(proxy, Some(NetworkFeedStatus::HostUnreachable));
+                publish_network_status(proxy, Some(e.status()));
             }
         }
     }
@@ -853,7 +843,7 @@ fn spawn_capture_thread(
                             capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
                         }
                         publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
-                        publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::HostUnreachable));
+                        publish_network_status(&redraw_proxy_holder, Some(e.status()));
                     }
                 }
             }

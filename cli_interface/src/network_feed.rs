@@ -50,6 +50,35 @@ pub enum NetworkFeedError {
     SessionStart(String),
 }
 
+impl NetworkFeedError {
+    /// The overlay status for this failure: pairing and connectivity
+    /// problems keep their own states; anything the host answered but
+    /// refused is "Stream failed" with a short reason (full text is logged).
+    pub fn status(&self) -> windowing::network_status::NetworkFeedStatus {
+        use windowing::network_status::NetworkFeedStatus;
+        match self {
+            Self::NotPaired { host } => NetworkFeedStatus::NotPaired { host: host.clone() },
+            Self::Http(_) => NetworkFeedStatus::HostUnreachable,
+            Self::Identity(_) => NetworkFeedStatus::StreamFailed {
+                reason: "client identity error".to_string(),
+            },
+            Self::AppNotFound { app, .. } => NetworkFeedStatus::StreamFailed {
+                reason: format!("'{app}' is not on the host"),
+            },
+            Self::Launch(msg) => NetworkFeedStatus::StreamFailed {
+                reason: if msg.contains("already running") {
+                    "another app is running on the host".to_string()
+                } else {
+                    "the host refused to start the app".to_string()
+                },
+            },
+            Self::SessionStart(_) => NetworkFeedStatus::StreamFailed {
+                reason: "the stream connection failed".to_string(),
+            },
+        }
+    }
+}
+
 impl fmt::Display for NetworkFeedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -84,12 +113,31 @@ pub fn select_app<'a>(apps: &'a [App], name: &str) -> Option<&'a App> {
         .find(|app| app.title.eq_ignore_ascii_case(name))
 }
 
-/// Resume only when the host is already running the configured app.
-/// `None` (or a different app id) means launch: Sunshine replaces the
-/// running app on launch, and the brief prefers launch when unsure.
-/// Never `/cancel`.
-pub fn decide_resume(currentgame: Option<u32>, app_id: u32) -> bool {
-    currentgame == Some(app_id)
+/// What to do on the host when a network feed starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartAction {
+    /// Nothing is running: launch the wanted app.
+    Launch,
+    /// The host is running this app id: resume it.
+    Resume(u32),
+    /// Another app is running and the user explicitly picked a different
+    /// one from the app menu: quit the running app, then launch.
+    CancelThenLaunch,
+}
+
+/// Decide how to start a stream. Sunshine refuses `/launch` with HTTP 400
+/// ("An app is already running") while any app runs, so a different running
+/// app must be either resumed or quit. Quitting could kill a game the user
+/// left running, so that only happens for an explicit app-menu pick
+/// (`explicit_pick`); otherwise the running app is resumed and the user can
+/// switch with the app menu. `currentgame` 0 means nothing is running.
+pub fn decide_start(currentgame: Option<u32>, app_id: u32, explicit_pick: bool) -> StartAction {
+    match currentgame.filter(|&id| id != 0) {
+        None => StartAction::Launch,
+        Some(id) if id == app_id => StartAction::Resume(id),
+        Some(_) if explicit_pick => StartAction::CancelThenLaunch,
+        Some(id) => StartAction::Resume(id),
+    }
 }
 
 /// Map the config's gamestream block plus the resolved app id to a
@@ -314,10 +362,33 @@ impl NetworkFeed {
         })?
         .clone();
 
-        // Resume only when the host is already running the configured app;
-        // otherwise launch. Never cancel (R3-d).
         let rikey = ClientIdentity::generate_rikey();
-        let session_url = if decide_resume(server_info.currentgame, app.id) {
+        let action = decide_start(server_info.currentgame, app.id, app_override.is_some());
+        // When resuming a different app than requested, stream (and report)
+        // the app that is actually running.
+        let app = match action {
+            StartAction::Resume(id) if id != app.id => {
+                let running = apps.iter().find(|a| a.id == id).cloned();
+                let running_title =
+                    running.as_ref().map_or_else(|| format!("app id {id}"), |a| a.title.clone());
+                info!(
+                    "Feed '{}': host is already running '{}' (configured '{}') — resuming it; use the app menu to switch",
+                    device_name, running_title, app.title
+                );
+                running.unwrap_or(app)
+            }
+            _ => app,
+        };
+        if action == StartAction::CancelThenLaunch {
+            info!(
+                "Feed '{}': quitting the host's running app to start '{}'",
+                device_name, app.title
+            );
+            client
+                .cancel(app.id)
+                .map_err(|e| NetworkFeedError::Launch(format!("cancel: {e}")))?;
+        }
+        let session_url = if let StartAction::Resume(_) = action {
             info!(
                 "Feed '{}': host is already running '{}' — resuming",
                 device_name, app.title
@@ -519,12 +590,20 @@ mod tests {
     }
 
     #[test]
-    fn test_decide_resume_matrix() {
-        // Resume only when the host runs exactly the configured app.
-        assert!(decide_resume(Some(5), 5));
-        assert!(!decide_resume(None, 5)); // nothing running
-        assert!(!decide_resume(Some(7), 5)); // a different app
-        assert!(!decide_resume(Some(0), 5)); // 0 = none per ServerInfo docs
+    fn test_decide_start_matrix() {
+        use StartAction::*;
+        // Nothing running (None or 0) -> launch.
+        assert_eq!(decide_start(None, 5, false), Launch);
+        assert_eq!(decide_start(Some(0), 5, false), Launch);
+        assert_eq!(decide_start(Some(0), 5, true), Launch);
+        // The wanted app is running -> resume it.
+        assert_eq!(decide_start(Some(5), 5, false), Resume(5));
+        assert_eq!(decide_start(Some(5), 5, true), Resume(5));
+        // Another app is running: resume it on a normal start (never kill
+        // a running game) ...
+        assert_eq!(decide_start(Some(7), 5, false), Resume(7));
+        // ... but quit it when the user explicitly picked another app.
+        assert_eq!(decide_start(Some(7), 5, true), CancelThenLaunch);
     }
 
     #[test]
