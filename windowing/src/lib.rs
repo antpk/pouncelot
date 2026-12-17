@@ -22,6 +22,7 @@ pub mod feed_menu;
 pub mod settings_panel;
 pub mod sources_list;
 pub mod config_save;
+pub mod settings_sections;
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, TargetKvmState};

@@ -493,3 +493,95 @@ fn settings_sources_section_reaches_pixels() {
     assert!(green > 40, "presence dots are not drawn ({green})");
     assert!(cyan > 100, "selection outline is not drawn ({cyan})");
 }
+
+/// Render the settings panel on `section` and return the pixels; writes
+/// `<name>.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+fn settings_section_snapshot(
+    config: &project_x_config::AppConfig,
+    section: windowing::settings_panel::Section,
+    arm: Option<windowing::settings_sections::Binding>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let (device, queue) = gpu()?;
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(config, section);
+    if let Some(binding) = arm {
+        panel.arm_capture(binding);
+    }
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join(name), &data, W2, H2);
+    }
+    // Panel text must be drawn on a near-black body.
+    let mut bright = 0;
+    for y in 200..880 {
+        for x in 700..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "{name}: section text is not drawn ({bright})");
+    let i = (((H2 / 2 + 300) * W2 + W2 / 2 + 300) * 4) as usize;
+    assert!(data[i] < 40 && data[i + 1] < 40, "{name}: panel body should be dark");
+    Some(data)
+}
+
+/// Input & hotkeys with one capture field waiting. Writes `settings-input.png`.
+#[test]
+fn settings_input_section_reaches_pixels() {
+    let mut config = project_x_config::AppConfig::default();
+    config.input.settings_key = "F2".to_string(); // shows the conflict error
+    let Some(data) = settings_section_snapshot(
+        &config,
+        windowing::settings_panel::Section::InputHotkeys,
+        Some(windowing::settings_sections::Binding::AppMenu),
+        "settings-input.png",
+    ) else {
+        eprintln!("no wgpu adapter — skipping settings input GPU render test");
+        return;
+    };
+    // The waiting field has a cyan outline and the conflict is red.
+    let (mut cyan, mut red) = (0, 0);
+    for y in 200..880 {
+        for x in 700..1520 {
+            let i = ((y * 1920 + x) * 4) as usize;
+            if data[i] < 40 && data[i + 1] > 150 && data[i + 2] > 160 {
+                cyan += 1;
+            }
+            if data[i] > 200 && data[i + 1] < 120 && data[i + 2] < 120 {
+                red += 1;
+            }
+        }
+    }
+    assert!(cyan > 50, "capture field outline missing ({cyan})");
+    assert!(red > 20, "conflict error missing ({red})");
+}
+
+/// Advanced section. Writes `settings-advanced.png`.
+#[test]
+fn settings_advanced_section_reaches_pixels() {
+    let config = project_x_config::AppConfig::default();
+    if settings_section_snapshot(
+        &config,
+        windowing::settings_panel::Section::Advanced,
+        None,
+        "settings-advanced.png",
+    )
+    .is_none()
+    {
+        eprintln!("no wgpu adapter — skipping settings advanced GPU render test");
+    }
+
+}
