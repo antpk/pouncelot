@@ -4,6 +4,7 @@ members = [
     "core_pipeline",
     "cli_interface",
     "device_manager",
+    "gamestream_client",
     "input_forwarder",
     "moonlight_sys",
     "project-x-config",

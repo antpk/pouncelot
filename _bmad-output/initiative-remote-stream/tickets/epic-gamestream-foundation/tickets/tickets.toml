@@ -82,4 +82,4 @@ covers = ["R1"]
 after = [1, 2, 3]
 hitl = true
 risk = "medium"
-notes = ["Assumption: pairing port 47990 is the Sunshine web UI default; non-default ports come from the <host[:port]> argument.", "Assumption: the CLI may print directly (binary, not library crate)."]
+notes = ["Assumption: pairing port 47990 is the Sunshine web UI default; non-default ports come from the <host[:port]> argument.", "Assumption: the CLI may print directly (binary, not library crate).", "From 1.3: moonlight-common-c pairing requests already carry uniqueid and uuid (Pairing.c:234), and gamestream_client HttpClient::get_http/get_https always append both; pairing needs a send path that does not append them again. timeout None = wait for PIN entry; pins are stored with ClientIdentity::save_pinned_cert(host, pem)."]

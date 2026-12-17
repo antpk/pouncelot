@@ -1,0 +1,24 @@
+[package]
+name = "gamestream_client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Safe Rust GameStream client: persistent identity, mTLS HTTP with strict per-host certificate pinning, host API (serverinfo/applist)"
+
+[dependencies]
+moonlight_sys = { path = "../moonlight_sys" }
+thiserror = "2.0"
+log = "0.4"
+quick-xml = { version = "0.39", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# reqwest rather than ureq: ureq 3 builds its rustls ClientConfig internally
+# and has no hook for a custom ServerCertVerifier, which strict per-host
+# pinning needs. reqwest takes our ClientConfig via tls_backend_preconfigured.
+# rustls-no-provider: the crypto provider (ring) is chosen explicitly in http.rs.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"
