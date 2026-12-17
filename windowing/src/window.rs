@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
 use crossbeam_channel::Sender as ChannelSender;
+use gamestream_client::input::map_to_video_rect;
 use log::{debug, error, info, warn};
 use winit::{
     application::ApplicationHandler,
@@ -694,6 +695,44 @@ impl WindowManager {
                 // Channel refused (Full) or no sender: nothing more this pass.
                 return;
             }
+        }
+    }
+
+    /// Forward the cursor's absolute position to the KVM target.
+    ///
+    /// GameStream sinks map the window point through the last frame's
+    /// letterboxed video rect and send an absolute position event; CH9329
+    /// sinks ignore it (their `mouse_move_absolute` is a no-op), so this
+    /// adds semantic routing with zero behaviour change for serial targets.
+    /// Best-effort: outside the video rect or on delivery failure the move
+    /// is skipped/logged, never retried.
+    fn forward_absolute_mouse(&mut self, x: f64, y: f64) {
+        if !self.kvm_active_state()
+            || self.kvm_target_unavailable
+            || self.pending_release_all
+        {
+            return;
+        }
+        let (video_w, video_h) = match self.last_frame {
+            Some((w, h, _, _)) => (w, h),
+            None => return,
+        };
+        let win_size = match self.window {
+            Some(ref window) => window.inner_size(),
+            None => return,
+        };
+        // Points outside the letterboxed video rect map to None and are
+        // skipped — the host must not receive coords beyond the frame.
+        let Some((vx, vy, rw, rh)) =
+            map_to_video_rect(win_size.width, win_size.height, video_w, video_h, x, y)
+        else {
+            return;
+        };
+        let Some(sink) = self.get_kvm_sink_mut() else {
+            return;
+        };
+        if let Err(err) = sink.mouse_move_absolute(vx as u16, vy as u16, rw as u16, rh as u16) {
+            debug!("Absolute mouse move to KVM target failed: {:?}", err);
         }
     }
 
@@ -2588,6 +2627,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     }
                     self.wm.kvm_last_mouse_pos = Some((px, py));
                     self.wm.flush_kvm_mouse(false);
+                    // Semantic absolute routing (GameStream sinks only in
+                    // effect; CH9329 sinks no-op). Independent of the
+                    // relative-delta path so the first move also lands.
+                    self.wm.forward_absolute_mouse(position.x, position.y);
                 }
 
                 let window_size = if let Some(ref window) = self.wm.window {

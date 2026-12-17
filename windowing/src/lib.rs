@@ -7,6 +7,7 @@ pub mod monitor;
 pub mod window;
 pub mod input;
 pub mod input_sink;
+pub mod gamestream_sink;
 pub mod kvm_gesture;
 pub mod kvm_manager;
 pub mod trigger_latency;

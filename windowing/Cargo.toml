@@ -21,6 +21,7 @@ crossbeam = "0.8"
 crossbeam-channel = "0.5"
 project-x-config = { path = "../project-x-config" }
 input_forwarder = { path = "../input_forwarder" }
+gamestream_client = { path = "../gamestream_client" }
 png = "0.17"
 
 [dev-dependencies]
