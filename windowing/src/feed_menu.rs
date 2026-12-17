@@ -409,6 +409,25 @@ pub enum Pick {
     Feed(usize),
     /// Stream this app on the active GameStream feed.
     App(String),
+    /// Open the settings panel on its Sources section.
+    OpenSettings,
+}
+
+/// Label of the last row of the feeds list.
+pub const ADD_SOURCES_LABEL: &str = "+ Add or edit sources...";
+
+/// The always-present last section of the feeds list: one row that opens
+/// the settings panel on Sources.
+pub fn settings_section() -> ListSection {
+    ListSection {
+        header: None,
+        rows: vec![ListRow {
+            number: None,
+            label: ADD_SOURCES_LABEL.to_string(),
+            dot: None,
+            active: false,
+        }],
+    }
 }
 
 /// Resolve row `index` (display order, headers not counted) of list `kind`.
@@ -417,7 +436,11 @@ pub enum Pick {
 pub fn resolve_pick(kind: ListKind, sections: &[ListSection], index: usize) -> Option<Pick> {
     let row = sections.iter().flat_map(|s| s.rows.iter()).nth(index)?;
     match kind {
-        ListKind::Feeds => row.number.map(Pick::Feed),
+        ListKind::Feeds => match row.number {
+            Some(number) => Some(Pick::Feed(number)),
+            None if row.label == ADD_SOURCES_LABEL => Some(Pick::OpenSettings),
+            None => None,
+        },
         ListKind::Apps => (!row.active).then(|| Pick::App(row.label.clone())),
     }
 }

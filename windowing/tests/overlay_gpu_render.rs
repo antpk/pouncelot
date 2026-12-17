@@ -37,6 +37,20 @@ fn render_scene(
     w: u32,
     h: u32,
 ) -> Vec<u8> {
+    render_scene_with(device, queue, overlay, list, w, h, &mut |_| {})
+}
+
+/// Like [`render_scene`], with `extra` run inside every egui pass (for the
+/// settings panel). An `extra` that draws Areas gets three passes.
+fn render_scene_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    overlay: &Overlay,
+    list: Option<(ListKind, &[ListSection])>,
+    w: u32,
+    h: u32,
+    extra: &mut dyn FnMut(&egui::Context),
+) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overlay-test-target"),
@@ -59,7 +73,7 @@ fn render_scene(
     let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
     // An egui Area spends its first frame measuring itself, so a list needs
     // more than one pass; texture uploads from every pass must be applied.
-    let passes = if list.is_some() { 3 } else { 1 };
+    let passes = 3;
     let mut last = None;
     for pass in 0..passes {
         let mut raw = egui::RawInput {
@@ -74,6 +88,7 @@ fn render_scene(
             if let Some((_, sections)) = list {
                 menu.render(ui.ctx(), sections);
             }
+            extra(ui.ctx());
         });
         for (id, delta) in &out.textures_delta.set {
             renderer.update_texture(device, queue, *id, delta);
@@ -352,4 +367,65 @@ fn not_live_network_feed_dims_the_picture() {
         dim_px.iter().zip(live_px.iter()).all(|(d, l)| d < l),
         "Connecting must dim the picture: live {live_px:?}, not live {dim_px:?}"
     );
+}
+
+/// Epic 8, story 1: the open settings panel (Display section, with a text
+/// field and a checkbox) is drawn centered over the video, and the video
+/// stays visible around it. Writes `settings-panel.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_panel_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping settings panel GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    config.window.screenshot_directory = Some("/home/user/shots".to_string());
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Display);
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-panel.png"), &data, W2, H2);
+    }
+
+    let px = |x: u32, y: u32| {
+        let i = ((y * W2 + x) * 4) as usize;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+    // Panel centre: near-black (video 40,60,90 under ~92% black, then dimmed).
+    let centre = px(W2 / 2 + 300, H2 / 2 + 150);
+    assert!(centre.iter().all(|&c| c < 25), "panel body should be near black: {centre:?}");
+    // Far corner (below the bar): only the dimmed video background.
+    let corner = px(20, H2 - 20);
+    assert!(corner[2] > 40, "video must stay visible around the panel: {corner:?}");
+    // The panel's text and the cyan selection are drawn.
+    let mut bright = 0;
+    let mut cyan = 0;
+    for y in 200..880 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+            if data[i] < 40 && data[i + 1] > 150 && data[i + 2] > 160 {
+                cyan += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "panel text is not drawn ({bright})");
+    assert!(cyan > 100, "cyan selection outline is not drawn ({cyan})");
 }

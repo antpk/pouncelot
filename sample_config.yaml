@@ -115,6 +115,10 @@ window:
 # ============================================================
 # Controls keyboard and mouse navigation behavior.
 input:
+  # Key that opens the in-app settings panel (default F12). Like F2/F3 it is
+  # caught locally only while KVM forwarding is off. Needs an app restart.
+  settings_key: "F12"
+
   # Numeric key feed switching (0-9 keys)
   numeric_keys:
     enabled: true

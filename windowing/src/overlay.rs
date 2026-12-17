@@ -281,6 +281,8 @@ pub struct BarHits {
     pub feeds: Option<Rect>,
     /// "Apps" + "F3" hint: opens the apps list. GameStream feeds only.
     pub apps: Option<Rect>,
+    /// "Settings" + key hint at the far right: opens the settings panel.
+    pub settings: Option<Rect>,
 }
 
 /// Measures the rate of frames received by the window, over windows of one
@@ -395,6 +397,7 @@ pub struct Overlay {
     /// Key names shown as hints next to the feed name and "Apps".
     feeds_key_hint: String,
     apps_key_hint: String,
+    settings_key_hint: String,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
@@ -435,6 +438,7 @@ impl Default for Overlay {
             app_title: None,
             feeds_key_hint: "F2".to_string(),
             apps_key_hint: "F3".to_string(),
+            settings_key_hint: "F12".to_string(),
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -638,6 +642,14 @@ impl Overlay {
         if self.feeds_key_hint != feeds || self.apps_key_hint != apps {
             self.feeds_key_hint = feeds.to_string();
             self.apps_key_hint = apps.to_string();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Set the settings-panel hotkey name shown at the right of the top bar.
+    pub fn set_settings_key_hint(&mut self, key: &str) {
+        if self.settings_key_hint != key {
+            self.settings_key_hint = key.to_string();
             self.state_generation += 1;
         }
     }
@@ -926,6 +938,21 @@ impl Overlay {
         // Right end first: the segments on the left get whatever is left over.
         let mut right = bar.right() - edge;
         let mut hits = BarHits { bar: Some(bar), ..BarHits::default() };
+        // The settings hint is always present, at the very right.
+        {
+            let label = layout_text(ctx, "Settings", font.clone(), text_color);
+            let key = layout_text(ctx, &self.settings_key_hint, small.clone(), dim_color);
+            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
+            let left = right - width;
+            let x = place(left, label, text_color);
+            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
+            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
+            hits.settings = Some(Rect::from_min_max(
+                Pos2::new(left - edge / 2.0, bar.top()),
+                Pos2::new(bar.right(), bar.bottom()),
+            ));
+            right = left - 32.0 * s;
+        }
         if self.apps_available {
             let label = layout_text(ctx, "Apps", font.clone(), text_color);
             let key = layout_text(ctx, &self.apps_key_hint, small.clone(), dim_color);
@@ -936,7 +963,7 @@ impl Overlay {
             place(x + 2.0 * caret_gap + caret_size, key, dim_color);
             hits.apps = Some(Rect::from_min_max(
                 Pos2::new(left - edge / 2.0, bar.top()),
-                Pos2::new(bar.right(), bar.bottom()),
+                Pos2::new(right + 16.0 * s, bar.bottom()),
             ));
             right = left - 32.0 * s;
         }
@@ -1505,7 +1532,7 @@ mod tests {
                 .1
                 .x
         };
-        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3"];
+        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12"];
         for pair in order.windows(2) {
             assert!(x_of(pair[0]) < x_of(pair[1]), "{} must be left of {}", pair[0], pair[1]);
         }
@@ -1515,7 +1542,23 @@ mod tests {
         let feeds = hits.feeds.expect("feeds button");
         let apps = hits.apps.expect("apps button");
         assert!(feeds.min.x == 0.0 && feeds.max.x < 960.0, "{feeds:?}");
-        assert!(apps.max.x == 1920.0 && apps.min.x > 960.0, "{apps:?}");
+        let settings = hits.settings.expect("settings button");
+        assert!(settings.max.x == 1920.0 && settings.min.x > 960.0, "{settings:?}");
+        assert!(apps.min.x > 960.0 && apps.max.x <= settings.min.x + 16.0 + 1.0, "{apps:?} vs {settings:?}");
+    }
+
+    #[test]
+    fn top_bar_settings_hint_is_always_present_and_follows_the_key() {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("Cam Link", None);
+        overlay.update_osd_info("Cam Link", 1920, 1080, true);
+        overlay.set_settings_key_hint("Shift+F11");
+        overlay.show_osd();
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.apps.is_none());
+        assert!(hits.settings.is_some());
+        assert!(joined(&texts).contains("Settings"));
+        assert!(joined(&texts).contains("Shift+F11"));
     }
 
     #[test]

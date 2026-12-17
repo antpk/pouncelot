@@ -767,6 +767,11 @@ pub struct InputConfig {
     /// Defaults to "F3"; config changes need an app restart.
     #[serde(default = "default_app_menu_key")]
     pub app_menu_key: String,
+    /// Key name that opens the in-app settings panel (epic 8). Parsed with
+    /// the same syntax as `cycling.next_key`. Defaults to "F12"; caught
+    /// locally only while KVM forwarding is off. Config changes need a restart.
+    #[serde(default = "default_settings_key")]
+    pub settings_key: String,
     /// Show a small fading dot at the pointer position while the system cursor
     /// is hidden, so the pointer stays visible over the video picture.
     /// Defaults to true; config changes need an app restart.
@@ -783,6 +788,8 @@ fn default_feed_menu_key() -> String { "F2".to_string() }
 
 fn default_app_menu_key() -> String { "F3".to_string() }
 
+fn default_settings_key() -> String { "F12".to_string() }
+
 fn default_cursor_dot() -> bool { true }
 
 impl Default for InputConfig {
@@ -794,6 +801,7 @@ impl Default for InputConfig {
             pulse_confirmation: PulseConfig::default(),
             feed_menu_key: default_feed_menu_key(),
             app_menu_key: default_app_menu_key(),
+            settings_key: default_settings_key(),
             cursor_dot: default_cursor_dot(),
             cursor_dot_in_kvm: default_cursor_dot(),
         }
@@ -1219,6 +1227,11 @@ mod tests {
             serde_yaml_ng::from_str("feed_menu_key: Shift+F6\napp_menu_key: F7\n").unwrap();
         assert_eq!(custom.feed_menu_key, "Shift+F6");
         assert_eq!(custom.app_menu_key, "F7");
+
+        assert_eq!(input.settings_key, "F12");
+        assert_eq!(omitted.settings_key, "F12");
+        let custom: InputConfig = serde_yaml_ng::from_str("settings_key: Shift+F11\n").unwrap();
+        assert_eq!(custom.settings_key, "Shift+F11");
     }
 
     // The cursor dot is on by default and can be turned off from YAML.
