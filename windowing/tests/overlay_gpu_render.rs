@@ -600,10 +600,10 @@ fn settings_section_snapshot(
         std::fs::create_dir_all(&dir).expect("create snapshot dir");
         write_png(&dir.join(name), &data, W2, H2);
     }
-    // Panel text must be drawn on a near-black body.
+    // Panel text must be drawn on a near-black body (content column).
     let mut bright = 0;
-    for y in 200..880 {
-        for x in 700..1520 {
+    for y in 160..880 {
+        for x in 550..1640 {
             let i = ((y * W2 + x) * 4) as usize;
             if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
                 bright += 1;
@@ -611,7 +611,8 @@ fn settings_section_snapshot(
         }
     }
     assert!(bright > 300, "{name}: section text is not drawn ({bright})");
-    let i = (((H2 / 2 + 300) * W2 + W2 / 2 + 300) * 4) as usize;
+    // An empty spot inside the panel, right of the footer buttons.
+    let i = (((H2 / 2 + 370) * W2 + W2 / 2 + 600) * 4) as usize;
     assert!(data[i] < 40 && data[i + 1] < 40, "{name}: panel body should be dark");
     Some(data)
 }

@@ -27,8 +27,8 @@ const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
 const PANEL_CORNER_RADIUS: f32 = 12.0;
 const ROW_HEIGHT: f32 = 48.0;
 const NAV_WIDTH: f32 = 260.0;
-const PANEL_WIDTH: f32 = 1040.0;
-const PANEL_HEIGHT: f32 = 640.0;
+const PANEL_WIDTH: f32 = 1400.0;
+const PANEL_HEIGHT: f32 = 760.0;
 const ERROR_COLOR: Color32 = Color32::from_rgb(240, 80, 80);
 
 /// The panel's sections, in navigation order.
@@ -521,10 +521,14 @@ impl SettingsPanel {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
                             self.render_nav(ui, s);
                         });
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                        // A clipped child, not a scope: content wider or
+                        // taller than its rect must not grow the frame.
+                        {
+                            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                            ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
                             ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
-                            self.render_content(ui, s);
-                        });
+                            self.render_content(&mut ui, s);
+                        }
                         let footer = ui
                             .scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
@@ -991,7 +995,7 @@ impl SettingsPanel {
         let mut actions: Vec<SourcesAction> = Vec::new();
         let total_w = ui.available_width();
         let gap = 16.0 * s;
-        let list_w = (total_w * 0.58).floor();
+        let list_w = (total_w * 0.4).floor();
         let detail_w = (total_w - list_w - gap).max(1.0);
         let avail_h = ui.available_height();
         let origin = ui.cursor().min;
@@ -1033,10 +1037,12 @@ impl SettingsPanel {
             ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
             self.render_sources_list(ui, s, &mut actions);
         });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(detail_rect), |ui| {
+        {
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(detail_rect));
+            ui.set_clip_rect(detail_rect.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
-            self.render_source_detail(ui, s);
-        });
+            self.render_source_detail(&mut ui, s);
+        }
 
         for action in actions {
             self.apply_sources_action(action);
