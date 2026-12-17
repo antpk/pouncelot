@@ -20,6 +20,8 @@ mod shortcut_inhibit;
 pub mod app_menu;
 pub mod feed_menu;
 pub mod settings_panel;
+pub mod sources_list;
+pub mod config_save;
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, TargetKvmState};

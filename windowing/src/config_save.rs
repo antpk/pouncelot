@@ -1,0 +1,231 @@
+//! Saving the settings panel's working copy (epic 8, story "Settings panel
+//! shell"): the worker thread that validates, checks for external edits and
+//! writes the config, plus the restart helpers.
+//!
+//! The winit thread never touches the disk: it hands a [`SaveJob`] to
+//! [`spawn_save`] and polls the returned receiver once per tick.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+
+use device_manager::{changed_since, fingerprint, save_config, save_state, ConfigFingerprint};
+use log::{info, warn};
+use project_x_config::AppConfig;
+
+use crate::sources_list;
+
+/// Everything the worker needs; owned so it can cross the thread boundary.
+#[derive(Debug)]
+pub struct SaveJob {
+    pub path: PathBuf,
+    pub config: AppConfig,
+    /// Fingerprint of the file as the panel last saw it.
+    pub snapshot: Option<ConfigFingerprint>,
+    /// Skip the external-edit check (the user chose "Overwrite").
+    pub overwrite: bool,
+    /// Enabled source names as they were when the config was loaded/saved.
+    pub old_enabled: Vec<String>,
+    /// Index of the active feed among the enabled sources.
+    pub active_feed: usize,
+}
+
+/// What the worker reports back.
+#[derive(Debug)]
+pub enum SaveOutcome {
+    /// Written and verified. Carries the file's new fingerprint.
+    Saved { fingerprint: ConfigFingerprint },
+    /// The file on disk changed since the panel saw it; nothing was written.
+    Conflict,
+    Failed(String),
+}
+
+/// Run `job` on a worker thread. The receiver yields exactly one outcome.
+pub fn spawn_save(job: SaveJob) -> Receiver<SaveOutcome> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("config-save".to_string())
+        .spawn({
+            let tx = tx.clone();
+            move || {
+                // The receiver may be gone (shutdown): ignore send errors.
+                let _ = tx.send(run_save(job));
+            }
+        });
+    if let Err(e) = spawned {
+        let _ = tx.send(SaveOutcome::Failed(format!("could not start save worker: {e}")));
+    }
+    rx
+}
+
+/// The blocking part: conflict check, save, state remap.
+pub fn run_save(job: SaveJob) -> SaveOutcome {
+    if !job.overwrite {
+        if let Some(snapshot) = &job.snapshot {
+            if changed_since(&job.path, snapshot) {
+                return SaveOutcome::Conflict;
+            }
+        }
+    }
+    if let Err(e) = save_config(&job.path, &job.config) {
+        return SaveOutcome::Failed(e.to_string());
+    }
+    let new_enabled = sources_list::enabled_names(&job.config.devices);
+    if let Some(index) = sources_list::state_remap(&job.old_enabled, &new_enabled, Some(job.active_feed)) {
+        let state_path = job.path.with_file_name("state.yaml");
+        match state_path.to_str() {
+            Some(p) => match save_state(p, index) {
+                Ok(()) => info!("state.yaml: active feed remapped {} -> {}", job.active_feed, index),
+                Err(e) => warn!("could not remap state.yaml after save: {e}"),
+            },
+            None => warn!("state path is not valid UTF-8; active feed not remapped"),
+        }
+    }
+    SaveOutcome::Saved { fingerprint: fingerprint(&job.path) }
+}
+
+/// Executable to re-launch: the AppImage when running from one (`$APPIMAGE`),
+/// else this binary.
+pub fn restart_exe(appimage: Option<OsString>, current_exe: PathBuf) -> PathBuf {
+    match appimage {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => current_exe,
+    }
+}
+
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the process to re-exec itself once it has shut down cleanly.
+pub fn request_restart() {
+    RESTART_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn restart_requested() -> bool {
+    RESTART_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// If a restart was requested, spawn the new process with the original
+/// arguments. Call after the clean shutdown, right before exiting. Returns
+/// whether a process was spawned.
+pub fn restart_if_requested() -> bool {
+    if !restart_requested() {
+        return false;
+    }
+    let current = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            log::error!("restart: cannot resolve the current executable: {e}");
+            return false;
+        }
+    };
+    let exe = restart_exe(std::env::var_os("APPIMAGE"), current);
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    info!("Restarting: {} {:?}", exe.display(), args);
+    match std::process::Command::new(&exe).args(&args).spawn() {
+        Ok(_) => true,
+        Err(e) => {
+            log::error!("restart: failed to spawn {}: {e}", exe.display());
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_x_config::ConfigDevice;
+    use std::path::Path;
+
+    fn config_two() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.devices = vec![
+            ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+        ];
+        cfg
+    }
+
+    fn job(dir: &Path, cfg: AppConfig, overwrite: bool, snapshot: Option<ConfigFingerprint>) -> SaveJob {
+        SaveJob {
+            path: dir.join("config.yaml"),
+            config: cfg,
+            snapshot,
+            overwrite,
+            old_enabled: vec!["A".to_string(), "B".to_string()],
+            active_feed: 1,
+        }
+    }
+
+    #[test]
+    fn restart_exe_prefers_appimage() {
+        let cur = PathBuf::from("/usr/bin/project-x");
+        assert_eq!(
+            restart_exe(Some(OsString::from("/home/u/px.AppImage")), cur.clone()),
+            PathBuf::from("/home/u/px.AppImage")
+        );
+        assert_eq!(restart_exe(None, cur.clone()), cur);
+        assert_eq!(restart_exe(Some(OsString::new()), cur.clone()), cur);
+    }
+
+    #[test]
+    fn save_writes_file_and_remaps_state() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut cfg = config_two();
+        cfg.devices.swap(0, 1); // B, A: the old active feed 1 (B) is now 0
+        match run_save(job(dir.path(), cfg, false, None)) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        assert!(dir.path().join("config.yaml").exists());
+        let state = dir.path().join("state.yaml");
+        assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
+    }
+
+    #[test]
+    fn save_without_source_change_leaves_state_alone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        match run_save(job(dir.path(), config_two(), false, None)) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        assert!(!dir.path().join("state.yaml").exists());
+    }
+
+    #[test]
+    fn external_edit_is_a_conflict_until_overwrite() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "devices: []\n").expect("write");
+        let snapshot = fingerprint(&path);
+        std::fs::write(&path, "devices: []\n# edited by hand\n").expect("edit");
+
+        let outcome = run_save(job(dir.path(), config_two(), false, Some(snapshot.clone())));
+        assert!(matches!(outcome, SaveOutcome::Conflict), "got {outcome:?}");
+        // Nothing was written.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "devices: []\n# edited by hand\n"
+        );
+        let outcome = run_save(job(dir.path(), config_two(), true, Some(snapshot)));
+        assert!(matches!(outcome, SaveOutcome::Saved { .. }), "got {outcome:?}");
+    }
+
+    #[test]
+    fn invalid_config_fails_without_writing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut cfg = config_two();
+        cfg.devices[0].name.clear();
+        let outcome = run_save(job(dir.path(), cfg, false, None));
+        assert!(matches!(outcome, SaveOutcome::Failed(_)), "got {outcome:?}");
+        assert!(!dir.path().join("config.yaml").exists());
+    }
+
+    #[test]
+    fn spawn_save_delivers_one_outcome() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let rx = spawn_save(job(dir.path(), config_two(), false, None));
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("outcome");
+        assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    }
+}

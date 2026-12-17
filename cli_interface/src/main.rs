@@ -1452,6 +1452,9 @@ fn main() {
             std::process::exit(1);
         });
 
+    // Fingerprint taken just before loading: the settings panel warns when the
+    // file changed since (a hand edit while the app runs).
+    let config_snapshot = device_manager::fingerprint(&config_path);
     let mut config = match device_manager::load_config(config_str) {
         Ok(cfg) => {
             info!("Configuration loaded successfully");
@@ -1482,6 +1485,8 @@ fn main() {
     // Disabled sources (enabled: false) are dropped from the runtime device
     // list: they keep their settings in the config file but stay absent from
     // the feed list (F2), number keys and cycling.
+    // The settings panel edits the FULL config, disabled sources included.
+    let full_config = config.clone();
     let total_devices = config.devices.len();
     config.devices.retain(|d| d.enabled);
     let skipped = total_devices - config.devices.len();
@@ -1709,7 +1714,8 @@ fn main() {
     let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
     wm.set_device_names(device_names.clone());
     // Seed for the in-app settings panel's working copy.
-    wm.set_app_config(config.clone());
+    wm.set_app_config(full_config);
+    wm.set_config_path(config_path.clone(), Some(config_snapshot));
     wm.set_device_matrices(device_matrices);
     let device_ranges: Vec<device_manager::YuvColorRange> = config
         .devices
@@ -2065,6 +2071,7 @@ fn main() {
     }
     if !capture_handle.is_finished() {
         warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
+        windowing::config_save::restart_if_requested();
         std::process::exit(if run_result.is_err() { 1 } else { 0 });
     }
     if let Err(e) = capture_handle.join() {
@@ -2087,6 +2094,10 @@ fn main() {
         // the run error still means a non-zero exit.
         std::process::exit(1);
     }
+
+    // "Restart now" from the settings panel: everything has stopped, so the
+    // new process can take the devices over.
+    windowing::config_save::restart_if_requested();
 
     info!("Shutdown complete (exit code 0)");
 }

@@ -256,6 +256,12 @@ pub struct WindowManager {
     full_config: project_x_config::AppConfig,
     /// The in-app settings panel (epic 8).
     settings_panel: SettingsPanel,
+    /// Config file the panel saves to, and its fingerprint as of the last
+    /// load/save (for the "changed on disk" warning).
+    config_path: Option<std::path::PathBuf>,
+    config_snapshot: Option<device_manager::ConfigFingerprint>,
+    /// Outcome channel of the running save worker, polled once per tick.
+    save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
     /// Parsed `input.settings_key` (`None` disables the hotkey).
     settings_key: Option<ParsedKey>,
     /// KVM forwarding was Active when the panel opened and must be restored
@@ -348,6 +354,9 @@ impl WindowManager {
             pending_egui_events: Vec::new(),
             full_config: project_x_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
+            config_path: None,
+            config_snapshot: None,
+            save_rx: None,
             settings_key,
             panel_resume_kvm: false,
         }
@@ -357,6 +366,17 @@ impl WindowManager {
     /// panel's working copy each time it opens.
     pub fn set_app_config(&mut self, config: project_x_config::AppConfig) {
         self.full_config = config;
+    }
+
+    /// Where the settings panel saves, and the fingerprint of that file taken
+    /// when the config was loaded (so a hand edit made since is detected).
+    pub fn set_config_path(
+        &mut self,
+        path: std::path::PathBuf,
+        snapshot: Option<device_manager::ConfigFingerprint>,
+    ) {
+        self.config_path = Some(path);
+        self.config_snapshot = snapshot;
     }
 
     /// Whether the settings panel is open.
@@ -386,6 +406,7 @@ impl WindowManager {
             self.reset_kvm_mouse_state();
         }
         self.settings_panel.open(&self.full_config, section);
+        self.refresh_panel_presence();
         self.cursor_visible = true;
         self.apply_cursor_visibility();
         info!("Settings panel opened on {:?} (resume KVM on close: {})", section, self.panel_resume_kvm);
@@ -396,12 +417,9 @@ impl WindowManager {
     fn apply_panel_action(&mut self, action: PanelAction) {
         match action {
             PanelAction::None => {}
-            PanelAction::SaveRequested => {
-                // TODO(epic 8, story 1 follow-up): call save_config on a
-                // worker thread (needs ticket 0) and report the outcome with
-                // SettingsPanel::on_save_result. Until then only log it.
-                info!("Settings panel: save requested (not wired yet)");
-            }
+            PanelAction::SaveRequested => self.begin_save(false),
+            PanelAction::SaveOverwriteRequested => self.begin_save(true),
+            PanelAction::RestartRequested => self.restart_now(),
             PanelAction::Closed => {
                 self.last_edge_time = Some(Instant::now());
                 if self.panel_resume_kvm {
@@ -410,6 +428,105 @@ impl WindowManager {
                 }
                 info!("Settings panel closed");
             }
+        }
+    }
+
+    /// Which sources the runtime reports as present, for the Sources dots.
+    fn refresh_panel_presence(&mut self) {
+        if !self.settings_panel.is_open() {
+            return;
+        }
+        let presence = self
+            .feed_table
+            .feeds()
+            .iter()
+            .zip(self.feed_table.status())
+            .map(|(feed, status)| (feed.name.clone(), *status == Availability::Up))
+            .collect();
+        self.settings_panel.set_presence(presence);
+    }
+
+    /// Validate, then save the panel's working copy on a worker thread.
+    fn begin_save(&mut self, overwrite: bool) {
+        if self.save_rx.is_some() {
+            return;
+        }
+        self.settings_panel.commit_name();
+        // Recomputes the panel's inline errors from the working copy.
+        self.settings_panel.mark_edited();
+        let errors = self.settings_panel.errors().len();
+        if errors > 0 {
+            let action = self.settings_panel.on_save_result(Err(format!(
+                "{errors} problem{} - fix before saving",
+                if errors == 1 { "" } else { "s" }
+            )));
+            self.apply_panel_action(action);
+            return;
+        }
+        let Some(path) = self.config_path.clone() else {
+            let action = self.settings_panel.on_save_result(Err("no config file path known".to_string()));
+            self.apply_panel_action(action);
+            return;
+        };
+        let job = crate::config_save::SaveJob {
+            path,
+            config: self.settings_panel.working().clone(),
+            snapshot: self.config_snapshot.clone(),
+            overwrite,
+            old_enabled: crate::sources_list::enabled_names(&self.full_config.devices),
+            active_feed: self.active_feed,
+        };
+        self.settings_panel.set_saving();
+        self.save_rx = Some(crate::config_save::spawn_save(job));
+        info!("Settings panel: saving config (overwrite={})", overwrite);
+    }
+
+    /// Pick up the save worker's result. try_recv only; called every tick.
+    fn poll_save_result(&mut self) {
+        let Some(rx) = &self.save_rx else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crate::config_save::SaveOutcome::Failed("save worker stopped unexpectedly".to_string())
+            }
+        };
+        self.save_rx = None;
+        let action = match outcome {
+            crate::config_save::SaveOutcome::Saved { fingerprint } => {
+                info!("Settings panel: config saved");
+                self.config_snapshot = Some(fingerprint);
+                self.full_config = self.settings_panel.working().clone();
+                self.settings_panel.on_save_result(Ok(()))
+            }
+            crate::config_save::SaveOutcome::Conflict => {
+                warn!("Settings panel: config changed on disk since it was loaded");
+                self.settings_panel.on_save_conflict();
+                PanelAction::None
+            }
+            crate::config_save::SaveOutcome::Failed(message) => {
+                warn!("Settings panel: save failed: {}", message);
+                self.settings_panel.on_save_result(Err(message))
+            }
+        };
+        self.apply_panel_action(action);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// "Restart now": shut down the way quit does; the process re-launches
+    /// itself once everything has stopped (see `config_save::restart_if_requested`).
+    fn restart_now(&mut self) {
+        info!("Settings panel: restart requested");
+        crate::config_save::request_restart();
+        match &self.event_loop_proxy {
+            Some(proxy) => {
+                let _ = proxy.send_event(WindowCommand::Shutdown);
+            }
+            None => warn!("Restart requested but no event loop proxy is available"),
         }
     }
 
@@ -561,6 +678,7 @@ impl WindowManager {
         if self.feed_table.drain() {
             // A status changed: the open feeds list may need new rows.
             self.list_sections_dirty = true;
+            self.refresh_panel_presence();
         }
     }
 
@@ -3515,6 +3633,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Capture-card presence and host reachability for the feeds list,
         // produced on other threads. try_recv only.
         self.wm.apply_feed_status_updates();
+        // Result of the settings panel's save worker, if one is running.
+        self.wm.poll_save_result();
 
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
         // mouse button reports) and leftover coalesced mouse motion. These are
@@ -6055,6 +6175,101 @@ mod tests {
         assert!(wm.pending_egui_events.is_empty(), "Ctrl+S is not typed into a field");
         assert_eq!(sink.take(), Vec::<Call>::new());
         assert!(wm.settings_panel.is_dirty(), "the save is only requested, not wired yet");
+    }
+
+    fn two_source_config() -> project_x_config::AppConfig {
+        let mut cfg = project_x_config::AppConfig::default();
+        cfg.devices = vec![
+            project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            project_x_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+        ];
+        cfg
+    }
+
+    /// Poll the save worker until it reports (bounded wait).
+    fn wait_for_save(wm: &mut WindowManager) {
+        for _ in 0..500 {
+            wm.poll_save_result();
+            if wm.save_rx.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("save worker did not report");
+    }
+
+    #[test]
+    fn save_runs_on_worker_writes_file_and_reports_saved() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().devices.swap(0, 1);
+        wm.settings_panel.mark_edited();
+        wm.active_feed = 1;
+
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        assert!(wm.settings_panel.is_saving());
+        wait_for_save(&mut wm);
+
+        assert!(!wm.settings_panel.is_saving() && !wm.settings_panel.is_dirty());
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        assert!(wm.settings_panel.restart_needed());
+        assert_eq!(wm.full_config.devices[0].name, "B", "reopening shows the saved order");
+        let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
+        assert_eq!(loaded.devices[0].name, "B");
+        // Active feed B moved from 1 to 0: state.yaml follows.
+        let state = dir.path().join("state.yaml");
+        assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
+    }
+
+    #[test]
+    fn save_with_validation_errors_never_starts_a_worker() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().devices[0].name.clear();
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        assert!(wm.save_rx.is_none());
+        assert!(matches!(wm.settings_panel.status(), Some(Err(_))));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn external_edit_prompts_then_overwrite_saves() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "devices: []\n").expect("write");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
+        wm.open_settings_panel(Section::Sources);
+        std::fs::write(&path, "devices: []\n# hand edit\n").expect("edit");
+        wm.settings_panel.working_mut().devices[0].enabled = false;
+        wm.settings_panel.mark_edited();
+
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert!(wm.settings_panel.is_conflict());
+        assert!(wm.settings_panel.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "devices: []\n# hand edit\n");
+
+        let action = wm.settings_panel.resolve_conflict(true);
+        assert_eq!(action, crate::settings_panel::PanelAction::SaveOverwriteRequested);
+        wm.apply_panel_action(action);
+        wait_for_save(&mut wm);
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
+        assert!(!loaded.devices[0].enabled);
     }
 
     #[test]
