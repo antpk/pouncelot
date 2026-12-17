@@ -130,14 +130,18 @@ impl FeedTable {
         }
     }
 
-    /// Apply all queued status events. Never blocks.
-    pub fn drain(&mut self) {
+    /// Apply all queued status events. Never blocks. Returns true when at
+    /// least one event was applied, so callers can invalidate caches.
+    pub fn drain(&mut self) -> bool {
         let Some(rx) = &self.status_rx else {
-            return;
+            return false;
         };
+        let mut changed = false;
         while let Ok(event) = rx.try_recv() {
             apply_status_event(&self.feeds, &mut self.status, event);
+            changed = true;
         }
+        changed
     }
 }
 

@@ -226,6 +226,14 @@ pub struct WindowManager {
     feed_table: FeedTable,
     /// Which drop-down list is open, if any (story 5.5).
     list_menu: ListMenu,
+    /// Cached rows of the open list. Rebuilt only when
+    /// `list_sections_dirty` is set by an input change, so steady-state
+    /// frames (every video frame is dirty) never re-allocate the rows.
+    list_sections_cache: Vec<ListSection>,
+    /// Set when something the open list's rows depend on changed: the app
+    /// list, the feed table (feeds, presence, reachability), the active
+    /// feed, the live network status, or the list opening.
+    list_sections_dirty: bool,
     /// Parsed list hotkeys from the input config (defaults F2 and F3).
     menu_keys: MenuKeys,
     /// Configured hotkey names, shown as hints in the top bar.
@@ -305,6 +313,8 @@ impl WindowManager {
             app_switch_tx: None,
             feed_table: FeedTable::default(),
             list_menu: ListMenu::default(),
+            list_sections_cache: Vec::new(),
+            list_sections_dirty: false,
             menu_keys,
             feed_menu_key_hint,
             app_menu_key_hint,
@@ -339,6 +349,7 @@ impl WindowManager {
     /// Apply a SetAppList update from the capture thread (story 5.2).
     pub fn set_app_list(&mut self, active: bool, apps: Vec<AppMenuItem>, current: Option<String>) {
         self.app_menu.set_list(active, apps, current);
+        self.list_sections_dirty = true;
         if !active && self.list_menu.open_kind() == Some(ListKind::Apps) {
             self.close_list();
         }
@@ -355,6 +366,7 @@ impl WindowManager {
         status_rx: crossbeam::channel::Receiver<FeedStatusEvent>,
     ) {
         self.feed_table = FeedTable::new(feeds, status_tx, status_rx);
+        self.list_sections_dirty = true;
     }
 
     /// Whether the feeds or the apps list is currently open.
@@ -384,6 +396,28 @@ impl WindowManager {
         }
     }
 
+    /// Apply queued feed presence/reachability events and invalidate the
+    /// list rows cache when any of them changed. Called every tick.
+    fn apply_feed_status_updates(&mut self) {
+        if self.feed_table.drain() {
+            // A status changed: the open feeds list may need new rows.
+            self.list_sections_dirty = true;
+        }
+    }
+
+    /// Rebuild [`Self::list_sections_cache`] only when something the rows
+    /// depend on changed. A no-op when the flag is clear: no allocation on
+    /// steady-state frames.
+    fn refresh_list_sections(&mut self) {
+        if !self.list_sections_dirty {
+            return;
+        }
+        if let Some(kind) = self.list_menu.open_kind() {
+            self.list_sections_cache = self.list_sections(kind);
+        }
+        self.list_sections_dirty = false;
+    }
+
     fn close_list(&mut self) {
         self.list_menu.close();
         // Let the cursor auto-hide again after the usual timeout.
@@ -402,15 +436,16 @@ impl WindowManager {
                     // Non-blocking: wakes the probe workers.
                     self.feed_table.request_probes();
                 }
-                let sections = self.list_sections(kind);
-                self.list_menu.open(kind, &sections);
+                self.list_sections_cache = self.list_sections(kind);
+                self.list_sections_dirty = false;
+                self.list_menu.open(kind, &self.list_sections_cache);
                 self.cursor_visible = true;
                 self.apply_cursor_visibility();
             }
             ListAction::Move(delta) => {
-                if let Some(kind) = self.list_menu.open_kind() {
-                    let sections = self.list_sections(kind);
-                    self.list_menu.move_selection(delta, &sections);
+                if self.list_menu.open_kind().is_some() {
+                    self.refresh_list_sections();
+                    self.list_menu.move_selection(delta, &self.list_sections_cache);
                 }
             }
             ListAction::Pick => {
@@ -427,11 +462,12 @@ impl WindowManager {
         let Some(kind) = self.list_menu.open_kind() else {
             return;
         };
-        let sections = self.list_sections(kind);
-        if sections.is_empty() {
+        // Act on the rows that are actually on screen.
+        self.refresh_list_sections();
+        if self.list_sections_cache.is_empty() {
             return;
         }
-        let pick = feed_menu::resolve_pick(kind, &sections, index);
+        let pick = feed_menu::resolve_pick(kind, &self.list_sections_cache, index);
         self.close_list();
         match pick {
             Some(Pick::Feed(number)) => {
@@ -1575,6 +1611,8 @@ impl WindowManager {
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
         if let Some(ref mut overlay) = self.overlay {
             overlay.set_network_status(status);
+            // The live status overrides the active feed's dot in the feeds list.
+            self.list_sections_dirty = true;
         }
     }
 
@@ -1683,6 +1721,8 @@ impl WindowManager {
             self.kvm_target_unavailable = false;
 
             self.active_feed = device_index;
+            // The active row's dot and "active" mark in the feeds list moved.
+            self.list_sections_dirty = true;
             // Update device name and YUV matrix for OSD if we have names configured
             if device_index < self.device_names.len() {
                 let new_name = &self.device_names[device_index];
@@ -2057,14 +2097,13 @@ impl WindowAppHandler {
 
         // Everything that needs all of `self.wm` happens before the renderer
         // is borrowed below; clicks found while drawing are applied after it.
-        let mut list_sections: Vec<ListSection> = Vec::new();
         if self.frame_dirty {
             self.wm.sync_top_bar();
-            // Rows of the open list. Built only while a list is open.
-            if let Some(kind) = self.wm.list_menu.open_kind() {
-                list_sections = self.wm.list_sections(kind);
-            }
         }
+        // Rows of the open list: cached in the window manager and rebuilt
+        // only when one of their inputs changed, so a dirty video frame
+        // never re-allocates the rows.
+        self.wm.refresh_list_sections();
         let mut clicked_row: Option<usize> = None;
         let mut click_pos: Option<egui::Pos2> = None;
 
@@ -2231,7 +2270,7 @@ impl WindowAppHandler {
                         overlay.render_active_edges(ctx, viewport, active_edges);
                     }
                     // Story 5.5: the feeds or apps drop-down under the bar.
-                    clicked_row = self.wm.list_menu.render(ctx, &list_sections);
+                    clicked_row = self.wm.list_menu.render(ctx, &self.wm.list_sections_cache);
                     click_pos = ctx.input(|i| {
                         if i.pointer.primary_clicked() {
                             i.pointer.interact_pos()
@@ -3179,7 +3218,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
         // Capture-card presence and host reachability for the feeds list,
         // produced on other threads. try_recv only.
-        self.wm.feed_table.drain();
+        self.wm.apply_feed_status_updates();
 
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
         // mouse button reports) and leftover coalesced mouse motion. These are
@@ -5408,6 +5447,66 @@ mod tests {
         assert!(wm.list_open());
 
         assert!(!wm.apply_list_action(ListAction::NotHandled));
+    }
+
+    // The open list's rows are cached: a frame with no input change must not
+    // rebuild them, and every input the rows depend on must invalidate.
+    #[test]
+    fn list_sections_cache_rebuilds_only_when_an_input_changes() {
+        use crate::app_menu::AppMenuItem;
+        use crate::feed_menu::{FeedInfo, FeedKind, FeedStatusEvent, ListAction, ListKind};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        let apps = ["Desktop", "Steam"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| AppMenuItem { app_id: i as u32, title: t.to_string() })
+            .collect::<Vec<_>>();
+        wm.set_app_list(true, apps, Some("Desktop".to_string()));
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Apps)));
+        // Opening built the cache; the flag is clear again.
+        assert!(!wm.list_sections_dirty);
+        assert_eq!(wm.list_sections_cache.len(), 1);
+        assert_eq!(wm.list_sections_cache[0].rows.len(), 2);
+
+        // A frame with no input change: the cache must not be rebuilt —
+        // same allocation, no fresh Vec.
+        let ptr_before = wm.list_sections_cache.as_ptr();
+        wm.refresh_list_sections();
+        assert_eq!(wm.list_sections_cache.as_ptr(), ptr_before, "a clean cache must not be rebuilt");
+
+        // An app list update invalidates; the next refresh picks up the rows.
+        wm.set_app_list(
+            true,
+            vec![
+                AppMenuItem { app_id: 1, title: "Desktop".to_string() },
+                AppMenuItem { app_id: 2, title: "Steam".to_string() },
+                AppMenuItem { app_id: 3, title: "Browser".to_string() },
+            ],
+            None,
+        );
+        assert!(wm.list_sections_dirty);
+        wm.refresh_list_sections();
+        assert!(!wm.list_sections_dirty);
+        assert_eq!(wm.list_sections_cache[0].rows.len(), 3, "cache must reflect the new app list");
+
+        // Feed table changes: handing over new feeds invalidates; a presence
+        // event drained from the probe channel invalidates; an empty drain
+        // does not.
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(
+            vec![FeedInfo { name: "A".to_string(), kind: FeedKind::Capture }],
+            tx.clone(),
+            rx,
+        );
+        assert!(wm.list_sections_dirty);
+        wm.refresh_list_sections();
+        wm.apply_feed_status_updates();
+        assert!(!wm.list_sections_dirty, "an empty drain must not invalidate the cache");
+        tx.send(FeedStatusEvent::Presence { name: "A".to_string(), present: true })
+            .expect("status channel open");
+        wm.apply_feed_status_updates();
+        assert!(wm.list_sections_dirty, "a queued presence event must invalidate the cache");
     }
 
     #[test]
