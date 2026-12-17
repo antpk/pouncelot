@@ -18,6 +18,9 @@ pub const FADE: Duration = Duration::from_millis(300);
 /// Dot radius in physical pixels at 1× scale; divided by the window scale
 /// factor when painting so the dot keeps the same on-screen size on HiDPI.
 const RADIUS_PX: f32 = 3.0;
+/// Radius multiplier while KVM forwarding is active: the target draws its own
+/// cursor there, so the dot only marks where the pointer is.
+const KVM_RADIUS_FACTOR: f32 = 0.5;
 /// Outline width in physical pixels at 1× scale (same scale conversion).
 const STROKE_PX: f32 = 1.0;
 /// Outline base opacity (dark ring), scaled by the fade alpha when painting.
@@ -45,6 +48,15 @@ pub fn should_show(
     // Only while the system cursor is hidden, in both modes: where the real
     // cursor shows (edge zones, top bar, open lists) a dot would double it.
     !system_cursor_visible
+}
+
+/// Dot radius in physical pixels at 1× scale: half size while KVM is active.
+pub fn radius_px(in_kvm: bool) -> f32 {
+    if in_kvm {
+        RADIUS_PX * KVM_RADIUS_FACTOR
+    } else {
+        RADIUS_PX
+    }
 }
 
 /// Animation state of the pointer dot.
@@ -113,8 +125,8 @@ impl CursorDot {
         self.alpha_at(now, in_kvm) > 0.0
     }
 
-    /// Paint the dot: filled white circle of radius 6 px (at 1× scale) with a
-    /// 2 px dark outline, both multiplied by the fade alpha. `pos_points` is
+    /// Paint the dot: filled white circle of [`radius_px`] (at 1× scale) with a
+    /// 1 px dark outline, both multiplied by the fade alpha. `pos_points` is
     /// the pointer position in egui points; `scale` is the window scale factor
     /// (physical pixels per point) used to keep the on-screen size constant.
     /// Allocation-free: one `Painter::circle` shape.
@@ -136,7 +148,7 @@ impl CursorDot {
         let outline = egui::Color32::from_black_alpha((OUTLINE_ALPHA * alpha).round() as u8);
         painter.circle(
             pos_points,
-            RADIUS_PX / scale,
+            radius_px(in_kvm) / scale,
             fill,
             egui::Stroke::new(STROKE_PX / scale, outline),
         );
@@ -164,6 +176,12 @@ mod tests {
         // The KVM switch is irrelevant while KVM is off.
         assert!(should_show(true, false, false, false));
         assert!(!should_show(true, false, false, true));
+    }
+
+    #[test]
+    fn kvm_dot_is_half_size() {
+        assert_eq!(radius_px(false), RADIUS_PX);
+        assert_eq!(radius_px(true), RADIUS_PX / 2.0);
     }
 
     #[test]
