@@ -142,7 +142,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     // is unusable): exactly one of a non-empty `by_id` (V4L2 capture card) or
     // a `gamestream` block (network feed) must be present.
     for device in &config.devices {
-        let has_by_id = !device.by_id.is_empty();
+        let has_by_id = !device.by_id.trim().is_empty();
         let has_gamestream = device.gamestream.is_some();
 
         if has_by_id && has_gamestream {

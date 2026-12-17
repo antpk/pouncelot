@@ -944,6 +944,11 @@ impl GameStreamConfig {
         if self.bitrate_kbps == 0 {
             errors.push(format!("bitrate_kbps must be greater than 0, got {}", self.bitrate_kbps));
         }
+        // The HTTPS port is derived as `port - 5`, so the base port must leave
+        // room for it.
+        if self.port <= 5 {
+            errors.push(format!("port must be greater than 5, got {}", self.port));
+        }
 
         if errors.is_empty() {
             Ok(())
@@ -1264,6 +1269,14 @@ bogus: 1
         gs.host = "host".to_string();
         gs.bitrate_kbps = 0;
         assert!(gs.validate().unwrap_err().iter().any(|e| e.contains("bitrate_kbps")));
+
+        // port must leave room for the derived HTTPS port (port - 5).
+        let mut gs = GameStreamConfig::default();
+        gs.host = "host".to_string();
+        gs.port = 5;
+        assert!(gs.validate().unwrap_err().iter().any(|e| e.contains("port")));
+        gs.port = 6;
+        assert!(gs.validate().is_ok());
     }
 
     #[test]

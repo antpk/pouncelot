@@ -286,7 +286,17 @@ impl KvmManager {
         let mut targets = Vec::with_capacity(devices.len());
 
         for (idx, device) in devices.iter().enumerate() {
-            let target = if let Some(ref kvm) = device.kvm {
+            let target = if device.gamestream.is_some() {
+                // Network feeds forward input over GameStream, never CH9329:
+                // `kvm.serial_port` is ignored for them (see sample_config.yaml).
+                if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
+                    warn!(
+                        "Target '{}' is a gamestream feed — ignoring kvm.serial_port",
+                        device.name
+                    );
+                }
+                TargetKvmState::disabled(&device.name)
+            } else if let Some(ref kvm) = device.kvm {
                 if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
                     let target = TargetKvmState::new_from_config_with(device, idx, factory);
                     info!(
@@ -675,6 +685,35 @@ mod tests {
                 queued.ok()
             );
         }
+    }
+
+    /// A gamestream feed never gets a CH9329 worker, even if its kvm block
+    /// carries a serial_port copied from a capture-card entry.
+    #[test]
+    fn test_gamestream_device_never_spawns_serial_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let spawned = AtomicUsize::new(0);
+        let factory = |_serial_path: &str, _baud_rate: u32, _idx: usize| {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            let (tx, _rx) = crossbeam::channel::bounded::<CH9329Message>(32);
+            let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
+            (tx, err_rx, true)
+        };
+
+        let mut device = make_test_device("office-pc", true);
+        device.by_id = String::new();
+        device.gamestream = Some(project_x_config::GameStreamConfig {
+            host: "192.0.2.10".to_string(),
+            ..Default::default()
+        });
+        device.kvm.as_mut().unwrap().serial_port =
+            Some("/dev/ttyUSB-no-such-device".to_string());
+
+        let manager = KvmManager::new_with_factory(&[device], &factory);
+
+        assert_eq!(manager.target_count(), 1);
+        assert_eq!(spawned.load(Ordering::SeqCst), 0);
     }
 
     use crate::input_sink::fake::{Call, RecordingSink};

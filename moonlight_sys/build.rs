@@ -22,7 +22,9 @@ fn main() {
 
     // R8-5: an uninitialized (empty) submodule must fail with an actionable
     // message instead of a cryptic cmake error.
-    if !cmake_lists.is_file() || !header.is_file() {
+    let nested_ok = common_c_dir.join("enet").join("CMakeLists.txt").is_file()
+        && common_c_dir.join("nanors").join("rs.h").is_file();
+    if !cmake_lists.is_file() || !header.is_file() || !nested_ok {
         panic!(
             "moonlight_sys: the moonlight-common-c submodule at {} is missing or \
              not initialized.\nRun `git submodule update --init --recursive` \
@@ -77,14 +79,8 @@ fn main() {
 /// Probe a system library with pkg-config and emit its link directives.
 fn probe_and_link(name: &str) {
     match pkg_config::Config::new().probe(name) {
-        Ok(library) => {
-            for path in &library.link_paths {
-                println!("cargo:rustc-link-search=native={}", path.display());
-            }
-            for lib in &library.libs {
-                println!("cargo:rustc-link-lib=dylib={}", lib);
-            }
-        }
+        // pkg-config emits the cargo:rustc-link-* directives itself.
+        Ok(_) => {}
         Err(err) => panic!(
             "moonlight_sys: could not locate system library `{name}` via pkg-config: {err}.\n\
              Install its development package (openssl and libexpat) and build again."
