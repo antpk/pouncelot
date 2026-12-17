@@ -65,3 +65,23 @@ after = [1, 2]
 hitl = true
 risk = "low"
 notes = ["Assumption: bundling wins over documenting system libs for the AppImage, since the target machine may lack libopus/expat.", "Assumption: the checklist is a committed markdown file the user executes, not an automated test."]
+[[entry]]
+id = 4
+type = "story"
+title = "Grab System Shortcuts While KVM Is Active"
+description = """
+Found in the first live test (2026-12-17, my-desktop → my-server): with KVM forwarding on, pressing Meta (Super) acted on BOTH the remote host and the local desktop (KDE Plasma on my-desktop opened its own launcher). While KVM forwarding is active and the Project X window is focused, system shortcuts must go only to the target, not to the local compositor.
+
+Investigate and implement the right mechanism for the user's sessions (my-desktop runs KDE Plasma; check Wayland vs XWayland for the Project X window). Candidates: the Wayland `zwp_keyboard_shortcuts_inhibit_manager_v1` protocol (KWin supports it; winit does not expose it, so it may need a small wayland-client side binding on the window's surface), or an X11 keyboard grab when running under XWayland. Activate the inhibit/grab when KVM turns on, release it when KVM turns off, when focus is lost, and on exit, so the local desktop never stays locked. Applies to CH9329 and GameStream targets alike; check whether the capture-card KVM path had the same leak.
+
+Acceptance criteria:
+- With KVM on, Meta, Alt+Tab and similar compositor shortcuts reach the target only; with KVM off they work locally again.
+- Turning KVM off, losing focus, or quitting always releases the grab.
+- No change to the winit hot path beyond toggling the grab on KVM state changes.
+"""
+verify = "On my-desktop (KDE Plasma): with KVM on, Meta opens the launcher on the target only; with KVM off it opens the local launcher; quitting with KVM on leaves local shortcuts working"
+covers = ["R4"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Reported by the user after the first live GameStream test.", "Right-Ctrl-only toggle was done directly in commit 3800a42 (user request, same test)."]
