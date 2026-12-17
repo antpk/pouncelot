@@ -125,6 +125,12 @@ pub struct SettingsPanel {
     sources: SourcesUi,
     /// Off-thread device-picker cache for the source card editor.
     picker: crate::source_editor::PickerCache,
+    /// Explicit "Custom" resolution/FPS state of the card editor, reset
+    /// when the selected source changes.
+    editor_ui: crate::source_editor::EditorUi,
+    /// Cached shared-serial-port KVM warnings, `(device index, message)`.
+    /// Recomputed on every edit, never per frame.
+    kvm_warnings: Vec<(usize, String)>,
 }
 
 /// UI state of the Sources section (the model lives in `sources_list`).
@@ -258,6 +264,7 @@ impl SettingsPanel {
         self.close_after_save = false;
         self.status = None;
         self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
         self.saving = false;
         self.conflict = false;
         self.sources.selected = 0;
@@ -308,6 +315,7 @@ impl SettingsPanel {
     pub fn mark_edited(&mut self) {
         self.dirty = fingerprint(&self.working) != self.original_fingerprint;
         self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
         self.status = None;
     }
 
@@ -384,6 +392,7 @@ impl SettingsPanel {
         self.dirty = false;
         self.status = None;
         self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
         self.sources.removed = None;
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
@@ -1226,17 +1235,25 @@ impl SettingsPanel {
             ui.label(egui::RichText::new(error.message.as_str()).size(17.0 * s).color(ERROR_COLOR));
         }
         ui.add_space(12.0 * s);
-        // Card editor + KVM block. The warning is computed before the
-        // mutable borrow of the device so both can coexist.
-        let warning = crate::source_editor::shared_port_warnings(&self.working.devices)
-            .into_iter()
+        // Card editor + KVM block in one scroll area sized to the space
+        // left above the footer, so nothing overflows into it. The shared
+        // port warning comes from the edit-time cache, not per frame.
+        self.editor_ui.sync_for(index);
+        let warning = self
+            .kvm_warnings
+            .iter()
             .find(|(i, _)| *i == index)
-            .map(|(_, message)| message);
+            .map(|(_, message)| message.clone());
         let is_remote = self.working.devices[index].gamestream.is_some();
+        let avail_height = ui.available_height();
         let mut changed = false;
-        let dev = &mut self.working.devices[index];
+        let Self {
+            working, editor_ui, picker, ..
+        } = self;
+        let dev = &mut working.devices[index];
         egui::ScrollArea::vertical()
-            .max_height(420.0 * s)
+            .auto_shrink([false, false])
+            .max_height(avail_height)
             .show(ui, |ui| {
                 if is_remote {
                     ui.label(
@@ -1246,17 +1263,17 @@ impl SettingsPanel {
                     );
                 } else {
                     changed |= crate::source_editor::render_capture_editor(
-                        ui, s, dev, &self.picker,
+                        ui, s, dev, picker, editor_ui,
                     );
                 }
+                changed |= crate::source_editor::render_kvm_block(
+                    ui,
+                    s,
+                    dev,
+                    picker,
+                    warning.as_deref(),
+                );
             });
-        changed |= crate::source_editor::render_kvm_block(
-            ui,
-            s,
-            dev,
-            &self.picker,
-            warning.as_deref(),
-        );
         if changed {
             self.mark_edited();
         }
@@ -1304,7 +1321,6 @@ impl SettingsPanel {
                         .color(OVERLAY_TEXT_DIM),
                 );
             }
-            let cards = self.picker.cards.clone();
             let selected_card = self
                 .sources
                 .adding
@@ -1317,7 +1333,8 @@ impl SettingsPanel {
                 .max_height(300.0 * s)
                 .show(ui, |ui| {
                     let row_w = ui.available_width();
-                    for card in &cards {
+                    // Iterate the cache by reference — no per-frame clone.
+                    for card in &self.picker.cards {
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                         let selectable = card.connected && card.configured_as.is_none();
@@ -1367,8 +1384,8 @@ impl SettingsPanel {
                         }
                     }
                 });
-            if card_click.is_some() {
-                action = Some(AddChooserAction::SelectCard(card_click.expect("checked")));
+            if let Some(by_id) = card_click {
+                action = Some(AddChooserAction::SelectCard(by_id));
             }
             if ui
                 .button(egui::RichText::new("Refresh").size(18.0 * s))
