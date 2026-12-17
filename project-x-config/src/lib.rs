@@ -743,7 +743,14 @@ pub struct InputConfig {
     pub edge_detection: EdgeDetectionConfig,
     #[serde(default)]
     pub pulse_confirmation: PulseConfig,
+    /// Key name that toggles the overlay app menu (story 5.2). Parsed with
+    /// the same syntax as `cycling.next_key` (e.g. "F9", "Shift+Tab").
+    /// Defaults to "F9"; config changes need an app restart.
+    #[serde(default = "default_app_menu_key")]
+    pub app_menu_key: String,
 }
+
+fn default_app_menu_key() -> String { "F9".to_string() }
 
 impl Default for InputConfig {
     fn default() -> Self {
@@ -752,6 +759,7 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+            app_menu_key: default_app_menu_key(),
         }
     }
 }

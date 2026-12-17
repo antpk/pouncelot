@@ -231,12 +231,28 @@ pub struct NetworkFeed {
     pub session: Session,
     /// Device name (for logs).
     pub name: String,
+    /// The host's app list as fetched during start (story 5.2). Published
+    /// to the window via `WindowCommand::SetAppList` for the app menu.
+    pub apps: Vec<App>,
+    /// The app this session streams (story 5.2) — the user's menu pick when
+    /// one was applied, otherwise the configured default. Sticky per feed
+    /// until the user picks another (in memory only; never written to config).
+    pub app: App,
+    /// Client identity for follow-up requests (story 5.2 — `/cancel`).
+    identity: ClientIdentity,
+    /// Host address and port for follow-up requests (story 5.2 — `/cancel`).
+    host: String,
+    port: u16,
 }
 
 impl NetworkFeed {
     /// Run the full network-feed handshake on the CALLER (capture) thread:
     /// identity → pinned cert (offline, first) → serverinfo → applist →
     /// resume-or-launch → `Session::start` → event pump thread.
+    ///
+    /// `app_override` (story 5.2) selects the app by title instead of the
+    /// configured default; when the override is not on the host, the
+    /// configured default is used instead (with a warning).
     ///
     /// Blocks (RSA keygen on first use, HTTP, enet FFI) — never call from
     /// the winit event-loop thread. On failure returns an actionable
@@ -247,6 +263,7 @@ impl NetworkFeed {
         device_name: &str,
         identity_dir: &Path,
         status_tx: Sender<SessionEvent>,
+        app_override: Option<&str>,
     ) -> Result<Self, NetworkFeedError> {
         let identity = ClientIdentity::load_or_create(identity_dir)
             .map_err(|e| NetworkFeedError::Identity(e.to_string()))?;
@@ -275,12 +292,27 @@ impl NetworkFeed {
             .app_list()
             .map_err(|e| NetworkFeedError::Http(format!("applist: {e}")))?;
 
-        // R3-c: resolve the configured app title (case-insensitive); the
-        // error lists what the host actually offers.
-        let app = select_app(&apps, &gs.app).ok_or_else(|| NetworkFeedError::AppNotFound {
-            app: gs.app.clone(),
+        // R3-c: resolve the app title (case-insensitive); the error lists
+        // what the host actually offers. Story 5.2: a menu pick
+        // (app_override) wins over the configured default; an override the
+        // host does not offer falls back to the default with a warning.
+        let requested: &str = match app_override {
+            Some(ovr) if select_app(&apps, ovr).is_some() => ovr,
+            Some(ovr) => {
+                warn!(
+                    "Feed '{}': selected app '{ovr}' is not on the host; falling back to '{}'",
+                    device_name, gs.app
+                );
+                &gs.app
+            }
+            None => &gs.app,
+        };
+        // Owned copy: the initializer below moves `apps` into the struct.
+        let app = select_app(&apps, requested).ok_or_else(|| NetworkFeedError::AppNotFound {
+            app: requested.to_string(),
             available: apps.iter().map(|a| a.title.clone()).collect(),
-        })?;
+        })?
+        .clone();
 
         // Resume only when the host is already running the configured app;
         // otherwise launch. Never cancel (R3-d).
@@ -363,13 +395,32 @@ impl NetworkFeed {
         }
 
         info!(
-            "Feed '{}': GameStream session active ({}x{} @ {} fps)",
-            device_name, gs.resolution.width, gs.resolution.height, gs.fps
+            "Feed '{}': GameStream session active ({}x{} @ {} fps) — app '{}'",
+            device_name, gs.resolution.width, gs.resolution.height, gs.fps, app.title
         );
         Ok(Self {
             session,
             name: device_name.to_string(),
+            apps,
+            app,
+            identity,
+            host: gs.host.clone(),
+            port: gs.port,
         })
+    }
+
+    /// Cancel the running app on the host (story 5.2, app switch). The
+    /// caller stops the session right after (LiStopConnection stops the
+    /// session, never replaces `/cancel` during a switch). Best effort:
+    /// callers log a failure and proceed with the launch anyway.
+    ///
+    /// Blocks (HTTP) — capture thread only, never the winit event loop.
+    pub fn cancel_current(&self) -> Result<(), NetworkFeedError> {
+        let mut client = HostClient::new(&self.identity, &self.host, self.port)
+            .map_err(|e| NetworkFeedError::Http(e.to_string()))?;
+        client
+            .cancel(self.app.id)
+            .map_err(|e| NetworkFeedError::Http(format!("cancel: {e}")))
     }
 }
 
@@ -510,7 +561,7 @@ mod tests {
 
         // Match instead of expect_err: NetworkFeed holds a Session that has
         // no Debug impl (and shouldn't need one).
-        let err = match NetworkFeed::start(&gs, "Test Feed", dir.path(), status_tx) {
+        let err = match NetworkFeed::start(&gs, "Test Feed", dir.path(), status_tx, None) {
             Ok(_) => panic!("unpaired host must fail"),
             Err(e) => e,
         };
