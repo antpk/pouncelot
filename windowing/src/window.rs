@@ -20,6 +20,7 @@ use winit::{
 use crate::app_menu::{AppMenuItem, AppMenuState};
 use crate::feed_menu::{self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListKind, ListMenu, ListSection, MenuKeys, Pick};
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
+use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager};
 use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
@@ -124,6 +125,10 @@ pub struct WindowManager {
     cursor_hide_timeout_ms: u64,
     /// Last known mouse position (for egui event forwarding).
     last_mouse_pos: Option<(f32, f32)>,
+    /// Fading dot painted at the pointer position while the system cursor is
+    /// hidden (config `input.cursor_dot`), so the pointer stays visible over
+    /// the video picture.
+    cursor_dot: CursorDot,
     /// Current device/capture card name (shown in OSD info bar).
     device_name: String,
     /// All configured device names indexed by feed number.
@@ -257,6 +262,8 @@ impl WindowManager {
         let menu_keys = MenuKeys::from_names(&input_config.feed_menu_key, &input_config.app_menu_key);
         let feed_menu_key_hint = input_config.feed_menu_key.clone();
         let app_menu_key_hint = input_config.app_menu_key.clone();
+        let cursor_dot_enabled = input_config.cursor_dot;
+        let cursor_dot_in_kvm = input_config.cursor_dot_in_kvm;
         Self {
             config,
             window: None,
@@ -283,6 +290,7 @@ impl WindowManager {
             last_edge_time: None,
             cursor_hide_timeout_ms: 500,
             last_mouse_pos: None,
+            cursor_dot: CursorDot::new(cursor_dot_enabled, cursor_dot_in_kvm),
             device_name: String::new(),
             device_names: Vec::new(),
             telemetry_recorder: None,
@@ -1939,6 +1947,10 @@ struct WindowAppHandler {
     /// live during the previous frame. Used to force one extra redraw on the
     /// live→not-live transition so the overlay gets cleared.
     overlay_was_live: bool,
+    /// Whether the cursor dot was drawn in the previous frame. One extra
+    /// redraw is forced on the visible→invisible transition so the dot gets
+    /// cleared even when no video frames arrive.
+    cursor_dot_was_live: bool,
     /// Track whether we have a new frame to render - skip render pass if nothing changed.
     frame_dirty: bool,
     /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
@@ -1979,6 +1991,7 @@ impl WindowAppHandler {
             egui_renderer_format: None,
             egui_start: Instant::now(),
             overlay_was_live: false,
+            cursor_dot_was_live: false,
             frame_dirty: false,
             last_q_press: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now), // Ensure first 'q' is never a double-tap
             new_frame_pending: false,
@@ -2106,6 +2119,17 @@ impl WindowAppHandler {
         self.wm.refresh_list_sections();
         let mut clicked_row: Option<usize> = None;
         let mut click_pos: Option<egui::Pos2> = None;
+
+        // Cursor dot state at draw time (the system cursor is hidden
+        // 500 ms after leaving an edge zone, so the dot stands in for
+        // it; the KVM gate decides whether it shows while KVM is on).
+        // Capture before the renderer is borrowed below.
+        let kvm_active_at_draw = self.wm.kvm_active_state();
+        let dot_in_kvm = kvm_active_at_draw && self.wm.cursor_dot.enabled_in_kvm;
+        let dot_shown = !kvm_active_at_draw && !self.wm.cursor_visible || dot_in_kvm;
+        let dot_alpha_at_draw =
+            if dot_shown { self.wm.cursor_dot.alpha_at(Instant::now(), kvm_active_at_draw) } else { 0.0 };
+        let dot_live_at_draw = dot_alpha_at_draw > 0.0;
 
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
@@ -2260,6 +2284,7 @@ impl WindowAppHandler {
                     .overlay
                     .as_ref()
                     .map_or(self.last_overlay_generation, |o| o.state_generation());
+
                 let mut bar_hits = BarHits::default();
                 let full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
@@ -2278,6 +2303,28 @@ impl WindowAppHandler {
                             None
                         }
                     });
+                    // Fading dot at the pointer while the system cursor is
+                    // hidden. Top layer so it draws above the overlay and any
+                    // open list. Only when the dot should show — the real
+                    // cursor is visible whenever a list is open or the pointer
+                    // is over the top bar, and a dot there would double it.
+                    // last_mouse_pos is physical pixels; convert to points like
+                    // the PointerMoved forwarding above.
+                    if dot_shown {
+                        if let Some((mx, my)) = self.wm.last_mouse_pos {
+                            let painter = ctx.layer_painter(egui::LayerId::new(
+                                egui::Order::Tooltip,
+                                egui::Id::new("cursor-dot"),
+                            ));
+                            self.wm.cursor_dot.paint(
+                                &painter,
+                                egui::pos2(mx / ppp, my / ppp),
+                                ppp,
+                                Instant::now(),
+                                kvm_active_at_draw,
+                            );
+                        }
+                    }
                 });
                 self.wm.bar_hits = bar_hits;
 
@@ -2436,6 +2483,9 @@ impl WindowAppHandler {
                 // scheduler only requests when was_live is true.
                 self.overlay_was_live = overlay_live_at_draw;
                 self.last_overlay_generation = overlay_gen_at_draw;
+                // The cursor dot owes its own clear frame like the overlay:
+                // when it expires mid-fade the next present must erase it.
+                self.cursor_dot_was_live = dot_live_at_draw || dot_alpha_at_draw > 0.0;
                 // Any presented frame (video-driven or overlay-driven) already
                 // repainted the overlay, so the overlay throttle counts from here
                 // — avoids a second render per tick while video is flowing.
@@ -2576,8 +2626,18 @@ impl WindowAppHandler {
                     .overlay
                     .as_ref()
                     .map_or(false, |o| o.state_generation() != self.last_overlay_generation);
-                self.frame_dirty |=
-                    self.new_frame_pending || overlay_live || self.overlay_was_live || generation_changed;
+                // The cursor dot must keep getting frames while it fades (and
+                // one clear frame after it expires), even without video.
+                let dot_animating = self
+                    .wm
+                    .cursor_dot
+                    .is_animating(Instant::now(), self.wm.kvm_active_state());
+                self.frame_dirty |= self.new_frame_pending
+                    || overlay_live
+                    || self.overlay_was_live
+                    || generation_changed
+                    || dot_animating
+                    || self.cursor_dot_was_live;
 
                 // Render immediately - don't wait for next about_to_wait
                 self.render();
@@ -3039,6 +3099,20 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
                 // Store for egui forwarding
                 self.wm.last_mouse_pos = Some((position.x as f32, position.y as f32));
+                // Restart the cursor dot fade. When the dot is on screen it
+                // must follow the mouse even if no video frames arrive, so
+                // mark the frame dirty and request a redraw (the dot's own
+                // hold/fade tail keeps frames coming until it goes invisible).
+                self.wm.cursor_dot.on_motion(Instant::now());
+                let kvm_active = self.wm.kvm_active_state();
+                let dot_visible = (kvm_active && self.wm.cursor_dot.enabled_in_kvm)
+                    || (!kvm_active && !self.wm.cursor_visible);
+                if dot_visible {
+                    self.frame_dirty = true;
+                    if let Some(window) = &self.wm.window {
+                        window.request_redraw();
+                    }
+                }
             }
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
                 // KVM mouse button forwarding (always when active — regardless
@@ -3245,14 +3319,21 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         let generation_changed =
             overlay_generation != self.last_overlay_generation
                 || edges_mask != self.last_active_edges_mask;
+        // Keep the throttled redraw running while the cursor dot is visible or
+        // fading (and for one clear frame after), so frames keep coming even
+        // when no video arrives.
+        let dot_animating = self
+            .wm
+            .cursor_dot
+            .is_animating(Instant::now(), self.wm.kvm_active_state());
         // A present is still owed (frame_dirty is cleared only after a
         // successful present): keep retrying at the throttled rate, so a
         // trigger consumed below is not stranded if render() bailed out on a
         // still-visible window (acquire Timeout after the retry cap).
         let present_owed = self.frame_dirty;
         if overlay_redraw_due(
-            overlay_live,
-            self.overlay_was_live,
+            overlay_live || dot_animating,
+            self.overlay_was_live || self.cursor_dot_was_live,
             // Keep repainting while a list is open so hover feedback, probe
             // results and scrolling are drawn promptly.
             generation_changed || present_owed || self.wm.list_open(),

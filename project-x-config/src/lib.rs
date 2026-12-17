@@ -753,11 +753,23 @@ pub struct InputConfig {
     /// Defaults to "F3"; config changes need an app restart.
     #[serde(default = "default_app_menu_key")]
     pub app_menu_key: String,
+    /// Show a small fading dot at the pointer position while the system cursor
+    /// is hidden, so the pointer stays visible over the video picture.
+    /// Defaults to true; config changes need an app restart.
+    #[serde(default = "default_cursor_dot")]
+    pub cursor_dot: bool,
+    /// Show the pointer dot while KVM input forwarding is active (the real
+    /// cursor then drives the target desktop). Defaults to true; config
+    /// changes need an app restart.
+    #[serde(default = "default_cursor_dot")]
+    pub cursor_dot_in_kvm: bool,
 }
 
 fn default_feed_menu_key() -> String { "F2".to_string() }
 
 fn default_app_menu_key() -> String { "F3".to_string() }
+
+fn default_cursor_dot() -> bool { true }
 
 impl Default for InputConfig {
     fn default() -> Self {
@@ -768,6 +780,8 @@ impl Default for InputConfig {
             pulse_confirmation: PulseConfig::default(),
             feed_menu_key: default_feed_menu_key(),
             app_menu_key: default_app_menu_key(),
+            cursor_dot: default_cursor_dot(),
+            cursor_dot_in_kvm: default_cursor_dot(),
         }
     }
 }
@@ -1050,6 +1064,24 @@ mod tests {
             serde_yaml_ng::from_str("feed_menu_key: Shift+F6\napp_menu_key: F7\n").unwrap();
         assert_eq!(custom.feed_menu_key, "Shift+F6");
         assert_eq!(custom.app_menu_key, "F7");
+    }
+
+    // The cursor dot is on by default and can be turned off from YAML.
+    #[test]
+    fn input_config_cursor_dot_defaults_to_true() {
+        assert!(InputConfig::default().cursor_dot);
+
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(omitted.cursor_dot);
+
+        let custom: InputConfig = serde_yaml_ng::from_str("cursor_dot: false\n").unwrap();
+        assert!(!custom.cursor_dot);
+
+        assert!(InputConfig::default().cursor_dot_in_kvm);
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(omitted.cursor_dot_in_kvm);
+        let custom: InputConfig = serde_yaml_ng::from_str("cursor_dot_in_kvm: false\n").unwrap();
+        assert!(!custom.cursor_dot_in_kvm);
     }
 
     #[test]

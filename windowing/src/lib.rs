@@ -15,6 +15,7 @@ pub mod state_saver;
 pub mod renderer;
 pub mod overlay;
 pub mod network_status;
+pub mod cursor_dot;
 mod shortcut_inhibit;
 pub mod app_menu;
 pub mod feed_menu;

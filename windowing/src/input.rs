@@ -85,6 +85,10 @@ pub struct InputConfig {
     pub feed_menu_key: String,
     /// Key name that toggles the overlay apps list (stories 5.2, 5.5), e.g. "F3".
     pub app_menu_key: String,
+    /// Show a fading dot at the pointer while the system cursor is hidden.
+    pub cursor_dot: bool,
+    /// Show the dot while KVM input forwarding is active.
+    pub cursor_dot_in_kvm: bool,
 }
 
 impl Default for InputConfig {
@@ -96,6 +100,8 @@ impl Default for InputConfig {
             pulse_confirmation: PulseConfig::default(),
             feed_menu_key: "F2".to_string(),
             app_menu_key: "F3".to_string(),
+            cursor_dot: true,
+            cursor_dot_in_kvm: true,
         }
     }
 }
@@ -120,6 +126,8 @@ impl InputConfig {
             pulse_confirmation: app.pulse_confirmation,
             feed_menu_key: app.feed_menu_key,
             app_menu_key: app.app_menu_key,
+            cursor_dot: app.cursor_dot,
+            cursor_dot_in_kvm: app.cursor_dot_in_kvm,
         }
     }
 }
@@ -456,6 +464,8 @@ mod tests {
             },
             feed_menu_key: "Shift+F6".to_string(),
             app_menu_key: "F7".to_string(),
+            cursor_dot: false,
+            cursor_dot_in_kvm: true,
         };
         let runtime = InputConfig::from_app(app_config);
         assert_eq!(runtime.edge_detection.edge_width, 50);
@@ -463,5 +473,7 @@ mod tests {
         assert_eq!(runtime.app_menu_key, "F7");
         assert_eq!(runtime.pulse_confirmation.color, "red");
         assert_eq!(runtime.pulse_confirmation.duration_ms, 500);
+        assert!(!runtime.cursor_dot);
+        assert!(runtime.cursor_dot_in_kvm);
     }
 }

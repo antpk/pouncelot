@@ -1675,6 +1675,8 @@ fn main() {
             duration_ms: config.input.pulse_confirmation.duration_ms,
             color: config.input.pulse_confirmation.color.clone(),
         },
+        cursor_dot: config.input.cursor_dot,
+        cursor_dot_in_kvm: config.input.cursor_dot_in_kvm,
     };
     let device_count = config.devices.len();
 
