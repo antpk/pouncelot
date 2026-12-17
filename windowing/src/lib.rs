@@ -14,6 +14,7 @@ pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
 pub mod overlay;
+pub mod network_status;
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, TargetKvmState};
@@ -36,6 +37,7 @@ pub use trigger_latency::{
 pub use window::DeviceStatus;
 pub use state_saver::StateSaver;
 pub use overlay::{Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
+pub use network_status::NetworkFeedStatus;
 pub use kvm_gesture::{KvmState, CtrlGestureDetector};
 
 // Device event telemetry

@@ -18,6 +18,7 @@ use winit::{
 };
 
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
+use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager};
 use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
@@ -59,6 +60,9 @@ pub struct IncomingFrame {
 pub enum WindowCommand {
     Frame(IncomingFrame),
     SetDeviceStatus(DeviceStatus),
+    /// Network feed status line for the overlay (story 5.1), pushed by the
+    /// capture thread. `None` clears it (V4L2 / mock feeds).
+    SetNetworkStatus(Option<NetworkFeedStatus>),
     SwitchFeed(usize),
     Hide,
     Show,
@@ -1355,6 +1359,16 @@ impl WindowManager {
         }
     }
 
+    /// Update the network feed status line shown in the overlay
+    /// (story 5.1). Pushed from the capture thread via
+    /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
+    /// value only — no I/O on the render path.
+    pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.set_network_status(status);
+        }
+    }
+
     pub fn active_feed(&self) -> usize { self.active_feed }
 
     pub fn switch_feed(&mut self, feed: usize) {
@@ -2195,6 +2209,7 @@ impl WindowAppHandler {
                 }
             }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
+            WindowCommand::SetNetworkStatus(status) => { self.wm.set_network_status(status); }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }

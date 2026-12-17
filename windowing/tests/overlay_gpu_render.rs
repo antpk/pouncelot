@@ -5,7 +5,7 @@
 //! `OVERLAY_SNAPSHOT_PNG=/path/out.png` to also write the rendered image.
 
 use std::collections::HashSet;
-use windowing::Overlay;
+use windowing::{NetworkFeedStatus, Overlay};
 
 const W: u32 = 1280;
 const H: u32 = 720;
@@ -157,4 +157,40 @@ fn overlay_text_reaches_pixels() {
     assert!(osd > 50, "OSD panel has no visible text pixels ({osd})");
     assert!(centre > 50, "feed flash has no visible text pixels ({centre})");
     assert!(top > 30, "KVM toggle pill has no visible text pixels ({top})");
+}
+
+/// Story 5.1: the network status pill renders for every state. The pill text
+/// is coloured (not near-white), so instead of glyph counting we verify each
+/// state changes the bottom-left region relative to the `None` baseline —
+/// any visible change proves the pill was painted.
+#[test]
+fn network_status_pill_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping network status GPU render test");
+        return;
+    };
+
+    // Bottom-left region where the status pill is drawn.
+    let bottom_left = |data: &[u8]| -> Vec<u8> {
+        let y0 = (H - 80) * W * 4;
+        data[y0 as usize..].to_vec()
+    };
+
+    let base_overlay = Overlay::default();
+    let base = bottom_left(&render(&device, &queue, &base_overlay));
+
+    let states = [
+        NetworkFeedStatus::Connecting,
+        NetworkFeedStatus::Streaming,
+        NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
+        NetworkFeedStatus::HostUnreachable,
+        NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 },
+    ];
+    for status in states {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(status.clone()));
+        let data = render(&device, &queue, &overlay);
+        let now = bottom_left(&data);
+        assert_ne!(now, base, "network status {status:?} produced no visible change");
+    }
 }
