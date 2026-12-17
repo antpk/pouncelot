@@ -2112,7 +2112,11 @@ fn main() {
     }
     if !capture_handle.is_finished() {
         warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
-        windowing::config_save::restart_if_requested();
+        // No restart here: the stalled capture thread may still hold the
+        // video device, so the new process could not take it over.
+        if windowing::config_save::restart_requested() {
+            warn!("Restart requested but skipped: capture thread still holds its device");
+        }
         std::process::exit(if run_result.is_err() { 1 } else { 0 });
     }
     if let Err(e) = capture_handle.join() {
@@ -2136,8 +2140,17 @@ fn main() {
         std::process::exit(1);
     }
 
-    // "Restart now" from the settings panel: everything has stopped, so the
-    // new process can take the devices over.
+    // "Restart now" from the settings panel: release every device first (the
+    // audio pipeline holds an exclusive ALSA device; the KVM workers hold
+    // serial ports), then replace the process image. Only after a clean run.
+    #[cfg(feature = "audio")]
+    drop(audio_pipeline);
+    // `wm` (and the KvmManager inside it) was consumed by run(), so every
+    // worker's command sender is already dropped; give the threads a bounded
+    // moment to close their serial ports.
+    if !windowing::kvm_manager::join_workers(std::time::Duration::from_secs(2)) {
+        warn!("KVM workers still running at shutdown");
+    }
     windowing::config_save::restart_if_requested();
 
     info!("Shutdown complete (exit code 0)");

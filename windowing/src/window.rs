@@ -476,7 +476,10 @@ impl WindowManager {
             config: self.settings_panel.working().clone(),
             snapshot: self.config_snapshot.clone(),
             overwrite,
-            old_enabled: crate::sources_list::enabled_names(&self.full_config.devices),
+            // The runtime list `active_feed` indexes (fixed at startup), not the
+            // config as last saved: a second save before restart must still
+            // remap relative to what is actually running.
+            old_enabled: self.device_names.clone(),
             active_feed: self.active_feed,
         };
         self.settings_panel.set_saving();
@@ -498,10 +501,10 @@ impl WindowManager {
         };
         self.save_rx = None;
         let action = match outcome {
-            crate::config_save::SaveOutcome::Saved { fingerprint } => {
+            crate::config_save::SaveOutcome::Saved { fingerprint, config } => {
                 info!("Settings panel: config saved");
                 self.config_snapshot = Some(fingerprint);
-                self.full_config = self.settings_panel.working().clone();
+                self.full_config = *config;
                 self.settings_panel.on_save_result(Ok(()))
             }
             crate::config_save::SaveOutcome::Conflict => {
@@ -6340,6 +6343,7 @@ mod tests {
         wm.set_app_config(two_source_config());
         wm.set_config_path(path.clone(), None);
         wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
         wm.settings_panel.working_mut().devices.swap(0, 1);
         wm.settings_panel.mark_edited();
         wm.active_feed = 1;
@@ -6357,6 +6361,41 @@ mod tests {
         // Active feed B moved from 1 to 0: state.yaml follows.
         let state = dir.path().join("state.yaml");
         assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
+    }
+
+    #[test]
+    fn second_save_before_restart_remaps_against_the_running_order() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(cfg);
+        wm.set_config_path(path.clone(), None);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.active_feed = 2; // running on C
+        let state = dir.path().join("state.yaml");
+        let stored = || device_manager::load_state(state.to_str().expect("utf8"));
+
+        // First save: C, A, B.
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().devices.rotate_right(1);
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(stored(), Some(0));
+        assert_eq!(wm.full_config.devices[0].name, "C");
+
+        // Second save before restart: B, C, A. Still running on C.
+        wm.settings_panel.working_mut().devices.rotate_right(1);
+        wm.settings_panel.mark_edited();
+        let names: Vec<_> = wm.settings_panel.working().devices.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, ["B", "C", "A"].map(String::from), "setup: C is in the middle");
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(stored(), Some(1), "state.yaml points at the running source C");
+        assert_eq!(wm.full_config.devices[1].name, "C");
     }
 
     #[test]

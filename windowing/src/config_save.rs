@@ -34,8 +34,9 @@ pub struct SaveJob {
 /// What the worker reports back.
 #[derive(Debug)]
 pub enum SaveOutcome {
-    /// Written and verified. Carries the file's new fingerprint.
-    Saved { fingerprint: ConfigFingerprint },
+    /// Written and verified. Carries the file's new fingerprint and the
+    /// config exactly as it was written (the panel may have been edited since).
+    Saved { fingerprint: ConfigFingerprint, config: Box<AppConfig> },
     /// The file on disk changed since the panel saw it; nothing was written.
     Conflict,
     Failed(String),
@@ -72,17 +73,32 @@ pub fn run_save(job: SaveJob) -> SaveOutcome {
         return SaveOutcome::Failed(e.to_string());
     }
     let new_enabled = sources_list::enabled_names(&job.config.devices);
-    if let Some(index) = sources_list::state_remap(&job.old_enabled, &new_enabled, Some(job.active_feed)) {
-        let state_path = job.path.with_file_name("state.yaml");
-        match state_path.to_str() {
-            Some(p) => match save_state(p, index) {
-                Ok(()) => info!("state.yaml: active feed remapped {} -> {}", job.active_feed, index),
-                Err(e) => warn!("could not remap state.yaml after save: {e}"),
-            },
-            None => warn!("state path is not valid UTF-8; active feed not remapped"),
+    // The enabled list changed: state.yaml's index must follow the active
+    // source, or fall back to the first one when it is gone (disabled or
+    // removed) rather than keep a stale index.
+    let state_path = job.path.with_file_name("state.yaml");
+    match state_path.to_str() {
+        Some(p) => {
+            let changed = job.old_enabled != new_enabled;
+            let index = if changed {
+                Some(sources_list::state_remap(&job.old_enabled, &new_enabled, Some(job.active_feed)).unwrap_or(0))
+            } else if device_manager::load_state(p).is_some_and(|stored| stored != job.active_feed) {
+                // Back to the running order after an earlier save moved it:
+                // point state.yaml at the running active feed again.
+                Some(job.active_feed)
+            } else {
+                None
+            };
+            if let Some(index) = index {
+                match save_state(p, index) {
+                    Ok(()) => info!("state.yaml: active feed remapped {} -> {}", job.active_feed, index),
+                    Err(e) => warn!("could not remap state.yaml after save: {e}"),
+                }
+            }
         }
+        None => warn!("state path is not valid UTF-8; active feed not remapped"),
     }
-    SaveOutcome::Saved { fingerprint: fingerprint(&job.path) }
+    SaveOutcome::Saved { fingerprint: fingerprint(&job.path), config: Box::new(job.config) }
 }
 
 /// Executable to re-launch: the AppImage when running from one (`$APPIMAGE`),
@@ -105,9 +121,12 @@ pub fn restart_requested() -> bool {
     RESTART_REQUESTED.load(Ordering::SeqCst)
 }
 
-/// If a restart was requested, spawn the new process with the original
-/// arguments. Call after the clean shutdown, right before exiting. Returns
-/// whether a process was spawned.
+/// If a restart was requested, re-launch with the original arguments. Call
+/// only after a clean shutdown, once every device (audio, serial, video) has
+/// been released. On Unix this replaces the process image with `exec`, so the
+/// PID stays the same (Steam / systemd keep tracking it) and the function only
+/// returns if the exec failed. Elsewhere it spawns a child and returns whether
+/// that worked.
 pub fn restart_if_requested() -> bool {
     if !restart_requested() {
         return false;
@@ -122,7 +141,18 @@ pub fn restart_if_requested() -> bool {
     let exe = restart_exe(std::env::var_os("APPIMAGE"), current);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     info!("Restarting: {} {:?}", exe.display(), args);
-    match std::process::Command::new(&exe).args(&args).spawn() {
+    let mut command = std::process::Command::new(&exe);
+    command.args(&args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Only returns on failure.
+        let e = command.exec();
+        log::error!("restart: exec of {} failed: {e}", exe.display());
+        false
+    }
+    #[cfg(not(unix))]
+    match command.spawn() {
         Ok(_) => true,
         Err(e) => {
             log::error!("restart: failed to spawn {}: {e}", exe.display());
@@ -179,6 +209,20 @@ mod tests {
         }
         assert!(dir.path().join("config.yaml").exists());
         let state = dir.path().join("state.yaml");
+        assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
+    }
+
+    #[test]
+    fn removed_active_source_resets_state_to_first() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state = dir.path().join("state.yaml");
+        std::fs::write(&state, "active_feed: 1\n").ok();
+        let mut cfg = config_two();
+        cfg.devices[1].enabled = false; // active feed 1 (B) is gone
+        match run_save(job(dir.path(), cfg, false, None)) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
         assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
     }
 

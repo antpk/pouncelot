@@ -26,6 +26,45 @@ use crate::kvm_gesture::KvmState;
 type WorkerFactory<'a> = &'a dyn Fn(&str, u32, usize)
     -> (Sender<CH9329Message>, Receiver<WorkerError>, bool);
 
+/// Join handles of the worker threads spawned by [`default_worker_factory`],
+/// so shutdown can wait (bounded) for them to release their serial ports.
+static WORKER_HANDLES: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_worker(handle: std::thread::JoinHandle<()>) {
+    // Poison-safe: a panicked holder must not stop shutdown bookkeeping.
+    WORKER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+}
+
+/// Wait up to `timeout` for every registered worker thread to exit, joining
+/// the ones that did. Workers exit once their command sender is dropped.
+/// Returns `true` if all workers finished in time; stragglers are logged and
+/// left running.
+pub fn join_workers(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut handles: Vec<_> = std::mem::take(&mut *WORKER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()));
+    while !handles.is_empty() {
+        let (done, pending): (Vec<_>, Vec<_>) = handles.into_iter().partition(|h| h.is_finished());
+        for h in done {
+            if h.join().is_err() {
+                warn!("KVM worker thread panicked");
+            }
+        }
+        handles = pending;
+        if handles.is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!("{} KVM worker thread(s) did not exit within {:?}", handles.len(), timeout);
+            // Keep them registered so a later call can still observe them.
+            WORKER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).extend(handles);
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
 /// Default factory: build a [`Worker`] that opens the serial port at
 /// `baud_rate`, spawn it on a dedicated thread, and return its channels.
 ///
@@ -45,7 +84,10 @@ fn default_worker_factory(
             let _ = worker.run();
         })
     {
-        Ok(_handle) => (sender, error_rx, true),
+        Ok(handle) => {
+            register_worker(handle);
+            (sender, error_rx, true)
+        }
         Err(e) => {
             error!(
                 "Failed to spawn KVM worker thread for {} (idx {}): {} — target marked unavailable",
@@ -471,6 +513,16 @@ impl KvmManager {
         }
     }
 
+    /// Drop every target (and with it each worker's command sender), then wait
+    /// up to `timeout` for the worker threads to exit and close their ports.
+    /// The worker protocol is unchanged: workers already stop when their
+    /// channel disconnects. Returns `true` if all workers finished in time.
+    pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
+        self.targets.clear();
+        self.active_feed = None;
+        join_workers(timeout)
+    }
+
     /// Get the KVM state of the currently active target.
     pub fn active_kvm_state(&self) -> KvmState {
         let state = self.active_feed
@@ -644,6 +696,18 @@ mod tests {
             });
         }
         device
+    }
+
+    #[test]
+    fn test_join_workers_waits_for_registered_threads() {
+        let (tx, rx) = crossbeam::channel::bounded::<()>(1);
+        register_worker(std::thread::spawn(move || {
+            let _ = rx.recv();
+        }));
+        // Still running: the bounded wait gives up.
+        assert!(!join_workers(std::time::Duration::from_millis(30)));
+        drop(tx);
+        assert!(join_workers(std::time::Duration::from_secs(2)));
     }
 
     #[test]
