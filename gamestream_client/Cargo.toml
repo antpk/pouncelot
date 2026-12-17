@@ -18,6 +18,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # pinning needs. reqwest takes our ClientConfig via tls_backend_preconfigured.
 # rustls-no-provider: the crypto provider (ring) is chosen explicitly in http.rs.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+crossbeam = "0.8"
 
 [dev-dependencies]
 rcgen = "0.13"

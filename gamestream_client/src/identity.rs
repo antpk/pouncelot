@@ -122,6 +122,18 @@ impl ClientIdentity {
         create_dir(&self.base_dir.join("hosts"))?;
         write_file(&self.pinned_cert_path(host), pem, PUBLIC_MODE)
     }
+
+    /// Generate a 16-byte random AES key for remote input encryption.
+    ///
+    /// The key is used as `remoteInputAesKey` in the stream configuration
+    /// and passed as `rikey` (hex-encoded, 32 characters) to the /launch
+    /// and /resume requests.
+    #[must_use]
+    pub fn generate_rikey() -> [u8; 16] {
+        let mut key = [0u8; 16];
+        rand::rng().fill_bytes(&mut key);
+        key
+    }
 }
 
 /// Map a host name or address to a filesystem-safe file stem.

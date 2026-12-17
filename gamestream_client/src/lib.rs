@@ -16,12 +16,14 @@ pub mod host;
 pub mod http;
 pub mod identity;
 pub mod pairing;
+pub mod session;
 
 #[cfg(test)]
 mod test_support;
 
-pub use error::{Error, IdentityError, PairError};
+pub use error::{Error, IdentityError, PairError, SessionError};
 pub use host::{App, HostClient, ServerInfo, DEFAULT_HTTP_PORT};
 pub use http::{HttpClient, PairRequest};
 pub use identity::ClientIdentity;
 pub use pairing::{generate_pin, pair, PairOutcome};
+pub use session::{Session, SessionConfig, SessionEvent, VideoFrame};

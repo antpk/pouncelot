@@ -276,6 +276,171 @@ impl<'a> HostClient<'a> {
             }
         }
     }
+
+    /// Launch an app on the host. Returns the RTSP session URL from the
+    /// response's `sessionUrl0` field.
+    ///
+    /// Fails with [`crate::error::SessionError::NotPaired`] if the host has
+    /// no pinned certificate, or [`crate::error::SessionError::LaunchFailed`]
+    /// if the server reports a non-200 status.
+    pub fn launch(
+        &mut self,
+        app_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        rikey: &[u8; 16],
+        rikeyid: i32,
+    ) -> Result<String, crate::error::SessionError> {
+        let query = build_launch_query(
+            self.identity,
+            app_id,
+            width,
+            height,
+            fps,
+            rikey,
+            rikeyid,
+        );
+        let path = format!("/launch?{query}");
+        self.get_pinned_session(&path)
+    }
+
+    /// Resume a previously launched app. Returns the RTSP session URL.
+    ///
+    /// Same error semantics as [`Self::launch`].
+    pub fn resume(
+        &mut self,
+        app_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        rikey: &[u8; 16],
+        rikeyid: i32,
+    ) -> Result<String, crate::error::SessionError> {
+        let query = build_launch_query(
+            self.identity,
+            app_id,
+            width,
+            height,
+            fps,
+            rikey,
+            rikeyid,
+        );
+        let path = format!("/resume?{query}");
+        self.get_pinned_session(&path)
+    }
+
+    /// Cancel a running or pending app. Fails if the server reports non-200.
+    pub fn cancel(&mut self, app_id: u32) -> Result<(), crate::error::SessionError> {
+        let query = format!(
+            "uniqueid={}&uuid={}&appid={app_id}",
+            self.identity.unique_id(),
+            self.identity.unique_id()
+        );
+        let path = format!("/cancel?{query}");
+        self.get_pinned_session_void(&path)
+    }
+
+    /// Fetch a pinned HTTPS path, check status 200, and parse `sessionUrl0`.
+    fn get_pinned_session(&mut self, path: &str) -> Result<String, crate::error::SessionError> {
+        let pin = self
+            .identity
+            .load_pinned_cert(&self.host)
+            .map_err(|e| crate::error::SessionError::ConnectionFailed(e.to_string()))?
+            .ok_or_else(|| crate::error::SessionError::NotPaired {
+                host: self.host.clone(),
+            })?;
+        let body = self
+            .get_pinned(&pin, path)
+            .map_err(|e| crate::error::SessionError::ConnectionFailed(e.to_string()))?;
+        parse_session_url(&body)
+    }
+
+    /// Fetch a pinned HTTPS path and check status 200, discarding the body.
+    fn get_pinned_session_void(&mut self, path: &str) -> Result<(), crate::error::SessionError> {
+        let pin = self
+            .identity
+            .load_pinned_cert(&self.host)
+            .map_err(|e| crate::error::SessionError::ConnectionFailed(e.to_string()))?
+            .ok_or_else(|| crate::error::SessionError::NotPaired {
+                host: self.host.clone(),
+            })?;
+        let body = self
+            .get_pinned(&pin, path)
+            .map_err(|e| crate::error::SessionError::ConnectionFailed(e.to_string()))?;
+        // Check status_code == 200.
+        let status: RawStatus =
+            quick_xml::de::from_str(&body).map_err(crate::error::SessionError::Xml)?;
+        let code = status.code.and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        if code != 200 {
+            return Err(crate::error::SessionError::CancelFailed {
+                code,
+                message: status.message,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Build the query string for `/launch` and `/resume` requests.
+///
+/// Includes all required parameters plus the output of
+/// `LiGetLaunchUrlQueryParameters()`.
+fn build_launch_query(
+    identity: &ClientIdentity,
+    app_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    rikey: &[u8; 16],
+    rikeyid: i32,
+) -> String {
+    let uniqueid = identity.unique_id();
+    let rikey_hex = crate::identity::hex_encode(rikey);
+    // surroundAudioInfo: (0x3 << 16) | 2 for stereo (0x3 = channel layout, 2 = stereo).
+    let surround_audio_info = (0x3u32 << 16) | 2;
+
+    // SAFETY: LiGetLaunchUrlQueryParameters returns a static string.
+    let extra = unsafe {
+        let ptr = moonlight_sys::LiGetLaunchUrlQueryParameters();
+        if ptr.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    };
+
+    format!(
+        "uniqueid={uniqueid}&uuid={uniqueid}&appid={app_id}&mode={width}x{height}x{fps}\
+         &additionalStates=1&sops=0&rikey={rikey_hex}&rikeyid={rikeyid}\
+         &localAudioPlayMode=0&surroundAudioInfo={surround_audio_info}\
+         &remoteControllersBitmap=0&gcmap=0{extra}"
+    )
+}
+
+/// Parse the `sessionUrl0` field from a `/launch` or `/resume` response.
+fn parse_session_url(xml: &str) -> Result<String, crate::error::SessionError> {
+    // Check status_code first.
+    let status: RawStatus =
+        quick_xml::de::from_str(xml).map_err(crate::error::SessionError::Xml)?;
+    let code = status.code.and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+    if code != 200 {
+        return Err(crate::error::SessionError::LaunchFailed {
+            code,
+            message: status.message,
+        });
+    }
+
+    // Extract sessionUrl0.
+    #[derive(Deserialize)]
+    struct RawSessionUrl {
+        #[serde(rename = "sessionUrl0")]
+        session_url: Option<String>,
+    }
+    let raw: RawSessionUrl =
+        quick_xml::de::from_str(xml).map_err(crate::error::SessionError::Xml)?;
+    raw.session_url
+        .ok_or(crate::error::SessionError::MissingSessionUrl)
 }
 
 #[cfg(test)]
@@ -558,5 +723,80 @@ mod tests {
         assert!(matches!(result, Err(Error::NotPaired { .. })), "{result:?}");
         assert!(plain.requests().is_empty());
         Ok(())
+    }
+
+    // ---- launch / resume query building and sessionUrl0 parsing ----
+
+    fn params_of(query: &str) -> std::collections::HashMap<String, String> {
+        query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn launch_query_contains_all_required_params() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let rikey = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                     0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
+        let query = build_launch_query(&identity, 1234, 1920, 1080, 60, &rikey, 7);
+        let params = params_of(&query);
+
+        let uniqueid = identity.unique_id();
+        assert_eq!(params.get("uniqueid").map(String::as_str), Some(uniqueid));
+        assert_eq!(params.get("uuid").map(String::as_str), Some(uniqueid));
+        assert_eq!(params.get("appid").map(String::as_str), Some("1234"));
+        assert_eq!(params.get("mode").map(String::as_str), Some("1920x1080x60"));
+        assert_eq!(params.get("additionalStates").map(String::as_str), Some("1"));
+        assert_eq!(params.get("sops").map(String::as_str), Some("0"));
+        // 32 lowercase hex chars.
+        assert_eq!(
+            params.get("rikey").map(String::as_str),
+            Some("0123456789abcdeffedcba9876543210")
+        );
+        assert_eq!(params.get("rikeyid").map(String::as_str), Some("7"));
+        assert_eq!(params.get("localAudioPlayMode").map(String::as_str), Some("0"));
+        // (0x3 << 16) | 2 = 0x30002 = 196610.
+        assert_eq!(params.get("surroundAudioInfo").map(String::as_str), Some("196610"));
+        assert_eq!(params.get("remoteControllersBitmap").map(String::as_str), Some("0"));
+        assert_eq!(params.get("gcmap").map(String::as_str), Some("0"));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_session_url_extracts_url() {
+        const XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200"><sessionUrl0>rtsp://127.0.0.1:47989/fY3xQ/</sessionUrl0></root>"#;
+        let url = parse_session_url(XML).expect("should parse");
+        assert_eq!(url, "rtsp://127.0.0.1:47989/fY3xQ/");
+    }
+
+    #[test]
+    fn parse_session_url_missing_field_is_error() {
+        const XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200"><somethingelse/></root>"#;
+        let result = parse_session_url(XML);
+        assert!(
+            matches!(result, Err(crate::error::SessionError::MissingSessionUrl)),
+            "expected MissingSessionUrl, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn parse_session_url_non_200_is_error() {
+        const XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="404" status_message="not found"/>"#;
+        let result = parse_session_url(XML);
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::SessionError::LaunchFailed { code: 404, .. })
+            ),
+            "expected LaunchFailed(404), got {result:?}"
+        );
     }
 }

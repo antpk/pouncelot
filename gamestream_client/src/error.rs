@@ -169,6 +169,70 @@ pub enum PairError {
     Failed(String),
 }
 
+/// Errors from managing a GameStream session (see [`crate::session`]).
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// No certificate is pinned for the host, so HTTPS cannot be used.
+    #[error("host {host} is not paired; HTTPS requires a pinned certificate")]
+    NotPaired {
+        /// Host that is not paired.
+        host: String,
+    },
+
+    /// The /launch request failed.
+    #[error("launch failed: status {code}{}", message.as_deref().map_or(String::new(), |m| format!(": {m}")))]
+    LaunchFailed {
+        /// The HTTP status code or GFE status_code.
+        code: i32,
+        /// The status message, if present.
+        message: Option<String>,
+    },
+
+    /// The /resume request failed.
+    #[error("resume failed: status {code}{}", message.as_deref().map_or(String::new(), |m| format!(": {m}")))]
+    ResumeFailed {
+        /// The HTTP status code or GFE status_code.
+        code: i32,
+        /// The status message, if present.
+        message: Option<String>,
+    },
+
+    /// The /cancel request failed.
+    #[error("cancel failed: status {code}{}", message.as_deref().map_or(String::new(), |m| format!(": {m}")))]
+    CancelFailed {
+        /// The HTTP status code or GFE status_code.
+        code: i32,
+        /// The status message, if present.
+        message: Option<String>,
+    },
+
+    /// Another session is already active; moonlight-common-c uses global state.
+    #[error("a session is already active in this process")]
+    SessionAlreadyActive,
+
+    /// The connection failed to establish.
+    #[error("connection failed: {0}")]
+    ConnectionFailed(String),
+
+    /// Malformed XML in a server response.
+    #[error("malformed XML in server response: {0}")]
+    Xml(#[from] quick_xml::DeError),
+
+    /// The server response did not contain a sessionUrl0 field.
+    #[error("server response missing sessionUrl0")]
+    MissingSessionUrl,
+
+    /// An HTTP request failed.
+    #[error("HTTP error for {url}: {source}")]
+    Http {
+        /// Request target, without the query string.
+        url: String,
+        /// Underlying error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
 /// Map a terminal status of the pairing state machine to a [`PairError`].
 ///
 /// `LI_PS_OK` and `LI_PS_SEND_REQ` are not terminal; the caller never
