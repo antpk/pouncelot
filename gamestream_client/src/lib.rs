@@ -6,6 +6,8 @@
 //!   pinning.
 //! - [`host`]: typed `/serverinfo` and `/applist` access.
 //! - [`pairing`]: Sans-IO pairing state machine driver (`pair`, `generate_pin`).
+//! - [`video`]: [`GameStreamProvider`] — a [`core_pipeline::VideoCaptureProvider`]
+//!   that decodes the session's `VideoFrame` channel into NV12 `PoolBuffer`s.
 //!
 //! **Every network and identity call in this crate blocks** (identity
 //! creation generates an RSA-4096 key). The caller owns the thread: never
@@ -17,6 +19,7 @@ pub mod http;
 pub mod identity;
 pub mod pairing;
 pub mod session;
+pub mod video;
 
 #[cfg(test)]
 mod test_support;
@@ -27,3 +30,4 @@ pub use http::{HttpClient, PairRequest};
 pub use identity::ClientIdentity;
 pub use pairing::{generate_pin, pair, PairOutcome};
 pub use session::{Session, SessionConfig, SessionEvent, VideoFrame};
+pub use video::GameStreamProvider;

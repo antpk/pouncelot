@@ -19,6 +19,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # rustls-no-provider: the crypto provider (ring) is chosen explicitly in http.rs.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
 crossbeam = "0.8"
+# GameStreamProvider implements core_pipeline::VideoCaptureProvider and pulls
+# decoded frames through core_pipeline's FramePool. core_pipeline must NOT
+# depend on this crate (it doesn't), so there is no cycle.
+core_pipeline = { path = "../core_pipeline" }
+# PoolBuffer (the trait's return type) lives here; core_pipeline uses it but
+# does not re-export it.
+project-x-types = { path = "../project-x-types" }
+ffmpeg-next = "9.1"
+# ffmpeg-sys-next features come transitively from ffmpeg-next; the crate is
+# named directly because video.rs calls ffmpeg_sys_next::av_frame_unref.
+ffmpeg-sys-next = "9.1"
 
 [dev-dependencies]
 rcgen = "0.13"
