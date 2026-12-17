@@ -18,7 +18,8 @@ use winit::{
 
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
 use crate::input::{InputEvent, InputManager};
-use crate::kvm_gesture::{CtrlGestureDetector, KvmState, forward_keyboard_input};
+use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
+use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
@@ -126,10 +127,10 @@ pub struct WindowManager {
     /// KVM forwarding active flag — legacy backing field.
     #[allow(deprecated)]
     kvm_active: bool,
-    /// Channel sender for sending CH9329 mouse commands to the input_forwarder worker.
+    /// Legacy single input sink, wired by `set_kvm_sender`.
     /// None means KVM forwarding is not wired (backward compatible, deprecated).
     #[allow(deprecated)]
-    kvm_sender: Option<ChannelSender<input_forwarder::CH9329Message>>,
+    kvm_sender: Option<Box<dyn InputSink>>,
     /// Last known mouse position in pixels — used to calculate delta for relative movement.
     kvm_last_mouse_pos: Option<(i32, i32)>,
     /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
@@ -184,7 +185,7 @@ pub struct WindowManager {
     /// sender; retried every tick until delivered or the channel disconnects,
     /// so a held key is never left stuck on the old target. Independent of the
     /// current target's pending flags and of kvm_target_unavailable.
-    pending_old_target_releases: Vec<ChannelSender<input_forwarder::CH9329Message>>,
+    pending_old_target_releases: Vec<Box<dyn InputSink>>,
     /// Set to true when the KVM target is disconnected; stops retrying pending commands.
     kvm_target_unavailable: bool,
     /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
@@ -277,7 +278,7 @@ impl WindowManager {
     pub fn set_kvm_sender(&mut self, tx: ChannelSender<input_forwarder::CH9329Message>) {
         #[allow(deprecated)]
         {
-            self.kvm_sender = Some(tx);
+            self.kvm_sender = Some(Box::new(Ch9329Sink::new(tx)));
         }
         info!("KVM input forwarder wired (legacy single-sender, deprecated)");
     }
@@ -313,18 +314,29 @@ impl WindowManager {
         }
     }
 
-    /// Get the CH9329 sender for input forwarding, preferring kvm_manager
-    /// but falling back to legacy single-sender.
-    fn get_kvm_sender(&self) -> Option<&ChannelSender<input_forwarder::CH9329Message>> {
-        // Prefer kvm_manager's active target sender
+    /// Get the sink for input forwarding, preferring kvm_manager but falling
+    /// back to the legacy single-sender.
+    fn get_kvm_sink(&self) -> Option<&dyn InputSink> {
+        // Prefer kvm_manager's active target sink
         if let Some(ref manager) = self.kvm_manager {
-            if let Some(sender) = manager.active_sender() {
-                return Some(sender);
+            if let Some(sink) = manager.active_sender() {
+                return Some(sink);
             }
         }
         // Fall back to legacy single-sender
         #[allow(deprecated)]
-        self.kvm_sender.as_ref()
+        self.kvm_sender.as_deref()
+    }
+
+    /// Mutable variant of `get_kvm_sink`, for sending. Same target selection.
+    fn get_kvm_sink_mut(&mut self) -> Option<&mut (dyn InputSink + 'static)> {
+        if let Some(ref mut manager) = self.kvm_manager {
+            if let Some(sink) = manager.active_sender_mut() {
+                return Some(sink);
+            }
+        }
+        #[allow(deprecated)]
+        self.kvm_sender.as_deref_mut()
     }
 
     /// Enable or disable KVM forwarding.
@@ -429,20 +441,17 @@ impl WindowManager {
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
         // If the channel is full, remember the value for retry in about_to_wait;
         // dropping it would leave the target with forwarding disabled.
-        if let Some(ref tx) = self.get_kvm_sender() {
+        if let Some(sink) = self.get_kvm_sink_mut() {
             info!("KVM: sent ToggleForward(true) via sender");
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::ToggleForward(true),
-            }) {
-                Ok(()) => {
+            match sink.set_forwarding(true) {
+                Ok(_) => {
                     self.pending_toggle_forward = None;
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err(SinkError::Full) => {
                     debug!("KVM: ToggleForward(true) channel FULL — will retry");
                     self.pending_toggle_forward = Some(true);
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.pending_toggle_forward = None;
                     self.kvm_target_unavailable = true;
@@ -473,19 +482,16 @@ impl WindowManager {
         }
         // Send ToggleForward(false) to stop relaying input to target.
         // If the channel is full, remember the value for retry in about_to_wait.
-        if let Some(ref tx) = self.get_kvm_sender() {
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::ToggleForward(false),
-            }) {
-                Ok(()) => {
+        if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.set_forwarding(false)) {
+            match result {
+                Ok(_) => {
                     self.pending_toggle_forward = None;
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err(SinkError::Full) => {
                     debug!("KVM: ToggleForward(false) channel FULL — will retry");
                     self.pending_toggle_forward = Some(false);
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.pending_toggle_forward = None;
                     self.kvm_target_unavailable = true;
@@ -494,19 +500,16 @@ impl WindowManager {
         }
         // Send ReleaseAll to clear any stuck keys on the target (safety net).
         // This is a must-deliver command: if Full, set pending flag for retry.
-        if let Some(ref tx) = self.get_kvm_sender() {
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::ReleaseAll,
-            }) {
-                Ok(()) => {
+        if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+            match result {
+                Ok(_) => {
                     debug!("KVM: ReleaseAll sent on toggle to passive");
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err(SinkError::Full) => {
                     debug!("KVM: ReleaseAll channel FULL — will retry");
                     self.pending_release_all = true;
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.kvm_target_unavailable = true;
                 }
@@ -573,36 +576,29 @@ impl WindowManager {
         if pending_dx == 0 && pending_dy == 0 {
             return;
         }
-        let Some(tx) = self.get_kvm_sender() else {
-            return;
-        };
-        // Keep headroom for must-deliver commands (key releases, ReleaseAll):
-        // only send while the channel is less than half full — unless forced.
-        let capacity = tx.capacity().unwrap_or(32);
-        if !force && !mouse_send_allowed(tx.len(), capacity) {
-            debug!("KVM mouse channel {} nearly full — deferring mouse flush", tx.len());
-            return;
-        }
-        let Some((dx, dy, remainder_dx, remainder_dy)) = next_mouse_report(pending_dx, pending_dy) else {
-            return;
-        };
         // Motion must carry the mask the TARGET already holds: if a button
         // report is pending retry, the newer kvm_mouse_buttons has not been
         // accepted yet and must not ride along on motion (the target would
         // see a drag with a press it has not registered).
         let buttons = self.kvm_delivered_buttons;
-        let send_result = tx.try_send(input_forwarder::CH9329Message {
-            id: 0,
-            command: input_forwarder::Command::SendMouse {
-                buttons,
-                dx,
-                dy,
-                wheel: 0,
-            },
-        });
-        // Apply the outcome after the sender borrow ends.
+        let Some(sink) = self.get_kvm_sink_mut() else {
+            return;
+        };
+        // Keep headroom for must-deliver commands (key releases, ReleaseAll):
+        // only send while the channel is less than half full — unless forced.
+        if let Some((len, capacity)) = sink.queue_load() {
+            if !force && !mouse_send_allowed(len, capacity) {
+                debug!("KVM mouse channel {} nearly full — deferring mouse flush", len);
+                return;
+            }
+        }
+        let Some((dx, dy, remainder_dx, remainder_dy)) = next_mouse_report(pending_dx, pending_dy) else {
+            return;
+        };
+        let send_result = sink.send_mouse_report(buttons, dx, dy, 0);
+        // Apply the outcome after the sink borrow ends.
         match send_result {
-            Ok(()) => {
+            Ok(_) => {
                 debug!("KVM mouse sent");
                 self.kvm_pending_mouse_dx = remainder_dx;
                 self.kvm_pending_mouse_dy = remainder_dy;
@@ -610,12 +606,12 @@ impl WindowManager {
                 // pending button report is still undelivered and stays armed;
                 // the about_to_wait retry is its only delivery path.
             }
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
+            Err(SinkError::Full) => {
                 // Channel filled between the headroom check and the send:
                 // leave pending untouched so nothing is lost; retried later.
                 debug!("KVM mouse channel FULL — will retry");
             }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            Err(SinkError::Disconnected) => {
                 warn!("KVM mouse channel DISCONNECTED — target unavailable");
                 self.kvm_target_unavailable = true;
                 self.kvm_pending_mouse_dx = 0;
@@ -639,32 +635,24 @@ impl WindowManager {
         if !self.kvm_active_state() || self.kvm_target_unavailable {
             return;
         }
-        let Some(tx) = self.get_kvm_sender() else {
+        let buttons = self.kvm_delivered_buttons;
+        let Some(sink) = self.get_kvm_sink_mut() else {
             return;
         };
         let Some((dx_rep, dy_rep, remainder_dx, remainder_dy)) = next_mouse_report(dx, dy) else {
             return;
         };
-        let buttons = self.kvm_delivered_buttons;
-        let send_result = tx.try_send(input_forwarder::CH9329Message {
-            id: 0,
-            command: input_forwarder::Command::SendMouse {
-                buttons,
-                dx: dx_rep,
-                dy: dy_rep,
-                wheel: 0,
-            },
-        });
-        // The sender borrow ends with try_send; the match arms may mutate self.
+        let send_result = sink.send_mouse_report(buttons, dx_rep, dy_rep, 0);
+        // The sink borrow ends with the send; the match arms may mutate self.
         match send_result {
-            Ok(()) => {
+            Ok(_) => {
                 debug!("KVM: pre-click motion sent");
                 self.pre_click_motion = (remainder_dx, remainder_dy);
             }
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
+            Err(SinkError::Full) => {
                 debug!("KVM: pre-click motion channel FULL — will retry");
             }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            Err(SinkError::Disconnected) => {
                 warn!("KVM: pre-click motion channel DISCONNECTED — target unavailable");
                 self.kvm_target_unavailable = true;
                 self.pre_click_motion = (0, 0);
@@ -758,28 +746,21 @@ impl WindowManager {
         if self.pending_release_all || !self.kvm_active_state() || self.kvm_target_unavailable {
             return;
         }
-        let Some(tx) = self.get_kvm_sender() else {
+        let (buttons, wheel) = (self.kvm_delivered_buttons, self.pending_wheel);
+        let Some(sink) = self.get_kvm_sink_mut() else {
             return;
         };
-        let send_result = tx.try_send(input_forwarder::CH9329Message {
-            id: 0,
-            command: input_forwarder::Command::SendMouse {
-                buttons: self.kvm_delivered_buttons,
-                dx: 0,
-                dy: 0,
-                wheel: self.pending_wheel,
-            },
-        });
-        // The sender borrow ends with try_send; the match arms may mutate self.
+        let send_result = sink.send_mouse_report(buttons, 0, 0, wheel);
+        // The sink borrow ends with the send; the match arms may mutate self.
         match send_result {
-            Ok(()) => {
+            Ok(_) => {
                 debug!("KVM: deferred wheel delivered");
                 self.pending_wheel = 0;
             }
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
+            Err(SinkError::Full) => {
                 debug!("KVM: deferred wheel channel FULL — will retry");
             }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            Err(SinkError::Disconnected) => {
                 warn!("KVM: deferred wheel channel DISCONNECTED — target unavailable");
                 self.kvm_target_unavailable = true;
                 self.pending_wheel = 0;
@@ -844,23 +825,18 @@ impl WindowManager {
             self.enqueue_pending_button_mask();
             return;
         }
-        if let Some(ref tx) = self.get_kvm_sender() {
-            let buttons = self.kvm_mouse_buttons;
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::SendMouse {
-                    buttons,
-                    dx: 0,
-                    dy: 0,
-                    wheel: 0,
-                },
-            }) {
-                Ok(()) => {
+        let buttons = self.kvm_mouse_buttons;
+        if let Some(result) = self
+            .get_kvm_sink_mut()
+            .map(|sink| sink.send_mouse_report(buttons, 0, 0, 0))
+        {
+            match result {
+                Ok(_) => {
                     // The target now holds this mask. (The queue was empty
                     // on this path — the guard above enqueued instead.)
                     self.kvm_delivered_buttons = buttons;
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err(SinkError::Full) => {
                     debug!("KVM: mouse button report channel FULL — will retry");
                     self.enqueue_pending_button_mask();
                     // Snapshot the pre-click motion: the retry delivers it
@@ -873,7 +849,7 @@ impl WindowManager {
                     self.kvm_pending_mouse_dx = 0;
                     self.kvm_pending_mouse_dy = 0;
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.clear_pending_button_queue();
                     self.pre_click_motion = (0, 0);
@@ -952,18 +928,15 @@ impl WindowManager {
         }
         // retain() filters in place: no per-tick allocation while a release
         // is pending (this runs every about_to_wait).
-        self.pending_old_target_releases.retain(|tx| {
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::ReleaseAll,
-            }) {
-                Ok(()) => {
+        self.pending_old_target_releases.retain_mut(|sink| {
+            match sink.release_all() {
+                Ok(_) => {
                     debug!("KVM: old-target ReleaseAll retry succeeded");
                     false
                 }
                 // Still full — keep it pending and retry next tick.
-                Err(crossbeam_channel::TrySendError::Full(_)) => true,
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(SinkError::Full) => true,
+                Err(SinkError::Disconnected) => {
                     warn!("KVM: old-target channel DISCONNECTED — pending release dropped");
                     false
                 }
@@ -999,27 +972,23 @@ impl WindowManager {
         let mut should_retry_release_all = self.pending_release_all;
         let mut should_retry_key_release = self.pending_key_release;
         let mut got_disconnected = false;
-        // Clone the sender out so the borrow of self ends: the mouse-motion
-        // flush must run BETWEEN the must-deliver releases and the pending
-        // button retry, and flush_kvm_mouse needs &mut self.
-        let sender = self.get_kvm_sender().cloned();
+        // The sink is re-borrowed for each send rather than held or cloned:
+        // flush_pre_click_motion needs &mut self between sends, and cloning a
+        // boxed sink would allocate on every tick.
 
         // Retry the pending ToggleForward FIRST: the forwarding state
         // gates every other command, so it must not wait behind them.
         if let Some(value) = pending_toggle {
-            if let Some(ref tx) = sender {
-                match tx.try_send(input_forwarder::CH9329Message {
-                    id: 0,
-                    command: input_forwarder::Command::ToggleForward(value),
-                }) {
-                    Ok(()) => {
+            if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.set_forwarding(value)) {
+                match result {
+                    Ok(_) => {
                         debug!("KVM: retry ToggleForward({}) succeeded", value);
                         pending_toggle = None;
                     }
-                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    Err(SinkError::Full) => {
                         // Still full, will retry next cycle
                     }
-                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    Err(SinkError::Disconnected) => {
                         warn!("KVM: channel DISCONNECTED — target unavailable, giving up on ToggleForward retry");
                         got_disconnected = true;
                         pending_toggle = None;
@@ -1029,21 +998,19 @@ impl WindowManager {
         }
 
         if should_retry_release_all || should_retry_key_release || self.pending_button_len > 0 {
-            if let Some(ref tx) = sender {
+            if self.get_kvm_sink().is_some() {
                 // Retry pending ReleaseAll (highest priority)
                 if should_retry_release_all {
-                    match tx.try_send(input_forwarder::CH9329Message {
-                        id: 0,
-                        command: input_forwarder::Command::ReleaseAll,
-                    }) {
-                        Ok(()) => {
+                    match self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+                        None => {}
+                        Some(Ok(_)) => {
                             debug!("KVM: retry ReleaseAll succeeded");
                             should_retry_release_all = false;
                         }
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        Some(Err(SinkError::Full)) => {
                             // Still full, will retry next cycle
                         }
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        Some(Err(SinkError::Disconnected)) => {
                             warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
                             got_disconnected = true;
                             should_retry_release_all = false;
@@ -1055,18 +1022,16 @@ impl WindowManager {
 
                 // Retry pending key release
                 if should_retry_key_release && !should_retry_release_all {
-                    match tx.try_send(input_forwarder::CH9329Message {
-                        id: 0,
-                        command: input_forwarder::Command::ReleaseKeys,
-                    }) {
-                        Ok(()) => {
+                    match self.get_kvm_sink_mut().map(|sink| sink.release_keys()) {
+                        None => {}
+                        Some(Ok(_)) => {
                             debug!("KVM: retry ReleaseKeys succeeded");
                             should_retry_key_release = false;
                         }
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        Some(Err(SinkError::Full)) => {
                             // Still full, will retry next cycle
                         }
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        Some(Err(SinkError::Disconnected)) => {
                             warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
                             got_disconnected = true;
                             should_retry_release_all = false;
@@ -1112,25 +1077,20 @@ impl WindowManager {
                         while self.pending_button_len > 0 {
                             let mask = self.pending_button_masks[self.pending_button_head];
                             debug!("KVM: retrying mouse button report (buttons=0x{:02X})", mask);
-                            match tx.try_send(input_forwarder::CH9329Message {
-                                id: 0,
-                                command: input_forwarder::Command::SendMouse {
-                                    buttons: mask,
-                                    dx: 0, dy: 0, wheel: 0,
-                                },
-                            }) {
-                                Ok(()) => {
+                            match self.get_kvm_sink_mut().map(|sink| sink.send_mouse_report(mask, 0, 0, 0)) {
+                                None => break,
+                                Some(Ok(_)) => {
                                     debug!("KVM: retry mouse button report succeeded");
                                     self.dequeue_pending_button_mask();
                                     // The target now holds this mask.
                                     self.kvm_delivered_buttons = mask;
                                 }
-                                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                Some(Err(SinkError::Full)) => {
                                     // Still full: keep the rest queued and
                                     // continue from the same entry next tick.
                                     break;
                                 }
-                                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                Some(Err(SinkError::Disconnected)) => {
                                     warn!("KVM: channel DISCONNECTED — target unavailable, giving up on pending commands");
                                     got_disconnected = true;
                                     self.clear_pending_button_queue();
@@ -1196,24 +1156,17 @@ impl WindowManager {
         if !self.pending_release_all && !self.pending_key_release {
             return;
         }
-        // Clone the sender handle (an Rc-like bump) so the borrow of `self`
-        // ends here — the match arms below assign pending flags.
-        let Some(tx) = self.get_kvm_sender().cloned() else {
-            return;
-        };
         if self.pending_release_all {
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::ReleaseAll,
-            }) {
-                Ok(()) => {
+            match self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+                None => return,
+                Some(Ok(_)) => {
                     debug!("KVM: pending ReleaseAll flushed before key press");
                     self.pending_release_all = false;
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Some(Err(SinkError::Full)) => {
                     debug!("KVM: pending ReleaseAll still FULL — leaving for about_to_wait retry");
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Some(Err(SinkError::Disconnected)) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.kvm_target_unavailable = true;
                     self.pending_release_all = false;
@@ -1222,22 +1175,76 @@ impl WindowManager {
             }
         }
         if self.pending_key_release {
-            match tx.try_send(input_forwarder::CH9329Message {
-                id: 0,
-                command: input_forwarder::Command::ReleaseKeys,
-            }) {
-                Ok(()) => {
+            match self.get_kvm_sink_mut().map(|sink| sink.release_keys()) {
+                None => {}
+                Some(Ok(_)) => {
                     debug!("KVM: pending ReleaseKeys flushed before key press");
                     self.pending_key_release = false;
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Some(Err(SinkError::Full)) => {
                     debug!("KVM: pending ReleaseKeys still FULL — leaving for about_to_wait retry");
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Some(Err(SinkError::Disconnected)) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.kvm_target_unavailable = true;
                     self.pending_release_all = false;
                     self.pending_key_release = false;
+                }
+            }
+        }
+    }
+
+    /// Forward a key press to the target. The caller has already checked that
+    /// KVM is Active and the window is focused.
+    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode) {
+        // Ordering fix: a pending ReleaseAll/ReleaseKeys refers to
+        // the PREVIOUS key state. Flush it to the target BEFORE
+        // the new press goes out, so the target sees
+        // release-then-press and a late retry in about_to_wait
+        // can never release the key the user is now holding.
+        self.flush_pending_key_releases();
+        let mod_byte = self.input_manager.modifiers().to_mod_byte();
+        // A refused press is never retried, so only acceptance matters here.
+        let press_accepted = matches!(
+            self.get_kvm_sink_mut().map(|sink| sink.key_down(code, mod_byte)),
+            Some(Ok(true))
+        );
+        // An ACCEPTED press report replaced the chip's keyboard
+        // state, so any release still pending is stale: supersede
+        // it (see apply_key_press_supersede for the rule).
+        let (release_all, key_release, mouse_buttons) = apply_key_press_supersede(
+            press_accepted,
+            self.pending_release_all,
+            self.pending_key_release,
+        );
+        self.pending_release_all = release_all;
+        self.pending_key_release = key_release;
+        if mouse_buttons {
+            // The superseded ReleaseAll also owned the mouse-button
+            // release: re-send the (now all-up) button mask so the
+            // target's mouse buttons are not left stuck down.
+            // Enqueued on the pending button queue — the retry
+            // path in about_to_wait sends it in order.
+            self.enqueue_pending_button_mask();
+        }
+    }
+
+    /// Forward a key release to the target, clearing its latched key state.
+    /// This is a must-deliver command: if Full, set pending flag for retry.
+    fn forward_kvm_key_release(&mut self, code: winit::keyboard::KeyCode) {
+        let mod_byte = self.input_manager.modifiers().to_mod_byte();
+        if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.key_up(code, mod_byte)) {
+            match result {
+                Ok(_) => {
+                    debug!("KVM: ReleaseKeys sent on key up");
+                }
+                Err(SinkError::Full) => {
+                    debug!("KVM: ReleaseKeys channel FULL — will retry");
+                    self.pending_key_release = true;
+                }
+                Err(SinkError::Disconnected) => {
+                    warn!("KVM: channel DISCONNECTED — target unavailable");
+                    self.kvm_target_unavailable = true;
                 }
             }
         }
@@ -1321,8 +1328,8 @@ impl WindowManager {
             // Ordering fix: the pending must-deliver flags (ReleaseAll /
             // ReleaseKeys / mouse-button resend) belong to the OLD target,
             // and any key/button still held was pressed on the OLD target.
-            // Best-effort flush a ReleaseAll to the current sender NOW —
-            // while get_kvm_sender() still points at the old target.
+            // Best-effort flush a ReleaseAll to the current sink NOW —
+            // while get_kvm_sink_mut() still points at the old target.
             // This used to be gated on the pending flags alone: a key or
             // button held WITHOUT a pending flag stayed stuck down on the
             // OLD target, and the tracked button mask leaked into the NEW
@@ -1335,18 +1342,12 @@ impl WindowManager {
                 || self.pending_key_release
                 || self.pending_button_len > 0;
             if kvm_busy {
-                // Clone the sender out so the old-target release can be kept
-                // pending without a borrow conflict on self.
-                let old_sender = self.get_kvm_sender().cloned();
-                if let Some(ref tx) = old_sender {
-                    match tx.try_send(input_forwarder::CH9329Message {
-                        id: 0,
-                        command: input_forwarder::Command::ReleaseAll,
-                    }) {
-                        Ok(()) => {
+                if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+                    match result {
+                        Ok(_) => {
                             debug!("KVM: feed switch — ReleaseAll flushed to old target");
                         }
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        Err(SinkError::Full) => {
                             // Do NOT drop it: a held key would stay stuck on
                             // the old target. Keep the release for the OLD
                             // target's sender and retry it every tick until
@@ -1354,15 +1355,17 @@ impl WindowManager {
                             warn!("KVM: feed switch — channel FULL, old-target ReleaseAll kept pending for retry");
                             // One entry per channel: repeated switches away
                             // from a still-Full target must not stack copies.
-                            if !self
-                                .pending_old_target_releases
-                                .iter()
-                                .any(|p| p.same_channel(tx))
-                            {
-                                self.pending_old_target_releases.push(tx.clone());
+                            if let Some(old_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
+                                if !self
+                                    .pending_old_target_releases
+                                    .iter()
+                                    .any(|p| p.same_channel(old_sink.as_ref()))
+                                {
+                                    self.pending_old_target_releases.push(old_sink);
+                                }
                             }
                         }
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        Err(SinkError::Disconnected) => {
                             warn!("KVM: feed switch — channel DISCONNECTED, old-target release dropped");
                         }
                     }
@@ -1396,12 +1399,14 @@ impl WindowManager {
             // AFTER a fresh key press and release a key the user is holding.
             // Hand it to the current target's must-deliver ReleaseAll instead,
             // which key presses supersede.
-            if let Some(new_tx) = self.get_kvm_sender().cloned() {
-                let before = self.pending_old_target_releases.len();
-                self.pending_old_target_releases
-                    .retain(|p| !p.same_channel(&new_tx));
-                if self.pending_old_target_releases.len() != before {
-                    self.pending_release_all = true;
+            if !self.pending_old_target_releases.is_empty() {
+                if let Some(new_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
+                    let before = self.pending_old_target_releases.len();
+                    self.pending_old_target_releases
+                        .retain(|p| !p.same_channel(new_sink.as_ref()));
+                    if self.pending_old_target_releases.len() != before {
+                        self.pending_release_all = true;
+                    }
                 }
             }
 
@@ -2386,56 +2391,9 @@ impl WindowAppHandler {
             let focused = self.wm.is_focused();
             if kvm_active && focused {
                 if event.state == winit::event::ElementState::Pressed {
-                    // Ordering fix: a pending ReleaseAll/ReleaseKeys refers to
-                    // the PREVIOUS key state. Flush it to the target BEFORE
-                    // the new press goes out, so the target sees
-                    // release-then-press and a late retry in about_to_wait
-                    // can never release the key the user is now holding.
-                    self.wm.flush_pending_key_releases();
-                    let mut press_accepted = false;
-                    if let Some(sender) = self.wm.get_kvm_sender() {
-                        let mod_byte = self.wm.input_manager.modifiers().to_mod_byte();
-                        press_accepted = forward_keyboard_input(&code, mod_byte, sender);
-                    }
-                    // An ACCEPTED press report replaced the chip's keyboard
-                    // state, so any release still pending is stale: supersede
-                    // it (see apply_key_press_supersede for the rule).
-                    let (release_all, key_release, mouse_buttons) = apply_key_press_supersede(
-                        press_accepted,
-                        self.wm.pending_release_all,
-                        self.wm.pending_key_release,
-                    );
-                    self.wm.pending_release_all = release_all;
-                    self.wm.pending_key_release = key_release;
-                    if mouse_buttons {
-                        // The superseded ReleaseAll also owned the mouse-button
-                        // release: re-send the (now all-up) button mask so the
-                        // target's mouse buttons are not left stuck down.
-                        // Enqueued on the pending button queue — the retry
-                        // path in about_to_wait sends it in order.
-                        self.wm.enqueue_pending_button_mask();
-                    }
+                    self.wm.forward_kvm_key_press(code);
                 } else {
-                    // KeyUp — send a release to clear the CH9329's latched key state.
-                    // This is a must-deliver command: if Full, set pending flag for retry.
-                    if let Some(ref tx) = self.wm.get_kvm_sender() {
-                        match tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ReleaseKeys,
-                        }) {
-                            Ok(()) => {
-                                debug!("KVM: ReleaseKeys sent on key up");
-                            }
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                debug!("KVM: ReleaseKeys channel FULL — will retry");
-                                self.wm.pending_key_release = true;
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable");
-                                self.wm.kvm_target_unavailable = true;
-                            }
-                        }
-                    }
+                    self.wm.forward_kvm_key_release(code);
                 }
             } else if event.state == winit::event::ElementState::Pressed {
                 debug!("handle_keyboard_input: key {:?} NOT forwarded — kvm_active={}, focused={}", code, kvm_active, focused);
@@ -2564,19 +2522,16 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Bug 3: Release keys on focus loss while KVM is Active to prevent stuck modifiers.
                 if !*focused && self.wm.kvm_active_state() {
                     debug!("KVM: focus lost while Active — queuing ReleaseAll to prevent stuck keys");
-                    if let Some(ref tx) = self.wm.get_kvm_sender() {
-                        match tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ReleaseAll,
-                        }) {
-                            Ok(()) => {
+                    if let Some(result) = self.wm.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+                        match result {
+                            Ok(_) => {
                                 debug!("KVM: ReleaseAll sent on focus loss");
                             }
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            Err(SinkError::Full) => {
                                 debug!("KVM: ReleaseAll channel FULL — will retry");
                                 self.wm.pending_release_all = true;
                             }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            Err(SinkError::Disconnected) => {
                                 warn!("KVM: channel DISCONNECTED — target unavailable");
                                 self.wm.kvm_target_unavailable = true;
                             }
@@ -2610,11 +2565,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Bug 3: Best-effort ReleaseAll on exit to prevent stuck keys on target.
                 if self.wm.kvm_active_state() {
                     debug!("KVM: app exiting — best-effort ReleaseAll to prevent stuck keys");
-                    if let Some(ref tx) = self.wm.get_kvm_sender() {
-                        let _ = tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ReleaseAll,
-                        });
+                    if let Some(sink) = self.wm.get_kvm_sink_mut() {
+                        let _ = sink.release_all();
                     }
                 }
                 event_loop.exit();
@@ -2768,15 +2720,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // current target. Errors are ignored (the app is exiting);
                 // never block the event loop — try_send only.
                 if self.wm.kvm_active_state() {
-                    if let Some(ref tx) = self.wm.get_kvm_sender() {
-                        let _ = tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ReleaseAll,
-                        });
-                        let _ = tx.try_send(input_forwarder::CH9329Message {
-                            id: 0,
-                            command: input_forwarder::Command::ToggleForward(false),
-                        });
+                    if let Some(sink) = self.wm.get_kvm_sink_mut() {
+                        let _ = sink.release_all();
+                        let _ = sink.set_forwarding(false);
                         debug!("KVM: Shutdown — best-effort ReleaseAll + ToggleForward(false) sent");
                     }
                 }
@@ -3133,7 +3079,8 @@ mod tests {
 
         active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
         cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
-        overlay_redraw_due, AppConfig, WindowConfig, WindowManager,
+        overlay_redraw_due, AppConfig, Ch9329Sink, KvmManager, KvmState, SinkError,
+        WindowConfig, WindowManager,
     };
 
     use crate::config::Edge;
@@ -3408,8 +3355,8 @@ mod tests {
         full_tx.try_send(msg()).expect("filler");
         let (dead_tx, dead_rx) = crossbeam_channel::bounded::<input_forwarder::CH9329Message>(1);
         drop(dead_rx);
-        wm.pending_old_target_releases.push(full_tx);
-        wm.pending_old_target_releases.push(dead_tx);
+        wm.pending_old_target_releases.push(Box::new(Ch9329Sink::new(full_tx)));
+        wm.pending_old_target_releases.push(Box::new(Ch9329Sink::new(dead_tx)));
 
         wm.retry_pending_kvm_must_deliver();
         assert_eq!(
@@ -4746,6 +4693,188 @@ mod tests {
         assert!(wm.kvm_target_unavailable);
         assert!(!wm.pending_release_all);
         assert!(!wm.pending_key_release);
+    }
+
+    // Call-site routing: what WindowManager asks of its InputSink.
+
+    use crate::input_sink::fake::{Call, RecordingSink};
+    use winit::keyboard::KeyCode;
+
+    fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
+        let fake = RecordingSink::default();
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            2,
+        );
+        wm.kvm_sender = Some(Box::new(fake.clone()));
+        wm.kvm_active = true;
+        (wm, fake)
+    }
+
+    fn report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Call {
+        Call::MouseReport { buttons, dx, dy, wheel }
+    }
+
+    #[test]
+    fn sink_receives_key_down_and_up() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.forward_kvm_key_press(KeyCode::KeyA);
+        wm.forward_kvm_key_release(KeyCode::KeyA);
+        assert_eq!(
+            fake.take(),
+            vec![Call::KeyDown(KeyCode::KeyA, 0), Call::KeyUp(KeyCode::KeyA, 0)]
+        );
+    }
+
+    #[test]
+    fn sink_full_on_key_up_is_retried_as_release_keys() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.fail_next(SinkError::Full);
+        wm.forward_kvm_key_release(KeyCode::KeyA);
+        assert!(wm.pending_key_release);
+        wm.retry_pending_kvm_must_deliver();
+        assert!(!wm.pending_key_release);
+        assert_eq!(fake.take(), vec![Call::KeyUp(KeyCode::KeyA, 0), Call::ReleaseKeys]);
+    }
+
+    #[test]
+    fn sink_disconnect_on_key_up_latches_unavailable() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.fail_next(SinkError::Disconnected);
+        wm.forward_kvm_key_release(KeyCode::KeyA);
+        assert!(wm.kvm_target_unavailable);
+        assert!(!wm.pending_key_release);
+    }
+
+    #[test]
+    fn sink_pending_releases_precede_key_down() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.forward_kvm_key_press(KeyCode::KeyB);
+        assert_eq!(
+            fake.take(),
+            vec![Call::ReleaseAll, Call::ReleaseKeys, Call::KeyDown(KeyCode::KeyB, 0)]
+        );
+    }
+
+    #[test]
+    fn sink_accepted_key_down_supersedes_pending_release_all() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.pending_release_all = true;
+        fake.fail_next(SinkError::Full);
+        wm.forward_kvm_key_press(KeyCode::KeyB);
+        assert_eq!(fake.take(), vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]);
+        assert!(!wm.pending_release_all);
+        assert_eq!(wm.pending_button_len, 1, "the mouse-button release survives as a resend");
+    }
+
+    #[test]
+    fn sink_refused_key_down_keeps_pending_release_all() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.pending_release_all = true;
+        fake.fail_next(SinkError::Full); // the flush
+        fake.fail_next(SinkError::Full); // the press
+        wm.forward_kvm_key_press(KeyCode::KeyB);
+        assert!(wm.pending_release_all);
+        assert_eq!(wm.pending_button_len, 0);
+    }
+
+    #[test]
+    fn sink_receives_mouse_move_in_clamped_steps() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.kvm_delivered_buttons = 0x02;
+        wm.kvm_mouse_buttons = 0x02;
+        wm.kvm_pending_mouse_dx = 200;
+        wm.kvm_pending_mouse_dy = -30;
+        wm.flush_kvm_mouse(false);
+        wm.flush_kvm_mouse(false);
+        assert_eq!(fake.take(), vec![report(0x02, 127, -30, 0), report(0x02, 73, 0, 0)]);
+    }
+
+    #[test]
+    fn sink_receives_click_after_pending_motion() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.kvm_pending_mouse_dx = 10;
+        wm.forward_mouse_button(0x01, true);
+        wm.forward_mouse_button(0x01, false);
+        assert_eq!(
+            fake.take(),
+            vec![report(0, 10, 0, 0), report(0x01, 0, 0, 0), report(0, 0, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn sink_full_on_click_replays_press_then_release() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.fail_next(SinkError::Full);
+        wm.forward_mouse_button(0x01, true);
+        wm.forward_mouse_button(0x01, false);
+        assert_eq!(fake.take(), vec![report(0x01, 0, 0, 0)]);
+        assert_eq!(wm.pending_button_len, 2);
+        wm.retry_pending_kvm_must_deliver();
+        assert_eq!(fake.take(), vec![report(0x01, 0, 0, 0), report(0, 0, 0, 0)]);
+        assert_eq!(wm.pending_button_len, 0);
+    }
+
+    #[test]
+    fn sink_receives_scroll_with_delivered_mask() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.kvm_delivered_buttons = 0x04;
+        wm.kvm_mouse_buttons = 0x04;
+        wm.send_kvm_wheel(-4);
+        assert_eq!(fake.take(), vec![report(0x04, 0, 0, -4)]);
+    }
+
+    #[test]
+    fn sink_receives_release_all_on_toggle_to_passive() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.kvm_state = KvmState::Active;
+        wm.set_kvm_state(KvmState::Passive);
+        assert_eq!(fake.take(), vec![Call::SetForwarding(false), Call::ReleaseAll]);
+        wm.set_kvm_state(KvmState::Active);
+        assert_eq!(fake.take(), vec![Call::SetForwarding(true)]);
+    }
+
+    #[test]
+    fn sink_full_on_toggle_to_passive_is_retried_in_order() {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.kvm_state = KvmState::Active;
+        fake.fail_next(SinkError::Full);
+        fake.fail_next(SinkError::Full);
+        wm.set_kvm_state(KvmState::Passive);
+        fake.take();
+        assert_eq!(wm.pending_toggle_forward, Some(false));
+        assert!(wm.pending_release_all);
+        wm.retry_pending_kvm_must_deliver();
+        assert_eq!(fake.take(), vec![Call::SetForwarding(false), Call::ReleaseAll]);
+        assert_eq!(wm.pending_toggle_forward, None);
+        assert!(!wm.pending_release_all);
+    }
+
+    #[test]
+    fn sink_of_old_target_gets_release_all_retry_after_feed_switch() {
+        let (old, new) = (RecordingSink::default(), RecordingSink::default());
+        let (mut wm, legacy) = wm_with_fake_sink();
+        let mut manager =
+            KvmManager::with_sinks(vec![Box::new(old.clone()), Box::new(new.clone())]);
+        manager.set_active_kvm_state(KvmState::Active);
+        wm.set_kvm_manager(manager);
+
+        old.fail_next(SinkError::Full);
+        wm.switch_feed(2);
+        assert_eq!(old.take(), vec![Call::ReleaseAll]);
+        assert_eq!(wm.pending_old_target_releases.len(), 1);
+
+        wm.retry_pending_kvm_must_deliver();
+        assert_eq!(old.take(), vec![Call::ReleaseAll]);
+        assert!(wm.pending_old_target_releases.is_empty());
+        assert_eq!(new.take(), vec![], "nothing is sent to the new target");
+        assert_eq!(legacy.take(), vec![], "the manager's target wins over the legacy sink");
     }
 
     #[test]
