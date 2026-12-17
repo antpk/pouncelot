@@ -79,11 +79,18 @@ impl GameStreamProvider {
     ///
     /// Returns `None` for unknown formats (the caller logs and requests IDR).
     fn map_video_format(format: i32) -> Option<Id> {
-        match format {
-            FORMAT_H264 => Some(Id::H264),
-            FORMAT_H265 => Some(Id::HEVC),
-            FORMAT_AV1 => Some(Id::AV1),
-            _ => None,
+        // The FORMAT_* constants are Limelight's VIDEO_FORMAT_MASK_* family
+        // masks; moonlight reports one concrete profile bit (e.g.
+        // VIDEO_FORMAT_H264 = 0x1, VIDEO_FORMAT_H265 = 0x100), so test bits
+        // rather than comparing for equality.
+        if format & FORMAT_H264 != 0 {
+            Some(Id::H264)
+        } else if format & FORMAT_H265 != 0 {
+            Some(Id::HEVC)
+        } else if format & FORMAT_AV1 != 0 {
+            Some(Id::AV1)
+        } else {
+            None
         }
     }
 

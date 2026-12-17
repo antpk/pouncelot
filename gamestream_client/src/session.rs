@@ -13,6 +13,10 @@ use crossbeam::channel::{Receiver, Sender};
 use crate::error::SessionError;
 use crate::host::ServerInfo;
 
+/// `AUDIO_CONFIGURATION_STEREO` from Limelight.h:
+/// `MAKE_AUDIO_CONFIGURATION(2, 0x3)` = `(0x3 << 16) | (2 << 8) | 0xCA`.
+const AUDIO_CONFIGURATION_STEREO: i32 = (0x3 << 16) | (2 << 8) | 0xCA;
+
 /// Configuration for a GameStream session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -26,7 +30,17 @@ pub struct SessionConfig {
     pub bitrate_kbps: u32,
     /// Application ID (from `/applist`).
     pub app_id: u32,
+    /// Codecs to offer the host, as a `VIDEO_FORMAT_*` bitmask
+    /// (see [`VIDEO_FORMATS_AUTO`], [`VIDEO_FORMAT_H264`], [`VIDEO_FORMAT_H265`]).
+    pub video_formats: i32,
 }
+
+/// `VIDEO_FORMAT_H264` from Limelight.h (H.264 High profile).
+pub const VIDEO_FORMAT_H264: i32 = 0x0000_0001;
+/// `VIDEO_FORMAT_H265` from Limelight.h (HEVC Main profile).
+pub const VIDEO_FORMAT_H265: i32 = 0x0000_0100;
+/// Offer H.264 and HEVC and let the host choose. AV1 is not offered yet.
+pub const VIDEO_FORMATS_AUTO: i32 = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265;
 
 /// A decoded video frame received from the host.
 #[derive(Debug, Clone)]
@@ -95,6 +109,14 @@ static SESSION_STATE: AtomicI32 = AtomicI32::new(0);
 /// Flag set by `stop()` to request termination.
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 
+/// Set by `connectionTerminated` when the host ends the stream or the
+/// connection drops; wakes the session thread so it can clean up.
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+/// Codec moonlight negotiated with the host (`VIDEO_FORMAT_*`), recorded in
+/// `dr_setup` and attached to every frame so the decoder knows what it gets.
+static VIDEO_FORMAT: AtomicI32 = AtomicI32::new(0);
+
 /// Owns a GameStream session running on a dedicated thread.
 ///
 /// Drop calls [`Session::stop`] to cleanly terminate the session.
@@ -137,6 +159,7 @@ impl Session {
         // Reset state.
         SESSION_STATE.store(0, Ordering::SeqCst);
         STOP_FLAG.store(false, Ordering::SeqCst);
+        TERMINATED.store(false, Ordering::SeqCst);
 
         // Create channels.
         let (video_tx, video_rx) = crossbeam::channel::bounded(8);
@@ -234,9 +257,11 @@ impl Session {
             stream_config.bitrate = config_clone.bitrate_kbps as i32;
             stream_config.packetSize = 1392;
             stream_config.streamingRemotely = 2; // STREAM_CFG_AUTO
-            // AUDIO_CONFIGURATION_STEREO = ((3 << 16) | (2 << 8) | 0xCA).
-            stream_config.audioConfiguration = 0xCA_02_00_03u32 as i32;
-            stream_config.supportedVideoFormats = 0x00000101; // VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265
+            // AUDIO_CONFIGURATION_STEREO = MAKE_AUDIO_CONFIGURATION(2, 0x3)
+            // = (0x3 << 16) | (2 << 8) | 0xCA. The low byte must be the 0xCA
+            // magic or LiStartConnection rejects it with -1 before any stage.
+            stream_config.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
+            stream_config.supportedVideoFormats = config_clone.video_formats;
             stream_config.colorSpace = 1; // COLORSPACE_REC_709
             stream_config.colorRange = 0; // COLOR_RANGE_LIMITED
             stream_config.encryptionFlags = -1i32; // ENCFLG_ALL (0xFFFFFFFF)
@@ -308,6 +333,22 @@ impl Session {
                 }
             }
 
+            if result == 0 {
+                // LiStartConnection returns once the stream is up; moonlight
+                // keeps streaming on its own threads and calls our callbacks.
+                // Keep the handlers (and so the frame channels) alive until
+                // the caller stops the session or the host ends it, then tear
+                // the connection down from this thread.
+                while !STOP_FLAG.load(Ordering::SeqCst) && !TERMINATED.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                log::debug!("stopping GameStream connection");
+                // SAFETY: the connection was started successfully above and is
+                // stopped exactly once, from the thread that started it (never
+                // from a moonlight callback).
+                unsafe { moonlight_sys::LiStopConnection() };
+            }
+
             // Clear handlers.
             if let Some(cell) = HANDLERS.get() {
                 if let Ok(mut lock) = cell.lock() {
@@ -337,7 +378,7 @@ impl Session {
     /// Stop the session and wait for the thread to finish.
     ///
     /// If the session is still starting, calls `LiInterruptConnection`.
-    /// If connected, calls `LiStopConnection`. Always joins the thread.
+    /// If connected, signals the session thread, which calls `LiStopConnection`. Always joins the thread.
     pub fn stop(&mut self) -> Result<(), SessionError> {
         STOP_FLAG.store(true, Ordering::SeqCst);
 
@@ -347,12 +388,9 @@ impl Session {
             log::debug!("interrupting pending LiStartConnection");
             // SAFETY: LiInterruptConnection is safe to call at any time.
             unsafe { moonlight_sys::LiInterruptConnection() };
-        } else if state == 1 {
-            // Connected: stop.
-            log::debug!("stopping connected session");
-            // SAFETY: LiStopConnection is safe to call when connected.
-            unsafe { moonlight_sys::LiStopConnection() };
         }
+        // Once connected, the session thread sees STOP_FLAG and calls
+        // LiStopConnection itself.
 
         // Join the thread.
         if let Some(handle) = self.join_handle.take() {
@@ -405,7 +443,7 @@ impl Drop for Session {
 
 /// Video decoder setup callback.
 extern "C" fn dr_setup(
-    _video_format: i32,
+    video_format: i32,
     width: i32,
     height: i32,
     redraw_rate: i32,
@@ -413,8 +451,8 @@ extern "C" fn dr_setup(
     _dr_flags: i32,
 ) -> i32 {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        log::debug!("dr_setup: {width}x{height} @ {redraw_rate}Hz");
-        // Store video format for later use (simplified: always H.264).
+        log::debug!("dr_setup: format {video_format:#010x}, {width}x{height} @ {redraw_rate}Hz");
+        VIDEO_FORMAT.store(video_format, Ordering::SeqCst);
         0
     }));
     result.unwrap_or(-1)
@@ -475,7 +513,7 @@ extern "C" fn dr_submit_decode_unit(decode_unit: moonlight_sys::PDECODE_UNIT) ->
                         data,
                         frame_type: du.frameType,
                         frame_number: du.frameNumber,
-                        video_format: 0, // Simplified: always H.264.
+                        video_format: VIDEO_FORMAT.load(Ordering::SeqCst),
                     };
                     match handlers.video_tx.try_send(frame) {
                         Ok(()) => return 0, // DR_OK
@@ -632,6 +670,7 @@ extern "C" fn cl_connection_started() {
 
 /// Connection listener: connection terminated.
 extern "C" fn cl_connection_terminated(code: i32) {
+    TERMINATED.store(true, Ordering::SeqCst);
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
         if let Some(cell) = HANDLERS.get() {
             if let Ok(lock) = cell.lock() {
@@ -692,6 +731,7 @@ mod tests {
             fps: 60,
             bitrate_kbps: 10_000,
             app_id: 1,
+            video_formats: VIDEO_FORMATS_AUTO,
         }
     }
 
@@ -912,5 +952,15 @@ mod tests {
         // Restore global state.
         let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
         *slot = None;
+    }
+}
+#[cfg(test)]
+mod audio_config_tests {
+    #[test]
+    fn stereo_audio_configuration_has_magic_low_byte() {
+        // LiStartConnection rejects any audioConfiguration whose low byte is
+        // not 0xCA (MAGIC_BYTE_FROM_AUDIO_CONFIG) with -1.
+        assert_eq!(super::AUDIO_CONFIGURATION_STEREO, 0x0003_02CA);
+        assert_eq!(super::AUDIO_CONFIGURATION_STEREO & 0xFF, 0xCA);
     }
 }

@@ -28,7 +28,7 @@ use log::{debug, info, warn};
 use core_pipeline::VideoCaptureProvider;
 use ffmpeg_next as ffmpeg;
 use gamestream_client::{App, ClientIdentity, HostClient, Session, SessionConfig, SessionEvent};
-use project_x_config::{ConfigDevice, GameStreamConfig, YuvColorMatrix, YuvColorRange};
+use project_x_config::{ConfigDevice, GameStreamCodec, GameStreamConfig, YuvColorMatrix, YuvColorRange};
 use project_x_types::PoolBuffer;
 
 /// Why a network feed could not be started. Each variant maps to an
@@ -100,6 +100,22 @@ pub fn session_config(gs: &GameStreamConfig, app_id: u32) -> SessionConfig {
         fps: gs.fps,
         bitrate_kbps: gs.bitrate_kbps,
         app_id,
+        video_formats: video_formats_for(gs.codec),
+    }
+}
+
+/// Map the configured codec to the `VIDEO_FORMAT_*` mask offered to the host.
+/// AV1 is not supported yet; it falls back to auto with a warning.
+fn video_formats_for(codec: GameStreamCodec) -> i32 {
+    use gamestream_client::session::{VIDEO_FORMATS_AUTO, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265};
+    match codec {
+        GameStreamCodec::Auto => VIDEO_FORMATS_AUTO,
+        GameStreamCodec::H264 => VIDEO_FORMAT_H264,
+        GameStreamCodec::Hevc => VIDEO_FORMAT_H265,
+        GameStreamCodec::Av1 => {
+            warn!("codec: av1 is not supported yet; offering H.264/HEVC instead");
+            VIDEO_FORMATS_AUTO
+        }
     }
 }
 
