@@ -151,6 +151,50 @@ fn toggle_envelope_alpha(elapsed: Duration) -> f32 {
     }
 }
 
+/// The running fade of the not-live dim: when it started and which way it
+/// runs. Recorded by [`Overlay::set_network_status`] on a visible ↔ hidden
+/// transition; `None` means settled (dim off, or a not-live → not-live
+/// change that leaves the previous fade running).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DimFade {
+    start: Instant,
+    /// true = fading in toward the full dim; false = fading out toward none.
+    fading_in: bool,
+}
+
+/// Not-live dim alpha (0.0..=1.0, scaled by `NOT_LIVE_DIM` when painted) at
+/// time `now`, from the running fade: `fading_in` eases 0 → 1 over
+/// `DIM_FADE_IN_MS` and holds at 1; `fading_out` eases 1 → 0 over
+/// `DIM_FADE_OUT_MS` and holds at 0. `None` means no dim. Pure function of
+/// `(fade, now)` so the fade boundaries can be tested without sleeping.
+fn not_live_dim_alpha(fade: Option<DimFade>, now: Instant) -> f32 {
+    match fade {
+        None => 0.0,
+        Some(fade) => {
+            let elapsed = now.saturating_duration_since(fade.start).as_secs_f32();
+            if fade.fading_in {
+                (elapsed / (DIM_FADE_IN_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+            } else {
+                (1.0 - elapsed / (DIM_FADE_OUT_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Network pill entrance progress (0.0..=1.0) at time `now`: eases 0 → 1
+/// over `PILL_ENTRANCE_MS` from `since` (when the pill first became
+/// visible), and holds at 1.0. `None` (pill hidden) gives 0.0. Drives both
+/// the pill fade and its upward slide. Pure function of `(since, now)`.
+fn pill_entrance_alpha(since: Option<Instant>, now: Instant) -> f32 {
+    match since {
+        None => 0.0,
+        Some(since) => (
+            now.saturating_duration_since(since).as_secs_f32() / (PILL_ENTRANCE_MS as f32 / 1000.0)
+        )
+            .clamp(0.0, 1.0),
+    }
+}
+
 /// Lays out `text` without wrapping so callers can measure and paint it.
 fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
     ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, color))
@@ -361,6 +405,16 @@ pub struct Overlay {
     /// Network (gamestream) feed status line shown in the bottom-left
     /// (story 5.1). `None` for V4L2 and mock feeds — nothing new is drawn.
     pub network_status: Option<NetworkFeedStatus>,
+    /// Running fade of the not-live dim over the picture. Set by
+    /// [`Overlay::set_network_status`] on a visible ↔ hidden transition;
+    /// see [`not_live_dim_alpha`].
+    dim_fade: Option<DimFade>,
+    /// When the network status pill (and its spinner) first became visible.
+    /// Drives the pill entrance fade/slide ([`pill_entrance_alpha`]) and the
+    /// spinner rotation phase; `None` while the pill is hidden. Not reset by
+    /// not-live → not-live changes, so the spinner keeps rotating smoothly
+    /// across a fresh reconnect countdown.
+    network_pill_since: Option<Instant>,
 }
 
 impl Default for Overlay {
@@ -385,6 +439,8 @@ impl Default for Overlay {
             kvm_toggle_flash: None,
             kvm_connection_status: None,
             network_status: None,
+            dim_fade: None,
+            network_pill_since: None,
         }
     }
 }
@@ -460,8 +516,43 @@ impl Overlay {
 
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
         if self.network_status != status {
-            self.state_generation += 1;
+            let was_visible = self.visible_network_status().is_some();
             self.network_status = status;
+            let now = Instant::now();
+            match (was_visible, self.visible_network_status().is_some()) {
+                // The pill appears: fade the dim in and animate the pill in.
+                (false, true) => {
+                    self.dim_fade = Some(DimFade { start: now, fading_in: true });
+                    self.network_pill_since = Some(now);
+                }
+                // The pill disappears: fade the dim out (revealing the new
+                // picture) and reset the entrance for a later appearance.
+                // The pill itself just stops being drawn.
+                (true, false) => {
+                    self.dim_fade = Some(DimFade { start: now, fading_in: false });
+                    self.network_pill_since = None;
+                }
+                // Not-live → not-live (e.g. Connecting → Reconnecting): the
+                // dim stays where it is and the pill does not re-enter, so
+                // the spinner keeps its phase across the countdown tick.
+                _ => {}
+            }
+            self.state_generation += 1;
+        }
+    }
+
+    /// Test/verification helper: backdate the network-status animation
+    /// timestamps (dim fade and pill entrance) by `d`, so a render right
+    /// after [`Overlay::set_network_status`] sees the animations as already
+    /// complete. Not part of the stable API — GPU render tests use it to
+    /// check the settled picture without sleeping.
+    #[doc(hidden)]
+    pub fn backdate_network_animations(&mut self, d: Duration) {
+        if let Some(fade) = &mut self.dim_fade {
+            fade.start = fade.start.checked_sub(d).unwrap_or_else(Instant::now);
+        }
+        if let Some(since) = &mut self.network_pill_since {
+            *since = since.checked_sub(d).unwrap_or_else(Instant::now);
         }
     }
 
@@ -629,6 +720,48 @@ impl Overlay {
             || self.has_active_feedback()
             || self.has_kvm_toggle_flash()
             || self.has_telemetry()
+            || self.network_animation_live()
+    }
+
+    /// Whether a network-status animation is still running and needs
+    /// repaints while no video frames arrive: a dim fade in progress, the
+    /// pill entrance in progress, or the activity spinner visible (it
+    /// rotates continuously, so Connecting/Reconnecting keep frames coming;
+    /// the static error states do not).
+    fn network_animation_live(&self) -> bool {
+        let now = Instant::now();
+        let dim_running = match self.dim_fade {
+            Some(fade) => {
+                let budget = if fade.fading_in {
+                    DIM_FADE_IN_MS
+                } else {
+                    DIM_FADE_OUT_MS
+                };
+                now.saturating_duration_since(fade.start) < Duration::from_millis(budget)
+            }
+            None => false,
+        };
+        let entrance_running = self
+            .network_pill_since
+            .map(|since| {
+                now.saturating_duration_since(since) < Duration::from_millis(PILL_ENTRANCE_MS)
+            })
+            .unwrap_or(false);
+        dim_running || entrance_running || self.spinner_visible()
+    }
+
+    /// Whether the activity spinner is drawn: the visible status is one that
+    /// is still working toward a live stream (Connecting, Reconnecting).
+    /// Error states (NotPaired, HostUnreachable, StreamFailed) show none.
+    fn spinner_visible(&self) -> bool {
+        self.visible_network_status()
+            .map(|s| {
+                matches!(
+                    s,
+                    NetworkFeedStatus::Connecting | NetworkFeedStatus::Reconnecting { .. }
+                )
+            })
+            .unwrap_or(false)
     }
 
     /// Render the overlay using egui.
@@ -665,8 +798,11 @@ impl Overlay {
     /// does not look like a live stream. Painted first, under every other
     /// overlay element.
     fn render_not_live_dim(&self, p: &egui::Painter, viewport: Rect) {
-        if self.visible_network_status().is_some() {
-            p.rect_filled(viewport, 0.0, NOT_LIVE_DIM);
+        // Alpha-driven rather than visibility-driven: the fade-out keeps
+        // painting over the picture while the (now live) stream is revealed.
+        let alpha = not_live_dim_alpha(self.dim_fade, Instant::now());
+        if alpha > 0.0 {
+            p.rect_filled(viewport, 0.0, with_alpha(NOT_LIVE_DIM, alpha));
         }
     }
 
@@ -931,14 +1067,22 @@ impl Overlay {
         let Some(status) = self.visible_network_status() else {
             return;
         };
+        let now = Instant::now();
+        let entrance = pill_entrance_alpha(self.network_pill_since, now);
+        if entrance <= 0.0 {
+            return;
+        }
         let offset = self.telemetry_offset(p.ctx(), viewport);
-        paint_status_pill(
+        paint_network_pill(
             p,
             viewport,
             &status.display(),
             network_status_color(status),
             offset,
             NETWORK_PILL_TEXT_SIZE,
+            self.spinner_visible(),
+            entrance,
+            self.network_pill_since.unwrap_or(now),
         );
     }
 
@@ -1049,6 +1193,23 @@ const NETWORK_PILL_TEXT_SIZE: f32 = 30.0;
 /// Dim laid over the last video frame while a network feed is not live.
 const NOT_LIVE_DIM: Color32 = Color32::from_black_alpha(140);
 
+/// Dim fade-in (feed stops being live) and fade-out (feed goes live again),
+/// in milliseconds — the new picture is revealed by the fade-out.
+const DIM_FADE_IN_MS: u64 = 250;
+const DIM_FADE_OUT_MS: u64 = 400;
+
+/// Network pill entrance: fade-in duration and upward slide distance at
+/// scale 1.0, in milliseconds and points.
+const PILL_ENTRANCE_MS: u64 = 200;
+const PILL_SLIDE_PX: f32 = 12.0;
+
+/// Activity spinner: dot count, ring and dot radii at scale 1.0, and the
+/// rotation period.
+const SPINNER_DOTS: usize = 8;
+const SPINNER_RING_RADIUS: f32 = 9.0;
+const SPINNER_DOT_RADIUS: f32 = 3.0;
+const SPINNER_PERIOD_MS: u64 = 1000;
+
 /// Pill padding, proportional to its text size.
 fn pill_padding(viewport: Rect, text_size: f32) -> Vec2 {
     Vec2::new(16.0, 8.0) * ui_scale(viewport) * (text_size / PILL_TEXT_SIZE)
@@ -1077,6 +1238,68 @@ fn paint_status_pill(
     let pill = Rect::from_min_size(Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y), size);
     p.rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
     p.galley(pill.min + pad, galley, color);
+}
+
+/// Paints the bottom-left network status pill with its entrance animation:
+/// fades in over `PILL_ENTRANCE_MS` (`entrance` 0..=1) while sliding up
+/// `PILL_SLIDE_PX` (at scale 1) into place. When `spinner` is set, the pill
+/// leaves room on the left for the activity spinner ([`paint_spinner`]),
+/// whose phase is derived from `pill_since` (one rotation per second).
+#[allow(clippy::too_many_arguments)]
+fn paint_network_pill(
+    p: &egui::Painter,
+    viewport: Rect,
+    text: &str,
+    color: Color32,
+    bottom_offset: f32,
+    text_size: f32,
+    spinner: bool,
+    entrance: f32,
+    pill_since: Instant,
+) {
+    let s = ui_scale(viewport);
+    let font = FontId::proportional(text_size * s);
+    let galley = layout_text(p.ctx(), text, font, with_alpha(color, entrance));
+    let pad = pill_padding(viewport, text_size);
+    let spinner_room = if spinner {
+        2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s + PILL_GAP * s
+    } else {
+        0.0
+    };
+    let size = galley.size() + pad * 2.0 + Vec2::new(spinner_room, 0.0);
+    let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
+    // Entrance slide: start `PILL_SLIDE_PX` (scaled) below the final spot.
+    let slide = (1.0 - entrance) * PILL_SLIDE_PX * s;
+    let pill = Rect::from_min_size(
+        Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y + slide),
+        size,
+    );
+    p.rect(pill, size.y / 2.0, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
+    p.galley(pill.min + pad + Vec2::new(spinner_room, 0.0), galley, with_alpha(color, entrance));
+    if spinner {
+        let center = Pos2::new(pill.min.x + pad.x + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
+        let phase = (pill_since.elapsed().as_millis() as f32 % SPINNER_PERIOD_MS as f32)
+            / SPINNER_PERIOD_MS as f32
+            * std::f32::consts::TAU;
+        paint_spinner(p, center, s, color, phase);
+    }
+}
+
+/// The activity spinner: a ring of [`SPINNER_DOTS`] small dots inside the
+/// pill, the head dot bright and the trailing ones fading, rotating once per
+/// second (`phase` in radians, 0..=TAU). Painted dot by dot with
+/// `circle_filled` — no `Vec`/`Shape` allocation of its own.
+fn paint_spinner(p: &egui::Painter, center: Pos2, scale: f32, color: Color32, phase: f32) {
+    let ring = SPINNER_RING_RADIUS * scale;
+    let dot = SPINNER_DOT_RADIUS * scale;
+    let step = std::f32::consts::TAU / SPINNER_DOTS as f32;
+    for i in 0..SPINNER_DOTS {
+        let angle = phase - i as f32 * step;
+        let pos = center + Vec2::new(angle.cos(), angle.sin()) * ring;
+        // Head (i = 0) fully bright, trailing dots fading around the ring.
+        let fade = 1.0 - i as f32 / SPINNER_DOTS as f32;
+        p.circle_filled(pos, dot, with_alpha(color, fade));
+    }
 }
 
 /// Feed ID flash overlay.
@@ -1776,6 +1999,163 @@ mod tests {
             "network pill ({:?}) must sit below the KVM pill ({:?})",
             net.1,
             kvm.1
+        );
+    }
+
+    /// Runs `overlay.render` headlessly on a 1280x720 screen and collects
+    /// every circle shape (center, radius) — used to check the spinner dots.
+    fn rendered_circles(overlay: &Overlay) -> Vec<(Pos2, f32)> {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw_input, |ctx| {
+            overlay.render(ctx.ctx());
+        });
+        let mut circles = Vec::new();
+        for clipped in &output.shapes {
+            collect_circles(&clipped.shape, &mut circles);
+        }
+        circles
+    }
+
+    /// Walks the shape tree collecting circle shapes.
+    fn collect_circles(shape: &Shape, out: &mut Vec<(Pos2, f32)>) {
+        match shape {
+            Shape::Circle(c) => out.push((c.center, c.radius)),
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_circles(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn not_live_dim_alpha_boundaries() {
+        let t0 = Instant::now();
+        // No fade recorded: no dim.
+        assert_eq!(not_live_dim_alpha(None, t0), 0.0);
+
+        // Fade-in: 0 at the start, 0.5 at the midpoint, 1.0 at the end and
+        // held afterwards (a not-live → not-live change keeps it at full).
+        let fade_in = DimFade { start: t0, fading_in: true };
+        assert_eq!(not_live_dim_alpha(Some(fade_in), t0), 0.0);
+        let mid = not_live_dim_alpha(Some(fade_in), t0 + Duration::from_millis(DIM_FADE_IN_MS / 2));
+        assert!((mid - 0.5).abs() < 1e-6, "mid fade-in {mid}");
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_in), t0 + Duration::from_millis(DIM_FADE_IN_MS)),
+            1.0
+        );
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_in), t0 + Duration::from_millis(DIM_FADE_IN_MS * 4)),
+            1.0
+        );
+
+        // Fade-out: 1.0 at the start, 0.5 at the midpoint, 0.0 at the end
+        // and held afterwards.
+        let fade_out = DimFade { start: t0, fading_in: false };
+        assert_eq!(not_live_dim_alpha(Some(fade_out), t0), 1.0);
+        let mid = not_live_dim_alpha(Some(fade_out), t0 + Duration::from_millis(DIM_FADE_OUT_MS / 2));
+        assert!((mid - 0.5).abs() < 1e-6, "mid fade-out {mid}");
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_out), t0 + Duration::from_millis(DIM_FADE_OUT_MS)),
+            0.0
+        );
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_out), t0 + Duration::from_millis(DIM_FADE_OUT_MS * 4)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn pill_entrance_alpha_boundaries() {
+        let t0 = Instant::now();
+        // Pill hidden: no entrance.
+        assert_eq!(pill_entrance_alpha(None, t0), 0.0);
+        let since = Some(t0);
+        assert_eq!(pill_entrance_alpha(since, t0), 0.0);
+        let mid = pill_entrance_alpha(since, t0 + Duration::from_millis(PILL_ENTRANCE_MS / 2));
+        assert!((mid - 0.5).abs() < 1e-6, "mid entrance {mid}");
+        assert_eq!(pill_entrance_alpha(since, t0 + Duration::from_millis(PILL_ENTRANCE_MS)), 1.0);
+        assert_eq!(
+            pill_entrance_alpha(since, t0 + Duration::from_millis(PILL_ENTRANCE_MS * 3)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn set_network_status_drives_dim_fade() {
+        let mut overlay = Overlay::default();
+        assert!(!overlay.needs_repaint(), "a default overlay must not force repaints");
+
+        // Live → not live: the dim fade-in and the pill entrance start.
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        assert!(overlay.needs_repaint(), "dim fade-in + pill entrance + spinner must drive repaints");
+
+        // Not-live → not-live: no re-entry; the spinner keeps frames coming.
+        overlay.set_network_status(Some(NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 3 }));
+        assert!(overlay.needs_repaint(), "the spinner must keep repaints coming");
+
+        // Backdated: dim and entrance are settled, but the spinner still
+        // rotates, so repaints continue.
+        overlay.backdate_network_animations(Duration::from_secs(2));
+        assert!(overlay.needs_repaint(), "spinner visible → still repainting");
+        assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 1.0);
+
+        // Live again: the dim fades out (repaints while running), then the
+        // overlay goes completely static.
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert!(overlay.needs_repaint(), "the dim fade-out must drive repaints");
+        overlay.backdate_network_animations(Duration::from_millis(DIM_FADE_OUT_MS + 100));
+        assert!(!overlay.needs_repaint(), "a settled live state must not burn frames");
+        assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 0.0);
+    }
+
+    #[test]
+    fn static_error_state_settles_without_repaints() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+        assert!(overlay.needs_repaint(), "dim fade-in + pill entrance drive repaints");
+        // Error states show no spinner: once the entrance and the dim fade
+        // are done, nothing animates and no frames are requested.
+        overlay.backdate_network_animations(Duration::from_secs(2));
+        assert!(!overlay.spinner_visible());
+        assert!(!overlay.needs_repaint(), "a settled error state must not burn frames");
+        assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 1.0);
+    }
+
+    #[test]
+    fn pill_entrance_restarts_after_going_live() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        let first = overlay.network_pill_since;
+        assert!(first.is_some());
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert_eq!(overlay.network_pill_since, None, "a hidden pill has no entrance timestamp");
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        let second = overlay.network_pill_since;
+        assert!(second.is_some());
+        assert!(second > first, "a new appearance must animate in again");
+    }
+
+    #[test]
+    fn connecting_renders_spinner_circles_but_errors_do_not() {
+        let mut connecting = Overlay::default();
+        connecting.set_network_status(Some(NetworkFeedStatus::Connecting));
+        connecting.backdate_network_animations(Duration::from_millis(PILL_ENTRANCE_MS + 10));
+        let circles = rendered_circles(&connecting);
+        assert_eq!(circles.len(), SPINNER_DOTS, "the spinner ring dots are missing: {circles:?}");
+
+        let mut error = Overlay::default();
+        error.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+        error.backdate_network_animations(Duration::from_millis(PILL_ENTRANCE_MS + 10));
+        assert!(
+            rendered_circles(&error).is_empty(),
+            "error states must not draw a spinner"
         );
     }
 }

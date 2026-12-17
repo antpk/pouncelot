@@ -8,6 +8,7 @@
 //! `OVERLAY_SNAPSHOT_PNG=/path/out.png` for the small combined overlay check.
 
 use std::collections::HashSet;
+use std::time::Duration;
 use windowing::feed_menu::{self, Availability, FeedInfo, FeedKind, ListKind, ListMenu, ListSection};
 use windowing::{AppMenuItem, AppMenuState, NetworkFeedStatus, Overlay};
 
@@ -221,6 +222,9 @@ fn network_status_pill_reaches_pixels() {
     for status in states {
         let mut overlay = Overlay::default();
         overlay.set_network_status(Some(status.clone()));
+        // The pill fades and slides in over 200 ms; render the settled
+        // entrance so the pixel diff is not measured mid-animation.
+        overlay.backdate_network_animations(Duration::from_secs(1));
         let data = render(&device, &queue, &overlay);
         let now = bottom_left(&data);
         assert_ne!(now, base, "network status {status:?} produced no visible change");
@@ -309,7 +313,8 @@ fn top_bar_and_lists_reach_pixels() {
 
 /// While a network feed is not live (switching apps, connecting,
 /// reconnecting) the whole picture is dimmed under the status pill. Writes
-/// `not-live.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+/// `not-live.png` (dim + spinner settled) and `connecting.png` (Connecting
+/// with the activity spinner visible) when `OVERLAY_SNAPSHOT_DIR` is set.
 #[test]
 fn not_live_network_feed_dims_the_picture() {
     let Some((device, queue)) = gpu() else {
@@ -329,12 +334,17 @@ fn not_live_network_feed_dims_the_picture() {
 
     let mut switching = Overlay::default();
     switching.set_network_status(Some(NetworkFeedStatus::Connecting));
+    // The dim fades in over 250 ms; render the settled fade so the centre
+    // pixel is measured at full dim (and the spinner has completed its
+    // entrance) instead of the first, nearly transparent frame.
+    switching.backdate_network_animations(Duration::from_secs(1));
     let data = render_scene(&device, &queue, &switching, None, W2, H2);
     let dim_px = centre(&data);
     if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("create snapshot dir");
         write_png(&dir.join("not-live.png"), &data, W2, H2);
+        write_png(&dir.join("connecting.png"), &data, W2, H2);
     }
 
     assert_eq!(live_px, [BG[0], BG[1], BG[2]], "a live stream must not be dimmed");
