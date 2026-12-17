@@ -21,6 +21,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use crossbeam::channel::Sender;
 use log::{debug, info, warn};
@@ -312,6 +313,45 @@ impl VideoCaptureProvider for IdleProvider {
     }
 }
 
+/// Longest single backoff delay (seconds) for automatic reconnection
+/// (story 5.1).
+const RECONNECT_MAX_DELAY_SECS: u64 = 30;
+
+/// Exponential backoff for automatic network-feed reconnects (story 5.1).
+///
+/// Delays run 1s, 2s, 4s, 8s, 16s, then cap at 30s (30, 30, ...); the
+/// counter resets after a successful connection so the next failure series
+/// starts again at 1s. Used only by the capture thread's reconnect helper —
+/// never on the winit event loop.
+#[derive(Debug, Default)]
+pub struct ReconnectBackoff {
+    attempt: u32,
+}
+
+impl ReconnectBackoff {
+    /// Record a failed attempt and return how long to wait before the next
+    /// one: 1s, 2s, 4s, 8s, 16s, 30s, 30s, ...
+    pub fn next_delay(&mut self) -> Duration {
+        self.attempt = self.attempt.saturating_add(1);
+        // 1 << min(attempt - 1, 5) saturates at 32; clamp to the 30s cap.
+        let shift = self.attempt.saturating_sub(1).min(5);
+        let secs = 1u64 << shift;
+        Duration::from_secs(secs.min(RECONNECT_MAX_DELAY_SECS))
+    }
+
+    /// Failed attempts recorded so far (1-based after the first
+    /// [`next_delay`], 0 before any failure).
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// Reset after a successful connection (story 5.1: backoff resets
+    /// after a successful connection).
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +463,24 @@ mod tests {
             feed_color_override(&v4l2_dev),
             (YuvColorMatrix::Bt601, YuvColorRange::Full)
         );
+    }
+
+    #[test]
+    fn reconnect_backoff_schedule_and_reset() {
+        let mut backoff = ReconnectBackoff::default();
+        assert_eq!(backoff.attempt(), 0);
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+        assert_eq!(backoff.attempt(), 1);
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(4));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(8));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(16));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(30)); // cap hit
+        assert_eq!(backoff.next_delay(), Duration::from_secs(30)); // stays capped
+        assert_eq!(backoff.next_delay(), Duration::from_secs(30));
+        assert_eq!(backoff.attempt(), 8); // eight next_delay() calls so far
+        backoff.reset();
+        assert_eq!(backoff.attempt(), 0);
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1)); // fresh series
     }
 }

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 
+use crate::network_status::NetworkFeedStatus;
+
 /// Error state for the overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ErrorState {
@@ -137,6 +139,17 @@ fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32)
 
 /// Scales a color's alpha by `factor` (clamped to 0..=1). Color32 stores
 /// premultiplied channels, so scale all of them; rebuilding via
+/// Pill color for each network feed status (story 5.1).
+fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
+    match status {
+        NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
+        NetworkFeedStatus::Connecting => Color32::from_rgb(120, 180, 255),
+        NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
+        NetworkFeedStatus::NotPaired { .. } => Color32::from_rgb(255, 140, 60),
+        NetworkFeedStatus::HostUnreachable => Color32::from_rgb(255, 90, 90),
+    }
+}
+
 /// `from_rgba_unmultiplied` from the stored rgb double-premultiplied and
 /// darkened translucent non-black colours.
 fn with_alpha(color: Color32, factor: f32) -> Color32 {
@@ -228,6 +241,9 @@ pub struct Overlay {
     /// KVM connection status displayed in the bottom-left of the screen.
 
     pub kvm_connection_status: Option<String>,
+    /// Network (gamestream) feed status line shown in the bottom-left
+    /// (story 5.1). `None` for V4L2 and mock feeds — nothing new is drawn.
+    pub network_status: Option<NetworkFeedStatus>,
 }
 
 impl Default for Overlay {
@@ -244,6 +260,7 @@ impl Default for Overlay {
             osd_info: OsdInfo::default(),
             kvm_toggle_flash: None,
             kvm_connection_status: None,
+            network_status: None,
         }
     }
 }
@@ -301,6 +318,17 @@ impl Overlay {
         if self.kvm_connection_status.as_deref() != Some(status.as_str()) {
             self.state_generation += 1;
             self.kvm_connection_status = Some(status);
+        }
+    }
+
+    /// Set the network feed status line shown in the bottom-left overlay
+    /// (story 5.1). `None` clears it — V4L2 and mock feeds show nothing.
+    /// The generation is bumped only on an actual change so the event loop's
+    /// redraw scheduling does not spin on repeated identical statuses.
+    pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        if self.network_status != status {
+            self.state_generation += 1;
+            self.network_status = status;
         }
     }
 
@@ -430,6 +458,7 @@ impl Overlay {
         self.render_osd_panel(&p, viewport);
         self.render_toggle_indicator(&p, viewport);
         self.render_kvm_status_pill(&p, viewport);
+        self.render_network_status_pill(&p, viewport);
         self.telemetry.render(&p);
 
         // Note: Edge zone indicators are rendered separately by WindowManager
@@ -638,6 +667,43 @@ impl Overlay {
         };
         let color = kvm_status_color(status);
         let galley = layout_text(p.ctx(), status, FontId::proportional(13.0), color);
+        let pad = Vec2::new(10.0, 5.0);
+        let size = galley.size() + pad * 2.0;
+        // Sit above the telemetry strip when it is visible, and above the
+        // network status pill when it is showing (story 5.1). The network
+        // pill's height is measured the same way its own renderer measures
+        // it, so the two pills stack without a hard-coded constant.
+        let mut bottom_offset = if self.has_telemetry() { 30.0 } else { 0.0 };
+        if let Some(net_status) = &self.network_status {
+            let net_galley = layout_text(
+                p.ctx(),
+                &net_status.display(),
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+            bottom_offset += net_galley.size().y + pad.y * 2.0;
+        }
+        let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
+        let pill = Rect::from_min_size(
+            Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y),
+            size,
+        );
+        p.rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(pill.min + pad, galley, color);
+    }
+
+    /// Small bottom-left pill with the active network feed's status
+    /// (story 5.1): "Connecting…", "Streaming", a reconnect countdown, or a
+    /// pairing / reachability error. `None` (V4L2 and mock feeds) renders
+    /// nothing. Drawn unconditionally when set — the status must stay visible
+    /// while the OSD panel is hidden.
+    fn render_network_status_pill(&self, p: &egui::Painter, viewport: Rect) {
+        let status = match &self.network_status {
+            Some(s) => s,
+            None => return,
+        };
+        let color = network_status_color(status);
+        let galley = layout_text(p.ctx(), &status.display(), FontId::proportional(13.0), color);
         let pad = Vec2::new(10.0, 5.0);
         let size = galley.size() + pad * 2.0;
         // Sit above the telemetry strip when it is visible.
@@ -1165,5 +1231,73 @@ mod tests {
         assert!(!overlay.needs_repaint(), "stale telemetry must not force repaints");
         let texts = rendered_texts(&overlay);
         assert!(!joined(&texts).contains("FPS"), "stale telemetry must not render: {texts:?}");
+    }
+
+    #[test]
+    fn network_status_none_renders_nothing() {
+        let overlay = Overlay::default();
+        assert_eq!(overlay.network_status, None);
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("Streaming"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn network_status_renders_each_state() {
+        let states: [(NetworkFeedStatus, &str); 5] = [
+            (NetworkFeedStatus::Connecting, "Connecting…"),
+            (NetworkFeedStatus::Streaming, "Streaming"),
+            (
+                NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
+                "Not paired — run project-x pair 10.0.0.9",
+            ),
+            (NetworkFeedStatus::HostUnreachable, "Host unreachable"),
+            (
+                NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 },
+                "Reconnecting in 2s (attempt 2)",
+            ),
+        ];
+        for (status, expected) in states {
+            let mut overlay = Overlay::default();
+            overlay.set_network_status(Some(status));
+            let texts = rendered_texts(&overlay);
+            assert!(joined(&texts).contains(expected), "missing {expected:?}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn set_network_status_bumps_generation_only_on_change() {
+        let mut overlay = Overlay::default();
+        let gen0 = overlay.state_generation();
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming)); // identical — no bump
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+        overlay.set_network_status(None);
+        assert_eq!(overlay.state_generation(), gen0 + 2);
+        assert_eq!(overlay.network_status, None);
+    }
+
+    #[test]
+    fn kvm_and_network_pills_stack_without_overlap() {
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        let texts = rendered_texts(&overlay);
+        let kvm = texts
+            .iter()
+            .find(|(t, _, _)| t == "Disconnected")
+            .expect("KVM pill text");
+        let net = texts
+            .iter()
+            .find(|(t, _, _)| t == "Streaming")
+            .expect("network pill text");
+        // egui y grows downward: the network pill sits at the very bottom,
+        // the KVM pill is pushed above it — so net y > kvm y.
+        assert!(
+            net.1.y > kvm.1.y,
+            "network pill ({:?}) must sit below the KVM pill ({:?})",
+            net.1,
+            kvm.1
+        );
     }
 }
