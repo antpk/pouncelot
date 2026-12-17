@@ -1177,6 +1177,10 @@ impl AudioPlaybackStream {
 pub struct AudioPipeline {
     config: AudioConfig,
     captures: std::collections::HashMap<String, AudioCaptureStream>,
+    /// Non-capture audio sources (e.g. a network feed's Opus decode worker
+    /// ring buffer), registered by name so [`Self::set_active_device`] can
+    /// switch playback to them exactly like capture streams.
+    external_sources: std::collections::HashMap<String, Arc<RingBuffer>>,
     playback: Option<AudioPlaybackStream>,
     /// Name of the currently active capture device (None = no audio).
     active_device: Option<String>,
@@ -1187,8 +1191,28 @@ impl AudioPipeline {
         Self {
             config,
             captures: std::collections::HashMap::new(),
+            external_sources: std::collections::HashMap::new(),
             playback: None,
             active_device: None,
+        }
+    }
+
+    /// Register an external audio source (e.g. a network feed's decoded
+    /// Opus ring buffer) under `name` so feed switching can activate it.
+    /// The pipeline does not start or stop the source — the owner keeps it
+    /// running and drops the registration via [`Self::remove_external_source`].
+    pub fn add_external_source(&mut self, name: &str, ring: Arc<RingBuffer>) {
+        self.external_sources.insert(name.to_string(), ring);
+    }
+
+    /// Remove a previously registered external source. If it was the active
+    /// device, the pipeline falls back to having no active device so a later
+    /// [`Self::set_active_device`] with the same name fails instead of
+    /// silently staying on the removed source.
+    pub fn remove_external_source(&mut self, name: &str) {
+        self.external_sources.remove(name);
+        if self.active_device.as_deref() == Some(name) {
+            self.active_device = None;
         }
     }
 
@@ -1260,17 +1284,22 @@ impl AudioPipeline {
         }
 
         // Swap the ring buffer so playback reads from this device (zero-gap switch).
-        if let Some(active_capture) = self.captures.get(device_name) {
-            if let Some(ref mut playback) = self.playback {
-                playback.set_ring_buffer(active_capture.ring_buffer());
-            }
-
-            info!("[audio-pipeline] switched active audio to '{}'", device_name);
-            self.active_device = Some(device_name.to_string());
+        // Capture streams win over external sources on a name collision.
+        let ring = if let Some(active_capture) = self.captures.get(device_name) {
+            active_capture.ring_buffer()
+        } else if let Some(ring) = self.external_sources.get(device_name) {
+            Arc::clone(ring)
         } else {
             warn!("[audio-pipeline] unknown device '{}' for audio switch", device_name);
             return Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", device_name)));
+        };
+
+        if let Some(ref mut playback) = self.playback {
+            playback.set_ring_buffer(ring);
         }
+
+        info!("[audio-pipeline] switched active audio to '{}'", device_name);
+        self.active_device = Some(device_name.to_string());
 
         Ok(())
     }
@@ -1519,5 +1548,94 @@ audio_enabled: false
         let result = pipeline.add_capture("Disabled Device", None);
         assert!(result.is_ok());
         assert_eq!(pipeline.capture_count(), 0);
+    }
+
+    /// Build a pipeline with a manually installed playback stream. The cpal
+    /// stream itself is never started (that needs a real device), so this is
+    /// safe to run in unit tests.
+    fn pipeline_with_playback() -> AudioPipeline {
+        let mut pipeline = AudioPipeline::new(AudioConfig::default());
+        pipeline.playback = Some(AudioPlaybackStream::new(None));
+        pipeline
+    }
+
+    /// Read the ring buffer playback currently consumes (private field, same
+    /// module — tests only).
+    fn playback_ring(pipeline: &AudioPipeline) -> Arc<RingBuffer> {
+        let playback = pipeline.playback.as_ref().expect("playback installed");
+        Arc::clone(&playback.ring_buffer.read().expect("ring lock"))
+    }
+
+    #[test]
+    fn audio_pipeline_external_source_switch() {
+        let mut pipeline = pipeline_with_playback();
+        let ring = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed", Arc::clone(&ring));
+
+        pipeline
+            .set_active_device("feed")
+            .expect("external source must activate");
+
+        // Playback consumes exactly the registered ring — same Arc.
+        assert!(Arc::ptr_eq(&playback_ring(&pipeline), &ring));
+        assert_eq!(pipeline.active_device_name(), Some("feed"));
+        // External sources are not capture streams.
+        assert_eq!(pipeline.capture_count(), 0);
+    }
+
+    #[test]
+    fn audio_pipeline_external_source_unknown_name() {
+        let mut pipeline = pipeline_with_playback();
+        let err = pipeline
+            .set_active_device("missing")
+            .expect_err("unknown name must fail");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+    }
+
+    #[test]
+    fn audio_pipeline_external_source_removed() {
+        let mut pipeline = pipeline_with_playback();
+        let ring = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed", Arc::clone(&ring));
+
+        pipeline.remove_external_source("feed");
+        let err = pipeline
+            .set_active_device("feed")
+            .expect_err("removed source must fail");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+    }
+
+    #[test]
+    fn audio_pipeline_external_source_removed_while_active() {
+        let mut pipeline = pipeline_with_playback();
+        let ring = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed", Arc::clone(&ring));
+        pipeline
+            .set_active_device("feed")
+            .expect("external source must activate");
+
+        pipeline.remove_external_source("feed");
+        // The removed name is no longer active, so re-activating it must
+        // fail instead of silently staying on the removed source.
+        assert_eq!(pipeline.active_device_name(), None);
+        let err = pipeline
+            .set_active_device("feed")
+            .expect_err("removed source must fail even after activation");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+    }
+
+    #[test]
+    fn audio_pipeline_capture_wins_over_external_source_on_collision() {
+        let mut pipeline = AudioPipeline::new(AudioConfig::default());
+        pipeline.playback = Some(AudioPlaybackStream::new(None));
+
+        pipeline.add_capture("dup", None).expect("capture add");
+        let capture_ring = pipeline.captures["dup"].ring_buffer();
+        pipeline.add_external_source("dup", Arc::new(RingBuffer::new(960)));
+
+        pipeline.set_active_device("dup").expect("switch");
+
+        // The capture stream's ring wins over the colliding external source.
+        assert!(Arc::ptr_eq(&playback_ring(&pipeline), &capture_ring));
     }
 }

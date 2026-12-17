@@ -5,6 +5,13 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Safe Rust GameStream client: persistent identity, mTLS HTTP with strict per-host certificate pinning, host API (serverinfo/applist)"
 
+[features]
+# Network audio decode (story 4.1): Opus multistream decoder; the ring buffer
+# comes from core_pipeline, which is already a non-optional dependency (the
+# video provider uses it). Not in `default` — opt in via
+# `gamestream_client/audio` (cli_interface's `audio` feature does this).
+audio = ["dep:opus", "core_pipeline/audio"]
+
 [dependencies]
 moonlight_sys = { path = "../moonlight_sys" }
 # Keyboard core only (KeyCode) for the pure keymap; no windowing backend.
@@ -32,6 +39,8 @@ ffmpeg-next = "9.1"
 # ffmpeg-sys-next features come transitively from ffmpeg-next; the crate is
 # named directly because video.rs calls ffmpeg_sys_next::av_frame_unref.
 ffmpeg-sys-next = "9.1"
+# Opus multistream decoder/encoder (bundled libopus, statically linked).
+opus = { version = "0.4", optional = true }
 
 [dev-dependencies]
 rcgen = "0.13"
