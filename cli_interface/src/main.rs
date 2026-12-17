@@ -240,6 +240,7 @@ fn create_capture_for_feed(
     network_feed: &mut Option<NetworkFeed>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    app_overrides: &std::collections::HashMap<String, String>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<VideoCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
@@ -251,6 +252,8 @@ fn create_capture_for_feed(
         let mut capture = VideoCapture::new_mock(10000);
         #[cfg(feature = "telemetry")]
         capture.set_logger(telemetry_logger);
+        // Story 5.2: a mock feed is not a GameStream feed — clear the menu.
+        publish_app_list(proxy, false, Vec::new(), None);
         stop_session_if_any(network_feed);
         return Ok(capture);
     }
@@ -271,6 +274,8 @@ fn create_capture_for_feed(
             feed_index,
             network_feed,
             status_tx,
+            app_overrides,
+            proxy,
             #[cfg(feature = "telemetry")] telemetry_logger.clone(),
         ) {
             Ok(capture) => {
@@ -282,6 +287,8 @@ fn create_capture_for_feed(
                 // an idle capture — the switch still succeeds, the capture
                 // thread keeps running, and no frames are shown.
                 error!("GameStream feed '{}' setup failed: {}", device.name, e);
+                // Story 5.2: no session, no menu — clear the app list.
+                publish_app_list(proxy, false, Vec::new(), None);
                 match &e {
                     NetworkFeedError::NotPaired { host } => {
                         publish_network_status(
@@ -359,6 +366,8 @@ fn create_capture_for_feed(
     #[cfg(feature = "telemetry")]
     capture.set_logger(telemetry_logger);
 
+    // Story 5.2: a V4L2 feed is not a GameStream feed — clear the menu.
+    publish_app_list(proxy, false, Vec::new(), None);
     stop_session_if_any(network_feed);
     Ok(capture)
 }
@@ -408,6 +417,8 @@ fn try_start_gamestream(
     device_index: usize,
     network_feed: &mut Option<NetworkFeed>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
+    app_overrides: &std::collections::HashMap<String, String>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<VideoCapture, NetworkFeedError> {
     let device = app_config.devices.get(device_index).ok_or_else(|| {
@@ -435,7 +446,30 @@ fn try_start_gamestream(
             )
         })?;
 
-    let feed = NetworkFeed::start(gs, &device.name, &identity_dir, status_tx.clone())?;
+    // Story 5.2: the user's menu pick for this feed (sticky in memory;
+    // never written to config) wins over the configured default app.
+    let app_override = app_overrides.get(&device.name).map(|s| s.as_str());
+    let feed = NetworkFeed::start(gs, &device.name, &identity_dir, status_tx.clone(), app_override)?;
+
+    // Story 5.2: publish the host's app list for the overlay menu —
+    // filtered/ordered per gs.apps; names the host lacks are skipped and
+    // logged. Runs on this (capture) thread; the window only stores the
+    // latest list.
+    let app_items: Vec<windowing::AppMenuItem> = feed
+        .apps
+        .iter()
+        .map(|a| windowing::AppMenuItem { app_id: a.id, title: a.title.clone() })
+        .collect();
+    let (menu_apps, skipped) = windowing::app_menu::filter_and_order(&app_items, &gs.apps);
+    if !skipped.is_empty() {
+        warn!(
+            "Feed '{}': configured gs.apps not offered by the host, skipped in menu: {}",
+            device.name,
+            skipped.join(", ")
+        );
+    }
+    let current_title = feed.app.title.clone();
+
     let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
     let provider = GameStreamProvider::new(
         feed.session.video_receiver(),
@@ -448,7 +482,8 @@ fn try_start_gamestream(
     #[cfg(feature = "telemetry")]
     capture.set_logger(telemetry_logger);
     *network_feed = Some(feed);
-    info!("Feed '{}': GameStream network feed active", device.name);
+    publish_app_list(proxy, true, menu_apps, Some(current_title.clone()));
+    info!("Feed '{}': GameStream network feed active — app '{}'", device.name, current_title);
     Ok(capture)
 }
 
@@ -477,6 +512,30 @@ fn publish_network_status(
     }
 }
 
+/// Push the host's app list (or a clear) to the overlay via the event-loop
+/// proxy (story 5.2). Same poison-safe pattern as [`publish_network_status`]:
+/// the window only ever stores the latest list — no I/O on the winit thread.
+/// `active` gates the menu: only GameStream feeds may open it (R6-06).
+fn publish_app_list(
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    active: bool,
+    apps: Vec<windowing::AppMenuItem>,
+    current: Option<String>,
+) {
+    let holder = match proxy.lock() {
+        Ok(h) => h,
+        Err(_) => {
+            debug!("publish_app_list: proxy lock poisoned — app list dropped");
+            return;
+        }
+    };
+    if let Some(proxy) = holder.as_ref() {
+        if let Err(e) = proxy.send_event(windowing::WindowCommand::SetAppList { active, apps, current }) {
+            debug!("publish_app_list: send_event failed: {}", e);
+        }
+    }
+}
+
 /// Automatically reconnect the active network feed with exponential
 /// backoff (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; the
 /// counter resets after a successful connection. Runs ONLY on the capture
@@ -496,6 +555,7 @@ fn reconnect_network_feed(
     current_feed: usize,
     network_feed: &mut Option<NetworkFeed>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
+    app_overrides: &std::collections::HashMap<String, String>,
     shutdown: &AtomicBool,
     feed_switch_rx: &crossbeam::channel::Receiver<usize>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
@@ -541,6 +601,8 @@ fn reconnect_network_feed(
             current_feed,
             network_feed,
             status_tx,
+            app_overrides,
+            proxy,
             #[cfg(feature = "telemetry")] telemetry_logger.clone(),
         ) {
             Ok(new_capture) => {
@@ -591,6 +653,7 @@ fn spawn_capture_thread(
     drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     feed_switch_rx: crossbeam::channel::Receiver<usize>,
+    app_switch_rx: crossbeam::channel::Receiver<String>,
     status_tx: crossbeam::channel::Sender<SessionEvent>,
     // Session events from the network-feed pump — drained and logged each
     // loop iteration (story 5.1). Reconnect is driven by EndOfStream.
@@ -607,6 +670,10 @@ fn spawn_capture_thread(
         // never /cancel — R3-d). Owned by this thread so provider setup and
         // session lifecycle never touch the winit event-loop thread.
         let mut network_feed: Option<NetworkFeed> = None;
+        // Story 5.2: user app-menu picks, keyed by device name. Sticky per
+        // feed until the user picks another; in memory only — never written
+        // to config (R6-07).
+        let mut app_overrides: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         // Stream audio for that session (story 4.1), started once moonlight
         // reports the Opus config and torn down when the session goes away.
         #[cfg(feature = "audio")]
@@ -617,7 +684,7 @@ fn spawn_capture_thread(
         let mut reconnect_backoff = ReconnectBackoff::default();
         #[cfg(feature = "telemetry")]
         let telemetry_clone = telemetry_logger.clone();
-        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, #[cfg(feature = "telemetry")] telemetry_clone) {
+        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, #[cfg(feature = "telemetry")] telemetry_clone) {
             Ok(c) => c,
             Err(e) => {
                 error!("Failed to create capture: {}", e);
@@ -691,7 +758,7 @@ fn spawn_capture_thread(
                     info!("Feed switch requested: {} → {}", current_feed, new_feed);
                     #[cfg(feature = "telemetry")]
                     let telemetry_clone = telemetry_logger.clone();
-                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, #[cfg(feature = "telemetry")] telemetry_clone) {
+                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, #[cfg(feature = "telemetry")] telemetry_clone) {
                         Ok(new_capture) => {
                             capture = new_capture;
                             current_feed = new_feed;
@@ -721,6 +788,72 @@ fn spawn_capture_thread(
                         Err(e) => {
                             error!("Failed to switch to feed {}: {}", new_feed, e);
                         }
+                    }
+                }
+            }
+
+            // Story 5.2: drain app-switch requests from the overlay app menu.
+            // The /cancel + /launch + session restart happen HERE, off the
+            // winit event-loop thread. The picked app is sticky per feed
+            // (in memory only) until the user picks another.
+            while let Ok(app_title) = app_switch_rx.try_recv() {
+                let device_name = match app_config.devices.get(current_feed) {
+                    Some(d) => d.name.clone(),
+                    None => continue,
+                };
+                // R6-06: only GameStream feeds may switch apps.
+                if app_config.devices[current_feed].gamestream.is_none() {
+                    debug!(
+                        "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
+                        app_title, current_feed
+                    );
+                    continue;
+                }
+                info!("Feed {} app switch requested: '{}'", current_feed, app_title);
+                app_overrides.insert(device_name.clone(), app_title.clone());
+                publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Connecting));
+                // /cancel the running app (best effort — the host may already
+                // have stopped it). LiStopConnection in try_start_gamestream
+                // stops the session; it never replaces /cancel during a switch.
+                if let Some(feed) = network_feed.as_ref() {
+                    if let Err(e) = feed.cancel_current() {
+                        warn!(
+                            "Feed '{}': /cancel failed ({e}); continuing with the launch",
+                            device_name
+                        );
+                    }
+                }
+                // Restart the session with the new app through the existing
+                // feed lifecycle: try_start_gamestream stops the old session
+                // and runs resume-or-launch (the override is now recorded).
+                #[cfg(feature = "telemetry")]
+                let telemetry_clone = telemetry_logger.clone();
+                match try_start_gamestream(
+                    &app_config,
+                    current_feed,
+                    &mut network_feed,
+                    &status_tx,
+                    &app_overrides,
+                    &redraw_proxy_holder,
+                    #[cfg(feature = "telemetry")] telemetry_clone,
+                ) {
+                    Ok(new_capture) => {
+                        capture = new_capture;
+                        frame_accumulator = Duration::ZERO;
+                        errors = 0;
+                        publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
+                        info!("Feed {} switched to app '{}'", current_feed, app_title);
+                    }
+                    Err(e) => {
+                        error!("Feed {}: app switch to '{}' failed: {}", current_feed, app_title, e);
+                        // Fall back like create_capture_for_feed does — keep
+                        // the thread alive with an idle capture rather than
+                        // killing video; the menu clears (active=false below).
+                        if let Some(gs) = app_config.devices.get(current_feed).and_then(|d| d.gamestream.as_ref()) {
+                            capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
+                        }
+                        publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
+                        publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::HostUnreachable));
                     }
                 }
             }
@@ -858,6 +991,7 @@ fn spawn_capture_thread(
                         current_feed,
                         &mut network_feed,
                         &status_tx,
+                        &app_overrides,
                         &shutdown,
                         &feed_switch_rx,
                         &redraw_proxy_holder,
@@ -1415,6 +1549,7 @@ fn main() {
             next_key: config.input.cycling.next_key.clone(),
             prev_key: config.input.cycling.prev_key.clone(),
         },
+        app_menu_key: config.input.app_menu_key.clone(),
         edge_detection: windowing::config::EdgeDetectionConfig {
             enabled: config.input.edge_detection.enabled,
             sensitivity: config.input.edge_detection.sensitivity,
@@ -1503,9 +1638,14 @@ fn main() {
     // Feed switch channel — WindowManager sends feed index changes to the capture thread.
     // Bounded channel with capacity 16 to handle rapid key presses without dropping commands.
     let (feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(16);
+    // Story 5.2: app-menu selections go to the capture thread, which does
+    // the /cancel + /launch off this thread (bounded: a full channel drops
+    // the pick — the window logs a warning on send failure).
+    let (app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(4);
 
     // Wire feed switch sender to WindowManager so it can notify the capture thread
     wm.set_feed_switch_tx(feed_switch_tx);
+    wm.set_app_switch_tx(app_switch_tx);
 
     // Telemetry: create shared logger (FR14)
     #[cfg(feature = "telemetry")]
@@ -1600,6 +1740,7 @@ fn main() {
         drop_counter.clone(),
         redraw_proxy_holder.clone(),
         feed_switch_rx,
+        app_switch_rx,
         status_tx,
         status_rx,
         #[cfg(feature = "audio")]
@@ -2059,6 +2200,7 @@ mod tests {
 
         let (frame_tx, _frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
         let (_feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(1);
+        let (_app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(1);
         let (status_tx, status_rx) =
             crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
         let app_config = device_manager::AppConfig { devices: vec![], ..Default::default() };
@@ -2080,7 +2222,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
             std::thread::sleep(Duration::from_millis(300));
@@ -2098,7 +2240,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
             std::thread::sleep(Duration::from_millis(300));

@@ -81,6 +81,8 @@ pub struct InputConfig {
     pub cycling: CyclingConfig,
     pub edge_detection: EdgeDetectionConfig,
     pub pulse_confirmation: PulseConfig,
+    /// Key name that toggles the overlay app menu (story 5.2), e.g. "F9".
+    pub app_menu_key: String,
 }
 
 impl Default for InputConfig {
@@ -90,6 +92,7 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+            app_menu_key: "F9".to_string(),
         }
     }
 }
@@ -112,6 +115,7 @@ impl InputConfig {
                 activation_threshold: 5,
             },
             pulse_confirmation: app.pulse_confirmation,
+            app_menu_key: app.app_menu_key,
         }
     }
 }
@@ -294,6 +298,19 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
         "Insert" => KeyCode::Insert,
         "Delete" => KeyCode::Delete,
         "Backspace" => KeyCode::Backspace,
+        // Function keys — the app-menu hotkey defaults to F9 (story 5.2).
+        "F1" => KeyCode::F1,
+        "F2" => KeyCode::F2,
+        "F3" => KeyCode::F3,
+        "F4" => KeyCode::F4,
+        "F5" => KeyCode::F5,
+        "F6" => KeyCode::F6,
+        "F7" => KeyCode::F7,
+        "F8" => KeyCode::F8,
+        "F9" => KeyCode::F9,
+        "F10" => KeyCode::F10,
+        "F11" => KeyCode::F11,
+        "F12" => KeyCode::F12,
         _ => return None,
     };
 
@@ -304,6 +321,16 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    // Story 5.2: the app-menu hotkey name parses like any other key name.
+    #[test]
+    fn test_parse_key_name_function_keys() {
+        let parsed = parse_key_name("F9").expect("F9 must parse");
+        assert_eq!(parsed.code, winit::keyboard::KeyCode::F9);
+        assert_eq!(parse_key_name("F1").map(|p| p.code), Some(winit::keyboard::KeyCode::F1));
+        assert_eq!(parse_key_name("F12").map(|p| p.code), Some(winit::keyboard::KeyCode::F12));
+        assert!(parse_key_name("F13").is_none(), "unrecognized key names must not parse");
+    }
 
     #[test]
     fn test_edge_detection_top_edge() {
@@ -398,9 +425,11 @@ mod tests {
                 duration_ms: 500,
                 color: "red".to_string(),
             },
+            app_menu_key: "F9".to_string(),
         };
         let runtime = InputConfig::from_app(app_config);
         assert_eq!(runtime.edge_detection.edge_width, 50);
+        assert_eq!(runtime.app_menu_key, "F9");
         assert_eq!(runtime.pulse_confirmation.color, "red");
         assert_eq!(runtime.pulse_confirmation.duration_ms, 500);
     }
