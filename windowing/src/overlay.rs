@@ -644,6 +644,7 @@ impl Overlay {
         // pass on first show and a fade-in, which would hide or delay
         // short-lived indicators.
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
+        self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
@@ -657,6 +658,16 @@ impl Overlay {
         // Note: Edge zone indicators are rendered separately by WindowManager
         // via Overlay::render_active_edges() to avoid borrow conflicts.
         hits
+    }
+
+    /// Dims the whole picture while a network feed is not live (connecting,
+    /// switching apps, reconnecting, or failed), so the frozen last frame
+    /// does not look like a live stream. Painted first, under every other
+    /// overlay element.
+    fn render_not_live_dim(&self, p: &egui::Painter, viewport: Rect) {
+        if self.visible_network_status().is_some() {
+            p.rect_filled(viewport, 0.0, NOT_LIVE_DIM);
+        }
     }
 
     /// Full-screen dim + red border + centred panel with the error message.
@@ -906,10 +917,10 @@ impl Overlay {
         // network status pill when it is showing (story 5.1).
         let mut bottom_offset = self.telemetry_offset(p.ctx(), viewport);
         if let Some(net_status) = self.visible_network_status() {
-            bottom_offset += pill_size(p.ctx(), viewport, &net_status.display()).y
+            bottom_offset += pill_size(p.ctx(), viewport, &net_status.display(), NETWORK_PILL_TEXT_SIZE).y
                 + PILL_GAP * ui_scale(viewport);
         }
-        paint_status_pill(p, viewport, status, kvm_status_color(status), bottom_offset);
+        paint_status_pill(p, viewport, status, kvm_status_color(status), bottom_offset, PILL_TEXT_SIZE);
     }
 
     /// Bottom-left pill with the active network feed's status
@@ -921,7 +932,14 @@ impl Overlay {
             return;
         };
         let offset = self.telemetry_offset(p.ctx(), viewport);
-        paint_status_pill(p, viewport, &status.display(), network_status_color(status), offset);
+        paint_status_pill(
+            p,
+            viewport,
+            &status.display(),
+            network_status_color(status),
+            offset,
+            NETWORK_PILL_TEXT_SIZE,
+        );
     }
 
     /// How far the bottom-left pills move up to clear the telemetry strip.
@@ -1024,21 +1042,36 @@ const PILL_GAP: f32 = 6.0;
 const TELEMETRY_TEXT_SIZE: f32 = 19.0;
 const TELEMETRY_PAD_Y: f32 = 8.0;
 
-fn pill_padding(viewport: Rect) -> Vec2 {
-    Vec2::new(16.0, 8.0) * ui_scale(viewport)
+/// Text size of the network status pill ("Connecting…", reconnect
+/// countdown) at scale 1.0 — larger than the other pills, since it is the
+/// main thing on screen while a stream is not live.
+const NETWORK_PILL_TEXT_SIZE: f32 = 30.0;
+/// Dim laid over the last video frame while a network feed is not live.
+const NOT_LIVE_DIM: Color32 = Color32::from_black_alpha(140);
+
+/// Pill padding, proportional to its text size.
+fn pill_padding(viewport: Rect, text_size: f32) -> Vec2 {
+    Vec2::new(16.0, 8.0) * ui_scale(viewport) * (text_size / PILL_TEXT_SIZE)
 }
 
-/// Size of a bottom-left status pill holding `text`.
-fn pill_size(ctx: &egui::Context, viewport: Rect, text: &str) -> Vec2 {
-    let font = FontId::proportional(PILL_TEXT_SIZE * ui_scale(viewport));
-    layout_text(ctx, text, font, Color32::WHITE).size() + pill_padding(viewport) * 2.0
+/// Size of a bottom-left status pill holding `text` at `text_size`.
+fn pill_size(ctx: &egui::Context, viewport: Rect, text: &str, text_size: f32) -> Vec2 {
+    let font = FontId::proportional(text_size * ui_scale(viewport));
+    layout_text(ctx, text, font, Color32::WHITE).size() + pill_padding(viewport, text_size) * 2.0
 }
 
 /// Paints a bottom-left status pill, raised `bottom_offset` above the margin.
-fn paint_status_pill(p: &egui::Painter, viewport: Rect, text: &str, color: Color32, bottom_offset: f32) {
-    let font = FontId::proportional(PILL_TEXT_SIZE * ui_scale(viewport));
+fn paint_status_pill(
+    p: &egui::Painter,
+    viewport: Rect,
+    text: &str,
+    color: Color32,
+    bottom_offset: f32,
+    text_size: f32,
+) {
+    let font = FontId::proportional(text_size * ui_scale(viewport));
     let galley = layout_text(p.ctx(), text, font, color);
-    let pad = pill_padding(viewport);
+    let pad = pill_padding(viewport, text_size);
     let size = galley.size() + pad * 2.0;
     let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
     let pill = Rect::from_min_size(Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y), size);

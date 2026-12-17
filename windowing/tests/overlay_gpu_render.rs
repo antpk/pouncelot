@@ -306,3 +306,40 @@ fn top_bar_and_lists_reach_pixels() {
     assert!(bright(&apps_open, W2 - 500, 80, W2, 400) > 200, "apps list is not drawn under the right end");
     assert_eq!(bright(&apps_open, 0, 80, 1300, 400), 0, "apps list must stay at the right end");
 }
+
+/// While a network feed is not live (switching apps, connecting,
+/// reconnecting) the whole picture is dimmed under the status pill. Writes
+/// `not-live.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn not_live_network_feed_dims_the_picture() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping not-live dim GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+    let centre = |data: &[u8]| {
+        let i = (((H2 / 2) * W2 + W2 / 2) * 4) as usize;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+
+    let mut live = Overlay::default();
+    live.set_network_status(Some(NetworkFeedStatus::Streaming));
+    let live_px = centre(&render_scene(&device, &queue, &live, None, W2, H2));
+
+    let mut switching = Overlay::default();
+    switching.set_network_status(Some(NetworkFeedStatus::Connecting));
+    let data = render_scene(&device, &queue, &switching, None, W2, H2);
+    let dim_px = centre(&data);
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("not-live.png"), &data, W2, H2);
+    }
+
+    assert_eq!(live_px, [BG[0], BG[1], BG[2]], "a live stream must not be dimmed");
+    assert!(
+        dim_px.iter().zip(live_px.iter()).all(|(d, l)| d < l),
+        "Connecting must dim the picture: live {live_px:?}, not live {dim_px:?}"
+    );
+}
