@@ -18,13 +18,14 @@ use winit::{
 };
 
 use crate::app_menu::{AppMenuItem, AppMenuState};
+use crate::feed_menu::{self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListKind, ListMenu, ListSection, MenuKeys, Pick};
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager};
 use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::kvm_manager::KvmManager;
-use crate::overlay::{ErrorState, Overlay};
+use crate::overlay::{BarHits, ErrorState, Overlay};
 use crate::renderer::Renderer;
 use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
@@ -216,16 +217,24 @@ pub struct WindowManager {
     /// Compositor shortcut inhibitor, held while KVM is Active and the window
     /// is focused. Synced on state changes only, never per tick.
     shortcut_inhibit: ShortcutInhibit,
-    /// Overlay app menu state (story 5.2). Updated by SetAppList commands
-    /// from the capture thread; toggled by the app-menu hotkey.
+    /// App list of the active GameStream feed (story 5.2), updated by
+    /// SetAppList commands from the capture thread.
     app_menu: AppMenuState,
     /// Sender for app-switch requests (app title) to the capture thread.
     app_switch_tx: Option<crossbeam::channel::Sender<String>>,
-    /// Parsed app-menu hotkey from the input config (default F9). None when
-    /// the configured key name is unrecognized.
-    app_menu_key: Option<winit::keyboard::KeyCode>,
-    /// Input events queued for egui (menu keys, pointer buttons); drained
-    /// into raw_input at render, so the Vec's capacity is reused.
+    /// Configured feeds and their presence/reachability (story 5.5).
+    feed_table: FeedTable,
+    /// Which drop-down list is open, if any (story 5.5).
+    list_menu: ListMenu,
+    /// Parsed list hotkeys from the input config (defaults F2 and F3).
+    menu_keys: MenuKeys,
+    /// Configured hotkey names, shown as hints in the top bar.
+    feed_menu_key_hint: String,
+    app_menu_key_hint: String,
+    /// Where the last render drew the top bar and its list buttons (points).
+    bar_hits: BarHits,
+    /// Input events queued for egui (pointer buttons, list scrolling);
+    /// drained into raw_input at render, so the Vec's capacity is reused.
     pending_egui_events: Vec<egui::Event>,
 }
 
@@ -237,7 +246,9 @@ impl WindowManager {
     pub fn new_with_toggle_window(config: WindowConfig, input_config: AppConfig, yuv_color_range: device_manager::YuvColorRange, brightness_offset: f32, contrast: f32, device_count: usize, toggle_window: Duration) -> Self {
         debug!("Creating WindowManager with config: {:?}, input_config: {:?}, yuv_color_range: {:?}, brightness: {}, contrast: {}", config, input_config, yuv_color_range, brightness_offset, contrast);
         // Parse before input_config is moved into the InputManager.
-        let app_menu_key = crate::input::parse_key_name(&input_config.app_menu_key).map(|k| k.code);
+        let menu_keys = MenuKeys::from_names(&input_config.feed_menu_key, &input_config.app_menu_key);
+        let feed_menu_key_hint = input_config.feed_menu_key.clone();
+        let app_menu_key_hint = input_config.app_menu_key.clone();
         Self {
             config,
             window: None,
@@ -292,7 +303,12 @@ impl WindowManager {
             shortcut_inhibit: ShortcutInhibit::default(),
             app_menu: AppMenuState::default(),
             app_switch_tx: None,
-            app_menu_key,
+            feed_table: FeedTable::default(),
+            list_menu: ListMenu::default(),
+            menu_keys,
+            feed_menu_key_hint,
+            app_menu_key_hint,
+            bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
         }
     }
@@ -323,16 +339,139 @@ impl WindowManager {
     /// Apply a SetAppList update from the capture thread (story 5.2).
     pub fn set_app_list(&mut self, active: bool, apps: Vec<AppMenuItem>, current: Option<String>) {
         self.app_menu.set_list(active, apps, current);
+        if !active && self.list_menu.open_kind() == Some(ListKind::Apps) {
+            self.close_list();
+        }
     }
 
-    /// Whether the app menu is currently open.
-    pub fn app_menu_open(&self) -> bool {
-        self.app_menu.open
+    /// Hand the window the configured feeds (names and kinds, in config
+    /// order) and the channel on which presence and reachability arrive
+    /// (story 5.5). Starts one reachability probe worker per network feed;
+    /// they report on `status_tx` and idle until the feeds list opens.
+    pub fn set_feeds(
+        &mut self,
+        feeds: Vec<FeedInfo>,
+        status_tx: crossbeam::channel::Sender<FeedStatusEvent>,
+        status_rx: crossbeam::channel::Receiver<FeedStatusEvent>,
+    ) {
+        self.feed_table = FeedTable::new(feeds, status_tx, status_rx);
     }
 
-    /// Toggle the app menu (hotkey). No-op unless a GameStream feed is active.
-    pub fn toggle_app_menu(&mut self) {
-        self.app_menu.toggle();
+    /// Whether the feeds or the apps list is currently open.
+    pub fn list_open(&self) -> bool {
+        self.list_menu.is_open()
+    }
+
+    /// Rows of list `kind` as they should be drawn right now.
+    fn list_sections(&self, kind: ListKind) -> Vec<ListSection> {
+        match kind {
+            ListKind::Feeds => {
+                // The running session knows more about the active network
+                // feed than a probe does.
+                let live = match self.overlay.as_ref().and_then(|o| o.network_feed_status()) {
+                    Some(NetworkFeedStatus::Streaming) => Some(Availability::Up),
+                    Some(NetworkFeedStatus::HostUnreachable) => Some(Availability::Down),
+                    _ => None,
+                };
+                feed_menu::feed_sections(
+                    self.feed_table.feeds(),
+                    self.feed_table.status(),
+                    self.active_feed,
+                    live,
+                )
+            }
+            ListKind::Apps => feed_menu::app_sections(&self.app_menu),
+        }
+    }
+
+    fn close_list(&mut self) {
+        self.list_menu.close();
+        // Let the cursor auto-hide again after the usual timeout.
+        self.last_edge_time = Some(Instant::now());
+    }
+
+    /// Apply what [`feed_menu::route_key`] decided. Returns false when the
+    /// event is not for the lists and must continue down the input path.
+    fn apply_list_action(&mut self, action: ListAction) -> bool {
+        match action {
+            ListAction::NotHandled => return false,
+            ListAction::Swallow => {}
+            ListAction::Close => self.close_list(),
+            ListAction::Open(kind) => {
+                if kind == ListKind::Feeds {
+                    // Non-blocking: wakes the probe workers.
+                    self.feed_table.request_probes();
+                }
+                let sections = self.list_sections(kind);
+                self.list_menu.open(kind, &sections);
+                self.cursor_visible = true;
+                self.apply_cursor_visibility();
+            }
+            ListAction::Move(delta) => {
+                if let Some(kind) = self.list_menu.open_kind() {
+                    let sections = self.list_sections(kind);
+                    self.list_menu.move_selection(delta, &sections);
+                }
+            }
+            ListAction::Pick => {
+                let selected = self.list_menu.selected();
+                self.pick_list_row(selected);
+            }
+        }
+        true
+    }
+
+    /// Activate row `index` of the open list and close the list. An empty
+    /// list stays open: there is nothing to pick.
+    fn pick_list_row(&mut self, index: usize) {
+        let Some(kind) = self.list_menu.open_kind() else {
+            return;
+        };
+        let sections = self.list_sections(kind);
+        if sections.is_empty() {
+            return;
+        }
+        let pick = feed_menu::resolve_pick(kind, &sections, index);
+        self.close_list();
+        match pick {
+            Some(Pick::Feed(number)) => {
+                // Same path as the number keys.
+                match &self.event_loop_proxy {
+                    Some(proxy) => {
+                        if let Err(e) = proxy.send_event(WindowCommand::SwitchFeed(number)) {
+                            warn!("Feeds list: could not send feed switch: {}", e);
+                        }
+                    }
+                    None => warn!("Feeds list: no event loop proxy — feed {} not selected", number),
+                }
+            }
+            Some(Pick::App(title)) => {
+                // The capture thread does the /cancel + /launch off this thread.
+                if let Some(tx) = &self.app_switch_tx {
+                    if let Err(e) = tx.send(title) {
+                        warn!("Apps list: could not send app switch to capture thread: {}", e);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Push the state the top bar shows into the overlay. Called before each
+    /// render; every setter compares first, so nothing allocates unless
+    /// something changed.
+    fn sync_top_bar(&mut self) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        let codec = match self.feed_table.feeds().get(self.active_feed).map(|f| &f.kind) {
+            Some(FeedKind::Network { codec, .. }) => codec.as_deref(),
+            _ => None,
+        };
+        overlay.set_feed(&self.device_name, codec);
+        overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
+        overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
+        overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
     pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<WindowCommand>) {
@@ -1912,6 +2051,19 @@ impl WindowAppHandler {
         static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
         let _ = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 
+        // Everything that needs all of `self.wm` happens before the renderer
+        // is borrowed below; clicks found while drawing are applied after it.
+        let mut list_sections: Vec<ListSection> = Vec::new();
+        if self.frame_dirty {
+            self.wm.sync_top_bar();
+            // Rows of the open list. Built only while a list is open.
+            if let Some(kind) = self.wm.list_menu.open_kind() {
+                list_sections = self.wm.list_sections(kind);
+            }
+        }
+        let mut clicked_row: Option<usize> = None;
+        let mut click_pos: Option<egui::Pos2> = None;
+
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
@@ -2043,9 +2195,9 @@ impl WindowAppHandler {
                 if let Some((mx, my)) = self.wm.last_mouse_pos {
                     raw_input.events.push(egui::Event::PointerMoved(egui::pos2(mx / ppp, my / ppp)));
                 }
-                // Story 5.2: keyboard events queued while the app menu is
-                // open are delivered to egui here. The vec stays empty when
-                // the menu is closed — no steady-state allocation.
+                // Pointer buttons (and list scrolling) queued since the last
+                // frame are delivered to egui here; the Vec's capacity is
+                // reused — no steady-state allocation.
                 if !self.wm.pending_egui_events.is_empty() {
                     raw_input.events.append(&mut self.wm.pending_egui_events);
                 }
@@ -2065,36 +2217,26 @@ impl WindowAppHandler {
                     .overlay
                     .as_ref()
                     .map_or(self.last_overlay_generation, |o| o.state_generation());
-                let mut app_selection: Option<String> = None;
+                let mut bar_hits = BarHits::default();
                 let full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
-                        overlay.render(ctx);
+                        bar_hits = overlay.render(ctx);
                         // Edge zone indicators (cyan lines) are drawn in the same
                         // run_ui pass so their shapes land in the same output.
                         let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport_points);
                         overlay.render_active_edges(ctx, viewport, active_edges);
                     }
-                    // Story 5.2: app menu (GameStream feeds only). Disjoint
-                    // field borrows: self.wm.overlay stays shared, the menu
-                    // state is borrowed mutably.
-                    if self.wm.app_menu.open {
-                        if let Some(title) = crate::app_menu::render_menu(ctx, &mut self.wm.app_menu) {
-                            app_selection = Some(title);
+                    // Story 5.5: the feeds or apps drop-down under the bar.
+                    clicked_row = self.wm.list_menu.render(ctx, &list_sections);
+                    click_pos = ctx.input(|i| {
+                        if i.pointer.primary_clicked() {
+                            i.pointer.interact_pos()
+                        } else {
+                            None
                         }
-                    }
+                    });
                 });
-
-                // Story 5.2: an app was picked — tell the capture thread (it
-                // does the /cancel + /launch off this thread) and redraw so
-                // the closed menu disappears.
-                if let Some(title) = app_selection {
-                    if let Some(ref tx) = self.wm.app_switch_tx {
-                        if let Err(e) = tx.send(title) {
-                            warn!("App menu: could not send app switch to capture thread: {}", e);
-                        }
-                    }
-                    self.frame_dirty = true;
-                }
+                self.wm.bar_hits = bar_hits;
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -2290,12 +2432,43 @@ impl WindowAppHandler {
                 recorder(Stage::PipelineEnd, frame_id, std::time::Instant::now());
             }
         }
+
+        self.handle_list_click(clicked_row, click_pos);
+    }
+
+    /// Act on what was clicked in the frame just drawn: a list row picks it,
+    /// one of the top bar's hints does what that list's hotkey does.
+    fn handle_list_click(&mut self, clicked_row: Option<usize>, click_pos: Option<egui::Pos2>) {
+        let changed = if let Some(row) = clicked_row {
+            self.wm.pick_list_row(row);
+            true
+        } else if let Some(kind) = click_pos.and_then(|pos| bar_button_at(&self.wm.bar_hits, pos)) {
+            let action = feed_menu::route_toggle(
+                kind,
+                self.wm.kvm_active_state(),
+                self.wm.app_menu.feed_active,
+                self.wm.list_menu.open_kind(),
+            );
+            self.wm.apply_list_action(action)
+        } else {
+            false
+        };
+        // The list that opened or closed still has to be drawn (or cleared).
+        if changed {
+            self.frame_dirty = true;
+            if let Some(window) = &self.wm.window {
+                window.request_redraw();
+            }
+        }
     }
 
     fn handle_window_command(&mut self, cmd: WindowCommand) {
         match cmd {
             WindowCommand::Frame(frame) => {
                 self.wm.handle_frame(frame);
+                if let Some(overlay) = self.wm.overlay.as_mut() {
+                    overlay.record_frames(1);
+                }
                 self.new_frame_pending = true;
                 // A captured frame arrived outside the RedrawRequested wake:
                 // mark dirty so the next render picks it up even if no further
@@ -2334,6 +2507,9 @@ impl WindowAppHandler {
                 let collected_count = collected.len();
                 if let Some(latest_frame) = collected.pop() {
                     self.wm.handle_frame(latest_frame);
+                }
+                if let Some(overlay) = self.wm.overlay.as_mut() {
+                    overlay.record_frames(collected_count);
                 }
                 self.new_frame_pending |= collected_count > 0;
                 let handle_elapsed = t_handle_start.elapsed();
@@ -2388,41 +2564,30 @@ impl WindowAppHandler {
             return;
         }
 
-        // Story 5.2: app-menu hotkey (default F9) and input routing while the
-        // menu is open. Both run before the triple-Ctrl gesture and before any
-        // KVM forwarding or local shortcut handling. While KVM is forwarding,
-        // the hotkey belongs to the target like every other key — it only
-        // opens the menu with KVM off (it can still close an open menu).
+        // Story 5.5: the feeds/apps list hotkeys (default F2/F3) and input
+        // routing while a list is open. Runs before the triple-Ctrl gesture
+        // and before any KVM forwarding or local shortcut handling. While KVM
+        // is forwarding, the hotkeys belong to the target like every other
+        // key — they only open a list with KVM off (they can still close an
+        // open list). While a list is open every press is the list's: Escape
+        // closes it instead of quitting the app.
         if event.state == winit::event::ElementState::Pressed {
-            let menu_hotkey_local = !self.wm.kvm_active_state() || self.wm.app_menu_open();
-            if let Some(code) = self.wm.app_menu_key.filter(|_| menu_hotkey_local) {
-                if matches!(event.physical_key, PhysicalKey::Code(c) if c == code) {
-                    self.wm.toggle_app_menu();
-                    self.frame_dirty = true;
-                    if let Some(window) = &self.wm.window {
-                        window.request_redraw();
-                    }
-                    return;
-                }
-            }
-            // While the app menu is open, keyboard input goes to the menu,
-            // not to KVM forwarding or local shortcuts. Escape closes the
-            // menu instead of quitting the app.
-            if self.wm.app_menu_open() {
-                if matches!(
-                    event.physical_key,
-                    PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
-                ) {
-                    self.wm.app_menu.close();
-                    self.frame_dirty = true;
-                    if let Some(window) = &self.wm.window {
-                        window.request_redraw();
-                    }
-                    return;
-                }
-                let mods = self.wm.input_manager().modifiers();
-                if let Some(egui_event) = key_to_egui_event(event, &mods) {
-                    self.wm.pending_egui_events.push(egui_event);
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            let action = feed_menu::route_key(
+                code,
+                self.wm.input_manager.modifiers(),
+                &self.wm.menu_keys,
+                self.wm.kvm_active_state(),
+                self.wm.app_menu.feed_active,
+                self.wm.list_menu.open_kind(),
+            );
+            if self.wm.apply_list_action(action) {
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
                 }
                 return;
             }
@@ -2690,6 +2855,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 if let Some(latest_frame) = collected.pop() {
                     self.wm.handle_frame(latest_frame);
                 }
+                if let Some(overlay) = self.wm.overlay.as_mut() {
+                    overlay.record_frames(collected_count);
+                }
                 self.new_frame_pending |= collected_count > 0;
                 let handle_elapsed = t_handle_start.elapsed();
 
@@ -2784,13 +2952,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // clamped i8 steps while the channel has headroom for must-deliver commands.
                 // Skip tracking/flushing entirely once the target is gone:
                 // no point accumulating deltas for a dead channel.
-                // Story 5.2: while the app menu is open, cursor moves go to the
-                // menu, not to KVM — but keep the tracked position current so
-                // closing the menu does not forward a huge accumulated delta.
+                // While a list is open, cursor moves go to the list, not to
+                // KVM — but keep the tracked position current so closing the
+                // list does not forward a huge accumulated delta.
                 if self.wm.kvm_active_state() && !self.wm.kvm_target_unavailable {
                     let px = position.x as i32;
                     let py = position.y as i32;
-                    if self.wm.app_menu_open() {
+                    if self.wm.list_open() {
                         self.wm.kvm_last_mouse_pos = Some((px, py));
                     } else {
                         if let Some((old_x, old_y)) = self.wm.kvm_last_mouse_pos {
@@ -2832,9 +3000,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
                 // KVM mouse button forwarding (always when active — regardless
                 // of focus). KVM consumes clicks on the target system; don't
-                // forward to egui. Story 5.2: while the app menu is open the
-                // click belongs to the menu instead.
-                if self.wm.kvm_active_state() && !self.wm.app_menu_open() {
+                // forward to egui. While a list is open the click belongs to
+                // the list instead.
+                if self.wm.kvm_active_state() && !self.wm.list_open() {
                     let pressed = matches!(state, winit::event::ElementState::Pressed);
                     // Only forward left/right/middle buttons. Ordering (all
                     // inside forward_mouse_button): (a) force-flush ALL
@@ -2893,8 +3061,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
-                // KVM scroll wheel forwarding (always when active — regardless of focus).
-                if self.wm.kvm_active_state() {
+                // KVM scroll wheel forwarding (when active — regardless of
+                // focus), except while a list is open: then the wheel
+                // scrolls the list.
+                if self.wm.kvm_active_state() && !self.wm.list_open() {
                     let wheel_val = match delta {
                         winit::event::MouseScrollDelta::LineDelta(_, dy) => {
                             // Scale line delta to CH9329 mouse report units
@@ -2909,30 +3079,39 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     // KVM consumes the scroll — don't pass to egui
                     return;
                 }
+                if !self.wm.list_open() {
+                    return;
+                }
 
-                #[allow(unused_assignments)]
-                let mut x = 0.0;
-                #[allow(unused_assignments)]
-                let mut y = 0.0;
-                match delta {
+                let (unit, delta) = match delta {
                     winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
-                        // Approximate line scroll as ~40px per line
-                        x = dx * 40.0;
-                        y = dy * 40.0;
+                        (egui::MouseWheelUnit::Line, egui::vec2(*dx, *dy))
                     }
                     winit::event::MouseScrollDelta::PixelDelta(pos) => {
-                        x = pos.x as f32;
-                        y = pos.y as f32;
+                        let scale = self
+                            .wm
+                            .window
+                            .as_ref()
+                            .map(|w| w.scale_factor() as f32)
+                            .unwrap_or(1.0);
+                        (
+                            egui::MouseWheelUnit::Point,
+                            egui::vec2(pos.x as f32 / scale, pos.y as f32 / scale),
+                        )
                     }
-                }
-                self.egui_ctx.input_mut(|input| {
-                    input.events.push(egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: egui::vec2(x, y),
-                        phase: egui::TouchPhase::Move,
-                        modifiers: egui::Modifiers::default(),
-                    });
+                };
+                // Queued like pointer buttons: pushing into egui_ctx.input_mut
+                // here would be overwritten by the next run_ui's RawInput.
+                self.wm.pending_egui_events.push(egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
                 });
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
             }
             _ => {}
         }
@@ -2990,6 +3169,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             self.wm.device_request_scratch.clear();
         }
 
+        // Capture-card presence and host reachability for the feeds list,
+        // produced on other threads. try_recv only.
+        self.wm.feed_table.drain();
+
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
         // mouse button reports) and leftover coalesced mouse motion. These are
         // critical and must not be dropped; retry until successful or
@@ -3023,9 +3206,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         if overlay_redraw_due(
             overlay_live,
             self.overlay_was_live,
-            // Story 5.2: keep repainting while the app menu is open so hover
-            // feedback and the selection close are drawn promptly.
-            generation_changed || present_owed || self.wm.app_menu_open(),
+            // Keep repainting while a list is open so hover feedback, probe
+            // results and scrolling are drawn promptly.
+            generation_changed || present_owed || self.wm.list_open(),
             self.last_overlay_redraw.elapsed(),
         ) {
             if let Some(window) = &self.wm.window {
@@ -3078,9 +3261,10 @@ impl WindowManager {
 
     /// Update cursor visibility based on edge detection state.
     fn update_cursor_visibility(&mut self) -> bool {
-        // Story 5.2: keep the cursor visible while the app menu is open so
-        // menu rows can be hovered and clicked.
-        if self.app_menu.open {
+        // Keep the cursor visible while a list is open so its rows can be
+        // clicked, and while it is over the top bar (KVM off) so the bar's
+        // list buttons can be.
+        if self.list_menu.is_open() || self.cursor_over_top_bar() {
             let was_visible = self.cursor_visible;
             self.cursor_visible = true;
             return was_visible != self.cursor_visible;
@@ -3101,6 +3285,21 @@ impl WindowManager {
             }
         }
         was_visible != self.cursor_visible
+    }
+
+    /// Whether the last known cursor position is on the drawn top bar and KVM
+    /// is off (with KVM on, the pointer belongs to the target).
+    fn cursor_over_top_bar(&self) -> bool {
+        if self.kvm_active_state() {
+            return false;
+        }
+        let (Some(bar), Some((x, y)), Some(window)) =
+            (self.bar_hits.bar, self.last_mouse_pos, self.window.as_ref())
+        else {
+            return false;
+        };
+        let scale = window.scale_factor() as f32;
+        bar.contains(egui::pos2(x / scale, y / scale))
     }
 
     /// Apply cursor visibility to the winit window.
@@ -3149,6 +3348,17 @@ impl WindowManager {
     }
 }
 
+/// The list whose button in the top bar contains `pos` (points).
+fn bar_button_at(hits: &BarHits, pos: egui::Pos2) -> Option<ListKind> {
+    if hits.apps.is_some_and(|r| r.contains(pos)) {
+        Some(ListKind::Apps)
+    } else if hits.feeds.is_some_and(|r| r.contains(pos)) {
+        Some(ListKind::Feeds)
+    } else {
+        None
+    }
+}
+
 /// Decide whether a keyboard event should trigger a local app shortcut
 /// (q double-tap quit, Ctrl+C, Escape, Ctrl+S screenshot, digit feed select,
 /// Tab/Shift+Tab cycling).
@@ -3166,50 +3376,6 @@ impl WindowManager {
 /// forwarded to the target regardless of `egui_wants_keyboard`; the caller
 /// must not return early on egui focus while KVM is Active, because a
 /// swallowed release would leave a key stuck down on the target.
-/// Convert a winit key event into an egui event for app-menu routing
-/// (story 5.2). Returns `None` for events egui has no use for. Only called
-/// while the app menu is open, so it stays off the steady-state hot path.
-fn key_to_egui_event(event: &winit::event::KeyEvent, mods: &crate::input::ModifiersState) -> Option<egui::Event> {
-    // Character input (text into egui widgets).
-    if let Key::Character(text) = &event.logical_key {
-        return Some(egui::Event::Text(text.to_string()));
-    }
-    let physical = match event.physical_key {
-        PhysicalKey::Code(code) => code,
-        PhysicalKey::Unidentified(_) => return None,
-    };
-    let key = match physical {
-        winit::keyboard::KeyCode::ArrowLeft => egui::Key::ArrowLeft,
-        winit::keyboard::KeyCode::ArrowRight => egui::Key::ArrowRight,
-        winit::keyboard::KeyCode::ArrowUp => egui::Key::ArrowUp,
-        winit::keyboard::KeyCode::ArrowDown => egui::Key::ArrowDown,
-        winit::keyboard::KeyCode::Enter | winit::keyboard::KeyCode::NumpadEnter => egui::Key::Enter,
-        winit::keyboard::KeyCode::Escape => egui::Key::Escape,
-        winit::keyboard::KeyCode::Tab => egui::Key::Tab,
-        winit::keyboard::KeyCode::Space => egui::Key::Space,
-        _ => return None,
-    };
-    Some(egui::Event::Key {
-        key,
-        // egui 0.34 types physical_key as Option<egui::Key>; the logical key
-        // above already carries the layout-aware mapping, so leave it None.
-        physical_key: None,
-        pressed: event.state == winit::event::ElementState::Pressed,
-        repeat: event.repeat,
-        // winit 0.30's KeyEvent carries no modifier field; the tracked
-        // modifier state (windowing::input::ModifiersState, fed from
-        // WindowEvent::ModifiersChanged) stands in — plenty for menu
-        // navigation keys.
-        modifiers: egui::Modifiers {
-            alt: mods.alt_key(),
-            ctrl: mods.control_key(),
-            shift: mods.shift_key(),
-            mac_cmd: cfg!(target_os = "macos") && mods.logo_key(),
-            command: mods.logo_key(),
-        },
-    })
-}
-
 fn local_shortcut_allowed(
     state: winit::event::ElementState,
     egui_wants_keyboard: bool,
@@ -5161,6 +5327,79 @@ mod tests {
         assert!(wm.pending_old_target_releases.is_empty());
         assert_eq!(new.take(), vec![], "nothing is sent to the new target");
         assert_eq!(legacy.take(), vec![], "the manager's target wins over the legacy sink");
+    }
+
+    // Story 5.5: keyboard picks in the apps list reach the capture thread.
+    #[test]
+    fn apps_list_pick_sends_the_title_and_closes_the_list() {
+        use crate::app_menu::AppMenuItem;
+        use crate::feed_menu::{ListAction, ListKind};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_app_switch_tx(tx);
+        let apps = ["Desktop", "Steam"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| AppMenuItem { app_id: i as u32, title: t.to_string() })
+            .collect();
+        wm.set_app_list(true, apps, Some("Desktop".to_string()));
+
+        // Opens on the streamed app; picking it only closes the list.
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Apps)));
+        assert!(wm.list_open());
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(!wm.list_open());
+        assert!(rx.try_recv().is_err());
+
+        // Another app is sent to the capture thread.
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Apps)));
+        assert!(wm.apply_list_action(ListAction::Move(1)));
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(!wm.list_open());
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("Steam"));
+    }
+
+    // Story 5.5: a feed pick goes through the event loop proxy; without one
+    // it is logged and dropped, and nothing switches behind the proxy's back.
+    #[test]
+    fn feeds_list_pick_without_a_proxy_closes_without_switching() {
+        use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, rx);
+        let before = wm.active_feed();
+
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::Move(1)));
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(!wm.list_open());
+        assert_eq!(wm.active_feed(), before);
+    }
+
+    // Story 5.5: losing the app list closes the apps list but not the feeds list.
+    #[test]
+    fn losing_the_app_list_closes_only_the_apps_list() {
+        use crate::app_menu::AppMenuItem;
+        use crate::feed_menu::{ListAction, ListKind};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        let apps = vec![AppMenuItem { app_id: 1, title: "Desktop".to_string() }];
+        wm.set_app_list(true, apps, None);
+        wm.apply_list_action(ListAction::Open(ListKind::Apps));
+        wm.set_app_list(false, Vec::new(), None);
+        assert!(!wm.list_open());
+
+        wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+        wm.set_app_list(false, Vec::new(), None);
+        assert!(wm.list_open());
+
+        assert!(!wm.apply_list_action(ListAction::NotHandled));
     }
 
     #[test]

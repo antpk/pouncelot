@@ -84,7 +84,11 @@ pub struct DeviceMonitor {
     running: Arc<AtomicBool>,
     last_known_states: Arc<std::sync::Mutex<std::collections::HashMap<String, DeviceStateRecord>>>,
     on_state_change: Option<Arc<dyn Fn(&DeviceStateChangeEvent) + Send + Sync>>,
+    on_presence: Option<Arc<PresenceCallback>>,
 }
+
+/// Callback receiving a device's name and its current state.
+type PresenceCallback = dyn Fn(&str, &DeviceState) + Send + Sync;
 
 impl DeviceMonitor {
     /// Create a new DeviceMonitor with the given registry and config.
@@ -97,6 +101,7 @@ impl DeviceMonitor {
                 std::collections::HashMap::new(),
             )),
             on_state_change: None,
+            on_presence: None,
         }
     }
 
@@ -123,6 +128,19 @@ impl DeviceMonitor {
         F: Fn(&DeviceStateChangeEvent) + Send + Sync + 'static,
     {
         self.on_state_change = Some(Arc::new(callback));
+    }
+
+    /// Set a callback that tracks device presence: it is invoked on the
+    /// monitor thread once per registered device when the monitor starts
+    /// (with the initial state), and again on every state transition.
+    ///
+    /// Unlike [`DeviceMonitor::on_state_change`], this also reports devices
+    /// that never change state. Must be set before [`DeviceMonitor::start`].
+    pub fn on_presence<F>(&mut self, callback: F)
+    where
+        F: Fn(&str, &DeviceState) + Send + Sync + 'static,
+    {
+        self.on_presence = Some(Arc::new(callback));
     }
 
     /// Get a reference to the underlying registry.
@@ -160,6 +178,7 @@ impl DeviceMonitor {
         let running = Arc::clone(&self.running);
         let last_known_states = Arc::clone(&self.last_known_states);
         let on_state_change = self.on_state_change.clone();
+        let on_presence = self.on_presence.clone();
 
         let _handle = MonitorHandle {
             running: Arc::clone(&self.running),
@@ -185,6 +204,19 @@ impl DeviceMonitor {
                     }
                 }
             }
+            if let Some(ref callback) = on_presence {
+                // Copy the states out first: the callback must not run with
+                // the state map locked.
+                let initial: Vec<(String, DeviceState)> = last_known_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .map(|(name, record)| (name.clone(), record.state.clone()))
+                    .collect();
+                for (name, state) in &initial {
+                    callback(name, state);
+                }
+            }
 
             loop {
                 if !running.load(Ordering::SeqCst) {
@@ -199,8 +231,13 @@ impl DeviceMonitor {
                     config.auto_rebind,
                     &on_state_change,
                 ) {
-                    // Events were emitted (handled by callback)
-                    drop(events);
+                    // State-change events were handled by their callback;
+                    // presence subscribers get the new state of each device.
+                    if let Some(ref callback) = on_presence {
+                        for event in &events {
+                            callback(&event.device_name, &event.new_state);
+                        }
+                    }
                 }
 
                 // Sleep for the poll interval (interruptible)
@@ -464,6 +501,57 @@ mod tests {
     // ============================================================
     // Monitor creation tests
     // ============================================================
+
+    /// Story 5.5: presence subscribers hear about every device at start and
+    /// about each later transition.
+    #[test]
+    fn test_presence_reports_initial_state_and_transitions() {
+        let dir = TempDir::new().unwrap();
+        let present = dir.path().join("video-present");
+        let absent = dir.path().join("video-absent");
+        std::fs::write(&present, b"").unwrap();
+
+        let mut registry = DeviceRegistry::new();
+        registry
+            .register_from_by_id("Present".to_string(), present.to_string_lossy().into_owned())
+            .unwrap();
+        registry
+            .register_from_by_id("Absent".to_string(), absent.to_string_lossy().into_owned())
+            .unwrap();
+
+        let mut monitor = DeviceMonitor::new(
+            registry,
+            MonitorConfig {
+                poll_interval: Duration::from_millis(20),
+                reconnect_wait: Duration::ZERO,
+                auto_rebind: true,
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        monitor.on_presence(move |name, state| {
+            let _ = tx.send((name.to_string(), state.clone()));
+        });
+        let handle = monitor.start();
+
+        let timeout = Duration::from_secs(5);
+        let mut initial = vec![rx.recv_timeout(timeout).unwrap(), rx.recv_timeout(timeout).unwrap()];
+        initial.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            initial,
+            vec![
+                ("Absent".to_string(), DeviceState::Disconnected),
+                ("Present".to_string(), DeviceState::Connected),
+            ]
+        );
+
+        std::fs::write(&absent, b"").unwrap();
+        assert_eq!(
+            rx.recv_timeout(timeout).unwrap(),
+            ("Absent".to_string(), DeviceState::Connected)
+        );
+
+        handle.stop_and_join().unwrap();
+    }
 
     #[test]
     fn test_monitor_new_with_default_config() {

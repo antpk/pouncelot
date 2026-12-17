@@ -1,11 +1,15 @@
-//! GPU render check for the egui overlay: paints the real `Overlay` through
-//! egui-wgpu into an offscreen texture and verifies text pixels appear.
+//! GPU render check for the egui overlay: paints the real `Overlay` and its
+//! drop-down lists through egui-wgpu into an offscreen texture and verifies
+//! text pixels appear.
 //!
 //! Skips (passes) when no wgpu adapter is available. Set
-//! `OVERLAY_SNAPSHOT_PNG=/path/out.png` to also write the rendered image.
+//! `OVERLAY_SNAPSHOT_DIR=/path/to/dir` to also write `top-bar.png`,
+//! `feeds-list.png` and `apps-list.png` (1920x1080) for visual review, and
+//! `OVERLAY_SNAPSHOT_PNG=/path/out.png` for the small combined overlay check.
 
 use std::collections::HashSet;
-use windowing::{NetworkFeedStatus, Overlay};
+use windowing::feed_menu::{self, Availability, FeedInfo, FeedKind, ListKind, ListMenu, ListSection};
+use windowing::{AppMenuItem, AppMenuState, NetworkFeedStatus, Overlay};
 
 const W: u32 = 1280;
 const H: u32 = 720;
@@ -19,10 +23,23 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 /// Renders `overlay` on a solid background and returns tightly packed RGBA rows.
 fn render(device: &wgpu::Device, queue: &wgpu::Queue, overlay: &Overlay) -> Vec<u8> {
+    render_scene(device, queue, overlay, None, W, H)
+}
+
+/// Renders `overlay`, plus the given open list if any, at `w`×`h`. `w` must
+/// keep rows 256-byte aligned for the texture readback.
+fn render_scene(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    overlay: &Overlay,
+    list: Option<(ListKind, &[ListSection])>,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overlay-test-target"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -33,27 +50,39 @@ fn render(device: &wgpu::Device, queue: &wgpu::Queue, overlay: &Overlay) -> Vec<
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
     let ctx = egui::Context::default();
-    let mut raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(W as f32, H as f32))),
-        time: Some(0.0),
-        ..Default::default()
-    };
-    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
-    let out = ctx.run_ui(raw, |ui| {
-        overlay.render(ui.ctx());
-        overlay.render_active_edges(
-            ui.ctx(),
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(W as f32, H as f32)),
-            &HashSet::new(),
-        );
-    });
-    let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
-    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [W, H], pixels_per_point: 1.0 };
-
-    let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
-    for (id, delta) in &out.textures_delta.set {
-        renderer.update_texture(device, queue, *id, delta);
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
+    let mut menu = ListMenu::default();
+    if let Some((kind, sections)) = list {
+        menu.open(kind, sections);
     }
+    let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
+    // An egui Area spends its first frame measuring itself, so a list needs
+    // more than one pass; texture uploads from every pass must be applied.
+    let passes = if list.is_some() { 3 } else { 1 };
+    let mut last = None;
+    for pass in 0..passes {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time: Some(pass as f64),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+        let out = ctx.run_ui(raw, |ui| {
+            let _ = overlay.render(ui.ctx());
+            overlay.render_active_edges(ui.ctx(), screen_rect, &HashSet::new());
+            if let Some((_, sections)) = list {
+                menu.render(ui.ctx(), sections);
+            }
+        });
+        for (id, delta) in &out.textures_delta.set {
+            renderer.update_texture(device, queue, *id, delta);
+        }
+        last = Some((out.shapes, out.pixels_per_point));
+    }
+    let (shapes, pixels_per_point) = last.expect("at least one egui pass");
+    let jobs = ctx.tessellate(shapes, pixels_per_point);
+    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: 1.0 };
+
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     let mut cmds = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
     {
@@ -81,10 +110,10 @@ fn render(device: &wgpu::Device, queue: &wgpu::Queue, overlay: &Overlay) -> Vec<
         let mut pass = pass.forget_lifetime();
         renderer.render(&mut pass, &jobs, &screen);
     }
-    let bytes_per_row = W * 4; // 5120, already 256-aligned
+    let bytes_per_row = w * 4; // 5120 and 7680 are both 256-aligned
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("overlay-test-staging"),
-        size: (bytes_per_row * H) as u64,
+        size: (bytes_per_row * h) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -97,9 +126,9 @@ fn render(device: &wgpu::Device, queue: &wgpu::Queue, overlay: &Overlay) -> Vec<
         },
         wgpu::TexelCopyBufferInfo {
             buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(H) },
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     cmds.push(encoder.finish());
     queue.submit(cmds);
@@ -111,7 +140,15 @@ fn render(device: &wgpu::Device, queue: &wgpu::Queue, overlay: &Overlay) -> Vec<
     data
 }
 
-/// Count near-white pixels (glyph fill) inside a rectangle.
+fn write_png(path: &std::path::Path, data: &[u8], w: u32, h: u32) {
+    let file = std::fs::File::create(path).expect("create snapshot png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().expect("png header").write_image_data(data).expect("png data");
+}
+
+/// Count near-white pixels (glyph fill) inside a rectangle of a `W`×`H` render.
 fn bright_pixels(data: &[u8], x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
     let mut n = 0;
     for y in y0..y1.min(H) {
@@ -141,20 +178,16 @@ fn overlay_text_reaches_pixels() {
     let data = render(&device, &queue, &overlay);
 
     if let Ok(path) = std::env::var("OVERLAY_SNAPSHOT_PNG") {
-        let file = std::fs::File::create(&path).expect("create snapshot png");
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W, H);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().expect("png header").write_image_data(&data).expect("png data");
+        write_png(std::path::Path::new(&path), &data, W, H);
     }
 
-    // OSD panel (top-right) must contain glyph pixels, not just a dark box.
-    let osd = bright_pixels(&data, W - 420, 0, W, 140);
+    // Top bar (48 px at 720p) must contain glyph pixels, not just a dark strip.
+    let bar = bright_pixels(&data, 0, 0, W / 3, 48);
     // Feed flash ("Feed N") in the centre.
     let centre = bright_pixels(&data, W / 2 - 200, H / 2 - 80, W / 2 + 200, H / 2 + 80);
     // Toggle indicator pill top-centre.
-    let top = bright_pixels(&data, W / 2 - 200, 0, W / 2 + 200, 80);
-    assert!(osd > 50, "OSD panel has no visible text pixels ({osd})");
+    let top = bright_pixels(&data, W / 2 - 200, 48, W / 2 + 200, 120);
+    assert!(bar > 50, "top bar has no visible text pixels ({bar})");
     assert!(centre > 50, "feed flash has no visible text pixels ({centre})");
     assert!(top > 30, "KVM toggle pill has no visible text pixels ({top})");
 }
@@ -192,4 +225,84 @@ fn network_status_pill_reaches_pixels() {
         let now = bottom_left(&data);
         assert_ne!(now, base, "network status {status:?} produced no visible change");
     }
+}
+
+/// Story 5.5: the top bar, the feeds list and the apps list at 1080p. Writes
+/// the three PNGs for visual review when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn top_bar_and_lists_reach_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping top bar GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_app_info(true, Some("Steam Big Picture"));
+    overlay.set_kvm_connection_status("Connected".to_string());
+    overlay.set_bar_pinned(true);
+
+    let card = |name: &str| FeedInfo { name: name.to_string(), kind: FeedKind::Capture };
+    let feeds = [
+        card("Proxmox"),
+        card("TrueNAS"),
+        card("Mac mini"),
+        card("Spare card"),
+        FeedInfo {
+            name: "my-server".to_string(),
+            kind: FeedKind::Network { host: "unused".to_string(), port: 47989, codec: None },
+        },
+    ];
+    let status = [
+        Availability::Up,
+        Availability::Up,
+        Availability::Up,
+        Availability::Down,
+        Availability::Unknown,
+    ];
+    let feed_rows = feed_menu::feed_sections(&feeds, &status, 4, Some(Availability::Up));
+
+    let mut apps = AppMenuState::default();
+    let items = ["Desktop", "Steam Big Picture", "Heroic Games Launcher", "RetroArch"]
+        .iter()
+        .enumerate()
+        .map(|(i, title)| AppMenuItem { app_id: i as u32, title: title.to_string() })
+        .collect();
+    apps.set_list(true, items, Some("Steam Big Picture".to_string()));
+    let app_rows = feed_menu::app_sections(&apps);
+
+    let bar = render_scene(&device, &queue, &overlay, None, W2, H2);
+    let feeds_open = render_scene(&device, &queue, &overlay, Some((ListKind::Feeds, &feed_rows)), W2, H2);
+    let apps_open = render_scene(&device, &queue, &overlay, Some((ListKind::Apps, &app_rows)), W2, H2);
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("top-bar.png"), &bar, W2, H2);
+        write_png(&dir.join("feeds-list.png"), &feeds_open, W2, H2);
+        write_png(&dir.join("apps-list.png"), &apps_open, W2, H2);
+    }
+
+    let bright = |data: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * W2 + x) * 4) as usize;
+                if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert!(bright(&bar, 0, 0, 500, 64) > 100, "feed name is not drawn in the bar");
+    assert!(bright(&bar, W2 - 300, 0, W2, 64) > 50, "apps button is not drawn in the bar");
+    assert_eq!(bright(&bar, 0, 80, W2, 500), 0, "nothing is drawn under the bar with no list open");
+    assert!(bright(&feeds_open, 0, 80, 580, 500) > 200, "feeds list is not drawn under the left end");
+    assert_eq!(bright(&feeds_open, 700, 80, W2, 500), 0, "feeds list must stay at the left end");
+    assert!(bright(&apps_open, W2 - 500, 80, W2, 400) > 200, "apps list is not drawn under the right end");
+    assert_eq!(bright(&apps_open, 0, 80, 1300, 400), 0, "apps list must stay at the right end");
 }

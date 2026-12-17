@@ -231,6 +231,25 @@ fn use_mock_capture() -> bool {
 }
 
 /// Create a VideoCapture from the config or mock.
+/// Name and kind of one configured feed, as the overlay's feeds list shows it.
+fn feed_info(device: &project_x_config::ConfigDevice) -> windowing::FeedInfo {
+    use project_x_config::GameStreamCodec;
+    let kind = match &device.gamestream {
+        None => windowing::FeedKind::Capture,
+        Some(gs) => windowing::FeedKind::Network {
+            host: gs.host.clone(),
+            port: gs.port,
+            codec: match gs.codec {
+                GameStreamCodec::Auto => None,
+                GameStreamCodec::H264 => Some("H.264".to_string()),
+                GameStreamCodec::Hevc => Some("HEVC".to_string()),
+                GameStreamCodec::Av1 => Some("AV1".to_string()),
+            },
+        },
+    };
+    windowing::FeedInfo { name: device.name.clone(), kind }
+}
+
 /// Create a VideoCapture for a specific device index (feed).
 /// This is the primary function used by both initial capture and feed switching.
 #[allow(unused_mut)]
@@ -1588,6 +1607,7 @@ fn main() {
             next_key: config.input.cycling.next_key.clone(),
             prev_key: config.input.cycling.prev_key.clone(),
         },
+        feed_menu_key: config.input.feed_menu_key.clone(),
         app_menu_key: config.input.app_menu_key.clone(),
         edge_detection: windowing::config::EdgeDetectionConfig {
             enabled: config.input.edge_detection.enabled,
@@ -1641,8 +1661,25 @@ fn main() {
         windowing::MonitorInfo::backend_name()
     );
 
+    // Feed names/kinds for the overlay's feeds list. Capture-card presence
+    // (from the device monitor) and host reachability (from the window's
+    // probe workers) share one status channel that the window drains.
+    let (feed_status_tx, feed_status_rx) = crossbeam::channel::unbounded();
+    wm.set_feeds(
+        config.devices.iter().map(feed_info).collect(),
+        feed_status_tx.clone(),
+        feed_status_rx,
+    );
+
     // Create device monitor
     let mut monitor = DeviceMonitor::from_config(registry, &config.monitor);
+    monitor.on_presence(move |name, state| {
+        // A closed channel only means the window is gone (shutdown).
+        let _ = feed_status_tx.send(windowing::FeedStatusEvent::Presence {
+            name: name.to_string(),
+            present: *state == device_manager::DeviceState::Connected,
+        });
+    });
 
     // Wire device monitor callback to WindowManager via channel
     let (callback, device_state_rx) = windowing::wire_device_monitor();
@@ -2065,6 +2102,29 @@ mod tests {
             }
             other => panic!("Expected ValidationError, got {:?}", other),
         }
+    }
+
+    // Story 5.5: feed names and kinds handed to the overlay's feeds list.
+    #[test]
+    fn feed_info_tells_capture_cards_from_network_hosts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "devices:\n  - name: Card\n    by_id: /dev/v4l/by-id/usb-card\n  - name: Host\n    gamestream:\n      host: 10.0.0.9\n      codec: hevc\n  - name: Auto\n    gamestream:\n      host: 10.0.0.10\n      port: 48989\n",
+        )
+        .unwrap();
+        let config = device_manager::load_config(path.to_str().unwrap()).unwrap();
+        let feeds: Vec<_> = config.devices.iter().map(feed_info).collect();
+        let network = |host: &str, port, codec: Option<&str>| windowing::FeedKind::Network {
+            host: host.to_string(),
+            port,
+            codec: codec.map(str::to_string),
+        };
+        assert_eq!(feeds[0].name, "Card");
+        assert_eq!(feeds[0].kind, windowing::FeedKind::Capture);
+        assert_eq!(feeds[1].kind, network("10.0.0.9", 47989, Some("HEVC")));
+        assert_eq!(feeds[2].kind, network("10.0.0.10", 48989, None));
     }
 
     #[test]

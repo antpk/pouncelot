@@ -743,14 +743,21 @@ pub struct InputConfig {
     pub edge_detection: EdgeDetectionConfig,
     #[serde(default)]
     pub pulse_confirmation: PulseConfig,
-    /// Key name that toggles the overlay app menu (story 5.2). Parsed with
-    /// the same syntax as `cycling.next_key` (e.g. "F9", "Shift+Tab").
-    /// Defaults to "F9"; config changes need an app restart.
+    /// Key name that toggles the overlay feeds list (story 5.5). Parsed with
+    /// the same syntax as `cycling.next_key` (e.g. "F2", "Shift+Tab").
+    /// Defaults to "F2"; config changes need an app restart.
+    #[serde(default = "default_feed_menu_key")]
+    pub feed_menu_key: String,
+    /// Key name that toggles the overlay apps list (stories 5.2, 5.5). Parsed
+    /// with the same syntax as `cycling.next_key` (e.g. "F3", "Shift+Tab").
+    /// Defaults to "F3"; config changes need an app restart.
     #[serde(default = "default_app_menu_key")]
     pub app_menu_key: String,
 }
 
-fn default_app_menu_key() -> String { "F9".to_string() }
+fn default_feed_menu_key() -> String { "F2".to_string() }
+
+fn default_app_menu_key() -> String { "F3".to_string() }
 
 impl Default for InputConfig {
     fn default() -> Self {
@@ -759,6 +766,7 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+            feed_menu_key: default_feed_menu_key(),
             app_menu_key: default_app_menu_key(),
         }
     }
@@ -1026,6 +1034,23 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Story 5.5: list hotkeys default to F2/F3 and missing fields fall back.
+    #[test]
+    fn input_config_list_hotkey_defaults() {
+        let input = InputConfig::default();
+        assert_eq!(input.feed_menu_key, "F2");
+        assert_eq!(input.app_menu_key, "F3");
+
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(omitted.feed_menu_key, "F2");
+        assert_eq!(omitted.app_menu_key, "F3");
+
+        let custom: InputConfig =
+            serde_yaml_ng::from_str("feed_menu_key: Shift+F6\napp_menu_key: F7\n").unwrap();
+        assert_eq!(custom.feed_menu_key, "Shift+F6");
+        assert_eq!(custom.app_menu_key, "F7");
+    }
 
     #[test]
     fn audio_config_default_uses_documented_values() {

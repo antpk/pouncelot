@@ -1,4 +1,4 @@
-//! Overlay app menu for GameStream feeds (story 5.2).
+//! App list data for the overlay apps list on GameStream feeds (stories 5.2, 5.5).
 //!
 //! The capture thread fetches the host's app list once per feed start
 //! (`NetworkFeed::start` already calls `/applist` for selection), filters and
@@ -20,15 +20,15 @@ pub struct AppMenuItem {
     pub title: String,
 }
 
-/// Window-side state of the app menu.
+/// Window-side app list of the active feed.
 ///
 /// `feed_active` is set true only by `set_list(true, ...)` — the capture
-/// thread publishes that exclusively for GameStream feeds — so the menu can
-/// never open over a V4L2/mock feed (story 5.2 AC).
+/// thread publishes that exclusively for GameStream feeds — so the apps list
+/// can never open over a V4L2/mock feed (story 5.2 AC). Whether the list is
+/// currently shown lives in [`crate::feed_menu::ListMenu`], shared with the
+/// feeds list.
 #[derive(Debug, Default)]
 pub struct AppMenuState {
-    /// Whether the menu window is currently shown.
-    pub open: bool,
     /// Whether the active feed is a GameStream feed with a cached app list.
     pub feed_active: bool,
     /// Filtered/ordered app list, already ordered for display.
@@ -38,31 +38,12 @@ pub struct AppMenuState {
 }
 
 impl AppMenuState {
-    /// Toggle the menu. No-op unless the active feed is a GameStream feed
-    /// with a published app list.
-    pub fn toggle(&mut self) {
-        if self.feed_active {
-            self.open = !self.open;
-        }
-    }
-
-    /// Close the menu unconditionally (feed gone, error, Escape).
-    pub fn close(&mut self) {
-        self.open = false;
-    }
-
-    /// Apply a `SetAppList` update from the capture thread.
-    ///
-    /// `active == false` (non-GameStream feed, feed error) clears the list
-    /// and forces the menu closed. `active == true` refreshes the cached
-    /// list; the menu stays closed until the user toggles it.
+    /// Apply a `SetAppList` update from the capture thread. `active == false`
+    /// (non-GameStream feed, feed error) clears the list.
     pub fn set_list(&mut self, active: bool, apps: Vec<AppMenuItem>, current: Option<String>) {
         self.feed_active = active;
         self.apps = if active { apps } else { Vec::new() };
         self.current = if active { current } else { None };
-        if !active {
-            self.open = false;
-        }
     }
 }
 
@@ -86,45 +67,6 @@ pub fn filter_and_order(host_apps: &[AppMenuItem], filter: &[String]) -> (Vec<Ap
         }
     }
     (kept, skipped)
-}
-
-/// Render the app menu window. Returns the title of the app the user picked,
-/// or `None` when nothing was selected. Closes the menu on selection — the
-/// caller sends the title to the capture thread.
-///
-/// Called from the egui render closure only while [`AppMenuState::open`];
-/// per-frame allocation here is acceptable while the menu is open (story
-/// 5.2 constraint) — egui builds its own widgets either way.
-pub fn render_menu(ctx: &egui::Context, menu: &mut AppMenuState) -> Option<String> {
-    let mut selection: Option<String> = None;
-    egui::Window::new("Apps")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(280.0)
-        .show(ctx, |ui| {
-            if menu.apps.is_empty() {
-                ui.label("No apps available");
-                return;
-            }
-            for app in &menu.apps {
-                let is_current = menu.current.as_deref() == Some(app.title.as_str());
-                let label = if is_current {
-                    format!("\u{25cf} {}", app.title)
-                } else {
-                    app.title.clone()
-                };
-                if ui.selectable_label(is_current, label).clicked() {
-                    if !is_current {
-                        selection = Some(app.title.clone());
-                    }
-                }
-            }
-        });
-    if selection.is_some() {
-        menu.close();
-    }
-    selection
 }
 
 #[cfg(test)]
@@ -178,36 +120,21 @@ mod tests {
         assert_eq!(skipped, vec!["Zz".to_string(), "Nope".to_string()]);
     }
 
-    // R6-04: toggle is a no-op unless the feed is a GameStream feed.
+    // Losing the feed (set_list(false, ...)) clears the list.
     #[test]
-    fn toggle_requires_gamestream_feed() {
-        let mut menu = AppMenuState::default();
-        menu.toggle();
-        assert!(!menu.open, "menu must not open without an active gamestream feed");
-        menu.set_list(true, vec![app(1, "Steam")], Some("Steam".into()));
-        menu.toggle();
-        assert!(menu.open);
-        menu.toggle();
-        assert!(!menu.open);
-    }
-
-    // R6-09: losing the feed (set_list(false, ...)) closes and clears.
-    #[test]
-    fn set_list_inactive_closes_and_clears() {
+    fn set_list_inactive_clears() {
         let mut menu = AppMenuState::default();
         menu.set_list(true, vec![app(1, "Steam")], Some("Steam".into()));
-        menu.toggle();
-        assert!(menu.open && menu.feed_active);
-        menu.set_list(false, Vec::new(), None);
-        assert!(!menu.open && !menu.feed_active && menu.apps.is_empty() && menu.current.is_none());
+        assert!(menu.feed_active);
+        menu.set_list(false, vec![app(1, "Steam")], Some("Steam".into()));
+        assert!(!menu.feed_active && menu.apps.is_empty() && menu.current.is_none());
     }
 
-    // R6-05: set_list(true) keeps the menu closed until toggled; current app recorded.
     #[test]
-    fn set_list_active_starts_closed_and_marks_current() {
+    fn set_list_active_records_the_current_app() {
         let mut menu = AppMenuState::default();
         menu.set_list(true, vec![app(1, "Steam"), app(2, "Desktop")], Some("Desktop".into()));
-        assert!(!menu.open, "a fresh list must not pop the menu open by itself");
+        assert!(menu.feed_active);
         assert_eq!(menu.current.as_deref(), Some("Desktop"));
     }
 }
