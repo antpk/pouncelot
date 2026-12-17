@@ -119,6 +119,98 @@ fn video_formats_for(codec: GameStreamCodec) -> i32 {
     }
 }
 
+/// Stream audio for the live network feed (story 4.1), owned by the capture
+/// thread next to the [`NetworkFeed`] it belongs to.
+#[cfg(feature = "audio")]
+pub struct NetworkAudio {
+    /// Feed (device) name the ring is registered under in the AudioPipeline.
+    name: String,
+    /// The session's audio channel; identifies which session this belongs to.
+    rx: crossbeam::channel::Receiver<Vec<u8>>,
+    /// `None` when the worker failed to start for this session (logged once;
+    /// not retried until the session changes).
+    worker: Option<gamestream_client::audio::OpusDecoderWorker>,
+}
+
+/// Switch the pipeline's audio for a network feed that is not streaming
+/// audio yet: register a silent placeholder under the feed name and make it
+/// active, so the previous feed's (capture-card) audio stops at once.
+/// [`sync_network_audio`] swaps the real stream in when it connects.
+#[cfg(feature = "audio")]
+pub fn activate_network_audio_placeholder(
+    pipeline: &mut core_pipeline::audio::AudioPipeline,
+    name: &str,
+) {
+    pipeline.remove_external_source(name);
+    // 10 ms at 48 kHz stereo, matching the pipeline's own empty ring.
+    pipeline.add_external_source(name, std::sync::Arc::new(core_pipeline::audio::RingBuffer::new(960)));
+    if let Err(e) = pipeline.set_active_device(name) {
+        warn!("Feed '{}': could not silence audio while connecting: {}", name, e);
+    }
+}
+
+/// Keep stream audio in step with the live session. Called every capture
+/// loop iteration (capture thread, never the winit loop):
+/// - session gone or replaced -> unregister the ring and stop the worker;
+/// - session up and moonlight has reported its Opus config (known only once
+///   the connection is established) -> start the decoder worker, register
+///   its ring as an external AudioPipeline source under the feed name, and
+///   make it the active audio source.
+#[cfg(feature = "audio")]
+pub fn sync_network_audio(
+    feed: Option<&NetworkFeed>,
+    state: &mut Option<NetworkAudio>,
+    pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
+) {
+    let current_rx = feed.map(|f| f.session.audio_receiver());
+
+    let stale = match (state.as_ref(), current_rx.as_ref()) {
+        (Some(st), Some(rx)) => !rx.same_channel(&st.rx),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if stale {
+        if let Some(st) = state.take() {
+            if st.worker.is_some() {
+                if let Ok(mut p) = pipeline.lock() {
+                    p.remove_external_source(&st.name);
+                }
+                info!("Feed '{}': stream audio stopped", st.name);
+            }
+            // Dropping the worker stops its thread.
+        }
+    }
+
+    if state.is_some() {
+        return;
+    }
+    let (Some(feed), Some(rx)) = (feed, current_rx) else {
+        return;
+    };
+    let Some(opus_config) = feed.session.opus_config() else {
+        return; // not connected yet
+    };
+    match gamestream_client::audio::OpusDecoderWorker::start(rx.clone(), opus_config) {
+        Ok(worker) => {
+            if let Ok(mut p) = pipeline.lock() {
+                // Replace the silent placeholder (remove first: set_active_device
+                // is a no-op when the name is already active).
+                p.remove_external_source(&feed.name);
+                p.add_external_source(&feed.name, worker.ring_buffer());
+                if let Err(e) = p.set_active_device(&feed.name) {
+                    warn!("Feed '{}': could not switch audio to the stream: {}", feed.name, e);
+                }
+            }
+            info!("Feed '{}': stream audio started", feed.name);
+            *state = Some(NetworkAudio { name: feed.name.clone(), rx, worker: Some(worker) });
+        }
+        Err(e) => {
+            warn!("Feed '{}': stream audio unavailable: {}", feed.name, e);
+            *state = Some(NetworkAudio { name: feed.name.clone(), rx, worker: None });
+        }
+    }
+}
+
 /// R3-h: gamestream feeds always convert with BT.709 limited range, because
 /// GameStreamProvider emits NV12 tagged that way — regardless of the device's
 /// configured (V4L2-oriented) defaults. Other devices keep their config.

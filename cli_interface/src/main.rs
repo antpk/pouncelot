@@ -440,6 +440,10 @@ fn spawn_capture_thread(
         // never /cancel — R3-d). Owned by this thread so provider setup and
         // session lifecycle never touch the winit event-loop thread.
         let mut network_feed: Option<NetworkFeed> = None;
+        // Stream audio for that session (story 4.1), started once moonlight
+        // reports the Opus config and torn down when the session goes away.
+        #[cfg(feature = "audio")]
+        let mut network_audio: Option<network_feed::NetworkAudio> = None;
         #[cfg(feature = "telemetry")]
         let telemetry_clone = telemetry_logger.clone();
         let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, #[cfg(feature = "telemetry")] telemetry_clone) {
@@ -458,9 +462,12 @@ fn spawn_capture_thread(
 
         // Start audio for the initial feed
         #[cfg(feature = "audio")]
-        if let Some(device_name) = app_config.devices.get(current_feed).map(|d| d.name.as_str()) {
+        if let Some(device) = app_config.devices.get(current_feed) {
+            let device_name = device.name.as_str();
             if let Ok(mut audio) = audio_pipeline.lock() {
-                if let Err(e) = audio.set_active_device(device_name) {
+                if device.gamestream.is_some() {
+                    network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                } else if let Err(e) = audio.set_active_device(device_name) {
                     warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
                 } else {
                     info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
@@ -482,6 +489,9 @@ fn spawn_capture_thread(
         info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
         loop {
+            #[cfg(feature = "audio")]
+            network_feed::sync_network_audio(network_feed.as_ref(), &mut network_audio, &audio_pipeline);
+
             // Check for feed switch commands (non-blocking — check between frames)
             while let Ok(new_feed) = feed_switch_rx.try_recv() {
                 // Re-selecting the current feed is a no-op, except for a
@@ -507,9 +517,12 @@ fn spawn_capture_thread(
 
                             // Switch audio to match the new video feed
                             #[cfg(feature = "audio")]
-                            if let Some(device_name) = app_config.devices.get(new_feed).map(|d| d.name.as_str()) {
+                            if let Some(device) = app_config.devices.get(new_feed) {
+                                let device_name = device.name.as_str();
                                 if let Ok(mut audio) = audio_pipeline.lock() {
-                                    if let Err(e) = audio.set_active_device(device_name) {
+                                    if device.gamestream.is_some() {
+                                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                                    } else if let Err(e) = audio.set_active_device(device_name) {
                                         warn!("Failed to switch audio to '{}': {}", device_name, e);
                                     } else {
                                         debug!("Audio switched to '{}' (feed {})", device_name, new_feed);
@@ -1058,12 +1071,11 @@ fn main() {
 
         for device in &config.devices {
             // GameStream network feeds have no local audio path — skip them.
-            // story 4.1 hook: the Opus worker would take
-            // Session::audio_receiver() + Session::opus_config() from the
-            // feed's NetworkFeed session instead of a V4L2 ALSA capture.
+            // Their stream audio is registered at runtime by the capture
+            // thread (network_feed::sync_network_audio) once connected.
             if device.gamestream.is_some() {
-                warn!(
-                    "Skipping audio pre-mapping for GameStream network feed '{}'",
+                debug!(
+                    "Skipping audio pre-mapping for GameStream network feed '{}' (stream audio starts when it connects)",
                     device.name
                 );
                 continue;
@@ -1133,9 +1145,8 @@ fn main() {
         // device-level setting, then the per-device map), so a device skipped
         // there is skipped here too.
         for device in &config.devices {
-            // GameStream network feeds were skipped in the mapping loop above.
-            // story 4.1 hook: register the session's Opus stream here instead
-            // of a V4L2 capture stream.
+            // GameStream network feeds were skipped in the mapping loop above;
+            // their stream audio is registered at runtime by the capture thread.
             if device.gamestream.is_some() {
                 continue;
             }
