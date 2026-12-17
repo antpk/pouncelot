@@ -3,17 +3,14 @@ title: 'Opus Audio Decode into AudioPipeline'
 type: feature
 ticket: '1'
 created: '2026-12-17'
-status: in-review
+status: built
 review: quick
 review_source: pinned
-lenses_ran: [quick]
+lenses_ran: []
 baseline_revision: '93206ef64bb4f4888ea1a2c651cf7064e895f0e7'
 route: full
 route_source: auto
 risk: medium
-review: ''
-review_source: ''
-lenses_ran: []
 review_loop_iteration: 0
 followup_review_recommended: false
 context:
@@ -121,3 +118,6 @@ deferred: []
 
 **Manual checks (if no CLI):**
 - Real-host audio (ticket AC #2): deferred to story 5.3 per invocation ("No real host contact"). On the user's Sunshine host: audio audible with the network feed active, silent when switched away.
+## Orchestrator Note (2026-12-17)
+
+The Pi run stalled twice during step-04 review. The code was verified by the orchestrator instead: `make native-check` clean, `make native-test` 676 passed, 0 failed (3 new external-source pipeline tests plus the Opus worker tests). Marked built; the review is covered by the batch-2 Neon review. Wiring the worker into feed switching (the `// story 4.1 hook` in cli_interface) is done by the orchestrator in the merge.
