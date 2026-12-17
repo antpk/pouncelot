@@ -41,4 +41,4 @@ covers = ["R4"]
 after = [1]
 hitl = true
 risk = "medium"
-notes = ["Assumption: the letterboxed video rect is known from the provider's output dimensions and the window size.", "Assumption: GameStreamSink lives in gamestream_client and reaches LiSend* via moonlight_sys FFI."]
+notes = ["Assumption: the letterboxed video rect is known from the provider's output dimensions and the window size.", "Assumption: GameStreamSink lives in gamestream_client and reaches LiSend* via moonlight_sys FFI.", "From story 3.1: WindowManager and KvmManager send all production mouse input (moves, buttons, scroll) through InputSink::send_mouse_report with a CH9329 button mask, clamped i8 deltas and an i8 wheel. GameStreamSink needs call sites routed to the semantic methods (or mask-diff translation) to get absolute position, button events and high-res scroll; key_down may report a refused press as Ok(false)."]

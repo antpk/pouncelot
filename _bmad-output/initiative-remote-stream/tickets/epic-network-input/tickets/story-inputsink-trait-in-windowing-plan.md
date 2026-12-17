@@ -1,7 +1,21 @@
 ---
 title: 'InputSink trait in windowing'
 slug: inputsink-trait-in-windowing
-status: ready-for-dev
+status: built
+followup_review_recommended: false
+deferred:
+  - summary: >-
+      Production mouse input reaches sinks only as CH9329-shaped send_mouse_report calls; the semantic button, scroll and absolute-move methods have no production caller yet.
+    evidence: |-
+      window.rs and kvm_manager.rs keep their mask/coalescing logic in place, as this story's intent requires. GameStreamSink (story 3.2) must route or translate these; a note was added to ticket entry 2.
+    location: >-
+      windowing/src/window.rs, windowing/src/kvm_manager.rs
+    severity: medium
+review: quick
+review_source: pinned
+lenses_ran: [quick]
+baseline_revision: 9417e496e3fc6684a9828dd886ee234c8992d468
+route: full
 created: '2026-12-16'
 story_ref: epic-network-input-tickets-3.1
 story_path: _bmad-output/initiative-remote-stream/tickets/epic-network-input/tickets/tickets.toml
@@ -152,7 +166,7 @@ matching windowing conventions).
    expected `Command` sequence built from today's code paths.
 6. `make native-check` then `make native-test` (single-threaded; Xvfb DISPLAY=:99 if
    windowing tests need it). Read output; all pass.
-7. Commit (conventional message + `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`).
+7. Do not commit: the parent workflow commits after review.
 
 ## Out of scope (ticket)
 
@@ -175,3 +189,69 @@ matching windowing conventions).
   before migrating `pending_old_target_releases` — if it's an inherent crossbeam method it
   exists on Sender; the sink method delegates.
 - window.rs is large; edits must be surgical (grep-targeted), no whole-file rewrites.
+
+
+## Dispatch constraints (from the orchestrator; binding, override the design above on conflict)
+
+- Read `AGENTS.md` at the repo root first and obey it.
+- Pure refactor, zero behaviour change for CH9329. `Ch9329Sink` emits exactly the same
+  `CH9329Message` sequence as today, including what is sent on Full/Disconnected and the retry
+  behaviour. Where moving logic is risky, leave the logic in place and have it call the sink.
+- `KvmManager` / `TargetKvmState` hold `Box<dyn InputSink>`. `InputSink: Send`.
+- The design section above was written before implementation and is unproven (e.g. how a
+  cloneable old-target sink is obtained from a `Box<dyn InputSink>`, and `forward_keyboard_input`
+  returning `bool` while swallowing Full/Disconnected). Verify against the code; choose the
+  smallest correct mechanism and report any departure.
+- Never add or alter CH9329 SetConfig / SET_PARA_CFG calls or the config-sync code path.
+- Existing test assertions stay unchanged (construction plumbing may change).
+- Add recording-fake-sink parity tests for: key, mouse move, click, scroll, release-all. "Recording
+  fake sink" = a test `InputSink` impl that records calls, used to prove the KvmManager/window
+  call sites route the right calls; plus channel-backed tests proving `Ch9329Sink` emits the exact
+  messages.
+- Must keep working: the KVM fixes documented in `_bmad-output/initiative-kvm-extension/plan-kvm-*.md`
+  and `plan-fix-kvm-mouse-coalescing.md` (coalescing, button queue, click snapshot, stuck-button).
+- No `.unwrap()` in production code; `log` not `println!`; non-blocking event loop; avoid new
+  per-event heap allocation on the hot path.
+
+## Verification
+
+- `make native-check` passes.
+- `make native-test` passes (single-threaded; check the Makefile for how windowing tests get a
+  display, some need Xvfb `DISPLAY=:99`). Read the output; every test binary must report ok.
+
+## Implementation Notes
+
+- `release_keys()` added to the trait: ReleaseKeys retry paths no longer know the key code.
+- Old-target retries are `Vec<Box<dyn InputSink>>`, via `clone_sink` / `same_channel` / `as_any`.
+- `Ch9329Sink` tracks the last accepted button mask for its mask-less methods (not stateless as
+  first planned); `send_mouse_report` sends its argument verbatim.
+- `active_sender()` keeps its name (now returns a sink) so existing assertions stay unchanged.
+- Key press/release blocks moved into two `WindowManager` methods for testability.
+- Left a note on entry 2 (GameStreamSink) about mouse routing.
+
+## Review Triage Log
+
+### 2026-12-17 — Review pass
+- verdicts: 5 findings — high 0, medium 1, low 4, false 0, maybe-false 0
+- findings:
+  - `[low]` `[reject]` Cloned `Ch9329Sink` does not share its tracked button mask — real but latent: no production caller uses the mask-less methods; fixing needs shared state.
+  - `[low]` `[patch]` Trait doc for `Ok(false)` disagrees with callers that treat `Ok(_)` as delivered — documented that the four retried methods must return `Err(Full)` when not accepted.
+  - `[medium]` `[defer]` Semantic mouse methods have no production caller — intent keeps the mouse logic in place for this pure refactor; routing belongs to story 3.2. Deferred and noted on entry 2.
+  - `[low]` `[patch]` `switch_feed` boxed a sink clone on every switch — guarded with `!pending_old_target_releases.is_empty()`.
+  - `[low]` `[reject]` `active_sender` log lines fire at a different frequency — real, diagnostic lookup logs only (incl. the out-of-range warn no longer firing on idle ticks); preserving it needs a second accessor path.
+
+## Auto Run Result
+
+Status: built
+
+- Summary: introduced `InputSink` and `Ch9329Sink`; KvmManager targets and WindowManager send through `Box<dyn InputSink>`. No intended CH9329 behaviour change.
+- Files changed:
+  - `windowing/src/input_sink.rs` — new trait, CH9329 implementation, recording fake, tests
+  - `windowing/src/kvm_manager.rs` — targets hold a boxed sink; routing tests
+  - `windowing/src/window.rs` — call sites go through the sink; routing tests
+  - `windowing/src/lib.rs` — module export
+  - `tickets.toml` (epic-network-input) — note on entry 2
+- Review: 2 patched (both low), 1 deferred (medium), 2 rejected (low; reasons in the triage log).
+- Follow-up review recommended: false.
+- Verification: after the patches, `make native-check` and `make native-test` both exit 0 (140 windowing unit tests). The implementing subagent also reported an old-vs-new differential run with identical messages before the two review patches; that temporary test was not kept or re-run.
+- Residual risks: not tried on real CH9329 hardware (the ticket's manual no-regression check is outstanding). Focus-loss, window-destroyed and shutdown handlers have no direct test.
