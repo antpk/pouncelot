@@ -7,9 +7,6 @@
 use device_manager::{remap_active_feed, rename_audio_key};
 use project_x_config::{AppConfig, ConfigDevice};
 
-/// Name given to a freshly added placeholder source.
-pub const NEW_SOURCE_NAME: &str = "New source";
-
 /// A source taken out of the list, kept so the removal can be undone.
 #[derive(Debug, Clone)]
 pub struct RemovedSource {
@@ -161,16 +158,6 @@ pub fn toggle_enabled(devices: &mut [ConfigDevice], index: usize) -> Option<bool
     Some(device.enabled)
 }
 
-/// Append the "+ Add source" placeholder: a disabled capture source with an
-/// empty `by_id` (validation flags it until the card settings fill it in).
-/// Returns its index.
-pub fn add_placeholder(devices: &mut Vec<ConfigDevice>) -> usize {
-    let mut device = ConfigDevice::with_defaults(&unique_name(devices, NEW_SOURCE_NAME), "");
-    device.enabled = false;
-    devices.push(device);
-    devices.len() - 1
-}
-
 /// Rename source `index`, moving its `audio.per_device` entry along. Returns
 /// whether the name changed. An empty or duplicate name is refused and
 /// nothing is touched.
@@ -306,20 +293,6 @@ mod tests {
         assert_eq!(toggle_enabled(&mut d, 0), Some(false));
         assert_eq!(toggle_enabled(&mut d, 0), Some(true));
         assert_eq!(toggle_enabled(&mut d, 4), None);
-    }
-
-    #[test]
-    fn add_placeholder_is_disabled_empty_and_flagged_by_validation() {
-        let mut cfg = AppConfig::default();
-        cfg.devices = abc();
-        let i = add_placeholder(&mut cfg.devices);
-        assert_eq!(i, 3);
-        assert_eq!(cfg.devices[3].name, "New source");
-        assert!(!cfg.devices[3].enabled);
-        assert!(cfg.devices[3].by_id.is_empty());
-        assert!(cfg.validate_all().iter().any(|e| e.path == "devices[3]"));
-        let j = add_placeholder(&mut cfg.devices);
-        assert_eq!(cfg.devices[j].name, "New source 2");
     }
 
     #[test]

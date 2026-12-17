@@ -494,6 +494,84 @@ fn settings_sources_section_reaches_pixels() {
     assert!(cyan > 100, "selection outline is not drawn ({cyan})");
 }
 
+/// The card editor of a capture source with KVM on: the detail pane must
+/// reach pixels, and the KVM section's read-only overview must render.
+/// Writes `settings-card-editor.png` and `settings-kvm.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set (default `/tmp/claude-1000/png`).
+#[test]
+fn settings_card_editor_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping card editor GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Console", Some("HEVC"));
+    overlay.update_osd_info("Console", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    let mut capture = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    capture.kvm = Some(project_x_config::KvmConfig {
+        enabled: true,
+        serial_port: Some("/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0".into()),
+        ..Default::default()
+    });
+    let mut remote = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    remote.gamestream = Some(project_x_config::GameStreamConfig {
+        host: "living-room".to_string(),
+        ..Default::default()
+    });
+    config.devices = vec![capture, remote];
+
+    let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+
+    // The selected capture source shows its card editor + KVM block.
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Sources);
+    panel.select_source(0);
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-card-editor.png"), &data, W2, H2);
+
+    // Bright text pixels in the detail area: the card editor's labels, field
+    // values and KVM block (the region right of the source list).
+    let mut bright = 0;
+    for y in 200..950 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "card editor text is not drawn ({bright})");
+
+    // The KVM section: the read-only overview table.
+    let mut kvm_panel = windowing::settings_panel::SettingsPanel::default();
+    kvm_panel.open(&config, windowing::settings_panel::Section::Kvm);
+    let kvm_data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = kvm_panel.render(ctx);
+    });
+    write_png(&dir.join("settings-kvm.png"), &kvm_data, W2, H2);
+
+    let mut bright = 0;
+    for y in 200..880 {
+        for x in 700..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if kvm_data[i] > 180 && kvm_data[i + 1] > 180 && kvm_data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "KVM overview text is not drawn ({bright})");
+}
+
 /// Render the settings panel on `section` and return the pixels; writes
 /// `<name>.png` when `OVERLAY_SNAPSHOT_DIR` is set.
 fn settings_section_snapshot(

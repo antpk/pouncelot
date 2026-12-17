@@ -6,8 +6,8 @@
 //! worker thread ([`PickerCache`]) — never on the winit render thread.
 
 use project_x_config::{
-    CaptureFormat, ConfigDevice, KvmConfig, KVM_VALID_BAUD_RATES, TargetResolution, V4l2Controls,
-    YuvColorMatrix, YuvColorRange,
+    CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES,
+    TargetResolution, V4l2Controls, YuvColorMatrix, YuvColorRange,
 };
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -219,6 +219,39 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
         }
     }
     warnings
+}
+
+// ============================================================
+// Add flow — building new sources (pure)
+// ============================================================
+
+/// Build a new enabled capture source from a picker candidate. The name is
+/// unique against `existing` (the current source names). The caller appends
+/// the device, selects it and marks the config edited.
+pub fn new_capture_source(
+    candidate: &device_manager::CaptureCandidate,
+    existing: &[String],
+) -> ConfigDevice {
+    let name = device_manager::default_source_name(&candidate.display_name, existing);
+    ConfigDevice::with_defaults(&name, &candidate.by_id)
+}
+
+/// Build a new enabled remote (GameStream) source. `None` when `host` is
+/// empty or whitespace-only — the chooser never adds a host-less source. The
+/// name is unique against `existing`.
+pub fn new_remote_source(host: &str, port: u16, existing: &[String]) -> Option<ConfigDevice> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(host, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.gamestream = Some(GameStreamConfig {
+        host: host.to_string(),
+        port,
+        ..Default::default()
+    });
+    Some(device)
 }
 
 // ============================================================
@@ -839,6 +872,77 @@ pub fn render_kvm_block(
     warn_only(ui, s, warning, changed)
 }
 
+/// Read-only KVM overview for the KVM section: one row per enabled source
+/// with KVM forwarding on ("network" in the port column for GameStream
+/// sources), the shared-port warnings in amber, and a dim note. See-only —
+/// always returns false (the section never edits the config).
+pub fn render_kvm_overview(ui: &mut egui::Ui, s: f32, devices: &[ConfigDevice]) -> bool {
+    let rows: Vec<(&str, String, String, String)> = devices
+        .iter()
+        .filter(|dev| dev.enabled)
+        .filter_map(|dev| {
+            let kvm = dev.kvm.as_ref()?;
+            if !kvm.enabled {
+                return None;
+            }
+            let port = if dev.gamestream.is_some() {
+                "network".to_string()
+            } else {
+                kvm_serial_port(kvm).to_string()
+            };
+            let mode = if kvm.default_mode == "absolute" {
+                "Absolute".to_string()
+            } else {
+                "Relative".to_string()
+            };
+            Some((
+                dev.name.as_str(),
+                port,
+                format!("{}", kvm.baud_rate),
+                mode,
+            ))
+        })
+        .collect();
+
+    if rows.is_empty() {
+        ui.label(
+            egui::RichText::new("No source has KVM enabled.")
+                .size(20.0 * s)
+                .color(overlay_text_dim()),
+        );
+        return false;
+    }
+
+    egui::Grid::new("kvm-overview")
+        .num_columns(4)
+        .spacing([32.0 * s, 8.0 * s])
+        .show(ui, |ui| {
+            for header in ["Name", "Serial port", "Baud", "Mode"] {
+                ui.label(
+                    egui::RichText::new(header).size(18.0 * s).color(egui::Color32::WHITE),
+                );
+            }
+            ui.end_row();
+            for (name, port, baud, mode) in &rows {
+                ui.label(egui::RichText::new(*name).size(17.0 * s));
+                ui.label(egui::RichText::new(port.as_str()).size(17.0 * s));
+                ui.label(egui::RichText::new(baud.as_str()).size(17.0 * s));
+                ui.label(egui::RichText::new(mode.as_str()).size(17.0 * s));
+                ui.end_row();
+            }
+        });
+
+    for (_index, message) in shared_port_warnings(devices) {
+        ui.colored_label(egui::Color32::from_rgb(255, 176, 0), message.as_str());
+    }
+    ui.label(
+        egui::RichText::new("Edit KVM per source under Sources. Project X never writes CH9329 settings.")
+            .size(15.0 * s)
+            .color(overlay_text_dim()),
+    );
+    false
+}
+
 /// Show the amber warning (if any) and return the changed flag.
 fn warn_only(ui: &mut egui::Ui, _s: f32, warning: Option<&str>, changed: bool) -> bool {
     if let Some(message) = warning {
@@ -872,6 +976,71 @@ mod tests {
         kvm.serial_port = port.map(|p| p.to_string());
         dev.kvm = Some(kvm);
         dev
+    }
+
+    fn candidate(
+        by_id: &str,
+        display_name: &str,
+        configured_as: Option<usize>,
+    ) -> device_manager::CaptureCandidate {
+        device_manager::CaptureCandidate {
+            by_id: by_id.to_string(),
+            display_name: display_name.to_string(),
+            video_node: None,
+            connected: true,
+            configured_as,
+        }
+    }
+
+    #[test]
+    fn new_capture_source_is_enabled_with_unique_name() {
+        let existing: Vec<String> = ["Elgato".to_string(), "Elgato (2)".to_string()].into();
+        let dev = new_capture_source(&candidate("/dev/v4l/by-id/usb-cam-x", "Elgato", None), &existing);
+        assert!(dev.enabled);
+        assert_eq!(dev.by_id, "/dev/v4l/by-id/usb-cam-x");
+        assert_eq!(dev.name, "Elgato (3)");
+        // No clash keeps the display name.
+        let dev = new_capture_source(&candidate("/dev/v4l/by-id/usb-cam-y", "Other", None), &existing);
+        assert_eq!(dev.name, "Other");
+    }
+
+    #[test]
+    fn new_capture_source_passes_validation() {
+        let mut cfg = project_x_config::AppConfig::default();
+        cfg.devices = vec![device("/dev/v4l/by-id/existing")];
+        cfg.devices
+            .push(new_capture_source(&candidate("/dev/v4l/by-id/new-card", "New card", None), &[]));
+        let errors: Vec<String> = cfg.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(
+            !errors.iter().any(|p| p.starts_with("devices[1]")),
+            "new source must validate: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn new_remote_source_rejects_empty_host() {
+        assert!(new_remote_source("", 47989, &[]).is_none());
+        assert!(new_remote_source("   ", 47989, &[]).is_none());
+        let dev = new_remote_source("  Living Room  ", 47990, &["Living Room".to_string()])
+            .expect("trimmed non-empty host adds");
+        assert!(dev.enabled);
+        assert!(dev.by_id.is_empty());
+        assert_eq!(dev.name, "Living Room (2)");
+        let gs = dev.gamestream.expect("gamestream block");
+        assert_eq!(gs.host, "Living Room");
+        assert_eq!(gs.port, 47990);
+    }
+
+    #[test]
+    fn new_remote_source_passes_validation() {
+        let mut cfg = project_x_config::AppConfig::default();
+        cfg.devices
+            .push(new_remote_source("pc.local", 47989, &[]).expect("host"));
+        let errors: Vec<String> = cfg.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(
+            !errors.iter().any(|p| p.starts_with("devices[0]")),
+            "new remote source must validate: {errors:?}"
+        );
     }
 
     #[test]

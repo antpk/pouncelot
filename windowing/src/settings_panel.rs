@@ -142,6 +142,9 @@ struct SourcesUi {
     name_error: Option<String>,
     /// Which sources the runtime feed table reports as present, by name.
     presence: Vec<(String, bool)>,
+    /// The add chooser is open: the detail pane shows it instead of the
+    /// source editor.
+    adding: Option<AddChooser>,
 }
 
 /// The section that owns the validation error at `path` (a `validate_all`
@@ -262,6 +265,7 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
+        self.sources.adding = None;
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -384,6 +388,7 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
+        self.sources.adding = None;
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
     }
 
@@ -573,13 +578,8 @@ impl SettingsPanel {
             Section::Advanced => {
                 settings_sections::render_advanced(ui, s, &mut self.working, None, errors)
             }
-            other => {
-                ui.label(
-                    egui::RichText::new(format!("{} settings: coming soon.", other.label()))
-                        .size(22.0 * s)
-                        .color(OVERLAY_TEXT_DIM),
-                );
-                false
+            Section::Kvm => {
+                crate::source_editor::render_kvm_overview(ui, s, &self.working.devices)
             }
         };
         if edited {
@@ -699,6 +699,54 @@ enum SourcesAction {
     Add,
 }
 
+/// Default GameStream base port the add chooser starts with.
+const DEFAULT_REMOTE_PORT: u16 = 47989;
+
+/// Which tab of the add-source chooser is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddChooserTab {
+    #[default]
+    CaptureCard,
+    RemotePc,
+}
+
+/// State of the add-source chooser shown in the Sources detail pane: the
+/// active tab, the highlighted capture card (by by-id) and the Remote PC
+/// buffers.
+#[derive(Debug, Clone)]
+pub struct AddChooser {
+    tab: AddChooserTab,
+    /// by-id of the highlighted card, if the user clicked one.
+    selected_card: Option<String>,
+    /// Host buffer of the Remote PC tab.
+    host: String,
+    /// Base port of the Remote PC tab.
+    port: u16,
+}
+
+impl Default for AddChooser {
+    fn default() -> Self {
+        Self {
+            tab: AddChooserTab::default(),
+            selected_card: None,
+            host: String::new(),
+            port: DEFAULT_REMOTE_PORT,
+        }
+    }
+}
+
+/// What the add chooser asks for; applied after the frame's widgets are
+/// laid out, like [`SourcesAction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AddChooserAction {
+    SelectTab(AddChooserTab),
+    /// Highlight the capture card with this by-id.
+    SelectCard(String),
+    Refresh,
+    Add,
+    Cancel,
+}
+
 const PRESENT_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
 const ABSENT_COLOR: Color32 = Color32::from_gray(110);
 /// Height of one source row at ui scale 1.
@@ -743,8 +791,7 @@ impl SettingsPanel {
         self.commit_name();
         let Some(selected) = self.selected_index() else {
             if action == SourcesAction::Add {
-                self.sources.selected = sources_list::add_placeholder(&mut self.working.devices);
-                self.after_sources_edit();
+                self.open_add_chooser();
             }
             return;
         };
@@ -754,6 +801,8 @@ impl SettingsPanel {
             SourcesAction::Select(i) => {
                 self.sources.selected = i.min(devices.len().saturating_sub(1));
                 self.sources.confirm_remove = false;
+                // Showing another source closes the add chooser.
+                self.sources.adding = None;
                 edited = false;
             }
             SourcesAction::ToggleEnabled(i) => {
@@ -794,12 +843,94 @@ impl SettingsPanel {
                 None => edited = false,
             },
             SourcesAction::Add => {
-                self.sources.selected = sources_list::add_placeholder(devices);
+                self.open_add_chooser();
+                edited = false;
             }
         }
         if edited {
             self.after_sources_edit();
         }
+    }
+
+    /// Open the add chooser in the detail pane and kick off a picker refresh
+    /// with the current by-ids (the chooser lists discovered cards).
+    fn open_add_chooser(&mut self) {
+        self.sources.adding = Some(AddChooser::default());
+        let by_ids: Vec<String> = self
+            .working
+            .devices
+            .iter()
+            .map(|d| d.by_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.picker.refresh(by_ids);
+    }
+
+    /// Apply one add-chooser action (tests and the chooser's own widgets).
+    fn apply_add_chooser_action(&mut self, action: AddChooserAction) {
+        match action {
+            AddChooserAction::SelectTab(tab) => {
+                if let Some(chooser) = self.sources.adding.as_mut() {
+                    chooser.tab = tab;
+                }
+            }
+            AddChooserAction::SelectCard(by_id) => {
+                if let Some(chooser) = self.sources.adding.as_mut() {
+                    chooser.selected_card = Some(by_id);
+                }
+            }
+            AddChooserAction::Refresh => {
+                let by_ids: Vec<String> = self
+                    .working
+                    .devices
+                    .iter()
+                    .map(|d| d.by_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                self.picker.refresh(by_ids);
+            }
+            AddChooserAction::Add => self.add_from_chooser(),
+            AddChooserAction::Cancel => self.sources.adding = None,
+        }
+    }
+
+    /// Build the device the chooser describes, append it, select it, close
+    /// the chooser and mark the config edited. Does nothing when the choice
+    /// is no longer valid (the card left the picker or the host is empty).
+    fn add_from_chooser(&mut self) {
+        // Clone so a refused choice leaves the chooser open.
+        let Some(chooser) = self.sources.adding.clone() else {
+            return;
+        };
+        let existing: Vec<String> = self.working.devices.iter().map(|d| d.name.clone()).collect();
+        let device = match chooser.tab {
+            AddChooserTab::CaptureCard => {
+                let Some(by_id) = chooser.selected_card.as_deref() else {
+                    return;
+                };
+                let Some(card) = self
+                    .picker
+                    .cards
+                    .iter()
+                    .find(|c| c.by_id == by_id)
+                    .filter(|c| c.connected && c.configured_as.is_none())
+                else {
+                    return;
+                };
+                crate::source_editor::new_capture_source(card, &existing)
+            }
+            AddChooserTab::RemotePc => {
+                match crate::source_editor::new_remote_source(&chooser.host, chooser.port, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
+        };
+        // Only close the chooser once the device was actually built.
+        self.sources.adding = None;
+        self.working.devices.push(device);
+        self.sources.selected = self.working.devices.len() - 1;
+        self.after_sources_edit();
     }
 
     fn after_sources_edit(&mut self) {
@@ -1034,6 +1165,11 @@ impl SettingsPanel {
     }
 
     fn render_source_detail(&mut self, ui: &mut egui::Ui, s: f32) {
+        // The add chooser replaces the detail pane while it is open.
+        if self.sources.adding.is_some() {
+            self.render_add_chooser(ui, s);
+            return;
+        }
         let Some(index) = self.selected_index() else {
             ui.label(
                 egui::RichText::new("No sources yet.")
@@ -1123,6 +1259,192 @@ impl SettingsPanel {
         );
         if changed {
             self.mark_edited();
+        }
+    }
+
+    /// Render the add-source chooser: a "Capture card" tab listing the
+    /// picker's cards and a "Remote PC" tab with host/port fields, plus Add
+    /// and Cancel. Actions are applied after the widgets are laid out.
+    fn render_add_chooser(&mut self, ui: &mut egui::Ui, s: f32) {
+        let mut action: Option<AddChooserAction> = None;
+
+        // Tabs.
+        ui.horizontal(|ui| {
+            let mut tab_click = None;
+            for (tab, label) in [
+                (AddChooserTab::CaptureCard, "Capture card"),
+                (AddChooserTab::RemotePc, "Remote PC"),
+            ] {
+                let active = self
+                    .sources
+                    .adding
+                    .as_ref()
+                    .is_some_and(|chooser| chooser.tab == tab);
+                let response = ui.selectable_label(active, egui::RichText::new(label).size(20.0 * s));
+                if response.clicked() && !active {
+                    tab_click = Some(tab);
+                }
+            }
+            if let Some(tab) = tab_click {
+                action = Some(AddChooserAction::SelectTab(tab));
+            }
+        });
+        ui.add_space(4.0 * s);
+
+        let on_card_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::CaptureCard);
+        if on_card_tab {
+            if self.picker.loading {
+                ui.label(
+                    egui::RichText::new("Scanning…")
+                        .size(18.0 * s)
+                        .color(OVERLAY_TEXT_DIM),
+                );
+            }
+            let cards = self.picker.cards.clone();
+            let selected_card = self
+                .sources
+                .adding
+                .as_ref()
+                .and_then(|chooser| chooser.selected_card.clone());
+            let row_h = SOURCE_ROW_HEIGHT * s;
+            let mut card_click: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-add-cards")
+                .max_height(300.0 * s)
+                .show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    for card in &cards {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let selectable = card.connected && card.configured_as.is_none();
+                        let is_selected =
+                            selectable && selected_card.as_deref() == Some(card.by_id.as_str());
+                        let radius = 8.0 * s;
+                        if response.hovered() && selectable {
+                            ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
+                        }
+                        if is_selected {
+                            ui.painter().rect_stroke(
+                                rect,
+                                radius,
+                                Stroke::new(2.0 * s, ACCENT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let tail = card.by_id.rsplit('/').next().unwrap_or(card.by_id.as_str());
+                        let mut label = format!("{} — {}", card.display_name, tail);
+                        let dim = match card.configured_as {
+                            Some(index) => {
+                                label.push_str(&format!(" · Already source {}", index + 1));
+                                true
+                            }
+                            None if !card.connected => {
+                                label.push_str(" · not connected");
+                                true
+                            }
+                            None => false,
+                        };
+                        let color = if is_selected {
+                            Color32::WHITE
+                        } else if dim {
+                            OVERLAY_TEXT_DIM
+                        } else {
+                            OVERLAY_TEXT
+                        };
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 16.0 * s, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(21.0 * s),
+                            color,
+                        );
+                        if selectable && response.clicked() {
+                            card_click = Some(card.by_id.clone());
+                        }
+                    }
+                });
+            if card_click.is_some() {
+                action = Some(AddChooserAction::SelectCard(card_click.expect("checked")));
+            }
+            if ui
+                .button(egui::RichText::new("Refresh").size(18.0 * s))
+                .clicked()
+            {
+                action = Some(AddChooserAction::Refresh);
+            }
+        }
+
+        let on_remote_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::RemotePc);
+        if on_remote_tab {
+            // Move the buffers out so the widgets can borrow them locally.
+            let mut host = String::new();
+            let mut port = DEFAULT_REMOTE_PORT;
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                host = std::mem::take(&mut chooser.host);
+                port = chooser.port;
+            }
+            egui::Grid::new("settings-add-remote")
+                .num_columns(2)
+                .spacing([12.0 * s, 8.0 * s])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Host").size(18.0 * s));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut host)
+                            .id(egui::Id::new("settings-add-remote-host"))
+                            .hint_text("hostname or IP")
+                            .desired_width(320.0 * s),
+                    );
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Port").size(18.0 * s));
+                    ui.add(
+                        egui::DragValue::new(&mut port)
+                            .range(6..=65535)
+                            .speed(1.0)
+                            .prefix(" "),
+                    );
+                    ui.end_row();
+                });
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                chooser.host = host;
+                chooser.port = port;
+            }
+        }
+
+        // Add / Cancel.
+        ui.add_space(8.0 * s);
+        let can_add = match self.sources.adding.as_ref() {
+            Some(chooser) => match chooser.tab {
+                AddChooserTab::CaptureCard => chooser.selected_card.as_deref().is_some_and(|by_id| {
+                    self.picker.cards.iter().any(|card| {
+                        card.by_id == by_id && card.connected && card.configured_as.is_none()
+                    })
+                }),
+                AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
+            },
+            None => false,
+        };
+        ui.horizontal(|ui| {
+            let btn =
+                |label: &str| egui::Button::new(egui::RichText::new(label.to_string()).size(19.0 * s));
+            let size = Vec2::new(112.0 * s, 40.0 * s);
+            if ui.add_enabled(can_add, btn("Add").min_size(size)).clicked() {
+                action = Some(AddChooserAction::Add);
+            }
+            if ui.add(btn("Cancel").min_size(size)).clicked() {
+                action = Some(AddChooserAction::Cancel);
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply_add_chooser_action(action);
         }
     }
 }
@@ -1473,11 +1795,11 @@ mod tests {
             panel.apply_sources_action(SourcesAction::ConfirmRemove);
         }
         assert!(panel.working().devices.is_empty());
-        // Empty list: only Add does anything.
+        // Empty list: only Add does anything — it opens the chooser.
         panel.apply_sources_action(SourcesAction::MoveUp);
         panel.apply_sources_action(SourcesAction::Add);
-        assert_eq!(panel.working().devices.len(), 1);
-        assert_eq!(panel.working().devices[0].name, "New source");
+        assert!(panel.sources.adding.is_some());
+        assert!(panel.working().devices.is_empty());
     }
 
     #[test]
@@ -1489,14 +1811,108 @@ mod tests {
         assert_eq!(sources_list::enabled_number(&panel.working().devices, 1), Some(1));
     }
 
+    fn candidate(
+        by_id: &str,
+        display_name: &str,
+        configured_as: Option<usize>,
+    ) -> device_manager::CaptureCandidate {
+        device_manager::CaptureCandidate {
+            by_id: by_id.to_string(),
+            display_name: display_name.to_string(),
+            video_node: None,
+            connected: true,
+            configured_as,
+        }
+    }
+
     #[test]
-    fn add_source_is_disabled_and_blocks_save_via_validation() {
+    fn add_opens_the_chooser_and_cancel_closes_it() {
         let mut panel = opened_abc();
         panel.apply_sources_action(SourcesAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3, "the chooser adds nothing yet");
+        assert!(!panel.is_dirty());
+        // Selecting a row closes the chooser.
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_sources_action(SourcesAction::Select(1));
+        assert!(panel.sources.adding.is_none());
+        // Cancel closes it too.
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::Cancel);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 3);
+        // Reopening starts from a fresh chooser.
+        panel.apply_sources_action(SourcesAction::Add);
+        let chooser = panel.sources.adding.as_ref().expect("chooser open");
+        assert_eq!(chooser.tab, AddChooserTab::CaptureCard);
+        assert!(chooser.selected_card.is_none());
+        assert!(chooser.host.is_empty());
+        assert_eq!(chooser.port, DEFAULT_REMOTE_PORT);
+    }
+
+    #[test]
+    fn chooser_adds_an_enabled_capture_source() {
+        let mut panel = opened_abc();
+        // Pretend discovery found two cards: one free, one already a source.
+        panel.picker.cards = vec![
+            candidate("/dev/v4l/by-id/usb-cam-x", "Elgato", None),
+            candidate("/dev/v4l/by-id/usb-cam-y", "Taken", Some(0)),
+        ];
+        panel.apply_sources_action(SourcesAction::Add);
+        // Nothing highlighted: Add does nothing.
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3);
+        // A configured card cannot be added.
+        panel.apply_add_chooser_action(AddChooserAction::SelectCard(
+            "/dev/v4l/by-id/usb-cam-y".to_string(),
+        ));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        // The free card adds an enabled, valid source and selects it.
+        panel.apply_add_chooser_action(AddChooserAction::SelectCard(
+            "/dev/v4l/by-id/usb-cam-x".to_string(),
+        ));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 4);
+        let added = &panel.working().devices[3];
+        assert_eq!(added.name, "Elgato");
+        assert_eq!(added.by_id, "/dev/v4l/by-id/usb-cam-x");
+        assert!(added.enabled);
         assert_eq!(panel.selected_source(), 3);
-        assert!(!panel.working().devices[3].enabled);
-        assert!(panel.section_has_errors(Section::Sources));
-        assert_eq!(panel.request_save(), PanelAction::None);
+        assert!(panel.is_dirty());
+        assert!(panel.errors().is_empty(), "a real card validates");
+        assert_eq!(panel.request_save(), PanelAction::SaveRequested);
+    }
+
+    #[test]
+    fn chooser_adds_a_remote_source_and_refuses_empty_host() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::RemotePc));
+        // Empty host: Add does nothing, the chooser stays open.
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3);
+        // Type a host through the chooser state (the TextEdit writes here).
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.host = "Living Room PC".to_string();
+            chooser.port = 47990;
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 4);
+        let added = &panel.working().devices[3];
+        assert_eq!(added.name, "Living Room PC");
+        assert!(added.by_id.is_empty());
+        assert!(added.enabled);
+        let gs = added.gamestream.as_ref().expect("gamestream block");
+        assert_eq!(gs.host, "Living Room PC");
+        assert_eq!(gs.port, 47990);
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+        assert!(panel.errors().is_empty());
     }
 
     #[test]
