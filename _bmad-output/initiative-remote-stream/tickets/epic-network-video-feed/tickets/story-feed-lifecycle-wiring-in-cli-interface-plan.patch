@@ -1,0 +1,919 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e078292..ee164b0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -426,10 +426,13 @@ dependencies = [
+  "device_manager",
+  "dirs",
+  "env_logger",
++ "ffmpeg-next",
+  "gamestream_client",
+  "input_forwarder",
+  "log",
++ "moonlight_sys",
+  "project-x-config",
++ "project-x-types",
+  "serde",
+  "serde_json",
+  "signal-hook",
+diff --git a/_bmad-output/initiative-remote-stream/tickets/epic-network-video-feed/tickets/story-feed-lifecycle-wiring-in-cli-interface-plan.md b/_bmad-output/initiative-remote-stream/tickets/epic-network-video-feed/tickets/story-feed-lifecycle-wiring-in-cli-interface-plan.md
+new file mode 100644
+index 0000000..e4d8140
+--- /dev/null
++++ b/_bmad-output/initiative-remote-stream/tickets/epic-network-video-feed/tickets/story-feed-lifecycle-wiring-in-cli-interface-plan.md
+@@ -0,0 +1,141 @@
++---
++title: 'Feed Lifecycle Wiring in cli_interface'
++type: feature
++ticket: '3'
++created: '2026-12-17'
++status: in-review
++baseline_revision: 25f4202 # HEAD at planning; confirmed at step-03 baseline before any code change
++route: full
++route_source: auto
++risk: medium
++review: thorough
++review_source: auto
++lenses_ran: []
++review_loop_iteration: 0
++followup_review_recommended: false
++context:
++  - AGENTS.md
++  - _bmad-output/initiative-remote-stream/architecture-remote-stream.md
++warnings: []
++deferred: []
++---
++
++<intent-contract>
++
++## Intent
++
++**Traces:** R3
++
++**Problem:** `create_capture_for_feed` (cli_interface/src/main.rs:232) rejects devices with a `gamestream` block ("video capture for network feeds is not yet supported"), so a paired Sunshine host can never appear as a feed even though `Session` (2.1) and `GameStreamProvider` (2.2) exist.
++
++**Approach:** Wire gamestream devices into the existing feed path on the capture thread: switch-to starts (or resumes) a `Session` and feeds decoded NV12 through `GameStreamProvider` → `VideoCapture`; switch-away calls `Session::stop()` (LiStopConnection, never `/cancel`); app exit stops the session cleanly. Exactly one session at a time; V4L2 behaviour unchanged.
++
++## Boundaries & Constraints
++
++**Always:**
++- Keep the winit event-loop hot path non-blocking — all session lifecycle (HTTP, LiStart/StopConnection, session-thread join) runs on the capture thread or its own pump thread, never in `create_capture_for_feed` callers on the winit thread.
++- No `.unwrap()` in production code; propagate with `?` or log.
++- `log` macros, never `println!`/`eprintln!` outside existing CLI output.
++- One file per module — network-feed setup goes in new `cli_interface/src/network_feed.rs`.
++- Dependencies added to `cli_interface/Cargo.toml` (member), never root `Cargo.toml`.
++
++**Never:**
++- Do not call `/cancel` on switch-away (story 2.3 only; the ticket forbids it so switch-back resumes fast).
++- Do not implement audio for gamestream feeds (story 4.1 is being built in parallel) — leave clearly marked `// story 4.1 hook` comments at the two audio-skip sites.
++- Do not touch `gamestream_client` session/host/provider internals; consume their public APIs.
++- Do not run real-host verification (orchestrator does that against 192.168.1.20).
++- Do not resolve the `TODO(story-2.3)` at windowing/src/kvm_manager.rs:305 with new plumbing — `Session` exposes no error channel (status flows via `SessionEvent`/`event_receiver`); leave an updated note there.
++- Do not change V4L2/mock capture behaviour.
++
++## I/O & Edge-Case Matrix
++
++| ID | Scenario | Input / State | Expected Output / Behavior | Error Handling |
++|----|----------|--------------|---------------------------|----------------|
++| R3-a | Switch TO gamestream feed, paired host | Device has `gamestream` block; pinned cert exists; app found in `app_list` | Session started (resume if `currentgame` == configured app id, else launch); `VideoCapture` fed by `GameStreamProvider`; video renders | HTTP/launch/start failure: log actionable error, capture thread keeps running with idle (no-frame) capture, event loop unaffected |
++| R3-b | Switch TO gamestream feed, host not paired | No pinned cert for host in identity dir | No frames shown; error log names the fix: run `project-x pair <host>`; no crash, no block | Log + idle capture (same as R3-a error path) |
++| R3-c | Configured app not in `app_list` | `gamestream.app` (default "Desktop") not found, case-insensitive | Log actionable error (list available app titles), idle capture | Log + idle capture |
++| R3-d | Switch AWAY from gamestream feed | `Session` active | `Session::stop()` called (LiStopConnection / LiInterruptConnection while starting); NO `/cancel`; host app keeps running | Stop error logged, not fatal |
++| R3-e | Switch network→network | Two gamestream devices | Old session fully stopped before new one starts (single-session guard in `Session::start` never trips) | — |
++| R3-f | Switch to V4L2 feed | V4L2 device | Exactly current V4L2 behaviour; any prior session stopped (R3-d) | Unchanged |
++| R3-g | App exit with session active | Shutdown flag set | Capture loop exits → session dropped → `Session::stop()` runs on capture thread within existing shutdown grace | Stop logged |
++| R3-h | Color | Gamestream feed displayed | Renderer uses BT.709 matrix + limited range for that feed (GameStreamProvider emits NV12 tagged BT.709 limited) | — |
++| R3-i | Session events | Session lifecycle events fire | Each `SessionEvent` logged and forwarded on the status channel (consumed by overlay in story 5.1) | Pump thread exits when session receivers close |
++
++</intent-contract>
++
++## Code Map
++
++- `cli_interface/src/main.rs:232` — `create_capture_for_feed`: the `device.gamestream.is_some()` rejection (~line 252) is the wiring point; replace with network-feed construction. Keep V4L2/mock paths byte-identical.
++- `cli_interface/src/main.rs:339` — `spawn_capture_thread(...)`: thread body creates `capture` itself at start (so provider need not be `Send`); feed-switch drain `while let Ok(new_feed) = feed_switch_rx.try_recv()` (~:398) calls `create_capture_for_feed` and swaps capture — session stop/start belongs here, on this thread.
++- `cli_interface/src/main.rs:~944, ~1018` — two `device.gamestream.is_some()` audio-skip loops (pre-map + `add_capture` registration): leave skipping; add `// story 4.1 hook` comments (Opus worker would take `Session::audio_receiver()` + `Session::opus_config()`).
++- `cli_interface/src/main.rs:~1052-1117` — `device_matrices` / `device_ranges` built from `config.devices` and passed via `wm.set_device_matrices` / `wm.set_device_ranges` (windowing/src/window.rs:1319/1324): override gamestream devices to `Bt709` + `Limited` here (R3-h).
++- `cli_interface/src/main.rs:~1407-1445` — shutdown sequence: sets `shutdown`, waits ≤2.5 s for capture thread; dropping the session on capture-thread exit fits this (R3-g).
++- `core_pipeline/src/lib.rs:158` — `VideoCapture { provider: Box<dyn VideoCaptureProvider>, pool: FramePool, ... }`; constructors `new_mock` (:306) / `new_v4l2` (:251) show the pattern. Add `new_with_provider(provider: Box<dyn VideoCaptureProvider>, pool: FramePool, fps: u32) -> Self` (converter/plumming identical to `new_mock`). `capture_and_split_planes` (:632) falls through `RawNv12Outcome::Unavailable` to the `next_frame()` Video path — GameStreamProvider works unchanged.
++- `gamestream_client/src/session.rs` — `Session::start(&ServerInfo, rtsp_url, &SessionConfig{width,height,fps,bitrate_kbps,app_id}, &[u8;16])` (:120, single-session guard, enforces exactly-one); `stop(&mut self)` (:341, interrupt-if-starting, joins); `video_receiver()` / `audio_receiver()` / `event_receiver()`; `SessionEvent` (:46). Codec: session always advertises H264|H265 (`supportedVideoFormats = 0x101`, :239) — `GameStreamCodec` config is not consumed; record as open issue, do not change session.rs.
++- `gamestream_client/src/host.rs` — `HostClient::new(&identity, host, DEFAULT_HTTP_PORT=47989)` (:192, `.with_timeout` :213), `server_info()` (:223, `ServerInfo.currentgame: Option<u32>` 0/None = none running, `codec_mode_support`), `app_list()` (:234, `App { id: u32, title: String, .. }`), `launch(app_id,w,h,fps,&rikey,rikeyid)` (:286) / `resume` (:311) → sessionUrl0 RTSP String, `cancel` (:334) — do not call. Errors: `SessionError::NotPaired` when no pinned cert.
++- `gamestream_client/src/identity.rs` — `ClientIdentity::load_or_create(base_dir)` (:60), `load_pinned_cert(host)` (:109, check BEFORE any network call → offline-testable), `generate_rikey()` (:132). Base dir = `dirs::config_dir().join("project-x").join("gamestream")` (same as `run_pair`, main.rs:~652).
++- `gamestream_client/src/video.rs:63` — `GameStreamProvider::new(rx: Receiver<VideoFrame>, pool: FramePool, request_idr: F) where F: FnMut() + 'static`; emits NV12 `PoolBuffer`s tagged BT.709 limited (:204); requests IDR on decode errors.
++- `moonlight_sys` — `LiRequestIdrFrame()` (Limelight.h:1059) for the IDR closure: `|| unsafe { moonlight_sys::LiRequestIdrFrame() }` (bindings generated into OUT_DIR; add `moonlight_sys` + `buffer_pool` to cli_interface deps).
++- `project-x-config/src/lib.rs:865` — `GameStreamConfig { host, port=47989, app="Desktop", apps, resolution, fps=60, bitrate_kbps=20000, codec=Auto }`; `YuvColorRange` default `Full`, `YuvColorMatrix` default `Bt601` (:162-179) — hence the R3-h override.
++- `windowing/src/kvm_manager.rs:~305` — `TODO(story-2.3)`: leave as a note (Session has no error channel).
++
++## Tasks & Acceptance
++
++**Execution:**
++- [x] `cli_interface/Cargo.toml` -- add `buffer_pool` and `moonlight_sys` path deps -- provider wiring needs `FramePool`; IDR closure needs `LiRequestIdrFrame`.
++- [x] `core_pipeline/src/lib.rs` -- add `VideoCapture::new_with_provider(Box<dyn VideoCaptureProvider>, FramePool, u32 fps) -> Self` -- construct capture from an arbitrary provider (GameStreamProvider).
++- [x] `cli_interface/src/network_feed.rs` (new) -- pure helpers: `select_app(apps, name) -> Option<&App>` (case-insensitive title); `decide_resume(currentgame: Option<u32>, app_id: u32) -> bool` (true only when currentgame == configured app id; None or a different app → launch); `session_config(gs: &GameStreamConfig, app_id: u32) -> SessionConfig`. Plus `NetworkFeed { session, name }`: `start(...)` on the caller (capture) thread — load identity, check `load_pinned_cert` first (offline, actionable "run `project-x pair <host>`" error), `HostClient::new` → `server_info` → `app_list` → select/decide → `generate_rikey` → `launch`/`resume` → `Session::start` → spawn event pump thread forwarding `SessionEvent` to the status channel (log now). `Drop` → `session.stop()`. Plus `IdleProvider: VideoCaptureProvider` returning `Ok(None)` forever (retryable, no frames) for the error path. Unit tests here: select_app, decide_resume matrix, session_config mapping, unpaired-host error path (tempdir identity, no network).
++- [x] `cli_interface/src/main.rs` -- wire: `create_capture_for_feed` gamestream branch constructs via `NetworkFeed` (stop prior session first — drop the slot before starting), wraps in `GameStreamProvider::new(session.video_receiver(), pool.clone(), idr_closure)` → `VideoCapture::new_with_provider`; on any setup error log and return an idle-capture `Ok` (switch succeeds, no frames — never kills the capture thread or blocks the event loop); capture thread owns `Option<NetworkFeed>` slot + status channel (`status_rx` kept alive in main for story 5.1); color override for gamestream devices in `device_matrices`/`device_ranges`; `// story 4.1 hook` comments at both audio-skip sites; update the existing `spawn_capture_thread` test call sites (:1718-1785) for any signature change.
++- [x] `windowing/src/kvm_manager.rs` -- update the `TODO(story-2.3)` comment to record the resolution (no session error channel needed; status via `SessionEvent`).
++
++**Acceptance Criteria:**
++- R3: WHEN the user switches to a gamestream-configured feed, the system shall start or resume a session on the capture thread and display live video through the unchanged renderer path.
++- R3: WHEN the user switches away from a gamestream feed, the system shall stop the session via LiStopConnection without calling `/cancel`.
++- R3: WHEN switching between two network feeds, the system shall stop the first session before starting the second.
++- R3: WHEN the app exits with an active session, the system shall stop the session cleanly within the existing shutdown grace period.
++- R3: WHEN a gamestream device is selected, the renderer shall use BT.709 + limited-range conversion for that feed.
++- R3: WHEN a gamestream host is unpaired or the configured app is missing, the system shall log an actionable error and show no frames without crashing or blocking the event loop.
++- AC (non-matrix): WHEN `make native-test` runs, all tests shall pass single-threaded, including the new unit tests, with no real-host contact.
++
++## Implementation Notes
++
++### Deviations from plan
++
++- **Deps**: plan said add `buffer_pool` — no such crate exists; `FramePool` lives in `core_pipeline::buffer_pool` (already a cli_interface dep). Added instead: `moonlight_sys` (IDR closure), `ffmpeg-next = "9.1"` (IdleProvider's `VideoCaptureProvider` impl names `ffmpeg::Error`; must unify with core_pipeline), `project-x-types` (`PoolBuffer`).
++- **`feed_color_override` extracted** to `cli_interface/src/network_feed.rs` (plan had the override inline in main.rs closures) so R3-h is unit-testable; main.rs now calls `network_feed::feed_color_override(d).0/.1`.
++- **NoConfigDir error variant dropped** (handled inline in main.rs) to keep the build warning-free.
++
++### Matrix Test Audit (verification: make native-check ✓, make native-test exit 0 — 26 suites, 0 failures, all 6 new network_feed tests ran ✓, make native-build ✓)
++
++| Row | Covering test(s) | Status |
++|-----|------------------|--------|
++| R3-a | `test_select_app_case_insensitive`, `test_decide_resume_matrix`, `test_session_config_mapping` (pure decisions); end-to-end video needs real host | unit-covered; e2e deferred to orchestrator real-host check (ticket: no protocol mocking) |
++| R3-b | `test_unpaired_host_is_actionable_error` (tempdir identity, TEST-NET-1, fails at pinned-cert check before network I/O) | covered, ran, passed |
++| R3-c | `test_select_app_case_insensitive` (None case) + `NetworkFeedError::AppNotFound` Display lists available titles | covered, ran, passed |
++| R3-d | `NetworkFeed::Drop → Session::stop` (never `/cancel`) — needs a live session | code path; deferred to real-host check |
++| R3-e | `create_capture_for_feed` takes/drops the slot before `NetworkFeed::start` | code path; deferred to real-host check |
++| R3-f | V4L2/mock paths byte-identical; `stop_session_if_any` at both local-feed success points; pre-existing capture tests still pass | covered by existing suite (all 26 pass) |
++| R3-g | capture-thread exit drops slot → `Session::stop` within existing 2.5 s grace | code path; deferred to real-host check |
++| R3-h | `test_feed_color_override` (gamestream → Bt709/Limited; V4L2 keeps config); renderer Limited/Bt709 behaviour already covered by windowing renderer tests | covered, ran, passed |
++| R3-i | pump thread forwards `SessionEvent` to status channel; pump-spawn failure stops the session | code path; deferred to real-host check |
++
++Rows R3-d/e/g/i are session-lifecycle behaviours that cannot be exercised without a real host; the ticket mandates "no protocol mocking" and the orchestrator runs the real-host check against the paired Sunshine host afterwards. All unit-testable rows are covered by tests that ran and passed.
++
++## Plan Change Log
++
++## Review Triage Log
++
++## Design Notes
++
++- **Session slot lives in the capture thread**, not inside `VideoCapture`: switching must stop the old session before `Session::start` (its process-wide guard would otherwise return `SessionAlreadyActive`). `create_capture_for_feed` takes `&mut Option<NetworkFeed>`; the gamestream branch drops the slot (→ `Session::stop`) before constructing the new feed. Drop-on-thread-exit gives clean app shutdown for free.
++- **Failure path returns `Ok(IdleCapture)`, not `Err`**: an `Err` from `create_capture_for_feed` on switch keeps the *old* feed active — but the old session was already stopped, leaving a frozen frame with no owner. Showing no frames on a broken network feed is the ticket's specified behaviour (R3-b/R3-c) and keeps the loop draining feed switches. `IdleProvider::next_frame → Ok(None)` is retryable (`NoFrameYet`) so the error budget never trips and pacing sleeps normally.
++- **Resume-vs-launch**: resume only when `currentgame == Some(configured app id)`; `None` or a different app → `launch` (Sunshine replaces the running app; the ticket's assumption note allows this, and the brief prefers launch when unsure). Never `cancel`.
++- **Codec**: `Session::start` always offers H264|H265; `GameStreamConfig.codec` is unused — noted as an open issue rather than changing 2.1's session.rs (story boundary).
++- **Keep repeating**: the two audio-skip loops stay as-is with hook comments; consolidating them is story 4.1's job.
++
++## Verification
++
++**Commands:**
++- `make native-check` -- expected: SUCCESS (no warnings from changed crates)
++- `make native-test` -- expected: all tests pass, single-threaded; new network_feed unit tests appear in output and pass
++- `make native-build` -- expected: SUCCESS
+diff --git a/cli_interface/Cargo.toml b/cli_interface/Cargo.toml
+index d45aca4..2137960 100644
+--- a/cli_interface/Cargo.toml
++++ b/cli_interface/Cargo.toml
+@@ -27,6 +27,14 @@ winit = "0.30"
+ crossbeam = "0.8"
+ input_forwarder = { path = "../input_forwarder" }
+ gamestream_client = { path = "../gamestream_client" }
++# Network-feed wiring (story 3): the IDR-recovery closure calls
++# LiRequestIdrFrame directly; IdleProvider implements core_pipeline's
++# VideoCaptureProvider, whose signature names ffmpeg::Error and PoolBuffer.
++# (FramePool itself comes from core_pipeline::buffer_pool — there is no
++# separate buffer_pool crate.)
++moonlight_sys = { path = "../moonlight_sys" }
++ffmpeg-next = "9.1"
++project-x-types = { path = "../project-x-types" }
+ dirs = "6"
+ signal-hook = "0.3"
+ 
+diff --git a/cli_interface/src/main.rs b/cli_interface/src/main.rs
+index 7c256a8..655781b 100644
+--- a/cli_interface/src/main.rs
++++ b/cli_interface/src/main.rs
+@@ -57,6 +57,11 @@ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ use windowing::{kvm_manager::KvmManager, WindowManager};
+ 
++mod network_feed;
++
++use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
++use gamestream_client::{GameStreamProvider, SessionEvent};
++use network_feed::{IdleProvider, NetworkFeed};
+ 
+ /// Resolve the config file path from environment or default.
+ fn resolve_config_path() -> PathBuf {
+@@ -232,6 +237,8 @@ fn use_mock_capture() -> bool {
+ fn create_capture_for_feed(
+     app_config: &device_manager::AppConfig,
+     feed_index: usize,
++    network_feed: &mut Option<NetworkFeed>,
++    status_tx: &crossbeam::channel::Sender<SessionEvent>,
+     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+ ) -> Result<VideoCapture, String> {
+     debug!("create_capture_for_feed called for feed {}", feed_index);
+@@ -240,24 +247,66 @@ fn create_capture_for_feed(
+         let mut capture = VideoCapture::new_mock(10000);
+         #[cfg(feature = "telemetry")]
+         capture.set_logger(telemetry_logger);
++        stop_session_if_any(network_feed);
+         return Ok(capture);
+     }
+ 
+     let device = app_config.devices.get(feed_index)
+         .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
+ 
+-    // GameStream network feeds are not V4L2 devices — the network feed
+-    // implementation is a later story. Skip with a clear error instead of
+-    // trying to open a V4L2 device that does not exist.
+-    if device.gamestream.is_some() {
+-        warn!(
+-            "Device '{}' is a GameStream network feed — video capture for network feeds is not yet supported; skipping",
+-            device.name
+-        );
+-        return Err(format!(
+-            "Device '{}' is a GameStream network feed (video capture not yet supported)",
+-            device.name
+-        ));
++    // GameStream network feed (story 3): build the session on this thread
++    // and wrap it in a GameStreamProvider. Never return Err from here — an
++    // Err on a feed switch would keep the OLD feed active even though its
++    // session was just stopped below, freezing the last frame; the error
++    // path returns an idle capture instead (R3-a/R3-b/R3-c).
++    if let Some(gs) = &device.gamestream {
++        // Stop the previous session before starting a new one (Session has
++        // a single-session guard). Dropping the slot runs NetworkFeed::Drop
++        // → Session::stop — never /cancel (R3-d), so the host app keeps
++        // running and switching back resumes fast.
++        if network_feed.take().is_some() {
++            info!("Stopped previous GameStream session before starting feed '{}'", device.name);
++        }
++
++        // Identity + pinned host certificates live under project-x/gamestream
++        // (the same directory `project-x pair` writes to).
++        let identity_dir = match dirs::config_dir() {
++            Some(dir) => dir.join("project-x").join("gamestream"),
++            None => {
++                error!(
++                    "GameStream feed '{}': no config directory available — cannot load client identity; showing no frames",
++                    device.name
++                );
++                return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
++            }
++        };
++
++        match NetworkFeed::start(gs, &device.name, &identity_dir, status_tx.clone()) {
++            Ok(feed) => {
++                let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
++                let provider = GameStreamProvider::new(
++                    feed.session.video_receiver(),
++                    pool.clone(),
++                    // Ask the host for a keyframe when the decoder hits an
++                    // error (channel overflow, lost IDR) — R3 recovery path.
++                    || unsafe { moonlight_sys::LiRequestIdrFrame() },
++                );
++                let mut capture =
++                    VideoCapture::new_with_provider(Box::new(provider), pool, gs.fps);
++                #[cfg(feature = "telemetry")]
++                capture.set_logger(telemetry_logger);
++                *network_feed = Some(feed);
++                info!("Feed '{}': GameStream network feed active", device.name);
++                return Ok(capture);
++            }
++            Err(e) => {
++                // R3-a/R3-b/R3-c: log the actionable error and fall back to
++                // an idle capture — the switch still succeeds, the capture
++                // thread keeps running, and no frames are shown.
++                error!("GameStream feed '{}' setup failed: {}", device.name, e);
++                return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
++            }
++        }
+     }
+ 
+     // Prefer the persistent by-id symlink over the /dev/videoN node: node
+@@ -321,9 +370,42 @@ fn create_capture_for_feed(
+     #[cfg(feature = "telemetry")]
+     capture.set_logger(telemetry_logger);
+ 
++    stop_session_if_any(network_feed);
+     Ok(capture)
+ }
+ 
++/// R3-d/R3-f: stop any active GameStream session when switching to a local
++/// (V4L2/mock) feed. Dropping the slot runs `NetworkFeed::Drop` →
++/// `Session::stop` (LiStopConnection, never `/cancel` — the host app keeps
++/// running so switching back resumes fast). Called only after the new
++/// capture is built successfully, so a failed V4L2 open keeps the old feed —
++/// session included — alive instead of freezing it (an `Err` on switch keeps
++/// the old feed active; see the design note on the gamestream branch).
++fn stop_session_if_any(network_feed: &mut Option<NetworkFeed>) {
++    if network_feed.take().is_some() {
++        info!("Stopped GameStream session — switching to a local capture feed");
++    }
++}
++
++/// Idle capture for the GameStream error path (R3-a/R3-b/R3-c): an
++/// [`IdleProvider`] never produces frames, so the capture loop treats every
++/// iteration as retryable `NoFrameYet` — the thread keeps running, pacing
++/// sleeps normally, and the error budget never trips.
++#[allow(unused_mut)]
++fn idle_capture(
++    fps: u32,
++    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
++) -> VideoCapture {
++    let mut capture = VideoCapture::new_with_provider(
++        Box::new(IdleProvider),
++        FramePool::new(DEFAULT_POOL_CAPACITY),
++        fps,
++    );
++    #[cfg(feature = "telemetry")]
++    capture.set_logger(telemetry_logger);
++    capture
++}
++
+ /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
+ /// them through the crossbeam channel to the main thread.
+ ///
+@@ -345,6 +427,7 @@ fn spawn_capture_thread(
+     drop_counter: Arc<AtomicU64>,
+     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+     feed_switch_rx: crossbeam::channel::Receiver<usize>,
++    status_tx: crossbeam::channel::Sender<SessionEvent>,
+     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+ ) -> std::thread::JoinHandle<()> {
+@@ -352,9 +435,14 @@ fn spawn_capture_thread(
+ 
+         // Create the capture source using the full app config
+         let mut current_feed = 0;
++        // Live GameStream session slot (story 3): switching to a network
++        // feed starts one here; switching away drops it (Session::stop,
++        // never /cancel — R3-d). Owned by this thread so provider setup and
++        // session lifecycle never touch the winit event-loop thread.
++        let mut network_feed: Option<NetworkFeed> = None;
+         #[cfg(feature = "telemetry")]
+         let telemetry_clone = telemetry_logger.clone();
+-        let mut capture = match create_capture_for_feed(&app_config, current_feed, #[cfg(feature = "telemetry")] telemetry_clone) {
++        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, #[cfg(feature = "telemetry")] telemetry_clone) {
+             Ok(c) => c,
+             Err(e) => {
+                 error!("Failed to create capture: {}", e);
+@@ -400,7 +488,7 @@ fn spawn_capture_thread(
+                     info!("Feed switch requested: {} → {}", current_feed, new_feed);
+                     #[cfg(feature = "telemetry")]
+                     let telemetry_clone = telemetry_logger.clone();
+-                    match create_capture_for_feed(&app_config, new_feed, #[cfg(feature = "telemetry")] telemetry_clone) {
++                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, #[cfg(feature = "telemetry")] telemetry_clone) {
+                         Ok(new_capture) => {
+                             capture = new_capture;
+                             current_feed = new_feed;
+@@ -941,8 +1029,10 @@ fn main() {
+         };
+ 
+         for device in &config.devices {
+-            // GameStream network feeds have no local audio path — skip them
+-            // (the network audio pipeline is a later story).
++            // GameStream network feeds have no local audio path — skip them.
++            // story 4.1 hook: the Opus worker would take
++            // Session::audio_receiver() + Session::opus_config() from the
++            // feed's NetworkFeed session instead of a V4L2 ALSA capture.
+             if device.gamestream.is_some() {
+                 warn!(
+                     "Skipping audio pre-mapping for GameStream network feed '{}'",
+@@ -1016,6 +1106,8 @@ fn main() {
+         // there is skipped here too.
+         for device in &config.devices {
+             // GameStream network feeds were skipped in the mapping loop above.
++            // story 4.1 hook: register the session's Opus stream here instead
++            // of a V4L2 capture stream.
+             if device.gamestream.is_some() {
+                 continue;
+             }
+@@ -1054,7 +1146,7 @@ fn main() {
+     let device_matrices: Vec<device_manager::YuvColorMatrix> = config
+         .devices
+         .iter()
+-        .map(|d| d.yuv_color_matrix)
++        .map(|d| network_feed::feed_color_override(d).0)
+         .collect();
+     info!("YUV conversion: range={:?}, matrices=[{:?}]", yuv_color_range, device_matrices);
+     let brightness_offset = config
+@@ -1114,7 +1206,7 @@ fn main() {
+     let device_ranges: Vec<device_manager::YuvColorRange> = config
+         .devices
+         .iter()
+-        .map(|d| d.yuv_color_range)
++        .map(|d| network_feed::feed_color_override(d).1)
+         .collect();
+     wm.set_device_ranges(device_ranges);
+     if let Some(first_name) = device_names.first() {
+@@ -1250,6 +1342,11 @@ fn main() {
+             .expect("Failed to spawn telemetry reporter thread");
+     }
+ 
++    // GameStream session status channel (story 3): the capture thread's
++    // network-feed pump forwards SessionEvents here. `_status_rx` is kept
++    // alive in main for story 5.1 (overlay status line); unused until then.
++    let (status_tx, _status_rx) = crossbeam::channel::bounded::<SessionEvent>(64);
++
+     // Spawn capture thread — it will send frames through frame_tx
+     // Clone config for the capture thread (devices + pipeline settings)
+     let capture_handle = spawn_capture_thread(
+@@ -1259,6 +1356,7 @@ fn main() {
+         drop_counter.clone(),
+         redraw_proxy_holder.clone(),
+         feed_switch_rx,
++        status_tx,
+         #[cfg(feature = "audio")]
+         audio_pipeline.as_ref().expect("audio pipeline should be initialized").clone(),
+         #[cfg(feature = "telemetry")]
+@@ -1716,6 +1814,8 @@ mod tests {
+ 
+         let (frame_tx, _frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
+         let (_feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(1);
++        let (status_tx, _status_rx) =
++            crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
+         let app_config = device_manager::AppConfig { devices: vec![], ..Default::default() };
+         let redraw_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
+             Arc::new(Mutex::new(None));
+@@ -1735,7 +1835,7 @@ mod tests {
+ 
+             let handle = spawn_capture_thread(
+                 frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
+-                redraw_holder, feed_switch_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
++                redraw_holder, feed_switch_rx, status_tx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
+             );
+ 
+             std::thread::sleep(Duration::from_millis(300));
+@@ -1753,7 +1853,7 @@ mod tests {
+ 
+             let handle = spawn_capture_thread(
+                 frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
+-                redraw_holder, feed_switch_rx, #[cfg(feature = "telemetry")] telemetry_logger,
++                redraw_holder, feed_switch_rx, status_tx, #[cfg(feature = "telemetry")] telemetry_logger,
+             );
+ 
+             std::thread::sleep(Duration::from_millis(300));
+diff --git a/cli_interface/src/network_feed.rs b/cli_interface/src/network_feed.rs
+new file mode 100644
+index 0000000..a07abf8
+--- /dev/null
++++ b/cli_interface/src/network_feed.rs
+@@ -0,0 +1,411 @@
++//! GameStream network feed lifecycle (story 3).
++//!
++//! [`NetworkFeed`] owns one live `Session` for a gamestream-configured
++//! device. [`NetworkFeed::start`] runs the whole handshake — identity,
++//! pinned-certificate check (offline, first), `serverinfo`, `applist`,
++//! resume-or-launch, `Session::start` — and spawns a pump thread that
++//! forwards every `SessionEvent` to the status channel (R3-i; story 5.1's
++//! overlay consumes it). Dropping the feed stops the session via
++//! `Session::stop` (LiStopConnection — never `/cancel`, R3-d), so the host
++//! app keeps running and switching back resumes fast.
++//!
++//! [`IdleProvider`] is the no-frame capture used on the error path
++//! (R3-a/R3-b/R3-c): `next_frame` returns `Ok(None)` forever, which
++//! `capture_and_split_planes` treats as retryable `NoFrameYet`, so the
++//! capture thread keeps running, pacing sleeps normally, and the error
++//! budget never trips until a real feed replaces it.
++//!
++//! Everything here blocks (identity RSA keygen on first use, HTTP, enet
++//! FFI) and must only run on the capture thread or the pump thread — never
++//! on the winit event-loop thread.
++
++use std::fmt;
++use std::path::Path;
++
++use crossbeam::channel::Sender;
++use log::{debug, info, warn};
++
++use core_pipeline::VideoCaptureProvider;
++use ffmpeg_next as ffmpeg;
++use gamestream_client::{App, ClientIdentity, HostClient, Session, SessionConfig, SessionEvent};
++use project_x_config::{ConfigDevice, GameStreamConfig, YuvColorMatrix, YuvColorRange};
++use project_x_types::PoolBuffer;
++
++/// Why a network feed could not be started. Each variant maps to an
++/// actionable log line for the operator (R3-a/R3-b/R3-c).
++#[derive(Debug)]
++pub enum NetworkFeedError {
++    /// Identity files could not be loaded, created, or read.
++    Identity(String),
++    /// No pinned certificate for the host — run `project-x pair <host>`.
++    NotPaired { host: String },
++    /// HTTP failure talking to the host (offline, timeout, TLS, ...).
++    Http(String),
++    /// The configured app title is not in the host's app list (R3-c).
++    AppNotFound { app: String, available: Vec<String> },
++    /// The host refused launch/resume.
++    Launch(String),
++    /// `Session::start` or its event pump failed.
++    SessionStart(String),
++}
++
++impl fmt::Display for NetworkFeedError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Identity(e) => write!(f, "client identity error: {e}"),
++            Self::NotPaired { host } => {
++                write!(f, "host '{host}' is not paired — run `project-x pair {host}` first")
++            }
++            Self::Http(e) => write!(f, "host communication failed: {e}"),
++            Self::AppNotFound { app, available } => {
++                write!(f, "app '{app}' not found on the host")?;
++                if available.is_empty() {
++                    write!(f, " (host reports no apps)")
++                } else {
++                    write!(f, " (available: {})", available.join(", "))
++                }
++            }
++            Self::Launch(e) => write!(f, "launch/resume failed: {e}"),
++            Self::SessionStart(e) => write!(f, "session start failed: {e}"),
++        }
++    }
++}
++
++/// Identifier passed as `rikeyid` on launch/resume. The rikey itself is
++/// freshly generated per start; Sunshine keys the running app's rikey by
++/// this id, and only one session runs at a time.
++const RIKEY_ID: i32 = 0;
++
++/// Select the configured app from the host's app list — case-insensitive
++/// title match (R3-c).
++pub fn select_app<'a>(apps: &'a [App], name: &str) -> Option<&'a App> {
++    apps.iter()
++        .find(|app| app.title.eq_ignore_ascii_case(name))
++}
++
++/// Resume only when the host is already running the configured app.
++/// `None` (or a different app id) means launch: Sunshine replaces the
++/// running app on launch, and the brief prefers launch when unsure.
++/// Never `/cancel`.
++pub fn decide_resume(currentgame: Option<u32>, app_id: u32) -> bool {
++    currentgame == Some(app_id)
++}
++
++/// Map the config's gamestream block plus the resolved app id to a
++/// [`SessionConfig`].
++pub fn session_config(gs: &GameStreamConfig, app_id: u32) -> SessionConfig {
++    SessionConfig {
++        width: gs.resolution.width,
++        height: gs.resolution.height,
++        fps: gs.fps,
++        bitrate_kbps: gs.bitrate_kbps,
++        app_id,
++    }
++}
++
++/// R3-h: gamestream feeds always convert with BT.709 limited range, because
++/// GameStreamProvider emits NV12 tagged that way — regardless of the device's
++/// configured (V4L2-oriented) defaults. Other devices keep their config.
++pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
++    if device.gamestream.is_some() {
++        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
++    } else {
++        (device.yuv_color_matrix, device.yuv_color_range)
++    }
++}
++
++/// One live GameStream session for a single device, owned by the capture
++/// thread. Switching away (or capture-thread exit) drops it, and `Drop`
++/// stops the session via LiStopConnection — never `/cancel` (R3-d/R3-g).
++pub struct NetworkFeed {
++    /// The live session; video flows via [`Session::video_receiver`].
++    pub session: Session,
++    /// Device name (for logs).
++    pub name: String,
++}
++
++impl NetworkFeed {
++    /// Run the full network-feed handshake on the CALLER (capture) thread:
++    /// identity → pinned cert (offline, first) → serverinfo → applist →
++    /// resume-or-launch → `Session::start` → event pump thread.
++    ///
++    /// Blocks (RSA keygen on first use, HTTP, enet FFI) — never call from
++    /// the winit event-loop thread. On failure returns an actionable
++    /// [`NetworkFeedError`]; the caller logs it and falls back to an idle
++    /// capture (R3-a/R3-b/R3-c).
++    pub fn start(
++        gs: &GameStreamConfig,
++        device_name: &str,
++        identity_dir: &Path,
++        status_tx: Sender<SessionEvent>,
++    ) -> Result<Self, NetworkFeedError> {
++        let identity = ClientIdentity::load_or_create(identity_dir)
++            .map_err(|e| NetworkFeedError::Identity(e.to_string()))?;
++
++        // R3-b: check the pinned certificate BEFORE any network call — this
++        // is offline-testable and the error names the fix.
++        match identity.load_pinned_cert(&gs.host) {
++            Ok(Some(_cert)) => {}
++            Ok(None) => return Err(NetworkFeedError::NotPaired { host: gs.host.clone() }),
++            Err(e) => {
++                return Err(NetworkFeedError::Identity(format!(
++                    "failed to read pinned certificate for '{}': {e}",
++                    gs.host
++                )));
++            }
++        }
++
++        let mut client = HostClient::new(&identity, &gs.host, gs.port)
++            .map_err(|e| NetworkFeedError::Http(e.to_string()))?;
++
++        let server_info = client
++            .server_info()
++            .map_err(|e| NetworkFeedError::Http(format!("serverinfo: {e}")))?;
++
++        let apps = client
++            .app_list()
++            .map_err(|e| NetworkFeedError::Http(format!("applist: {e}")))?;
++
++        // R3-c: resolve the configured app title (case-insensitive); the
++        // error lists what the host actually offers.
++        let app = select_app(&apps, &gs.app).ok_or_else(|| NetworkFeedError::AppNotFound {
++            app: gs.app.clone(),
++            available: apps.iter().map(|a| a.title.clone()).collect(),
++        })?;
++
++        // Resume only when the host is already running the configured app;
++        // otherwise launch. Never cancel (R3-d).
++        let rikey = ClientIdentity::generate_rikey();
++        let session_url = if decide_resume(server_info.currentgame, app.id) {
++            info!(
++                "Feed '{}': host is already running '{}' — resuming",
++                device_name, app.title
++            );
++            client
++                .resume(
++                    app.id,
++                    gs.resolution.width,
++                    gs.resolution.height,
++                    gs.fps,
++                    &rikey,
++                    RIKEY_ID,
++                )
++                .map_err(|e| NetworkFeedError::Launch(format!("resume: {e}")))?
++        } else {
++            client
++                .launch(
++                    app.id,
++                    gs.resolution.width,
++                    gs.resolution.height,
++                    gs.fps,
++                    &rikey,
++                    RIKEY_ID,
++                )
++                .map_err(|e| NetworkFeedError::Launch(format!("launch: {e}")))?
++        };
++
++        let mut session =
++            Session::start(&server_info, &session_url, &session_config(gs, app.id), &rikey)
++                .map_err(|e| NetworkFeedError::SessionStart(e.to_string()))?;
++
++        // R3-i: pump thread — log every event and forward it to the status
++        // channel (story 5.1's overlay consumes it). `try_send` never
++        // blocks, so the pump can never stall the session thread; the pump
++        // exits when the session's senders close (session stopped/dropped).
++        let event_rx = session.event_receiver();
++        let pump_name = format!("gs-events-{device_name}");
++        let pump_result = std::thread::Builder::new()
++            .name(pump_name)
++            .spawn(move || {
++                let mut dropped: u64 = 0;
++                for event in event_rx {
++                    info!("GameStream session event: {event:?}");
++                    if status_tx.try_send(event).is_err() {
++                        dropped += 1;
++                    }
++                }
++                if dropped > 0 {
++                    debug!(
++                        "dropped {dropped} session event(s): status channel full or closed"
++                    );
++                }
++            });
++
++        match pump_result {
++            Ok(_) => {}
++            Err(e) => {
++                // The session is already up; without a pump its events would
++                // pile up. Stop it so the single-session guard never trips on
++                // the next attempt, then report the failure.
++                warn!(
++                    "Feed '{}': event pump spawn failed: {e} — stopping session",
++                    device_name
++                );
++                if let Err(stop_err) = session.stop() {
++                    warn!(
++                        "Feed '{}': session stop after pump failure also failed: {stop_err}",
++                        device_name
++                    );
++                }
++                return Err(NetworkFeedError::SessionStart(format!(
++                    "event pump spawn failed: {e}"
++                )));
++            }
++        }
++
++        info!(
++            "Feed '{}': GameStream session active ({}x{} @ {} fps)",
++            device_name, gs.resolution.width, gs.resolution.height, gs.fps
++        );
++        Ok(Self {
++            session,
++            name: device_name.to_string(),
++        })
++    }
++}
++
++impl Drop for NetworkFeed {
++    fn drop(&mut self) {
++        // R3-d/R3-g: LiStopConnection (or interrupt while starting) — never
++        // `/cancel`. `Session::stop` is idempotent, so the additional stop
++        // from `Session`'s own Drop is harmless.
++        info!("Feed '{}': stopping GameStream session", self.name);
++        if let Err(e) = self.session.stop() {
++            warn!("Feed '{}': session stop failed: {e}", self.name);
++        }
++    }
++}
++
++/// Capture provider for the network-feed error path (R3-a/R3-b/R3-c):
++/// never produces a frame. `Ok(None)` maps to `NoFrameYet` in
++/// `capture_and_split_planes`, which the capture loop treats as retryable —
++/// the thread keeps running, pacing sleeps normally, and the error budget
++/// never trips. Returning `Ok(IdleCapture)` (instead of `Err`) on a broken
++/// network feed is deliberate: an `Err` from `create_capture_for_feed` on
++/// switch keeps the OLD feed active — but the old session was already
++/// stopped, leaving a frozen frame with no owner.
++pub struct IdleProvider;
++
++impl VideoCaptureProvider for IdleProvider {
++    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
++        Ok(None)
++    }
++
++    fn is_end_of_stream(&self) -> bool {
++        false
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use project_x_config::TargetResolution;
++
++    fn app(id: u32, title: &str) -> App {
++        App {
++            id,
++            title: title.to_string(),
++            hdr_supported: false,
++        }
++    }
++
++    #[test]
++    fn test_select_app_case_insensitive() {
++        let apps = vec![app(1, "Desktop"), app(2, "Big Picture")];
++        assert_eq!(select_app(&apps, "Desktop").map(|a| a.id), Some(1));
++        assert_eq!(select_app(&apps, "desktop").map(|a| a.id), Some(1));
++        assert_eq!(select_app(&apps, "BIG PICTURE").map(|a| a.id), Some(2));
++        assert_eq!(select_app(&apps, "Steam"), None);
++        assert!(select_app(&[], "Desktop").is_none());
++    }
++
++    #[test]
++    fn test_decide_resume_matrix() {
++        // Resume only when the host runs exactly the configured app.
++        assert!(decide_resume(Some(5), 5));
++        assert!(!decide_resume(None, 5)); // nothing running
++        assert!(!decide_resume(Some(7), 5)); // a different app
++        assert!(!decide_resume(Some(0), 5)); // 0 = none per ServerInfo docs
++    }
++
++    #[test]
++    fn test_session_config_mapping() {
++        let gs = GameStreamConfig {
++            resolution: TargetResolution {
++                width: 2560,
++                height: 1440,
++            },
++            fps: 120,
++            bitrate_kbps: 15000,
++            ..Default::default()
++        };
++        let cfg = session_config(&gs, 42);
++        assert_eq!(cfg.width, 2560);
++        assert_eq!(cfg.height, 1440);
++        assert_eq!(cfg.fps, 120);
++        assert_eq!(cfg.bitrate_kbps, 15000);
++        assert_eq!(cfg.app_id, 42);
++    }
++
++    #[test]
++    fn test_unpaired_host_is_actionable_error() {
++        // R3-b: with a fresh identity dir (no pinned cert for any host) the
++        // handshake fails BEFORE any network call, with a message naming the
++        // fix. 192.0.2.1 is TEST-NET-1 — unroutable, so even an accidental
++        // network attempt could not reach a real host.
++        let dir = tempfile::tempdir().expect("tempdir");
++        let (status_tx, status_rx) = crossbeam::channel::bounded(1);
++        let gs = GameStreamConfig {
++            host: "192.0.2.1".to_string(),
++            ..Default::default()
++        };
++
++        // Match instead of expect_err: NetworkFeed holds a Session that has
++        // no Debug impl (and shouldn't need one).
++        let err = match NetworkFeed::start(&gs, "Test Feed", dir.path(), status_tx) {
++            Ok(_) => panic!("unpaired host must fail"),
++            Err(e) => e,
++        };
++        let msg = err.to_string();
++        assert!(
++            msg.contains("project-x pair"),
++            "error must name the fix, got: {msg}"
++        );
++        assert!(msg.contains("192.0.2.1"), "error must name the host, got: {msg}");
++        drop(status_rx);
++    }
++
++    #[test]
++    fn test_idle_provider_is_retryable() {
++        let mut provider = IdleProvider;
++        // Ok(None) forever, never end-of-stream: the capture loop treats
++        // this as retryable NoFrameYet and keeps running.
++        for _ in 0..3 {
++            assert!(provider.next_frame().unwrap().is_none());
++        }
++        assert!(!provider.is_end_of_stream());
++    }
++
++    #[test]
++    fn test_feed_color_override() {
++        // R3-h: gamestream devices always convert BT.709 limited, regardless
++        // of their configured (V4L2-oriented) defaults.
++        let mut gs_dev = ConfigDevice::with_defaults("net", "");
++        gs_dev.yuv_color_matrix = YuvColorMatrix::Bt601;
++        gs_dev.yuv_color_range = YuvColorRange::Full;
++        gs_dev.gamestream = Some(GameStreamConfig::default());
++        assert_eq!(
++            feed_color_override(&gs_dev),
++            (YuvColorMatrix::Bt709, YuvColorRange::Limited)
++        );
++
++        // V4L2 devices keep their configured values.
++        let mut v4l2_dev = ConfigDevice::with_defaults("cam", "/dev/v4l/by-id/cam");
++        v4l2_dev.yuv_color_matrix = YuvColorMatrix::Bt601;
++        v4l2_dev.yuv_color_range = YuvColorRange::Full;
++        assert_eq!(
++            feed_color_override(&v4l2_dev),
++            (YuvColorMatrix::Bt601, YuvColorRange::Full)
++        );
++    }
++}
+diff --git a/core_pipeline/src/lib.rs b/core_pipeline/src/lib.rs
+index e656a8a..922d3af 100644
+--- a/core_pipeline/src/lib.rs
++++ b/core_pipeline/src/lib.rs
+@@ -316,6 +316,29 @@ impl VideoCapture {
+         }
+     }
+ 
++    /// Create a VideoCapture around an arbitrary external provider.
++    ///
++    /// The provider supplies frames itself (e.g. `GameStreamProvider` from
++    /// `gamestream_client`, which decodes a live network session); pool and
++    /// conversion setup are identical to [`VideoCapture::new_mock`], and the
++    /// given `fps` is stored for telemetry/monitoring only.
++    pub fn new_with_provider(
++        provider: Box<dyn VideoCaptureProvider>,
++        pool: FramePool,
++        fps: u32,
++    ) -> Self {
++        Self {
++            provider,
++            pool,
++            converter: frame_converter::VideoConverter::new(),
++            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
++            fps,
++            latency_target_ms: 0,
++            #[cfg(feature = "telemetry")]
++            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
++        }
++    }
++
+     /// Create a mock VideoCapture with a custom pool capacity.
+     pub fn new_mock_with_pool(max_frames: usize, pool_capacity: usize) -> Self {
+         Self {
+diff --git a/windowing/src/kvm_manager.rs b/windowing/src/kvm_manager.rs
+index 4703eaa..2812d5f 100644
+--- a/windowing/src/kvm_manager.rs
++++ b/windowing/src/kvm_manager.rs
+@@ -302,8 +302,10 @@ impl KvmManager {
+                     // process-global and safe from the event-loop thread.
+                     // Until a live session exists every LiSend* returns -2;
+                     // the sink logs at debug level and never panics.
+-                    // TODO(story-2.3): feed lifecycle — replace the placeholder
+-                    // error channel if the session object ever needs one.
++                    // Resolved (story 3): the session needs no error channel
++                    // here — session lifecycle events flow through the
++                    // capture thread's SessionEvent status channel instead,
++                    // and input is fire-and-forget on a best-effort basis.
+                     let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                     info!(
+                         "Target '{}' KVM: GameStream network input (no serial worker)",

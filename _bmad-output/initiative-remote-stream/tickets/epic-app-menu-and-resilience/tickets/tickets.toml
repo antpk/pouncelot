@@ -1,0 +1,127 @@
+# Stories for epic-app-menu-and-resilience. Ids are 1-based (story 5.1 = entry id 1).
+
+[[entry]]
+id = 1
+type = "story"
+title = "Overlay Status Line and Reconnect with Backoff"
+description = """
+Overlay status line for network feeds (windowing/src/overlay.rs): Connecting / Streaming / Not paired (run `project-x pair <host>`) / Host offline / Reconnecting in Ns. Fed by the session/connection-listener status events surfaced by story 2.1 over a channel. On the connection-terminated callback, reconnect with exponential backoff 1s→30s while the feed stays active (resume/launch per the feed lifecycle); the backoff resets on a successful connection. No crash, no event-loop stall — status updates arrive via channels read in the event loop; no disk I/O per frame.
+
+Acceptance criteria:
+- Unit test covers the backoff schedule (1, 2, 4, 8, 16, 30 cap, reset on success).
+- Each status state renders in the overlay; killing the host mid-stream shows the reconnect countdown and the stream recovers when the host returns.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: keep the winit event-loop hot path non-blocking; one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates.
+"""
+verify = "make native-test passes the backoff-schedule unit test; on the user's real Sunshine host: stopping the host mid-stream shows the reconnect countdown and the stream recovers when the host returns"
+covers = ["R7"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Assumption: reconnect reuses the feed lifecycle (resume if the app is still running, else launch) rather than a separate path.", "Assumption: backoff cap is 30s and resets only on a fully connected session."]
+
+[[entry]]
+id = 2
+type = "story"
+title = "Overlay App Menu"
+description = """
+egui overlay menu opened by a hotkey (default F9, configurable in InputConfig) while a network feed is active. Lists apps from /applist fetched off-thread via gamestream_client and cached; filtered and ordered by the config `apps` list when given (empty = all); marks the currently streamed app. Selecting an app does /cancel + /launch + reconnect (session restart via the feed lifecycle). The menu renders without blocking the event loop — no HTTP on the event-loop thread. The menu only appears for gamestream feeds.
+
+Acceptance criteria:
+- Unit tests: apps filter/order logic (given list → filtered+ordered; empty → all, in fetched order).
+- Real-host check: F9 opens/closes the menu, the list matches the host's apps, selecting another app cancels the current one and streams the new app.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: keep the winit event-loop hot path non-blocking (no HTTP/disk on the event-loop thread); one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates; deps in member Cargo.toml.
+"""
+verify = "make native-test passes the apps filter/order unit test; on the user's real Sunshine host: F9 opens the app list, selecting another app cancels the current one and streams the new app"
+covers = ["R6"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Assumption: the hotkey default is F9 and lives in InputConfig; config changes need an app restart (documented).", "Assumption: /applist is fetched once when the menu opens (or on feed start) and cached until the next fetch."]
+
+[[entry]]
+id = 3
+type = "story"
+title = "Packaging, Docs and Real-Host Test Checklist"
+description = """
+Make the feature shippable. AppImage (`make appimage`) bundles the native libraries moonlight-common-c needs at runtime — verify with ldd which of libopus, expat, OpenSSL (and any others) the binary needs and bundle them (or document why they are system-provided). Confirm the podman image carries the build deps added in story 1.1 (cmake, clang, expat, openssl, opus, git). Confirm the repo declares GPL-3.0 (root LICENSE + Cargo.toml license fields from story 1.1). Docs: README section covering the gamestream config block and `project-x pair`. A manual real-host test checklist file (docs/ or _bmad-output/) covering pairing, video switch, KVM forwarding, audio, app switching, and reconnect — the user runs it against their Sunshine hosts.
+
+Acceptance criteria:
+- Fresh AppImage runs on a clean machine and completes the manual real-host checklist (user-run).
+- README documents config + pairing; checklist file committed.
+
+Real-host verification REQUIRES the user's Sunshine hosts — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: never replace the AppImage or edit ~/.config/project-x/ on my-desktop without asking; one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates.
+"""
+verify = "make appimage succeeds; the AppImage runs on a clean machine and the user completes the manual real-host checklist against their Sunshine hosts"
+covers = ["R8"]
+after = [1, 2]
+hitl = true
+risk = "low"
+notes = ["Assumption: bundling wins over documenting system libs for the AppImage, since the target machine may lack libopus/expat.", "Assumption: the checklist is a committed markdown file the user executes, not an automated test."]
+[[entry]]
+id = 4
+type = "story"
+title = "Grab System Shortcuts While KVM Is Active"
+description = """
+Found in the first live test (2026-12-17, my-desktop → my-server): with KVM forwarding on, pressing Meta (Super) acted on BOTH the remote host and the local desktop (KDE Plasma on my-desktop opened its own launcher). While KVM forwarding is active and the Project X window is focused, system shortcuts must go only to the target, not to the local compositor.
+
+Investigate and implement the right mechanism for the user's sessions (my-desktop runs KDE Plasma; check Wayland vs XWayland for the Project X window). Candidates: the Wayland `zwp_keyboard_shortcuts_inhibit_manager_v1` protocol (KWin supports it; winit does not expose it, so it may need a small wayland-client side binding on the window's surface), or an X11 keyboard grab when running under XWayland. Activate the inhibit/grab when KVM turns on, release it when KVM turns off, when focus is lost, and on exit, so the local desktop never stays locked. Applies to CH9329 and GameStream targets alike; check whether the capture-card KVM path had the same leak.
+
+Acceptance criteria:
+- With KVM on, Meta, Alt+Tab and similar compositor shortcuts reach the target only; with KVM off they work locally again.
+- Turning KVM off, losing focus, or quitting always releases the grab.
+- No change to the winit hot path beyond toggling the grab on KVM state changes.
+"""
+verify = "On my-desktop (KDE Plasma): with KVM on, Meta opens the launcher on the target only; with KVM off it opens the local launcher; quitting with KVM on leaves local shortcuts working"
+covers = ["R4"]
+after = []
+hitl = true
+risk = "medium"
+notes = ["Reported by the user after the first live GameStream test.", "Right-Ctrl-only toggle was done directly in commit 3800a42 (user request, same test)."]
+
+[[entry]]
+id = 5
+type = "story"
+title = "Overlay Top Bar with Feeds and Apps Lists"
+description = """
+User-chosen redesign after the my-desktop live tests (2026-12-17, mockup "option C"): replace the small top-right OSD info panel with a full-width top status bar, add a feeds list next to the apps list, and make the overlay bigger (about 1.6x the current sizes).
+
+Top bar (windowing/src/overlay.rs):
+- Full width at the top, about 64 px tall at 1080p (scale with the window like other overlay elements; text about 24 pt, secondary text about 20 pt), panel fill like OVERLAY_PANEL_FILL.
+- Left to right: status dot + active feed name with a "▾ F2" hint (opens the feeds list); for GameStream feeds the current app title; resolution · fps · format/codec; KVM status (coloured as today); right-aligned "Apps ▾ F3" (GameStream feeds only).
+- Shows and hides exactly like the current OSD panel: same triggers (edge zone, feed switch, status change; edge trigger stays suppressed while KVM is active), same 3 s timeout and fade. While a list is open the bar stays up until a pick or Esc.
+- Other elements move or grow so nothing overlaps the bar: the KVM ACTIVE/PASSIVE toggle pill sits below the bar; bottom-left status pills (network status, KVM problem) grow to about 20 pt; the feed-switch flash and error panel scale up to match.
+
+Feeds list (new, default hotkey F2, InputConfig `feed_menu_key`):
+- Drop-down under the left end of the bar listing ALL configured feeds in config order, grouped under "Capture cards" (V4L2) and "Network (Sunshine)" (gamestream feeds), each row showing its feed number (the number key that selects it), a status dot and the name; the active feed is highlighted.
+- Dots: capture cards show plugged in (green) / not present (grey) using the presence the device monitor already tracks; network hosts show reachable (green) / unreachable (grey) from a cheap off-thread probe (e.g. TCP connect to the host's HTTP port with a short timeout) run when the list opens — never on the event-loop thread. The active feed's row may use its live status instead.
+- Selecting a row (click, or ↑↓ + Enter) switches feed exactly like the number keys (WindowCommand::SwitchFeed path); Esc closes.
+
+Apps list (story 5.2) moves from F9 to F3 (InputConfig `app_menu_key` default becomes "F3") and gets the same styling: drop-down under the right end of the bar instead of a centred egui::Window, ↑↓ + Enter + click + Esc.
+
+Shared rules:
+- Only one list open at a time; opening one closes the other.
+- While KVM forwarding is active, F2/F3 go to the target like every other key; they only open a list with KVM off (they may still close an open list) — same rule as F9 today (commit 18ff0d8).
+- Pointer clicks reach egui through pending_egui_events (commit 18ff0d8); keep that path.
+- Event-loop hot path stays non-blocking: no HTTP/TCP/disk on the winit thread; feed names/kinds are passed in at startup, presence/reachability arrives over channels.
+
+Acceptance criteria:
+- Unit tests: feed list grouping/order and active-row marking; hotkey routing (F2/F3 open lists with KVM off, forwarded with KVM on, one list at a time); InputConfig defaults F2/F3 and parsing of custom keys.
+- Overlay render test (windowing/tests/overlay_gpu_render.rs pattern) dumps PNGs of the bar, the feeds list and the apps list for visual review (Xvfb cannot present wgpu — see the render-test PNG approach).
+- Real-host check on my-desktop: bar shows/hides like the old panel, F2 lists the four capture cards and my-server and switches feeds, F3 switches apps, both work with the mouse.
+
+AGENTS.md constraints: one file per module (a new windowing/src/feed_menu.rs is fine); no `.unwrap()` in production code; `log` not `println!` in library crates; deps in member Cargo.toml; config changes need an app restart and missing fields fall back to defaults.
+"""
+verify = "make native-test passes (feed list, hotkey routing and config default tests); overlay render test PNGs reviewed; on my-desktop: top bar shows/hides like the old panel, F2 switches between capture cards and my-server, F3 switches apps, mouse clicks work in both lists"
+covers = ["R6"]
+after = [2]
+hitl = true
+risk = "medium"
+notes = ["Mockups shown to the user 2026-12-17: option C chosen, with an F2 feeds list; user asked for F2 (feeds) and F3 (apps) instead of F9.", "Assumption: F2 = feeds list, F3 = apps list (bar order left to right).", "Assumption: host reachability is a TCP connect probe to the HTTP port when the list opens, not a full serverinfo call."]

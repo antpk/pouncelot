@@ -1,0 +1,44 @@
+# Stories for epic-network-input. Ids are 1-based (story 3.1 = entry id 1).
+
+[[entry]]
+id = 1
+type = "story"
+title = "InputSink Trait in windowing"
+description = """
+Add `windowing/src/input_sink.rs` (one file per module) defining the `InputSink` trait: key down/up (winit KeyCode + modifier state), absolute mouse move (x, y within the video rect + reference w/h), relative mouse move, button down/up, and scroll. `Ch9329Sink` wraps the existing kvm_sender/forwarder with NO behaviour change. `KvmManager` (windowing/src/kvm_manager.rs) holds a `Box<dyn InputSink>` per target; the triple-Ctrl gesture (windowing/src/kvm_gesture.rs) is unchanged. This is a pure refactor: no new behaviour, no serial protocol changes.
+
+Acceptance criteria:
+- Existing KVM behaviour is identical after the refactor (regression check on real CH9329 hardware or existing tests).
+- No serial I/O on the event-loop thread; serial failures never crash Project X or stall video.
+- CH9329 configuration is never written (no SET_PARA_CFG, no config sync) — config writes have bricked the device.
+
+AGENTS.md constraints: one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates; never write CH9329 config; serial failures must not crash or stall.
+"""
+verify = "make native-test passes the windowing tests; KVM forwarding on real CH9329 hardware behaves exactly as before (manual no-regression check on the user's setup)"
+covers = ["R4"]
+after = []
+hitl = false
+risk = "low"
+notes = ["Assumption: the trait covers both absolute and relative mouse so GameStreamSink can use absolute positioning later.", "Assumption: Ch9329Sink is a thin wrapper — the existing forwarder code is not rewritten."]
+
+[[entry]]
+id = 2
+type = "story"
+title = "GameStreamSink (Network Input Forwarding)"
+description = """
+`gamestream_client/src/input.rs` + `keymap.rs`. `GameStreamSink` implements `InputSink`. `keymap.rs` holds the winit KeyCode → Windows VK table (unit-tested: letters, digits, F1–F24, arrows, navigation, numpad, modifiers L/R Ctrl/Shift/Alt/Super/Win, punctuation, international keys). Key down/up → `LiSendKeyboardEvent(vk | 0x8000, KEY_ACTION_DOWN/UP, modifiers-bitmask)` with tracked modifier state. Absolute mouse: map window coords through the letterboxed video rect to 0..ref w/h → `LiSendMousePositionEvent`; buttons → `LiSendMouseButtonEvent`; scroll → `LiSendHighResScrollEvent` (delta per wheel notch). `LiSend*` only enqueues into moonlight-common-c, so it is safe on the event-loop thread — but do no other blocking work there. Wire through `KvmManager`'s `Box<dyn InputSink>` when the target is a gamestream device (kvm.serial_port ignored for those). Forwarding happens only when the triple-Ctrl toggle is on for that target; the gesture code is unchanged.
+
+Acceptance criteria:
+- Unit tests: keymap table coverage (round-trip/spot checks), absolute mapping math with letterbox offsets.
+- Real-host check: keys, absolute mouse (correct position inside the letterboxed video), buttons and scroll reach the host when toggled on.
+
+Real-host verification REQUIRES the user's Sunshine host — do not mock the protocol in place of a real test.
+
+AGENTS.md constraints: one file per module; no `.unwrap()` in production code; `log` not `println!` in library crates; keep the winit event-loop hot path non-blocking.
+"""
+verify = "make native-test passes the keymap and absolute-mapping unit tests; on the user's real Sunshine host: with KVM toggled on (triple-Ctrl), keyboard, absolute mouse (correct position inside the letterboxed video), buttons and scroll reach the host"
+covers = ["R4"]
+after = [1]
+hitl = true
+risk = "medium"
+notes = ["Assumption: the letterboxed video rect is known from the provider's output dimensions and the window size.", "Assumption: GameStreamSink lives in gamestream_client and reaches LiSend* via moonlight_sys FFI.", "From story 3.1: WindowManager and KvmManager send all production mouse input (moves, buttons, scroll) through InputSink::send_mouse_report with a CH9329 button mask, clamped i8 deltas and an i8 wheel. GameStreamSink needs call sites routed to the semantic methods (or mask-diff translation) to get absolute position, button events and high-res scroll; key_down may report a refused press as Ok(false)."]

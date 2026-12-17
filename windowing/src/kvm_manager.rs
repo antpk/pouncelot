@@ -9,10 +9,12 @@
 //! just video display (see-only mode).
 
 use crossbeam::channel::{Receiver, Sender};
-use input_forwarder::{CH9329Message, Command, Worker, WorkerError};
+use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
 use project_x_config::ConfigDevice;
 
+use crate::gamestream_sink::GameStreamSink;
+use crate::input_sink::{Ch9329Sink, InputSink};
 use crate::kvm_gesture::KvmState;
 
 /// Creates the command/error channels for one target's CH9329 connection and
@@ -60,8 +62,8 @@ pub struct TargetKvmState {
     pub serial_path: String,
     /// Baud rate (default: 115200).
     pub baud_rate: u32,
-    /// Sender to the CH9329 worker for this target.
-    pub sender: Sender<CH9329Message>,
+    /// Input sink for this target (a [`Ch9329Sink`] over its worker's channel).
+    pub sender: Box<dyn InputSink>,
     /// Error receiver from this target's worker (crossbeam for async drain).
     pub error_rx: Receiver<WorkerError>,
     /// Whether KVM input forwarding is enabled for this target.
@@ -111,12 +113,29 @@ impl TargetKvmState {
             );
         }
 
+        Self::new(
+            serial_path,
+            kvm.baud_rate,
+            Box::new(Ch9329Sink::new(sender)),
+            error_rx,
+            available,
+        )
+    }
+
+    /// Create a target state that forwards input to `sender`.
+    fn new(
+        serial_path: String,
+        baud_rate: u32,
+        sender: Box<dyn InputSink>,
+        error_rx: Receiver<WorkerError>,
+        enabled: bool,
+    ) -> Self {
         Self {
             serial_path,
-            baud_rate: kvm.baud_rate,
+            baud_rate,
             sender,
             error_rx,
-            enabled: available,
+            enabled,
             mouse_buttons: 0,
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
@@ -133,23 +152,20 @@ impl TargetKvmState {
             "TargetKvmState: {} — KVM disabled (see-only mode)",
             name
         );
-        Self {
-            serial_path: String::new(),
-            baud_rate: 9_600,
-            sender,
+        Self::new(
+            String::new(),
+            9_600,
+            Box::new(Ch9329Sink::new(sender)),
             error_rx,
-            enabled: false,
-            mouse_buttons: 0,
-            last_mouse_pos: None,
-            kvm_state: KvmState::Passive,
-        }
+            false,
+        )
     }
 
-    /// Try to get the sender for this target's CH9329 worker.
+    /// Try to get the input sink for this target.
     /// Returns None if KVM is disabled for this target.
-    pub fn active_sender(&self) -> Option<&Sender<CH9329Message>> {
+    pub fn active_sender(&self) -> Option<&dyn InputSink> {
         if self.enabled {
-            Some(&self.sender)
+            Some(self.sender.as_ref())
         } else {
             None
         }
@@ -188,15 +204,7 @@ impl TargetKvmState {
             let dx = (px - old_x).max(-127_i32).min(127) as i8;
             let dy = (py - old_y).max(-127_i32).min(127) as i8;
             if dx != 0 || dy != 0 {
-                let _ = self.sender.try_send(CH9329Message {
-                    id: 0,
-                    command: Command::SendMouse {
-                        buttons: self.mouse_buttons,
-                        dx,
-                        dy,
-                        wheel: 0,
-                    },
-                });
+                let _ = self.sender.send_mouse_report(self.mouse_buttons, dx, dy, 0);
             }
         }
         self.last_mouse_pos = Some((px, py));
@@ -216,15 +224,7 @@ impl TargetKvmState {
             (winit::event::MouseButton::Middle, false) => self.mouse_buttons &= !0x04,
             _ => {}
         }
-        let _ = self.sender.try_send(CH9329Message {
-            id: 0,
-            command: Command::SendMouse {
-                buttons: self.mouse_buttons,
-                dx: 0,
-                dy: 0,
-                wheel: 0,
-            },
-        });
+        let _ = self.sender.send_mouse_report(self.mouse_buttons, 0, 0, 0);
     }
 
     /// Handle mouse scroll wheel.
@@ -241,15 +241,7 @@ impl TargetKvmState {
             }
         };
         if wheel_val != 0 {
-            let _ = self.sender.try_send(CH9329Message {
-                id: 0,
-                command: Command::SendMouse {
-                    buttons: self.mouse_buttons,
-                    dx: 0,
-                    dy: 0,
-                    wheel: wheel_val,
-                },
-            });
+            let _ = self.sender.send_mouse_report(self.mouse_buttons, 0, 0, wheel_val);
         }
         Some(wheel_val)
     }
@@ -295,7 +287,41 @@ impl KvmManager {
         let mut targets = Vec::with_capacity(devices.len());
 
         for (idx, device) in devices.iter().enumerate() {
-            let target = if let Some(ref kvm) = device.kvm {
+            let target = if device.gamestream.is_some() {
+                // Network feeds forward input over GameStream, never CH9329:
+                // `kvm.serial_port` is ignored for them (see sample_config.yaml).
+                if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
+                    warn!(
+                        "Target '{}' is a gamestream feed — ignoring kvm.serial_port",
+                        device.name
+                    );
+                }
+                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                    // GameStream input needs no serial worker: the moonlight
+                    // library owns its own network queue, so LiSend* calls are
+                    // process-global and safe from the event-loop thread.
+                    // Until a live session exists every LiSend* returns -2;
+                    // the sink logs at debug level and never panics.
+                    // Resolved (story 3): the session needs no error channel
+                    // here — session lifecycle events flow through the
+                    // capture thread's SessionEvent status channel instead,
+                    // and input is fire-and-forget on a best-effort basis.
+                    let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                    info!(
+                        "Target '{}' KVM: GameStream network input (no serial worker)",
+                        device.name
+                    );
+                    TargetKvmState::new(
+                        String::new(),
+                        0,
+                        Box::new(GameStreamSink::new()),
+                        error_rx,
+                        true,
+                    )
+                } else {
+                    TargetKvmState::disabled(&device.name)
+                }
+            } else if let Some(ref kvm) = device.kvm {
                 if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
                     let target = TargetKvmState::new_from_config_with(device, idx, factory);
                     info!(
@@ -384,14 +410,14 @@ impl KvmManager {
         Ok(())
     }
 
-    /// Get the sender for the currently active target.
+    /// Get the input sink for the currently active target.
     /// Returns None if no target is active or if the active target is see-only.
-    pub fn active_sender(&self) -> Option<&Sender<CH9329Message>> {
+    pub fn active_sender(&self) -> Option<&dyn InputSink> {
         match (self.active_feed, self.active_feed.and_then(|idx| self.targets.get(idx))) {
             (Some(feed), Some(target)) => {
                 if target.enabled {
                     debug!("KvmManager::active_sender: feed {} → {:?} (enabled)", feed, target.serial_path);
-                    Some(&target.sender)
+                    Some(target.sender.as_ref())
                 } else {
                     debug!("KvmManager::active_sender: feed {} → see-only (disabled)", feed);
                     None
@@ -405,6 +431,43 @@ impl KvmManager {
                 debug!("KvmManager::active_sender: no active_feed set");
                 None
             }
+        }
+    }
+
+    /// Mutable variant of [`KvmManager::active_sender`], for sending input.
+    pub fn active_sender_mut(&mut self) -> Option<&mut (dyn InputSink + 'static)> {
+        let Some(feed) = self.active_feed else {
+            debug!("KvmManager::active_sender: no active_feed set");
+            return None;
+        };
+        let target_count = self.targets.len();
+        let Some(target) = self.targets.get_mut(feed) else {
+            warn!("KvmManager::active_sender: feed {} out of range ({} targets)", feed, target_count);
+            return None;
+        };
+        if target.enabled {
+            debug!("KvmManager::active_sender: feed {} → {:?} (enabled)", feed, target.serial_path);
+            Some(target.sender.as_mut())
+        } else {
+            debug!("KvmManager::active_sender: feed {} → see-only (disabled)", feed);
+            None
+        }
+    }
+
+    /// Build a manager with one enabled target per sink, feed 0 active.
+    #[cfg(test)]
+    pub(crate) fn with_sinks(sinks: Vec<Box<dyn InputSink>>) -> Self {
+        let targets = sinks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sink)| {
+                let (_error_tx, error_rx) = crossbeam::channel::unbounded();
+                TargetKvmState::new(format!("test-sink-{}", idx), 9_600, sink, error_rx, true)
+            })
+            .collect();
+        Self {
+            targets,
+            active_feed: Some(0),
         }
     }
 
@@ -567,6 +630,7 @@ mod tests {
             audio_input_device: None,
             controls: None,
             kvm: None,
+            gamestream: None,
         };
         if kvm_enabled {
             device.kvm = Some(KvmConfig {
@@ -646,5 +710,99 @@ mod tests {
                 queued.ok()
             );
         }
+    }
+
+    /// A gamestream feed never gets a CH9329 worker, even if its kvm block
+    /// carries a serial_port copied from a capture-card entry.
+    #[test]
+    fn test_gamestream_device_never_spawns_serial_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let spawned = AtomicUsize::new(0);
+        let factory = |_serial_path: &str, _baud_rate: u32, _idx: usize| {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            let (tx, _rx) = crossbeam::channel::bounded::<CH9329Message>(32);
+            let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
+            (tx, err_rx, true)
+        };
+
+        let mut device = make_test_device("office-pc", true);
+        device.by_id = String::new();
+        device.gamestream = Some(project_x_config::GameStreamConfig {
+            host: "192.0.2.10".to_string(),
+            ..Default::default()
+        });
+        device.kvm.as_mut().unwrap().serial_port =
+            Some("/dev/ttyUSB-no-such-device".to_string());
+
+        let manager = KvmManager::new_with_factory(&[device], &factory);
+
+        assert_eq!(manager.target_count(), 1);
+        assert_eq!(spawned.load(Ordering::SeqCst), 0);
+    }
+
+    use crate::input_sink::fake::{Call, RecordingSink};
+    use winit::event::{MouseButton, MouseScrollDelta};
+
+    fn report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Call {
+        Call::MouseReport { buttons, dx, dy, wheel }
+    }
+
+    fn manager_with_fake() -> (KvmManager, RecordingSink) {
+        let fake = RecordingSink::default();
+        let manager = KvmManager::with_sinks(vec![Box::new(fake.clone())]);
+        (manager, fake)
+    }
+
+    #[test]
+    fn test_mouse_move_routes_through_sink() {
+        let (mut manager, fake) = manager_with_fake();
+        manager.handle_active_mouse_move(100, 100);
+        assert_eq!(fake.take(), vec![], "the first position only seeds the delta");
+        manager.handle_active_mouse_move(110, 95);
+        manager.handle_active_mouse_move(500, -500);
+        assert_eq!(fake.take(), vec![report(0, 10, -5, 0), report(0, 127, -127, 0)]);
+    }
+
+    #[test]
+    fn test_click_routes_through_sink() {
+        let (mut manager, fake) = manager_with_fake();
+        manager.handle_active_mouse_button(true, &MouseButton::Left);
+        manager.handle_active_mouse_button(true, &MouseButton::Right);
+        manager.handle_active_mouse_button(false, &MouseButton::Left);
+        manager.handle_active_mouse_button(false, &MouseButton::Right);
+        assert_eq!(
+            fake.take(),
+            vec![report(1, 0, 0, 0), report(3, 0, 0, 0), report(2, 0, 0, 0), report(0, 0, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn test_scroll_routes_through_sink() {
+        let (mut manager, fake) = manager_with_fake();
+        manager.set_mouse_buttons(0, 0x04);
+        assert_eq!(
+            manager.handle_active_mouse_wheel(&MouseScrollDelta::LineDelta(0.0, -2.0)),
+            Some(-8)
+        );
+        assert_eq!(
+            manager.handle_active_mouse_wheel(&MouseScrollDelta::LineDelta(0.0, 0.0)),
+            Some(0)
+        );
+        assert_eq!(fake.take(), vec![report(0x04, 0, 0, -8)]);
+    }
+
+    #[test]
+    fn test_active_sender_follows_the_active_target() {
+        let (first, second) = (RecordingSink::default(), RecordingSink::default());
+        let mut manager =
+            KvmManager::with_sinks(vec![Box::new(first.clone()), Box::new(second.clone())]);
+        manager.switch_target(1).unwrap();
+        let _ = manager.active_sender_mut().unwrap().release_all();
+        assert_eq!(first.take(), vec![]);
+        assert_eq!(second.take(), vec![Call::ReleaseAll]);
+        assert!(manager.active_sender().unwrap().same_channel(&second));
+        manager.targets[1].enabled = false;
+        assert!(manager.active_sender_mut().is_none());
     }
 }

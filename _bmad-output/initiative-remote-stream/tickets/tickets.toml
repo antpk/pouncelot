@@ -1,0 +1,45 @@
+# Ticket tree for the Remote Stream initiative (Phase 3).
+# Stories live in each epic's tickets/tickets.toml. Epics build in dependency order.
+
+[[epic]]
+id = 1
+slug = "epic-gamestream-foundation"
+title = "GameStream Foundation"
+description = "moonlight_sys FFI crate (submodule, build, GPL-3.0 declaration), gamestream config schema, gamestream_client identity + mTLS HTTP client, and the `project-x pair` CLI."
+covers = ["R1", "R2", "R8"]
+
+[[epic]]
+id = 2
+slug = "epic-network-video-feed"
+title = "Network Video Feed"
+description = "Session thread wrapping LiStartConnection/LiStopConnection with panic-safe callbacks, GameStreamProvider decoding through ffmpeg-next into PoolBuffers, and feed-switch lifecycle wiring in cli_interface."
+covers = ["R3"]
+after = [{ epic = 1, needs = "moonlight_sys FFI, pairing (`project-x pair`), and the gamestream config block" }]
+
+[[epic]]
+id = 3
+slug = "epic-network-input"
+title = "Network Input"
+description = "InputSink trait in windowing with Ch9329Sink (no behaviour change), and GameStreamSink forwarding keyboard/mouse to the host (VK keymap, absolute mouse, buttons, high-res scroll)."
+covers = ["R4"]
+after = [{ epic = 2, needs = "a live GameStream session to forward input through" }]
+
+[[epic]]
+id = 4
+slug = "epic-network-audio"
+title = "Network Audio"
+description = "Opus stereo decode in the audio callbacks into a RingBuffer registered with AudioPipeline under the feed name, behind the `audio` feature gate."
+covers = ["R5"]
+after = [{ epic = 2, needs = "the LiStartConnection session that registers audio callbacks" }]
+
+[[epic]]
+id = 5
+slug = "epic-app-menu-and-resilience"
+title = "App Menu & Resilience"
+description = "Overlay status line for network feeds, reconnect with 1s→30s backoff, overlay app menu over /applist, and packaging (AppImage libs) + docs + manual real-host test checklist."
+covers = ["R6", "R7", "R8"]
+after = [
+  { epic = 2, needs = "session + feed lifecycle for status events and reconnect" },
+  { epic = 3, needs = "input forwarding on network feeds" },
+  { epic = 4, needs = "stream audio in the pipeline" },
+]

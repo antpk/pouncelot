@@ -223,6 +223,8 @@ pub struct V4l2Controls {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDevice {
     pub name: String,
+    /// V4L2 stable device path from /dev/v4l/by-id/ (empty for gamestream devices).
+    #[serde(default)]
     pub by_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_node: Option<String>,
@@ -251,6 +253,10 @@ pub struct ConfigDevice {
     /// KVM configuration for this target device (optional — missing block means see-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kvm: Option<KvmConfig>,
+    /// GameStream network feed config (optional). Exactly one of `by_id` or
+    /// `gamestream` must be present — enforced in `device_manager::load_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamestream: Option<GameStreamConfig>,
 }
 
 impl ConfigDevice {
@@ -273,6 +279,7 @@ impl ConfigDevice {
             audio_input_device: None,
             controls: None,
             kvm: None,
+            gamestream: None,
         }
     }
 
@@ -736,7 +743,33 @@ pub struct InputConfig {
     pub edge_detection: EdgeDetectionConfig,
     #[serde(default)]
     pub pulse_confirmation: PulseConfig,
+    /// Key name that toggles the overlay feeds list (story 5.5). Parsed with
+    /// the same syntax as `cycling.next_key` (e.g. "F2", "Shift+Tab").
+    /// Defaults to "F2"; config changes need an app restart.
+    #[serde(default = "default_feed_menu_key")]
+    pub feed_menu_key: String,
+    /// Key name that toggles the overlay apps list (stories 5.2, 5.5). Parsed
+    /// with the same syntax as `cycling.next_key` (e.g. "F3", "Shift+Tab").
+    /// Defaults to "F3"; config changes need an app restart.
+    #[serde(default = "default_app_menu_key")]
+    pub app_menu_key: String,
+    /// Show a small fading dot at the pointer position while the system cursor
+    /// is hidden, so the pointer stays visible over the video picture.
+    /// Defaults to true; config changes need an app restart.
+    #[serde(default = "default_cursor_dot")]
+    pub cursor_dot: bool,
+    /// Show the pointer dot while KVM input forwarding is active (the real
+    /// cursor then drives the target desktop). Defaults to true; config
+    /// changes need an app restart.
+    #[serde(default = "default_cursor_dot")]
+    pub cursor_dot_in_kvm: bool,
 }
+
+fn default_feed_menu_key() -> String { "F2".to_string() }
+
+fn default_app_menu_key() -> String { "F3".to_string() }
+
+fn default_cursor_dot() -> bool { true }
 
 impl Default for InputConfig {
     fn default() -> Self {
@@ -745,6 +778,10 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+            feed_menu_key: default_feed_menu_key(),
+            app_menu_key: default_app_menu_key(),
+            cursor_dot: default_cursor_dot(),
+            cursor_dot_in_kvm: default_cursor_dot(),
         }
     }
 }
@@ -834,6 +871,124 @@ impl KvmConfig {
 }
 
 // ============================================================
+// GameStreamConfig — GameStream network feed devices
+// ============================================================
+
+/// Video codec preference for a GameStream network feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameStreamCodec {
+    /// Let the host negotiate the best available codec.
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+    Av1,
+}
+
+/// GameStream network feed configuration for a device.
+///
+/// A device with a `gamestream` block is a network feed rather than a local
+/// V4L2 capture card. `device_manager::load_config` enforces that exactly one
+/// of a non-empty `by_id` or a `gamestream` block is present. All fields are
+/// optional — omitted fields fall back to the documented defaults below.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameStreamConfig {
+    /// Hostname or IP address of the GameStream host (required).
+    #[serde(default)]
+    pub host: String,
+    /// HTTP base port on the host.
+    #[serde(default = "default_gamestream_port")]
+    pub port: u16,
+    /// Default application to launch on the host.
+    #[serde(default = "default_gamestream_app")]
+    pub app: String,
+    /// Optional menu filter/order of apps; empty means all apps from /applist.
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// Target resolution for the network feed.
+    #[serde(default = "default_gamestream_resolution")]
+    pub resolution: TargetResolution,
+    /// Target frame rate (validated to 1–240).
+    #[serde(default = "default_gamestream_fps")]
+    pub fps: u32,
+    /// Target bitrate in kbps (validated to be > 0).
+    #[serde(default = "default_gamestream_bitrate_kbps")]
+    pub bitrate_kbps: u32,
+    /// Codec preference.
+    #[serde(default)]
+    pub codec: GameStreamCodec,
+}
+
+fn default_gamestream_port() -> u16 {
+    47989
+}
+
+fn default_gamestream_app() -> String {
+    "Desktop".to_string()
+}
+
+fn default_gamestream_resolution() -> TargetResolution {
+    TargetResolution {
+        width: 1920,
+        height: 1080,
+    }
+}
+
+fn default_gamestream_fps() -> u32 {
+    60
+}
+
+fn default_gamestream_bitrate_kbps() -> u32 {
+    20000
+}
+
+impl Default for GameStreamConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: default_gamestream_port(),
+            app: default_gamestream_app(),
+            apps: Vec::new(),
+            resolution: default_gamestream_resolution(),
+            fps: default_gamestream_fps(),
+            bitrate_kbps: default_gamestream_bitrate_kbps(),
+            codec: GameStreamCodec::default(),
+        }
+    }
+}
+
+impl GameStreamConfig {
+    /// Validate the GameStream configuration values are within acceptable
+    /// bounds. Returns all validation failures at once.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        if self.host.trim().is_empty() {
+            errors.push("host must not be empty".to_string());
+        }
+        if !(1..=240).contains(&self.fps) {
+            errors.push(format!("fps must be in [1, 240], got {}", self.fps));
+        }
+        if self.bitrate_kbps == 0 {
+            errors.push(format!("bitrate_kbps must be greater than 0, got {}", self.bitrate_kbps));
+        }
+        // The HTTPS port is derived as `port - 5`, so the base port must leave
+        // room for it.
+        if self.port <= 5 {
+            errors.push(format!("port must be greater than 5, got {}", self.port));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+// ============================================================
 // AppConfig
 // ============================================================
 
@@ -893,6 +1048,41 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Story 5.5: list hotkeys default to F2/F3 and missing fields fall back.
+    #[test]
+    fn input_config_list_hotkey_defaults() {
+        let input = InputConfig::default();
+        assert_eq!(input.feed_menu_key, "F2");
+        assert_eq!(input.app_menu_key, "F3");
+
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(omitted.feed_menu_key, "F2");
+        assert_eq!(omitted.app_menu_key, "F3");
+
+        let custom: InputConfig =
+            serde_yaml_ng::from_str("feed_menu_key: Shift+F6\napp_menu_key: F7\n").unwrap();
+        assert_eq!(custom.feed_menu_key, "Shift+F6");
+        assert_eq!(custom.app_menu_key, "F7");
+    }
+
+    // The cursor dot is on by default and can be turned off from YAML.
+    #[test]
+    fn input_config_cursor_dot_defaults_to_true() {
+        assert!(InputConfig::default().cursor_dot);
+
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(omitted.cursor_dot);
+
+        let custom: InputConfig = serde_yaml_ng::from_str("cursor_dot: false\n").unwrap();
+        assert!(!custom.cursor_dot);
+
+        assert!(InputConfig::default().cursor_dot_in_kvm);
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(omitted.cursor_dot_in_kvm);
+        let custom: InputConfig = serde_yaml_ng::from_str("cursor_dot_in_kvm: false\n").unwrap();
+        assert!(!custom.cursor_dot_in_kvm);
+    }
 
     #[test]
     fn audio_config_default_uses_documented_values() {
@@ -1046,5 +1236,157 @@ mod tests {
         let config = AppConfig::default();
         let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
         assert!(config.audio_enabled_for(&device));
+    }
+
+    // ---- GameStreamConfig tests (R2 schema surface) ----
+
+    #[test]
+    fn gamestream_config_defaults_are_documented_values() {
+        let gs = GameStreamConfig::default();
+        assert_eq!(gs.host, "");
+        assert_eq!(gs.port, 47989);
+        assert_eq!(gs.app, "Desktop");
+        assert!(gs.apps.is_empty());
+        assert_eq!(gs.resolution.width, 1920);
+        assert_eq!(gs.resolution.height, 1080);
+        assert_eq!(gs.fps, 60);
+        assert_eq!(gs.bitrate_kbps, 20000);
+        assert_eq!(gs.codec, GameStreamCodec::Auto);
+        // Empty host is rejected by validate().
+        assert!(gs.validate().is_err());
+    }
+
+    #[test]
+    fn gamestream_config_host_only_gets_all_defaults() {
+        let yaml = r#"
+host: "192.168.1.50"
+"#;
+        let gs: GameStreamConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(gs.host, "192.168.1.50");
+        assert_eq!(gs.port, 47989);
+        assert_eq!(gs.app, "Desktop");
+        assert!(gs.apps.is_empty());
+        assert_eq!(gs.resolution.width, 1920);
+        assert_eq!(gs.resolution.height, 1080);
+        assert_eq!(gs.fps, 60);
+        assert_eq!(gs.bitrate_kbps, 20000);
+        assert_eq!(gs.codec, GameStreamCodec::Auto);
+        assert!(gs.validate().is_ok());
+    }
+
+    #[test]
+    fn gamestream_config_full_block_parses() {
+        let yaml = r#"
+host: "192.168.1.50"
+port: 47990
+app: "Steam Big Picture"
+apps: ["Desktop", "Steam Big Picture"]
+resolution: "2560x1440"
+fps: 120
+bitrate_kbps: 50000
+codec: av1
+"#;
+        let gs: GameStreamConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(gs.host, "192.168.1.50");
+        assert_eq!(gs.port, 47990);
+        assert_eq!(gs.app, "Steam Big Picture");
+        assert_eq!(gs.apps, vec!["Desktop", "Steam Big Picture"]);
+        assert_eq!(gs.resolution.width, 2560);
+        assert_eq!(gs.resolution.height, 1440);
+        assert_eq!(gs.fps, 120);
+        assert_eq!(gs.bitrate_kbps, 50000);
+        assert_eq!(gs.codec, GameStreamCodec::Av1);
+        assert!(gs.validate().is_ok());
+    }
+
+    #[test]
+    fn gamestream_config_rejects_unknown_field() {
+        let yaml = r#"
+host: "192.168.1.50"
+bogus: 1
+"#;
+        let result: Result<GameStreamConfig, _> = serde_yaml_ng::from_str(yaml);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn gamestream_config_validate_rejects_bad_values() {
+        // Empty host.
+        let mut gs = GameStreamConfig::default();
+        gs.host = "  ".to_string();
+        let errs = gs.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("host")));
+
+        // fps out of range (too low / too high); bounds are inclusive.
+        let mut gs = GameStreamConfig::default();
+        gs.host = "host".to_string();
+        gs.fps = 0;
+        assert!(gs.validate().unwrap_err().iter().any(|e| e.contains("fps")));
+        gs.fps = 241;
+        assert!(gs.validate().unwrap_err().iter().any(|e| e.contains("fps")));
+        gs.fps = 1;
+        assert!(gs.validate().is_ok());
+        gs.fps = 240;
+        assert!(gs.validate().is_ok());
+
+        // bitrate must be > 0.
+        let mut gs = GameStreamConfig::default();
+        gs.host = "host".to_string();
+        gs.bitrate_kbps = 0;
+        assert!(gs.validate().unwrap_err().iter().any(|e| e.contains("bitrate_kbps")));
+
+        // port must leave room for the derived HTTPS port (port - 5).
+        let mut gs = GameStreamConfig::default();
+        gs.host = "host".to_string();
+        gs.port = 5;
+        assert!(gs.validate().unwrap_err().iter().any(|e| e.contains("port")));
+        gs.port = 6;
+        assert!(gs.validate().is_ok());
+    }
+
+    #[test]
+    fn config_device_with_gamestream_block_parses() {
+        let yaml = r#"
+name: "Office PC"
+kvm:
+  enabled: true
+gamestream:
+  host: "192.168.1.50"
+"#;
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(device.name, "Office PC");
+        assert_eq!(device.by_id, "");
+        let gs = device.gamestream.expect("gamestream block should be present");
+        assert_eq!(gs.host, "192.168.1.50");
+        assert_eq!(gs.port, 47989);
+        // kvm enabled without serial_port must parse fine (transport implied).
+        let kvm = device.kvm.expect("kvm block should be present");
+        assert!(kvm.enabled);
+        assert_eq!(kvm.serial_port, None);
+        assert!(kvm.validate().is_ok());
+    }
+
+    #[test]
+    fn config_device_without_gamestream_is_none() {
+        // Backward compat: old-style device with by_id only parses with gamestream None.
+        let yaml = r#"
+name: "Capture Card"
+by_id: "/dev/v4l/by-id/usb-test-video-index0"
+"#;
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(device.gamestream.is_none());
+        assert_eq!(device.by_id, "/dev/v4l/by-id/usb-test-video-index0");
+    }
+
+    #[test]
+    fn config_device_by_id_defaults_to_empty_when_absent() {
+        let yaml = r#"
+name: "No by_id"
+gamestream:
+  host: "10.0.0.5"
+"#;
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(device.by_id, "");
+        assert!(device.gamestream.is_some());
     }
 }

@@ -1,0 +1,118 @@
+//! Network feed status for the overlay status line (story 5.1).
+//!
+//! The capture thread publishes [`NetworkFeedStatus`] values for the active
+//! gamestream (network) feed through the winit event-loop proxy (see
+//! `WindowCommand::SetNetworkStatus`); the overlay stores the latest value and
+//! renders it as a bottom-left pill. V4L2 and mock feeds publish `None` and
+//! show nothing new on screen.
+//!
+//! The event loop only ever reads the latest value from the overlay field —
+//! no I/O, no channel access, no allocation on the render path (INV-1).
+
+/// Connection state of the active network (gamestream) feed.
+///
+/// Published by the capture thread, rendered by the overlay. The reconnect
+/// countdown arrives as a fresh `Reconnecting` value once per elapsed second,
+/// so the displayed number ticks without the event loop doing any timing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkFeedStatus {
+    /// Session setup in progress (identity, certificate, serverinfo,
+    /// applist, resume/launch, session start).
+    Connecting,
+    /// Stream is up and frames are flowing.
+    Streaming,
+    /// The host has no pinned certificate — pairing is required before the
+    /// feed can connect. The capture thread does not retry this state.
+    NotPaired { host: String },
+    /// The host could not be reached (offline, timeout, or TLS failure).
+    /// The capture thread keeps retrying with exponential backoff.
+    HostUnreachable,
+    /// The host answered but the stream could not start (it refused the
+    /// launch, the app is missing, or the session failed). Details are in
+    /// the log; the short reason is shown.
+    StreamFailed { reason: String },
+    /// A previous session died; the capture thread is waiting out the
+    /// current backoff delay before the next attempt.
+    Reconnecting {
+        /// 1-based attempt number about to be made after the delay.
+        attempt: u32,
+        /// Whole seconds left in the current backoff delay.
+        retry_in_secs: u64,
+    },
+}
+
+impl NetworkFeedStatus {
+    /// The overlay string for this state.
+    pub fn display(&self) -> String {
+        match self {
+            Self::Connecting => "Connecting…".to_string(),
+            Self::Streaming => "Streaming".to_string(),
+            Self::NotPaired { host } => {
+                format!("Not paired — run project-x pair {}", host)
+            }
+            Self::HostUnreachable => "Host unreachable".to_string(),
+            Self::StreamFailed { reason } => format!("Stream failed: {reason}"),
+            Self::Reconnecting {
+                attempt,
+                retry_in_secs,
+            } => format!(
+                "Reconnecting in {}s (attempt {})",
+                retry_in_secs, attempt
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connecting_displays() {
+        assert_eq!(NetworkFeedStatus::Connecting.display(), "Connecting…");
+    }
+
+    #[test]
+    fn streaming_displays() {
+        assert_eq!(NetworkFeedStatus::Streaming.display(), "Streaming");
+    }
+
+    #[test]
+    fn not_paired_displays_hint_with_host() {
+        let status = NetworkFeedStatus::NotPaired {
+            host: "192.168.1.50".to_string(),
+        };
+        assert_eq!(
+            status.display(),
+            "Not paired — run project-x pair 192.168.1.50"
+        );
+    }
+
+    #[test]
+    fn host_unreachable_displays() {
+        assert_eq!(NetworkFeedStatus::HostUnreachable.display(), "Host unreachable");
+    }
+
+    #[test]
+    fn reconnecting_displays_countdown_and_attempt() {
+        let status = NetworkFeedStatus::Reconnecting {
+            attempt: 3,
+            retry_in_secs: 4,
+        };
+        assert_eq!(status.display(), "Reconnecting in 4s (attempt 3)");
+    }
+
+    #[test]
+    fn status_equality_for_dedup() {
+        // The overlay skips the generation bump when the new status equals
+        // the stored one; make sure the derived equality behaves.
+        assert_eq!(
+            NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 },
+            NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 }
+        );
+        assert_ne!(
+            NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 },
+            NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 }
+        );
+    }
+}

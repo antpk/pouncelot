@@ -81,6 +81,14 @@ pub struct InputConfig {
     pub cycling: CyclingConfig,
     pub edge_detection: EdgeDetectionConfig,
     pub pulse_confirmation: PulseConfig,
+    /// Key name that toggles the overlay feeds list (story 5.5), e.g. "F2".
+    pub feed_menu_key: String,
+    /// Key name that toggles the overlay apps list (stories 5.2, 5.5), e.g. "F3".
+    pub app_menu_key: String,
+    /// Show a fading dot at the pointer while the system cursor is hidden.
+    pub cursor_dot: bool,
+    /// Show the dot while KVM input forwarding is active.
+    pub cursor_dot_in_kvm: bool,
 }
 
 impl Default for InputConfig {
@@ -90,6 +98,10 @@ impl Default for InputConfig {
             cycling: CyclingConfig::default(),
             edge_detection: EdgeDetectionConfig::default(),
             pulse_confirmation: PulseConfig::default(),
+            feed_menu_key: "F2".to_string(),
+            app_menu_key: "F3".to_string(),
+            cursor_dot: true,
+            cursor_dot_in_kvm: true,
         }
     }
 }
@@ -112,6 +124,10 @@ impl InputConfig {
                 activation_threshold: 5,
             },
             pulse_confirmation: app.pulse_confirmation,
+            feed_menu_key: app.feed_menu_key,
+            app_menu_key: app.app_menu_key,
+            cursor_dot: app.cursor_dot,
+            cursor_dot_in_kvm: app.cursor_dot_in_kvm,
         }
     }
 }
@@ -252,7 +268,7 @@ pub enum Modifier {
 }
 
 impl Modifier {
-    fn matches(&self, m: ModifiersState) -> bool {
+    pub(crate) fn matches(&self, m: ModifiersState) -> bool {
         match self {
             Modifier::Shift => m.shift_key(),
             Modifier::Ctrl => m.control_key(),
@@ -294,6 +310,19 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
         "Insert" => KeyCode::Insert,
         "Delete" => KeyCode::Delete,
         "Backspace" => KeyCode::Backspace,
+        // Function keys — the list hotkeys default to F2 and F3 (story 5.5).
+        "F1" => KeyCode::F1,
+        "F2" => KeyCode::F2,
+        "F3" => KeyCode::F3,
+        "F4" => KeyCode::F4,
+        "F5" => KeyCode::F5,
+        "F6" => KeyCode::F6,
+        "F7" => KeyCode::F7,
+        "F8" => KeyCode::F8,
+        "F9" => KeyCode::F9,
+        "F10" => KeyCode::F10,
+        "F11" => KeyCode::F11,
+        "F12" => KeyCode::F12,
         _ => return None,
     };
 
@@ -304,6 +333,41 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    // Story 5.2: the app-menu hotkey name parses like any other key name.
+    #[test]
+    fn test_parse_key_name_function_keys() {
+        let parsed = parse_key_name("F9").expect("F9 must parse");
+        assert_eq!(parsed.code, winit::keyboard::KeyCode::F9);
+        assert_eq!(parse_key_name("F1").map(|p| p.code), Some(winit::keyboard::KeyCode::F1));
+        assert_eq!(parse_key_name("F12").map(|p| p.code), Some(winit::keyboard::KeyCode::F12));
+        assert!(parse_key_name("F13").is_none(), "unrecognized key names must not parse");
+    }
+
+    // Story 5.5: default list hotkeys and custom names, incl. a modifier.
+    #[test]
+    fn list_hotkey_defaults_and_custom_names() {
+        let cfg = InputConfig::default();
+        assert_eq!(cfg.feed_menu_key, "F2");
+        assert_eq!(cfg.app_menu_key, "F3");
+        assert_eq!(
+            parse_key_name(&cfg.feed_menu_key),
+            Some(ParsedKey { code: KeyCode::F2, required_modifier: None })
+        );
+        assert_eq!(
+            parse_key_name(&cfg.app_menu_key),
+            Some(ParsedKey { code: KeyCode::F3, required_modifier: None })
+        );
+        assert_eq!(
+            parse_key_name("Shift+F6"),
+            Some(ParsedKey { code: KeyCode::F6, required_modifier: Some(Modifier::Shift) })
+        );
+        assert_eq!(
+            parse_key_name("Ctrl+F10"),
+            Some(ParsedKey { code: KeyCode::F10, required_modifier: Some(Modifier::Ctrl) })
+        );
+        assert!(parse_key_name("Hyper+F2").is_none());
+    }
 
     #[test]
     fn test_edge_detection_top_edge() {
@@ -398,10 +462,18 @@ mod tests {
                 duration_ms: 500,
                 color: "red".to_string(),
             },
+            feed_menu_key: "Shift+F6".to_string(),
+            app_menu_key: "F7".to_string(),
+            cursor_dot: false,
+            cursor_dot_in_kvm: true,
         };
         let runtime = InputConfig::from_app(app_config);
         assert_eq!(runtime.edge_detection.edge_width, 50);
+        assert_eq!(runtime.feed_menu_key, "Shift+F6");
+        assert_eq!(runtime.app_menu_key, "F7");
         assert_eq!(runtime.pulse_confirmation.color, "red");
         assert_eq!(runtime.pulse_confirmation.duration_ms, 500);
+        assert!(!runtime.cursor_dot);
+        assert!(runtime.cursor_dot_in_kvm);
     }
 }

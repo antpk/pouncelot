@@ -112,7 +112,12 @@ fn switch_feed_notifies_capture_thread() {
     wm.switch_feed(2);
     assert_eq!(rx.try_recv(), Ok(1), "capture thread receives the 0-based device index");
     wm.switch_feed(2);
-    assert!(rx.try_recv().is_err(), "re-selecting the active feed sends nothing");
+    assert_eq!(
+        rx.try_recv(),
+        Ok(1),
+        "re-selecting the active feed is forwarded (the capture thread reconnects a dead GameStream feed, ignores it otherwise)"
+    );
+    assert_eq!(wm.active_feed(), 1, "re-selecting does not change the active feed");
 }
 
 // ================================================================

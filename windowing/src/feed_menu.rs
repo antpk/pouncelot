@@ -1,0 +1,988 @@
+//! Feeds and apps drop-down lists under the overlay top bar (story 5.5).
+//!
+//! Both lists share one open-list state ([`ListMenu`], so only one can be open
+//! at a time), one hotkey router ([`route_key`]) and one egui renderer
+//! ([`render_list`]).
+//!
+//! Feed names and kinds are passed in at startup. Capture-card presence
+//! (device monitor) and network-host reachability (probe workers) arrive as
+//! [`FeedStatusEvent`]s over a channel that the window drains with `try_recv`.
+//! DNS and TCP happen only on the probe worker threads, never on the winit
+//! event-loop thread.
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use crossbeam::channel::{Receiver, Sender};
+use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use log::{debug, warn};
+use winit::keyboard::KeyCode;
+
+use crate::app_menu::AppMenuState;
+use crate::input::{parse_key_name, ModifiersState, ParsedKey};
+use crate::overlay;
+
+/// How long one reachability probe may spend connecting to a host.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// What kind of source a configured feed is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedKind {
+    /// Local V4L2 capture card.
+    Capture,
+    /// GameStream (Sunshine) host.
+    Network {
+        host: String,
+        /// The host's GameStream HTTP port (47989 unless configured).
+        port: u16,
+        /// Codec pinned in the feed config; `None` when the host negotiates.
+        codec: Option<String>,
+    },
+}
+
+/// One configured feed, in config order. Passed to the window at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedInfo {
+    pub name: String,
+    pub kind: FeedKind,
+}
+
+/// Status update for a feed, produced off the event-loop thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedStatusEvent {
+    /// The device monitor saw capture device `name` present or absent.
+    Presence { name: String, present: bool },
+    /// A probe of the network feed at config index `feed` finished.
+    Reachability { feed: usize, reachable: bool },
+}
+
+/// Last known availability of a feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Availability {
+    /// No report yet.
+    #[default]
+    Unknown,
+    /// Plugged in / reachable.
+    Up,
+    /// Not present / unreachable.
+    Down,
+}
+
+impl Availability {
+    fn from_up(up: bool) -> Self {
+        if up {
+            Self::Up
+        } else {
+            Self::Down
+        }
+    }
+}
+
+/// Window-side feed table: the configured feeds, their last known
+/// availability, and the wake-up senders of the probe workers.
+#[derive(Default)]
+pub struct FeedTable {
+    feeds: Vec<FeedInfo>,
+    status: Vec<Availability>,
+    status_rx: Option<Receiver<FeedStatusEvent>>,
+    /// One sender per network feed; dropping them ends the workers.
+    probes: Vec<Sender<()>>,
+}
+
+impl FeedTable {
+    /// Build the table and start one probe worker per network feed. The
+    /// workers report on `status_tx`; the caller may hand clones of the same
+    /// sender to the device monitor for presence reports.
+    pub fn new(
+        feeds: Vec<FeedInfo>,
+        status_tx: Sender<FeedStatusEvent>,
+        status_rx: Receiver<FeedStatusEvent>,
+    ) -> Self {
+        let mut probes = Vec::new();
+        for (index, feed) in feeds.iter().enumerate() {
+            if let FeedKind::Network { host, port, .. } = &feed.kind {
+                if let Some(tx) = spawn_probe_worker(index, host.clone(), *port, status_tx.clone()) {
+                    probes.push(tx);
+                }
+            }
+        }
+        Self {
+            status: vec![Availability::Unknown; feeds.len()],
+            feeds,
+            status_rx: Some(status_rx),
+            probes,
+        }
+    }
+
+    pub fn feeds(&self) -> &[FeedInfo] {
+        &self.feeds
+    }
+
+    pub fn status(&self) -> &[Availability] {
+        &self.status
+    }
+
+    /// Ask every probe worker for a fresh result. Never blocks: a worker that
+    /// already has a request queued (or is stuck in DNS) is skipped.
+    pub fn request_probes(&self) {
+        for probe in &self.probes {
+            let _ = probe.try_send(());
+        }
+    }
+
+    /// Apply all queued status events. Never blocks. Returns true when at
+    /// least one event was applied, so callers can invalidate caches.
+    pub fn drain(&mut self) -> bool {
+        let Some(rx) = &self.status_rx else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok(event) = rx.try_recv() {
+            apply_status_event(&self.feeds, &mut self.status, event);
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: FeedStatusEvent) {
+    match event {
+        FeedStatusEvent::Presence { name, present } => {
+            for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
+                if feed.kind == FeedKind::Capture && feed.name == name {
+                    *slot = Availability::from_up(present);
+                }
+            }
+        }
+        FeedStatusEvent::Reachability { feed, reachable } => {
+            if let (Some(info), Some(slot)) = (feeds.get(feed), status.get_mut(feed)) {
+                if matches!(info.kind, FeedKind::Network { .. }) {
+                    *slot = Availability::from_up(reachable);
+                }
+            }
+        }
+    }
+}
+
+/// Start the probe worker for one network feed. It sleeps until woken through
+/// the returned sender and exits when that sender is dropped.
+fn spawn_probe_worker(
+    feed: usize,
+    host: String,
+    port: u16,
+    results: Sender<FeedStatusEvent>,
+) -> Option<Sender<()>> {
+    let (tx, rx) = crossbeam::channel::bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name(format!("feed-probe-{}", feed + 1))
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                let reachable = probe_host(&host, port, PROBE_TIMEOUT);
+                let event = FeedStatusEvent::Reachability { feed, reachable };
+                if results.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            warn!("Feeds list: could not start reachability probe for feed {}: {}", feed + 1, e);
+            None
+        }
+    }
+}
+
+/// Whether a TCP connection to `host:port` succeeds within `timeout`. Blocking
+/// (DNS + connect) — only call from a worker thread.
+fn probe_host(host: &str, port: u16, timeout: Duration) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs = match (bare, port).to_socket_addrs() {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            debug!("Feeds list: probe of {}:{} could not resolve: {}", host, port, e);
+            return false;
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(_) => return true,
+            Err(e) => debug!("Feeds list: probe of {} failed: {}", addr, e),
+        }
+    }
+    false
+}
+
+/// Which drop-down list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKind {
+    Feeds,
+    Apps,
+}
+
+/// The configured list hotkeys. `None` disables that hotkey.
+#[derive(Debug, Clone, Default)]
+pub struct MenuKeys {
+    pub feeds: Option<ParsedKey>,
+    pub apps: Option<ParsedKey>,
+}
+
+impl MenuKeys {
+    pub fn from_names(feeds: &str, apps: &str) -> Self {
+        let parse = |field: &str, name: &str| {
+            let parsed = parse_key_name(name);
+            if parsed.is_none() {
+                warn!("Unrecognized key name '{}' for input.{} — hotkey disabled", name, field);
+            }
+            parsed
+        };
+        Self {
+            feeds: parse("feed_menu_key", feeds),
+            apps: parse("app_menu_key", apps),
+        }
+    }
+
+    /// The list whose hotkey matches this press. A binding that requires a
+    /// modifier wins over a bare binding on the same key, so `F2` and
+    /// `Shift+F2` can coexist.
+    fn matching(&self, code: KeyCode, mods: ModifiersState) -> Option<ListKind> {
+        let mut bare = None;
+        for (kind, key) in [(ListKind::Feeds, self.feeds), (ListKind::Apps, self.apps)] {
+            let Some(key) = key else { continue };
+            if key.code != code {
+                continue;
+            }
+            match key.required_modifier {
+                Some(m) if m.matches(mods) => return Some(kind),
+                Some(_) => {}
+                None => bare = bare.or(Some(kind)),
+            }
+        }
+        bare
+    }
+}
+
+/// What a key press (or a click on one of the bar's hints) does to the lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListAction {
+    /// Not ours: the key continues to KVM forwarding / local shortcuts.
+    NotHandled,
+    /// Ours, but nothing happens.
+    Swallow,
+    Open(ListKind),
+    Close,
+    /// Move the selection by this many rows.
+    Move(isize),
+    /// Activate the selected row.
+    Pick,
+}
+
+/// What asking for list `kind` does, whether by hotkey or by clicking its
+/// hint in the bar. While KVM is forwarding a list never opens, but an open
+/// one may still be closed.
+pub fn route_toggle(
+    kind: ListKind,
+    kvm_active: bool,
+    apps_available: bool,
+    open: Option<ListKind>,
+) -> ListAction {
+    match open {
+        Some(current) if current == kind || kvm_active => ListAction::Close,
+        None if kvm_active => ListAction::NotHandled,
+        _ if kind == ListKind::Apps && !apps_available => ListAction::Swallow,
+        _ => ListAction::Open(kind),
+    }
+}
+
+/// Route a key press. `code` is `None` for keys winit could not identify.
+pub fn route_key(
+    code: Option<KeyCode>,
+    mods: ModifiersState,
+    keys: &MenuKeys,
+    kvm_active: bool,
+    apps_available: bool,
+    open: Option<ListKind>,
+) -> ListAction {
+    if let Some(kind) = code.and_then(|c| keys.matching(c, mods)) {
+        return route_toggle(kind, kvm_active, apps_available, open);
+    }
+    if open.is_none() {
+        return ListAction::NotHandled;
+    }
+    match code {
+        Some(KeyCode::Escape) => ListAction::Close,
+        Some(KeyCode::ArrowUp) => ListAction::Move(-1),
+        Some(KeyCode::ArrowDown) => ListAction::Move(1),
+        Some(KeyCode::Enter | KeyCode::NumpadEnter) => ListAction::Pick,
+        _ => ListAction::Swallow,
+    }
+}
+
+/// One selectable row of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRow {
+    /// Feed number (the number key that selects the feed); `None` for apps.
+    pub number: Option<usize>,
+    pub label: String,
+    /// Status dot; `None` draws no dot.
+    pub dot: Option<Availability>,
+    /// The active feed / currently streamed app.
+    pub active: bool,
+}
+
+/// A group of rows with an optional heading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListSection {
+    pub header: Option<&'static str>,
+    pub rows: Vec<ListRow>,
+}
+
+/// Rows of the feeds list: all configured feeds in config order, grouped into
+/// capture cards and network hosts. Empty groups are left out. `active` is the
+/// 0-based index of the active feed; `live` overrides the active row's dot
+/// with what the running session knows.
+pub fn feed_sections(
+    feeds: &[FeedInfo],
+    status: &[Availability],
+    active: usize,
+    live: Option<Availability>,
+) -> Vec<ListSection> {
+    let mut capture = Vec::new();
+    let mut network = Vec::new();
+    for (index, feed) in feeds.iter().enumerate() {
+        let is_active = index == active;
+        let known = status.get(index).copied().unwrap_or_default();
+        let row = ListRow {
+            number: Some(index + 1),
+            label: feed.name.clone(),
+            dot: Some(match live {
+                Some(live) if is_active => live,
+                _ => known,
+            }),
+            active: is_active,
+        };
+        match feed.kind {
+            FeedKind::Capture => capture.push(row),
+            FeedKind::Network { .. } => network.push(row),
+        }
+    }
+    let mut sections = Vec::new();
+    if !capture.is_empty() {
+        sections.push(ListSection { header: Some("Capture cards"), rows: capture });
+    }
+    if !network.is_empty() {
+        sections.push(ListSection { header: Some("Network (Sunshine)"), rows: network });
+    }
+    sections
+}
+
+/// Rows of the apps list: one headerless section, the streamed app marked.
+pub fn app_sections(apps: &AppMenuState) -> Vec<ListSection> {
+    if apps.apps.is_empty() {
+        return Vec::new();
+    }
+    let rows = apps
+        .apps
+        .iter()
+        .map(|app| {
+            let active = apps.current.as_deref() == Some(app.title.as_str());
+            ListRow {
+                number: None,
+                label: app.title.clone(),
+                dot: active.then_some(Availability::Up),
+                active,
+            }
+        })
+        .collect();
+    vec![ListSection { header: None, rows }]
+}
+
+/// The effect of picking a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    /// Switch to this 1-based feed number (`WindowCommand::SwitchFeed`).
+    Feed(usize),
+    /// Stream this app on the active GameStream feed.
+    App(String),
+}
+
+/// Resolve row `index` (display order, headers not counted) of list `kind`.
+/// `None` when the row does not exist or picking it changes nothing (the app
+/// that is already streaming).
+pub fn resolve_pick(kind: ListKind, sections: &[ListSection], index: usize) -> Option<Pick> {
+    let row = sections.iter().flat_map(|s| s.rows.iter()).nth(index)?;
+    match kind {
+        ListKind::Feeds => row.number.map(Pick::Feed),
+        ListKind::Apps => (!row.active).then(|| Pick::App(row.label.clone())),
+    }
+}
+
+fn row_count(sections: &[ListSection]) -> usize {
+    sections.iter().map(|s| s.rows.len()).sum()
+}
+
+/// Which list is open and which row the keyboard is on.
+#[derive(Debug, Default)]
+pub struct ListMenu {
+    open: Option<ListKind>,
+    /// Selected row in display order, headers not counted.
+    selected: usize,
+    /// The selection moved since the last frame: scroll it into view.
+    scroll_to_selected: bool,
+}
+
+impl ListMenu {
+    pub fn open_kind(&self) -> Option<ListKind> {
+        self.open
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Open `kind` (closing the other list), with the active row selected.
+    pub fn open(&mut self, kind: ListKind, sections: &[ListSection]) {
+        self.open = Some(kind);
+        self.selected = sections
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .position(|row| row.active)
+            .unwrap_or(0);
+        self.scroll_to_selected = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+        self.selected = 0;
+        self.scroll_to_selected = false;
+    }
+
+    /// Move the selection, wrapping at both ends.
+    pub fn move_selection(&mut self, delta: isize, sections: &[ListSection]) {
+        let count = row_count(sections);
+        if count == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected.min(count - 1) as isize;
+        self.selected = (current + delta).rem_euclid(count as isize) as usize;
+        self.scroll_to_selected = true;
+    }
+
+    /// Draw the open list, if any. Returns the row the user clicked.
+    pub fn render(&mut self, ctx: &egui::Context, sections: &[ListSection]) -> Option<usize> {
+        let kind = self.open?;
+        // The list may have shrunk under the selection (new app list).
+        self.selected = self.selected.min(row_count(sections).saturating_sub(1));
+        let scroll = std::mem::take(&mut self.scroll_to_selected);
+        render_list(ctx, kind, sections, self.selected, scroll)
+    }
+}
+
+const ROW_ACTIVE_FILL: Color32 = Color32::from_rgba_premultiplied(0, 52, 60, 70);
+const ROW_HOVER_FILL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+const ROW_SELECTED_STROKE: Color32 = Color32::from_rgb(0, 210, 220);
+
+fn dot_color(dot: Availability) -> Color32 {
+    match dot {
+        Availability::Up => overlay::COLOR_OK,
+        Availability::Down | Availability::Unknown => Color32::from_gray(120),
+    }
+}
+
+/// Paint list `kind` as a drop-down under its end of the top bar: feeds on
+/// the left, apps on the right. Returns the clicked row (display order,
+/// headers not counted).
+pub fn render_list(
+    ctx: &egui::Context,
+    kind: ListKind,
+    sections: &[ListSection],
+    selected: usize,
+    scroll_to_selected: bool,
+) -> Option<usize> {
+    let viewport = ctx.content_rect();
+    let s = overlay::ui_scale(viewport);
+    let margin = overlay::OVERLAY_MARGIN;
+    let top = viewport.min.y + overlay::bar_height(viewport) + 6.0 * s;
+    let pad = 8.0 * s;
+    let wanted_width = match kind {
+        ListKind::Feeds => 540.0 * s,
+        ListKind::Apps => 460.0 * s,
+    };
+    let width = wanted_width.min(viewport.width() - 2.0 * (margin + pad)).max(1.0);
+    let max_height = (viewport.max.y - top - margin - 2.0 * pad).max(1.0);
+
+    let (id, pivot, x) = match kind {
+        ListKind::Feeds => ("feeds-list", egui::Align2::LEFT_TOP, viewport.min.x + margin),
+        ListKind::Apps => ("apps-list", egui::Align2::RIGHT_TOP, viewport.max.x - margin),
+    };
+
+    let mut clicked = None;
+    egui::Area::new(egui::Id::new(id))
+        .order(Order::Foreground)
+        .pivot(pivot)
+        .fixed_pos(Pos2::new(x, top))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(overlay::OVERLAY_PANEL_FILL)
+                .corner_radius(CornerRadius::same((12.0 * s) as u8))
+                .inner_margin(pad)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0 * s);
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .max_height(max_height)
+                        .min_scrolled_height(max_height)
+                        .show(ui, |ui| {
+                            if sections.is_empty() {
+                                let empty = match kind {
+                                    ListKind::Feeds => "No feeds configured",
+                                    ListKind::Apps => "No apps available",
+                                };
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(width, 48.0 * s),
+                                    Sense::hover(),
+                                );
+                                paint_label(
+                                    ui.painter(),
+                                    empty,
+                                    24.0 * s,
+                                    overlay::OVERLAY_TEXT_DIM,
+                                    rect.left() + 16.0 * s,
+                                    rect,
+                                );
+                            }
+                            let mut index = 0;
+                            for section in sections {
+                                if let Some(header) = section.header {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(width, 38.0 * s),
+                                        Sense::hover(),
+                                    );
+                                    paint_label(
+                                        ui.painter(),
+                                        header,
+                                        20.0 * s,
+                                        overlay::OVERLAY_TEXT_DIM,
+                                        rect.left() + 12.0 * s,
+                                        rect,
+                                    );
+                                }
+                                for row in &section.rows {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        Vec2::new(width, 48.0 * s),
+                                        Sense::click(),
+                                    );
+                                    paint_row(ui.painter(), row, rect, s, index == selected, response.hovered());
+                                    if index == selected && scroll_to_selected {
+                                        ui.scroll_to_rect(rect, None);
+                                    }
+                                    if response.clicked() {
+                                        clicked = Some(index);
+                                    }
+                                    index += 1;
+                                }
+                            }
+                        });
+                });
+        });
+    clicked
+}
+
+fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: bool, hovered: bool) {
+    let radius = 8.0 * s;
+    if row.active {
+        p.rect_filled(rect, radius, ROW_ACTIVE_FILL);
+    }
+    if hovered {
+        p.rect_filled(rect, radius, ROW_HOVER_FILL);
+    }
+    if selected {
+        p.rect_stroke(rect, radius, Stroke::new(2.0 * s, ROW_SELECTED_STROKE), StrokeKind::Inside);
+    }
+
+    let mut x = rect.left() + 16.0 * s;
+    if let Some(number) = row.number {
+        paint_label(p, &number.to_string(), 20.0 * s, overlay::OVERLAY_TEXT_DIM, x, rect);
+        x += 34.0 * s;
+    }
+    let dot_radius = 7.0 * s;
+    if let Some(dot) = row.dot {
+        let center = Pos2::new(x + dot_radius, rect.center().y);
+        if dot == Availability::Unknown {
+            p.circle_stroke(center, dot_radius - s, Stroke::new(2.0 * s, dot_color(dot)));
+        } else {
+            p.circle_filled(center, dot_radius, dot_color(dot));
+        }
+    }
+    x += 2.0 * dot_radius + 14.0 * s;
+    let color = if row.active { Color32::WHITE } else { overlay::OVERLAY_TEXT };
+    paint_label(p, &row.label, 24.0 * s, color, x, rect);
+}
+
+/// One line of text, vertically centred in `row`, starting at `x` and
+/// truncated with an ellipsis at the row's right edge.
+fn paint_label(p: &egui::Painter, text: &str, size: f32, color: Color32, x: f32, row: Rect) {
+    let max_width = (row.right() - 8.0 - x).max(0.0);
+    let galley = overlay::layout_truncated(p.ctx(), text, FontId::proportional(size), color, max_width);
+    p.galley(Pos2::new(x, row.center().y - galley.size().y / 2.0), galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_menu::AppMenuItem;
+
+    fn card(name: &str) -> FeedInfo {
+        FeedInfo { name: name.to_string(), kind: FeedKind::Capture }
+    }
+
+    fn net(name: &str) -> FeedInfo {
+        FeedInfo {
+            name: name.to_string(),
+            kind: FeedKind::Network { host: "127.0.0.1".to_string(), port: 47989, codec: None },
+        }
+    }
+
+    fn summary(sections: &[ListSection]) -> Vec<(Option<&str>, Vec<(Option<usize>, &str)>)> {
+        sections
+            .iter()
+            .map(|s| (s.header, s.rows.iter().map(|r| (r.number, r.label.as_str())).collect()))
+            .collect()
+    }
+
+    fn apps(titles: &[&str], current: &str) -> AppMenuState {
+        let mut state = AppMenuState::default();
+        let items = titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| AppMenuItem { app_id: i as u32, title: t.to_string() })
+            .collect();
+        state.set_list(true, items, Some(current.to_string()));
+        state
+    }
+
+    fn keys() -> MenuKeys {
+        MenuKeys::from_names("F2", "F3")
+    }
+
+    fn press(code: KeyCode, kvm: bool, apps_available: bool, open: Option<ListKind>) -> ListAction {
+        route_key(Some(code), ModifiersState::default(), &keys(), kvm, apps_available, open)
+    }
+
+    // R6-01: grouping keeps config order inside each group and config numbers.
+    #[test]
+    fn feeds_are_grouped_in_config_order_with_config_numbers() {
+        let feeds = [card("A"), net("B"), card("C"), net("D")];
+        let sections = feed_sections(&feeds, &[], 0, None);
+        assert_eq!(
+            summary(&sections),
+            vec![
+                (Some("Capture cards"), vec![(Some(1), "A"), (Some(3), "C")]),
+                (Some("Network (Sunshine)"), vec![(Some(2), "B"), (Some(4), "D")]),
+            ]
+        );
+    }
+
+    // R6-01: a group with no feeds gets no header.
+    #[test]
+    fn empty_groups_are_left_out() {
+        let sections = feed_sections(&[card("A")], &[], 0, None);
+        assert_eq!(summary(&sections), vec![(Some("Capture cards"), vec![(Some(1), "A")])]);
+        let sections = feed_sections(&[net("B")], &[], 0, None);
+        assert_eq!(summary(&sections), vec![(Some("Network (Sunshine)"), vec![(Some(1), "B")])]);
+        assert!(feed_sections(&[], &[], 0, None).is_empty());
+    }
+
+    // R6-02: exactly the active feed's row is marked, wherever grouping put it.
+    #[test]
+    fn only_the_active_feed_row_is_marked() {
+        let feeds = [card("A"), net("B"), card("C")];
+        let sections = feed_sections(&feeds, &[], 1, None);
+        let active: Vec<_> = sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .filter(|r| r.active)
+            .map(|r| r.label.as_str())
+            .collect();
+        assert_eq!(active, vec!["B"]);
+    }
+
+    // R6-02: the active row is the initial selection, in display order.
+    #[test]
+    fn opening_selects_the_active_row() {
+        let feeds = [card("A"), net("B"), card("C")];
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &feed_sections(&feeds, &[], 1, None));
+        assert_eq!(menu.selected(), 2, "display order is A, C, B");
+        menu.open(ListKind::Feeds, &feed_sections(&feeds, &[], 99, None));
+        assert_eq!(menu.selected(), 0, "no active row: first row");
+    }
+
+    // R6-03: with KVM off the hotkeys open their list.
+    #[test]
+    fn hotkeys_open_lists_with_kvm_off() {
+        assert_eq!(press(KeyCode::F2, false, true, None), ListAction::Open(ListKind::Feeds));
+        assert_eq!(press(KeyCode::F3, false, true, None), ListAction::Open(ListKind::Apps));
+        assert_eq!(press(KeyCode::F2, false, false, None), ListAction::Open(ListKind::Feeds));
+    }
+
+    // R6-03: F3 on a feed without an app list opens nothing.
+    #[test]
+    fn apps_hotkey_without_an_app_list_opens_nothing() {
+        assert_eq!(press(KeyCode::F3, false, false, None), ListAction::Swallow);
+        assert_eq!(press(KeyCode::F3, false, false, Some(ListKind::Feeds)), ListAction::Swallow);
+    }
+
+    // One list at a time: the other hotkey switches lists, the same one closes.
+    #[test]
+    fn only_one_list_is_open_at_a_time() {
+        assert_eq!(press(KeyCode::F3, false, true, Some(ListKind::Feeds)), ListAction::Open(ListKind::Apps));
+        assert_eq!(press(KeyCode::F2, false, true, Some(ListKind::Apps)), ListAction::Open(ListKind::Feeds));
+        assert_eq!(press(KeyCode::F2, false, true, Some(ListKind::Feeds)), ListAction::Close);
+        assert_eq!(press(KeyCode::F3, false, true, Some(ListKind::Apps)), ListAction::Close);
+
+        let feeds = feed_sections(&[card("A")], &[], 0, None);
+        let app_rows = app_sections(&apps(&["Desktop"], "Desktop"));
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &feeds);
+        menu.open(ListKind::Apps, &app_rows);
+        assert_eq!(menu.open_kind(), Some(ListKind::Apps));
+    }
+
+    // R6-04: with KVM on and no list open, the hotkeys belong to the target.
+    #[test]
+    fn hotkeys_are_forwarded_with_kvm_on() {
+        assert_eq!(press(KeyCode::F2, true, true, None), ListAction::NotHandled);
+        assert_eq!(press(KeyCode::F3, true, true, None), ListAction::NotHandled);
+        assert_eq!(press(KeyCode::F3, true, false, None), ListAction::NotHandled);
+    }
+
+    // R6-05: with KVM on a hotkey may close an open list but never open one.
+    #[test]
+    fn hotkeys_only_close_with_kvm_on() {
+        for open in [ListKind::Feeds, ListKind::Apps] {
+            assert_eq!(press(KeyCode::F2, true, true, Some(open)), ListAction::Close);
+            assert_eq!(press(KeyCode::F3, true, true, Some(open)), ListAction::Close);
+        }
+    }
+
+    // R6-06: keys while a list is open.
+    #[test]
+    fn navigation_keys_while_open() {
+        let open = Some(ListKind::Feeds);
+        assert_eq!(press(KeyCode::Escape, false, true, open), ListAction::Close);
+        assert_eq!(press(KeyCode::ArrowUp, false, true, open), ListAction::Move(-1));
+        assert_eq!(press(KeyCode::ArrowDown, false, true, open), ListAction::Move(1));
+        assert_eq!(press(KeyCode::Enter, false, true, open), ListAction::Pick);
+        assert_eq!(press(KeyCode::NumpadEnter, false, true, open), ListAction::Pick);
+        assert_eq!(press(KeyCode::KeyQ, false, true, open), ListAction::Swallow);
+        assert_eq!(
+            route_key(None, ModifiersState::default(), &keys(), false, true, open),
+            ListAction::Swallow
+        );
+    }
+
+    // With no list open, Escape and friends keep their normal meaning.
+    #[test]
+    fn navigation_keys_are_not_handled_while_closed() {
+        for code in [KeyCode::Escape, KeyCode::ArrowUp, KeyCode::Enter, KeyCode::KeyQ, KeyCode::F9] {
+            assert_eq!(press(code, false, true, None), ListAction::NotHandled);
+        }
+    }
+
+    // R6-06: selection wraps in both directions.
+    #[test]
+    fn selection_wraps() {
+        let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], 0, None);
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        menu.move_selection(-1, &sections);
+        assert_eq!(menu.selected(), 2);
+        menu.move_selection(1, &sections);
+        assert_eq!(menu.selected(), 0);
+        menu.move_selection(1, &sections);
+        assert_eq!(menu.selected(), 1);
+    }
+
+    // R6-06: an empty list has nothing to pick.
+    #[test]
+    fn empty_list_picks_nothing() {
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Apps, &[]);
+        menu.move_selection(1, &[]);
+        assert_eq!(resolve_pick(ListKind::Apps, &[], menu.selected()), None);
+    }
+
+    // R6-07: a feed row resolves to its 1-based config number, not its row.
+    #[test]
+    fn feed_pick_uses_the_config_number() {
+        let sections = feed_sections(&[card("A"), net("B"), card("C")], &[], 0, None);
+        assert_eq!(resolve_pick(ListKind::Feeds, &sections, 0), Some(Pick::Feed(1)));
+        assert_eq!(resolve_pick(ListKind::Feeds, &sections, 1), Some(Pick::Feed(3)));
+        assert_eq!(resolve_pick(ListKind::Feeds, &sections, 2), Some(Pick::Feed(2)));
+        assert_eq!(resolve_pick(ListKind::Feeds, &sections, 3), None);
+    }
+
+    // R6-08: picking another app switches to it, picking the current one does not.
+    #[test]
+    fn app_pick_skips_the_streamed_app() {
+        let sections = app_sections(&apps(&["Desktop", "Steam"], "Desktop"));
+        assert_eq!(resolve_pick(ListKind::Apps, &sections, 0), None);
+        assert_eq!(resolve_pick(ListKind::Apps, &sections, 1), Some(Pick::App("Steam".to_string())));
+    }
+
+    // R6-09: presence applies to capture cards by name, reachability to hosts by index.
+    #[test]
+    fn status_events_update_the_matching_feed() {
+        let feeds = [card("A"), net("B"), card("C")];
+        let mut status = vec![Availability::Unknown; 3];
+        let presence = |name: &str, present| FeedStatusEvent::Presence { name: name.to_string(), present };
+        apply_status_event(&feeds, &mut status, presence("C", true));
+        apply_status_event(&feeds, &mut status, presence("A", false));
+        // The monitor also tracks the (path-less) network entry: ignored.
+        apply_status_event(&feeds, &mut status, presence("B", false));
+        assert_eq!(status, [Availability::Down, Availability::Unknown, Availability::Up]);
+        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 1, reachable: true });
+        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 0, reachable: true });
+        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 9, reachable: true });
+        assert_eq!(status, [Availability::Down, Availability::Up, Availability::Up]);
+    }
+
+    // R6-09: the active row prefers the live session status.
+    #[test]
+    fn live_status_overrides_only_the_active_row() {
+        let feeds = [net("B"), net("D")];
+        let status = [Availability::Down, Availability::Down];
+        let sections = feed_sections(&feeds, &status, 0, Some(Availability::Up));
+        let dots: Vec<_> = sections[0].rows.iter().map(|r| r.dot).collect();
+        assert_eq!(dots, vec![Some(Availability::Up), Some(Availability::Down)]);
+    }
+
+    // R6-09: the probe itself, against local sockets only.
+    #[test]
+    fn probe_reports_listening_and_closed_ports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(probe_host("127.0.0.1", port, PROBE_TIMEOUT));
+        drop(listener);
+        assert!(!probe_host("127.0.0.1", port, PROBE_TIMEOUT));
+    }
+
+    // R6-09: a name that cannot resolve is unreachable.
+    #[test]
+    fn probe_treats_resolution_failure_as_unreachable() {
+        assert!(!probe_host("", 47989, PROBE_TIMEOUT));
+    }
+
+    // R6-09: requesting a probe delivers a result over the channel.
+    #[test]
+    fn requested_probe_arrives_over_the_channel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let feeds = vec![
+            card("A"),
+            FeedInfo {
+                name: "B".to_string(),
+                kind: FeedKind::Network { host: "127.0.0.1".to_string(), port, codec: None },
+            },
+        ];
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let mut table = FeedTable::new(feeds, tx, rx);
+        assert_eq!(table.status(), [Availability::Unknown, Availability::Unknown]);
+        table.request_probes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while table.status()[1] == Availability::Unknown && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            table.drain();
+        }
+        assert_eq!(table.status(), [Availability::Unknown, Availability::Up]);
+    }
+
+    // R6-10: custom names, including a modifier.
+    #[test]
+    fn custom_hotkeys_honour_their_modifier() {
+        let keys = MenuKeys::from_names("Shift+F6", "F6");
+        let shift = ModifiersState::new(true, false, false, false);
+        let route = |mods| route_key(Some(KeyCode::F6), mods, &keys, false, true, None);
+        assert_eq!(route(shift), ListAction::Open(ListKind::Feeds));
+        assert_eq!(route(ModifiersState::default()), ListAction::Open(ListKind::Apps));
+
+        let only_shift = MenuKeys::from_names("Shift+F6", "F7");
+        assert_eq!(
+            route_key(Some(KeyCode::F6), ModifiersState::default(), &only_shift, false, true, None),
+            ListAction::NotHandled
+        );
+    }
+
+    // R6-10: an unknown key name disables that hotkey only.
+    #[test]
+    fn unknown_hotkey_name_disables_that_hotkey() {
+        let keys = MenuKeys::from_names("Nope", "F3");
+        assert!(keys.feeds.is_none());
+        assert!(keys.apps.is_some());
+    }
+
+    /// Runs the list headlessly, with `events` delivered on the last pass, and
+    /// returns the clicked row.
+    fn click_at(menu: &mut ListMenu, sections: &[ListSection], pos: Pos2) -> Option<usize> {
+        let ctx = egui::Context::default();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut clicked = None;
+        let frames = [
+            vec![],
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+        ];
+        for (n, events) in frames.into_iter().enumerate() {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                time: Some(n as f64 * 0.1),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                if let Some(row) = menu.render(ui.ctx(), sections) {
+                    clicked = Some(row);
+                }
+            });
+        }
+        clicked
+    }
+
+    // R6-07/R6-08: a queued press + release on a row is a click on that row.
+    // Row geometry at 1080p: list top 70, padding 8, header 38, rows 48, gap 2.
+    #[test]
+    fn click_on_a_feed_row_reports_that_row() {
+        let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], 0, None);
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        let second_row = Pos2::new(120.0, 70.0 + 8.0 + 38.0 + 2.0 + 48.0 + 2.0 + 24.0);
+        assert_eq!(click_at(&mut menu, &sections, second_row), Some(1));
+    }
+
+    #[test]
+    fn click_on_an_app_row_reports_that_row() {
+        let sections = app_sections(&apps(&["Desktop", "Steam", "Heroic"], "Desktop"));
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Apps, &sections);
+        let third_row = Pos2::new(1920.0 - 120.0, 70.0 + 8.0 + 2.0 * 50.0 + 24.0);
+        assert_eq!(click_at(&mut menu, &sections, third_row), Some(2));
+    }
+}

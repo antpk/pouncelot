@@ -65,6 +65,24 @@ devices:
   #     contrast: 125
   #     saturation: null  # skip this control
 
+  # Example: GameStream network feed (remote capture from another PC).
+  # A gamestream device replaces the local V4L2 card: instead of `by_id` it
+  # has a `gamestream` block. Exactly one of the two is required — a device
+  # with both or neither fails config validation. For gamestream feeds,
+  # `kvm.serial_port` is ignored (the input transport is implied by the
+  # network feed).
+  # - name: "Office PC"
+  #   gamestream:
+  #     host: "192.168.1.50"   # or hostname
+  #     port: 47989            # optional, HTTP base port (default 47989)
+  #     app: "Desktop"         # default app (default "Desktop")
+  #     apps: ["Desktop", "Steam Big Picture"]  # optional menu filter/order; empty = all
+  #     resolution: { width: 2560, height: 1440 }  # default 1920x1080
+  #     fps: 60                # default 60
+  #     bitrate_kbps: 20000    # default 20000
+  #     codec: auto            # auto | h264 | hevc | av1
+  #   kvm: { enabled: true }   # forwarding allowed; transport implied by gamestream
+
   # Add more devices as needed...
 
 # ============================================================
@@ -152,9 +170,5 @@ pipeline:
 monitor:
   # How often to poll device states (milliseconds)
   poll_interval_ms: 2000
-
-  # Minimum wait time before re-scanning a reconnected device (milliseconds)
-  reconnect_wait_ms: 500
-
-  # Automatically update device paths when devices reconnect
-  auto_rebind: true
+  # Reconnect-scan wait (500ms) and auto-rebind (true) are fixed defaults —
+  # they are not configurable from YAML (see device_manager::monitor).

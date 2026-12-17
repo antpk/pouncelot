@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 
+use crate::network_status::NetworkFeedStatus;
+
 /// Error state for the overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ErrorState {
@@ -81,14 +83,33 @@ const TOGGLE_HOLD_MS: u64 = 1400;
 const TOGGLE_FADE_OUT_MS: u64 = 70;
 
 /// Shared overlay styling: margins, corner radius, panel fill and text colors.
-const OVERLAY_MARGIN: f32 = 12.0;
+pub(crate) const OVERLAY_MARGIN: f32 = 12.0;
 const OVERLAY_CORNER_RADIUS: f32 = 8.0;
-const OVERLAY_PANEL_FILL: Color32 = Color32::from_black_alpha(170);
-const OVERLAY_TEXT: Color32 = Color32::from_gray(235);
-const OVERLAY_TEXT_DIM: Color32 = Color32::from_gray(170);
+pub(crate) const OVERLAY_PANEL_FILL: Color32 = Color32::from_black_alpha(170);
+pub(crate) const OVERLAY_TEXT: Color32 = Color32::from_gray(235);
+pub(crate) const OVERLAY_TEXT_DIM: Color32 = Color32::from_gray(170);
+
+/// Height of the top status bar at scale 1.0 (a 1080-point-tall window).
+const BAR_HEIGHT: f32 = 64.0;
+/// Bar and list text sizes at scale 1.0.
+const BAR_TEXT_SIZE: f32 = 24.0;
+const BAR_SECONDARY_SIZE: f32 = 20.0;
+/// Text size of the KVM toggle and status pills at scale 1.0.
+const PILL_TEXT_SIZE: f32 = 20.0;
+
+/// Overlay scale for a viewport: 1.0 at 1080 points tall, following the
+/// window height within limits that keep text readable.
+pub(crate) fn ui_scale(viewport: Rect) -> f32 {
+    (viewport.height() / 1080.0).clamp(0.75, 2.0)
+}
+
+/// Height of the top status bar in points for this viewport.
+pub(crate) fn bar_height(viewport: Rect) -> f32 {
+    BAR_HEIGHT * ui_scale(viewport)
+}
 
 /// Status dot / KVM status colors.
-const COLOR_OK: Color32 = Color32::from_rgb(80, 220, 100);
+pub(crate) const COLOR_OK: Color32 = Color32::from_rgb(80, 220, 100);
 const COLOR_WARN: Color32 = Color32::from_rgb(240, 180, 60);
 const COLOR_ERROR: Color32 = Color32::from_rgb(240, 80, 80);
 
@@ -130,9 +151,94 @@ fn toggle_envelope_alpha(elapsed: Duration) -> f32 {
     }
 }
 
+/// The running fade of the not-live dim: when it started and which way it
+/// runs. Recorded by [`Overlay::set_network_status`] on a visible ↔ hidden
+/// transition; `None` means settled (dim off, or a not-live → not-live
+/// change that leaves the previous fade running).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DimFade {
+    start: Instant,
+    /// true = fading in toward the full dim; false = fading out toward none.
+    fading_in: bool,
+}
+
+/// Not-live dim alpha (0.0..=1.0, scaled by `NOT_LIVE_DIM` when painted) at
+/// time `now`, from the running fade: `fading_in` eases 0 → 1 over
+/// `DIM_FADE_IN_MS` and holds at 1; `fading_out` eases 1 → 0 over
+/// `DIM_FADE_OUT_MS` and holds at 0. `None` means no dim. Pure function of
+/// `(fade, now)` so the fade boundaries can be tested without sleeping.
+fn not_live_dim_alpha(fade: Option<DimFade>, now: Instant) -> f32 {
+    match fade {
+        None => 0.0,
+        Some(fade) => {
+            let elapsed = now.saturating_duration_since(fade.start).as_secs_f32();
+            if fade.fading_in {
+                (elapsed / (DIM_FADE_IN_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+            } else {
+                (1.0 - elapsed / (DIM_FADE_OUT_MS as f32 / 1000.0)).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Network pill entrance progress (0.0..=1.0) at time `now`: eases 0 → 1
+/// over `PILL_ENTRANCE_MS` from `since` (when the pill first became
+/// visible), and holds at 1.0. `None` (pill hidden) gives 0.0. Drives both
+/// the pill fade and its upward slide. Pure function of `(since, now)`.
+fn pill_entrance_alpha(since: Option<Instant>, now: Instant) -> f32 {
+    match since {
+        None => 0.0,
+        Some(since) => (
+            now.saturating_duration_since(since).as_secs_f32() / (PILL_ENTRANCE_MS as f32 / 1000.0)
+        )
+            .clamp(0.0, 1.0),
+    }
+}
+
 /// Lays out `text` without wrapping so callers can measure and paint it.
 fn layout_text(ctx: &egui::Context, text: &str, font_id: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
     ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, color))
+}
+
+/// Lays out `text` on one line, truncated with an ellipsis at `max_width`.
+pub(crate) fn layout_truncated(
+    ctx: &egui::Context,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font_id, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Paints a small downward caret ("opens a list") centred on `center`. Drawn
+/// as a triangle so it does not depend on the font having a "▾" glyph.
+fn paint_caret(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let half = size / 2.0;
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            center + Vec2::new(-half, -half * 0.55),
+            center + Vec2::new(half, -half * 0.55),
+            center + Vec2::new(0.0, half * 0.65),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Pill color for each network feed status (story 5.1).
+fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
+    match status {
+        NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
+        NetworkFeedStatus::Connecting => Color32::from_rgb(120, 180, 255),
+        NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
+        NetworkFeedStatus::NotPaired { .. } => Color32::from_rgb(255, 140, 60),
+        NetworkFeedStatus::HostUnreachable | NetworkFeedStatus::StreamFailed { .. } => {
+            Color32::from_rgb(255, 90, 90)
+        }
+    }
 }
 
 /// Scales a color's alpha by `factor` (clamped to 0..=1). Color32 stores
@@ -165,7 +271,61 @@ fn kvm_status_color(status: &str) -> Color32 {
     }
 }
 
-/// OSD capture information displayed in the top-right info bar.
+/// Screen rectangles (in points) of the top bar and its two list buttons, as
+/// drawn by the last [`Overlay::render`]. All `None` while the bar is hidden.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BarHits {
+    /// The whole bar.
+    pub bar: Option<Rect>,
+    /// Feed name + "F2" hint: opens the feeds list.
+    pub feeds: Option<Rect>,
+    /// "Apps" + "F3" hint: opens the apps list. GameStream feeds only.
+    pub apps: Option<Rect>,
+}
+
+/// Measures the rate of frames received by the window, over windows of one
+/// second. Takes `now` explicitly so it can be tested without sleeping.
+#[derive(Debug, Default)]
+struct FpsMeter {
+    window_start: Option<Instant>,
+    frames: u32,
+    last_frame: Option<Instant>,
+    fps: Option<u32>,
+}
+
+impl FpsMeter {
+    fn record(&mut self, frames: usize, now: Instant) {
+        if frames == 0 {
+            return;
+        }
+        self.last_frame = Some(now);
+        let Some(start) = self.window_start else {
+            // The first batch only opens the window: its frames arrived
+            // before there was anything to time them against.
+            self.window_start = Some(now);
+            return;
+        };
+        self.frames = self.frames.saturating_add(frames as u32);
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= Duration::from_secs(1) {
+            self.fps = Some((self.frames as f64 / elapsed.as_secs_f64()).round() as u32);
+            self.frames = 0;
+            self.window_start = Some(now);
+        }
+    }
+
+    /// The measured rate, or `None` before the first full second and after
+    /// two seconds without a frame.
+    fn fps(&self, now: Instant) -> Option<u32> {
+        let last = self.last_frame?;
+        if now.saturating_duration_since(last) > Duration::from_secs(2) {
+            return None;
+        }
+        self.fps
+    }
+}
+
+/// Capture information displayed in the top status bar.
 #[derive(Debug, Clone, Default)]
 pub struct OsdInfo {
     /// Device/capture card name.
@@ -199,7 +359,7 @@ impl OsdInfo {
 /// Overlay state for visual feedback.
 ///
 /// Manages feed flash, error overlay, pulse, telemetry, instability indicator,
-/// and a persistent OSD that fades out after inactivity.
+/// and a persistent OSD (the top status bar) that fades out after inactivity.
 pub struct Overlay {
     /// Bumped whenever overlay state changes — persistent (error state,
     /// instability, KVM status) and timed triggers (OSD start, toggle
@@ -223,11 +383,38 @@ pub struct Overlay {
     osd_visible_until: Option<Instant>,
     /// Current capture info shown in the OSD info bar.
     osd_info: OsdInfo,
+    /// Frame rate shown in the top bar.
+    fps: FpsMeter,
+    /// Codec shown in the top bar in place of the pixel format, when the
+    /// active feed's config pins one.
+    codec: Option<String>,
+    /// Whether the active feed has an app list (draws the "Apps" button).
+    apps_available: bool,
+    /// Title of the app the active GameStream feed is streaming.
+    app_title: Option<String>,
+    /// Key names shown as hints next to the feed name and "Apps".
+    feeds_key_hint: String,
+    apps_key_hint: String,
+    /// A list is open: the bar stays fully visible regardless of the timer.
+    bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
     kvm_toggle_flash: Option<(FeedbackColor, Instant)>,
     /// KVM connection status displayed in the bottom-left of the screen.
 
     pub kvm_connection_status: Option<String>,
+    /// Network (gamestream) feed status line shown in the bottom-left
+    /// (story 5.1). `None` for V4L2 and mock feeds — nothing new is drawn.
+    pub network_status: Option<NetworkFeedStatus>,
+    /// Running fade of the not-live dim over the picture. Set by
+    /// [`Overlay::set_network_status`] on a visible ↔ hidden transition;
+    /// see [`not_live_dim_alpha`].
+    dim_fade: Option<DimFade>,
+    /// When the network status pill (and its spinner) first became visible.
+    /// Drives the pill entrance fade/slide ([`pill_entrance_alpha`]) and the
+    /// spinner rotation phase; `None` while the pill is hidden. Not reset by
+    /// not-live → not-live changes, so the spinner keeps rotating smoothly
+    /// across a fresh reconnect countdown.
+    network_pill_since: Option<Instant>,
 }
 
 impl Default for Overlay {
@@ -242,8 +429,18 @@ impl Default for Overlay {
             instability: false,
             osd_visible_until: None, // OSD hidden by default
             osd_info: OsdInfo::default(),
+            fps: FpsMeter::default(),
+            codec: None,
+            apps_available: false,
+            app_title: None,
+            feeds_key_hint: "F2".to_string(),
+            apps_key_hint: "F3".to_string(),
+            bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
+            network_status: None,
+            dim_fade: None,
+            network_pill_since: None,
         }
     }
 }
@@ -304,6 +501,61 @@ impl Overlay {
         }
     }
 
+    /// Set the network feed status line shown in the bottom-left overlay
+    /// (story 5.1). `None` clears it — V4L2 and mock feeds show nothing.
+    /// The generation is bumped only on an actual change so the event loop's
+    /// redraw scheduling does not spin on repeated identical statuses.
+    /// The network status to draw, if any. A healthy stream ("Streaming")
+    /// draws nothing so the pill never covers the remote desktop; it only
+    /// appears while connecting, reconnecting, or when something is wrong.
+    fn visible_network_status(&self) -> Option<&NetworkFeedStatus> {
+        self.network_status
+            .as_ref()
+            .filter(|s| !matches!(s, NetworkFeedStatus::Streaming))
+    }
+
+    pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        if self.network_status != status {
+            let was_visible = self.visible_network_status().is_some();
+            self.network_status = status;
+            let now = Instant::now();
+            match (was_visible, self.visible_network_status().is_some()) {
+                // The pill appears: fade the dim in and animate the pill in.
+                (false, true) => {
+                    self.dim_fade = Some(DimFade { start: now, fading_in: true });
+                    self.network_pill_since = Some(now);
+                }
+                // The pill disappears: fade the dim out (revealing the new
+                // picture) and reset the entrance for a later appearance.
+                // The pill itself just stops being drawn.
+                (true, false) => {
+                    self.dim_fade = Some(DimFade { start: now, fading_in: false });
+                    self.network_pill_since = None;
+                }
+                // Not-live → not-live (e.g. Connecting → Reconnecting): the
+                // dim stays where it is and the pill does not re-enter, so
+                // the spinner keeps its phase across the countdown tick.
+                _ => {}
+            }
+            self.state_generation += 1;
+        }
+    }
+
+    /// Test/verification helper: backdate the network-status animation
+    /// timestamps (dim fade and pill entrance) by `d`, so a render right
+    /// after [`Overlay::set_network_status`] sees the animations as already
+    /// complete. Not part of the stable API — GPU render tests use it to
+    /// check the settled picture without sleeping.
+    #[doc(hidden)]
+    pub fn backdate_network_animations(&mut self, d: Duration) {
+        if let Some(fade) = &mut self.dim_fade {
+            fade.start = fade.start.checked_sub(d).unwrap_or_else(Instant::now);
+        }
+        if let Some(since) = &mut self.network_pill_since {
+            *since = since.checked_sub(d).unwrap_or_else(Instant::now);
+        }
+    }
+
     /// Counter bumped on overlay state changes: persistent ones (error state,
     /// instability, KVM connection status) and timed triggers (OSD start,
     /// toggle indicator, feed flash, pulse). Compare with the last rendered
@@ -351,6 +603,65 @@ impl Overlay {
             };
             self.state_generation += 1;
         }
+    }
+
+    /// Set the feed shown in the top bar. A different feed drops the previous
+    /// feed's resolution and frame rate until its own frames arrive. Cheap to
+    /// call every frame: allocates only when something changed.
+    pub fn set_feed(&mut self, name: &str, codec: Option<&str>) {
+        if self.osd_info.device_name != name {
+            self.osd_info = OsdInfo {
+                device_name: name.to_string(),
+                ..OsdInfo::default()
+            };
+            self.fps = FpsMeter::default();
+            self.state_generation += 1;
+        }
+        if self.codec.as_deref() != codec {
+            self.codec = codec.map(str::to_string);
+            self.state_generation += 1;
+        }
+    }
+
+    /// Set the active feed's app-list state for the top bar. Cheap to call
+    /// every frame: allocates only when something changed.
+    pub fn set_app_info(&mut self, available: bool, title: Option<&str>) {
+        if self.apps_available != available || self.app_title.as_deref() != title {
+            self.apps_available = available;
+            self.app_title = title.map(str::to_string);
+            self.state_generation += 1;
+        }
+    }
+
+    /// Set the hotkey names shown in the top bar.
+    pub fn set_key_hints(&mut self, feeds: &str, apps: &str) {
+        if self.feeds_key_hint != feeds || self.apps_key_hint != apps {
+            self.feeds_key_hint = feeds.to_string();
+            self.apps_key_hint = apps.to_string();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Keep the top bar up while a list is open. Unpinning (pick or Esc)
+    /// starts the usual visibility window, so the bar fades out from there.
+    pub fn set_bar_pinned(&mut self, pinned: bool) {
+        if self.bar_pinned != pinned {
+            self.bar_pinned = pinned;
+            self.state_generation += 1;
+            if !pinned {
+                self.show_osd();
+            }
+        }
+    }
+
+    /// Count frames received for the frame rate shown in the top bar.
+    pub fn record_frames(&mut self, frames: usize) {
+        self.fps.record(frames, Instant::now());
+    }
+
+    /// The network feed status last published for the active feed.
+    pub fn network_feed_status(&self) -> Option<&NetworkFeedStatus> {
+        self.network_status.as_ref()
     }
 
     /// Get the formatted OSD info string for rendering.
@@ -409,31 +720,90 @@ impl Overlay {
             || self.has_active_feedback()
             || self.has_kvm_toggle_flash()
             || self.has_telemetry()
+            || self.network_animation_live()
+    }
+
+    /// Whether a network-status animation is still running and needs
+    /// repaints while no video frames arrive: a dim fade in progress, the
+    /// pill entrance in progress, or the activity spinner visible (it
+    /// rotates continuously, so Connecting/Reconnecting keep frames coming;
+    /// the static error states do not).
+    fn network_animation_live(&self) -> bool {
+        let now = Instant::now();
+        let dim_running = match self.dim_fade {
+            Some(fade) => {
+                let budget = if fade.fading_in {
+                    DIM_FADE_IN_MS
+                } else {
+                    DIM_FADE_OUT_MS
+                };
+                now.saturating_duration_since(fade.start) < Duration::from_millis(budget)
+            }
+            None => false,
+        };
+        let entrance_running = self
+            .network_pill_since
+            .map(|since| {
+                now.saturating_duration_since(since) < Duration::from_millis(PILL_ENTRANCE_MS)
+            })
+            .unwrap_or(false);
+        dim_running || entrance_running || self.spinner_visible()
+    }
+
+    /// Whether the activity spinner is drawn: the visible status is one that
+    /// is still working toward a live stream (Connecting, Reconnecting).
+    /// Error states (NotPaired, HostUnreachable, StreamFailed) show none.
+    fn spinner_visible(&self) -> bool {
+        self.visible_network_status()
+            .map(|s| {
+                matches!(
+                    s,
+                    NetworkFeedStatus::Connecting | NetworkFeedStatus::Reconnecting { .. }
+                )
+            })
+            .unwrap_or(false)
     }
 
     /// Render the overlay using egui.
     ///
-    /// Draws the OSD info panel, KVM toggle indicator, feed flash, pulse, error
+    /// Draws the top status bar, KVM toggle indicator, feed flash, pulse, error
     /// overlay, instability border, KVM status pill, and telemetry strip as
-    /// painter-based egui areas on top of the video surface.
-    pub fn render(&self, ctx: &egui::Context) {
+    /// painter-based egui layers on top of the video surface. Returns where
+    /// the bar and its list buttons were drawn, for click handling.
+    pub fn render(&self, ctx: &egui::Context) -> BarHits {
         let viewport = ctx.content_rect();
 
         // A layer painter (not an egui::Area): Areas get an invisible sizing
         // pass on first show and a fade-in, which would hide or delay
         // short-lived indicators.
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
+        self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
-        self.render_osd_panel(&p, viewport);
+        let hits = self.render_top_bar(&p, viewport);
         self.render_toggle_indicator(&p, viewport);
         self.render_kvm_status_pill(&p, viewport);
+        self.render_network_status_pill(&p, viewport);
         self.telemetry.render(&p);
 
         // Note: Edge zone indicators are rendered separately by WindowManager
         // via Overlay::render_active_edges() to avoid borrow conflicts.
+        hits
+    }
+
+    /// Dims the whole picture while a network feed is not live (connecting,
+    /// switching apps, reconnecting, or failed), so the frozen last frame
+    /// does not look like a live stream. Painted first, under every other
+    /// overlay element.
+    fn render_not_live_dim(&self, p: &egui::Painter, viewport: Rect) {
+        // Alpha-driven rather than visibility-driven: the fade-out keeps
+        // painting over the picture while the (now live) stream is revealed.
+        let alpha = not_live_dim_alpha(self.dim_fade, Instant::now());
+        if alpha > 0.0 {
+            p.rect_filled(viewport, 0.0, with_alpha(NOT_LIVE_DIM, alpha));
+        }
     }
 
     /// Full-screen dim + red border + centred panel with the error message.
@@ -455,8 +825,9 @@ impl Overlay {
 
         // Centred panel with the error text.
         let text = error.to_string();
-        let galley = layout_text(p.ctx(), &text, FontId::proportional(22.0), COLOR_ERROR);
-        let pad = 16.0;
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), COLOR_ERROR);
+        let pad = 26.0 * s;
         let center = viewport.center();
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
@@ -483,118 +854,157 @@ impl Overlay {
             _ => return,
         };
         let text = format!("Feed {}", flash.feed);
-        let galley = layout_text(p.ctx(), &text, FontId::proportional(40.0), OVERLAY_TEXT);
-        let pad = 20.0;
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(64.0 * s), OVERLAY_TEXT);
+        let pad = 32.0 * s;
         let center = viewport.center();
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
-    /// Pulse confirmation dot in the top-right corner.
+    /// Pulse confirmation dot in the bottom-right corner.
     fn render_pulse(&self, p: &egui::Painter, viewport: Rect) {
         let pulse = match &self.pulse {
             Some(p) if p.start.elapsed() < Duration::from_millis(300) => p,
             _ => return,
         };
-        let corner = viewport.max - Vec2::splat(20.0);
-        p.circle_filled(corner, 8.0, pulse.color.egui_color());
+        let s = ui_scale(viewport);
+        let corner = viewport.max - Vec2::splat(32.0 * s);
+        p.circle_filled(corner, 13.0 * s, pulse.color.egui_color());
     }
 
-    /// Top-right OSD panel: status dot, device name, resolution/format line,
-    /// and KVM connection status. Fades out over the last `OSD_FADE_MS` of the
-    /// visibility window.
-    fn render_osd_panel(&self, p: &egui::Painter, viewport: Rect) {
-        // Fade alpha over the last OSD_FADE_MS of the visible window.
-        let fade = osd_alpha(self.osd_visible_until, Instant::now());
+    /// Whether the top bar is drawn: a list is open, or the OSD visibility
+    /// window has not run out.
+    fn bar_visible(&self) -> bool {
+        self.bar_pinned || self.is_osd_visible()
+    }
+
+    /// Full-width top status bar: status dot, feed name with the feeds-list
+    /// hint, app title, resolution · fps · format/codec, KVM status, and the
+    /// right-aligned apps-list hint. Fades out over the last `OSD_FADE_MS` of
+    /// the visibility window; stays opaque while a list is open.
+    fn render_top_bar(&self, p: &egui::Painter, viewport: Rect) -> BarHits {
+        let now = Instant::now();
+        let fade = if self.bar_pinned {
+            1.0
+        } else {
+            osd_alpha(self.osd_visible_until, now)
+        };
         if fade <= 0.0 {
-            return;
+            return BarHits::default();
         }
 
         let name = self.osd_info.device_name.as_str();
         let has_resolution = self.osd_info.width > 0 && self.osd_info.height > 0;
-        let resolution_line = if has_resolution {
-            Some(format!(
-                "{}×{} · {}",
-                self.osd_info.width, self.osd_info.height, self.osd_info.format
-            ))
-        } else {
-            None
-        };
-        let kvm_line = self.kvm_connection_status.as_deref();
-
-        if name.is_empty() && resolution_line.is_none() && kvm_line.is_none() {
-            return;
+        let kvm_status = self.kvm_connection_status.as_deref();
+        if name.is_empty() && !has_resolution && kvm_status.is_none() && !self.bar_pinned {
+            return BarHits::default();
         }
 
-        let name_font = FontId::proportional(15.0);
-        let small_font = FontId::proportional(13.0);
+        let s = ui_scale(viewport);
+        let height = bar_height(viewport);
+        let bar = Rect::from_min_size(viewport.min, Vec2::new(viewport.width(), height));
+        p.rect_filled(bar, 0.0, with_alpha(OVERLAY_PANEL_FILL, fade));
+
+        let mid = bar.center().y;
+        let font = FontId::proportional(BAR_TEXT_SIZE * s);
+        let small = FontId::proportional(BAR_SECONDARY_SIZE * s);
         let text_color = with_alpha(OVERLAY_TEXT, fade);
         let dim_color = with_alpha(OVERLAY_TEXT_DIM, fade);
+        let ctx = p.ctx();
+        let place = |x: f32, galley: std::sync::Arc<egui::Galley>, color: Color32| -> f32 {
+            let width = galley.size().x;
+            p.galley(Pos2::new(x, mid - galley.size().y / 2.0), galley, color);
+            x + width
+        };
 
-        let name_galley = layout_text(p.ctx(), name, name_font, text_color);
-        let resolution_galley = resolution_line
-            .as_deref()
-            .map(|s| layout_text(p.ctx(), s, small_font.clone(), dim_color));
-        let kvm_galley = kvm_line
-            .map(|s| layout_text(p.ctx(), s, small_font, with_alpha(kvm_status_color(s), fade)));
+        let edge = 20.0 * s;
+        let caret_size = 16.0 * s;
+        let caret_gap = 10.0 * s;
 
-        let pad = 10.0;
-        let dot_radius = 5.0;
-        let dot_gap = 8.0;
-        let line_gap = 4.0;
-
-        let text_width = name_galley
-            .size()
-            .x
-            .max(resolution_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0))
-            .max(kvm_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0));
-        let width = 2.0 * pad + 2.0 * dot_radius + dot_gap + text_width;
-        let height = 2.0 * pad
-            + name_galley.size().y.max(2.0 * dot_radius)
-            + resolution_galley.as_ref().map(|g| g.size().y + line_gap).unwrap_or(0.0)
-            + kvm_galley.as_ref().map(|g| g.size().y + line_gap).unwrap_or(0.0);
-
-        let panel = Rect::from_min_size(
-            Pos2::new(
-                viewport.max.x - OVERLAY_MARGIN - width,
-                viewport.min.y + OVERLAY_MARGIN,
-            ),
-            Vec2::new(width, height),
-        );
-        p.rect(
-            panel,
-            OVERLAY_CORNER_RADIUS,
-            with_alpha(OVERLAY_PANEL_FILL, fade),
-            Stroke::NONE,
-            StrokeKind::Middle,
-        );
-
-        // Status dot: green when a capture resolution is known, red otherwise.
-        let dot_color = if has_resolution { COLOR_OK } else { COLOR_ERROR };
-        let dot_center = Pos2::new(
-            panel.left() + pad + dot_radius,
-            panel.top() + pad + name_galley.size().y / 2.0,
-        );
-        p.circle_filled(dot_center, dot_radius, with_alpha(dot_color, fade));
-
-        // Text lines, left-aligned after the dot.
-        let text_x = panel.left() + pad + 2.0 * dot_radius + dot_gap;
-        let mut y = panel.top() + pad;
-        let name_height = name_galley.size().y;
-        p.galley(Pos2::new(text_x, y), name_galley, text_color);
-        y += name_height + line_gap;
-        if let Some(galley) = resolution_galley {
-            let line_height = galley.size().y;
-            p.galley(Pos2::new(text_x, y), galley, dim_color);
-            y += line_height + line_gap;
+        // Right end first: the segments on the left get whatever is left over.
+        let mut right = bar.right() - edge;
+        let mut hits = BarHits { bar: Some(bar), ..BarHits::default() };
+        if self.apps_available {
+            let label = layout_text(ctx, "Apps", font.clone(), text_color);
+            let key = layout_text(ctx, &self.apps_key_hint, small.clone(), dim_color);
+            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
+            let left = right - width;
+            let x = place(left, label, text_color);
+            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
+            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
+            hits.apps = Some(Rect::from_min_max(
+                Pos2::new(left - edge / 2.0, bar.top()),
+                Pos2::new(bar.right(), bar.bottom()),
+            ));
+            right = left - 32.0 * s;
         }
-        if let Some((status, galley)) = kvm_line.zip(kvm_galley) {
-            p.galley(Pos2::new(text_x, y), galley, with_alpha(kvm_status_color(status), fade));
+
+        // Status dot: the network status colour while a network feed is not
+        // streaming, otherwise green once a capture resolution is known.
+        let dot_color = match self.visible_network_status() {
+            Some(status) => network_status_color(status),
+            None if has_resolution => COLOR_OK,
+            None => COLOR_ERROR,
+        };
+        let dot_radius = 8.0 * s;
+        let mut x = bar.left() + edge;
+        p.circle_filled(Pos2::new(x + dot_radius, mid), dot_radius, with_alpha(dot_color, fade));
+        x += 2.0 * dot_radius + 14.0 * s;
+
+        let key = layout_text(ctx, &self.feeds_key_hint, small.clone(), dim_color);
+        let hint_width = 2.0 * caret_gap + caret_size + key.size().x;
+        let name_max = (bar.width() * 0.32).min(right - x - hint_width).max(0.0);
+        let name_galley = layout_truncated(ctx, name, font.clone(), text_color, name_max);
+        x = place(x, name_galley, text_color);
+        paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
+        x = place(x + 2.0 * caret_gap + caret_size, key, dim_color);
+        hits.feeds = Some(Rect::from_min_max(
+            bar.min,
+            Pos2::new(x + edge / 2.0, bar.bottom()),
+        ));
+
+        // Remaining segments, each behind a thin separator. A segment that
+        // does not fit is truncated; one with no useful room left is dropped.
+        let gap = 24.0 * s;
+        let mut segment = |text: &str, font: &FontId, color: Color32| {
+            let start = x + 2.0 * gap;
+            let room = right - start;
+            if text.is_empty() || room < 60.0 * s {
+                return;
+            }
+            p.vline(
+                x + gap,
+                egui::Rangef::new(mid - height * 0.25, mid + height * 0.25),
+                Stroke::new(1.0, with_alpha(Color32::from_white_alpha(50), fade)),
+            );
+            let galley = layout_truncated(ctx, text, font.clone(), color, room);
+            x = place(start, galley, color);
+        };
+
+        if self.apps_available {
+            if let Some(title) = &self.app_title {
+                segment(title, &font, text_color);
+            }
         }
+        if has_resolution {
+            let fps = self.fps.fps(now).map(|f| format!(" · {f} fps")).unwrap_or_default();
+            let format = self.codec.as_deref().unwrap_or(&self.osd_info.format);
+            let info = format!(
+                "{}×{}{} · {}",
+                self.osd_info.width, self.osd_info.height, fps, format
+            );
+            segment(&info, &small, dim_color);
+        }
+        if let Some(status) = kvm_status {
+            segment(status, &small, with_alpha(kvm_status_color(status), fade));
+        }
+
+        hits
     }
 
-    /// Top-centre pill announcing KVM state changes: "KVM ACTIVE" (green tint)
+    /// Top-centre pill, below the top bar, announcing KVM state changes: "KVM ACTIVE" (green tint)
     /// or "KVM PASSIVE" (amber tint), with a fade-in/hold/fade-out alpha envelope.
     fn render_toggle_indicator(&self, p: &egui::Painter, viewport: Rect) {
         let (color, start) = match self.kvm_toggle_flash {
@@ -614,41 +1024,76 @@ impl Overlay {
             _ => ("KVM PASSIVE", Color32::from_rgb(180, 120, 20)),
         };
 
-        let galley = layout_text(p.ctx(), label, FontId::proportional(18.0), with_alpha(Color32::WHITE, alpha));
-        let pad = Vec2::new(16.0, 8.0);
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), label, FontId::proportional(PILL_TEXT_SIZE * s), with_alpha(Color32::WHITE, alpha));
+        let pad = Vec2::new(18.0, 9.0) * s;
         let size = galley.size() + pad * 2.0;
-        let center = Pos2::new(viewport.center().x, viewport.min.y + OVERLAY_MARGIN + size.y / 2.0);
+        // Below the top bar, whether or not the bar is showing right now.
+        let top = viewport.min.y + bar_height(viewport) + OVERLAY_MARGIN;
+        let center = Pos2::new(viewport.center().x, top + size.y / 2.0);
         let pill = Rect::from_center_size(center, size);
         p.rect(pill, size.y / 2.0, with_alpha(tint, alpha), Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, Color32::WHITE);
     }
 
-    /// Small bottom-left pill with the KVM connection status, shown only when
-    /// the OSD panel is hidden and the status reports a problem ("Disconnected"
+    /// Bottom-left pill with the KVM connection status, shown only when the
+    /// top bar is hidden and the status reports a problem ("Disconnected"
     /// or an "Err..." message from window.rs), so problems stay visible. Other
     /// statuses ("Connected", "See-only") are not problems — drawing them here
     /// would leave the pill on screen permanently on see-only targets.
     fn render_kvm_status_pill(&self, p: &egui::Painter, viewport: Rect) {
-        if self.is_osd_visible() {
+        if self.bar_visible() {
             return;
         }
         let status = match &self.kvm_connection_status {
             Some(s) if s == "Disconnected" || s.starts_with("Err") => s.as_str(),
             _ => return,
         };
-        let color = kvm_status_color(status);
-        let galley = layout_text(p.ctx(), status, FontId::proportional(13.0), color);
-        let pad = Vec2::new(10.0, 5.0);
-        let size = galley.size() + pad * 2.0;
-        // Sit above the telemetry strip when it is visible.
-        let telemetry_offset = if self.has_telemetry() { 30.0 } else { 0.0 };
-        let bottom = viewport.max.y - OVERLAY_MARGIN - telemetry_offset;
-        let pill = Rect::from_min_size(
-            Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y),
-            size,
+        // Sit above the telemetry strip when it is visible, and above the
+        // network status pill when it is showing (story 5.1).
+        let mut bottom_offset = self.telemetry_offset(p.ctx(), viewport);
+        if let Some(net_status) = self.visible_network_status() {
+            bottom_offset += pill_size(p.ctx(), viewport, &net_status.display(), NETWORK_PILL_TEXT_SIZE).y
+                + PILL_GAP * ui_scale(viewport);
+        }
+        paint_status_pill(p, viewport, status, kvm_status_color(status), bottom_offset, PILL_TEXT_SIZE);
+    }
+
+    /// Bottom-left pill with the active network feed's status
+    /// (story 5.1): "Connecting…", a reconnect countdown, or a
+    /// pairing / reachability error. `None` (V4L2 and mock feeds) renders
+    /// nothing, and so does a healthy "Streaming" state (see `visible_network_status`).
+    fn render_network_status_pill(&self, p: &egui::Painter, viewport: Rect) {
+        let Some(status) = self.visible_network_status() else {
+            return;
+        };
+        let now = Instant::now();
+        let entrance = pill_entrance_alpha(self.network_pill_since, now);
+        if entrance <= 0.0 {
+            return;
+        }
+        let offset = self.telemetry_offset(p.ctx(), viewport);
+        paint_network_pill(
+            p,
+            viewport,
+            &status.display(),
+            network_status_color(status),
+            offset,
+            NETWORK_PILL_TEXT_SIZE,
+            self.spinner_visible(),
+            entrance,
+            self.network_pill_since.unwrap_or(now),
         );
-        p.rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        p.galley(pill.min + pad, galley, color);
+    }
+
+    /// How far the bottom-left pills move up to clear the telemetry strip.
+    fn telemetry_offset(&self, ctx: &egui::Context, viewport: Rect) -> f32 {
+        if !self.has_telemetry() {
+            return 0.0;
+        }
+        let s = ui_scale(viewport);
+        let line = layout_text(ctx, "0", FontId::proportional(TELEMETRY_TEXT_SIZE * s), Color32::WHITE);
+        line.size().y + 2.0 * TELEMETRY_PAD_Y * s + PILL_GAP * s
     }
 
     /// Render edge zone indicators given active edges and window size.
@@ -735,6 +1180,128 @@ impl Overlay {
     }
 }
 
+/// Vertical gap between stacked bottom-left elements, at scale 1.0.
+const PILL_GAP: f32 = 6.0;
+/// Telemetry strip text size and vertical padding, at scale 1.0.
+const TELEMETRY_TEXT_SIZE: f32 = 19.0;
+const TELEMETRY_PAD_Y: f32 = 8.0;
+
+/// Text size of the network status pill ("Connecting…", reconnect
+/// countdown) at scale 1.0 — larger than the other pills, since it is the
+/// main thing on screen while a stream is not live.
+const NETWORK_PILL_TEXT_SIZE: f32 = 30.0;
+/// Dim laid over the last video frame while a network feed is not live.
+const NOT_LIVE_DIM: Color32 = Color32::from_black_alpha(140);
+
+/// Dim fade-in (feed stops being live) and fade-out (feed goes live again),
+/// in milliseconds — the new picture is revealed by the fade-out.
+const DIM_FADE_IN_MS: u64 = 250;
+const DIM_FADE_OUT_MS: u64 = 400;
+
+/// Network pill entrance: fade-in duration and upward slide distance at
+/// scale 1.0, in milliseconds and points.
+const PILL_ENTRANCE_MS: u64 = 200;
+const PILL_SLIDE_PX: f32 = 12.0;
+
+/// Activity spinner: dot count, ring and dot radii at scale 1.0, and the
+/// rotation period.
+const SPINNER_DOTS: usize = 8;
+const SPINNER_RING_RADIUS: f32 = 9.0;
+const SPINNER_DOT_RADIUS: f32 = 3.0;
+const SPINNER_PERIOD_MS: u64 = 1000;
+
+/// Pill padding, proportional to its text size.
+fn pill_padding(viewport: Rect, text_size: f32) -> Vec2 {
+    Vec2::new(16.0, 8.0) * ui_scale(viewport) * (text_size / PILL_TEXT_SIZE)
+}
+
+/// Size of a bottom-left status pill holding `text` at `text_size`.
+fn pill_size(ctx: &egui::Context, viewport: Rect, text: &str, text_size: f32) -> Vec2 {
+    let font = FontId::proportional(text_size * ui_scale(viewport));
+    layout_text(ctx, text, font, Color32::WHITE).size() + pill_padding(viewport, text_size) * 2.0
+}
+
+/// Paints a bottom-left status pill, raised `bottom_offset` above the margin.
+fn paint_status_pill(
+    p: &egui::Painter,
+    viewport: Rect,
+    text: &str,
+    color: Color32,
+    bottom_offset: f32,
+    text_size: f32,
+) {
+    let font = FontId::proportional(text_size * ui_scale(viewport));
+    let galley = layout_text(p.ctx(), text, font, color);
+    let pad = pill_padding(viewport, text_size);
+    let size = galley.size() + pad * 2.0;
+    let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
+    let pill = Rect::from_min_size(Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y), size);
+    p.rect(pill, size.y / 2.0, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+    p.galley(pill.min + pad, galley, color);
+}
+
+/// Paints the bottom-left network status pill with its entrance animation:
+/// fades in over `PILL_ENTRANCE_MS` (`entrance` 0..=1) while sliding up
+/// `PILL_SLIDE_PX` (at scale 1) into place. When `spinner` is set, the pill
+/// leaves room on the left for the activity spinner ([`paint_spinner`]),
+/// whose phase is derived from `pill_since` (one rotation per second).
+#[allow(clippy::too_many_arguments)]
+fn paint_network_pill(
+    p: &egui::Painter,
+    viewport: Rect,
+    text: &str,
+    color: Color32,
+    bottom_offset: f32,
+    text_size: f32,
+    spinner: bool,
+    entrance: f32,
+    pill_since: Instant,
+) {
+    let s = ui_scale(viewport);
+    let font = FontId::proportional(text_size * s);
+    let galley = layout_text(p.ctx(), text, font, with_alpha(color, entrance));
+    let pad = pill_padding(viewport, text_size);
+    let spinner_room = if spinner {
+        2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s + PILL_GAP * s
+    } else {
+        0.0
+    };
+    let size = galley.size() + pad * 2.0 + Vec2::new(spinner_room, 0.0);
+    let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
+    // Entrance slide: start `PILL_SLIDE_PX` (scaled) below the final spot.
+    let slide = (1.0 - entrance) * PILL_SLIDE_PX * s;
+    let pill = Rect::from_min_size(
+        Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y + slide),
+        size,
+    );
+    p.rect(pill, size.y / 2.0, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
+    p.galley(pill.min + pad + Vec2::new(spinner_room, 0.0), galley, with_alpha(color, entrance));
+    if spinner {
+        let center = Pos2::new(pill.min.x + pad.x + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
+        let phase = (pill_since.elapsed().as_millis() as f32 % SPINNER_PERIOD_MS as f32)
+            / SPINNER_PERIOD_MS as f32
+            * std::f32::consts::TAU;
+        paint_spinner(p, center, s, color, phase);
+    }
+}
+
+/// The activity spinner: a ring of [`SPINNER_DOTS`] small dots inside the
+/// pill, the head dot bright and the trailing ones fading, rotating once per
+/// second (`phase` in radians, 0..=TAU). Painted dot by dot with
+/// `circle_filled` — no `Vec`/`Shape` allocation of its own.
+fn paint_spinner(p: &egui::Painter, center: Pos2, scale: f32, color: Color32, phase: f32) {
+    let ring = SPINNER_RING_RADIUS * scale;
+    let dot = SPINNER_DOT_RADIUS * scale;
+    let step = std::f32::consts::TAU / SPINNER_DOTS as f32;
+    for i in 0..SPINNER_DOTS {
+        let angle = phase - i as f32 * step;
+        let pos = center + Vec2::new(angle.cos(), angle.sin()) * ring;
+        // Head (i = 0) fully bright, trailing dots fading around the ring.
+        let fade = 1.0 - i as f32 / SPINNER_DOTS as f32;
+        p.circle_filled(pos, dot, with_alpha(color, fade));
+    }
+}
+
 /// Feed ID flash overlay.
 struct FeedFlash {
     feed: usize,
@@ -798,8 +1365,9 @@ impl TelemetryStrip {
             .map(|(label, value)| format!("{}: {}", label, value))
             .collect::<Vec<_>>()
             .join("  ");
-        let galley = layout_text(p.ctx(), &text, FontId::proportional(12.0), OVERLAY_TEXT_DIM);
-        let pad = Vec2::new(10.0, 5.0);
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(TELEMETRY_TEXT_SIZE * s), OVERLAY_TEXT_DIM);
+        let pad = Vec2::new(16.0, TELEMETRY_PAD_Y) * s;
         let size = galley.size() + pad * 2.0;
         let strip = Rect::from_min_size(
             Pos2::new(
@@ -831,7 +1399,9 @@ mod tests {
             time: Some(time),
             ..Default::default()
         };
-        let output = ctx.run_ui(raw_input(0.0), |ctx| overlay.render(ctx.ctx()));
+        let output = ctx.run_ui(raw_input(0.0), |ctx| {
+            overlay.render(ctx.ctx());
+        });
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect_shape(&clipped.shape, &mut texts);
@@ -885,6 +1455,194 @@ mod tests {
         let all = joined(&texts);
         assert!(all.contains("Cam"), "shapes: {texts:?}");
         assert!(all.contains("1920×1080"), "shapes: {texts:?}");
+    }
+
+    /// Renders `overlay` headlessly at 1920x1080 and returns the bar geometry
+    /// together with the text shapes.
+    fn rendered_bar(overlay: &Overlay) -> (BarHits, Vec<(String, Pos2, Vec2)>) {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut hits = BarHits::default();
+        let output = ctx.run_ui(raw, |ui| hits = overlay.render(ui.ctx()));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut texts);
+        }
+        (hits, texts)
+    }
+
+    fn gamestream_bar() -> Overlay {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("my-server", Some("HEVC"));
+        overlay.update_osd_info("my-server", 1920, 1080, true);
+        overlay.set_app_info(true, Some("Steam Big Picture"));
+        overlay.set_kvm_connection_status("Connected".to_string());
+        overlay
+    }
+
+    #[test]
+    fn top_bar_is_full_width_and_64_px_at_1080p() {
+        let mut overlay = gamestream_bar();
+        overlay.show_osd();
+        let (hits, _) = rendered_bar(&overlay);
+        assert_eq!(hits.bar, Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 64.0))));
+    }
+
+    #[test]
+    fn top_bar_shows_its_segments_left_to_right() {
+        let mut overlay = gamestream_bar();
+        overlay.show_osd();
+        let (hits, texts) = rendered_bar(&overlay);
+        let x_of = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?}: {texts:?}"))
+                .1
+                .x
+        };
+        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3"];
+        for pair in order.windows(2) {
+            assert!(x_of(pair[0]) < x_of(pair[1]), "{} must be left of {}", pair[0], pair[1]);
+        }
+        assert!(joined(&texts).contains("HEVC"), "pinned codec replaces the pixel format");
+        assert!(!joined(&texts).contains("YUYV"));
+
+        let feeds = hits.feeds.expect("feeds button");
+        let apps = hits.apps.expect("apps button");
+        assert!(feeds.min.x == 0.0 && feeds.max.x < 960.0, "{feeds:?}");
+        assert!(apps.max.x == 1920.0 && apps.min.x > 960.0, "{apps:?}");
+    }
+
+    #[test]
+    fn top_bar_has_no_apps_button_without_an_app_list() {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("Cam Link", None);
+        overlay.update_osd_info("Cam Link", 1920, 1080, true);
+        overlay.show_osd();
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.apps.is_none());
+        assert!(!joined(&texts).contains("Apps"));
+        assert!(joined(&texts).contains("YUYV"), "no pinned codec: pixel format is shown");
+    }
+
+    #[test]
+    fn top_bar_text_is_24_and_20_points_at_1080p() {
+        let mut overlay = gamestream_bar();
+        overlay.show_osd();
+        let (_, texts) = rendered_bar(&overlay);
+        let ctx = egui::Context::default();
+        let mut heights = (0.0, 0.0);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let h = |size| layout_text(ui.ctx(), "A", FontId::proportional(size), Color32::WHITE).size().y;
+            heights = (h(24.0), h(20.0));
+        });
+        let height_of = |needle: &str| {
+            texts.iter().find(|(t, _, _)| t.contains(needle)).expect("text drawn").2.y
+        };
+        assert_eq!(height_of("my-server"), heights.0);
+        assert_eq!(height_of("Connected"), heights.1);
+    }
+
+    #[test]
+    fn hidden_bar_draws_nothing_and_has_no_buttons() {
+        let overlay = gamestream_bar();
+        let (hits, texts) = rendered_bar(&overlay);
+        assert_eq!(hits, BarHits::default());
+        assert!(!joined(&texts).contains("my-server"), "{texts:?}");
+    }
+
+    // R6-11: an open list keeps the bar up past the timer; closing it starts
+    // the normal visibility window.
+    #[test]
+    fn pinned_bar_stays_up_and_fades_after_unpin() {
+        let mut overlay = gamestream_bar();
+        overlay.set_bar_pinned(true);
+        overlay.osd_visible_until = Some(Instant::now() - Duration::from_secs(10));
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.bar.is_some());
+        assert!(joined(&texts).contains("my-server"));
+
+        overlay.set_bar_pinned(false);
+        assert!(overlay.is_osd_visible(), "unpin re-arms the 3 s window");
+        overlay.osd_visible_until = Some(Instant::now() - Duration::from_millis(1));
+        let (hits, _) = rendered_bar(&overlay);
+        assert_eq!(hits, BarHits::default());
+    }
+
+    #[test]
+    fn pinned_bar_suppresses_the_kvm_problem_pill() {
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        overlay.set_bar_pinned(true);
+        let (_, texts) = rendered_bar(&overlay);
+        let drawn = texts.iter().filter(|(t, _, _)| t == "Disconnected").count();
+        assert!(drawn <= 1, "status must not be drawn in both the bar and the pill: {texts:?}");
+        assert!(texts.iter().all(|(t, pos, _)| t != "Disconnected" || pos.y < 64.0), "{texts:?}");
+    }
+
+    #[test]
+    fn toggle_pill_sits_below_the_bar() {
+        let mut overlay = gamestream_bar();
+        overlay.show_osd();
+        overlay.show_toggle_indicator(true);
+        // Past the 30 ms fade-in so the label is drawn.
+        overlay.kvm_toggle_flash = Some((FeedbackColor::Green, Instant::now() - Duration::from_millis(200)));
+        let (hits, texts) = rendered_bar(&overlay);
+        let bar = hits.bar.expect("bar");
+        let pill = texts.iter().find(|(t, _, _)| t == "KVM ACTIVE").expect("pill text");
+        assert!(pill.1.y > bar.max.y, "pill text at {:?} overlaps the bar {bar:?}", pill.1);
+    }
+
+    #[test]
+    fn set_feed_drops_the_previous_feeds_resolution() {
+        let mut overlay = gamestream_bar();
+        overlay.set_feed("Cam Link", None);
+        overlay.show_osd();
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("Cam Link"));
+        assert!(!joined(&texts).contains("1920×1080"), "{texts:?}");
+    }
+
+    #[test]
+    fn bar_setters_bump_generation_only_on_change() {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("A", Some("HEVC"));
+        overlay.set_app_info(true, Some("Desktop"));
+        let gen = overlay.state_generation();
+        overlay.set_feed("A", Some("HEVC"));
+        overlay.set_app_info(true, Some("Desktop"));
+        overlay.set_key_hints("F2", "F3");
+        overlay.set_bar_pinned(false);
+        assert_eq!(overlay.state_generation(), gen);
+        overlay.set_app_info(true, Some("Steam"));
+        assert_eq!(overlay.state_generation(), gen + 1);
+    }
+
+    #[test]
+    fn fps_meter_measures_over_one_second() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut meter = FpsMeter::default();
+        assert_eq!(meter.fps(t0), None);
+        meter.record(1, t0);
+        meter.record(30, t0 + ms(500));
+        assert_eq!(meter.fps(t0 + ms(500)), None, "no rate before a full second");
+        meter.record(30, t0 + ms(1000));
+        assert_eq!(meter.fps(t0 + ms(1000)), Some(60));
+        assert_eq!(meter.fps(t0 + ms(3100)), None, "stale after 2 s without frames");
+    }
+
+    #[test]
+    fn overlay_scale_follows_window_height() {
+        let at = |h: f32| ui_scale(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, h)));
+        assert_eq!(at(1080.0), 1.0);
+        assert_eq!(at(2160.0), 2.0);
+        assert_eq!(at(480.0), 0.75);
     }
 
     #[test]
@@ -1165,5 +1923,239 @@ mod tests {
         assert!(!overlay.needs_repaint(), "stale telemetry must not force repaints");
         let texts = rendered_texts(&overlay);
         assert!(!joined(&texts).contains("FPS"), "stale telemetry must not render: {texts:?}");
+    }
+
+    #[test]
+    fn network_status_none_renders_nothing() {
+        let overlay = Overlay::default();
+        assert_eq!(overlay.network_status, None);
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("Streaming"), "shapes: {texts:?}");
+    }
+
+    #[test]
+    fn network_status_streaming_renders_nothing() {
+        // A healthy stream must not cover the remote desktop (live test,
+        // 2026-12-17): the pill only shows for transient and error states.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("Streaming"), "Streaming pill drawn: {texts:?}");
+    }
+
+    #[test]
+    fn network_status_renders_each_state() {
+        let states: [(NetworkFeedStatus, &str); 4] = [
+            (NetworkFeedStatus::Connecting, "Connecting…"),
+            (
+                NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
+                "Not paired — run project-x pair 10.0.0.9",
+            ),
+            (NetworkFeedStatus::HostUnreachable, "Host unreachable"),
+            (
+                NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 },
+                "Reconnecting in 2s (attempt 2)",
+            ),
+        ];
+        for (status, expected) in states {
+            let mut overlay = Overlay::default();
+            overlay.set_network_status(Some(status));
+            let texts = rendered_texts(&overlay);
+            assert!(joined(&texts).contains(expected), "missing {expected:?}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn set_network_status_bumps_generation_only_on_change() {
+        let mut overlay = Overlay::default();
+        let gen0 = overlay.state_generation();
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming)); // identical — no bump
+        assert_eq!(overlay.state_generation(), gen0 + 1);
+        overlay.set_network_status(None);
+        assert_eq!(overlay.state_generation(), gen0 + 2);
+        assert_eq!(overlay.network_status, None);
+    }
+
+    #[test]
+    fn kvm_and_network_pills_stack_without_overlap() {
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        overlay.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+        let texts = rendered_texts(&overlay);
+        let kvm = texts
+            .iter()
+            .find(|(t, _, _)| t == "Disconnected")
+            .expect("KVM pill text");
+        let net = texts
+            .iter()
+            .find(|(t, _, _)| t == "Host unreachable")
+            .expect("network pill text");
+        // egui y grows downward: the network pill sits at the very bottom,
+        // the KVM pill is pushed above it — so net y > kvm y.
+        assert!(
+            net.1.y > kvm.1.y,
+            "network pill ({:?}) must sit below the KVM pill ({:?})",
+            net.1,
+            kvm.1
+        );
+    }
+
+    /// Runs `overlay.render` headlessly on a 1280x720 screen and collects
+    /// every circle shape (center, radius) — used to check the spinner dots.
+    fn rendered_circles(overlay: &Overlay) -> Vec<(Pos2, f32)> {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw_input, |ctx| {
+            overlay.render(ctx.ctx());
+        });
+        let mut circles = Vec::new();
+        for clipped in &output.shapes {
+            collect_circles(&clipped.shape, &mut circles);
+        }
+        circles
+    }
+
+    /// Walks the shape tree collecting circle shapes.
+    fn collect_circles(shape: &Shape, out: &mut Vec<(Pos2, f32)>) {
+        match shape {
+            Shape::Circle(c) => out.push((c.center, c.radius)),
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_circles(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn not_live_dim_alpha_boundaries() {
+        let t0 = Instant::now();
+        // No fade recorded: no dim.
+        assert_eq!(not_live_dim_alpha(None, t0), 0.0);
+
+        // Fade-in: 0 at the start, 0.5 at the midpoint, 1.0 at the end and
+        // held afterwards (a not-live → not-live change keeps it at full).
+        let fade_in = DimFade { start: t0, fading_in: true };
+        assert_eq!(not_live_dim_alpha(Some(fade_in), t0), 0.0);
+        let mid = not_live_dim_alpha(Some(fade_in), t0 + Duration::from_millis(DIM_FADE_IN_MS / 2));
+        assert!((mid - 0.5).abs() < 1e-6, "mid fade-in {mid}");
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_in), t0 + Duration::from_millis(DIM_FADE_IN_MS)),
+            1.0
+        );
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_in), t0 + Duration::from_millis(DIM_FADE_IN_MS * 4)),
+            1.0
+        );
+
+        // Fade-out: 1.0 at the start, 0.5 at the midpoint, 0.0 at the end
+        // and held afterwards.
+        let fade_out = DimFade { start: t0, fading_in: false };
+        assert_eq!(not_live_dim_alpha(Some(fade_out), t0), 1.0);
+        let mid = not_live_dim_alpha(Some(fade_out), t0 + Duration::from_millis(DIM_FADE_OUT_MS / 2));
+        assert!((mid - 0.5).abs() < 1e-6, "mid fade-out {mid}");
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_out), t0 + Duration::from_millis(DIM_FADE_OUT_MS)),
+            0.0
+        );
+        assert_eq!(
+            not_live_dim_alpha(Some(fade_out), t0 + Duration::from_millis(DIM_FADE_OUT_MS * 4)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn pill_entrance_alpha_boundaries() {
+        let t0 = Instant::now();
+        // Pill hidden: no entrance.
+        assert_eq!(pill_entrance_alpha(None, t0), 0.0);
+        let since = Some(t0);
+        assert_eq!(pill_entrance_alpha(since, t0), 0.0);
+        let mid = pill_entrance_alpha(since, t0 + Duration::from_millis(PILL_ENTRANCE_MS / 2));
+        assert!((mid - 0.5).abs() < 1e-6, "mid entrance {mid}");
+        assert_eq!(pill_entrance_alpha(since, t0 + Duration::from_millis(PILL_ENTRANCE_MS)), 1.0);
+        assert_eq!(
+            pill_entrance_alpha(since, t0 + Duration::from_millis(PILL_ENTRANCE_MS * 3)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn set_network_status_drives_dim_fade() {
+        let mut overlay = Overlay::default();
+        assert!(!overlay.needs_repaint(), "a default overlay must not force repaints");
+
+        // Live → not live: the dim fade-in and the pill entrance start.
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        assert!(overlay.needs_repaint(), "dim fade-in + pill entrance + spinner must drive repaints");
+
+        // Not-live → not-live: no re-entry; the spinner keeps frames coming.
+        overlay.set_network_status(Some(NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 3 }));
+        assert!(overlay.needs_repaint(), "the spinner must keep repaints coming");
+
+        // Backdated: dim and entrance are settled, but the spinner still
+        // rotates, so repaints continue.
+        overlay.backdate_network_animations(Duration::from_secs(2));
+        assert!(overlay.needs_repaint(), "spinner visible → still repainting");
+        assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 1.0);
+
+        // Live again: the dim fades out (repaints while running), then the
+        // overlay goes completely static.
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert!(overlay.needs_repaint(), "the dim fade-out must drive repaints");
+        overlay.backdate_network_animations(Duration::from_millis(DIM_FADE_OUT_MS + 100));
+        assert!(!overlay.needs_repaint(), "a settled live state must not burn frames");
+        assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 0.0);
+    }
+
+    #[test]
+    fn static_error_state_settles_without_repaints() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+        assert!(overlay.needs_repaint(), "dim fade-in + pill entrance drive repaints");
+        // Error states show no spinner: once the entrance and the dim fade
+        // are done, nothing animates and no frames are requested.
+        overlay.backdate_network_animations(Duration::from_secs(2));
+        assert!(!overlay.spinner_visible());
+        assert!(!overlay.needs_repaint(), "a settled error state must not burn frames");
+        assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 1.0);
+    }
+
+    #[test]
+    fn pill_entrance_restarts_after_going_live() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        let first = overlay.network_pill_since;
+        assert!(first.is_some());
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert_eq!(overlay.network_pill_since, None, "a hidden pill has no entrance timestamp");
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        let second = overlay.network_pill_since;
+        assert!(second.is_some());
+        assert!(second > first, "a new appearance must animate in again");
+    }
+
+    #[test]
+    fn connecting_renders_spinner_circles_but_errors_do_not() {
+        let mut connecting = Overlay::default();
+        connecting.set_network_status(Some(NetworkFeedStatus::Connecting));
+        connecting.backdate_network_animations(Duration::from_millis(PILL_ENTRANCE_MS + 10));
+        let circles = rendered_circles(&connecting);
+        assert_eq!(circles.len(), SPINNER_DOTS, "the spinner ring dots are missing: {circles:?}");
+
+        let mut error = Overlay::default();
+        error.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+        error.backdate_network_animations(Duration::from_millis(PILL_ENTRANCE_MS + 10));
+        assert!(
+            rendered_circles(&error).is_empty(),
+            "error states must not draw a spinner"
+        );
     }
 }

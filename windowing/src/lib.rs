@@ -6,12 +6,19 @@ pub mod config;
 pub mod monitor;
 pub mod window;
 pub mod input;
+pub mod input_sink;
+pub mod gamestream_sink;
 pub mod kvm_gesture;
 pub mod kvm_manager;
 pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
 pub mod overlay;
+pub mod network_status;
+pub mod cursor_dot;
+mod shortcut_inhibit;
+pub mod app_menu;
+pub mod feed_menu;
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, TargetKvmState};
@@ -33,7 +40,10 @@ pub use trigger_latency::{
 };
 pub use window::DeviceStatus;
 pub use state_saver::StateSaver;
-pub use overlay::{Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
+pub use overlay::{BarHits, Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
+pub use network_status::NetworkFeedStatus;
+pub use app_menu::{AppMenuItem, AppMenuState};
+pub use feed_menu::{FeedInfo, FeedKind, FeedStatusEvent};
 pub use kvm_gesture::{KvmState, CtrlGestureDetector};
 
 // Device event telemetry
