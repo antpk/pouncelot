@@ -39,10 +39,11 @@ pub fn should_show(
     if !enabled {
         return false;
     }
-    if kvm_active {
-        return enabled_in_kvm;
+    if kvm_active && !enabled_in_kvm {
+        return false;
     }
-    // Non-KVM: only while the system cursor is hidden.
+    // Only while the system cursor is hidden, in both modes: where the real
+    // cursor shows (edge zones, top bar, open lists) a dot would double it.
     !system_cursor_visible
 }
 
@@ -159,7 +160,6 @@ mod tests {
     #[test]
     fn should_show_non_kvm_only_when_cursor_hidden() {
         assert!(should_show(true, true, false, false));
-        assert!(should_show(true, true, false, false) || !should_show(true, true, false, false));
         assert!(!should_show(true, true, false, true));
         // The KVM switch is irrelevant while KVM is off.
         assert!(should_show(true, false, false, false));
@@ -168,10 +168,10 @@ mod tests {
 
     #[test]
     fn should_show_kvm_uses_kvm_switch() {
-        // With KVM active the dot follows cursor_dot_in_kvm regardless of the
-        // master visibility rule (the real cursor drives the target desktop).
+        // With KVM active the dot needs cursor_dot_in_kvm, and still never
+        // doubles a visible system cursor (e.g. in an edge zone).
         assert!(should_show(true, true, true, false));
-        assert!(should_show(true, true, true, true));
+        assert!(!should_show(true, true, true, true));
         assert!(!should_show(true, false, true, false));
         assert!(!should_show(true, false, true, true));
     }
