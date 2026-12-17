@@ -2814,8 +2814,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 if self.wm.update_cursor_visibility() {
                     self.wm.apply_cursor_visibility();
                 }
-                // Show OSD when cursor enters edge zone
-                if !self.wm.input_manager.active_edges().is_empty() {
+                // Show OSD when cursor enters edge zone — but not while KVM
+                // is forwarding: then the pointer is driving the target's
+                // desktop, and its edges (taskbar, window corners) are the
+                // target's, so the info panel would keep popping up over it.
+                if !self.wm.kvm_active_state() && !self.wm.input_manager.active_edges().is_empty() {
                     if let Some(ref mut overlay) = self.wm.overlay {
                         overlay.show_osd();
                     }
