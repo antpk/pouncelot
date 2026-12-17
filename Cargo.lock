@@ -4354,6 +4354,9 @@ dependencies = [
  "serde",
  "serde_yaml_ng",
  "tempfile",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "winit",
 ]

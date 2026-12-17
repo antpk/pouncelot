@@ -15,6 +15,7 @@ pub mod state_saver;
 pub mod renderer;
 pub mod overlay;
 pub mod network_status;
+mod shortcut_inhibit;
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, TargetKvmState};

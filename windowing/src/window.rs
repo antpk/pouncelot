@@ -25,6 +25,7 @@ use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{ErrorState, Overlay};
 use crate::renderer::Renderer;
+use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
 use crate::DeviceStateRequest;
@@ -203,6 +204,9 @@ pub struct WindowManager {
     /// Whether the Project X window currently has focus.
     /// The toggle gesture only fires when this is true.
     focused: bool,
+    /// Compositor shortcut inhibitor, held while KVM is Active and the window
+    /// is focused. Synced on state changes only, never per tick.
+    shortcut_inhibit: ShortcutInhibit,
 }
 
 impl WindowManager {
@@ -263,7 +267,20 @@ impl WindowManager {
             kvm_state: KvmState::Passive,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
             focused: false,
+            shortcut_inhibit: ShortcutInhibit::default(),
         }
+    }
+
+    /// Hold the compositor shortcut inhibitor iff KVM is Active and the
+    /// window is focused. Call after anything that changes either input.
+    fn sync_shortcut_inhibit(&mut self) {
+        let kvm_active = self.kvm_active_state();
+        self.shortcut_inhibit.sync(kvm_active, self.focused);
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        self.sync_shortcut_inhibit();
     }
 
     /// Set the feed switch sender for communicating with the capture thread.
@@ -368,6 +385,7 @@ impl WindowManager {
                 }
             }
         }
+        self.sync_shortcut_inhibit();
     }
 
     /// Whether KVM forwarding is currently active.
@@ -414,6 +432,7 @@ impl WindowManager {
             (KvmState::Active, KvmState::Passive) => self.toggle_to_passive(),
             _ => {}
         }
+        self.sync_shortcut_inhibit();
     }
 
     /// Transition to Active: enable forwarding and notify the input forwarder.
@@ -1439,6 +1458,8 @@ impl WindowManager {
                     warn!("KVM switch failed: {}", e);
                 }
             }
+            // KVM state is per target: the new one may be Passive.
+            self.sync_shortcut_inhibit();
 
             // Reset mouse tracking for the new target.
             if let Some(ref mut manager) = self.kvm_manager {
@@ -1828,6 +1849,8 @@ impl WindowAppHandler {
         // The egui-wgpu renderer is created lazily in render(), on the actual
         // surface texture format (see `egui_renderer` field docs).
 
+        self.wm.shortcut_inhibit.attach(&window);
+        self.wm.sync_shortcut_inhibit();
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
         self.wm.overlay = Some(Overlay::default());
@@ -2605,7 +2628,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     self.wm.reset_kvm_mouse_state();
                 }
                 
-                self.wm.focused = *focused;
+                self.wm.set_focused(*focused);
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.wm.renderer {
@@ -2622,6 +2645,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::Destroyed => {
+                self.wm.shortcut_inhibit.shutdown();
                 // Bug 3: Best-effort ReleaseAll on exit to prevent stuck keys on target.
                 if self.wm.kvm_active_state() {
                     debug!("KVM: app exiting — best-effort ReleaseAll to prevent stuck keys");
@@ -2779,6 +2803,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, cmd: WindowCommand) {
         match cmd {
             WindowCommand::Shutdown => {
+                self.wm.shortcut_inhibit.shutdown();
                 // Best-effort KVM cleanup before exit: release any keys the
                 // user may still be holding down and stop forwarding on the
                 // current target. Errors are ignored (the app is exiting);
@@ -2794,6 +2819,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             }
             _ => { self.handle_window_command(cmd); }
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Exit paths that bypass Shutdown/Destroyed. The handler outlives the
+        // event loop, so the inhibitor must go now, not on drop.
+        self.wm.shortcut_inhibit.shutdown();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -4939,6 +4970,58 @@ mod tests {
         assert!(wm.pending_old_target_releases.is_empty());
         assert_eq!(new.take(), vec![], "nothing is sent to the new target");
         assert_eq!(legacy.take(), vec![], "the manager's target wins over the legacy sink");
+    }
+
+    #[test]
+    fn shortcut_inhibit_follows_kvm_state_focus_feed_switch_and_shutdown() {
+        use crate::shortcut_inhibit::tests::{Call as Inhibit, FakeBackend};
+
+        let fake = FakeBackend::default();
+        let (mut wm, _legacy) = wm_with_fake_sink();
+        wm.set_kvm_manager(KvmManager::with_sinks(vec![
+            Box::new(RecordingSink::default()),
+            Box::new(RecordingSink::default()),
+        ]));
+        wm.shortcut_inhibit.attach_backend(fake.boxed());
+
+        // KVM on while unfocused: nothing held until focus arrives.
+        wm.set_focused(false);
+        wm.set_kvm_state(KvmState::Active);
+        assert_eq!(fake.take(), vec![]);
+        wm.set_focused(true);
+        assert_eq!(fake.take(), vec![Inhibit::Acquire]);
+        wm.set_focused(true);
+        assert_eq!(fake.take(), vec![]);
+
+        // Focus loss and regain.
+        wm.set_focused(false);
+        assert_eq!(fake.take(), vec![Inhibit::Release]);
+        wm.set_focused(true);
+        assert_eq!(fake.take(), vec![Inhibit::Acquire]);
+
+        // KVM off and on through both setters.
+        wm.set_kvm_state(KvmState::Passive);
+        assert_eq!(fake.take(), vec![Inhibit::Release]);
+        wm.set_kvm_active(true);
+        assert_eq!(fake.take(), vec![Inhibit::Acquire]);
+        wm.set_kvm_active(false);
+        assert_eq!(fake.take(), vec![Inhibit::Release]);
+        wm.set_kvm_state(KvmState::Active);
+        assert_eq!(fake.take(), vec![Inhibit::Acquire]);
+
+        // Feed switch from the Active target to a Passive one.
+        wm.switch_feed(2);
+        assert!(!wm.kvm_active());
+        assert_eq!(fake.take(), vec![Inhibit::Release]);
+
+        // Exit while held.
+        wm.set_kvm_state(KvmState::Active);
+        assert_eq!(fake.take(), vec![Inhibit::Acquire]);
+        wm.shortcut_inhibit.shutdown();
+        assert_eq!(fake.take(), vec![Inhibit::Release, Inhibit::Dropped]);
+        wm.set_focused(false);
+        wm.set_focused(true);
+        assert_eq!(fake.take(), vec![]);
     }
 
     #[test]
