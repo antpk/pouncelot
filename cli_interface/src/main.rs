@@ -249,8 +249,21 @@ fn feed_info(device: &project_x_config::ConfigDevice) -> windowing::FeedInfo {
     windowing::FeedInfo { name: device.name.clone(), kind }
 }
 
+/// Whether a GameStream setup failure is terminal for the automatic
+/// reconnect (story 5.1): an unpaired host can never be fixed by retrying,
+/// so the capture loop should park immediately instead of flashing
+/// "Reconnecting" for one round only to park again. Every other failure
+/// (offline host, TLS, launch refusal, ...) is worth retrying.
+fn setup_failure_parks_reconnect(err: &NetworkFeedError) -> bool {
+    matches!(err, NetworkFeedError::NotPaired { .. })
+}
+
 /// Create a VideoCapture for a specific device index (feed).
 /// This is the primary function used by both initial capture and feed switching.
+///
+/// `not_paired` is set to `true` when the GameStream setup failed because
+/// the host is not paired — the caller should then park the automatic
+/// reconnect (see [`setup_failure_parks_reconnect`]).
 #[allow(unused_mut)]
 fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
@@ -259,6 +272,7 @@ fn create_capture_for_feed(
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     app_overrides: &std::collections::HashMap<String, String>,
+    not_paired: &mut bool,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<VideoCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
@@ -308,6 +322,9 @@ fn create_capture_for_feed(
                 // Story 5.2: no session, no menu — clear the app list.
                 publish_app_list(proxy, false, Vec::new(), None);
                 publish_network_status(proxy, Some(e.status()));
+                // Story 5.1: tell the caller when retrying is pointless so
+                // it can park the auto-reconnect right away.
+                *not_paired = setup_failure_parks_reconnect(&e);
                 return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
             }
         }
@@ -713,20 +730,23 @@ fn spawn_capture_thread(
         // (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; reset
         // after a successful connection.
         let mut reconnect_backoff = ReconnectBackoff::default();
-        // Set when automatic reconnect gave up (unpaired host, or interrupted
-        // by a feed switch/shutdown). Cleared by any user-driven (re)start of
-        // the feed, so re-selecting it or picking an app tries again.
-        // Mock capture never opens a session, so it must not auto-reconnect.
-        let mut reconnect_parked = use_mock_capture();
         #[cfg(feature = "telemetry")]
         let telemetry_clone = telemetry_logger.clone();
-        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, #[cfg(feature = "telemetry")] telemetry_clone) {
+        let mut not_paired = false;
+        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
             Ok(c) => c,
             Err(e) => {
                 error!("Failed to create capture: {}", e);
                 return;
             }
         };
+        // Set when automatic reconnect gave up (unpaired host, or interrupted
+        // by a feed switch/shutdown). Cleared by any user-driven (re)start of
+        // the feed, so re-selecting it or picking an app tries again.
+        // Mock capture never opens a session, so it must not auto-reconnect.
+        // An unpaired host at startup parks immediately too: retrying cannot
+        // fix a missing pairing (story 5.1).
+        let mut reconnect_parked = use_mock_capture() || not_paired;
 
         // Share the telemetry logger with this capture for cross-thread correlation (FR14)
         #[cfg(feature = "telemetry")]
@@ -794,11 +814,14 @@ fn spawn_capture_thread(
                     info!("Feed switch requested: {} → {}", current_feed, new_feed);
                     #[cfg(feature = "telemetry")]
                     let telemetry_clone = telemetry_logger.clone();
-                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, #[cfg(feature = "telemetry")] telemetry_clone) {
+                    let mut not_paired = false;
+                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
                         Ok(new_capture) => {
                             capture = new_capture;
                             current_feed = new_feed;
-                            reconnect_parked = use_mock_capture();
+                            // An unpaired host parks the auto-reconnect right
+                            // away — retrying cannot fix a missing pairing.
+                            reconnect_parked = use_mock_capture() || not_paired;
                             reconnect_backoff.reset();
                             // Reset pacing accumulator on feed switch — debt from old feed's
                             // frame timing would corrupt pacing for the new feed's fps target.
@@ -2056,6 +2079,22 @@ mod tests {
     fn test_resolve_config_path_default() {
         let path = resolve_config_path();
         assert!(path.ends_with("config.yaml"));
+    }
+
+    #[test]
+    fn test_setup_failure_parks_reconnect() {
+        // An unpaired host is terminal: park the auto-reconnect immediately
+        // instead of flashing "Reconnecting" for one doomed round.
+        assert!(setup_failure_parks_reconnect(&NetworkFeedError::NotPaired { host: "desktop".into() }));
+        // Everything else is retryable with backoff.
+        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::Identity("no cert".into())));
+        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::Http("timeout".into())));
+        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::AppNotFound {
+            app: "Steam Big Picture".into(),
+            available: vec!["Desktop".into()],
+        }));
+        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::Launch("refused".into())));
+        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::SessionStart("pump died".into())));
     }
 
     #[test]
