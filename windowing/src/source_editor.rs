@@ -11,9 +11,6 @@ use project_x_config::{
 };
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-/// Fallback serial port shown when the KVM config has none set.
-const KVM_DEFAULT_SERIAL_PORT: &str = "/dev/ttyUSB0";
-
 /// Resolution presets offered by the editor.
 pub const RESOLUTION_PRESETS: [(u32, u32); 3] = [(1920, 1080), (2560, 1440), (3840, 2160)];
 
@@ -141,22 +138,30 @@ pub fn audio_enabled_from_checked(checked: bool) -> Option<bool> {
     }
 }
 
-/// Audio input device text: empty means "default" (None).
+/// Audio input device text: empty or whitespace-only means "default"
+/// (None); any other text is stored untrimmed so spaces can be typed.
 pub fn audio_device_from_text(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if text.trim().is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(text.to_string())
     }
+}
+
+/// Optional text field mapping shared by the serial port field: only
+/// empty or whitespace-only text maps to None; other text is stored
+/// untrimmed (same rule as `settings_sections::set_optional_text`).
+pub fn optional_text_from_field(text: &str) -> Option<String> {
+    audio_device_from_text(text)
 }
 
 // ============================================================
 // KVM helpers (read-only in the panel: never device configuration)
 // ============================================================
 
-/// Ensure the device has a KVM block. The first enable creates
-/// `KvmConfig::default()` with `enabled = true`; later calls keep edits.
+/// Ensure the device has an enabled KVM block. The first enable creates
+/// `KvmConfig::default()`; later calls keep edits but always set
+/// `enabled = true` (checking the box re-enables a disabled block).
 /// Returns true when the block was created.
 pub fn ensure_kvm(dev: &mut ConfigDevice) -> bool {
     if dev.kvm.is_none() {
@@ -164,6 +169,9 @@ pub fn ensure_kvm(dev: &mut ConfigDevice) -> bool {
         kvm.enabled = true;
         dev.kvm = Some(kvm);
         true
+    } else if let Some(kvm) = dev.kvm.as_mut() {
+        kvm.enabled = true;
+        false
     } else {
         false
     }
@@ -174,12 +182,12 @@ pub fn kvm_baud_options() -> [u32; 5] {
     KVM_VALID_BAUD_RATES
 }
 
-/// The serial port a KVM block resolves to (default when unset).
-pub fn kvm_serial_port(kvm: &KvmConfig) -> &str {
+/// The serial port a KVM block resolves to; `None` when unset or empty
+/// (the runtime treats such a source as see-only — no forwarding).
+pub fn kvm_serial_port(kvm: &KvmConfig) -> Option<&str> {
     kvm.serial_port
         .as_deref()
         .filter(|p| !p.is_empty())
-        .unwrap_or(KVM_DEFAULT_SERIAL_PORT)
 }
 
 /// Warn about enabled capture sources whose KVM blocks resolve to the same
@@ -187,7 +195,7 @@ pub fn kvm_serial_port(kvm: &KvmConfig) -> &str {
 pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
     let mut warnings = Vec::new();
     for (i, dev) in devices.iter().enumerate() {
-        if !dev.enabled {
+        if !dev.enabled || dev.gamestream.is_some() {
             continue;
         }
         let Some(kvm) = dev.kvm.as_ref() else {
@@ -196,9 +204,13 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
         if !kvm.enabled {
             continue;
         }
-        let port = kvm_serial_port(kvm);
+        // A source with no serial port is see-only: it never forwards, so
+        // it can neither collide nor be collided with.
+        let Some(port) = kvm_serial_port(kvm) else {
+            continue;
+        };
         for other in devices.iter().take(i) {
-            if !other.enabled {
+            if !other.enabled || other.gamestream.is_some() {
                 continue;
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
@@ -207,7 +219,10 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             if !other_kvm.enabled {
                 continue;
             }
-            if kvm_serial_port(other_kvm) == port {
+            let Some(other_port) = kvm_serial_port(other_kvm) else {
+                continue;
+            };
+            if other_port == port {
                 warnings.push((
                     i,
                     format!(
@@ -354,15 +369,19 @@ fn by_id_tail(by_id: &str) -> &str {
 }
 
 /// Candidate list label: display name + by-id tail + status marks.
+/// `editing_index` is the source currently being edited: a candidate
+/// configured as that source is marked "(this source)".
 fn candidate_label(
     display_name: &str,
     by_id: &str,
     connected: bool,
     configured_as: Option<usize>,
+    editing_index: Option<usize>,
 ) -> String {
     let mut label = format!("{} — {}", display_name, by_id_tail(by_id));
     match configured_as {
-        Some(index) => label.push_str(&format!(" (source {})", index)),
+        Some(index) if Some(index) == editing_index => label.push_str(" (this source)"),
+        Some(index) => label.push_str(&format!(" (source {})", index + 1)),
         None => {}
     }
     if !connected {
@@ -371,50 +390,98 @@ fn candidate_label(
     label
 }
 
+/// Panel-owned UI state of the source card editor. The "Custom"
+/// resolution/FPS choice is explicit UI state (not re-derived from the
+/// config value), because a custom value can equal a preset
+/// (1920x1080 / 60) and the derived choice would snap back to the preset
+/// on the next frame. Reset when the selected source changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditorUi {
+    /// The resolution combo is in "Custom" mode (show the W/H drag values).
+    pub custom_resolution: bool,
+    /// The FPS combo is in "Custom" mode (show the FPS drag value).
+    pub custom_fps: bool,
+    /// The source index this state belongs to.
+    pub for_index: Option<usize>,
+}
+
+impl EditorUi {
+    /// Bind the state to `index`, resetting the custom-mode flags when the
+    /// edited source changed.
+    pub fn sync_for(&mut self, index: usize) {
+        if self.for_index != Some(index) {
+            *self = Self::default();
+            self.for_index = Some(index);
+        }
+    }
+}
+
 /// Render the capture-card editor for one source. Returns true when the
-/// user changed anything.
+/// user changed anything. `ui_state` carries the explicit "Custom"
+/// resolution/FPS mode across frames (see [`EditorUi`]).
 pub fn render_capture_editor(
     ui: &mut egui::Ui,
     s: f32,
     dev: &mut ConfigDevice,
     cache: &PickerCache,
+    ui_state: &mut EditorUi,
 ) -> bool {
     let mut changed = false;
 
+    // Bigger editor text, consistent with the rest of the settings panel.
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(20.0 * s));
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(20.0 * s));
+
     // Candidate list: discovered + configured cards, plus the current
-    // by-id when it is missing (so the selection is never lost).
-    let mut candidates: Vec<device_manager::CaptureCandidate> = cache.cards.clone();
-    if !dev.by_id.is_empty() && !candidates.iter().any(|c| c.by_id == dev.by_id) {
-        candidates.push(device_manager::CaptureCandidate {
+    // by-id when it is missing (so the selection is never lost). Built by
+    // reference — no per-frame clone of the cache.
+    let fallback = if !dev.by_id.is_empty() && !cache.cards.iter().any(|c| c.by_id == dev.by_id) {
+        Some(device_manager::CaptureCandidate {
             by_id: dev.by_id.clone(),
             display_name: dev.name.clone(),
             video_node: None,
             connected: false,
             configured_as: None,
-        });
-    }
+        })
+    } else {
+        None
+    };
+    let candidates = cache.cards.iter().chain(fallback.iter());
+    let current = dev.by_id.clone();
+    let selected_label = candidates
+        .clone()
+        .find(|c| c.by_id == current)
+        .map(|c| {
+            candidate_label(
+                &c.display_name,
+                &c.by_id,
+                c.connected,
+                c.configured_as,
+                ui_state.for_index,
+            )
+        })
+        .unwrap_or_else(|| current.clone());
 
     egui::Grid::new("source-editor-device")
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("Device").size(18.0 * s));
-            let current = dev.by_id.clone();
+            ui.label(egui::RichText::new("Device").size(20.0 * s));
             let mut picked: Option<String> = None;
-            let selected_label = candidates
-                .iter()
-                .find(|c| c.by_id == current)
-                .map(|c| candidate_label(&c.display_name, &c.by_id, c.connected, c.configured_as))
-                .unwrap_or_else(|| current.clone());
             egui::ComboBox::from_id_salt("source-editor-device-combo")
                 .selected_text(selected_label)
                 .show_ui(ui, |ui| {
-                    for cand in &candidates {
+                    for cand in candidates {
                         let label = candidate_label(
                             &cand.display_name,
                             &cand.by_id,
                             cand.connected,
                             cand.configured_as,
+                            ui_state.for_index,
                         );
                         if ui
                             .selectable_value(&mut picked, Some(cand.by_id.clone()), label)
@@ -437,7 +504,7 @@ pub fn render_capture_editor(
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("Format").size(18.0 * s));
+            ui.label(egui::RichText::new("Format").size(20.0 * s));
             let mut choice = format_from_option(dev.preferred_format);
             egui::ComboBox::from_id_salt("source-editor-format-combo")
                 .selected_text(match choice {
@@ -462,13 +529,23 @@ pub fn render_capture_editor(
             ui.end_row();
         });
 
-    // Resolution: presets plus a custom W×H pair.
-    let mut res_choice = resolution_from_option(dev.target_resolution);
+    // Resolution: presets plus a custom W×H pair. "Custom" is explicit UI
+    // state so a custom value equal to a preset (1920x1080) does not snap
+    // back to the preset on the next frame.
+    let mut res_choice = if ui_state.custom_resolution {
+        let (w, h) = match dev.target_resolution {
+            Some(res) => (res.width, res.height),
+            None => (1920, 1080),
+        };
+        ResolutionChoice::Custom(w, h)
+    } else {
+        resolution_from_option(dev.target_resolution)
+    };
     egui::Grid::new("source-editor-resolution")
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("Resolution").size(18.0 * s));
+            ui.label(egui::RichText::new("Resolution").size(20.0 * s));
             let selected_text = match res_choice {
                 ResolutionChoice::Auto => "Auto".to_string(),
                 ResolutionChoice::Preset(w, h) | ResolutionChoice::Custom(w, h) => {
@@ -482,6 +559,7 @@ pub fn render_capture_editor(
                         .selectable_value(&mut res_choice, ResolutionChoice::Auto, "Auto")
                         .changed()
                     {
+                        ui_state.custom_resolution = false;
                         dev.target_resolution = resolution_to_option(res_choice);
                         changed = true;
                     }
@@ -491,6 +569,7 @@ pub fn render_capture_editor(
                             .selectable_value(&mut res_choice, ResolutionChoice::Preset(w, h), label)
                             .changed()
                         {
+                            ui_state.custom_resolution = false;
                             dev.target_resolution = resolution_to_option(res_choice);
                             changed = true;
                         }
@@ -505,13 +584,14 @@ pub fn render_capture_editor(
                             None => (1920, 1080),
                         };
                         res_choice = ResolutionChoice::Custom(w, h);
+                        ui_state.custom_resolution = true;
                         dev.target_resolution = resolution_to_option(res_choice);
                         changed = true;
                     }
                 });
             ui.end_row();
         });
-    if let ResolutionChoice::Custom(_, _) = res_choice {
+    if ui_state.custom_resolution || matches!(res_choice, ResolutionChoice::Custom(_, _)) {
         let mut width = dev
             .target_resolution
             .map(|res| res.width)
@@ -521,7 +601,7 @@ pub fn render_capture_editor(
             .map(|res| res.height)
             .unwrap_or(1080);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Custom").size(16.0 * s));
+            ui.label(egui::RichText::new("Custom").size(20.0 * s));
             if ui
                 .add(
                     egui::DragValue::new(&mut width)
@@ -545,13 +625,17 @@ pub fn render_capture_editor(
         });
     }
 
-    // FPS.
-    let mut fps_choice = fps_from_option(dev.target_fps);
+    // FPS. Same explicit "Custom" UI state as the resolution.
+    let mut fps_choice = if ui_state.custom_fps {
+        FpsChoice::Custom(dev.target_fps.unwrap_or(60))
+    } else {
+        fps_from_option(dev.target_fps)
+    };
     egui::Grid::new("source-editor-fps")
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("FPS").size(18.0 * s));
+            ui.label(egui::RichText::new("FPS").size(20.0 * s));
             let selected_text = match fps_choice {
                 FpsChoice::Auto => "Auto".to_string(),
                 FpsChoice::Preset(fps) | FpsChoice::Custom(fps) => format!("{}", fps),
@@ -563,6 +647,7 @@ pub fn render_capture_editor(
                         .selectable_value(&mut fps_choice, FpsChoice::Auto, "Auto")
                         .changed()
                     {
+                        ui_state.custom_fps = false;
                         dev.target_fps = fps_to_option(fps_choice);
                         changed = true;
                     }
@@ -571,6 +656,7 @@ pub fn render_capture_editor(
                             .selectable_value(&mut fps_choice, FpsChoice::Preset(fps), format!("{}", fps))
                             .changed()
                         {
+                            ui_state.custom_fps = false;
                             dev.target_fps = fps_to_option(fps_choice);
                             changed = true;
                         }
@@ -580,16 +666,17 @@ pub fn render_capture_editor(
                         .changed()
                     {
                         fps_choice = FpsChoice::Custom(dev.target_fps.unwrap_or(60));
+                        ui_state.custom_fps = true;
                         dev.target_fps = fps_to_option(fps_choice);
                         changed = true;
                     }
                 });
             ui.end_row();
         });
-    if let FpsChoice::Custom(_) = fps_choice {
+    if ui_state.custom_fps || matches!(fps_choice, FpsChoice::Custom(_)) {
         let mut fps = dev.target_fps.unwrap_or(60);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Custom FPS").size(16.0 * s));
+            ui.label(egui::RichText::new("Custom FPS").size(20.0 * s));
             if ui
                 .add(egui::DragValue::new(&mut fps).range(1..=240).speed(1.0))
                 .changed()
@@ -605,7 +692,7 @@ pub fn render_capture_editor(
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("Color range").size(18.0 * s));
+            ui.label(egui::RichText::new("Color range").size(20.0 * s));
             egui::ComboBox::from_id_salt("source-editor-range-combo")
                 .selected_text(match dev.yuv_color_range {
                     YuvColorRange::Full => "Full".to_string(),
@@ -627,7 +714,7 @@ pub fn render_capture_editor(
                 });
             ui.end_row();
 
-            ui.label(egui::RichText::new("Color matrix").size(18.0 * s));
+            ui.label(egui::RichText::new("Color matrix").size(20.0 * s));
             egui::ComboBox::from_id_salt("source-editor-matrix-combo")
                 .selected_text(match dev.yuv_color_matrix {
                     YuvColorMatrix::Bt601 => "BT.601".to_string(),
@@ -658,7 +745,7 @@ pub fn render_capture_editor(
         .num_columns(3)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("V4L2 controls").size(18.0 * s));
+            ui.label(egui::RichText::new("V4L2 controls").size(20.0 * s));
             ui.label("");
             ui.label("");
             ui.end_row();
@@ -668,7 +755,7 @@ pub fn render_capture_editor(
                 ("Saturation", &mut controls.saturation),
                 ("Hue", &mut controls.hue),
             ] {
-                ui.label(egui::RichText::new(name).size(16.0 * s));
+                ui.label(egui::RichText::new(name).size(18.0 * s));
                 let mut device_default = value.is_none();
                 if ui
                     .checkbox(&mut device_default, "Device default")
@@ -702,7 +789,7 @@ pub fn render_capture_editor(
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("Audio").size(18.0 * s));
+            ui.label(egui::RichText::new("Audio").size(20.0 * s));
             let mut checked = dev.audio_enabled.unwrap_or(true);
             if ui.checkbox(&mut checked, "Enable audio").changed() {
                 dev.audio_enabled = audio_enabled_from_checked(checked);
@@ -710,7 +797,7 @@ pub fn render_capture_editor(
             }
             ui.end_row();
 
-            ui.label(egui::RichText::new("Input device").size(16.0 * s));
+            ui.label(egui::RichText::new("Input device").size(18.0 * s));
             let mut text = dev.audio_input_device.clone().unwrap_or_default();
             if ui
                 .add(
@@ -746,10 +833,11 @@ pub fn render_kvm_block(
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
     let kvm_response = ui.checkbox(
         &mut enabled,
-        egui::RichText::new("KVM forwarding").size(18.0 * s),
+        egui::RichText::new("KVM forwarding").size(20.0 * s),
     );
     if kvm_response.changed() {
         if enabled {
+            // ensure_kvm creates the block or re-enables an existing one.
             ensure_kvm(dev);
         } else if let Some(kvm) = dev.kvm.as_mut() {
             kvm.enabled = false;
@@ -776,14 +864,28 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     };
 
-    let mut port_options: Vec<String> = cache.serial_ports.clone();
-    let current_port = kvm.serial_port.clone().unwrap_or_default();
-    if !current_port.is_empty() && !port_options.contains(&current_port) {
-        port_options.push(current_port.clone());
+    // A KVM-enabled capture card with no serial port is see-only at
+    // runtime: warn instead of implying forwarding works.
+    if kvm_serial_port(kvm).is_none() {
+        ui.colored_label(
+            egui::Color32::from_rgb(255, 176, 0),
+            "No serial port: KVM stays off for this source",
+        );
     }
+
+    // Iterate the cache by reference; only the current port (when missing
+    // from the discovered list) is added as a local extra.
+    let current_port = kvm.serial_port.clone().unwrap_or_default();
+    let extra_port = if current_port.is_empty()
+        || cache.serial_ports.iter().any(|p| p == &current_port)
+    {
+        None
+    } else {
+        Some(current_port.clone())
+    };
     let mut picked_port: Option<String> = None;
     let selected_port = if current_port.is_empty() {
-        KVM_DEFAULT_SERIAL_PORT.to_string()
+        "None selected".to_string()
     } else {
         current_port.clone()
     };
@@ -791,11 +893,20 @@ pub fn render_kvm_block(
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("Serial port").size(16.0 * s));
+            ui.label(egui::RichText::new("Serial port").size(18.0 * s));
             egui::ComboBox::from_id_salt("source-editor-kvm-port-combo")
                 .selected_text(selected_port)
                 .show_ui(ui, |ui| {
-                    for port in &port_options {
+                    if let Some(extra) = extra_port.as_ref() {
+                        if ui
+                            .selectable_value(&mut picked_port, Some(extra.clone()), extra.clone())
+                            .changed()
+                        {
+                            kvm.serial_port = Some(extra.clone());
+                            changed = true;
+                        }
+                    }
+                    for port in &cache.serial_ports {
                         if ui
                             .selectable_value(&mut picked_port, Some(port.clone()), port.clone())
                             .changed()
@@ -807,24 +918,24 @@ pub fn render_kvm_block(
                 });
             ui.end_row();
 
-            ui.label(egui::RichText::new(" ").size(16.0 * s));
+            ui.label(egui::RichText::new(" ").size(18.0 * s));
             let mut port_text = kvm.serial_port.clone().unwrap_or_default();
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut port_text)
                         .id(egui::Id::new("source-editor-kvm-port-text"))
-                        .hint_text(KVM_DEFAULT_SERIAL_PORT)
+                        .hint_text("/dev/ttyUSB0")
                         .desired_width(280.0 * s),
                 )
                 .changed()
             {
-                let trimmed = port_text.trim().to_string();
-                kvm.serial_port = if trimmed.is_empty() { None } else { Some(trimmed) };
+                // Store untrimmed; only empty/whitespace maps to None.
+                kvm.serial_port = optional_text_from_field(&port_text);
                 changed = true;
             }
             ui.end_row();
 
-            ui.label(egui::RichText::new("Baud rate").size(16.0 * s));
+            ui.label(egui::RichText::new("Baud rate").size(18.0 * s));
             egui::ComboBox::from_id_salt("source-editor-kvm-baud-combo")
                 .selected_text(format!("{}", kvm.baud_rate))
                 .show_ui(ui, |ui| {
@@ -839,7 +950,7 @@ pub fn render_kvm_block(
                 });
             ui.end_row();
 
-            ui.label(egui::RichText::new("Mouse mode").size(16.0 * s));
+            ui.label(egui::RichText::new("Mouse mode").size(18.0 * s));
             egui::ComboBox::from_id_salt("source-editor-kvm-mode-combo")
                 .selected_text(if kvm.default_mode == "absolute" {
                     "Absolute".to_string()
@@ -861,11 +972,25 @@ pub fn render_kvm_block(
                     }
                 });
             ui.end_row();
+
+            ui.label(egui::RichText::new("Toggle gesture window").size(18.0 * s));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut kvm.toggle_window)
+                        .range(0.1..=10.0)
+                        .speed(0.1)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
         });
 
     ui.label(
         egui::RichText::new("Must match the baud the CH9329 is already set to. Project X never writes device settings.")
-            .size(14.0 * s)
+            .size(16.0 * s)
             .color(overlay_text_dim()),
     );
 
@@ -888,7 +1013,7 @@ pub fn render_kvm_overview(ui: &mut egui::Ui, s: f32, devices: &[ConfigDevice]) 
             let port = if dev.gamestream.is_some() {
                 "network".to_string()
             } else {
-                kvm_serial_port(kvm).to_string()
+                kvm_serial_port(kvm).unwrap_or("none").to_string()
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()
@@ -1116,6 +1241,16 @@ mod tests {
             audio_device_from_text("hw:1,0"),
             Some("hw:1,0".to_string())
         );
+        // Non-empty text is stored untrimmed so spaces can be typed.
+        assert_eq!(
+            audio_device_from_text(" My Device "),
+            Some(" My Device ".to_string())
+        );
+        assert_eq!(optional_text_from_field("   "), None);
+        assert_eq!(
+            optional_text_from_field(" /dev/ttyUSB0 "),
+            Some(" /dev/ttyUSB0 ".to_string())
+        );
     }
 
     #[test]
@@ -1133,17 +1268,35 @@ mod tests {
     }
 
     #[test]
+    fn ensure_kvm_re_enables_a_disabled_block() {
+        let mut dev = device("/dev/v4l/by-id/test-video-index0");
+        let mut kvm = KvmConfig::default();
+        kvm.enabled = false;
+        kvm.baud_rate = 115200;
+        dev.kvm = Some(kvm);
+        // Checking the box on a disabled block re-enables it and keeps edits.
+        assert!(!ensure_kvm(&mut dev));
+        let kvm = dev.kvm.as_ref().expect("kvm");
+        assert!(kvm.enabled);
+        assert_eq!(kvm.baud_rate, 115200);
+    }
+
+    #[test]
     fn kvm_baud_options_equal_valid_rates() {
         assert_eq!(kvm_baud_options(), KVM_VALID_BAUD_RATES);
     }
 
     #[test]
-    fn kvm_serial_port_defaults() {
+    fn kvm_serial_port_has_no_default() {
+        // None and empty both mean "no port" (see-only at runtime).
         let kvm = KvmConfig::default();
-        assert_eq!(kvm_serial_port(&kvm), "/dev/ttyUSB0");
+        assert_eq!(kvm_serial_port(&kvm), None);
+        let mut kvm = KvmConfig::default();
+        kvm.serial_port = Some(String::new());
+        assert_eq!(kvm_serial_port(&kvm), None);
         let mut kvm = KvmConfig::default();
         kvm.serial_port = Some("/dev/ttyUSB1".to_string());
-        assert_eq!(kvm_serial_port(&kvm), "/dev/ttyUSB1");
+        assert_eq!(kvm_serial_port(&kvm), Some("/dev/ttyUSB1"));
     }
 
     #[test]
@@ -1151,13 +1304,39 @@ mod tests {
         let devices = vec![
             kvm_device("a", Some("/dev/ttyUSB0")),
             kvm_device("b", Some("/dev/ttyUSB1")),
-            kvm_device("c", None), // resolves to the default, shared with "a"
+            kvm_device("c", Some("/dev/ttyUSB0")),
         ];
         let warnings = shared_port_warnings(&devices);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].0, 2);
         assert!(warnings[0].1.contains("/dev/ttyUSB0"));
         assert!(warnings[0].1.contains("a"));
+    }
+
+    #[test]
+    fn shared_port_warnings_skips_portless_and_gamestream() {
+        // A KVM-enabled source with no port is see-only: it neither warns
+        // nor collides. Same for gamestream sources.
+        let devices = vec![
+            kvm_device("a", None),
+            kvm_device("b", None),
+            kvm_device("c", Some("")),
+        ];
+        assert!(shared_port_warnings(&devices).is_empty());
+
+        let mut gs = kvm_device("d", Some("/dev/ttyUSB0"));
+        gs.gamestream = Some(GameStreamConfig {
+            host: "10.0.0.1".to_string(),
+            ..Default::default()
+        });
+        let devices = vec![
+            kvm_device("a", Some("/dev/ttyUSB0")),
+            kvm_device("e", Some("/dev/ttyUSB0")),
+            gs,
+        ];
+        let warnings = shared_port_warnings(&devices);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].0, 1);
     }
 
     #[test]
@@ -1230,12 +1409,63 @@ mod tests {
     #[test]
     fn by_id_tail_and_label_marks() {
         assert_eq!(by_id_tail("/dev/v4l/by-id/usb-Card-video-index0"), "usb-Card-video-index0");
-        let label = candidate_label("Card", "/dev/v4l/by-id/usb-Card-video-index0", false, Some(2));
+        // Source indexes are 0-based in the config, 1-based in the label.
+        let label = candidate_label("Card", "/dev/v4l/by-id/usb-Card-video-index0", false, Some(2), None);
         assert!(label.contains("Card"));
-        assert!(label.contains("(source 2)"));
+        assert!(label.contains("(source 3)"));
         assert!(label.contains("(not connected)"));
-        let connected = candidate_label("Card", "/dev/v4l/by-id/x", true, None);
+        // The source being edited is marked "(this source)".
+        let label = candidate_label("Card", "/dev/v4l/by-id/x", true, Some(2), Some(2));
+        assert!(label.contains("(this source)"));
+        assert!(!label.contains("(source"));
+        let connected = candidate_label("Card", "/dev/v4l/by-id/x", true, None, None);
         assert!(!connected.contains("(not connected)"));
         assert!(!connected.contains("(source"));
+    }
+
+    #[test]
+    fn editor_ui_resets_when_source_changes() {
+        let mut ui_state = EditorUi::default();
+        ui_state.sync_for(0);
+        ui_state.custom_resolution = true;
+        ui_state.custom_fps = true;
+        // Same source: state survives.
+        ui_state.sync_for(0);
+        assert!(ui_state.custom_resolution);
+        assert!(ui_state.custom_fps);
+        assert_eq!(ui_state.for_index, Some(0));
+        // Different source: flags reset, index follows.
+        ui_state.sync_for(1);
+        assert!(!ui_state.custom_resolution);
+        assert!(!ui_state.custom_fps);
+        assert_eq!(ui_state.for_index, Some(1));
+    }
+
+    #[test]
+    fn custom_preset_value_stays_custom_in_ui_state() {
+        // 1920x1080 / 60 match presets: the derived choice would snap
+        // back, so the explicit UI flag is what keeps custom mode on.
+        let mut dev = device("/dev/v4l/by-id/test-video-index0");
+        dev.target_resolution = Some(TargetResolution { width: 1920, height: 1080 });
+        dev.target_fps = Some(60);
+        assert_eq!(
+            resolution_from_option(dev.target_resolution),
+            ResolutionChoice::Preset(1920, 1080)
+        );
+        assert_eq!(fps_from_option(dev.target_fps), FpsChoice::Preset(60));
+        let mut ui_state = EditorUi::default();
+        ui_state.custom_resolution = true;
+        ui_state.custom_fps = true;
+        // With the flag on, the editor shows Custom with the current value.
+        let res = if ui_state.custom_resolution {
+            let (w, h) = match dev.target_resolution {
+                Some(res) => (res.width, res.height),
+                None => (1920, 1080),
+            };
+            ResolutionChoice::Custom(w, h)
+        } else {
+            resolution_from_option(dev.target_resolution)
+        };
+        assert_eq!(res, ResolutionChoice::Custom(1920, 1080));
     }
 }
