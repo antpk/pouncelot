@@ -967,7 +967,7 @@ impl SettingsPanel {
         let can_up = selected.is_some_and(|i| i > 0);
         let can_down = selected.is_some_and(|i| i + 1 < self.working.devices.len());
         let btn = |label: &str| egui::Button::new(egui::RichText::new(label.to_string()).size(19.0 * s));
-        let size = Vec2::new(0.0, 40.0 * s);
+        let size = Vec2::new(112.0 * s, 40.0 * s);
         if self.sources.confirm_remove {
             let name = selected
                 .and_then(|i| self.working.devices.get(i))
@@ -988,7 +988,7 @@ impl SettingsPanel {
             if ui.add_enabled(can_up, btn("Move up").min_size(size)).clicked() {
                 actions.push(SourcesAction::MoveUp);
             }
-            if ui.add_enabled(can_down, btn("Move down").min_size(size)).clicked() {
+            if ui.add_enabled(can_down, btn("Move down").min_size(Vec2::new(126.0 * s, 40.0 * s))).clicked() {
                 actions.push(SourcesAction::MoveDown);
             }
             if ui.add_enabled(has_selection, btn("Duplicate").min_size(size)).clicked() {
@@ -1000,7 +1000,7 @@ impl SettingsPanel {
                 actions.push(SourcesAction::AskRemove);
             }
             if ui
-                .add_enabled(self.sources.removed.is_some(), btn("Undo remove").min_size(size))
+                .add_enabled(self.sources.removed.is_some(), btn("Undo remove").min_size(Vec2::new(150.0 * s, 40.0 * s)))
                 .clicked()
             {
                 actions.push(SourcesAction::UndoRemove);

@@ -3,7 +3,7 @@ title: 'Settings panel shell'
 type: feature
 ticket: '1'
 created: '2026-12-17'
-status: in-progress
+status: done
 baseline_revision: 'b3516cf'
 route: full
 route_source: pinned
@@ -24,7 +24,7 @@ context:
 
 Users edit `config.yaml` by hand. Add a modal egui settings panel (windowing) reachable from `input.settings_key` (F12), a clickable "Settings F12" top-bar hint and a last "+ Add or edit sources..." row in the F2 list. Opening pauses KVM forwarding like a feed switch; while open every key belongs to egui.
 
-**Scope of this build (branch feat/settings-panel-shell):** everything in ticket 1 EXCEPT saving to disk and "Restart now" (they need ticket 0, built on another branch). Save is a `PanelAction::SaveRequested` that the caller only logs.
+**Scope of this build (branch feat/settings-panel-shell):** everything in ticket 1 EXCEPT saving to disk and "Restart now" (finished on feat/settings-save-sources). Save is a `PanelAction::SaveRequested` that the caller only logs.
 
 ## Boundaries
 
@@ -47,7 +47,7 @@ Users edit `config.yaml` by hand. Add a modal egui settings panel (windowing) re
 - [x] Open pauses KVM (`set_kvm_state(Passive)`: ToggleForward(false) + ReleaseAll, mouse reset), close restores.
 - [x] Key routing while open: Esc requests close, Ctrl+S requests save, all else to egui; no local shortcut, gesture or sink call.
 - [x] Tests (config, input, panel state machine, window KVM/keys/list row, overlay hint) and `overlay_gpu_render` PNG of the open panel.
-- [ ] Save on a worker thread via `save_config` + inline `validate_all` errors + "Saved · Restart now" re-exec (blocked on ticket 0; TODO at `WindowManager::apply_panel_action`, `SettingsPanel::on_save_result` is the hook).
+- [x] Save on a worker thread (`windowing/src/config_save.rs`: `spawn_save`/`run_save`) via `save_config`, inline `validate_all` errors mapped to sections (Save disabled while any), "Overwrite / Cancel" prompt when `changed_since` fires, footer "Saved · Restart now" (re-exec `$APPIMAGE` else `current_exe` after the normal shutdown, in `cli_interface/src/main.rs`), `state.yaml` remapped with `remap_active_feed` + `save_state`. Done on branch feat/settings-save-sources.
 
 ## Verification
 

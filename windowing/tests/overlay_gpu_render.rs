@@ -429,3 +429,67 @@ fn settings_panel_reaches_pixels() {
     assert!(bright > 300, "panel text is not drawn ({bright})");
     assert!(cyan > 100, "cyan selection outline is not drawn ({cyan})");
 }
+
+/// The settings panel on the Sources section: a few sources, one disabled,
+/// one remote, one present, one with a validation problem. Writes
+/// `settings-sources.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_sources_section_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping settings sources GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Console", Some("HEVC"));
+    overlay.update_osd_info("Console", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    let mut console = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    console.enabled = true;
+    let mut pc = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    pc.gamestream = Some(project_x_config::GameStreamConfig::default());
+    let mut old = project_x_config::ConfigDevice::with_defaults("Old capture card", "/dev/v4l/by-id/usb-cam-b");
+    old.enabled = false;
+    let laptop = project_x_config::ConfigDevice::with_defaults("Laptop HDMI input with a very long name", "/dev/v4l/by-id/usb-cam-c");
+    config.devices = vec![console, pc, old, laptop];
+
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Sources);
+    panel.set_presence(vec![
+        ("Console".to_string(), true),
+        ("Gaming PC (Sunshine)".to_string(), false),
+        ("Laptop HDMI input with a very long name".to_string(), true),
+    ]);
+    panel.select_source(1);
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+
+    let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+    write_png(&dir.join("settings-sources.png"), &data, W2, H2);
+
+    // The green presence dots and the cyan selection outline are drawn.
+    let mut green = 0;
+    let mut cyan = 0;
+    for y in 200..880 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            let (r, g, b) = (data[i] as i32, data[i + 1] as i32, data[i + 2] as i32);
+            if g > 150 && r < 110 && b < 150 && g - r > 70 {
+                green += 1;
+            }
+            if r < 40 && g > 150 && b > 160 {
+                cyan += 1;
+            }
+        }
+    }
+    assert!(green > 40, "presence dots are not drawn ({green})");
+    assert!(cyan > 100, "selection outline is not drawn ({cyan})");
+}
