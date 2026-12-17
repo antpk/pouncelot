@@ -2279,16 +2279,17 @@ impl WindowAppHandler {
         debug!("handle_keyboard_input: physical={:?} logical={} state={:?} repeat={} egui_wants_kb={}",
                event.physical_key, key_label, event.state, event.repeat, egui_wants_keyboard);
 
-        // Triple-Ctrl gesture detection: check for Ctrl key before the egui guard.
+        // Triple-Right-Ctrl gesture detection: check before the egui guard.
+        // Only Right Ctrl counts, so Left Ctrl stays free for ordinary
+        // shortcuts (Ctrl+C etc.) without accidentally toggling KVM.
         // Only count on KeyDown (Pressed) — KeyUp events are ignored to avoid
         // double-counting each physical press.
         if self.wm.is_focused() {
             if event.state == winit::event::ElementState::Pressed {
-                let is_ctrl = match event.physical_key {
-                    PhysicalKey::Code(winit::keyboard::KeyCode::ControlLeft) => true,
-                    PhysicalKey::Code(winit::keyboard::KeyCode::ControlRight) => true,
-                    _ => false,
-                };
+                let is_ctrl = matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(winit::keyboard::KeyCode::ControlRight)
+                );
                 if is_ctrl {
                     // Process the gesture — if it completes, toggle KVM state.
                     let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.get_kvm_state());
