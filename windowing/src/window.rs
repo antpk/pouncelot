@@ -22,12 +22,13 @@ use crate::feed_menu::{self, Availability, FeedInfo, FeedKind, FeedStatusEvent, 
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
-use crate::input::{InputEvent, InputManager};
+use crate::input::{InputEvent, InputManager, ParsedKey};
 use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, Overlay};
 use crate::renderer::Renderer;
+use crate::settings_panel::{self, ConfirmChoice, PanelAction, PanelKey, Section, SettingsPanel};
 use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
@@ -244,11 +245,22 @@ pub struct WindowManager {
     /// Configured hotkey names, shown as hints in the top bar.
     feed_menu_key_hint: String,
     app_menu_key_hint: String,
+    settings_key_hint: String,
     /// Where the last render drew the top bar and its list buttons (points).
     bar_hits: BarHits,
     /// Input events queued for egui (pointer buttons, list scrolling);
     /// drained into raw_input at render, so the Vec's capacity is reused.
     pending_egui_events: Vec<egui::Event>,
+    /// Full app config, cloned at startup; seeds the settings panel's
+    /// working copy. Nothing on the render path reads it.
+    full_config: project_x_config::AppConfig,
+    /// The in-app settings panel (epic 8).
+    settings_panel: SettingsPanel,
+    /// Parsed `input.settings_key` (`None` disables the hotkey).
+    settings_key: Option<ParsedKey>,
+    /// KVM forwarding was Active when the panel opened and must be restored
+    /// when it closes.
+    panel_resume_kvm: bool,
 }
 
 impl WindowManager {
@@ -260,6 +272,11 @@ impl WindowManager {
         debug!("Creating WindowManager with config: {:?}, input_config: {:?}, yuv_color_range: {:?}, brightness: {}, contrast: {}", config, input_config, yuv_color_range, brightness_offset, contrast);
         // Parse before input_config is moved into the InputManager.
         let menu_keys = MenuKeys::from_names(&input_config.feed_menu_key, &input_config.app_menu_key);
+        let settings_key = crate::input::parse_key_name(&input_config.settings_key);
+        if settings_key.is_none() {
+            warn!("Unrecognized key name '{}' for input.settings_key — hotkey disabled", input_config.settings_key);
+        }
+        let settings_key_hint = input_config.settings_key.clone();
         let feed_menu_key_hint = input_config.feed_menu_key.clone();
         let app_menu_key_hint = input_config.app_menu_key.clone();
         let cursor_dot_enabled = input_config.cursor_dot;
@@ -326,9 +343,140 @@ impl WindowManager {
             menu_keys,
             feed_menu_key_hint,
             app_menu_key_hint,
+            settings_key_hint,
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
+            full_config: project_x_config::AppConfig::default(),
+            settings_panel: SettingsPanel::default(),
+            settings_key,
+            panel_resume_kvm: false,
         }
+    }
+
+    /// Give the window the full app config, used to seed the settings
+    /// panel's working copy each time it opens.
+    pub fn set_app_config(&mut self, config: project_x_config::AppConfig) {
+        self.full_config = config;
+    }
+
+    /// Whether the settings panel is open.
+    pub fn settings_panel_open(&self) -> bool {
+        self.settings_panel.is_open()
+    }
+
+    /// Open the settings panel on `section`. Pauses KVM forwarding first
+    /// (releases flushed to the target exactly like a feed switch / toggle to
+    /// Passive does), and remembers whether to resume it on close.
+    pub fn open_settings_panel(&mut self, section: Section) {
+        if self.settings_panel.is_open() {
+            self.settings_panel.select_section(section);
+            return;
+        }
+        // A list may be open: the panel replaces it.
+        if self.list_menu.is_open() {
+            self.close_list();
+        }
+        self.panel_resume_kvm = self.kvm_active_state();
+        if self.panel_resume_kvm {
+            // Passive transition: ToggleForward(false) + ReleaseAll to the
+            // target, mouse state reset, cursor released.
+            self.set_kvm_state(KvmState::Passive);
+        } else {
+            // Not forwarding, but a late release may still be owed.
+            self.reset_kvm_mouse_state();
+        }
+        self.settings_panel.open(&self.full_config, section);
+        self.cursor_visible = true;
+        self.apply_cursor_visibility();
+        info!("Settings panel opened on {:?} (resume KVM on close: {})", section, self.panel_resume_kvm);
+    }
+
+    /// React to what the panel returned. `Closed` restores the KVM state
+    /// opening paused.
+    fn apply_panel_action(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::None => {}
+            PanelAction::SaveRequested => {
+                // TODO(epic 8, story 1 follow-up): call save_config on a
+                // worker thread (needs ticket 0) and report the outcome with
+                // SettingsPanel::on_save_result. Until then only log it.
+                info!("Settings panel: save requested (not wired yet)");
+            }
+            PanelAction::Closed => {
+                self.last_edge_time = Some(Instant::now());
+                if self.panel_resume_kvm {
+                    self.panel_resume_kvm = false;
+                    self.set_kvm_state(KvmState::Active);
+                }
+                info!("Settings panel closed");
+            }
+        }
+    }
+
+    /// Route one key event while the panel is open. Everything is the
+    /// panel's: Esc asks to close, Ctrl+S saves, the rest goes to egui as key
+    /// and text events. Nothing reaches local shortcuts or the KVM sink.
+    /// Returns true when a redraw is needed.
+    pub fn route_panel_key(
+        &mut self,
+        pressed: bool,
+        repeat: bool,
+        code: Option<winit::keyboard::KeyCode>,
+        text: Option<&str>,
+    ) -> bool {
+        if !self.settings_panel.is_open() {
+            return false;
+        }
+        let mods = self.input_manager.modifiers();
+        if pressed && !repeat {
+            match settings_panel::classify_panel_key(code, mods) {
+                PanelKey::Close => {
+                    let action = self.settings_panel.request_close();
+                    self.apply_panel_action(action);
+                    return true;
+                }
+                PanelKey::Save => {
+                    let action = self.settings_panel.request_save();
+                    self.apply_panel_action(action);
+                    return true;
+                }
+                PanelKey::ToEgui => {}
+            }
+        } else if matches!(settings_panel::classify_panel_key(code, mods), PanelKey::Close | PanelKey::Save) {
+            // Releases and repeats of Esc / Ctrl+S are ours too.
+            return false;
+        }
+        let egui_mods = egui::Modifiers {
+            alt: mods.alt_key(),
+            ctrl: mods.control_key(),
+            shift: mods.shift_key(),
+            mac_cmd: false,
+            command: mods.control_key(),
+        };
+        if let Some(key) = code.and_then(settings_panel::egui_key) {
+            self.pending_egui_events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat,
+                modifiers: egui_mods,
+            });
+        }
+        // Printable text, but not control chords (Ctrl+A is a command).
+        if pressed && !mods.control_key() && !mods.alt_key() {
+            if let Some(text) = text {
+                if !text.is_empty() && !text.chars().any(char::is_control) {
+                    self.pending_egui_events.push(egui::Event::Text(text.to_string()));
+                }
+            }
+        }
+        true
+    }
+
+    /// Answer the panel's unsaved-changes prompt (also used by tests).
+    pub fn confirm_settings_prompt(&mut self, choice: ConfirmChoice) {
+        let action = self.settings_panel.confirm(choice);
+        self.apply_panel_action(action);
     }
 
     /// Hold the compositor shortcut inhibitor iff KVM is Active and the
@@ -379,7 +527,7 @@ impl WindowManager {
 
     /// Whether the feeds or the apps list is currently open.
     pub fn list_open(&self) -> bool {
-        self.list_menu.is_open()
+        self.list_menu.is_open() || self.settings_panel.is_open()
     }
 
     /// Rows of list `kind` as they should be drawn right now.
@@ -393,12 +541,15 @@ impl WindowManager {
                     Some(NetworkFeedStatus::HostUnreachable) => Some(Availability::Down),
                     _ => None,
                 };
-                feed_menu::feed_sections(
+                let mut sections = feed_menu::feed_sections(
                     self.feed_table.feeds(),
                     self.feed_table.status(),
                     self.active_feed,
                     live,
-                )
+                );
+                // Last row: opens the settings panel on Sources.
+                sections.push(feed_menu::settings_section());
+                sections
             }
             ListKind::Apps => feed_menu::app_sections(&self.app_menu),
         }
@@ -501,6 +652,7 @@ impl WindowManager {
                     }
                 }
             }
+            Some(Pick::OpenSettings) => self.open_settings_panel(Section::Sources),
             None => {}
         }
     }
@@ -519,6 +671,7 @@ impl WindowManager {
         overlay.set_feed(&self.device_name, codec);
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
+        overlay.set_settings_key_hint(&self.settings_key_hint);
         overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
@@ -2119,6 +2272,8 @@ impl WindowAppHandler {
         self.wm.refresh_list_sections();
         let mut clicked_row: Option<usize> = None;
         let mut click_pos: Option<egui::Pos2> = None;
+        let mut panel_action = PanelAction::None;
+        let panel_was_open = self.wm.settings_panel_open();
 
         // Cursor dot state at draw time (the system cursor is hidden
         // 500 ms after leaving an edge zone, so the dot stands in for
@@ -2296,6 +2451,8 @@ impl WindowAppHandler {
                     }
                     // Story 5.5: the feeds or apps drop-down under the bar.
                     clicked_row = self.wm.list_menu.render(ctx, &self.wm.list_sections_cache);
+                    // Settings panel (epic 8): drawn above the lists.
+                    panel_action = self.wm.settings_panel.render(ctx);
                     click_pos = ctx.input(|i| {
                         if i.pointer.primary_clicked() {
                             i.pointer.interact_pos()
@@ -2526,12 +2683,36 @@ impl WindowAppHandler {
             }
         }
 
-        self.handle_list_click(clicked_row, click_pos);
+        if panel_was_open {
+            // The panel is modal: this frame's click was its own.
+            if panel_action != PanelAction::None {
+                self.wm.apply_panel_action(panel_action);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
+        } else {
+            self.handle_list_click(clicked_row, click_pos);
+        }
     }
 
     /// Act on what was clicked in the frame just drawn: a list row picks it,
     /// one of the top bar's hints does what that list's hotkey does.
     fn handle_list_click(&mut self, clicked_row: Option<usize>, click_pos: Option<egui::Pos2>) {
+        // The "Settings" hint in the top bar (KVM off only, like F2/F3).
+        if let Some(pos) = click_pos {
+            if self.wm.bar_hits.settings.is_some_and(|r| r.contains(pos))
+                && !self.wm.kvm_active_state()
+            {
+                self.wm.open_settings_panel(Section::Sources);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+                return;
+            }
+        }
         let changed = if let Some(row) = clicked_row {
             self.wm.pick_list_row(row);
             true
@@ -2662,9 +2843,50 @@ impl WindowAppHandler {
     }
 
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
+        // Settings panel (epic 8): while it is open EVERY key is the panel's
+        // — before the repeat filter (text fields need repeats), the
+        // triple-Ctrl gesture, local shortcuts and KVM forwarding.
+        if self.wm.settings_panel_open() {
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            let pressed = event.state == winit::event::ElementState::Pressed;
+            let text = event.text.as_ref().map(|t| t.as_str());
+            if self.wm.route_panel_key(pressed, event.repeat, code, text) {
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
+            return;
+        }
+
         // Skip auto-repeat events — they are not distinct presses.
         if event.repeat {
             return;
+        }
+
+        // The settings hotkey (default F12): opens the panel with KVM off;
+        // with KVM on the key belongs to the target like F2/F3.
+        if event.state == winit::event::ElementState::Pressed {
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            if settings_panel::settings_key_opens(
+                self.wm.settings_key,
+                code,
+                self.wm.input_manager.modifiers(),
+                self.wm.kvm_active_state(),
+            ) {
+                self.wm.open_settings_panel(Section::Sources);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+                return;
+            }
         }
 
         // Story 5.5: the feeds/apps list hotkeys (default F2/F3) and input
@@ -3392,7 +3614,7 @@ impl WindowManager {
         // Keep the cursor visible while a list is open so its rows can be
         // clicked, and while it is over the top bar (KVM off) so the bar's
         // list buttons can be.
-        if self.list_menu.is_open() || self.cursor_over_top_bar() {
+        if self.list_open() || self.cursor_over_top_bar() {
             let was_visible = self.cursor_visible;
             self.cursor_visible = true;
             return was_visible != self.cursor_visible;
@@ -5278,6 +5500,7 @@ mod tests {
     // Call-site routing: what WindowManager asks of its InputSink.
 
     use crate::input_sink::fake::{Call, RecordingSink};
+    use crate::settings_panel::{ConfirmChoice, Section};
     use winit::keyboard::KeyCode;
 
     fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
@@ -5721,6 +5944,152 @@ mod tests {
 
         edges.insert(Edge::Right);
         assert_eq!(active_edges_mask(&edges), 15);
+    }
+
+    // ---- Settings panel (epic 8, story 1) ----
+
+    /// Same as `wm_with_fake_sink`, with KVM Active in both the legacy flag
+    /// and the state enum (the transition code reads the enum).
+    fn wm_kvm_active() -> (WindowManager, RecordingSink) {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_state = KvmState::Active;
+        (wm, sink)
+    }
+
+    #[test]
+    fn settings_open_pauses_kvm_and_close_restores_it() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.open_settings_panel(Section::Sources);
+        assert!(wm.settings_panel_open());
+        assert!(!wm.kvm_active_state(), "forwarding is paused while open");
+        let calls = sink.take();
+        assert!(calls.contains(&Call::SetForwarding(false)), "{calls:?}");
+        assert!(calls.contains(&Call::ReleaseAll), "pending releases are flushed: {calls:?}");
+
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.settings_panel_open());
+        assert!(wm.kvm_active_state(), "previous KVM state is restored");
+        assert!(sink.take().contains(&Call::SetForwarding(true)));
+    }
+
+    #[test]
+    fn settings_open_with_kvm_off_leaves_kvm_off_on_close() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.open_settings_panel(Section::Display);
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.kvm_active_state());
+        assert!(!sink.take().contains(&Call::SetForwarding(true)));
+    }
+
+    #[test]
+    fn keys_while_settings_open_never_reach_the_sink_or_quit() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.open_settings_panel(Section::Display);
+        sink.take();
+
+        // Typing, Tab, number keys, F2/F3/F12, Q, Right Ctrl: all the panel's.
+        for (code, text) in [
+            (KeyCode::KeyQ, Some("q")),
+            (KeyCode::KeyQ, Some("q")),
+            (KeyCode::Digit1, Some("1")),
+            (KeyCode::Tab, None),
+            (KeyCode::F2, None),
+            (KeyCode::F3, None),
+            (KeyCode::F12, None),
+            (KeyCode::ControlRight, None),
+            (KeyCode::KeyA, Some("a")),
+        ] {
+            assert!(wm.route_panel_key(true, false, Some(code), text));
+            assert!(wm.route_panel_key(false, false, Some(code), None));
+        }
+        assert!(wm.settings_panel_open(), "none of these closes or quits");
+        assert!(!wm.list_menu.is_open(), "F2/F3 do not open lists over the panel");
+        assert_eq!(sink.take(), Vec::<Call>::new(), "nothing reaches the KVM sink");
+        // Typed text and keys were queued for egui instead.
+        assert!(wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "q")));
+        assert!(wm.pending_egui_events.iter().any(|e| matches!(
+            e,
+            egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }
+        )));
+    }
+
+    #[test]
+    fn escape_closes_clean_panel_and_asks_when_dirty() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.open_settings_panel(Section::Display);
+        wm.settings_panel.working_mut().input.cursor_dot = false;
+        wm.settings_panel.mark_edited();
+
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(wm.settings_panel_open() && wm.settings_panel.is_confirming());
+        wm.confirm_settings_prompt(ConfirmChoice::KeepEditing);
+        assert!(wm.settings_panel_open() && wm.settings_panel.is_dirty());
+
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.confirm_settings_prompt(ConfirmChoice::Discard);
+        assert!(!wm.settings_panel_open());
+
+        // Clean: Esc closes at once.
+        wm.open_settings_panel(Section::Display);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(!wm.settings_panel_open());
+    }
+
+    #[test]
+    fn ctrl_s_requests_save_only_when_dirty_and_is_not_forwarded() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.open_settings_panel(Section::Display);
+        sink.take();
+        wm.input_manager_mut()
+            .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
+        // Clean: nothing to save, still consumed.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.pending_egui_events.is_empty());
+        wm.settings_panel.working_mut().input.cursor_dot = false;
+        wm.settings_panel.mark_edited();
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.pending_egui_events.is_empty(), "Ctrl+S is not typed into a field");
+        assert_eq!(sink.take(), Vec::<Call>::new());
+        assert!(wm.settings_panel.is_dirty(), "the save is only requested, not wired yet");
+    }
+
+    #[test]
+    fn feeds_list_ends_with_the_add_sources_row_that_opens_settings() {
+        use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind, ADD_SOURCES_LABEL};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, rx);
+
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        let last = wm.list_sections_cache.last().and_then(|s| s.rows.last());
+        assert_eq!(last.map(|r| r.label.as_str()), Some(ADD_SOURCES_LABEL));
+
+        // Select the last row (A, B, add-sources) and pick it.
+        assert!(wm.apply_list_action(ListAction::Move(-1)));
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(!wm.list_menu.is_open());
+        assert!(wm.settings_panel_open());
+        assert_eq!(wm.settings_panel.section(), Section::Sources);
+    }
+
+    #[test]
+    fn feeds_list_with_no_feeds_still_offers_add_sources() {
+        use crate::feed_menu::{ListAction, ListKind};
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(wm.settings_panel_open());
     }
 }
 
