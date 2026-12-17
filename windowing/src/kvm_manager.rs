@@ -13,6 +13,7 @@ use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
 use project_x_config::ConfigDevice;
 
+use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
 use crate::kvm_gesture::KvmState;
 
@@ -295,7 +296,29 @@ impl KvmManager {
                         device.name
                     );
                 }
-                TargetKvmState::disabled(&device.name)
+                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                    // GameStream input needs no serial worker: the moonlight
+                    // library owns its own network queue, so LiSend* calls are
+                    // process-global and safe from the event-loop thread.
+                    // Until a live session exists every LiSend* returns -2;
+                    // the sink logs at debug level and never panics.
+                    // TODO(story-2.3): feed lifecycle — replace the placeholder
+                    // error channel if the session object ever needs one.
+                    let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                    info!(
+                        "Target '{}' KVM: GameStream network input (no serial worker)",
+                        device.name
+                    );
+                    TargetKvmState::new(
+                        String::new(),
+                        0,
+                        Box::new(GameStreamSink::new()),
+                        error_rx,
+                        true,
+                    )
+                } else {
+                    TargetKvmState::disabled(&device.name)
+                }
             } else if let Some(ref kvm) = device.kvm {
                 if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
                     let target = TargetKvmState::new_from_config_with(device, idx, factory);

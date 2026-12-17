@@ -1138,6 +1138,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.18",
+ "winit",
 ]
 
 [[package]]
@@ -4316,6 +4317,7 @@ dependencies = [
  "egui-wgpu",
  "epaint",
  "futures",
+ "gamestream_client",
  "glib",
  "input_forwarder",
  "log",

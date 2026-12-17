@@ -7,6 +7,8 @@ description = "Safe Rust GameStream client: persistent identity, mTLS HTTP with 
 
 [dependencies]
 moonlight_sys = { path = "../moonlight_sys" }
+# Keyboard core only (KeyCode) for the pure keymap; no windowing backend.
+winit = { version = "0.30", default-features = false }
 thiserror = "2.0"
 log = "0.4"
 quick-xml = { version = "0.39", features = ["serialize"] }

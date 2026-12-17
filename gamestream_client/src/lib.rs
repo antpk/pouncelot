@@ -6,6 +6,9 @@
 //!   pinning.
 //! - [`host`]: typed `/serverinfo` and `/applist` access.
 //! - [`pairing`]: Sans-IO pairing state machine driver (`pair`, `generate_pin`).
+//! - [`keymap`]: pure winit KeyCode -> Windows virtual-key mapping.
+//! - [`input`]: FFI wrapper for the moonlight input queue and the pure
+//!   letterbox/mouse-report translation helpers (no session required).
 //!
 //! **Every network and identity call in this crate blocks** (identity
 //! creation generates an RSA-4096 key). The caller owns the thread: never
@@ -15,6 +18,8 @@ pub mod error;
 pub mod host;
 pub mod http;
 pub mod identity;
+pub mod input;
+pub mod keymap;
 pub mod pairing;
 
 #[cfg(test)]
