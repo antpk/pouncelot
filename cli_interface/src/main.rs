@@ -698,6 +698,7 @@ fn reconnect_network_feed(
 fn spawn_capture_thread(
     frame_tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
     app_config: device_manager::AppConfig,
+    initial_feed: usize,
     shutdown: Arc<AtomicBool>,
     drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
@@ -711,9 +712,23 @@ fn spawn_capture_thread(
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // No sources configured (or all disabled): there is nothing to
+        // capture. Idle until shutdown instead of opening a missing device;
+        // the window shows the "No sources" hint and the settings panel.
+        if app_config.devices.is_empty() {
+            info!("No sources configured — capture thread idle");
+            while !shutdown.load(Ordering::Relaxed) {
+                // Keep the channels drained so senders never see them full.
+                while feed_switch_rx.try_recv().is_ok() {}
+                while app_switch_rx.try_recv().is_ok() {}
+                while status_rx.try_recv().is_ok() {}
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return;
+        }
 
         // Create the capture source using the full app config
-        let mut current_feed = 0;
+        let mut current_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
         // Live GameStream session slot (story 3): switching to a network
         // feed starts one here; switching away drops it (Session::stop,
         // never /cancel — R3-d). Owned by this thread so provider setup and
@@ -864,7 +879,7 @@ fn spawn_capture_thread(
                     None => continue,
                 };
                 // R6-06: only GameStream feeds may switch apps.
-                if app_config.devices[current_feed].gamestream.is_none() {
+                if app_config.devices.get(current_feed).map_or(true, |d| d.gamestream.is_none()) {
                     debug!(
                         "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
                         app_title, current_feed
@@ -1498,6 +1513,22 @@ fn main() {
         );
     }
 
+    // Remembered feed: state.yaml sits next to the config file (the settings
+    // save worker remaps it with the same path). Clamped to the runtime
+    // (enabled) device list; anything out of range falls back to feed 0.
+    let state_path = windowing::state_path_for(&config_path);
+    let saved_feed = state_path.to_str().and_then(device_manager::load_state);
+    let initial_feed = windowing::initial_feed_index(saved_feed, config.devices.len());
+    info!(
+        "Initial feed: {} (saved: {:?}, {} active device(s))",
+        initial_feed,
+        saved_feed,
+        config.devices.len()
+    );
+    if config.devices.is_empty() {
+        info!("No active sources — starting with the \"No sources\" screen");
+    }
+
     // Conversion benchmarks cost ~150 CPU conversions and would delay the
     // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
     if std::env::var("PROJECT_X_STARTUP_BENCHMARK").as_deref() == Ok("1") {
@@ -1712,6 +1743,12 @@ fn main() {
 
     // Wire all device names, matrices, and ranges to WindowManager.
     let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
+    // Start on the remembered feed before the names are wired (the OSD name follows it).
+    wm.set_initial_feed(initial_feed);
+    match state_path.to_str() {
+        Some(p) => wm.set_state_saver(windowing::StateSaver::new(p.to_string())),
+        None => warn!("state path is not valid UTF-8; active feed will not be remembered"),
+    }
     wm.set_device_names(device_names.clone());
     // Seed for the in-app settings panel's working copy.
     wm.set_app_config(full_config);
@@ -1723,7 +1760,7 @@ fn main() {
         .map(|d| network_feed::feed_color_override(d).1)
         .collect();
     wm.set_device_ranges(device_ranges);
-    if let Some(first_name) = device_names.first() {
+    if let Some(first_name) = device_names.get(initial_feed) {
         info!("Initial device: '{}'", first_name);
     }
 
@@ -1888,6 +1925,7 @@ fn main() {
     let capture_handle = spawn_capture_thread(
         frame_tx,
         config.clone(),
+        initial_feed,
         shutdown.clone(),
         drop_counter.clone(),
         redraw_proxy_holder.clone(),
@@ -1987,10 +2025,13 @@ fn main() {
     let mut kvm_manager = KvmManager::new(&config.devices);
     info!("KVM manager installed — multi-target support enabled");
     // Initialize the KvmManager's active feed to match WindowManager's initial
-    // feed (0). Without this, switch_target() is never called and active_feed
-    // stays None, so all KVM commands are silently dropped.
-    if let Err(e) = kvm_manager.switch_target(0) {
-        warn!("KVM: failed to initialize active feed: {}", e);
+    // feed. Without this, switch_target() is never called and active_feed
+    // stays None, so all KVM commands are silently dropped. With no sources
+    // there is no target to select.
+    if !config.devices.is_empty() {
+        if let Err(e) = kvm_manager.switch_target(initial_feed) {
+            warn!("KVM: failed to initialize active feed: {}", e);
+        }
     }
     wm.set_kvm_manager(kvm_manager);
 
@@ -2417,7 +2458,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
+                frame_tx, app_config.clone(), 0, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
@@ -2435,7 +2476,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
+                frame_tx, app_config.clone(), 0, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 

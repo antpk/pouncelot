@@ -103,6 +103,8 @@ pub struct WindowManager {
     brightness_offset: f32,
     contrast: f32,
     active_feed: usize,
+    /// Persists the active feed index to `state.yaml` on every confirmed switch.
+    state_saver: Option<crate::state_saver::StateSaver>,
     visible: bool,
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
     /// Receiver for frames from the capture thread.
@@ -299,6 +301,7 @@ impl WindowManager {
             brightness_offset,
             contrast,
             active_feed: 0,
+            state_saver: None,
             visible: false,
             event_loop_proxy: None,
             frame_receiver: None,
@@ -800,6 +803,7 @@ impl WindowManager {
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
         overlay.set_settings_key_hint(&self.settings_key_hint);
+        overlay.set_no_sources(self.device_count == 0);
         overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
@@ -1907,6 +1911,23 @@ impl WindowManager {
 
     pub fn active_feed(&self) -> usize { self.active_feed }
 
+    /// Start on `index` (a 0-based device index) instead of feed 0, e.g. the
+    /// feed remembered from the last run. Out-of-range indexes are ignored.
+    /// Call before `set_device_names` so the OSD name follows. Does not
+    /// trigger a save.
+    pub fn set_initial_feed(&mut self, index: usize) {
+        if index < self.device_count {
+            self.active_feed = index;
+            self.list_sections_dirty = true;
+        }
+    }
+
+    /// Install the saver that persists the active feed on every switch. It
+    /// is stopped (and flushed) when the window manager is dropped.
+    pub fn set_state_saver(&mut self, saver: crate::state_saver::StateSaver) {
+        self.state_saver = Some(saver);
+    }
+
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
@@ -2010,6 +2031,9 @@ impl WindowManager {
             self.kvm_target_unavailable = false;
 
             self.active_feed = device_index;
+            if let Some(saver) = &self.state_saver {
+                saver.request_save(device_index);
+            }
             // The active row's dot and "active" mark in the feeds list moved.
             self.list_sections_dirty = true;
             // Update device name and YUV matrix for OSD if we have names configured
@@ -2377,7 +2401,7 @@ impl WindowAppHandler {
         self.wm.sync_shortcut_inhibit();
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
-        self.wm.overlay = Some(Overlay::default());
+        self.wm.overlay = Some(crate::overlay::Overlay::default());
         self.wm.visible = true;
 
         info!("Renderer initialized successfully - window visible, surface configured");
@@ -4151,6 +4175,70 @@ mod tests {
         let (clamped, remainder) = clamp_to_i8_with_remainder(-128);
         assert_eq!(clamped, -127);
         assert_eq!(remainder, -1);
+    }
+
+    fn wm_with_devices(n: usize) -> WindowManager {
+        WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            n,
+        )
+    }
+
+    #[test]
+    fn zero_sources_feed_keys_and_cycling_are_noops() {
+        let mut wm = wm_with_devices(0);
+        wm.switch_feed(1);
+        wm.switch_feed(0);
+        wm.switch_feed(9);
+        assert_eq!(wm.active_feed(), 0);
+        assert_eq!(cycle_feed_index(wm.active_feed, wm.device_count, true), None);
+        assert_eq!(cycle_feed_index(wm.active_feed, wm.device_count, false), None);
+        wm.set_initial_feed(0);
+        assert_eq!(wm.active_feed(), 0);
+        // Empty feed table and list rows: only the settings row remains.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        wm.set_feeds(Vec::new(), tx, rx);
+        wm.set_device_names(Vec::new());
+        wm.list_sections_dirty = true;
+        let rows = wm.list_sections(crate::feed_menu::ListKind::Feeds);
+        assert!(!rows.is_empty());
+    }
+
+    #[test]
+    fn zero_sources_sets_no_sources_overlay_state() {
+        let mut wm = wm_with_devices(0);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(wm.overlay.as_ref().map_or(false, |o| o.no_sources()));
+
+        let mut wm = wm_with_devices(2);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(!wm.overlay.as_ref().map_or(true, |o| o.no_sources()));
+    }
+
+    #[test]
+    fn initial_feed_is_applied_and_switches_are_saved() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state = dir.path().join("state.yaml");
+        let mut wm = wm_with_devices(3);
+        wm.set_initial_feed(5); // out of range: ignored
+        assert_eq!(wm.active_feed(), 0);
+        wm.set_initial_feed(2);
+        assert_eq!(wm.active_feed(), 2);
+        wm.set_device_names(vec!["a".into(), "b".into(), "c".into()]);
+        assert_eq!(wm.device_name, "c");
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            state.to_string_lossy().into_owned(),
+        ));
+        wm.switch_feed(2); // feed number 2 -> device index 1
+        assert_eq!(wm.active_feed(), 1);
+        drop(wm); // stops the saver and flushes
+        assert_eq!(device_manager::load_state(&state.to_string_lossy()), Some(1));
     }
 
     /// Regression: switching feeds with a mouse button HELD (no pending

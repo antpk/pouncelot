@@ -398,6 +398,8 @@ pub struct Overlay {
     feeds_key_hint: String,
     apps_key_hint: String,
     settings_key_hint: String,
+    /// True while no sources are configured: a centred, persistent hint is drawn.
+    no_sources: bool,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
@@ -439,6 +441,7 @@ impl Default for Overlay {
             feeds_key_hint: "F2".to_string(),
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
+            no_sources: false,
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -654,6 +657,24 @@ impl Overlay {
         }
     }
 
+    /// Show or clear the centred "No sources" hint (runtime device list empty).
+    pub fn set_no_sources(&mut self, no_sources: bool) {
+        if self.no_sources != no_sources {
+            self.no_sources = no_sources;
+            self.state_generation += 1;
+        }
+    }
+
+    /// Whether the "No sources" hint is showing.
+    pub fn no_sources(&self) -> bool {
+        self.no_sources
+    }
+
+    /// The hint text for the centred "No sources" message.
+    pub fn no_sources_text(&self) -> String {
+        format!("No sources \u{2014} press {} to add one", self.settings_key_hint)
+    }
+
     /// Keep the top bar up while a list is open. Unpinning (pick or Esc)
     /// starts the usual visibility window, so the bar fades out from there.
     pub fn set_bar_pinned(&mut self, pinned: bool) {
@@ -791,6 +812,7 @@ impl Overlay {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
+        self.render_no_sources(&p, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
@@ -844,6 +866,22 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+    }
+
+    /// Centred panel telling the user how to add a source. Persistent (no
+    /// timer), so it needs no repaint scheduling beyond state changes.
+    fn render_no_sources(&self, p: &egui::Painter, viewport: Rect) {
+        if !self.no_sources {
+            return;
+        }
+        let text = self.no_sources_text();
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
@@ -1559,6 +1597,29 @@ mod tests {
         assert!(hits.settings.is_some());
         assert!(joined(&texts).contains("Settings"));
         assert!(joined(&texts).contains("Shift+F11"));
+    }
+
+    #[test]
+    fn no_sources_hint_is_centred_and_uses_the_settings_key() {
+        let mut overlay = Overlay::default();
+        overlay.set_settings_key_hint("Shift+F11");
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(!joined(&texts).contains("No sources"));
+        let generation = overlay.state_generation;
+        overlay.set_no_sources(true);
+        assert!(overlay.state_generation > generation);
+        let (_, texts) = rendered_bar(&overlay);
+        let hint = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("No sources"))
+            .expect("hint drawn");
+        assert!(hint.0.contains("press Shift+F11 to add one"), "{}", hint.0);
+        let cx = hint.1.x + hint.2.x / 2.0;
+        let cy = hint.1.y + hint.2.y / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+        overlay.set_no_sources(false);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(!joined(&texts).contains("No sources"));
     }
 
     #[test]
