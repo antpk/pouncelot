@@ -428,6 +428,16 @@ impl WindowManager {
             return false;
         }
         let mods = self.input_manager.modifiers();
+        // An armed hotkey capture field owns every key: F-keys and Tab (which
+        // egui never gets) become the binding, Esc cancels only the capture.
+        if self.settings_panel.is_capturing() {
+            if pressed && !repeat {
+                if let Some(code) = code {
+                    self.settings_panel.capture_key(code, mods);
+                }
+            }
+            return true;
+        }
         if pressed && !repeat {
             match settings_panel::classify_panel_key(code, mods) {
                 PanelKey::Close => {
@@ -6014,6 +6024,41 @@ mod tests {
             e,
             egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }
         )));
+    }
+
+    #[test]
+    fn armed_capture_field_gets_raw_keys_and_esc_cancels_only_the_capture() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.open_settings_panel(Section::InputHotkeys);
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::AppMenu);
+
+        // F-keys and Tab never reach egui (no mapping / no focus move): they
+        // become the binding.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::F6), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::F6), None));
+        assert_eq!(wm.settings_panel.working().input.app_menu_key, "F6");
+        assert!(wm.settings_panel.is_dirty());
+        assert!(!wm.settings_panel.is_capturing());
+        assert!(wm.pending_egui_events.is_empty(), "the captured key is not forwarded to egui");
+
+        // Esc while armed cancels the capture; the panel stays open.
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::CycleNext);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(wm.settings_panel_open() && !wm.settings_panel.is_capturing());
+        assert!(!wm.settings_panel.is_confirming());
+        assert_eq!(wm.settings_panel.working().input.cycling.next_key, "Tab");
+
+        // Tab binds too, without moving egui focus.
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::CyclePrev);
+        wm.route_panel_key(true, false, Some(KeyCode::Tab), None);
+        assert_eq!(wm.settings_panel.working().input.cycling.prev_key, "Tab");
+        assert!(wm.pending_egui_events.is_empty());
+        assert_eq!(sink.take(), Vec::<Call>::new());
+
+        // Disarmed: Esc is the panel's again.
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(wm.settings_panel.is_confirming(), "dirty panel asks before closing");
     }
 
     #[test]

@@ -1,0 +1,873 @@
+//! Global settings sections of the in-app settings panel (epic 8, story
+//! "Global sections"): Display, Input & hotkeys, Audio and Advanced.
+//!
+//! Each `render_*` function edits the panel's working [`AppConfig`] in place
+//! and returns `true` when something changed, so the panel can recompute its
+//! dirty flag. Nothing here runs unless the panel is open. Validation errors
+//! come from [`AppConfig::validate_all`], filtered by path prefix.
+//!
+//! Hotkey capture: a binding field armed by a click ("Press a key...") makes
+//! `window.rs` hand the next raw winit key (F-keys and Tab included, which
+//! egui never sees) to [`SectionsState::capture_key`] instead of egui, so focus
+//! does not move and the panel does not close. Esc cancels only the capture.
+
+use egui::{Color32, FontId, RichText, Vec2};
+use project_x_config::{normalize_key_binding, AppConfig, Edge, FieldError, InputConfig};
+use winit::keyboard::KeyCode;
+
+use crate::input::ModifiersState;
+use crate::overlay::{OVERLAY_TEXT, OVERLAY_TEXT_DIM};
+
+const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
+const ERROR_COLOR: Color32 = Color32::from_rgb(240, 80, 80);
+
+// ============================================================
+// Hotkey bindings and key capture (pure)
+// ============================================================
+
+/// One configurable hotkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    FeedMenu,
+    AppMenu,
+    Settings,
+    CycleNext,
+    CyclePrev,
+}
+
+impl Binding {
+    pub const ALL: [Binding; 5] = [
+        Binding::FeedMenu,
+        Binding::AppMenu,
+        Binding::Settings,
+        Binding::CycleNext,
+        Binding::CyclePrev,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Binding::FeedMenu => "Feeds list key",
+            Binding::AppMenu => "Apps list key",
+            Binding::Settings => "Settings key",
+            Binding::CycleNext => "Next source key",
+            Binding::CyclePrev => "Previous source key",
+        }
+    }
+
+    /// The `validate_all` path of this binding.
+    pub fn path(self) -> &'static str {
+        match self {
+            Binding::FeedMenu => "input.feed_menu_key",
+            Binding::AppMenu => "input.app_menu_key",
+            Binding::Settings => "input.settings_key",
+            Binding::CycleNext => "input.cycling.next_key",
+            Binding::CyclePrev => "input.cycling.prev_key",
+        }
+    }
+
+    pub fn get(self, input: &InputConfig) -> &str {
+        match self {
+            Binding::FeedMenu => &input.feed_menu_key,
+            Binding::AppMenu => &input.app_menu_key,
+            Binding::Settings => &input.settings_key,
+            Binding::CycleNext => &input.cycling.next_key,
+            Binding::CyclePrev => &input.cycling.prev_key,
+        }
+    }
+
+    fn slot(self, input: &mut InputConfig) -> &mut String {
+        match self {
+            Binding::FeedMenu => &mut input.feed_menu_key,
+            Binding::AppMenu => &mut input.app_menu_key,
+            Binding::Settings => &mut input.settings_key,
+            Binding::CycleNext => &mut input.cycling.next_key,
+            Binding::CyclePrev => &mut input.cycling.prev_key,
+        }
+    }
+
+    /// The built-in default, which Backspace restores.
+    pub fn default_value(self) -> String {
+        self.get(&InputConfig::default()).to_string()
+    }
+
+    /// Set the binding; returns whether the stored string changed.
+    pub fn set(self, input: &mut InputConfig, value: &str) -> bool {
+        let slot = self.slot(input);
+        if slot == value {
+            return false;
+        }
+        *slot = value.to_string();
+        true
+    }
+}
+
+/// What one key press means to an armed capture field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    /// Esc: leave the capture, keep the binding.
+    Cancel,
+    /// Backspace: restore the binding's default.
+    Clear,
+    /// A bindable key: the string `parse_key_name` accepts.
+    Bind(String),
+    /// A lone modifier, an unbindable key, or two modifiers: keep waiting.
+    Ignore,
+}
+
+/// Name of a key in the syntax of `parse_key_name`, or `None` when that
+/// parser has no name for it. Esc and Backspace are deliberately absent from
+/// capture (cancel / clear) even though they parse.
+fn key_name(code: KeyCode) -> Option<&'static str> {
+    Some(match code {
+        KeyCode::Tab => "Tab",
+        KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
+        KeyCode::Space => "Space",
+        KeyCode::ArrowLeft => "Left",
+        KeyCode::ArrowRight => "Right",
+        KeyCode::ArrowUp => "Up",
+        KeyCode::ArrowDown => "Down",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        KeyCode::PageUp => "PageUp",
+        KeyCode::PageDown => "PageDown",
+        KeyCode::Insert => "Insert",
+        KeyCode::Delete => "Delete",
+        KeyCode::F1 => "F1",
+        KeyCode::F2 => "F2",
+        KeyCode::F3 => "F3",
+        KeyCode::F4 => "F4",
+        KeyCode::F5 => "F5",
+        KeyCode::F6 => "F6",
+        KeyCode::F7 => "F7",
+        KeyCode::F8 => "F8",
+        KeyCode::F9 => "F9",
+        KeyCode::F10 => "F10",
+        KeyCode::F11 => "F11",
+        KeyCode::F12 => "F12",
+        _ => return None,
+    })
+}
+
+fn is_modifier_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::AltLeft
+            | KeyCode::AltRight
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight
+    )
+}
+
+/// Pure key-to-binding conversion: `F2`, `Shift+F6`, `Ctrl+F10`, `Tab`,
+/// `Shift+Tab`. The syntax supports one modifier; with two held the press is
+/// ambiguous and gives `None`, like an unbindable key.
+pub fn binding_string(code: KeyCode, mods: ModifiersState) -> Option<String> {
+    let name = key_name(code)?;
+    let held: Vec<&str> = [
+        (mods.shift_key(), "Shift"),
+        (mods.control_key(), "Ctrl"),
+        (mods.alt_key(), "Alt"),
+        (mods.logo_key(), "Meta"),
+    ]
+    .into_iter()
+    .filter_map(|(on, label)| on.then_some(label))
+    .collect();
+    match held.as_slice() {
+        [] => Some(name.to_string()),
+        [one] => Some(format!("{one}+{name}")),
+        _ => None,
+    }
+}
+
+/// Classify one key press for an armed capture field.
+pub fn classify_capture(code: KeyCode, mods: ModifiersState) -> CaptureOutcome {
+    match code {
+        KeyCode::Escape => CaptureOutcome::Cancel,
+        KeyCode::Backspace => CaptureOutcome::Clear,
+        c if is_modifier_key(c) => CaptureOutcome::Ignore,
+        c => binding_string(c, mods).map_or(CaptureOutcome::Ignore, CaptureOutcome::Bind),
+    }
+}
+
+/// Bindings that share a key with an earlier binding, as (later, earlier)
+/// pairs. Aliases ("Control+Return" and "Ctrl+Enter") count as equal;
+/// unparseable bindings are not reported here (validate_all does that).
+pub fn binding_conflicts(input: &InputConfig) -> Vec<(Binding, Binding)> {
+    let mut out = Vec::new();
+    for (i, later) in Binding::ALL.iter().enumerate() {
+        let Some(a) = normalize_key_binding(later.get(input)) else { continue };
+        for earlier in &Binding::ALL[..i] {
+            if normalize_key_binding(earlier.get(input)).as_deref() == Some(a.as_str()) {
+                out.push((*later, *earlier));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Add or remove `edge`, keeping the canonical Top, Bottom, Left, Right
+/// order. Returns whether the set changed.
+pub fn set_edge(edges: &mut Vec<Edge>, edge: Edge, on: bool) -> bool {
+    if edges.contains(&edge) == on {
+        return false;
+    }
+    let next: Vec<Edge> = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right]
+        .into_iter()
+        .filter(|e| if *e == edge { on } else { edges.contains(e) })
+        .collect();
+    *edges = next;
+    true
+}
+
+/// Empty or blank text means `None`. Returns whether the option changed.
+pub fn set_optional_text(slot: &mut Option<String>, text: &str) -> bool {
+    let next = if text.trim().is_empty() { None } else { Some(text.to_string()) };
+    if *slot == next {
+        return false;
+    }
+    *slot = next;
+    true
+}
+
+/// The `validate_all` errors whose path is one of `prefixes` or below it
+/// (`"input"` matches `"input.settings_key"`, not `"inputs"`).
+pub fn section_errors(config: &AppConfig, prefixes: &[&str]) -> Vec<FieldError> {
+    config
+        .validate_all()
+        .into_iter()
+        .filter(|e| {
+            prefixes.iter().any(|p| {
+                e.path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+            })
+        })
+        .collect()
+}
+
+// ============================================================
+// State
+// ============================================================
+
+/// UI state the sections keep between frames: the armed capture field.
+#[derive(Debug, Default)]
+pub struct SectionsState {
+    capture: Option<Binding>,
+    hint: Option<&'static str>,
+}
+
+impl SectionsState {
+    /// True while a capture field waits for a key; the owner then routes raw
+    /// winit keys to [`Self::capture_key`] and nothing to egui.
+    pub fn is_capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub fn capturing(&self) -> Option<Binding> {
+        self.capture
+    }
+
+    pub fn arm(&mut self, binding: Binding) {
+        self.capture = Some(binding);
+        self.hint = None;
+    }
+
+    pub fn cancel(&mut self) {
+        self.capture = None;
+        self.hint = None;
+    }
+
+    /// Feed one key press to the armed field. Returns true when the config
+    /// changed. Does nothing when no field is armed.
+    pub fn capture_key(&mut self, input: &mut InputConfig, code: KeyCode, mods: ModifiersState) -> bool {
+        let Some(binding) = self.capture else {
+            return false;
+        };
+        match classify_capture(code, mods) {
+            CaptureOutcome::Cancel => {
+                self.cancel();
+                false
+            }
+            CaptureOutcome::Clear => {
+                self.cancel();
+                binding.set(input, &binding.default_value())
+            }
+            CaptureOutcome::Bind(name) => {
+                self.cancel();
+                binding.set(input, &name)
+            }
+            CaptureOutcome::Ignore => {
+                let one_mod = [mods.shift_key(), mods.control_key(), mods.alt_key(), mods.logo_key()]
+                    .into_iter()
+                    .filter(|m| *m)
+                    .count()
+                    > 1;
+                self.hint = if one_mod {
+                    Some("Only one modifier is supported.")
+                } else if is_modifier_key(code) {
+                    None
+                } else {
+                    Some("That key cannot be bound.")
+                };
+                false
+            }
+        }
+    }
+}
+
+// ============================================================
+// Rendering helpers
+// ============================================================
+
+fn text(s: f32, label: &str) -> RichText {
+    RichText::new(label.to_string()).size(21.0 * s).color(OVERLAY_TEXT)
+}
+
+fn note(ui: &mut egui::Ui, s: f32, label: &str) {
+    ui.label(RichText::new(label.to_string()).size(18.0 * s).color(OVERLAY_TEXT_DIM));
+}
+
+fn error_line(ui: &mut egui::Ui, s: f32, message: &str) {
+    ui.label(RichText::new(message.to_string()).size(18.0 * s).color(ERROR_COLOR));
+}
+
+/// Section chrome: scroll area, readable font and widget heights, errors on
+/// top, then the 2-column grid body.
+fn section(
+    ui: &mut egui::Ui,
+    s: f32,
+    id: &str,
+    errors: &[FieldError],
+    body: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let mut changed = false;
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.style_mut().override_font_id = Some(FontId::proportional(21.0 * s));
+            ui.spacing_mut().interact_size.y = 34.0 * s;
+            ui.spacing_mut().item_spacing = Vec2::new(12.0 * s, 8.0 * s);
+            for e in errors {
+                error_line(ui, s, &format!("{}: {}", e.path, e.message));
+            }
+            changed = body(ui);
+            ui.add_space(6.0 * s);
+            note(ui, s, "Changes apply after Save and a restart.");
+        });
+    changed
+}
+
+/// Two-column label/field grid.
+fn grid(ui: &mut egui::Ui, s: f32, id: &str, rows: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .min_col_width(250.0 * s)
+        .spacing(Vec2::new(16.0 * s, 10.0 * s))
+        .show(ui, rows)
+        .inner
+}
+
+fn drag<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    suffix: &str,
+) -> bool {
+    ui.add(egui::DragValue::new(value).range(range).speed(1.0).suffix(suffix.to_string()))
+        .changed()
+}
+
+/// Optional text field: empty means `None`.
+fn optional_text_edit(ui: &mut egui::Ui, s: f32, slot: &mut Option<String>, hint: &str) -> bool {
+    let mut buf = slot.clone().unwrap_or_default();
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .hint_text(hint)
+            .font(FontId::proportional(21.0 * s))
+            .desired_width(380.0 * s),
+    );
+    response.changed() && set_optional_text(slot, &buf)
+}
+
+// ============================================================
+// Display
+// ============================================================
+
+/// Window geometry and flags, the screenshot directory and the cursor dot.
+/// `screenshot_buf` is the panel-owned text buffer of the directory field.
+pub fn render_display(ui: &mut egui::Ui, s: f32, config: &mut AppConfig, screenshot_buf: &mut String) -> bool {
+    let errors = section_errors(config, &["window"]);
+    section(ui, s, "settings-display", &errors, |ui| {
+        let mut changed = false;
+        changed |= grid(ui, s, "settings-display-grid", |ui| {
+            let mut c = false;
+            let w = &mut config.window;
+            ui.label(text(s, "Window width"));
+            c |= drag(ui, &mut w.width, 160..=16384, " px");
+            ui.end_row();
+            ui.label(text(s, "Window height"));
+            c |= drag(ui, &mut w.height, 120..=16384, " px");
+            ui.end_row();
+            ui.label(text(s, "Window x"));
+            c |= drag(ui, &mut w.x, -32768..=32768, " px");
+            ui.end_row();
+            ui.label(text(s, "Window y"));
+            c |= drag(ui, &mut w.y, -32768..=32768, " px");
+            ui.end_row();
+            ui.label(text(s, "Monitor"));
+            ui.horizontal(|ui| {
+                let mut pinned = w.monitor_index.is_some();
+                if ui.checkbox(&mut pinned, text(s, "Use monitor")).changed() {
+                    w.monitor_index = if pinned { Some(0) } else { None };
+                    c = true;
+                }
+                if let Some(index) = w.monitor_index.as_mut() {
+                    c |= drag(ui, index, 0..=15, "");
+                }
+            });
+            ui.end_row();
+            ui.label(text(s, "Decorations"));
+            let mut decorated = !w.decorationless;
+            if ui.checkbox(&mut decorated, text(s, "Show title bar and borders")).changed() {
+                w.decorationless = !decorated;
+                c = true;
+            }
+            ui.end_row();
+            ui.label(text(s, "Transparent"));
+            c |= ui.checkbox(&mut w.transparent, text(s, "Transparent window")).changed();
+            ui.end_row();
+            ui.label(text(s, "Resizable"));
+            c |= ui.checkbox(&mut w.resizable, text(s, "Allow resizing")).changed();
+            ui.end_row();
+            ui.label(text(s, "Screenshot directory"));
+            let response = ui.add(
+                egui::TextEdit::singleline(screenshot_buf)
+                    .id(egui::Id::new("settings-screenshot-dir"))
+                    .hint_text("empty = /tmp")
+                    .font(FontId::proportional(21.0 * s))
+                    .desired_width(380.0 * s),
+            );
+            if response.changed() {
+                c |= set_optional_text(&mut w.screenshot_directory, screenshot_buf.trim());
+            }
+            ui.end_row();
+            ui.label(text(s, "Pointer dot"));
+            c |= ui
+                .checkbox(&mut config.input.cursor_dot, text(s, "Show while the cursor is hidden"))
+                .changed();
+            ui.end_row();
+            ui.label(text(s, "Pointer dot in KVM"));
+            c |= ui
+                .checkbox(&mut config.input.cursor_dot_in_kvm, text(s, "Show while KVM is active"))
+                .changed();
+            ui.end_row();
+            c
+        });
+        changed
+    })
+}
+
+// ============================================================
+// Input & hotkeys
+// ============================================================
+
+fn binding_row(
+    ui: &mut egui::Ui,
+    s: f32,
+    state: &mut SectionsState,
+    input: &InputConfig,
+    binding: Binding,
+    errors: &[FieldError],
+) {
+    ui.label(text(s, binding.label()));
+    ui.vertical(|ui| {
+        let armed = state.capturing() == Some(binding);
+        let label = if armed {
+            "Press a key\u{2026}".to_string()
+        } else {
+            binding.get(input).to_string()
+        };
+        let mut button = egui::Button::new(RichText::new(label).size(21.0 * s).color(if armed {
+            ACCENT
+        } else {
+            OVERLAY_TEXT
+        }))
+        .min_size(Vec2::new(260.0 * s, 34.0 * s));
+        if armed {
+            button = button.stroke(egui::Stroke::new(2.0 * s, ACCENT));
+        }
+        if ui.add(button).clicked() {
+            if armed {
+                state.cancel();
+            } else {
+                state.arm(binding);
+            }
+        }
+        if armed {
+            note(ui, s, state.hint.unwrap_or("Esc cancels, Backspace restores the default."));
+        }
+        for e in errors.iter().filter(|e| e.path == binding.path()) {
+            error_line(ui, s, &e.message);
+        }
+    });
+    ui.end_row();
+}
+
+/// Hotkeys, key mapping notes, edge detection and the pulse indicator.
+pub fn render_input(ui: &mut egui::Ui, s: f32, config: &mut AppConfig, state: &mut SectionsState) -> bool {
+    let all = section_errors(config, &["input"]);
+    // Hotkey errors are shown under their field; the rest at the top.
+    let (hotkey_errors, other_errors): (Vec<FieldError>, Vec<FieldError>) = all
+        .into_iter()
+        .partition(|e| Binding::ALL.iter().any(|b| b.path() == e.path));
+    let before = fingerprint_bindings(&config.input);
+    let mut changed = section(ui, s, "settings-input", &other_errors, |ui| {
+        let mut c = false;
+        grid(ui, s, "settings-input-grid", |ui| {
+            for binding in Binding::ALL {
+                binding_row(ui, s, state, &config.input, binding, &hotkey_errors);
+            }
+            ui.label(text(s, "Number keys"));
+            ui.label(RichText::new("1\u{2013}9, 0 \u{2192} sources 1\u{2013}10").size(21.0 * s).color(OVERLAY_TEXT_DIM));
+            ui.end_row();
+            ui.label(text(s, "KVM toggle window"));
+            ui.label(
+                RichText::new("Set per source under Sources \u{2192} KVM")
+                    .size(21.0 * s)
+                    .color(OVERLAY_TEXT_DIM),
+            );
+            ui.end_row();
+
+            let e = &mut config.input.edge_detection;
+            ui.label(text(s, "Edge sidebar"));
+            c |= ui.checkbox(&mut e.enabled, text(s, "Show when the pointer hits an edge")).changed();
+            ui.end_row();
+            ui.label(text(s, "Edge sensitivity"));
+            c |= drag(ui, &mut e.sensitivity, 1..=200, " px");
+            ui.end_row();
+            ui.label(text(s, "Active edges"));
+            ui.horizontal(|ui| {
+                for (edge, name) in [
+                    (Edge::Top, "Top"),
+                    (Edge::Bottom, "Bottom"),
+                    (Edge::Left, "Left"),
+                    (Edge::Right, "Right"),
+                ] {
+                    let mut on = e.edges.contains(&edge);
+                    if ui.checkbox(&mut on, text(s, name)).changed() {
+                        c |= set_edge(&mut e.edges, edge, on);
+                    }
+                }
+            });
+            ui.end_row();
+
+            let p = &mut config.input.pulse_confirmation;
+            ui.label(text(s, "Pulse confirmation"));
+            c |= ui.checkbox(&mut p.enabled, text(s, "Flash on feed switch")).changed();
+            ui.end_row();
+            ui.label(text(s, "Pulse duration"));
+            c |= drag(ui, &mut p.duration_ms, 50..=5000, " ms");
+            ui.end_row();
+            ui.label(text(s, "Pulse colour"));
+            c |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut p.color)
+                        .font(FontId::proportional(21.0 * s))
+                        .desired_width(200.0 * s),
+                )
+                .changed();
+            ui.end_row();
+            c
+        })
+    });
+    // Capture edits happen outside the frame (window.rs); keep a changed
+    // binding string from going unnoticed if a future caller captures here.
+    changed |= before != fingerprint_bindings(&config.input);
+    changed
+}
+
+fn fingerprint_bindings(input: &InputConfig) -> [String; 5] {
+    Binding::ALL.map(|b| b.get(input).to_string())
+}
+
+// ============================================================
+// Audio
+// ============================================================
+
+pub fn render_audio(ui: &mut egui::Ui, s: f32, config: &mut AppConfig) -> bool {
+    let errors = section_errors(config, &["audio"]);
+    section(ui, s, "settings-audio", &errors, |ui| {
+        grid(ui, s, "settings-audio-grid", |ui| {
+            let mut c = false;
+            let a = &mut config.audio;
+            ui.label(text(s, "Audio"));
+            c |= ui.checkbox(&mut a.enabled, text(s, "Enabled")).changed();
+            ui.end_row();
+            ui.label(text(s, "Output device"));
+            c |= optional_text_edit(ui, s, &mut a.output_device, "empty = system default");
+            ui.end_row();
+            ui.label(text(s, "Sample rate"));
+            c |= drag(ui, &mut a.sample_rate, 8_000..=192_000, " Hz");
+            ui.end_row();
+            ui.label(text(s, "Channels"));
+            c |= drag(ui, &mut a.channels, 1..=8, "");
+            ui.end_row();
+            ui.label(text(s, "Capture latency"));
+            c |= drag(ui, &mut a.capture_latency_ms, 2..=100, " ms");
+            ui.end_row();
+            c
+        })
+    })
+}
+
+// ============================================================
+// Advanced
+// ============================================================
+
+/// Pipeline and monitor tuning; `config_path` is shown read-only when the
+/// panel knows where the config lives.
+pub fn render_advanced(
+    ui: &mut egui::Ui,
+    s: f32,
+    config: &mut AppConfig,
+    config_path: Option<&std::path::Path>,
+) -> bool {
+    let errors = section_errors(config, &["pipeline", "monitor"]);
+    section(ui, s, "settings-advanced", &errors, |ui| {
+        grid(ui, s, "settings-advanced-grid", |ui| {
+            let mut c = false;
+            let p = &mut config.pipeline;
+            ui.label(text(s, "Pipeline fps"));
+            c |= drag(ui, &mut p.fps, 1..=120, " fps");
+            ui.end_row();
+            ui.label(text(s, "Buffer count"));
+            c |= drag(ui, &mut p.buffer_count, 1..=64, "");
+            ui.end_row();
+            ui.label(text(s, "Latency target"));
+            c |= drag(ui, &mut p.latency_target_ms, 1..=100, " ms");
+            ui.end_row();
+            ui.label(text(s, "Device poll interval"));
+            c |= drag(ui, &mut config.monitor.poll_interval_ms, 100..=60_000, " ms");
+            ui.end_row();
+            if let Some(path) = config_path {
+                ui.label(text(s, "Config file"));
+                ui.label(
+                    RichText::new(path.display().to_string()).size(19.0 * s).color(OVERLAY_TEXT_DIM),
+                );
+                ui.end_row();
+            }
+            c
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::parse_key_name;
+
+    fn mods(shift: bool, ctrl: bool, alt: bool, logo: bool) -> ModifiersState {
+        ModifiersState::new(shift, ctrl, alt, logo)
+    }
+
+    fn none() -> ModifiersState {
+        mods(false, false, false, false)
+    }
+
+    #[test]
+    fn binding_string_covers_function_keys_modifiers_and_tab() {
+        assert_eq!(binding_string(KeyCode::F2, none()).as_deref(), Some("F2"));
+        assert_eq!(binding_string(KeyCode::F12, none()).as_deref(), Some("F12"));
+        assert_eq!(binding_string(KeyCode::F6, mods(true, false, false, false)).as_deref(), Some("Shift+F6"));
+        assert_eq!(binding_string(KeyCode::F10, mods(false, true, false, false)).as_deref(), Some("Ctrl+F10"));
+        assert_eq!(binding_string(KeyCode::F4, mods(false, false, true, false)).as_deref(), Some("Alt+F4"));
+        assert_eq!(binding_string(KeyCode::F1, mods(false, false, false, true)).as_deref(), Some("Meta+F1"));
+        assert_eq!(binding_string(KeyCode::Tab, none()).as_deref(), Some("Tab"));
+        assert_eq!(binding_string(KeyCode::Tab, mods(true, false, false, false)).as_deref(), Some("Shift+Tab"));
+        // Two modifiers and letters are not expressible.
+        assert_eq!(binding_string(KeyCode::F5, mods(true, true, false, false)), None);
+        assert_eq!(binding_string(KeyCode::KeyA, none()), None);
+    }
+
+    #[test]
+    fn binding_strings_round_trip_through_parse_key_name() {
+        let codes = [
+            KeyCode::Tab, KeyCode::Enter, KeyCode::Space, KeyCode::ArrowLeft, KeyCode::ArrowRight,
+            KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::Home, KeyCode::End, KeyCode::PageUp,
+            KeyCode::PageDown, KeyCode::Insert, KeyCode::Delete, KeyCode::F1, KeyCode::F2,
+            KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6, KeyCode::F7, KeyCode::F8,
+            KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
+        ];
+        let modsets = [
+            none(),
+            mods(true, false, false, false),
+            mods(false, true, false, false),
+            mods(false, false, true, false),
+            mods(false, false, false, true),
+        ];
+        for code in codes {
+            for m in modsets {
+                let name = binding_string(code, m).expect("bindable");
+                let parsed = parse_key_name(&name).unwrap_or_else(|| panic!("{name} must parse"));
+                assert_eq!(parsed.code, code, "{name}");
+                assert_eq!(parsed.required_modifier.is_some(), m.to_mod_byte() != 0, "{name}");
+                assert_eq!(normalize_key_binding(&name).as_deref(), Some(name.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn config_key_table_matches_parse_key_name() {
+        for key in project_x_config::KEY_BINDING_KEYS {
+            assert!(parse_key_name(key).is_some(), "{key} is in the config table but does not parse");
+        }
+        for name in ["F13", "A", "Hyper+F1", "Ctrl+Shift+F1", "", "Ctrl+"] {
+            assert_eq!(
+                normalize_key_binding(name).is_some(),
+                parse_key_name(name).is_some(),
+                "{name:?}: config syntax check and parse_key_name disagree"
+            );
+        }
+        for name in ["Control+Return", "Super+Tab", " Shift + Tab ", "Meta+F3"] {
+            assert!(normalize_key_binding(name).is_some() && parse_key_name(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn capture_classification() {
+        assert_eq!(classify_capture(KeyCode::Escape, none()), CaptureOutcome::Cancel);
+        assert_eq!(classify_capture(KeyCode::Backspace, none()), CaptureOutcome::Clear);
+        assert_eq!(classify_capture(KeyCode::ShiftLeft, mods(true, false, false, false)), CaptureOutcome::Ignore);
+        assert_eq!(classify_capture(KeyCode::KeyQ, none()), CaptureOutcome::Ignore);
+        assert_eq!(
+            classify_capture(KeyCode::F6, mods(true, false, false, false)),
+            CaptureOutcome::Bind("Shift+F6".into())
+        );
+    }
+
+    #[test]
+    fn capture_binds_cancels_and_clears() {
+        let mut input = InputConfig::default();
+        let mut state = SectionsState::default();
+        assert!(!state.capture_key(&mut input, KeyCode::F5, none()), "unarmed: no effect");
+
+        state.arm(Binding::AppMenu);
+        assert!(state.is_capturing());
+        assert!(!state.capture_key(&mut input, KeyCode::ShiftLeft, mods(true, false, false, false)));
+        assert!(state.is_capturing(), "a lone modifier keeps waiting");
+        assert!(state.capture_key(&mut input, KeyCode::F6, mods(true, false, false, false)));
+        assert_eq!(input.app_menu_key, "Shift+F6");
+        assert!(!state.is_capturing());
+
+        state.arm(Binding::AppMenu);
+        assert!(!state.capture_key(&mut input, KeyCode::Escape, none()));
+        assert!(!state.is_capturing());
+        assert_eq!(input.app_menu_key, "Shift+F6", "Esc keeps the binding");
+
+        state.arm(Binding::AppMenu);
+        assert!(state.capture_key(&mut input, KeyCode::Backspace, none()));
+        assert_eq!(input.app_menu_key, "F3", "Backspace restores the default");
+        state.arm(Binding::AppMenu);
+        assert!(!state.capture_key(&mut input, KeyCode::Backspace, none()), "already default");
+
+        state.arm(Binding::CycleNext);
+        assert!(state.capture_key(&mut input, KeyCode::Tab, mods(true, false, false, false)));
+        assert_eq!(input.cycling.next_key, "Shift+Tab");
+    }
+
+    #[test]
+    fn conflicts_are_detected_including_aliases() {
+        let mut input = InputConfig::default();
+        assert!(binding_conflicts(&input).is_empty());
+        input.settings_key = "F2".to_string();
+        assert_eq!(binding_conflicts(&input), vec![(Binding::Settings, Binding::FeedMenu)]);
+        let mut input = InputConfig::default();
+        input.feed_menu_key = "Control+Return".to_string();
+        input.cycling.next_key = "Ctrl+Enter".to_string();
+        assert_eq!(binding_conflicts(&input), vec![(Binding::CycleNext, Binding::FeedMenu)]);
+        // Agrees with validate_all.
+        let mut config = AppConfig::default();
+        config.input = input;
+        assert!(section_errors(&config, &["input"]).iter().any(|e| e.path == "input.cycling.next_key"));
+    }
+
+    #[test]
+    fn edge_and_text_helpers_report_changes() {
+        let mut edges = vec![Edge::Top, Edge::Bottom, Edge::Left, Edge::Right];
+        assert!(!set_edge(&mut edges, Edge::Top, true));
+        assert!(set_edge(&mut edges, Edge::Left, false));
+        assert_eq!(edges, vec![Edge::Top, Edge::Bottom, Edge::Right]);
+        assert!(set_edge(&mut edges, Edge::Left, true));
+        assert_eq!(edges, vec![Edge::Top, Edge::Bottom, Edge::Left, Edge::Right]);
+        assert!(!set_edge(&mut edges, Edge::Left, true));
+
+        let mut slot = None;
+        assert!(!set_optional_text(&mut slot, "  "));
+        assert!(set_optional_text(&mut slot, "hdmi out"));
+        assert_eq!(slot.as_deref(), Some("hdmi out"));
+        assert!(!set_optional_text(&mut slot, "hdmi out"));
+        assert!(set_optional_text(&mut slot, ""));
+        assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn section_errors_filter_by_path_prefix() {
+        let mut config = AppConfig::default();
+        config.pipeline.fps = 0;
+        config.audio.channels = 0;
+        config.input.app_menu_key = "F13".into();
+        assert_eq!(section_errors(&config, &["pipeline", "monitor"]).len(), 1);
+        assert_eq!(section_errors(&config, &["audio"]).len(), 1);
+        assert_eq!(section_errors(&config, &["input"])[0].path, "input.app_menu_key");
+        assert!(section_errors(&config, &["window"]).is_empty());
+        assert!(section_errors(&config, &["inp"]).is_empty(), "prefix is path-aware");
+    }
+
+    /// Run `f` for one frame inside a bare egui Ui; no input, so any change
+    /// reported would be a false positive.
+    fn run_ui(f: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+        let ctx = egui::Context::default();
+        let mut changed = true;
+        let mut f = Some(f);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(f) = f.take() {
+                    changed = f(ui);
+                }
+            });
+        });
+        changed
+    }
+
+    #[test]
+    fn untouched_sections_report_no_change() {
+        let mut config = AppConfig::default();
+        config.audio.output_device = Some("hw:1".into());
+        let before = serde_yaml_ng::to_string(&config).unwrap_or_default();
+        let mut buf = String::new();
+        let mut state = SectionsState::default();
+        assert!(!run_ui(|ui| render_display(ui, 1.0, &mut config, &mut buf)));
+        assert!(!run_ui(|ui| render_input(ui, 1.0, &mut config, &mut state)));
+        assert!(!run_ui(|ui| render_audio(ui, 1.0, &mut config)));
+        assert!(!run_ui(|ui| render_advanced(ui, 1.0, &mut config, Some(std::path::Path::new("/x/config.yaml")))));
+        assert_eq!(serde_yaml_ng::to_string(&config).unwrap_or_default(), before);
+    }
+
+    #[test]
+    fn drag_helper_edits_report_change() {
+        // A value edited through the widget path reports `changed`; emulate
+        // with the pure setters each section relies on.
+        let mut config = AppConfig::default();
+        assert!(Binding::Settings.set(&mut config.input, "F11"));
+        assert!(!Binding::Settings.set(&mut config.input, "F11"));
+        assert!(set_optional_text(&mut config.audio.output_device, "dev"));
+        assert!(set_optional_text(&mut config.window.screenshot_directory, "/tmp/s"));
+        assert!(config.validate_all().is_empty());
+    }
+}

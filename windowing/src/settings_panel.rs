@@ -16,6 +16,7 @@ use winit::keyboard::KeyCode;
 
 use crate::input::{ModifiersState, ParsedKey};
 use crate::overlay::{ui_scale, OVERLAY_TEXT, OVERLAY_TEXT_DIM};
+use crate::settings_sections::{self, SectionsState};
 
 /// Panel fill: black at ~235/255 opacity.
 const PANEL_FILL: Color32 = Color32::from_black_alpha(235);
@@ -105,6 +106,8 @@ pub struct SettingsPanel {
     screenshot_dir_text: String,
     /// Last save outcome, shown in the footer.
     status: Option<Result<(), String>>,
+    /// Global sections' UI state (armed hotkey capture field).
+    sections: SectionsState,
 }
 
 /// Stable text form of a config, for dirty comparison only (runs after an
@@ -154,6 +157,7 @@ impl SettingsPanel {
         self.working = base.clone();
         self.original_fingerprint = fingerprint(base);
         self.sync_text_buffers();
+        self.sections.cancel();
         self.dirty = false;
         self.confirming = false;
         self.close_after_save = false;
@@ -167,6 +171,24 @@ impl SettingsPanel {
     /// Re-derive the text buffers from the working copy.
     fn sync_text_buffers(&mut self) {
         self.screenshot_dir_text = self.working.window.screenshot_directory.clone().unwrap_or_default();
+    }
+
+    /// True while a hotkey capture field waits for a key. `window.rs` then
+    /// routes raw keys to [`Self::capture_key`] and nothing to egui.
+    pub fn is_capturing(&self) -> bool {
+        self.sections.is_capturing()
+    }
+
+    /// Feed one raw key press to the armed capture field.
+    pub fn capture_key(&mut self, code: KeyCode, mods: ModifiersState) {
+        if self.sections.capture_key(&mut self.working.input, code, mods) {
+            self.mark_edited();
+        }
+    }
+
+    /// Arm a hotkey capture field (tests; the UI arms it by click).
+    pub fn arm_capture(&mut self, binding: settings_sections::Binding) {
+        self.sections.arm(binding);
     }
 
     /// Call after the working copy changed: recompute the dirty flag.
@@ -194,6 +216,7 @@ impl SettingsPanel {
 
     fn close(&mut self) -> PanelAction {
         self.open = false;
+        self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;
         PanelAction::Closed
@@ -360,48 +383,27 @@ impl SettingsPanel {
             egui::RichText::new(self.section.label()).size(28.0 * s).color(Color32::WHITE),
         );
         ui.add_space(8.0 * s);
-        match self.section {
-            Section::Display => self.render_display(ui, s),
+        if self.section != Section::InputHotkeys {
+            self.sections.cancel();
+        }
+        let edited = match self.section {
+            Section::Display => {
+                settings_sections::render_display(ui, s, &mut self.working, &mut self.screenshot_dir_text)
+            }
+            Section::InputHotkeys => {
+                settings_sections::render_input(ui, s, &mut self.working, &mut self.sections)
+            }
+            Section::Audio => settings_sections::render_audio(ui, s, &mut self.working),
+            Section::Advanced => settings_sections::render_advanced(ui, s, &mut self.working, None),
             other => {
                 ui.label(
                     egui::RichText::new(format!("{} settings: coming soon.", other.label()))
                         .size(22.0 * s)
                         .color(OVERLAY_TEXT_DIM),
                 );
+                false
             }
-        }
-    }
-
-    fn render_display(&mut self, ui: &mut egui::Ui, s: f32) {
-        let mut edited = false;
-        ui.label(egui::RichText::new("Screenshot directory").size(22.0 * s).color(OVERLAY_TEXT));
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut self.screenshot_dir_text)
-                .id(egui::Id::new("settings-screenshot-dir"))
-                .hint_text("empty = /tmp")
-                .font(FontId::proportional(22.0 * s))
-                .desired_width(f32::INFINITY),
-        );
-        if response.changed() {
-            let trimmed = self.screenshot_dir_text.trim();
-            self.working.window.screenshot_directory =
-                if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
-            edited = true;
-        }
-        ui.add_space(12.0 * s);
-        let checkbox = ui.checkbox(
-            &mut self.working.input.cursor_dot,
-            egui::RichText::new("Show a dot at the pointer while the cursor is hidden").size(22.0 * s),
-        );
-        if checkbox.changed() {
-            edited = true;
-        }
-        ui.add_space(6.0 * s);
-        ui.label(
-            egui::RichText::new("Changes apply after Save and a restart.")
-                .size(18.0 * s)
-                .color(OVERLAY_TEXT_DIM),
-        );
+        };
         if edited {
             self.mark_edited();
         }
