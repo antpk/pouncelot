@@ -101,9 +101,20 @@ pub fn run_save(job: SaveJob) -> SaveOutcome {
     SaveOutcome::Saved { fingerprint: fingerprint(&job.path), config: Box::new(job.config) }
 }
 
-/// Executable to re-launch: the AppImage when running from one (`$APPIMAGE`),
-/// else this binary.
+/// Executable to re-launch.
+///
+/// On Unix the restart is an `exec`, which keeps the PID. Inside an AppImage
+/// `current_exe` is the binary within the already-mounted `/tmp/.mount_*`, so
+/// exec-ing it reuses the live mount and its `APPDIR` / `LD_LIBRARY_PATH`
+/// environment. Exec-ing `$APPIMAGE` instead would make the runtime create a
+/// second FUSE mount while the old one (owned by this same PID) is never
+/// unmounted, leaking a mount per restart and inheriting stale env. Only the
+/// non-Unix spawn fallback, which starts a separate process, uses `$APPIMAGE`.
 pub fn restart_exe(appimage: Option<OsString>, current_exe: PathBuf) -> PathBuf {
+    if cfg!(unix) {
+        let _ = appimage;
+        return current_exe;
+    }
     match appimage {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => current_exe,
@@ -188,11 +199,16 @@ mod tests {
     }
 
     #[test]
-    fn restart_exe_prefers_appimage() {
-        let cur = PathBuf::from("/usr/bin/project-x");
+    fn restart_exe_uses_current_exe_on_unix_and_appimage_elsewhere() {
+        let cur = PathBuf::from("/tmp/.mount_pxAbC/usr/bin/project-x");
+        let expected = if cfg!(unix) {
+            cur.clone()
+        } else {
+            PathBuf::from("/home/u/px.AppImage")
+        };
         assert_eq!(
             restart_exe(Some(OsString::from("/home/u/px.AppImage")), cur.clone()),
-            PathBuf::from("/home/u/px.AppImage")
+            expected
         );
         assert_eq!(restart_exe(None, cur.clone()), cur);
         assert_eq!(restart_exe(Some(OsString::new()), cur.clone()), cur);

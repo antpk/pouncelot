@@ -4,12 +4,13 @@
 //! translates them into CH9329 protocol frames sent over UART.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use log::{debug, error, info, warn};
 use serialport::SerialPort;
 
@@ -103,6 +104,8 @@ fn ack_matches_cmd(buf: &[u8], cmd: u8) -> bool {
 
 /// How long to wait between auto-reconnect attempts (seconds).
 const RECONNECT_INTERVAL_SECS: u64 = 5;
+/// Max commands buffered while the port is closed (matches channel capacity).
+const PENDING_CAP: usize = 32;
 
 /// Background worker responsible for serial communication with a CH9329 device.
 ///
@@ -131,6 +134,10 @@ pub struct Worker {
     /// device. Used to suppress no-op mouse packets without dropping
     /// button-release packets (which have zero motion but a changed mask).
     last_sent_buttons: Cell<u8>,
+    /// Commands received while the port was still closed (initial connect
+    /// retry loop). They are replayed by `handle_loop` once a port opens, the
+    /// same as when they used to sit in the channel during the retry sleep.
+    pending: VecDeque<CH9329Message>,
 }
 
 impl fmt::Debug for Worker {
@@ -189,6 +196,7 @@ impl Worker {
                 config_tx: None,
                 port: Arc::new(Mutex::new(None)),
                 last_sent_buttons: Cell::new(0),
+                pending: VecDeque::new(),
             },
             tx,
             error_rx,
@@ -216,7 +224,7 @@ impl Worker {
     /// This method blocks until the channel is closed or a fatal error occurs.
     /// It consumes `self` and runs the serial communication loop in the
     /// calling thread. Spawn this on a background thread via `std::thread::spawn`.
-    pub fn run(self) {
+    pub fn run(mut self) {
         info!("Worker starting for {}", self.serial_path);
 
         // Retry loop: try to open port, sleep 5s on failure, exit on channel close
@@ -247,9 +255,40 @@ impl Worker {
                         self.serial_path, e, RECONNECT_INTERVAL_SECS);
                     let _ = self.error_tx.send(WorkerError::SerialOpen(format!("{}", e)));
 
-                    // Check if channel is closed (shutdown signal) while sleeping
-                    std::thread::sleep(Duration::from_secs(RECONNECT_INTERVAL_SECS));
+                    // Wait out the retry interval on the command channel rather
+                    // than sleeping, so a dropped sender (shutdown) is noticed
+                    // immediately instead of after the full interval.
+                    if !self.wait_for_retry() {
+                        info!("Worker channel closed before port opened, shutting down");
+                        return;
+                    }
                 }
+            }
+        }
+    }
+
+    /// Block for up to `RECONNECT_INTERVAL_SECS` while the port is closed.
+    ///
+    /// Returns `false` as soon as the command channel is disconnected (no
+    /// more commands can ever arrive, so retrying is pointless). Commands
+    /// that arrive meanwhile are queued in `pending` (bounded like the
+    /// channel itself) and handled once a port opens, preserving the old
+    /// behaviour where they waited in the channel. Returns `true` on timeout.
+    fn wait_for_retry(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(RECONNECT_INTERVAL_SECS);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(msg) => {
+                    if self.pending.len() < PENDING_CAP {
+                        self.pending.push_back(msg);
+                    } else {
+                        debug!("Dropping command {} (id={}): port closed, queue full",
+                               msg.command, msg.id);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
             }
         }
     }
@@ -269,7 +308,11 @@ impl Worker {
     /// a reconnection event. Up to one reconnect attempt per failed command.
     fn handle_loop(mut self) {
         loop {
-            match self.rx.recv() {
+            let next = match self.pending.pop_front() {
+                Some(msg) => Ok(msg),
+                None => self.rx.recv(),
+            };
+            match next {
                 Ok(msg) => {
                     info!("Worker[{}] received command: {} (id={})",
                           self.serial_path, msg.command, msg.id);
@@ -1057,6 +1100,22 @@ mod tests {
             protocol::ADDR_DEVICE, cmd, 0,
         ];
         assert!(matches!(protocol::parse_ack(&response), Some(AckResult::Error { .. })));
+    }
+
+    #[test]
+    fn run_exits_promptly_when_port_cannot_open_and_sender_dropped() {
+        let (worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || worker.run());
+        // Let the first open attempt fail and the worker enter its wait.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(tx);
+        handle.join().expect("worker thread panicked");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "worker took {:?} to exit after sender dropped",
+            started.elapsed()
+        );
     }
 
     // ====================================================================
