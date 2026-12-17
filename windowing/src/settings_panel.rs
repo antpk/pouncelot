@@ -10,7 +10,7 @@
 //! pure pieces they need (settings-key matching, winit -> egui key mapping)
 //! live here so they can be unit-tested.
 
-use egui::{Color32, CornerRadius, FontId, Order, Pos2, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use project_x_config::AppConfig;
 use winit::keyboard::KeyCode;
 
@@ -286,22 +286,41 @@ impl SettingsPanel {
                     .corner_radius(CornerRadius::same((PANEL_CORNER_RADIUS * s) as u8))
                     .inner_margin(pad)
                     .show(ui, |ui| {
-                        ui.set_width(width - 2.0 * pad);
-                        ui.set_height(height - 2.0 * pad);
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
-                        let footer_h = 56.0 * s;
-                        let body_h = ui.available_height() - footer_h;
-                        ui.horizontal_top(|ui| {
-                            ui.allocate_ui(Vec2::new(NAV_WIDTH * s, body_h), |ui| {
-                                self.render_nav(ui, s);
-                            });
-                            ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-                                ui.vertical(|ui| {
-                                    self.render_content(ui, s);
-                                });
-                            });
+                        // Fixed rectangles: nav on the left, content on the
+                        // right, footer underneath. Sizes are deterministic,
+                        // so the panel never depends on its content's width.
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(width - 2.0 * pad, height - 2.0 * pad),
+                            Sense::hover(),
+                        );
+                        let footer_h = 64.0 * s;
+                        let body_bottom = rect.bottom() - footer_h;
+                        let nav_rect = Rect::from_min_max(
+                            rect.min,
+                            Pos2::new(rect.left() + NAV_WIDTH * s, body_bottom),
+                        );
+                        let content_rect = Rect::from_min_max(
+                            Pos2::new(nav_rect.right() + 2.0 * pad, rect.top()),
+                            Pos2::new(rect.right(), body_bottom),
+                        );
+                        let footer_rect = Rect::from_min_max(
+                            Pos2::new(rect.left(), body_bottom),
+                            rect.max,
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+                            self.render_nav(ui, s);
                         });
-                        let footer = self.render_footer(ui, s);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+                            self.render_content(ui, s);
+                        });
+                        let footer = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+                                self.render_footer(ui, s)
+                            })
+                            .inner;
                         if footer != PanelAction::None {
                             action = footer;
                         }
