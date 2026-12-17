@@ -124,6 +124,12 @@ fn generate_bindings(header: &Path, out_dir: &Path) {
         .allowlist_var(r"CAPABILITY_.*")
         .allowlist_var(r"VIDEO_FORMAT_.*")
         .allowlist_var(r"AUDIO_CONFIGURATION.*")
+        // Input event constants (LiSendKeyboardEvent / LiSendMouseButtonEvent
+        // parameters and flags) — used by gamestream_client::input.
+        .allowlist_var(r"KEY_ACTION_.*")
+        .allowlist_var(r"MODIFIER_.*")
+        .allowlist_var(r"BUTTON_.*")
+        .allowlist_var(r"SS_KBE_FLAG_NON_NORMALIZED")
         // Structs/typedefs those signatures reference.
         .allowlist_type(TYPE_ALLOWLIST)
         .generate()
