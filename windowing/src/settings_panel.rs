@@ -275,6 +275,9 @@ impl SettingsPanel {
         self.sources.name_for = None;
         self.sources.name_error = None;
         self.sources.adding = None;
+        // Stale custom-mode state from a previous panel session must not
+        // leak into the new one.
+        self.editor_ui = Default::default();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -414,6 +417,7 @@ impl SettingsPanel {
         self.sources.name_for = None;
         self.sources.name_error = None;
         self.sources.adding = None;
+        self.editor_ui = Default::default();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
     }
 
@@ -614,7 +618,12 @@ impl SettingsPanel {
                 )
             }
             Section::Kvm => {
-                crate::source_editor::render_kvm_overview(ui, s, &self.working.devices)
+                crate::source_editor::render_kvm_overview(
+                    ui,
+                    s,
+                    &self.working.devices,
+                    &self.kvm_warnings,
+                )
             }
         };
         if edited {
@@ -983,6 +992,8 @@ impl SettingsPanel {
     fn after_sources_edit(&mut self) {
         self.sources.name_for = None;
         self.sources.name_error = None;
+        // The card editor state belonged to the old source list.
+        self.editor_ui = Default::default();
         self.mark_edited();
     }
 
@@ -1033,10 +1044,12 @@ impl SettingsPanel {
             }
         }
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+        {
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+            ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
-            self.render_sources_list(ui, s, &mut actions);
-        });
+            self.render_sources_list(&mut ui, s, &mut actions);
+        }
         {
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(detail_rect));
             ui.set_clip_rect(detail_rect.intersect(ui.clip_rect()));
@@ -1183,7 +1196,7 @@ impl SettingsPanel {
                 .and_then(|i| self.working.devices.get(i))
                 .map(|d| d.name.as_str())
                 .unwrap_or("");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("Remove '{name}'?")).size(20.0 * s).color(ACCENT));
                 if ui.add(btn("Remove").min_size(size)).clicked() {
                     actions.push(SourcesAction::ConfirmRemove);
@@ -2059,6 +2072,39 @@ mod tests {
         assert!(!panel.is_dirty());
         assert_eq!(panel.working().window.screenshot_directory, None);
         assert!(panel.screenshot_dir_text.is_empty());
+    }
+
+    #[test]
+    fn open_resets_custom_editor_state() {
+        let mut panel = opened_abc();
+        panel.editor_ui.custom_resolution = true;
+        panel.editor_ui.custom_fps = true;
+        panel.request_close();
+        panel.open(&config_abc(), Section::Sources);
+        assert!(!panel.editor_ui.custom_resolution);
+        assert!(!panel.editor_ui.custom_fps);
+    }
+
+    #[test]
+    fn discard_edits_resets_custom_editor_state() {
+        let mut panel = opened_abc();
+        panel.editor_ui.custom_resolution = true;
+        panel.editor_ui.custom_fps = true;
+        panel.discard_edits();
+        assert!(!panel.editor_ui.custom_resolution);
+        assert!(!panel.editor_ui.custom_fps);
+    }
+
+    #[test]
+    fn sources_edit_resets_custom_editor_state() {
+        let mut panel = opened_abc();
+        panel.editor_ui.custom_resolution = true;
+        panel.editor_ui.custom_fps = true;
+        // Duplicate edits the device list, which must drop the stale state.
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert!(!panel.editor_ui.custom_resolution);
+        assert!(!panel.editor_ui.custom_fps);
     }
 
     #[test]
