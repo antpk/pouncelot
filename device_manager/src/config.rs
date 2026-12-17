@@ -302,8 +302,8 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 ///    original; otherwise copy the current file to `<name>.bak` (overwritten).
 /// 4. Write `<name>.tmp`, `sync_all`, then `rename` over `path` (atomic).
 ///    A failure here leaves the original file untouched.
-/// 5. Re-load the written file via [`load_config`]; a failure returns
-///    [`SaveError::RoundTrip`].
+/// 5. Re-load the written file via [`load_config`]; a failure restores the
+///    previous content and returns [`SaveError::RoundTrip`].
 pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
     // 1. Validate first — an invalid config must never reach disk.
     let errors = cfg.validate_all();
@@ -315,6 +315,23 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
     //    the original file is untouched.
     let yaml =
         serde_yaml_ng::to_string(cfg).map_err(|e| SaveError::Io(e.to_string()))?;
+
+    write_verified(path, &yaml)
+}
+
+/// Back up the current file, atomically replace it with `yaml`, then
+/// round-trip load it. If the round-trip fails the previous content is
+/// restored (or the file removed when there was none) and
+/// [`SaveError::RoundTrip`] is returned, so a bad file never stays live.
+fn write_verified(path: &Path, yaml: &str) -> Result<(), SaveError> {
+    // Previous content, held in memory for the rollback.
+    let previous = if path.exists() {
+        Some(std::fs::read(path).map_err(|e| {
+            SaveError::Io(format!("read {} failed: {}", path.display(), e))
+        })?)
+    } else {
+        None
+    };
 
     // 3. Back up the current file, if any.
     if path.exists() {
@@ -332,37 +349,44 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
     // 4. Atomic write: tmp file, fsync, rename over the target. If any step
     //    fails the original file is still untouched.
     let tmp = sibling_with_suffix(path, ".tmp");
-    let write_tmp = || -> Result<(), SaveError> {
-        let mut file = std::fs::File::create(&tmp).map_err(|e| {
-            SaveError::Io(format!("create {} failed: {}", tmp.display(), e))
-        })?;
-        file.write_all(yaml.as_bytes()).map_err(|e| {
-            SaveError::Io(format!("write {} failed: {}", tmp.display(), e))
-        })?;
-        file.sync_all()
-            .map_err(|e| SaveError::Io(format!("sync {} failed: {}", tmp.display(), e)))?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            SaveError::Io(format!(
-                "rename {} -> {} failed: {}",
-                tmp.display(),
-                path.display(),
-                e
-            ))
-        })
-    };
-    if let Err(e) = write_tmp() {
+    if let Err(e) = write_atomic(path, &tmp, yaml.as_bytes()) {
         // Best effort: don't leave a stray .tmp next to the config.
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
 
     // 5. Round-trip: re-load what was just written.
-    let path_str = path.to_str().ok_or_else(|| {
-        SaveError::RoundTrip("config path is not valid UTF-8".to_string())
-    })?;
-    load_config(path_str).map_err(|e| SaveError::RoundTrip(e.to_string()))?;
+    let round_trip = match path.to_str() {
+        Some(path_str) => load_config(path_str).map(|_| ()).map_err(|e| e.to_string()),
+        None => Err("config path is not valid UTF-8".to_string()),
+    };
+    if let Err(message) = round_trip {
+        let restored = match &previous {
+            Some(bytes) => write_atomic(path, &tmp, bytes),
+            None => std::fs::remove_file(path).map_err(|e| SaveError::Io(e.to_string())),
+        };
+        if let Err(e) = restored {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SaveError::RoundTrip(format!(
+                "{message}; restoring the previous config failed: {e}"
+            )));
+        }
+        return Err(SaveError::RoundTrip(message));
+    }
 
     Ok(())
+}
+
+fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+    let mut file = std::fs::File::create(tmp)
+        .map_err(|e| SaveError::Io(format!("create {} failed: {}", tmp.display(), e)))?;
+    file.write_all(bytes)
+        .map_err(|e| SaveError::Io(format!("write {} failed: {}", tmp.display(), e)))?;
+    file.sync_all()
+        .map_err(|e| SaveError::Io(format!("sync {} failed: {}", tmp.display(), e)))?;
+    std::fs::rename(tmp, path).map_err(|e| {
+        SaveError::Io(format!("rename {} -> {} failed: {}", tmp.display(), path.display(), e))
+    })
 }
 
 /// Map a previously active feed (identified by its name) to its index in a
@@ -446,6 +470,31 @@ mod tests {
             ),
             other => panic!("expected ValidationError, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn write_verified_restores_previous_content_on_round_trip_failure() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let good = "devices:\n  - name: \"Cam\"\n    by_id: \"/dev/v4l/by-id/cam\"\n";
+        let path = write_config(&dir, good);
+        let path_buf = std::path::PathBuf::from(&path);
+
+        // Not valid config: loads as a device with no feed source.
+        let bad = "devices:\n  - name: \"Broken\"\n";
+        let err = write_verified(&path_buf, bad).expect_err("round trip must fail");
+        assert!(matches!(err, SaveError::RoundTrip(_)), "got {:?}", err);
+        assert_eq!(std::fs::read_to_string(&path_buf).expect("read"), good);
+        assert!(!sibling_with_suffix(&path_buf, ".tmp").exists());
+    }
+
+    #[test]
+    fn write_verified_removes_new_file_on_round_trip_failure() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path_buf = dir.path().join("config.yaml");
+        let bad = "devices:\n  - name: \"Broken\"\n";
+        let err = write_verified(&path_buf, bad).expect_err("round trip must fail");
+        assert!(matches!(err, SaveError::RoundTrip(_)));
+        assert!(!path_buf.exists());
     }
 
     #[test]
