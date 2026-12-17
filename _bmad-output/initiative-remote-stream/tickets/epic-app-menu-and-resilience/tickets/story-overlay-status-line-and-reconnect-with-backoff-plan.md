@@ -3,7 +3,7 @@ title: 'Overlay Status Line and Reconnect with Backoff'
 type: feature
 ticket: 1
 created: '2026-12-17'
-status: ready-for-dev
+status: built
 baseline_revision: 'b8c4ee2f756f86c44c8850aab95922ed78cb215b'
 route: 'full'
 route_source: 'auto'
