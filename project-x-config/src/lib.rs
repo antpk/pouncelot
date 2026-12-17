@@ -1688,7 +1688,7 @@ gamestream:
         assert!(
             errors
                 .iter()
-                .any(|e| e.path == "devices[4].name" && e.message.contains("Cam")),
+                .any(|e| e.path == "devices[3].name" && e.message.contains("Cam")),
             "duplicate name not reported, got: {:?}",
             errors
         );
@@ -1711,9 +1711,13 @@ gamestream:
         // GameStream devices have empty by_id — two of them must not clash.
         let mut config = AppConfig::default();
         let mut a = test_device("PC A", "");
-        a.gamestream = Some(GameStreamConfig::default());
+        let mut gs_a = GameStreamConfig::default();
+        gs_a.host = "192.168.1.50".to_string();
+        a.gamestream = Some(gs_a);
         let mut b = test_device("PC B", "");
-        b.gamestream = Some(GameStreamConfig::default());
+        let mut gs_b = GameStreamConfig::default();
+        gs_b.host = "192.168.1.51".to_string();
+        b.gamestream = Some(gs_b);
         config.devices.push(a);
         config.devices.push(b);
         assert!(config.validate_all().is_empty());

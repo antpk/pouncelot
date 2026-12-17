@@ -18,6 +18,12 @@ pub use config::{
     DEFAULT_CONFIG_PATH,
 };
 
+// Config saving (epic 8 story 0)
+pub use config::{
+    save_config, SaveError, remap_active_feed, rename_audio_key, ConfigFingerprint,
+    fingerprint, changed_since,
+};
+
 // State persistence (Story 5.2)
 pub use config::{
     default_state_path, DEFAULT_STATE_PATH, State, save_state, load_state,

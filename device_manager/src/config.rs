@@ -332,7 +332,7 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
     // 4. Atomic write: tmp file, fsync, rename over the target. If any step
     //    fails the original file is still untouched.
     let tmp = sibling_with_suffix(path, ".tmp");
-    {
+    let write_tmp = || -> Result<(), SaveError> {
         let mut file = std::fs::File::create(&tmp).map_err(|e| {
             SaveError::Io(format!("create {} failed: {}", tmp.display(), e))
         })?;
@@ -341,15 +341,20 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
         })?;
         file.sync_all()
             .map_err(|e| SaveError::Io(format!("sync {} failed: {}", tmp.display(), e)))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            SaveError::Io(format!(
+                "rename {} -> {} failed: {}",
+                tmp.display(),
+                path.display(),
+                e
+            ))
+        })
+    };
+    if let Err(e) = write_tmp() {
+        // Best effort: don't leave a stray .tmp next to the config.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        SaveError::Io(format!(
-            "rename {} -> {} failed: {}",
-            tmp.display(),
-            path.display(),
-            e
-        ))
-    })?;
 
     // 5. Round-trip: re-load what was just written.
     let path_str = path.to_str().ok_or_else(|| {

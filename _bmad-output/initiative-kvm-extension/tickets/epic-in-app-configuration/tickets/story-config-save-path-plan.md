@@ -4,7 +4,7 @@ type: story
 ticket: "0"
 epic: epic-in-app-configuration
 created: "2026-12-17"
-status: in-progress
+status: done
 ---
 
 ## Implementation Plan
