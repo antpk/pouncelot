@@ -516,6 +516,9 @@ impl WindowManager {
     pub fn apply_welcome_action(&mut self, action: crate::welcome::WelcomeAction) {
         match action {
             crate::welcome::WelcomeAction::None => {}
+            // Not while the first config is being written: its result
+            // (restart or error) must still be handled by the open screen.
+            crate::welcome::WelcomeAction::Skip if self.welcome_save_rx.is_some() => {}
             crate::welcome::WelcomeAction::Skip => {
                 info!("Welcome screen skipped; running without a config file");
                 self.welcome.close();
@@ -6586,6 +6589,9 @@ mod tests {
         wm.welcome.remotes.push(crate::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 });
         wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
         assert!(wm.welcome.is_saving());
+        // Skip is ignored while the first config is being written.
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        assert!(wm.welcome_open());
         for _ in 0..500 {
             wm.poll_welcome();
             if wm.welcome_save_rx.is_none() {
@@ -6594,6 +6600,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(wm.welcome_save_rx.is_none(), "save worker reported");
+        assert!(wm.welcome_open(), "the screen stays until the restart");
         let written = device_manager::load_config(path.to_str().expect("utf8")).expect("valid config written");
         assert_eq!(written.devices.len(), 1);
         assert_eq!(written.input.settings_key, "F11", "base settings kept");

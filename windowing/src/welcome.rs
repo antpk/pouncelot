@@ -334,7 +334,7 @@ impl WelcomeScreen {
                     .hint_text("host or IP")
                     .desired_width(300.0),
             );
-            ui.add(egui::DragValue::new(&mut self.port_buf).range(1..=65535));
+            ui.add(egui::DragValue::new(&mut self.port_buf).range(6..=65535));
             if ui.button("Add").clicked() {
                 self.add_remote();
             }
@@ -369,7 +369,7 @@ impl WelcomeScreen {
             {
                 *action = WelcomeAction::Start;
             }
-            if ui.button("Skip for now").clicked() {
+            if ui.add_enabled(!self.saving, egui::Button::new("Skip for now")).clicked() {
                 *action = WelcomeAction::Skip;
             }
             ui.label(

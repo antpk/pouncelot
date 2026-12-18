@@ -333,6 +333,7 @@ impl RemoteEditor {
             Some(bound) if bound.index == index => {
                 // Host or port edited under the same source.
                 self.invalidate();
+                self.apps_text = gs.apps.join("\n");
                 self.bound = Some(now_bound);
             }
             _ => {
@@ -586,7 +587,8 @@ pub fn set_app_checked(host_apps: &[String], configured: &mut Vec<String>, name:
         if !list.iter().any(|n| n == name) {
             list.push(name.to_string());
         }
-    } else if list.len() > 1 {
+    } else if list.iter().any(|n| n != name) {
+        // Only when another app stays ticked (duplicates of `name` don't count).
         list.retain(|n| n != name);
     }
     *configured = list;
@@ -700,6 +702,9 @@ pub fn render_remote_editor(
             }
             ui.end_row();
         });
+    // A host/port edit this frame drops the old host's status before it is
+    // drawn under the new name.
+    editor.sync_for(index, gs);
     ui.add_space(8.0 * s);
 
     // Status pill + Check / Pair / Unpair.
@@ -821,10 +826,13 @@ pub fn render_remote_editor(
         }
         if let Some((name, ticked)) = toggle {
             set_app_checked(&host_apps, &mut gs.apps, &name, ticked);
+            // Keep the free-text fallback in step with the checklist.
+            editor.apps_text = gs.apps.join("\n");
             changed = true;
         }
         if let Some((name, up)) = shift {
             move_app(&host_apps, &mut gs.apps, &name, up);
+            editor.apps_text = gs.apps.join("\n");
             changed = true;
         }
     } else {
@@ -1251,6 +1259,14 @@ mod tests {
         assert_eq!(configured, names(&["Desktop", "Game"]));
         set_app_checked(&host, &mut configured, "Steam", true);
         assert_eq!(configured, names(&["Desktop", "Game", "Steam"]));
+    }
+
+    #[test]
+    fn duplicate_names_do_not_let_the_last_app_be_unticked() {
+        let host = names(&["Desktop", "Steam"]);
+        let mut configured = names(&["Desktop", "Desktop"]);
+        set_app_checked(&host, &mut configured, "Desktop", false);
+        assert!(!configured.is_empty(), "an empty list would mean all apps");
     }
 
     #[test]

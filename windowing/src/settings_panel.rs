@@ -400,6 +400,8 @@ impl SettingsPanel {
 
     fn close(&mut self) -> PanelAction {
         self.open = false;
+        // Abandon in-flight probes/pairing: nothing may act while closed.
+        self.remote.reset();
         self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;

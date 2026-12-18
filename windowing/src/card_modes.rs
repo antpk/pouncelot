@@ -132,8 +132,10 @@ impl ModeCache {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 // The worker died without replying; drop the in-flight slot
-                // so a later lookup can retry.
+                // and its Loading marker so a later lookup can retry.
                 self.rx = None;
+                self.states.retain(|_, state| *state != ModeState::Loading);
+                changed = true;
             }
         }
         changed
@@ -262,6 +264,25 @@ mod tests {
             Some(&ModeState::Failed("v4l2: no modes".to_string()))
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn worker_dying_without_reply_allows_a_retry() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        let mut cache = ModeCache::default();
+        cache.set_query(Some(Arc::new(move |_by_id: &str| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("query worker died");
+            }
+            Ok(Vec::new())
+        })));
+        assert_eq!(cache.get("/dev/v4l/by-id/x", false), Some(&ModeState::Loading));
+        assert!(poll_until(&mut cache, |c| c.rx.is_none()));
+        assert!(!cache.states.contains_key("/dev/v4l/by-id/x"), "no stale Loading");
+        assert_eq!(cache.get("/dev/v4l/by-id/x", false), Some(&ModeState::Loading));
+        assert!(poll_until(&mut cache, |c| c.rx.is_none()));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]
