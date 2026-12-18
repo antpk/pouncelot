@@ -130,7 +130,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
         // merge_live records a new card's audio as off (it plays silence),
         // which also shows up as the generic audio reason. Keep only the
         // specific one unless another source's audio changed too.
-        let other_audio_change = runtime_devices(&merged).iter().any(|m| {
+        let other_audio_change = merged.audio != new.audio || runtime_devices(&merged).iter().any(|m| {
             !new_audio.contains(&m.name)
                 && new.devices.iter().find(|n| n.enabled && n.name == m.name).is_some_and(|n| {
                     m.audio_enabled != n.audio_enabled || m.audio_input_device != n.audio_input_device
@@ -753,6 +753,15 @@ mod tests {
         later.input.feed_menu_key = "F4".into();
         let p2 = plan_with(&running, &later, true);
         assert!(!p2.restart_reasons.is_empty(), "audio of the new card still needs a restart: {p2:?}");
+    }
+
+    #[test]
+    fn global_audio_change_with_a_new_card_keeps_the_audio_reason() {
+        let mut new = base();
+        new.devices.push(dev("Cam", "/dev/v4l/by-id/c"));
+        new.audio.sample_rate = 44_100;
+        let p = plan_with(&base(), &new, true);
+        assert!(p.restart_reasons.contains(&REASON_AUDIO.to_string()), "{p:?}");
     }
 
     #[test]

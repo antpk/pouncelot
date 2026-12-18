@@ -952,12 +952,11 @@ fn spawn_capture_thread(
                         // switch loop), so fold the last in-range switch into
                         // the apply's active feed here — otherwise a recreate
                         // drops it.
-                        if let Some(&last) = switches.last() {
-                            if last < devices.len() {
-                                apply = Some((*epoch, devices.clone(), Some(last)));
-                                switches.clear();
-                            }
+                        if let Some(last) = switches.iter().copied().filter(|&i| i < devices.len()).last() {
+                            apply = Some((*epoch, devices.clone(), Some(last)));
                         }
+                        // Out-of-range switches target nothing in the new list.
+                        switches.clear();
                     }
                     if let Some((epoch, devices, active)) = apply {
                         let step = windowing::live_apply::plan_capture_apply(
@@ -999,6 +998,11 @@ fn spawn_capture_thread(
                                 // backoff/pacing/error locals and restarts audio.
                                 current_feed = i;
                                 network_feed = None;
+                                // Tear down the old session's stream audio now,
+                                // before the startup path registers the new
+                                // feed's placeholder under the same name.
+                                #[cfg(feature = "audio")]
+                                network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
                                 need_start = false;
                                 continue 'run;
                             }
