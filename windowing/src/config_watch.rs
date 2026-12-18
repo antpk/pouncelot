@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{select, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{select, Receiver, Sender};
 use device_manager::{changed_since, fingerprint, load_config, ConfigFingerprint};
 use log::{debug, info, warn};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -141,24 +141,30 @@ fn watch_loop(
         }
         // Coalesce bursts: a save produces several events (tmp create, tmp
         // writes, rename). Drain for DEBOUNCE after the first matching one,
-        // then act once.
+        // then act once. The drain also watches the shutdown channel (review
+        // fix): a stop during the burst must return without applying.
         let deadline = Instant::now() + DEBOUNCE;
         let mut shutdown = false;
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !shutdown {
             let timeout = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(timeout) {
-                Ok(Ok(event)) => {
-                    if !event_matches(&event, file_name) {
-                        // Unrelated file: keep draining, does not extend.
-                        continue;
+            select! {
+                recv(rx) -> msg => match msg {
+                    Ok(Ok(_event)) => {
+                        // Any event keeps the burst draining; unrelated
+                        // files do not extend it — the deadline bounds it.
                     }
-                }
-                Ok(Err(e)) => warn!("Config watcher: notification error: {e}"),
-                Err(RecvTimeoutError::Disconnected) => {
+                    Ok(Err(e)) => warn!("Config watcher: notification error: {e}"),
+                    Err(_) => {
+                        // The notify watcher was dropped (shutdown).
+                        debug!("Config watcher: notification channel closed during burst drain");
+                        shutdown = true;
+                    }
+                },
+                recv(shutdown_rx) -> _ => {
+                    debug!("Config watcher: shutdown requested during burst drain");
                     shutdown = true;
-                    break;
                 }
-                Err(RecvTimeoutError::Timeout) => break,
+                default(timeout) => break,
             }
         }
         if shutdown {
@@ -188,14 +194,18 @@ fn apply_change(
     known: &KnownFingerprint,
     on_change: &impl Fn(Box<AppConfig>, ConfigFingerprint),
 ) {
-    // Poison-safe: a poisoned lock still carries the last known fingerprint.
-    let unchanged = {
+    // Clone the snapshot under the lock, then release it BEFORE the disk I/O
+    // below: the lock is shared with the save worker (review fix), which
+    // must never wait on a stat/read. Poison-safe: a poisoned lock still
+    // carries the last known fingerprint.
+    let snapshot = {
         let guard = known.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(snapshot) => !changed_since(path, snapshot),
-            // Nothing known yet (first run): any event is a change.
-            None => false,
-        }
+        guard.clone()
+    };
+    let unchanged = match snapshot.as_ref() {
+        Some(snapshot) => !changed_since(path, snapshot),
+        // Nothing known yet (first run): any event is a change.
+        None => false,
     };
     if unchanged {
         debug!("Config watcher: file unchanged since last known fingerprint; ignoring");

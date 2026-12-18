@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use device_manager::{changed_since, fingerprint, save_config, save_state, ConfigFingerprint};
-use log::{info, warn};
+use log::{debug, info, warn};
 use project_x_config::AppConfig;
 
+use crate::config_watch::KnownFingerprint;
 use crate::sources_list;
 
 /// Everything the worker needs; owned so it can cross the thread boundary.
@@ -29,6 +30,17 @@ pub struct SaveJob {
     pub old_enabled: Vec<String>,
     /// Index of the active feed among the enabled sources.
     pub active_feed: usize,
+    /// The shared "last known" fingerprint state (ticket 12), owned by the
+    /// WindowManager and shared with the config watcher. The worker records
+    /// the new fingerprint here the moment the config is on disk, so the
+    /// watcher can never mistake this save for an external change while the
+    /// outcome is still travelling to the winit thread.
+    pub known: KnownFingerprint,
+    /// Whether to remap `state.yaml` alongside the config. `false` for a
+    /// window without a StateSaver (a `--source` copy, ticket 11): writing
+    /// state.yaml there would clobber the feed remembered by the copy that
+    /// spawned it.
+    pub write_state: bool,
 }
 
 /// What the worker reports back.
@@ -72,33 +84,45 @@ pub fn run_save(job: SaveJob) -> SaveOutcome {
     if let Err(e) = save_config(&job.path, &job.config) {
         return SaveOutcome::Failed(e.to_string());
     }
-    let new_enabled = sources_list::enabled_names(&job.config.devices);
+    // Ticket 12 review: record the new fingerprint on the config-save thread
+    // immediately — before the outcome travels to the winit thread — so the
+    // watcher cannot mistake this own save for an external change in the
+    // race window. Poison-safe: a poisoned lock still carries a valid slot.
+    let new_fp = fingerprint(&job.path);
+    {
+        let mut guard = job.known.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(new_fp.clone());
+    }
+    debug!("config saved; shared known fingerprint updated on the save thread");
     // The enabled list changed: state.yaml's index must follow the active
     // source, or fall back to the first one when it is gone (disabled or
     // removed) rather than keep a stale index.
-    let state_path = job.path.with_file_name("state.yaml");
-    match state_path.to_str() {
-        Some(p) => {
-            let changed = job.old_enabled != new_enabled;
-            let index = if changed {
-                Some(sources_list::state_remap(&job.old_enabled, &new_enabled, Some(job.active_feed)).unwrap_or(0))
-            } else if device_manager::load_state(p).is_some_and(|stored| stored != job.active_feed) {
-                // Back to the running order after an earlier save moved it:
-                // point state.yaml at the running active feed again.
-                Some(job.active_feed)
-            } else {
-                None
-            };
-            if let Some(index) = index {
-                match save_state(p, index) {
-                    Ok(()) => info!("state.yaml: active feed remapped {} -> {}", job.active_feed, index),
-                    Err(e) => warn!("could not remap state.yaml after save: {e}"),
+    let new_enabled = sources_list::enabled_names(&job.config.devices);
+    if job.write_state {
+        let state_path = job.path.with_file_name("state.yaml");
+        match state_path.to_str() {
+            Some(p) => {
+                let changed = job.old_enabled != new_enabled;
+                let index = if changed {
+                    Some(sources_list::state_remap(&job.old_enabled, &new_enabled, Some(job.active_feed)).unwrap_or(0))
+                } else if device_manager::load_state(p).is_some_and(|stored| stored != job.active_feed) {
+                    // Back to the running order after an earlier save moved it:
+                    // point state.yaml at the running active feed again.
+                    Some(job.active_feed)
+                } else {
+                    None
+                };
+                if let Some(index) = index {
+                    match save_state(p, index) {
+                        Ok(()) => info!("state.yaml: active feed remapped {} -> {}", job.active_feed, index),
+                        Err(e) => warn!("could not remap state.yaml after save: {e}"),
+                    }
                 }
             }
+            None => warn!("state path is not valid UTF-8; active feed not remapped"),
         }
-        None => warn!("state path is not valid UTF-8; active feed not remapped"),
     }
-    SaveOutcome::Saved { fingerprint: fingerprint(&job.path), config: Box::new(job.config) }
+    SaveOutcome::Saved { fingerprint: new_fp, config: Box::new(job.config) }
 }
 
 /// Executable to re-launch.
@@ -195,6 +219,8 @@ mod tests {
             overwrite,
             old_enabled: vec!["A".to_string(), "B".to_string()],
             active_feed: 1,
+            known: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            write_state: true,
         }
     }
 
@@ -287,5 +313,54 @@ mod tests {
         let rx = spawn_save(job(dir.path(), config_two(), false, None));
         let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("outcome");
         assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    }
+
+    #[test]
+    fn save_job_updates_the_shared_known_fingerprint_itself() {
+        // Ticket 12 review: the save worker must record the new fingerprint
+        // in the shared state itself — the winit thread only learns of the
+        // save later via poll_save_result, and the watcher must not see the
+        // own save as an external change in between.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "devices: []\n").expect("write");
+        let known: KnownFingerprint = std::sync::Arc::new(std::sync::Mutex::new(Some(fingerprint(&path))));
+        let mut j = job(dir.path(), config_two(), false, Some(fingerprint(&path)));
+        j.known = std::sync::Arc::clone(&known);
+        match run_save(j) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        // The worker wrote the file's new fingerprint into the shared slot —
+        // no winit-thread bookkeeping involved.
+        assert_eq!(
+            *known.lock().expect("known lock"),
+            Some(fingerprint(&path)),
+            "the save job must update the shared fingerprint itself"
+        );
+    }
+
+    #[test]
+    fn save_without_state_saver_does_not_write_state_yaml() {
+        // Ticket 11 review: a --source copy has no StateSaver; its saves must
+        // not touch state.yaml, or they clobber the feed remembered by the
+        // copy that spawned it.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state = dir.path().join("state.yaml");
+        std::fs::write(&state, "active_feed: 1\n").expect("write state");
+        let mut cfg = config_two();
+        cfg.devices.swap(0, 1); // would remap state.yaml to 0 if allowed
+        let mut j = job(dir.path(), cfg, false, None);
+        j.write_state = false;
+        match run_save(j) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        assert!(dir.path().join("config.yaml").exists(), "the config itself is still written");
+        assert_eq!(
+            std::fs::read_to_string(&state).expect("read state"),
+            "active_feed: 1\n",
+            "a --source copy must not remap state.yaml"
+        );
     }
 }

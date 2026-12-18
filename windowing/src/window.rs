@@ -89,6 +89,11 @@ pub enum WindowCommand {
     /// successful own save and tell the user.
     ConfigChangedOnDisk(Box<project_x_config::AppConfig>, device_manager::ConfigFingerprint),
     SwitchFeed(usize),
+    /// The capture thread rejected a feed switch (Busy / open failure) and
+    /// is still streaming `active` (device index, 0-based), pushed by the
+    /// capture thread (ticket 10 review): the window restores its feed state
+    /// to that feed instead of leaving it desynced from the running feed.
+    SwitchRejected { active: usize },
     Hide,
     Show,
     RedrawRequested,
@@ -536,6 +541,23 @@ impl WindowManager {
         config: project_x_config::AppConfig,
         fp: device_manager::ConfigFingerprint,
     ) {
+        // First run: the watcher cannot tell the welcome screen's own save
+        // (known fingerprint = the missing file) from another window's edit,
+        // and the welcome flow reports its own outcome — apply and record
+        // nothing while the welcome screen is open.
+        if self.welcome_open() {
+            info!("Config changed on disk while the welcome screen is open; ignoring");
+            return;
+        }
+        // Ticket 12 review: own-save race. The save worker records the new
+        // fingerprint in the shared slot on its own thread, but this event
+        // may already be in flight. An event whose fingerprint equals the
+        // snapshot this window already knows is our own save (or a duplicate
+        // event), not an external change.
+        if self.current_snapshot().as_ref() == Some(&fp) {
+            debug!("Config change event matches the known fingerprint; ignoring");
+            return;
+        }
         info!("Config changed on disk: applying");
         // From now on this window knows the new file: the watcher ignores
         // events for it, and the panel's save-conflict check passes.
@@ -661,6 +683,9 @@ impl WindowManager {
             overwrite: false,
             old_enabled: Vec::new(),
             active_feed: 0,
+            // Same shared-fingerprint and state.yaml rules as begin_save.
+            known: self.config_snapshot.clone(),
+            write_state: self.state_saver.is_some(),
         };
         self.welcome.set_saving();
         self.welcome_save_rx = Some(crate::config_save::spawn_save(job));
@@ -815,6 +840,12 @@ impl WindowManager {
             // remap relative to what is actually running.
             old_enabled: self.device_names.clone(),
             active_feed: self.active_feed,
+            // Ticket 12 review: the worker updates the shared fingerprint
+            // itself, so the watcher never sees our own save as external.
+            known: self.config_snapshot.clone(),
+            // Ticket 11 review: a --source copy has no StateSaver — its save
+            // must not remap the state.yaml the spawning copy remembers.
+            write_state: self.state_saver.is_some(),
         };
         self.settings_panel.set_saving();
         self.save_rx = Some(crate::config_save::spawn_save(job));
@@ -2690,77 +2721,15 @@ impl WindowManager {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
         if device_index != self.active_feed {
-            let now = Instant::now();
-            debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
-
-            // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
-            // mouse-button resend) belong to the OLD target: flush them to
-            // the current sink while it still points there, then drop every
-            // pending flag and reset the tracked mouse state.
-            self.flush_release_before_target_change();
-            // Switch KVM target (per-target CH9329 management — Story F.1).
-            if let Some(ref mut manager) = self.kvm_manager {
-                if let Err(e) = manager.switch_target(device_index) {
-                    warn!("KVM switch failed: {}", e);
-                }
-            }
-            // KVM state is per target: the new one may be Passive.
-            self.sync_shortcut_inhibit();
-
-            // Reset mouse tracking for the new target.
-            if let Some(ref mut manager) = self.kvm_manager {
-                manager.reset_mouse_state(device_index);
-            }
-
-            // If the NEW target's channel still has an old-target release
-            // pending (switched back to it, legacy single-sender mode, or two
-            // feeds sharing one CH9329), that entry now belongs to the current
-            // target. Leaving it in the old-target list would let it land
-            // AFTER a fresh key press and release a key the user is holding.
-            // Hand it to the current target's must-deliver ReleaseAll instead,
-            // which key presses supersede.
-            self.reclaim_pending_release_for_active();
-
-            // Target changed: clear accumulated mouse state (the stale
-            // position and pending deltas belong to the previous target) and
-            // reset the disconnect latch so the new target can be used again.
-            self.kvm_pending_mouse_dx = 0;
-            self.kvm_pending_mouse_dy = 0;
-            self.kvm_last_mouse_pos = None;
-            self.kvm_target_unavailable = false;
-
-            self.active_feed = device_index;
-            if let Some(saver) = &self.state_saver {
-                saver.request_save(device_index);
-            }
-            // The active row's dot and "active" mark in the feeds list moved.
-            self.list_sections_dirty = true;
-            // Update device name and YUV matrix for OSD if we have names configured
-            if device_index < self.device_names.len() {
-                let new_name = &self.device_names[device_index];
-                if self.device_name != *new_name {
-                    debug!("Device name changed on feed switch: '{}'", new_name);
-                    self.device_name = new_name.clone();
-                }
-            }
-            // Switch YUV color matrix AND range for the target feed (if renderer is ready)
-            if device_index < self.device_matrices.len() && device_index < self.device_ranges.len() {
-                if let Some(ref mut renderer) = self.renderer {
-                    renderer.set_active_settings(
-                        self.device_matrices[device_index],
-                        self.device_ranges[device_index],
-                    );
-                }
-            }
-            self.latency_tracker.record_transition(now);
-            // Flash feed ID in overlay (display as 1-based number)
+            self.change_feed_state(device_index);
+            // Flash feed ID in overlay (display as 1-based number) — only for
+            // a user's switch: a rejected switch restores state via
+            // [`Self::on_switch_rejected`] without the confirmation flash.
             if let Some(ref mut overlay) = self.overlay {
                 overlay.flash_feed_id(feed);
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
                 overlay.show_osd();
             }
-            // Update KVM connection status in overlay for the new target
-            self.update_kvm_connection_status();
             // Send feed switch command to capture thread (non-blocking; a
             // pending ApplySources is never overtaken).
             self.send_capture_command(crate::live_apply::CaptureCommand::Switch(device_index));
@@ -2770,6 +2739,105 @@ impl WindowManager {
             // session has died, in which case it reconnects.
             self.send_capture_command(crate::live_apply::CaptureCommand::Switch(device_index));
         }
+    }
+
+    /// Move the window's feed-dependent state to `device_index` (0-based):
+    /// active_feed, KVM target, device name, YUV color settings, state.yaml
+    /// and the list caches. Shared by [`Self::switch_feed`] (a user switch —
+    /// the caller then commands the capture thread) and the restoration
+    /// after the capture thread rejected a switch
+    /// ([`Self::on_switch_rejected`]), which only restores state and sends
+    /// no capture command.
+    fn change_feed_state(&mut self, device_index: usize) {
+        let now = Instant::now();
+        debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, device_index + 1, device_index);
+
+        // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
+        // mouse-button resend) belong to the OLD target: flush them to
+        // the current sink while it still points there, then drop every
+        // pending flag and reset the tracked mouse state.
+        self.flush_release_before_target_change();
+        // Switch KVM target (per-target CH9329 management — Story F.1).
+        if let Some(ref mut manager) = self.kvm_manager {
+            if let Err(e) = manager.switch_target(device_index) {
+                warn!("KVM switch failed: {}", e);
+            }
+        }
+        // KVM state is per target: the new one may be Passive.
+        self.sync_shortcut_inhibit();
+
+        // Reset mouse tracking for the new target.
+        if let Some(ref mut manager) = self.kvm_manager {
+            manager.reset_mouse_state(device_index);
+        }
+
+        // If the NEW target's channel still has an old-target release
+        // pending (switched back to it, legacy single-sender mode, or two
+        // feeds sharing one CH9329), that entry now belongs to the current
+        // target. Leaving it in the old-target list would let it land
+        // AFTER a fresh key press and release a key the user is holding.
+        // Hand it to the current target's must-deliver ReleaseAll instead,
+        // which key presses supersede.
+        self.reclaim_pending_release_for_active();
+
+        // Target changed: clear accumulated mouse state (the stale
+        // position and pending deltas belong to the previous target) and
+        // reset the disconnect latch so the new target can be used again.
+        self.kvm_pending_mouse_dx = 0;
+        self.kvm_pending_mouse_dy = 0;
+        self.kvm_last_mouse_pos = None;
+        self.kvm_target_unavailable = false;
+
+        self.active_feed = device_index;
+        if let Some(saver) = &self.state_saver {
+            saver.request_save(device_index);
+        }
+        // The active row's dot and "active" mark in the feeds list moved.
+        self.list_sections_dirty = true;
+        // Update device name and YUV matrix for OSD if we have names configured
+        if device_index < self.device_names.len() {
+            let new_name = &self.device_names[device_index];
+            if self.device_name != *new_name {
+                debug!("Device name changed on feed switch: '{}'", new_name);
+                self.device_name = new_name.clone();
+            }
+        }
+        // Switch YUV color matrix AND range for the target feed (if renderer is ready)
+        if device_index < self.device_matrices.len() && device_index < self.device_ranges.len() {
+            if let Some(ref mut renderer) = self.renderer {
+                renderer.set_active_settings(
+                    self.device_matrices[device_index],
+                    self.device_ranges[device_index],
+                );
+            }
+        }
+        self.latency_tracker.record_transition(now);
+        // Update KVM connection status in overlay for the new target
+        self.update_kvm_connection_status();
+    }
+
+    /// The capture thread rejected the pending switch (Busy / open failure)
+    /// and is still streaming `active` (device index, 0-based) — ticket 10
+    /// review. Restore the window's feed state to that feed through the same
+    /// code path a normal switch uses, so the feeds list, OSD name, KVM
+    /// target and color settings follow the feed that actually runs instead
+    /// of the rejected target. Runs on the winit thread via
+    /// [`WindowCommand::SwitchRejected`]. Sends NO capture command (the
+    /// capture thread already keeps the old feed), does not flash the
+    /// switch confirmation, and leaves the capture-problem notice visible.
+    pub fn on_switch_rejected(&mut self, active: usize) {
+        if active >= self.device_count || active == self.active_feed {
+            debug!(
+                "Switch rejected, but the window is already on feed {} (device index {})",
+                self.active_feed + 1, active
+            );
+            return;
+        }
+        info!(
+            "Switch to feed {} rejected; staying on feed {} (device index {})",
+            self.active_feed + 1, active + 1, active
+        );
+        self.change_feed_state(active);
     }
 
     pub fn latency_tracker(&self) -> &TriggerLatencyTracker { &self.latency_tracker }
@@ -3668,6 +3736,14 @@ impl WindowAppHandler {
                 }
             }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
+            WindowCommand::SwitchRejected { active } => {
+                self.wm.on_switch_rejected(active);
+                // The feeds list and OSD state moved back: repaint.
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }
             // RedrawRequested: capture thread woke us up - process frames and render
@@ -6671,6 +6747,61 @@ mod tests {
         assert_eq!(legacy.take(), vec![], "the manager's target wins over the legacy sink");
     }
 
+    // Ticket 10 review: when the capture thread rejects a switch (Busy / open
+    // failure) it reports the feed it is actually still on via
+    // SwitchRejected. The window must restore its feed-dependent state
+    // through the same code path a normal switch uses — and must NOT command
+    // the capture thread again (the desync made F2 show the wrong row and the
+    // claims worker mark our own streaming card as claimed elsewhere).
+    #[test]
+    fn rejected_switch_restores_the_window_to_the_running_feed() {
+        let (old, new) = (RecordingSink::default(), RecordingSink::default());
+        let (mut wm, legacy) = wm_with_fake_sink();
+        let mut manager =
+            KvmManager::with_sinks(vec![Box::new(old.clone()), Box::new(new.clone())]);
+        manager.set_active_kvm_state(KvmState::Active);
+        wm.set_kvm_manager(manager);
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        // The user switches to feed 2 (device index 1): the window moves
+        // there, KVM follows, and the capture thread is commanded.
+        wm.switch_feed(2);
+        assert_eq!(wm.active_feed(), 1);
+        assert_eq!(wm.device_name, "B");
+        assert_eq!(wm.kvm_manager.as_ref().unwrap().active_feed(), Some(1));
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::Switch(1)) => {}
+            other => panic!("expected Switch(1), got {other:?}"),
+        }
+
+        // The capture thread rejects (the claimed feed is busy) and reports
+        // the feed it is still on: the window restores that feed — and sends
+        // no further command to the capture thread.
+        wm.on_switch_rejected(0);
+        assert_eq!(wm.active_feed(), 0, "restored to the running feed");
+        assert_eq!(wm.device_name, "A");
+        assert_eq!(
+            wm.kvm_manager.as_ref().unwrap().active_feed(),
+            Some(0),
+            "the KVM target is restored"
+        );
+        match rx.try_recv() {
+            Err(_) => {}
+            other => panic!("a rejected switch must not send another command, got {other:?}"),
+        }
+
+        // No-ops: the feed the window is already on, and unknown indices.
+        wm.on_switch_rejected(0);
+        assert_eq!(wm.active_feed(), 0);
+        wm.on_switch_rejected(9);
+        assert_eq!(wm.active_feed(), 0, "unknown indices are ignored");
+        assert!(matches!(rx.try_recv(), Err(_)));
+        assert_eq!(legacy.take(), vec![], "no stray input reaches the legacy sink");
+    }
+
     // Story 5.5: keyboard picks in the apps list reach the capture thread.
     #[test]
     fn apps_list_pick_sends_the_title_and_closes_the_list() {
@@ -7237,6 +7368,11 @@ mod tests {
         wm.kvm_active = false;
         wm.set_app_config(two_source_config());
         wm.set_config_path(path.clone(), None);
+        // The normal copy remembers the feed: its saves remap state.yaml
+        // (a --source copy installs no saver and must not touch it).
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            dir.path().join("state.yaml").to_string_lossy().into_owned(),
+        ));
         wm.open_settings_panel(Section::Sources);
         wm.set_device_names(vec!["A".into(), "B".into()]);
         wm.settings_panel.working_mut().devices.swap(0, 1);
@@ -7353,6 +7489,62 @@ mod tests {
     }
 
     #[test]
+    fn config_changed_on_disk_is_ignored_while_welcome_is_open() {
+        // Ticket 12 review: while the welcome screen is open the watcher
+        // cannot tell the welcome flow's own save from another window's edit,
+        // and the welcome flow reports its own outcome — an external change
+        // must be ignored entirely: no apply, no snapshot update.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        wm.show_welcome();
+        assert!(wm.welcome_open());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (path, fp) = temp_config_file(&dir);
+        wm.set_config_path(path, Some(fp.clone()));
+
+        // A different fingerprint than the known one, so only the welcome
+        // guard can catch this event.
+        let other_path = dir.path().join("other.yaml");
+        std::fs::write(&other_path, "devices:\n  - name: theirs\n").expect("write other");
+        let other_fp = device_manager::fingerprint(&other_path);
+
+        let mut changed = cfg.clone();
+        changed.devices[0].name = "theirs".to_string();
+        wm.on_config_changed_on_disk(changed, other_fp);
+
+        assert_eq!(wm.full_config.devices[0].name, "A", "nothing is applied");
+        assert_eq!(wm.current_snapshot(), Some(fp), "the snapshot is not updated");
+    }
+
+    #[test]
+    fn config_changed_on_disk_matching_the_known_fingerprint_is_ignored() {
+        // Ticket 12 review: own-save race. The save worker records the new
+        // fingerprint in the shared slot on its own thread, but the watcher
+        // event may already be in flight. An event whose fingerprint equals
+        // the snapshot this window knows is our own save (or a duplicate
+        // event), not an external change — ignore it.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (path, fp) = temp_config_file(&dir);
+        wm.set_config_path(path, Some(fp.clone()));
+
+        let mut changed = cfg.clone();
+        changed.devices[0].name = "theirs".to_string();
+        wm.on_config_changed_on_disk(changed, fp);
+
+        assert_eq!(wm.full_config.devices[0].name, "A", "our own save is not re-applied");
+    }
+
+    #[test]
     fn second_save_before_restart_remaps_against_the_running_order() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("config.yaml");
@@ -7366,6 +7558,10 @@ mod tests {
         wm.active_feed = 2; // running on C
         let state = dir.path().join("state.yaml");
         let stored = || device_manager::load_state(state.to_str().expect("utf8"));
+        // The normal copy remembers the feed: its saves remap state.yaml.
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            state.to_string_lossy().into_owned(),
+        ));
 
         // First save: C, A, B.
         wm.open_settings_panel(Section::Sources);
@@ -7385,6 +7581,36 @@ mod tests {
         wait_for_save(&mut wm);
         assert_eq!(stored(), Some(1), "state.yaml points at the running source C");
         assert_eq!(wm.full_config.devices[1].name, "C");
+    }
+
+    #[test]
+    fn save_from_a_window_without_a_state_saver_does_not_write_state_yaml() {
+        // Ticket 11 review: a --source copy installs no StateSaver, and its
+        // settings save must not clobber the state.yaml the normal copy
+        // remembers.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let state = dir.path().join("state.yaml");
+        std::fs::write(&state, "active_feed: 1\n").expect("seed state");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path, None);
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.settings_panel.working_mut().devices.swap(0, 1);
+        wm.settings_panel.mark_edited();
+        wm.active_feed = 1;
+
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        assert_eq!(
+            device_manager::load_state(state.to_str().expect("utf8")),
+            Some(1),
+            "a --source copy's save must not remap the remembered feed"
+        );
     }
 
     fn wm_running(cfg: project_x_config::AppConfig) -> WindowManager {

@@ -439,10 +439,16 @@ impl SettingsPanel {
     }
 
     /// The owner started the save worker.
+    ///
+    /// Review fix: starting a save also clears the "Settings changed in
+    /// another window" prompt — saving while the prompt shows means the user
+    /// chose to keep their edits. The save-conflict check (Overwrite prompt)
+    /// still guards against clobbering a newer external version on disk.
     pub fn set_saving(&mut self) {
         self.saving = true;
         self.conflict = false;
         self.status = None;
+        self.external = None;
     }
 
     /// The file on disk changed since the panel last saw it: ask whether to
@@ -2046,6 +2052,26 @@ mod tests {
         assert!(!panel.is_external_prompt());
         assert_eq!(panel.working().devices[0].name, "theirs");
         assert!(!panel.is_dirty());
+    }
+
+    /// Review fix: starting a save while the "Settings changed in another
+    /// window" prompt shows clears the prompt — pressing save means the user
+    /// chose to keep their edits; the save-side conflict check still guards
+    /// the file on disk.
+    #[test]
+    fn starting_a_save_clears_the_external_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].name = "mine".to_string();
+        panel.mark_edited();
+        let mut other = config_abc();
+        other.devices[0].name = "theirs".to_string();
+        panel.on_external_change(&other);
+        assert!(panel.is_external_prompt());
+
+        panel.set_saving();
+        assert!(!panel.is_external_prompt(), "saving clears the external prompt");
+        // The edits survive the prompt clearing — the save proceeds with them.
+        assert_eq!(panel.working().devices[0].name, "mine");
     }
 
     #[test]

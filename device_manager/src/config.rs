@@ -419,7 +419,7 @@ pub fn rename_audio_key(cfg: &mut AppConfig, old: &str, new: &str) {
 
 /// A snapshot of a config file, used to detect external edits (e.g. the user
 /// hand-editing `config.yaml` while the app is running).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConfigFingerprint {
     mtime: Option<SystemTime>,
     hash: u64,

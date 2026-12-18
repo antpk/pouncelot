@@ -114,15 +114,69 @@ fn try_claim_in(dir: &Path, device_path: &str) -> Result<DeviceClaim, ClaimError
 }
 
 /// Core of [`claimed_elsewhere`] with an explicit lock directory (tests).
+///
+/// Review fix: the probe must never write. It used to reuse
+/// [`try_claim_in`], which truncated the lock file and wrote the
+/// *probing* process's pid into it — clobbering the holder's pid for a
+/// held device, and leaving the prober's pid behind for a free one. This
+/// probe only opens the lock file (creating it when missing), runs
+/// `flock(LOCK_EX | LOCK_NB)` and closes at once; the file content is
+/// never touched.
 fn claimed_elsewhere_in(dir: &Path, device_path: &str) -> bool {
-    match try_claim_in(dir, device_path) {
-        Ok(_) => false,
-        Err(ClaimError::Busy { .. }) => true,
-        Err(ClaimError::Io(e)) => {
-            debug!("claimed_elsewhere({}): {} — assuming free", device_path, e);
-            false
-        }
+    if let Err(e) = fs::create_dir_all(dir) {
+        debug!(
+            "claimed_elsewhere({}): cannot create {}: {} — assuming free",
+            device_path,
+            dir.display(),
+            e
+        );
+        return false;
     }
+    let lock = dir.join(lock_name(device_path));
+    // The probe must never write: create the lock file empty when it is
+    // missing (std's `create` requires write access, but creating without
+    // truncating writes no content), then open it read-only.
+    if let Err(e) = OpenOptions::new().create(true).write(true).open(&lock) {
+        debug!(
+            "claimed_elsewhere({}): cannot create {}: {} — assuming free",
+            device_path,
+            lock.display(),
+            e
+        );
+        return false;
+    }
+    let file = match OpenOptions::new().read(true).open(&lock) {
+        Ok(file) => file,
+        Err(e) => {
+            debug!(
+                "claimed_elsewhere({}): cannot open {}: {} — assuming free",
+                device_path,
+                lock.display(),
+                e
+            );
+            return false;
+        }
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        let would_block =
+            err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.kind() == io::ErrorKind::WouldBlock;
+        if would_block {
+            // Someone holds the lock — report it, never touch the file.
+            return true;
+        }
+        debug!(
+            "claimed_elsewhere({}): flock {}: {} — assuming free",
+            device_path,
+            lock.display(),
+            err
+        );
+        return false;
+    }
+    // Flock succeeded and nothing was written: the device was free; closing
+    // `file` at the end of this scope releases the probe lock.
+    false
 }
 
 /// Take an exclusive claim on `device_path`. The returned [`DeviceClaim`]
@@ -139,9 +193,10 @@ pub fn try_claim(device_path: &str) -> Result<DeviceClaim, ClaimError> {
 }
 
 /// Whether `device_path` is claimed by another process (or another copy of
-/// this one). Try-locks and releases at once, so it never holds the device.
-/// Returns `false` on [`ClaimError::Io`] errors — an unusable claims dir must
-/// not make every device look busy.
+/// this one). Probes with `flock(LOCK_EX | LOCK_NB)` and closes at once, so
+/// it never holds the device and never writes the lock file (the holder's
+/// pid on disk stays readable). Returns `false` on I/O errors — an unusable
+/// claims dir must not make every device look busy.
 pub fn claimed_elsewhere(device_path: &str) -> bool {
     claimed_elsewhere_in(&claims_dir(), device_path)
 }
@@ -210,6 +265,41 @@ mod tests {
         );
         drop(held);
         assert!(!claimed_elsewhere_in(dir.path(), CARD), "released path is free again");
+    }
+
+    /// Review fix: probing must never write. The old probe reused
+    /// `try_claim_in`, which overwrote the holder's pid with the prober's
+    /// pid; the new probe must leave the lock file content untouched — both
+    /// for a held device and (apart from creating the missing file) for a
+    /// free one.
+    #[test]
+    fn probe_leaves_the_lock_file_content_untouched() {
+        let dir = tmp_dir();
+        let held = try_claim_in(dir.path(), CARD).expect("claim");
+        let lock = dir.path().join(lock_name(CARD));
+        assert_eq!(
+            fs::read_to_string(&lock).expect("read lock"),
+            std::process::id().to_string(),
+            "the holder's pid is on disk"
+        );
+
+        // Held: the probe reports busy and must not clobber the holder's pid.
+        assert!(claimed_elsewhere_in(dir.path(), CARD), "held path is claimed");
+        assert_eq!(
+            fs::read_to_string(&lock).expect("read lock"),
+            std::process::id().to_string(),
+            "the probe must not write the lock file"
+        );
+
+        // Free: the probe creates a missing lock file but never writes a pid.
+        let free_path = "/dev/v4l/by-id/usb-probe-test-free-card";
+        assert!(!claimed_elsewhere_in(dir.path(), free_path), "free path is not claimed");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(lock_name(free_path))).expect("read free lock"),
+            "",
+            "a probe of a free device must not leave a pid behind"
+        );
+        drop(held);
     }
 
     /// An unusable lock directory is an Io error, never a busy verdict, and
