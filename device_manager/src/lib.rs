@@ -4,10 +4,13 @@
 //! Maps human-readable device names to `/dev/videoX` paths using
 //! `/dev/v4l/by-id/` symlinks for robustness across reboots and cable swaps.
 
+pub mod claims;
 pub mod config;
 pub mod device;
 pub mod discovery;
+pub mod modes;
 pub mod monitor;
+pub mod pickers;
 pub mod registry;
 
 // Re-export public types at crate root for convenience
@@ -18,14 +21,25 @@ pub use config::{
     DEFAULT_CONFIG_PATH,
 };
 
+// Config saving (epic 8 story 0)
+pub use config::{
+    save_config, SaveError, remap_active_feed, rename_audio_key, ConfigFingerprint,
+    fingerprint, changed_since,
+};
+
 // State persistence (Story 5.2)
 pub use config::{
     default_state_path, DEFAULT_STATE_PATH, State, save_state, load_state,
 };
 pub use device::{DeviceMapping, DeviceState};
 pub use discovery::{enumerate_devices, enumerate_devices_in, generate_device_name, parse_by_id_name};
+pub use pickers::{CaptureCandidate, capture_candidates, default_source_name, serial_port_candidates};
+pub use modes::{CardMode, mode_formats, mode_resolutions, mode_fps};
 pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
 pub use registry::DeviceRegistry;
+
+// Device claims (epic 8 ticket 10): one copy at a time per card / KVM port.
+pub use claims::{claimed_elsewhere, try_claim, ClaimError, DeviceClaim};
 
 #[cfg(test)]
 mod tests {

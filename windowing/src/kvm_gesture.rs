@@ -56,6 +56,11 @@ impl CtrlGestureDetector {
         }
     }
 
+    /// The current timeout window for three-press detection.
+    pub fn window_duration(&self) -> Duration {
+        self.timeout
+    }
+
     /// Set the timeout window for three-press detection.
     pub fn set_window_duration(&mut self, duration: Duration) {
         self.timeout = duration;

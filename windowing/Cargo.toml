@@ -23,6 +23,12 @@ project-x-config = { path = "../project-x-config" }
 input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
 png = "0.17"
+dirs = "6"
+serde_yaml_ng = "0.10"
+# OS file notifications for the config watcher (ticket 12): inotify on Linux,
+# FSEvents on macOS. Watching the config directory (saves are tmp + rename),
+# no polling timer.
+notify = "8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Keyboard-shortcuts-inhibit on winit's own Wayland connection. Same versions
@@ -33,5 +39,4 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [dev-dependencies]
-serde_yaml_ng = "0.10"
 tempfile = "3"

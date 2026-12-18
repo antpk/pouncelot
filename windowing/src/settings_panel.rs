@@ -1,0 +1,2674 @@
+//! In-app settings panel (epic 8, story "Settings panel shell").
+//!
+//! A centered modal egui panel in the overlay style. [`SettingsPanel`] is the
+//! state machine (open / close / working copy / dirty tracking / confirm-close
+//! prompt); [`SettingsPanel::render`] draws it. The panel never touches the
+//! winit hot path: it only renders while it is open, and edits go to a working
+//! copy of the config, never to anything a frame reads.
+//!
+//! Key routing, the KVM pause and the entry points live in `window.rs`; the
+//! pure pieces they need (settings-key matching, winit -> egui key mapping)
+//! live here so they can be unit-tested.
+
+use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use project_x_config::{AppConfig, FieldError};
+use winit::keyboard::KeyCode;
+
+use crate::input::{ModifiersState, ParsedKey};
+use crate::live_apply::ApplyReport;
+use crate::overlay::{ui_scale, OVERLAY_TEXT, OVERLAY_TEXT_DIM};
+use crate::settings_sections::{self, SectionsState};
+use crate::sources_list::{self, RemovedSource};
+
+/// Panel fill: black at ~235/255 opacity.
+const PANEL_FILL: Color32 = Color32::from_black_alpha(235);
+/// Selection / accent colour, shared with the F2/F3 list rows.
+const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
+/// Panel corner radius and row height at ui scale 1.
+const PANEL_CORNER_RADIUS: f32 = 12.0;
+const ROW_HEIGHT: f32 = 48.0;
+const NAV_WIDTH: f32 = 260.0;
+const PANEL_WIDTH: f32 = 1400.0;
+const PANEL_HEIGHT: f32 = 760.0;
+const ERROR_COLOR: Color32 = Color32::from_rgb(240, 80, 80);
+
+/// The panel's sections, in navigation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Section {
+    #[default]
+    Sources,
+    Display,
+    InputHotkeys,
+    Kvm,
+    Audio,
+    Advanced,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] = [
+        Section::Sources,
+        Section::Display,
+        Section::InputHotkeys,
+        Section::Kvm,
+        Section::Audio,
+        Section::Advanced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Sources => "Sources",
+            Section::Display => "Display",
+            Section::InputHotkeys => "Input & hotkeys",
+            Section::Kvm => "KVM",
+            Section::Audio => "Audio",
+            Section::Advanced => "Advanced",
+        }
+    }
+}
+
+/// What the panel asks its owner to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelAction {
+    None,
+    /// The user asked to save the working copy: the caller runs the save on a
+    /// worker thread and reports back through [`SettingsPanel::on_save_result`]
+    /// (or [`SettingsPanel::on_save_conflict`]).
+    SaveRequested,
+    /// Save again, overwriting the file although it changed on disk.
+    SaveOverwriteRequested,
+    /// "Restart now": the caller shuts down cleanly and re-launches.
+    RestartRequested,
+    /// The panel closed: the owner restores what opening paused.
+    Closed,
+}
+
+/// One answer to the "unsaved changes" prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmChoice {
+    Save,
+    Discard,
+    KeepEditing,
+}
+
+/// Settings panel state.
+#[derive(Debug, Default)]
+pub struct SettingsPanel {
+    open: bool,
+    /// Raise the backdrop and panel above the other Foreground layers on
+    /// the first frame after opening. They live in Foreground (not Tooltip)
+    /// so combo-box popups, which egui puts in Foreground, open above them.
+    raise_pending: bool,
+    section: Section,
+    /// The config as it was when the panel opened (or last saved).
+    original: AppConfig,
+    /// The config the panel edits.
+    working: AppConfig,
+    /// `fingerprint(original)`, so a dirty check costs one serialization of
+    /// the working copy, and only after an edit.
+    original_fingerprint: String,
+    dirty: bool,
+    /// The "Save / Discard / Keep editing" prompt is showing.
+    confirming: bool,
+    /// Close once the requested save succeeds (confirm prompt -> Save).
+    close_after_save: bool,
+    /// Text buffer of the screenshot directory field (empty means `None`).
+    screenshot_dir_text: String,
+    /// Last save outcome, shown in the footer.
+    status: Option<Result<(), String>>,
+    /// `validate_all` of the working copy, recomputed after each edit.
+    errors: Vec<FieldError>,
+    /// A save is running on the worker thread.
+    saving: bool,
+    /// The file changed on disk since the panel last saw it: the
+    /// "Overwrite / Cancel" prompt is showing.
+    conflict: bool,
+    /// A valid config from another window arrived while the panel had
+    /// unsaved edits (ticket 12): the "Reload / Keep editing" prompt is
+    /// showing and the edits stay until answered.
+    external: Option<AppConfig>,
+    /// What the last successful save left pending: the footer lists
+    /// `restart` and offers "Restart now" only while it is non-empty.
+    report: ApplyReport,
+    /// Global sections' UI state (armed hotkey capture field).
+    sections: SectionsState,
+    /// State of the Sources section.
+    sources: SourcesUi,
+    /// Off-thread device-picker cache for the source card editor.
+    picker: crate::source_editor::PickerCache,
+    /// Off-thread capture-card mode cache for the source card editor.
+    modes: crate::card_modes::ModeCache,
+    /// By-id of the capture card the app is streaming right now (only the
+    /// active feed streams); never queried for modes.
+    streaming_by_id: Option<String>,
+    /// Where the config lives, shown read-only in the Advanced section.
+    config_path: Option<std::path::PathBuf>,
+    /// Explicit "Custom" resolution/FPS state of the card editor, reset
+    /// when the selected source changes.
+    editor_ui: crate::source_editor::EditorUi,
+    /// Remote PC editor state: pairing worker, status check, app list.
+    remote: crate::remote_editor::RemoteEditor,
+    /// Cached shared-serial-port KVM warnings, `(device index, message)`.
+    /// Recomputed on every edit, never per frame.
+    kvm_warnings: Vec<(usize, String)>,
+}
+
+/// UI state of the Sources section (the model lives in `sources_list`).
+#[derive(Debug, Default)]
+struct SourcesUi {
+    /// Selected row (index into `devices`).
+    selected: usize,
+    /// Last removed source, restorable until Save or Discard.
+    removed: Option<RemovedSource>,
+    /// The "Remove X?" prompt is showing.
+    confirm_remove: bool,
+    /// Name field buffer and the source index it belongs to.
+    name_text: String,
+    name_for: Option<usize>,
+    name_error: Option<String>,
+    /// Which sources the runtime feed table reports as present, by name.
+    presence: Vec<(String, bool)>,
+    /// The add chooser is open: the detail pane shows it instead of the
+    /// source editor.
+    adding: Option<AddChooser>,
+}
+
+/// The section that owns the validation error at `path` (a `validate_all`
+/// path such as `devices[2].kvm`).
+pub fn section_for_path(path: &str) -> Section {
+    if path.starts_with("devices") {
+        if path.contains("].kvm") {
+            Section::Kvm
+        } else {
+            Section::Sources
+        }
+    } else if path.starts_with("audio") {
+        Section::Audio
+    } else if path.starts_with("window") {
+        Section::Display
+    } else if path.starts_with("input") {
+        Section::InputHotkeys
+    } else {
+        Section::Advanced
+    }
+}
+
+/// Index of the device a path like `devices[3].name` refers to.
+fn device_index_of_path(path: &str) -> Option<usize> {
+    let rest = path.strip_prefix("devices[")?;
+    rest.split(']').next()?.parse().ok()
+}
+
+/// Stable text form of a config, for dirty comparison only (runs after an
+/// edit, never per frame).
+fn fingerprint(config: &AppConfig) -> String {
+    serde_yaml_ng::to_string(config).unwrap_or_default()
+}
+
+impl SettingsPanel {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn is_confirming(&self) -> bool {
+        self.confirming
+    }
+
+    pub fn working(&self) -> &AppConfig {
+        &self.working
+    }
+
+    pub fn working_mut(&mut self) -> &mut AppConfig {
+        &mut self.working
+    }
+
+    pub fn status(&self) -> Option<&Result<(), String>> {
+        self.status.as_ref()
+    }
+
+    /// Validation problems of the working copy.
+    pub fn errors(&self) -> &[FieldError] {
+        &self.errors
+    }
+
+    /// Whether any validation problem belongs to `section`.
+    pub fn section_has_errors(&self, section: Section) -> bool {
+        self.errors.iter().any(|e| section_for_path(&e.path) == section)
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        self.conflict
+    }
+
+    /// Whether something saved still needs a restart to take effect.
+    pub fn restart_needed(&self) -> bool {
+        !self.report.restart.is_empty()
+    }
+
+    /// What the last successful save applied live and what still waits for a
+    /// restart.
+    pub fn apply_report(&self) -> &ApplyReport {
+        &self.report
+    }
+
+    /// Selected source row.
+    pub fn selected_source(&self) -> usize {
+        self.sources.selected
+    }
+
+    /// Replace the GameStream backend of the Remote PC editor (tests inject
+    /// fakes; the default talks to the real host).
+    pub fn set_remote_backend(&mut self, backend: std::sync::Arc<dyn crate::remote_editor::RemoteBackend>) {
+        self.remote = crate::remote_editor::RemoteEditor::with_backend(backend);
+    }
+
+    /// The Remote PC editor state (tests drive pairing through it).
+    #[doc(hidden)]
+    pub fn remote_mut(&mut self) -> &mut crate::remote_editor::RemoteEditor {
+        &mut self.remote
+    }
+
+    /// Which sources the runtime reports as present (name, up).
+    pub fn set_presence(&mut self, presence: Vec<(String, bool)>) {
+        self.sources.presence = presence;
+    }
+
+    /// The capture card currently streaming (by-id), if the active feed is one.
+    pub fn set_streaming_card(&mut self, by_id: Option<String>) {
+        self.streaming_by_id = by_id;
+    }
+
+    /// Install the capture-card mode query the source editor uses (the app
+    /// injects the real device query; tests inject a fake).
+    pub fn set_mode_query(&mut self, q: Option<crate::card_modes::ModeQuery>) {
+        self.modes.set_query(q);
+    }
+
+    /// Open on `section`, seeding the working copy from `base`. Opening an
+    /// already open panel only switches the section.
+    pub fn open(&mut self, base: &AppConfig, section: Section) {
+        self.section = section;
+        if self.open {
+            return;
+        }
+        self.open = true;
+        self.raise_pending = true;
+        self.original = base.clone();
+        self.working = base.clone();
+        self.original_fingerprint = fingerprint(base);
+        self.sync_text_buffers();
+        self.sections.cancel();
+        self.dirty = false;
+        self.confirming = false;
+        self.close_after_save = false;
+        self.status = None;
+        self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
+        self.saving = false;
+        self.conflict = false;
+        self.external = None;
+        self.sources.selected = 0;
+        self.sources.removed = None;
+        self.sources.confirm_remove = false;
+        self.sources.name_for = None;
+        self.sources.name_error = None;
+        self.sources.adding = None;
+        // Stale custom-mode state from a previous panel session must not
+        // leak into the new one.
+        self.editor_ui = Default::default();
+        self.remote.reset();
+        // Kick off off-thread device discovery for the card editor.
+        let by_ids: Vec<String> = self
+            .working
+            .devices
+            .iter()
+            .map(|d| d.by_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.picker.refresh(by_ids);
+        // Mode caches from a previous panel session are stale: cards may
+        // have been re-plugged or reconfigured since.
+        self.modes.clear();
+    }
+
+    pub fn select_section(&mut self, section: Section) {
+        self.section = section;
+    }
+
+    /// Re-derive the text buffers from the working copy.
+    fn sync_text_buffers(&mut self) {
+        self.screenshot_dir_text = self.working.window.screenshot_directory.clone().unwrap_or_default();
+    }
+
+    /// True while a hotkey capture field waits for a key. `window.rs` then
+    /// routes raw keys to [`Self::capture_key`] and nothing to egui.
+    pub fn is_capturing(&self) -> bool {
+        self.sections.is_capturing()
+    }
+
+    /// Feed one raw key press to the armed capture field.
+    pub fn capture_key(&mut self, code: KeyCode, mods: ModifiersState) {
+        if self.sections.capture_key(&mut self.working.input, code, mods) {
+            self.mark_edited();
+        }
+    }
+
+    /// Arm a hotkey capture field (tests; the UI arms it by click).
+    pub fn arm_capture(&mut self, binding: settings_sections::Binding) {
+        self.sections.arm(binding);
+    }
+
+    /// Call after the working copy changed: recompute the dirty flag.
+    pub fn mark_edited(&mut self) {
+        self.dirty = fingerprint(&self.working) != self.original_fingerprint;
+        self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
+        self.status = None;
+    }
+
+    /// Tell the panel where the config file lives (Advanced section).
+    pub fn set_config_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.config_path = path;
+    }
+
+    /// Esc / close button. Closes at once when clean, else asks.
+    pub fn request_close(&mut self) -> PanelAction {
+        if !self.open {
+            return PanelAction::None;
+        }
+        if self.saving {
+            // A save is in flight: closing or discarding now would race the
+            // worker's result. Wait for it.
+            return PanelAction::None;
+        }
+        if self.conflict {
+            // The visible prompt is "Overwrite / Cancel": Esc cancels it.
+            return self.resolve_conflict(false);
+        }
+        if self.external.is_some() {
+            // The visible prompt is "Reload / Keep editing" (ticket 12):
+            // Esc keeps editing.
+            self.resolve_external(false);
+            return PanelAction::None;
+        }
+        if self.confirming {
+            // A second Esc on the prompt keeps editing.
+            self.confirming = false;
+            return PanelAction::None;
+        }
+        if self.dirty {
+            self.confirming = true;
+            return PanelAction::None;
+        }
+        self.close()
+    }
+
+    fn close(&mut self) -> PanelAction {
+        self.open = false;
+        // Abandon in-flight probes/pairing: nothing may act while closed.
+        self.remote.reset();
+        self.sections.cancel();
+        self.confirming = false;
+        self.close_after_save = false;
+        self.external = None;
+        PanelAction::Closed
+    }
+
+    /// Ctrl+S / Save button. Does nothing while clean, saving, or while the
+    /// working copy has validation errors.
+    pub fn request_save(&mut self) -> PanelAction {
+        if !self.open {
+            return PanelAction::None;
+        }
+        self.commit_name();
+        if !self.dirty || self.saving || !self.errors.is_empty() {
+            return PanelAction::None;
+        }
+        PanelAction::SaveRequested
+    }
+
+    /// The owner started the save worker.
+    ///
+    /// Review fix: starting a save also clears the "Settings changed in
+    /// another window" prompt — saving while the prompt shows means the user
+    /// chose to keep their edits. The save-conflict check (Overwrite prompt)
+    /// still guards against clobbering a newer external version on disk.
+    pub fn set_saving(&mut self) {
+        self.saving = true;
+        self.conflict = false;
+        self.status = None;
+        self.external = None;
+    }
+
+    /// The file on disk changed since the panel last saw it: ask whether to
+    /// overwrite. Nothing was written.
+    pub fn on_save_conflict(&mut self) {
+        self.saving = false;
+        self.conflict = true;
+        self.close_after_save = false;
+    }
+
+    /// A valid config from another window arrived while the panel was open
+    /// with unsaved edits (ticket 12): keep the edits and show the
+    /// "Reload / Keep editing" prompt. Does nothing when the panel is closed
+    /// (the window reloads a closed panel's config from `full_config`).
+    pub fn on_external_change(&mut self, config: &AppConfig) {
+        if self.open {
+            self.external = Some(config.clone());
+        }
+    }
+
+    /// Whether the "Reload / Keep editing" prompt is showing.
+    pub fn is_external_prompt(&self) -> bool {
+        self.external.is_some()
+    }
+
+    /// Answer the "Reload / Keep editing" prompt. Reload discards the edits
+    /// and adopts the config from the other window; Keep editing keeps them —
+    /// a later save then goes through the normal path, and succeeds without
+    /// the Overwrite prompt because the window's snapshot already matches
+    /// the file on disk.
+    pub fn resolve_external(&mut self, reload: bool) {
+        match self.external.take() {
+            Some(config) if reload => self.reload_working(&config),
+            _ => {}
+        }
+    }
+
+    /// Replace the working copy (and baseline) with `config`, as a fresh
+    /// open would seed it: used when another window's save is adopted
+    /// (ticket 12), clean panel or "Reload".
+    pub fn reload_working(&mut self, config: &AppConfig) {
+        self.original = config.clone();
+        self.working = config.clone();
+        self.original_fingerprint = fingerprint(config);
+        self.dirty = false;
+        self.sync_text_buffers();
+        self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
+        self.status = None;
+        self.external = None;
+        // Undo-able states from the edited copy must not leak into the new one.
+        self.sources.removed = None;
+        self.sources.confirm_remove = false;
+        self.sources.name_for = None;
+        self.sources.name_error = None;
+        self.sources.adding = None;
+        self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
+        self.editor_ui = Default::default();
+        // The source list may have changed: refresh the off-thread caches.
+        let by_ids: Vec<String> = self
+            .working
+            .devices
+            .iter()
+            .map(|d| d.by_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.picker.refresh(by_ids);
+        self.modes.clear();
+    }
+
+    /// Answer the "Overwrite / Cancel" prompt.
+    pub fn resolve_conflict(&mut self, overwrite: bool) -> PanelAction {
+        if !self.conflict {
+            return PanelAction::None;
+        }
+        self.conflict = false;
+        if overwrite {
+            PanelAction::SaveOverwriteRequested
+        } else {
+            PanelAction::None
+        }
+    }
+
+    /// Footer "Discard": throw the edits away, stay open.
+    pub fn discard_edits(&mut self) {
+        self.working = self.original.clone();
+        self.sync_text_buffers();
+        self.dirty = false;
+        self.status = None;
+        self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
+        self.sources.removed = None;
+        self.sources.confirm_remove = false;
+        self.sources.name_for = None;
+        self.sources.name_error = None;
+        self.sources.adding = None;
+        self.editor_ui = Default::default();
+        self.remote.reset();
+        self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
+    }
+
+    /// Answer the unsaved-changes prompt.
+    pub fn confirm(&mut self, choice: ConfirmChoice) -> PanelAction {
+        if !self.open || !self.confirming {
+            return PanelAction::None;
+        }
+        self.confirming = false;
+        match choice {
+            ConfirmChoice::KeepEditing => PanelAction::None,
+            ConfirmChoice::Discard => {
+                self.discard_edits();
+                self.close()
+            }
+            ConfirmChoice::Save => {
+                self.close_after_save = true;
+                PanelAction::SaveRequested
+            }
+        }
+    }
+
+    /// The owner reports the outcome of a save. On success the working copy
+    /// becomes the new baseline and, if the save came from the prompt, the
+    /// panel closes.
+    ///
+    /// `report` says what the save applied live and what still needs a
+    /// restart (ignored on failure; the previous report stays).
+    pub fn on_save_result(&mut self, result: Result<(), String>, report: ApplyReport) -> PanelAction {
+        self.saving = false;
+        self.conflict = false;
+        match result {
+            Ok(()) => {
+                self.original = self.working.clone();
+                self.original_fingerprint = fingerprint(&self.original);
+                self.dirty = false;
+                self.status = Some(Ok(()));
+                self.report = report;
+                // The removal can no longer be undone once saved.
+                self.sources.removed = None;
+                self.sources.confirm_remove = false;
+                if self.close_after_save {
+                    return self.close();
+                }
+            }
+            Err(message) => {
+                self.close_after_save = false;
+                self.status = Some(Err(message));
+            }
+        }
+        PanelAction::None
+    }
+
+    /// Draw the panel (when open) and return what the user clicked.
+    pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
+        // Apply any pending device-picker reply off the render path.
+        self.picker.poll();
+        // Apply any pending card-mode reply off the render path.
+        self.modes.poll();
+        self.remote.poll();
+        if !self.open {
+            return PanelAction::None;
+        }
+        let viewport = ctx.content_rect();
+        let s = ui_scale(viewport);
+        let width = (PANEL_WIDTH * s).min(viewport.width() - 40.0).max(1.0);
+        let height = (PANEL_HEIGHT * s).min(viewport.height() - 40.0).max(1.0);
+        let pad = 16.0 * s;
+        let mut action = PanelAction::None;
+
+        // Dim the video behind the modal. Sense::click swallows pointer input.
+        let backdrop = egui::Area::new(egui::Id::new("settings-backdrop"))
+            .order(Order::Foreground)
+            .fixed_pos(viewport.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(viewport.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(90));
+            });
+        // egui raises a pressed Area to the top of its Order: a click on the
+        // backdrop would cover the panel (same Order) and lock it under the
+        // dim. Put the panel back on top.
+        let backdrop_layer = backdrop.response.layer_id;
+        if ctx.memory(|m| m.areas().top_layer_id(Order::Foreground)) == Some(backdrop_layer) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel")));
+        }
+
+        if std::mem::take(&mut self.raise_pending) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-backdrop")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel")));
+        }
+        egui::Area::new(egui::Id::new("settings-panel"))
+            .order(Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_FILL)
+                    .corner_radius(CornerRadius::same((PANEL_CORNER_RADIUS * s) as u8))
+                    .inner_margin(pad)
+                    .show(ui, |ui| {
+                        // Fixed rectangles: nav on the left, content on the
+                        // right, footer underneath. Sizes are deterministic,
+                        // so the panel never depends on its content's width.
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(width - 2.0 * pad, height - 2.0 * pad),
+                            Sense::hover(),
+                        );
+                        let footer_h = 64.0 * s;
+                        let body_bottom = rect.bottom() - footer_h;
+                        let nav_rect = Rect::from_min_max(
+                            rect.min,
+                            Pos2::new(rect.left() + NAV_WIDTH * s, body_bottom),
+                        );
+                        let content_rect = Rect::from_min_max(
+                            Pos2::new(nav_rect.right() + 2.0 * pad, rect.top()),
+                            Pos2::new(rect.right(), body_bottom),
+                        );
+                        let footer_rect = Rect::from_min_max(
+                            Pos2::new(rect.left(), body_bottom),
+                            rect.max,
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+                            self.render_nav(ui, s);
+                        });
+                        // A clipped child, not a scope: content wider or
+                        // taller than its rect must not grow the frame.
+                        {
+                            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                            ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+                            self.render_content(&mut ui, s);
+                        }
+                        let footer = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+                                self.render_footer(ui, s)
+                            })
+                            .inner;
+                        if footer != PanelAction::None {
+                            action = footer;
+                        }
+                    });
+            });
+        action
+    }
+
+    fn render_nav(&mut self, ui: &mut egui::Ui, s: f32) {
+        let width = ui.available_width();
+        for section in Section::ALL {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT * s), Sense::click());
+            let selected = section == self.section;
+            let radius = 8.0 * s;
+            if response.hovered() {
+                ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
+            }
+            if selected {
+                ui.painter().rect_stroke(rect, radius, Stroke::new(2.0 * s, ACCENT), StrokeKind::Inside);
+            }
+            let color = if selected { Color32::WHITE } else { OVERLAY_TEXT };
+            ui.painter().text(
+                Pos2::new(rect.left() + 16.0 * s, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                section.label(),
+                FontId::proportional(24.0 * s),
+                color,
+            );
+            if self.section_has_errors(section) {
+                ui.painter().circle_filled(
+                    Pos2::new(rect.right() - 20.0 * s, rect.center().y),
+                    6.0 * s,
+                    ERROR_COLOR,
+                );
+            }
+            if response.clicked() {
+                self.section = section;
+            }
+        }
+    }
+
+    fn render_content(&mut self, ui: &mut egui::Ui, s: f32) {
+        ui.label(
+            egui::RichText::new(self.section.label()).size(28.0 * s).color(Color32::WHITE),
+        );
+        ui.add_space(8.0 * s);
+        if self.section == Section::Kvm {
+            self.render_section_errors(ui, s);
+        }
+        if self.section != Section::InputHotkeys {
+            self.sections.cancel();
+        }
+        let errors = &self.errors;
+        let edited = match self.section {
+            Section::Sources => {
+                self.render_sources(ui, s);
+                false
+            }
+            Section::Display => settings_sections::render_display(
+                ui,
+                s,
+                &mut self.working,
+                &mut self.screenshot_dir_text,
+                errors,
+            ),
+            Section::InputHotkeys => {
+                settings_sections::render_input(ui, s, &mut self.working, &mut self.sections, errors)
+            }
+            Section::Audio => settings_sections::render_audio(ui, s, &mut self.working, errors),
+            Section::Advanced => {
+                settings_sections::render_advanced(
+                    ui,
+                    s,
+                    &mut self.working,
+                    self.config_path.as_deref(),
+                    errors,
+                )
+            }
+            Section::Kvm => {
+                crate::source_editor::render_kvm_overview(
+                    ui,
+                    s,
+                    &self.working.devices,
+                    &self.kvm_warnings,
+                )
+            }
+        };
+        if edited {
+            self.mark_edited();
+        }
+    }
+
+    fn render_footer(&mut self, ui: &mut egui::Ui, s: f32) -> PanelAction {
+        let mut action = PanelAction::None;
+        let text = |label: &str| egui::RichText::new(label.to_string()).size(22.0 * s);
+        let button_size = Vec2::new(140.0 * s, 40.0 * s);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if self.conflict {
+                ui.label(
+                    egui::RichText::new("Config changed on disk")
+                        .size(22.0 * s)
+                        .color(ERROR_COLOR),
+                );
+                if ui.add_sized(button_size, egui::Button::new(text("Overwrite"))).clicked() {
+                    action = self.resolve_conflict(true);
+                }
+                if ui.add_sized(button_size, egui::Button::new(text("Cancel"))).clicked() {
+                    action = self.resolve_conflict(false);
+                }
+                return;
+            }
+            if self.external.is_some() {
+                // Another window's save arrived (ticket 12): the edits stay
+                // until the user answers.
+                ui.label(
+                    egui::RichText::new("Settings changed in another window")
+                        .size(22.0 * s)
+                        .color(ACCENT),
+                );
+                if ui.add_sized(button_size, egui::Button::new(text("Reload"))).clicked() {
+                    self.resolve_external(true);
+                }
+                if ui.add_sized(button_size, egui::Button::new(text("Keep editing"))).clicked() {
+                    self.resolve_external(false);
+                }
+                return;
+            }
+            if self.confirming {
+                ui.label(egui::RichText::new("Unsaved changes").size(22.0 * s).color(ACCENT));
+                if ui.add_sized(button_size, egui::Button::new(text("Save"))).clicked() {
+                    action = self.confirm(ConfirmChoice::Save);
+                }
+                if ui.add_sized(button_size, egui::Button::new(text("Discard"))).clicked() {
+                    action = self.confirm(ConfirmChoice::Discard);
+                }
+                if ui.add_sized(button_size, egui::Button::new(text("Keep editing"))).clicked() {
+                    action = self.confirm(ConfirmChoice::KeepEditing);
+                }
+                return;
+            }
+            let can_save = self.dirty && self.errors.is_empty() && !self.saving;
+            let save_label = if self.saving { "Saving..." } else { "Save" };
+            let save = ui.add_enabled(
+                can_save,
+                egui::Button::new(text(save_label)).min_size(button_size),
+            );
+            if save.clicked() {
+                action = self.request_save();
+            }
+            let discard = ui.add_enabled(
+                self.dirty && !self.saving,
+                egui::Button::new(text("Discard")).min_size(button_size),
+            );
+            if discard.clicked() {
+                self.discard_edits();
+            }
+            if ui.add_sized(button_size, egui::Button::new(text("Close"))).clicked() {
+                action = self.request_close();
+            }
+            if !self.errors.is_empty() {
+                let n = self.errors.len();
+                let label = format!("{n} problem{} - fix before saving", if n == 1 { "" } else { "s" });
+                ui.label(egui::RichText::new(label).size(20.0 * s).color(ERROR_COLOR));
+            } else {
+                let pending = restart_summary(&self.report.restart);
+                match &self.status {
+                    Some(Ok(())) if self.report.restart.is_empty() => {
+                        ui.label(egui::RichText::new("Applied").size(20.0 * s).color(ACCENT));
+                    }
+                    Some(Ok(())) => {
+                        let label = format!("Saved \u{b7} {pending}");
+                        self.render_pending_label(ui, &label, button_size.x, s, ACCENT);
+                    }
+                    Some(Err(message)) => {
+                        ui.label(egui::RichText::new(message.as_str()).size(20.0 * s).color(ERROR_COLOR));
+                    }
+                    None if self.dirty => {
+                        ui.label(egui::RichText::new("Unsaved changes").size(20.0 * s).color(OVERLAY_TEXT_DIM));
+                    }
+                    None if !self.report.restart.is_empty() => {
+                        self.render_pending_label(ui, &pending, button_size.x, s, OVERLAY_TEXT_DIM);
+                    }
+                    None => {}
+                }
+            }
+            if self.restart_needed() {
+                let restart = ui.add(
+                    egui::Button::new(text("Restart now").color(Color32::BLACK))
+                        .fill(ACCENT)
+                        .min_size(button_size),
+                );
+                if restart.clicked() {
+                    action = PanelAction::RestartRequested;
+                }
+            }
+        });
+        action
+    }
+
+    /// One truncated footer line (full text on hover) that leaves room for
+    /// the "Restart now" button to its right.
+    fn render_pending_label(&self, ui: &mut egui::Ui, text: &str, reserve: f32, s: f32, color: Color32) {
+        let max_width = (ui.available_width() - reserve - ui.spacing().item_spacing.x * 2.0).max(120.0 * s);
+        ui.scope(|ui| {
+            ui.set_max_width(max_width);
+            let full = self.report.restart.join(", ");
+            ui.add(egui::Label::new(egui::RichText::new(text).size(20.0 * s).color(color)).truncate())
+                .on_hover_text(format!("Restart needed for: {full}"));
+        });
+    }
+
+    /// Inline list of the validation problems that belong to this section.
+    fn render_section_errors(&self, ui: &mut egui::Ui, s: f32) {
+        for error in self.errors.iter().filter(|e| section_for_path(&e.path) == self.section) {
+            ui.label(
+                egui::RichText::new(format!("{}: {}", error.path, error.message))
+                    .size(18.0 * s)
+                    .color(ERROR_COLOR),
+            );
+        }
+    }
+}
+
+/// "Restart needed for: a, b" (at most three reasons, then "+N more").
+pub fn restart_summary(reasons: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = format!("Restart needed for: {}", reasons.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "));
+    if reasons.len() > SHOWN {
+        text.push_str(&format!(" +{} more", reasons.len() - SHOWN));
+    }
+    text
+}
+
+/// What a click or key in the Sources section asks for; applied after the
+/// frame's widgets are laid out so the list is not borrowed while it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourcesAction {
+    Select(usize),
+    ToggleEnabled(usize),
+    MoveUp,
+    MoveDown,
+    Duplicate,
+    AskRemove,
+    ConfirmRemove,
+    CancelRemove,
+    UndoRemove,
+    Add,
+}
+
+/// Default GameStream base port the add chooser starts with.
+const DEFAULT_REMOTE_PORT: u16 = 47989;
+
+/// Which tab of the add-source chooser is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddChooserTab {
+    #[default]
+    CaptureCard,
+    RemotePc,
+}
+
+/// State of the add-source chooser shown in the Sources detail pane: the
+/// active tab, the highlighted capture card (by by-id) and the Remote PC
+/// buffers.
+#[derive(Debug, Clone)]
+pub struct AddChooser {
+    tab: AddChooserTab,
+    /// by-id of the highlighted card, if the user clicked one.
+    selected_card: Option<String>,
+    /// Host buffer of the Remote PC tab.
+    host: String,
+    /// Base port of the Remote PC tab.
+    port: u16,
+}
+
+impl Default for AddChooser {
+    fn default() -> Self {
+        Self {
+            tab: AddChooserTab::default(),
+            selected_card: None,
+            host: String::new(),
+            port: DEFAULT_REMOTE_PORT,
+        }
+    }
+}
+
+/// What the add chooser asks for; applied after the frame's widgets are
+/// laid out, like [`SourcesAction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AddChooserAction {
+    SelectTab(AddChooserTab),
+    /// Highlight the capture card with this by-id.
+    SelectCard(String),
+    Refresh,
+    Add,
+    Cancel,
+}
+
+const PRESENT_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
+const ABSENT_COLOR: Color32 = Color32::from_gray(110);
+/// Height of one source row at ui scale 1.
+const SOURCE_ROW_HEIGHT: f32 = 40.0;
+
+// Sources section (epic 8, story "Sources list"). Kept in its own impl block
+// so the other sections' rendering stays out of its way.
+impl SettingsPanel {
+    fn selected_index(&self) -> Option<usize> {
+        let len = self.working.devices.len();
+        (len > 0).then(|| self.sources.selected.min(len - 1))
+    }
+
+    /// Commit the Name field's pending text to the source it was loaded for.
+    /// A refused name (empty / duplicate) is reverted and reported.
+    pub fn commit_name(&mut self) {
+        let Some(index) = self.sources.name_for else {
+            return;
+        };
+        let Some(current) = self.working.devices.get(index).map(|d| d.name.clone()) else {
+            return;
+        };
+        if self.sources.name_text == current {
+            return;
+        }
+        let new_name = self.sources.name_text.clone();
+        match sources_list::rename(&mut self.working, index, &new_name) {
+            Ok(_) => {
+                self.sources.name_error = None;
+                self.mark_edited();
+            }
+            Err(e) => {
+                self.sources.name_error = Some(e.to_string());
+                self.sources.name_text = current;
+            }
+        }
+    }
+
+    /// Apply one Sources action to the working copy.
+    fn apply_sources_action(&mut self, action: SourcesAction) {
+        // A pending rename belongs to the row as it is now.
+        self.commit_name();
+        // These two work with no source selected (an empty list).
+        match action {
+            SourcesAction::Add => {
+                self.open_add_chooser();
+                return;
+            }
+            SourcesAction::UndoRemove => {
+                if let Some(removed) = self.sources.removed.take() {
+                    self.sources.selected = sources_list::undo_remove(&mut self.working.devices, removed);
+                    self.after_sources_edit();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(selected) = self.selected_index() else {
+            return;
+        };
+        let devices = &mut self.working.devices;
+        let mut edited = true;
+        match action {
+            SourcesAction::Select(i) => {
+                self.sources.selected = i.min(devices.len().saturating_sub(1));
+                self.sources.confirm_remove = false;
+                // Showing another source closes the add chooser.
+                self.sources.adding = None;
+                edited = false;
+            }
+            SourcesAction::ToggleEnabled(i) => {
+                edited = sources_list::toggle_enabled(devices, i).is_some();
+            }
+            SourcesAction::MoveUp => match sources_list::move_up(devices, selected) {
+                Some(i) => self.sources.selected = i,
+                None => edited = false,
+            },
+            SourcesAction::MoveDown => match sources_list::move_down(devices, selected) {
+                Some(i) => self.sources.selected = i,
+                None => edited = false,
+            },
+            SourcesAction::Duplicate => match sources_list::duplicate(devices, selected) {
+                Some(i) => self.sources.selected = i,
+                None => edited = false,
+            },
+            SourcesAction::AskRemove => {
+                self.sources.confirm_remove = true;
+                edited = false;
+            }
+            SourcesAction::CancelRemove => {
+                self.sources.confirm_remove = false;
+                edited = false;
+            }
+            SourcesAction::ConfirmRemove => {
+                self.sources.confirm_remove = false;
+                match sources_list::remove(devices, selected) {
+                    Some(removed) => {
+                        self.sources.selected = sources_list::selection_after_remove(devices.len(), selected);
+                        self.sources.removed = Some(removed);
+                    }
+                    None => edited = false,
+                }
+            }
+            SourcesAction::UndoRemove => match self.sources.removed.take() {
+                Some(removed) => self.sources.selected = sources_list::undo_remove(devices, removed),
+                None => edited = false,
+            },
+            SourcesAction::Add => {
+                self.open_add_chooser();
+                edited = false;
+            }
+        }
+        if edited {
+            self.after_sources_edit();
+        }
+    }
+
+    /// Open the add chooser in the detail pane and kick off a picker refresh
+    /// with the current by-ids (the chooser lists discovered cards).
+    fn open_add_chooser(&mut self) {
+        self.sources.adding = Some(AddChooser::default());
+        let by_ids: Vec<String> = self
+            .working
+            .devices
+            .iter()
+            .map(|d| d.by_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.picker.refresh(by_ids);
+    }
+
+    /// Apply one add-chooser action (tests and the chooser's own widgets).
+    fn apply_add_chooser_action(&mut self, action: AddChooserAction) {
+        match action {
+            AddChooserAction::SelectTab(tab) => {
+                if let Some(chooser) = self.sources.adding.as_mut() {
+                    chooser.tab = tab;
+                }
+            }
+            AddChooserAction::SelectCard(by_id) => {
+                if let Some(chooser) = self.sources.adding.as_mut() {
+                    chooser.selected_card = Some(by_id);
+                }
+            }
+            AddChooserAction::Refresh => {
+                let by_ids: Vec<String> = self
+                    .working
+                    .devices
+                    .iter()
+                    .map(|d| d.by_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                self.picker.refresh(by_ids);
+            }
+            AddChooserAction::Add => self.add_from_chooser(),
+            AddChooserAction::Cancel => self.sources.adding = None,
+        }
+    }
+
+    /// Build the device the chooser describes, append it, select it, close
+    /// the chooser and mark the config edited. Does nothing when the choice
+    /// is no longer valid (the card left the picker or the host is empty).
+    fn add_from_chooser(&mut self) {
+        // Clone so a refused choice leaves the chooser open.
+        let Some(chooser) = self.sources.adding.clone() else {
+            return;
+        };
+        let existing: Vec<String> = self.working.devices.iter().map(|d| d.name.clone()).collect();
+        let device = match chooser.tab {
+            AddChooserTab::CaptureCard => {
+                let Some(by_id) = chooser.selected_card.as_deref() else {
+                    return;
+                };
+                let Some(card) = self
+                    .picker
+                    .cards
+                    .iter()
+                    .find(|c| c.by_id == by_id)
+                    .filter(|c| c.connected && c.configured_as.is_none())
+                else {
+                    return;
+                };
+                crate::source_editor::new_capture_source(card, &existing)
+            }
+            AddChooserTab::RemotePc => {
+                match crate::source_editor::new_remote_source(&chooser.host, chooser.port, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
+        };
+        // Only close the chooser once the device was actually built.
+        self.sources.adding = None;
+        self.working.devices.push(device);
+        self.sources.selected = self.working.devices.len() - 1;
+        self.after_sources_edit();
+    }
+
+    fn after_sources_edit(&mut self) {
+        self.sources.name_for = None;
+        self.sources.name_error = None;
+        // The card editor state belonged to the old source list.
+        self.editor_ui = Default::default();
+        self.remote.reset();
+        self.mark_edited();
+    }
+
+    /// Select a source row (tests and the owner).
+    pub fn select_source(&mut self, index: usize) {
+        self.apply_sources_action(SourcesAction::Select(index));
+    }
+
+    fn render_sources(&mut self, ui: &mut egui::Ui, s: f32) {
+        let mut actions: Vec<SourcesAction> = Vec::new();
+        let total_w = ui.available_width();
+        let gap = 16.0 * s;
+        let list_w = (total_w * 0.4).floor();
+        let detail_w = (total_w - list_w - gap).max(1.0);
+        let avail_h = ui.available_height();
+        let origin = ui.cursor().min;
+        let list_rect = Rect::from_min_size(origin, Vec2::new(list_w, avail_h));
+        let detail_rect = Rect::from_min_size(
+            Pos2::new(origin.x + list_w + gap, origin.y),
+            Vec2::new(detail_w, avail_h),
+        );
+        let ctx = ui.ctx().clone();
+
+        // Keys: Up/Down select, Alt+Up/Down reorder, Delete asks to remove;
+        // not while typing.
+        if !ctx.egui_wants_keyboard_input() {
+            let (alt_up, alt_down, up, down, delete) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                )
+            });
+            let current = self.selected_index().unwrap_or(0);
+            if alt_up {
+                actions.push(SourcesAction::MoveUp);
+            } else if alt_down {
+                actions.push(SourcesAction::MoveDown);
+            } else if up && current > 0 {
+                actions.push(SourcesAction::Select(current - 1));
+            } else if down && current + 1 < self.working.devices.len() {
+                actions.push(SourcesAction::Select(current + 1));
+            } else if delete && !self.working.devices.is_empty() {
+                // Asks first; the confirmation row does the removal.
+                actions.push(SourcesAction::AskRemove);
+            }
+        }
+
+        {
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+            ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+            self.render_sources_list(&mut ui, s, &mut actions);
+        }
+        {
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(detail_rect));
+            ui.set_clip_rect(detail_rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0 * s, 6.0 * s);
+            self.render_source_detail(&mut ui, s);
+        }
+
+        for action in actions {
+            self.apply_sources_action(action);
+        }
+    }
+
+    fn render_sources_list(&mut self, ui: &mut egui::Ui, s: f32, actions: &mut Vec<SourcesAction>) {
+        let width = ui.available_width();
+        let row_h = SOURCE_ROW_HEIGHT * s;
+        let selected = self.selected_index();
+        let buttons_h = 2.0 * (40.0 * s + 6.0 * s);
+        let list_h = (ui.available_height() - buttons_h).max(row_h);
+        egui::ScrollArea::vertical()
+            .id_salt("settings-sources-scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0 * s;
+                let row_w = ui.available_width().min(width);
+                for (index, device) in self.working.devices.iter().enumerate() {
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                    let is_selected = selected == Some(index);
+                    let radius = 8.0 * s;
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
+                    }
+                    if is_selected {
+                        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0 * s, ACCENT), StrokeKind::Inside);
+                    }
+                    let dim = |c: Color32| if device.enabled { c } else { c.gamma_multiply(0.45) };
+                    let present = device.enabled
+                        && self.sources.presence.iter().any(|(n, up)| *up && *n == device.name);
+                    let cy = rect.center().y;
+                    let number = match sources_list::enabled_number(&self.working.devices, index) {
+                        Some(n) => n.to_string(),
+                        None => "-".to_string(),
+                    };
+                    let painter = ui.painter();
+                    painter.text(
+                        Pos2::new(rect.left() + 22.0 * s, cy),
+                        egui::Align2::CENTER_CENTER,
+                        number,
+                        FontId::proportional(20.0 * s),
+                        dim(OVERLAY_TEXT_DIM),
+                    );
+                    painter.circle_filled(
+                        Pos2::new(rect.left() + 50.0 * s, cy),
+                        6.0 * s,
+                        if present { PRESENT_COLOR } else { dim(ABSENT_COLOR) },
+                    );
+                    // Right edge: checkbox, then tag, then optional error mark.
+                    let check_size = 24.0 * s;
+                    let check_rect = Rect::from_center_size(
+                        Pos2::new(rect.right() - 22.0 * s, cy),
+                        Vec2::splat(check_size),
+                    );
+                    let tag_right = check_rect.left() - 12.0 * s;
+                    let tag_left = tag_right - 74.0 * s;
+                    let has_error = self.errors.iter().any(|e| device_index_of_path(&e.path) == Some(index));
+                    if has_error {
+                        painter.text(
+                            Pos2::new(tag_left - 14.0 * s, cy),
+                            egui::Align2::CENTER_CENTER,
+                            "!",
+                            FontId::proportional(22.0 * s),
+                            ERROR_COLOR,
+                        );
+                    }
+                    painter.text(
+                        Pos2::new(tag_right, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        sources_list::tag(device).label(),
+                        FontId::proportional(17.0 * s),
+                        dim(OVERLAY_TEXT_DIM),
+                    );
+                    let name_clip = Rect::from_min_max(
+                        Pos2::new(rect.left() + 68.0 * s, rect.top()),
+                        Pos2::new(tag_left - 28.0 * s, rect.bottom()),
+                    );
+                    painter.with_clip_rect(name_clip).text(
+                        Pos2::new(name_clip.left(), cy),
+                        egui::Align2::LEFT_CENTER,
+                        &device.name,
+                        FontId::proportional(22.0 * s),
+                        dim(if is_selected { Color32::WHITE } else { OVERLAY_TEXT }),
+                    );
+                    // Enabled checkbox.
+                    painter.rect_stroke(
+                        check_rect,
+                        4.0 * s,
+                        Stroke::new(1.5 * s, dim(OVERLAY_TEXT)),
+                        StrokeKind::Inside,
+                    );
+                    if device.enabled {
+                        let c = check_rect.center();
+                        let k = check_size / 4.0;
+                        let stroke = Stroke::new(2.5 * s, ACCENT);
+                        painter.line_segment([Pos2::new(c.x - k, c.y), Pos2::new(c.x - k * 0.3, c.y + k * 0.8)], stroke);
+                        painter.line_segment([Pos2::new(c.x - k * 0.3, c.y + k * 0.8), Pos2::new(c.x + k, c.y - k * 0.8)], stroke);
+                    }
+                    let check_hit = ui.interact(
+                        check_rect.expand(6.0 * s),
+                        egui::Id::new(("settings-source-enabled", index)),
+                        Sense::click(),
+                    );
+                    if check_hit.clicked() {
+                        actions.push(SourcesAction::ToggleEnabled(index));
+                    } else if response.clicked() {
+                        actions.push(SourcesAction::Select(index));
+                    }
+                }
+                // "+ Add source": placeholder row for the card settings story.
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                if response.hovered() {
+                    ui.painter().rect_filled(rect, 8.0 * s, Color32::from_white_alpha(14));
+                }
+                ui.painter().text(
+                    Pos2::new(rect.left() + 16.0 * s, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "+ Add source",
+                    FontId::proportional(22.0 * s),
+                    ACCENT,
+                );
+                if response.clicked() {
+                    actions.push(SourcesAction::Add);
+                }
+            });
+
+        // Action buttons under the list.
+        let has_selection = selected.is_some();
+        let can_up = selected.is_some_and(|i| i > 0);
+        let can_down = selected.is_some_and(|i| i + 1 < self.working.devices.len());
+        let btn = |label: &str| egui::Button::new(egui::RichText::new(label.to_string()).size(19.0 * s));
+        let size = Vec2::new(112.0 * s, 40.0 * s);
+        if self.sources.confirm_remove {
+            let name = selected
+                .and_then(|i| self.working.devices.get(i))
+                .map(|d| d.name.as_str())
+                .unwrap_or("");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("Remove '{name}'?")).size(20.0 * s).color(ACCENT));
+                if ui.add(btn("Remove").min_size(size)).clicked() {
+                    actions.push(SourcesAction::ConfirmRemove);
+                }
+                if ui.add(btn("Cancel").min_size(size)).clicked() {
+                    actions.push(SourcesAction::CancelRemove);
+                }
+            });
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(can_up, btn("Move up").min_size(size)).clicked() {
+                actions.push(SourcesAction::MoveUp);
+            }
+            if ui.add_enabled(can_down, btn("Move down").min_size(Vec2::new(126.0 * s, 40.0 * s))).clicked() {
+                actions.push(SourcesAction::MoveDown);
+            }
+            if ui.add_enabled(has_selection, btn("Duplicate").min_size(size)).clicked() {
+                actions.push(SourcesAction::Duplicate);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(has_selection, btn("Remove").min_size(size)).clicked() {
+                actions.push(SourcesAction::AskRemove);
+            }
+            if ui
+                .add_enabled(self.sources.removed.is_some(), btn("Undo remove").min_size(Vec2::new(150.0 * s, 40.0 * s)))
+                .clicked()
+            {
+                actions.push(SourcesAction::UndoRemove);
+            }
+        });
+    }
+
+    fn render_source_detail(&mut self, ui: &mut egui::Ui, s: f32) {
+        // The add chooser replaces the detail pane while it is open.
+        if self.sources.adding.is_some() {
+            self.render_add_chooser(ui, s);
+            return;
+        }
+        let Some(index) = self.selected_index() else {
+            ui.label(
+                egui::RichText::new("No sources yet.")
+                    .size(20.0 * s)
+                    .color(OVERLAY_TEXT_DIM),
+            );
+            return;
+        };
+        // Reload the Name buffer when the selection changed under it.
+        if self.sources.name_for != Some(index) {
+            self.sources.name_text = self.working.devices[index].name.clone();
+            self.sources.name_for = Some(index);
+            self.sources.name_error = None;
+        }
+        ui.label(egui::RichText::new("Name").size(20.0 * s).color(OVERLAY_TEXT));
+        let id = egui::Id::new("settings-source-name");
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.sources.name_text)
+                .id(id)
+                .font(FontId::proportional(22.0 * s))
+                .desired_width(f32::INFINITY),
+        );
+        if response.changed() {
+            self.sources.name_error = None;
+        }
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if response.lost_focus() || enter {
+            self.commit_name();
+        }
+        // Live feedback on the pending text.
+        let pending = self.sources.name_text.as_str();
+        let live_error = if pending.trim().is_empty() {
+            Some("name must not be empty".to_string())
+        } else if self
+            .working
+            .devices
+            .iter()
+            .enumerate()
+            .any(|(i, d)| i != index && d.name == pending)
+        {
+            Some("another source already has this name".to_string())
+        } else {
+            self.sources.name_error.clone()
+        };
+        if let Some(message) = live_error {
+            ui.label(egui::RichText::new(message).size(17.0 * s).color(ERROR_COLOR));
+        }
+        // Validation problems of this source (by_id, kvm, gamestream ...).
+        for error in self
+            .errors
+            .iter()
+            .filter(|e| device_index_of_path(&e.path) == Some(index))
+        {
+            ui.label(egui::RichText::new(error.message.as_str()).size(17.0 * s).color(ERROR_COLOR));
+        }
+        ui.add_space(12.0 * s);
+        // Card editor + KVM block in one scroll area sized to the space
+        // left above the footer, so nothing overflows into it. The shared
+        // port warning comes from the edit-time cache, not per frame.
+        self.editor_ui.sync_for(index);
+        let warning = self
+            .kvm_warnings
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, message)| message.clone());
+        let is_remote = self.working.devices[index].gamestream.is_some();
+        let avail_height = ui.available_height();
+        let mut changed = false;
+        let Self {
+            working,
+            editor_ui,
+            picker,
+            modes,
+            streaming_by_id,
+            remote,
+            ..
+        } = self;
+        let dev = &mut working.devices[index];
+        // The card that is streaming right now must not be opened for modes.
+        let in_use = streaming_by_id.as_deref() == Some(dev.by_id.as_str());
+        let mode_state = modes.get(&dev.by_id, in_use);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(avail_height)
+            .show(ui, |ui| {
+                if is_remote {
+                    changed |= crate::remote_editor::render_remote_editor(ui, s, index, dev, remote);
+                } else {
+                    changed |= crate::source_editor::render_capture_editor(
+                        ui, s, dev, picker, mode_state, editor_ui,
+                    );
+                }
+                changed |= crate::source_editor::render_kvm_block(
+                    ui,
+                    s,
+                    dev,
+                    picker,
+                    warning.as_deref(),
+                );
+            });
+        if changed {
+            self.mark_edited();
+        }
+    }
+
+    /// Render the add-source chooser: a "Capture card" tab listing the
+    /// picker's cards and a "Remote PC" tab with host/port fields, plus Add
+    /// and Cancel. Actions are applied after the widgets are laid out.
+    fn render_add_chooser(&mut self, ui: &mut egui::Ui, s: f32) {
+        let mut action: Option<AddChooserAction> = None;
+
+        // Tabs.
+        ui.horizontal(|ui| {
+            let mut tab_click = None;
+            for (tab, label) in [
+                (AddChooserTab::CaptureCard, "Capture card"),
+                (AddChooserTab::RemotePc, "Remote PC"),
+            ] {
+                let active = self
+                    .sources
+                    .adding
+                    .as_ref()
+                    .is_some_and(|chooser| chooser.tab == tab);
+                let response = ui.selectable_label(active, egui::RichText::new(label).size(20.0 * s));
+                if response.clicked() && !active {
+                    tab_click = Some(tab);
+                }
+            }
+            if let Some(tab) = tab_click {
+                action = Some(AddChooserAction::SelectTab(tab));
+            }
+        });
+        ui.add_space(4.0 * s);
+
+        let on_card_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::CaptureCard);
+        if on_card_tab {
+            if self.picker.loading {
+                ui.label(
+                    egui::RichText::new("Scanning…")
+                        .size(18.0 * s)
+                        .color(OVERLAY_TEXT_DIM),
+                );
+            }
+            let selected_card = self
+                .sources
+                .adding
+                .as_ref()
+                .and_then(|chooser| chooser.selected_card.clone());
+            let row_h = SOURCE_ROW_HEIGHT * s;
+            let mut card_click: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-add-cards")
+                .max_height(300.0 * s)
+                .show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    // Iterate the cache by reference — no per-frame clone.
+                    for card in &self.picker.cards {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let selectable = card.connected && card.configured_as.is_none();
+                        let is_selected =
+                            selectable && selected_card.as_deref() == Some(card.by_id.as_str());
+                        let radius = 8.0 * s;
+                        if response.hovered() && selectable {
+                            ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
+                        }
+                        if is_selected {
+                            ui.painter().rect_stroke(
+                                rect,
+                                radius,
+                                Stroke::new(2.0 * s, ACCENT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let tail = card.by_id.rsplit('/').next().unwrap_or(card.by_id.as_str());
+                        let mut label = format!("{} — {}", card.display_name, tail);
+                        let dim = match card.configured_as {
+                            Some(index) => {
+                                label.push_str(&format!(" · Already source {}", index + 1));
+                                true
+                            }
+                            None if !card.connected => {
+                                label.push_str(" · not connected");
+                                true
+                            }
+                            None => false,
+                        };
+                        let color = if is_selected {
+                            Color32::WHITE
+                        } else if dim {
+                            OVERLAY_TEXT_DIM
+                        } else {
+                            OVERLAY_TEXT
+                        };
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 16.0 * s, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(21.0 * s),
+                            color,
+                        );
+                        if selectable && response.clicked() {
+                            card_click = Some(card.by_id.clone());
+                        }
+                    }
+                });
+            if let Some(by_id) = card_click {
+                action = Some(AddChooserAction::SelectCard(by_id));
+            }
+            if ui
+                .button(egui::RichText::new("Refresh").size(18.0 * s))
+                .clicked()
+            {
+                action = Some(AddChooserAction::Refresh);
+            }
+        }
+
+        let on_remote_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::RemotePc);
+        if on_remote_tab {
+            // Move the buffers out so the widgets can borrow them locally.
+            let mut host = String::new();
+            let mut port = DEFAULT_REMOTE_PORT;
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                host = std::mem::take(&mut chooser.host);
+                port = chooser.port;
+            }
+            egui::Grid::new("settings-add-remote")
+                .num_columns(2)
+                .spacing([12.0 * s, 8.0 * s])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Host").size(18.0 * s));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut host)
+                            .id(egui::Id::new("settings-add-remote-host"))
+                            .hint_text("hostname or IP")
+                            .desired_width(320.0 * s),
+                    );
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Port").size(18.0 * s));
+                    ui.add(
+                        egui::DragValue::new(&mut port)
+                            .range(6..=65535)
+                            .speed(1.0)
+                            .prefix(" "),
+                    );
+                    ui.end_row();
+                });
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                chooser.host = host;
+                chooser.port = port;
+            }
+        }
+
+        // Add / Cancel.
+        ui.add_space(8.0 * s);
+        let can_add = match self.sources.adding.as_ref() {
+            Some(chooser) => match chooser.tab {
+                AddChooserTab::CaptureCard => chooser.selected_card.as_deref().is_some_and(|by_id| {
+                    self.picker.cards.iter().any(|card| {
+                        card.by_id == by_id && card.connected && card.configured_as.is_none()
+                    })
+                }),
+                AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
+            },
+            None => false,
+        };
+        ui.horizontal(|ui| {
+            let btn =
+                |label: &str| egui::Button::new(egui::RichText::new(label.to_string()).size(19.0 * s));
+            let size = Vec2::new(112.0 * s, 40.0 * s);
+            if ui.add_enabled(can_add, btn("Add").min_size(size)).clicked() {
+                action = Some(AddChooserAction::Add);
+            }
+            if ui.add(btn("Cancel").min_size(size)).clicked() {
+                action = Some(AddChooserAction::Cancel);
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply_add_chooser_action(action);
+        }
+    }
+}
+
+/// Whether this key press opens the settings panel: it matches the
+/// configured key and KVM forwarding is off (with KVM on the key belongs to
+/// the target, like F2/F3). Pure so it can be tested without a window.
+pub fn settings_key_opens(
+    key: Option<ParsedKey>,
+    code: Option<KeyCode>,
+    mods: ModifiersState,
+    kvm_active: bool,
+) -> bool {
+    let (Some(key), Some(code)) = (key, code) else {
+        return false;
+    };
+    if kvm_active || key.code != code {
+        return false;
+    }
+    match key.required_modifier {
+        Some(m) => m.matches(mods),
+        None => true,
+    }
+}
+
+/// What a key press does while the panel is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKey {
+    /// Esc: ask to close.
+    Close,
+    /// Ctrl+S: ask to save.
+    Save,
+    /// Everything else goes to egui.
+    ToEgui,
+}
+
+pub fn classify_panel_key(code: Option<KeyCode>, mods: ModifiersState) -> PanelKey {
+    match code {
+        Some(KeyCode::Escape) => PanelKey::Close,
+        Some(KeyCode::KeyS) if mods.control_key() => PanelKey::Save,
+        _ => PanelKey::ToEgui,
+    }
+}
+
+/// Map a winit physical key to the egui key egui widgets understand.
+pub fn egui_key(code: KeyCode) -> Option<egui::Key> {
+    use egui::Key as K;
+    Some(match code {
+        KeyCode::ArrowDown => K::ArrowDown,
+        KeyCode::ArrowLeft => K::ArrowLeft,
+        KeyCode::ArrowRight => K::ArrowRight,
+        KeyCode::ArrowUp => K::ArrowUp,
+        KeyCode::Escape => K::Escape,
+        KeyCode::Tab => K::Tab,
+        KeyCode::Backspace => K::Backspace,
+        KeyCode::Enter | KeyCode::NumpadEnter => K::Enter,
+        KeyCode::Space => K::Space,
+        KeyCode::Insert => K::Insert,
+        KeyCode::Delete => K::Delete,
+        KeyCode::Home => K::Home,
+        KeyCode::End => K::End,
+        KeyCode::PageUp => K::PageUp,
+        KeyCode::PageDown => K::PageDown,
+        KeyCode::KeyA => K::A,
+        KeyCode::KeyB => K::B,
+        KeyCode::KeyC => K::C,
+        KeyCode::KeyD => K::D,
+        KeyCode::KeyE => K::E,
+        KeyCode::KeyF => K::F,
+        KeyCode::KeyG => K::G,
+        KeyCode::KeyH => K::H,
+        KeyCode::KeyI => K::I,
+        KeyCode::KeyJ => K::J,
+        KeyCode::KeyK => K::K,
+        KeyCode::KeyL => K::L,
+        KeyCode::KeyM => K::M,
+        KeyCode::KeyN => K::N,
+        KeyCode::KeyO => K::O,
+        KeyCode::KeyP => K::P,
+        KeyCode::KeyQ => K::Q,
+        KeyCode::KeyR => K::R,
+        KeyCode::KeyS => K::S,
+        KeyCode::KeyT => K::T,
+        KeyCode::KeyU => K::U,
+        KeyCode::KeyV => K::V,
+        KeyCode::KeyW => K::W,
+        KeyCode::KeyX => K::X,
+        KeyCode::KeyY => K::Y,
+        KeyCode::KeyZ => K::Z,
+        KeyCode::Digit0 | KeyCode::Numpad0 => K::Num0,
+        KeyCode::Digit1 | KeyCode::Numpad1 => K::Num1,
+        KeyCode::Digit2 | KeyCode::Numpad2 => K::Num2,
+        KeyCode::Digit3 | KeyCode::Numpad3 => K::Num3,
+        KeyCode::Digit4 | KeyCode::Numpad4 => K::Num4,
+        KeyCode::Digit5 | KeyCode::Numpad5 => K::Num5,
+        KeyCode::Digit6 | KeyCode::Numpad6 => K::Num6,
+        KeyCode::Digit7 | KeyCode::Numpad7 => K::Num7,
+        KeyCode::Digit8 | KeyCode::Numpad8 => K::Num8,
+        KeyCode::Digit9 | KeyCode::Numpad9 => K::Num9,
+        KeyCode::Minus => K::Minus,
+        KeyCode::Period => K::Period,
+        KeyCode::Comma => K::Comma,
+        KeyCode::Slash => K::Slash,
+        KeyCode::Semicolon => K::Semicolon,
+        KeyCode::Equal => K::Equals,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{parse_key_name, Modifier};
+
+    fn no_mods() -> ModifiersState {
+        ModifiersState::new(false, false, false, false)
+    }
+
+    fn opened() -> SettingsPanel {
+        let mut panel = SettingsPanel::default();
+        panel.open(&AppConfig::default(), Section::Sources);
+        panel
+    }
+
+    #[test]
+    fn open_seeds_working_copy_and_starts_clean() {
+        let mut base = AppConfig::default();
+        base.window.screenshot_directory = Some("/shots".to_string());
+        let mut panel = SettingsPanel::default();
+        assert!(!panel.is_open());
+        panel.open(&base, Section::Display);
+        assert!(panel.is_open());
+        assert_eq!(panel.section(), Section::Display);
+        assert!(!panel.is_dirty());
+        assert_eq!(panel.working().window.screenshot_directory.as_deref(), Some("/shots"));
+        assert_eq!(panel.screenshot_dir_text, "/shots");
+    }
+
+    #[test]
+    fn clean_close_closes_immediately() {
+        let mut panel = opened();
+        assert_eq!(panel.request_close(), PanelAction::Closed);
+        assert!(!panel.is_open());
+        assert_eq!(panel.request_close(), PanelAction::None);
+    }
+
+    #[test]
+    fn edit_makes_dirty_and_reverting_makes_clean() {
+        let mut panel = opened();
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        assert!(panel.is_dirty());
+        panel.working_mut().input.cursor_dot = true;
+        panel.mark_edited();
+        assert!(!panel.is_dirty(), "putting the value back is not a change");
+    }
+
+    #[test]
+    fn dirty_close_asks_and_keep_editing_stays_open() {
+        let mut panel = opened();
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(panel.is_confirming() && panel.is_open());
+        assert_eq!(panel.confirm(ConfirmChoice::KeepEditing), PanelAction::None);
+        assert!(panel.is_open() && !panel.is_confirming() && panel.is_dirty());
+        // Esc again on the prompt also keeps editing.
+        panel.request_close();
+        assert!(panel.is_confirming());
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_confirming() && panel.is_open());
+    }
+
+    #[test]
+    fn confirm_discard_reverts_and_closes() {
+        let mut panel = opened();
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        panel.request_close();
+        assert_eq!(panel.confirm(ConfirmChoice::Discard), PanelAction::Closed);
+        assert!(!panel.is_open());
+        assert!(panel.working().input.cursor_dot);
+        assert!(!panel.is_dirty());
+    }
+
+    #[test]
+    fn confirm_save_requests_save_then_closes_on_success() {
+        let mut panel = opened();
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        panel.request_close();
+        assert_eq!(panel.confirm(ConfirmChoice::Save), PanelAction::SaveRequested);
+        assert!(panel.is_open(), "stays open until the save reports back");
+        assert_eq!(panel.on_save_result(Ok(()), ApplyReport::default()), PanelAction::Closed);
+        assert!(!panel.is_open());
+    }
+
+    // ---- save flow ----
+
+    fn config_abc() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.devices = vec![
+            project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            project_x_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+            project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"),
+        ];
+        cfg
+    }
+
+    fn opened_abc() -> SettingsPanel {
+        let mut panel = SettingsPanel::default();
+        panel.open(&config_abc(), Section::Sources);
+        panel
+    }
+
+    #[test]
+    fn errors_block_save_and_map_to_sections() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[1].name.clear();
+        panel.mark_edited();
+        assert!(!panel.errors().is_empty());
+        assert!(panel.section_has_errors(Section::Sources));
+        assert!(!panel.section_has_errors(Section::Audio));
+        assert_eq!(panel.request_save(), PanelAction::None);
+        panel.working_mut().devices[1].name = "B".to_string();
+        panel.mark_edited();
+        assert!(panel.errors().is_empty());
+        // Back to the original: clean, so still nothing to save.
+        assert_eq!(panel.request_save(), PanelAction::None);
+        panel.working_mut().devices[1].enabled = false;
+        panel.mark_edited();
+        assert_eq!(panel.request_save(), PanelAction::SaveRequested);
+    }
+
+    #[test]
+    fn section_for_path_maps_prefixes() {
+        assert_eq!(section_for_path("devices[0]"), Section::Sources);
+        assert_eq!(section_for_path("devices[2].name"), Section::Sources);
+        assert_eq!(section_for_path("devices[2].gamestream"), Section::Sources);
+        assert_eq!(section_for_path("devices[2].kvm"), Section::Kvm);
+        assert_eq!(section_for_path("audio"), Section::Audio);
+        assert_eq!(section_for_path("pipeline"), Section::Advanced);
+        assert_eq!(device_index_of_path("devices[12].by_id"), Some(12));
+        assert_eq!(device_index_of_path("audio"), None);
+    }
+
+    #[test]
+    fn saving_blocks_a_second_save_and_result_clears_it() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].enabled = false;
+        panel.mark_edited();
+        panel.set_saving();
+        assert!(panel.is_saving());
+        assert_eq!(panel.request_save(), PanelAction::None);
+        let report = ApplyReport {
+            applied: vec!["hotkeys".to_string()],
+            restart: vec!["sources changed".to_string()],
+        };
+        assert_eq!(panel.on_save_result(Ok(()), report.clone()), PanelAction::None);
+        assert!(!panel.is_saving() && !panel.is_dirty());
+        assert!(panel.restart_needed());
+        assert_eq!(panel.apply_report(), &report);
+        assert_eq!(panel.status(), Some(&Ok(())));
+    }
+
+    #[test]
+    fn save_without_pending_restart_needs_no_restart_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].target_fps = Some(30);
+        panel.mark_edited();
+        panel.set_saving();
+        let report = ApplyReport { applied: vec!["hotkeys".to_string()], restart: Vec::new() };
+        assert_eq!(panel.on_save_result(Ok(()), report), PanelAction::None);
+        assert!(!panel.restart_needed());
+        assert_eq!(panel.status(), Some(&Ok(())));
+    }
+
+    #[test]
+    fn failed_save_keeps_the_pending_restart_from_an_earlier_save() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].enabled = false;
+        panel.mark_edited();
+        panel.set_saving();
+        let report = ApplyReport { applied: Vec::new(), restart: vec!["pipeline".to_string()] };
+        panel.on_save_result(Ok(()), report.clone());
+        panel.working_mut().devices[1].enabled = false;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_result(Err("disk full".to_string()), ApplyReport::default());
+        assert_eq!(panel.apply_report(), &report);
+        assert!(panel.restart_needed());
+    }
+
+    #[test]
+    fn restart_summary_lists_three_reasons_then_counts_the_rest() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(restart_summary(&r(&["a"])), "Restart needed for: a");
+        assert_eq!(restart_summary(&r(&["a", "b", "c"])), "Restart needed for: a, b, c");
+        assert_eq!(restart_summary(&r(&["a", "b", "c", "d", "e"])), "Restart needed for: a, b, c +2 more");
+    }
+
+    #[test]
+    fn external_change_dirty_panel_keeps_edits_and_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].name = "mine".to_string();
+        panel.mark_edited();
+        let mut other = config_abc();
+        other.devices[0].name = "theirs".to_string();
+
+        // Ticket 12: the edits stay and the "Reload / Keep editing" prompt
+        // shows.
+        panel.on_external_change(&other);
+        assert!(panel.is_external_prompt());
+        assert_eq!(panel.working().devices[0].name, "mine");
+        assert!(panel.is_dirty());
+
+        // "Keep editing" dismisses the prompt and keeps the edits.
+        panel.resolve_external(false);
+        assert!(!panel.is_external_prompt());
+        assert_eq!(panel.working().devices[0].name, "mine");
+        assert!(panel.is_dirty());
+
+        // Esc dismisses it too (stays open, keeps editing).
+        panel.on_external_change(&other);
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_external_prompt());
+        assert!(panel.is_open() && panel.is_dirty());
+
+        // "Reload" discards the edits and adopts the other window's config.
+        panel.on_external_change(&other);
+        panel.resolve_external(true);
+        assert!(!panel.is_external_prompt());
+        assert_eq!(panel.working().devices[0].name, "theirs");
+        assert!(!panel.is_dirty());
+    }
+
+    /// Review fix: starting a save while the "Settings changed in another
+    /// window" prompt shows clears the prompt — pressing save means the user
+    /// chose to keep their edits; the save-side conflict check still guards
+    /// the file on disk.
+    #[test]
+    fn starting_a_save_clears_the_external_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].name = "mine".to_string();
+        panel.mark_edited();
+        let mut other = config_abc();
+        other.devices[0].name = "theirs".to_string();
+        panel.on_external_change(&other);
+        assert!(panel.is_external_prompt());
+
+        panel.set_saving();
+        assert!(!panel.is_external_prompt(), "saving clears the external prompt");
+        // The edits survive the prompt clearing — the save proceeds with them.
+        assert_eq!(panel.working().devices[0].name, "mine");
+    }
+
+    #[test]
+    fn external_change_clean_panel_reloads_and_closed_panel_ignores() {
+        let mut panel = opened_abc();
+        let mut other = config_abc();
+        other.input.settings_key = "F7".to_string();
+        // A clean panel adopts the new config outright (window.rs calls this
+        // instead of raising the prompt).
+        panel.reload_working(&other);
+        assert!(!panel.is_dirty());
+        assert_eq!(panel.working().input.settings_key, "F7");
+        assert_eq!(panel.working().devices.len(), 3);
+        // A closed panel never raises the prompt.
+        let mut closed = SettingsPanel::default();
+        closed.on_external_change(&other);
+        assert!(!closed.is_external_prompt());
+    }
+
+    #[test]
+    fn conflict_prompt_overwrite_or_cancel() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].enabled = false;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_conflict();
+        assert!(panel.is_conflict() && !panel.is_saving());
+        assert_eq!(panel.resolve_conflict(false), PanelAction::None);
+        assert!(!panel.is_conflict());
+        // Nothing to resolve any more.
+        assert_eq!(panel.resolve_conflict(true), PanelAction::None);
+        panel.set_saving();
+        panel.on_save_conflict();
+        assert_eq!(panel.resolve_conflict(true), PanelAction::SaveOverwriteRequested);
+        assert!(panel.is_dirty());
+    }
+
+    // ---- sources section ----
+
+    #[test]
+    fn move_follows_selection_and_marks_dirty() {
+        let mut panel = opened_abc();
+        panel.select_source(2);
+        panel.apply_sources_action(SourcesAction::MoveUp);
+        assert_eq!(panel.selected_source(), 1);
+        let names: Vec<&str> = panel.working().devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["A", "C", "B"]);
+        assert!(panel.is_dirty());
+        // Moving back restores the original order and a clean panel.
+        panel.apply_sources_action(SourcesAction::MoveDown);
+        assert_eq!(panel.selected_source(), 2);
+        assert!(!panel.is_dirty());
+        // No-op at the edge.
+        panel.apply_sources_action(SourcesAction::MoveDown);
+        assert_eq!(panel.selected_source(), 2);
+    }
+
+    #[test]
+    fn duplicate_selects_the_copy() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert_eq!(panel.selected_source(), 1);
+        assert_eq!(panel.working().devices[1].name, "A (copy)");
+        assert!(panel.is_dirty());
+    }
+
+    #[test]
+    fn remove_needs_confirm_and_undo_restores() {
+        let mut panel = opened_abc();
+        panel.select_source(1);
+        panel.apply_sources_action(SourcesAction::AskRemove);
+        assert_eq!(panel.working().devices.len(), 3);
+        panel.apply_sources_action(SourcesAction::CancelRemove);
+        assert!(!panel.sources.confirm_remove);
+        panel.apply_sources_action(SourcesAction::AskRemove);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert_eq!(panel.working().devices.len(), 2);
+        assert!(panel.is_dirty());
+        panel.apply_sources_action(SourcesAction::UndoRemove);
+        assert_eq!(panel.working().devices[1].name, "B");
+        assert_eq!(panel.selected_source(), 1);
+        assert!(!panel.is_dirty());
+    }
+
+    #[test]
+    fn undo_is_dropped_by_discard_and_by_save() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert!(panel.sources.removed.is_some());
+        panel.discard_edits();
+        assert!(panel.sources.removed.is_none());
+        assert_eq!(panel.working().devices.len(), 3);
+
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        panel.on_save_result(Ok(()), ApplyReport::default());
+        assert!(panel.sources.removed.is_none());
+        assert_eq!(panel.working().devices.len(), 2);
+    }
+
+    #[test]
+    fn removing_the_last_row_selects_the_new_last() {
+        let mut panel = opened_abc();
+        panel.select_source(2);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert_eq!(panel.selected_source(), 1);
+        for _ in 0..2 {
+            panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        }
+        assert!(panel.working().devices.is_empty());
+        // Empty list: only Add does anything — it opens the chooser.
+        panel.apply_sources_action(SourcesAction::MoveUp);
+        panel.apply_sources_action(SourcesAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert!(panel.working().devices.is_empty());
+    }
+
+    #[test]
+    fn toggle_enabled_changes_numbers_and_dirty() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::ToggleEnabled(0));
+        assert!(!panel.working().devices[0].enabled);
+        assert!(panel.is_dirty());
+        assert_eq!(sources_list::enabled_number(&panel.working().devices, 1), Some(1));
+    }
+
+    fn candidate(
+        by_id: &str,
+        display_name: &str,
+        configured_as: Option<usize>,
+    ) -> device_manager::CaptureCandidate {
+        device_manager::CaptureCandidate {
+            by_id: by_id.to_string(),
+            display_name: display_name.to_string(),
+            video_node: None,
+            connected: true,
+            configured_as,
+        }
+    }
+
+    #[test]
+    fn add_opens_the_chooser_and_cancel_closes_it() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3, "the chooser adds nothing yet");
+        assert!(!panel.is_dirty());
+        // Selecting a row closes the chooser.
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_sources_action(SourcesAction::Select(1));
+        assert!(panel.sources.adding.is_none());
+        // Cancel closes it too.
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::Cancel);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 3);
+        // Reopening starts from a fresh chooser.
+        panel.apply_sources_action(SourcesAction::Add);
+        let chooser = panel.sources.adding.as_ref().expect("chooser open");
+        assert_eq!(chooser.tab, AddChooserTab::CaptureCard);
+        assert!(chooser.selected_card.is_none());
+        assert!(chooser.host.is_empty());
+        assert_eq!(chooser.port, DEFAULT_REMOTE_PORT);
+    }
+
+    #[test]
+    fn chooser_adds_an_enabled_capture_source() {
+        let mut panel = opened_abc();
+        // Pretend discovery found two cards: one free, one already a source.
+        panel.picker.cards = vec![
+            candidate("/dev/v4l/by-id/usb-cam-x", "Elgato", None),
+            candidate("/dev/v4l/by-id/usb-cam-y", "Taken", Some(0)),
+        ];
+        panel.apply_sources_action(SourcesAction::Add);
+        // Nothing highlighted: Add does nothing.
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3);
+        // A configured card cannot be added.
+        panel.apply_add_chooser_action(AddChooserAction::SelectCard(
+            "/dev/v4l/by-id/usb-cam-y".to_string(),
+        ));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        // The free card adds an enabled, valid source and selects it.
+        panel.apply_add_chooser_action(AddChooserAction::SelectCard(
+            "/dev/v4l/by-id/usb-cam-x".to_string(),
+        ));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 4);
+        let added = &panel.working().devices[3];
+        assert_eq!(added.name, "Elgato");
+        assert_eq!(added.by_id, "/dev/v4l/by-id/usb-cam-x");
+        assert!(added.enabled);
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+        assert!(panel.errors().is_empty(), "a real card validates");
+        assert_eq!(panel.request_save(), PanelAction::SaveRequested);
+    }
+
+    #[test]
+    fn chooser_adds_a_remote_source_and_refuses_empty_host() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::RemotePc));
+        // Empty host: Add does nothing, the chooser stays open.
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3);
+        // Type a host through the chooser state (the TextEdit writes here).
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.host = "Living Room PC".to_string();
+            chooser.port = 47990;
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 4);
+        let added = &panel.working().devices[3];
+        assert_eq!(added.name, "Living Room PC");
+        assert!(added.by_id.is_empty());
+        assert!(added.enabled);
+        let gs = added.gamestream.as_ref().expect("gamestream block");
+        assert_eq!(gs.host, "Living Room PC");
+        assert_eq!(gs.port, 47990);
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+        assert!(panel.errors().is_empty());
+    }
+
+    #[test]
+    fn rename_commits_migrates_audio_and_reverts_bad_names() {
+        let mut cfg = config_abc();
+        cfg.audio.per_device.insert("B".to_string(), Default::default());
+        let mut panel = SettingsPanel::default();
+        panel.open(&cfg, Section::Sources);
+        panel.select_source(1);
+        panel.sources.name_for = Some(1);
+        panel.sources.name_text = "Bee".to_string();
+        panel.commit_name();
+        assert_eq!(panel.working().devices[1].name, "Bee");
+        assert!(panel.working().audio.per_device.contains_key("Bee"));
+        assert!(!panel.working().audio.per_device.contains_key("B"));
+        assert!(panel.is_dirty());
+
+        // Duplicate name: refused, text reverted, error kept.
+        panel.sources.name_text = "A".to_string();
+        panel.commit_name();
+        assert_eq!(panel.working().devices[1].name, "Bee");
+        assert_eq!(panel.sources.name_text, "Bee");
+        assert!(panel.sources.name_error.is_some());
+
+        // A pending rename is committed before an action and by request_save.
+        panel.sources.name_text = "Bee2".to_string();
+        panel.apply_sources_action(SourcesAction::MoveDown);
+        assert_eq!(panel.working().devices[2].name, "Bee2");
+        panel.sources.name_for = Some(2);
+        panel.sources.name_text = "Bee3".to_string();
+        assert_eq!(panel.request_save(), PanelAction::SaveRequested);
+        assert_eq!(panel.working().devices[2].name, "Bee3");
+    }
+
+    #[test]
+    fn open_resets_sources_state() {
+        let mut panel = opened_abc();
+        panel.select_source(2);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        panel.discard_edits();
+        panel.request_close();
+        panel.open(&config_abc(), Section::Sources);
+        assert_eq!(panel.selected_source(), 0);
+        assert!(panel.sources.removed.is_none());
+    }
+
+    #[test]
+    fn failed_save_keeps_panel_open_and_dirty() {
+        let mut panel = opened();
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        panel.request_close();
+        panel.confirm(ConfirmChoice::Save);
+        assert_eq!(panel.on_save_result(Err("bad".to_string()), ApplyReport::default()), PanelAction::None);
+        assert!(panel.is_open() && panel.is_dirty());
+        assert_eq!(panel.status(), Some(&Err("bad".to_string())));
+        // The failed save must not turn a later Esc into a close.
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(panel.is_confirming());
+    }
+
+    #[test]
+    fn save_request_needs_dirty_and_success_resets_baseline() {
+        let mut panel = opened();
+        assert_eq!(panel.request_save(), PanelAction::None);
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        assert_eq!(panel.request_save(), PanelAction::SaveRequested);
+        assert_eq!(panel.on_save_result(Ok(()), ApplyReport::default()), PanelAction::None);
+        assert!(!panel.is_dirty());
+        assert_eq!(panel.request_close(), PanelAction::Closed);
+    }
+
+    #[test]
+    fn discard_edits_reverts_text_buffer() {
+        let mut panel = opened();
+        panel.screenshot_dir_text = "/x".to_string();
+        panel.working_mut().window.screenshot_directory = Some("/x".to_string());
+        panel.mark_edited();
+        assert!(panel.is_dirty());
+        panel.discard_edits();
+        assert!(!panel.is_dirty());
+        assert_eq!(panel.working().window.screenshot_directory, None);
+        assert!(panel.screenshot_dir_text.is_empty());
+    }
+
+    #[test]
+    fn open_resets_custom_editor_state() {
+        let mut panel = opened_abc();
+        panel.editor_ui.custom_resolution = true;
+        panel.editor_ui.custom_fps = true;
+        panel.request_close();
+        panel.open(&config_abc(), Section::Sources);
+        assert!(!panel.editor_ui.custom_resolution);
+        assert!(!panel.editor_ui.custom_fps);
+    }
+
+    #[test]
+    fn discard_edits_resets_custom_editor_state() {
+        let mut panel = opened_abc();
+        panel.editor_ui.custom_resolution = true;
+        panel.editor_ui.custom_fps = true;
+        panel.discard_edits();
+        assert!(!panel.editor_ui.custom_resolution);
+        assert!(!panel.editor_ui.custom_fps);
+    }
+
+    #[test]
+    fn sources_edit_resets_custom_editor_state() {
+        let mut panel = opened_abc();
+        panel.editor_ui.custom_resolution = true;
+        panel.editor_ui.custom_fps = true;
+        // Duplicate edits the device list, which must drop the stale state.
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert!(!panel.editor_ui.custom_resolution);
+        assert!(!panel.editor_ui.custom_fps);
+    }
+
+    /// A backend that is always offline, for panel-level reset tests.
+    #[derive(Debug)]
+    struct OfflineBackend;
+
+    impl crate::remote_editor::RemoteBackend for OfflineBackend {
+        fn probe(&self, _host: &str, _port: u16) -> gamestream_client::HostProbe {
+            gamestream_client::HostProbe {
+                status: gamestream_client::HostStatus::Unreachable("offline".to_string()),
+                apps: Vec::new(),
+            }
+        }
+        fn generate_pin(&self) -> Result<String, String> {
+            Ok("0000".to_string())
+        }
+        fn already_paired(&self, _host: &str, _port: u16) -> bool {
+            false
+        }
+        fn pair(
+            &self,
+            _host: &str,
+            _port: u16,
+            _pin: &str,
+            _progress: &mut dyn FnMut(&str),
+        ) -> Result<gamestream_client::PairOutcome, String> {
+            Err("offline".to_string())
+        }
+        fn unpair(&self, _host: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// A panel whose Remote PC editor was bound to a source (status
+    /// "Checking"), for the reset tests below.
+    fn panel_with_bound_remote() -> SettingsPanel {
+        use crate::remote_editor::{RemoteEditor, StatusPill};
+        let mut panel = opened_abc();
+        panel.remote = RemoteEditor::with_backend(std::sync::Arc::new(OfflineBackend));
+        let gs = project_x_config::GameStreamConfig { host: "pc.lan".to_string(), ..Default::default() };
+        panel.remote.sync_for(0, &gs);
+        assert_eq!(*panel.remote.status(), StatusPill::Checking);
+        panel
+    }
+
+    #[test]
+    fn open_resets_remote_editor_state() {
+        use crate::remote_editor::StatusPill;
+        let mut panel = panel_with_bound_remote();
+        panel.request_close();
+        panel.open(&config_abc(), Section::Sources);
+        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
+    }
+
+    #[test]
+    fn discard_edits_resets_remote_editor_state() {
+        use crate::remote_editor::StatusPill;
+        let mut panel = panel_with_bound_remote();
+        panel.discard_edits();
+        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
+    }
+
+    #[test]
+    fn sources_edit_resets_remote_editor_state() {
+        use crate::remote_editor::StatusPill;
+        let mut panel = panel_with_bound_remote();
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
+    }
+
+    #[test]
+    fn reopen_while_open_only_switches_section() {
+        let mut panel = opened();
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        panel.open(&AppConfig::default(), Section::Display);
+        assert_eq!(panel.section(), Section::Display);
+        assert!(panel.is_dirty(), "edits survive");
+    }
+
+    #[test]
+    fn settings_key_opens_only_with_kvm_off() {
+        let key = parse_key_name("F12");
+        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), false));
+        assert!(!settings_key_opens(key, Some(KeyCode::F12), no_mods(), true));
+        assert!(!settings_key_opens(key, Some(KeyCode::F11), no_mods(), false));
+        assert!(!settings_key_opens(None, Some(KeyCode::F12), no_mods(), false));
+        assert!(!settings_key_opens(key, None, no_mods(), false));
+        let shifted = parse_key_name("Shift+F11");
+        assert_eq!(shifted.and_then(|k| k.required_modifier), Some(Modifier::Shift));
+        assert!(!settings_key_opens(shifted, Some(KeyCode::F11), no_mods(), false));
+        assert!(settings_key_opens(
+            shifted,
+            Some(KeyCode::F11),
+            ModifiersState::new(true, false, false, false),
+            false
+        ));
+    }
+
+    #[test]
+    fn undo_works_after_the_last_source_is_removed() {
+        let mut cfg = AppConfig::default();
+        cfg.devices = vec![project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a")];
+        let mut panel = SettingsPanel::default();
+        panel.open(&cfg, Section::Sources);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert!(panel.working().devices.is_empty());
+        assert!(panel.is_dirty());
+        panel.apply_sources_action(SourcesAction::UndoRemove);
+        assert_eq!(panel.working().devices.len(), 1);
+        assert_eq!(panel.working().devices[0].name, "A");
+        assert!(!panel.is_dirty());
+    }
+
+    #[test]
+    fn close_is_ignored_while_saving() {
+        let mut panel = opened_abc();
+        panel.working_mut().input.cursor_dot = !panel.working().input.cursor_dot;
+        panel.mark_edited();
+        panel.set_saving();
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_confirming(), "no hidden prompt appears");
+        assert!(panel.is_open() && panel.is_dirty());
+    }
+
+    #[test]
+    fn esc_during_a_conflict_cancels_it_without_a_hidden_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().input.cursor_dot = !panel.working().input.cursor_dot;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_conflict();
+        assert!(panel.is_conflict());
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_conflict());
+        assert!(!panel.is_confirming());
+        assert!(panel.is_open() && panel.is_dirty());
+    }
+
+    /// Regression: the panel lived in Order::Tooltip, and egui puts combo
+    /// popups in Order::Foreground, so dropdowns opened behind the panel.
+    /// A popup-like Foreground area shown after the panel (also after a
+    /// close and re-open) must be the topmost layer at the panel's centre.
+    #[test]
+    fn popups_open_above_the_panel() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let centre = screen.center();
+        let frame = |panel: &mut SettingsPanel, popup: bool| {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                panel.render(ctx);
+                if popup {
+                    egui::Area::new(egui::Id::new("probe-popup"))
+                        .order(Order::Foreground)
+                        .fixed_pos(centre - Vec2::splat(20.0))
+                        .show(ctx, |ui| {
+                            ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                        });
+                }
+            });
+        };
+        let probe = egui::LayerId::new(Order::Foreground, egui::Id::new("probe-popup"));
+        let mut panel = opened();
+        frame(&mut panel, false);
+        frame(&mut panel, true);
+        frame(&mut panel, true);
+        assert_eq!(ctx.layer_id_at(centre), Some(probe), "popup must draw above the panel");
+
+        // Re-open: the panel is raised once, then a newly opened popup still wins.
+        panel.close();
+        frame(&mut panel, false);
+        panel.open(&AppConfig::default(), Section::Sources);
+        frame(&mut panel, false);
+        assert_eq!(
+            ctx.layer_id_at(centre),
+            Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
+            "a re-opened panel is above stale layers"
+        );
+    }
+
+    /// Regression: with panel and backdrop in the same Order, a click on the
+    /// backdrop made egui raise it above the panel, locking the panel.
+    #[test]
+    fn clicking_the_backdrop_keeps_the_panel_on_top() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let corner = Pos2::new(5.0, 5.0);
+        let mut panel = opened();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                panel.render(ctx);
+            });
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(corner), button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![]);
+        assert_eq!(
+            ctx.layer_id_at(screen.center()),
+            Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
+        );
+    }
+
+    #[test]
+    fn delete_key_asks_before_removing() {
+        let delete = |panel: &mut SettingsPanel| {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                panel.render(ctx);
+            });
+        };
+        let mut panel = opened_abc();
+        delete(&mut panel);
+        assert!(panel.sources.confirm_remove, "Delete only asks");
+        assert_eq!(panel.working().devices.len(), 3);
+    }
+
+    #[test]
+    fn panel_key_classification() {
+        let ctrl = ModifiersState::new(false, true, false, false);
+        assert_eq!(classify_panel_key(Some(KeyCode::Escape), no_mods()), PanelKey::Close);
+        assert_eq!(classify_panel_key(Some(KeyCode::KeyS), ctrl), PanelKey::Save);
+        assert_eq!(classify_panel_key(Some(KeyCode::KeyS), no_mods()), PanelKey::ToEgui);
+        assert_eq!(classify_panel_key(Some(KeyCode::KeyQ), no_mods()), PanelKey::ToEgui);
+        assert_eq!(classify_panel_key(None, no_mods()), PanelKey::ToEgui);
+    }
+
+    #[test]
+    fn egui_key_mapping_covers_editing_keys() {
+        assert_eq!(egui_key(KeyCode::Backspace), Some(egui::Key::Backspace));
+        assert_eq!(egui_key(KeyCode::Tab), Some(egui::Key::Tab));
+        assert_eq!(egui_key(KeyCode::KeyA), Some(egui::Key::A));
+        assert_eq!(egui_key(KeyCode::Digit5), Some(egui::Key::Num5));
+        assert_eq!(egui_key(KeyCode::F12), None);
+    }
+}

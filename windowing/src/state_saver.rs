@@ -53,12 +53,10 @@
 /// fail, the application continues with the last successfully saved
 /// state.
 
-use crossbeam::channel::{bounded, Sender};
+use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use log::{debug, error, warn};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum number of pending save requests in the channel.
 /// If the channel is full, `try_send()` silently drops the request.
@@ -67,7 +65,7 @@ const CHANNEL_CAPACITY: usize = 4;
 /// Minimum time between saves (debounce interval).
 const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// A save request sent from the GTK thread to the background thread.
+/// A save request sent from the window thread to the background thread.
 struct SaveRequest {
     /// The feed index to save.
     feed_index: usize,
@@ -82,19 +80,18 @@ struct SaveRequest {
 ///
 /// let mut saver = StateSaver::new("~/.config/project-x/state.yaml".to_string());
 ///
-/// // On feed switch (from GTK thread):
+/// // On feed switch (from the window thread):
 /// saver.request_save(3);
 ///
 /// // When shutting down:
 /// saver.stop();
 /// ```
 pub struct StateSaver {
-    /// Sender for the save request channel.
-    sender: Sender<SaveRequest>,
+    /// Sender for the save request channel. Dropped by `stop()`: closing the
+    /// channel is what wakes and ends the background thread.
+    sender: Option<Sender<SaveRequest>>,
     /// Handle to the background thread.
     thread_handle: Option<thread::JoinHandle<()>>,
-    /// Flag to signal the background thread to stop.
-    running: Arc<AtomicBool>,
 }
 
 impl StateSaver {
@@ -105,22 +102,19 @@ impl StateSaver {
     /// * `state_path` — Path to the state file (supports `~` for home directory).
     pub fn new(state_path: String) -> Self {
         let (tx, rx) = bounded::<SaveRequest>(CHANNEL_CAPACITY);
-        let running = Arc::new(AtomicBool::new(true));
-        let running_clone = running.clone();
         let path_for_thread = state_path.clone();
 
         let handle = thread::Builder::new()
             .name("state-saver".to_string())
             .spawn(move || {
-                Self::run_background_thread(rx, &path_for_thread, running_clone);
+                Self::run_background_thread(rx, &path_for_thread);
             })
             .expect("Failed to spawn state saver thread");
 
         debug!("StateSaver started for path: {}", state_path);
         Self {
-            sender: tx,
+            sender: Some(tx),
             thread_handle: Some(handle),
-            running,
         }
     }
 
@@ -135,23 +129,21 @@ impl StateSaver {
     /// * `feed_index` — The feed index to persist.
     pub fn request_save(&self, feed_index: usize) {
         // Try to send; if channel is full, drop silently (latest state wins)
-        let _ = self.sender.try_send(SaveRequest { feed_index });
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(SaveRequest { feed_index });
+        }
     }
 
     /// Stop the background thread and wait for it to finish.
     ///
-    /// This should be called during application shutdown to ensure
-    /// the last state is saved before the process exits.
+    /// Closes the request channel, which wakes the thread at once; it writes
+    /// any save still waiting out the debounce window, then exits. Call
+    /// during shutdown so the last state is saved before the process exits.
     pub fn stop(&mut self) {
+        // Dropping the only sender disconnects the channel.
+        self.sender = None;
         if let Some(handle) = self.thread_handle.take() {
             debug!("Stopping StateSaver...");
-            self.running.store(false, Ordering::SeqCst);
-
-            // Send a final save request to flush any pending state
-            // (non-blocking — won't block if channel is full)
-            // Note: we can't send after stopping, so we rely on the
-            // background thread processing remaining items before exit.
-
             match handle.join() {
                 Ok(()) => debug!("StateSaver stopped cleanly"),
                 Err(_) => error!("StateSaver thread panicked"),
@@ -161,83 +153,58 @@ impl StateSaver {
 
     /// Background thread loop.
     ///
-    /// Processes save requests from the channel with debouncing:
-    /// - Waits for a request or the debounce timeout
-    /// - If a new request arrives within the debounce window, resets the timer
-    /// - Only saves once per DEBOUNCE_INTERVAL
-    fn run_background_thread(rx: crossbeam::channel::Receiver<SaveRequest>, state_path: &str, running: Arc<AtomicBool>) {
-        let mut last_save: Option<std::time::Instant> = None;
+    /// Event-driven: with nothing pending it blocks until a request arrives
+    /// (no timer, no polling). A request is saved at once unless a save
+    /// happened within `DEBOUNCE_INTERVAL`; then it waits out the rest of the
+    /// window, keeping only the latest request, and saves that. When the
+    /// channel closes (`stop()`), it saves anything pending and exits.
+    fn run_background_thread(rx: Receiver<SaveRequest>, state_path: &str) {
+        let mut last_save: Option<Instant> = None;
         let mut pending_feed: Option<usize> = None;
 
         loop {
-            // Wait for next request or debounce timeout
-            let timeout = last_save
-                .map(|t| t.elapsed())
-                .unwrap_or(DEBOUNCE_INTERVAL);
-
-            let recv_result = rx.recv_timeout(timeout.max(Duration::from_millis(10)));
-
-            match recv_result {
-                Ok(req) => {
-                    // Update pending feed (latest wins)
-                    pending_feed = Some(req.feed_index);
-
-                    // Check if we should save now
-                    let should_save = match last_save {
-                        Some(last) => last.elapsed() >= DEBOUNCE_INTERVAL,
-                        None => true, // First request — save immediately
-                    };
-
-                    if should_save {
-                        if let Some(feed) = pending_feed.take() {
-                            // Save to disk
-                            match device_manager::save_state(state_path, feed) {
-                                Ok(()) => {
-                                    debug!("State saved: feed={}", feed);
-                                }
-                                Err(e) => {
-                                    warn!("Failed to save state: {}", e);
-                                }
-                            }
-                            last_save = Some(std::time::Instant::now());
-                        }
+            let received = match pending_feed {
+                // Idle: sleep until a change actually happens.
+                None => match rx.recv() {
+                    Ok(req) => Some(req),
+                    Err(_) => break,
+                },
+                // A save is waiting out the debounce window.
+                Some(_) => {
+                    let wait = last_save.map_or(Duration::ZERO, |t| DEBOUNCE_INTERVAL.saturating_sub(t.elapsed()));
+                    match rx.recv_timeout(wait) {
+                        Ok(req) => Some(req),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
-                    // Debounce timeout — save if we have pending state
-                    if let Some(feed) = pending_feed.take() {
-                        match device_manager::save_state(state_path, feed) {
-                            Ok(()) => {
-                                debug!("State saved (debounce): feed={}", feed);
-                            }
-                            Err(e) => {
-                                warn!("Failed to save state (debounce): {}", e);
-                            }
-                        }
-                        last_save = Some(std::time::Instant::now());
-                    }
-                }
-                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => {
-                    // Channel closed — exit thread
-                    debug!("StateSaver channel disconnected, exiting");
-                    break;
-                }
+            };
+            if let Some(req) = received {
+                // Latest request wins.
+                pending_feed = Some(req.feed_index);
             }
 
-            // Check if we should stop
-            if !running.load(Ordering::SeqCst) {
-                // Drain remaining requests and save the last one
-                while let Ok(req) = rx.try_recv() {
-                    pending_feed = Some(req.feed_index);
-                }
+            let window_passed = last_save.map_or(true, |t| t.elapsed() >= DEBOUNCE_INTERVAL);
+            if window_passed {
                 if let Some(feed) = pending_feed.take() {
-                    if let Err(e) = device_manager::save_state(state_path, feed) {
-                        warn!("Final state save failed: {}", e);
-                    }
+                    Self::save(state_path, feed);
+                    last_save = Some(Instant::now());
                 }
-                debug!("StateSaver exiting cleanly");
-                break;
             }
+        }
+
+        // Channel closed: queued requests were already received above (a
+        // disconnected channel still yields its buffered messages first).
+        if let Some(feed) = pending_feed.take() {
+            Self::save(state_path, feed);
+        }
+        debug!("StateSaver exiting cleanly");
+    }
+
+    fn save(state_path: &str, feed: usize) {
+        match device_manager::save_state(state_path, feed) {
+            Ok(()) => debug!("State saved: feed={}", feed),
+            Err(e) => warn!("Failed to save state: {}", e),
         }
     }
 }
@@ -251,6 +218,23 @@ impl Drop for StateSaver {
 // ============================================================
 // Tests
 // ============================================================
+
+/// Path of `state.yaml`: next to the config file (same rule as the settings
+/// save worker in `config_save`).
+pub fn state_path_for(config_path: &std::path::Path) -> std::path::PathBuf {
+    config_path.with_file_name("state.yaml")
+}
+
+/// Pick the feed to start on from the saved index.
+///
+/// Returns the saved index when it is within the runtime device list, else 0
+/// (also for a missing state, or an empty list).
+pub fn initial_feed_index(saved: Option<usize>, device_count: usize) -> usize {
+    match saved {
+        Some(index) if index < device_count => index,
+        _ => 0,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -341,6 +325,55 @@ mod tests {
     }
 
     #[test]
+    fn state_saver_stop_is_prompt_long_after_the_last_save() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.yaml").to_str().unwrap().to_string();
+
+        let mut saver = StateSaver::new(path.clone());
+        saver.request_save(2);
+        // Idle for a while. The old loop slept for the time since the last
+        // save before checking for stop, so stop() blocked about that long
+        // (hours in real use, with the capture card still held open).
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let started = std::time::Instant::now();
+        saver.stop();
+        assert!(started.elapsed() < Duration::from_millis(200), "stop took {:?}", started.elapsed());
+        assert_eq!(device_manager::load_state(&path), Some(2));
+    }
+
+    #[test]
+    fn state_saver_stop_flushes_a_debounced_save_without_waiting() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.yaml").to_str().unwrap().to_string();
+
+        let mut saver = StateSaver::new(path.clone());
+        saver.request_save(1); // saved at once
+        std::thread::sleep(Duration::from_millis(50));
+        saver.request_save(4); // inside the debounce window: held
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(device_manager::load_state(&path), Some(1));
+
+        let started = std::time::Instant::now();
+        saver.stop();
+        assert!(started.elapsed() < Duration::from_millis(200), "stop took {:?}", started.elapsed());
+        assert_eq!(device_manager::load_state(&path), Some(4));
+    }
+
+    #[test]
+    fn state_saver_debounced_save_lands_after_the_window() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.yaml").to_str().unwrap().to_string();
+
+        let saver = StateSaver::new(path.clone());
+        saver.request_save(1);
+        std::thread::sleep(Duration::from_millis(50));
+        saver.request_save(3);
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(device_manager::load_state(&path), Some(3));
+    }
+
+    #[test]
     fn state_saver_handles_io_error_gracefully() {
         // Use a non-writable path
         let mut saver = StateSaver::new("/proc/nonexistent/state.yaml".to_string());
@@ -349,5 +382,21 @@ mod tests {
         saver.request_save(3);
         thread::sleep(Duration::from_millis(200));
         saver.stop();
+    }
+
+    #[test]
+    fn initial_feed_index_clamps_to_device_list() {
+        assert_eq!(initial_feed_index(None, 3), 0);
+        assert_eq!(initial_feed_index(Some(2), 3), 2);
+        assert_eq!(initial_feed_index(Some(3), 3), 0);
+        assert_eq!(initial_feed_index(Some(99), 3), 0);
+        assert_eq!(initial_feed_index(Some(0), 0), 0);
+        assert_eq!(initial_feed_index(Some(1), 0), 0);
+    }
+
+    #[test]
+    fn state_path_sits_next_to_config() {
+        let p = state_path_for(std::path::Path::new("/a/b/config.yaml"));
+        assert_eq!(p, std::path::PathBuf::from("/a/b/state.yaml"));
     }
 }

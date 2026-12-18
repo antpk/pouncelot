@@ -22,12 +22,114 @@ use crate::kvm_gesture::KvmState;
 /// started successfully — `false` means the thread spawn failed, and the
 /// target is then marked unavailable (see-only) instead of panicking.
 /// Production uses [`default_worker_factory`]; tests inject a factory that
-/// observes the channels instead of spawning a real worker.
+/// observes the channels instead of spawning a real worker. The last element
+/// is the device-claim stop sender (ticket 10): `Some` when the factory
+/// spawned a thread that may still be waiting for its claim, `None` when the
+/// worker never started or the factory injected no thread.
 type WorkerFactory<'a> = &'a dyn Fn(&str, u32, usize)
-    -> (Sender<CH9329Message>, Receiver<WorkerError>, bool);
+    -> (Sender<CH9329Message>, Receiver<WorkerError>, bool, Option<Sender<()>>);
+
+/// Join handles of the worker threads spawned by [`default_worker_factory`],
+/// so shutdown can wait (bounded) for them to release their serial ports.
+static WORKER_HANDLES: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_worker(handle: std::thread::JoinHandle<()>) {
+    // Poison-safe: a panicked holder must not stop shutdown bookkeeping.
+    WORKER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+}
+
+/// Wait up to `timeout` for every registered worker thread to exit, joining
+/// the ones that did. Workers exit once their command sender is dropped.
+/// Returns `true` if all workers finished in time; stragglers are logged and
+/// left running.
+pub fn join_workers(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut handles: Vec<_> = std::mem::take(&mut *WORKER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()));
+    while !handles.is_empty() {
+        let (done, pending): (Vec<_>, Vec<_>) = handles.into_iter().partition(|h| h.is_finished());
+        for h in done {
+            if h.join().is_err() {
+                warn!("KVM worker thread panicked");
+            }
+        }
+        handles = pending;
+        if handles.is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!("{} KVM worker thread(s) did not exit within {:?}", handles.len(), timeout);
+            // Keep them registered so a later call can still observe them.
+            WORKER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).extend(handles);
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// Outcome of waiting for a device claim (ticket 10).
+#[derive(Debug)]
+enum ClaimWait {
+    /// The claim was taken; hold it until the device is released.
+    Claimed(device_manager::claims::DeviceClaim),
+    /// The claims dir could not be used ([`device_manager::claims::ClaimError::Io`]):
+    /// carry on unclaimed rather than losing KVM.
+    Unclaimed,
+    /// The stop sender was dropped (target removed, app shutting down): exit.
+    Stopped,
+}
+
+/// Wait until `device_path` is claimed, or until `stop` fires (ticket 10).
+/// `Busy` is logged once and retried every 5 s; an `Io` error never blocks
+/// the worker — it logs and returns [`ClaimWait::Unclaimed`]. The wait checks
+/// `stop` at least every 100 ms, so the thread exits promptly when the target
+/// is removed or the app shuts down: `join_workers` must never hang on a
+/// waiting worker.
+fn wait_for_claim(device_path: &str, stop: &Receiver<()>) -> ClaimWait {
+    use device_manager::claims::{try_claim, ClaimError};
+    let mut logged_busy = false;
+    loop {
+        match try_claim(device_path) {
+            Ok(claim) => return ClaimWait::Claimed(claim),
+            Err(ClaimError::Busy { pid }) => {
+                if !logged_busy {
+                    info!(
+                        "KVM serial {} is in use in another Project X window{} — waiting for it to be released",
+                        device_path,
+                        pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
+                    );
+                    logged_busy = true;
+                }
+            }
+            Err(ClaimError::Io(e)) => {
+                warn!("KVM claim for {} failed ({}); carrying on unclaimed", device_path, e);
+                return ClaimWait::Unclaimed;
+            }
+        }
+        // Retry every 5 s, but wake as soon as the stop sender drops.
+        let start = std::time::Instant::now();
+        let retry_every = std::time::Duration::from_secs(5);
+        while start.elapsed() < retry_every {
+            match stop.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(()) | Err(crossbeam::channel::RecvTimeoutError::Disconnected) => {
+                    return ClaimWait::Stopped;
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
 
 /// Default factory: build a [`Worker`] that opens the serial port at
-/// `baud_rate`, spawn it on a dedicated thread, and return its channels.
+/// `baud_rate`, spawn it on a dedicated thread, and return its channels plus
+/// the claim stop sender (ticket 10).
+///
+/// The worker thread takes the exclusive device claim on `serial_path`
+/// before it opens the port (inside `run`) and holds it for the thread's
+/// life; while another Project X copy holds the claim it waits (5 s between
+/// attempts). The stop sender is held by the target and dropped when the
+/// target is removed or the app shuts down, ending the wait at once.
 ///
 /// A failed thread spawn is logged and reported as `false` — never a panic:
 /// release builds use `panic = "abort"`, so a panic would kill the whole app.
@@ -37,21 +139,38 @@ fn default_worker_factory(
     serial_path: &str,
     baud_rate: u32,
     idx: usize,
-) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool) {
+) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool, Option<Sender<()>>) {
     let (worker, sender, error_rx) = Worker::new_with_baud(serial_path, baud_rate);
+    let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+    let claim_path = serial_path.to_string();
     match std::thread::Builder::new()
         .name(format!("kvm-worker-{}", idx))
         .spawn(move || {
-            let _ = worker.run();
+            match wait_for_claim(&claim_path, &stop_rx) {
+                ClaimWait::Claimed(claim) => {
+                    let _ = worker.run();
+                    drop(claim);
+                }
+                ClaimWait::Unclaimed => {
+                    // The claims dir is unusable: carry on unclaimed.
+                    let _ = worker.run();
+                }
+                ClaimWait::Stopped => {
+                    debug!("KVM worker for {} stopped while waiting for its claim", claim_path);
+                }
+            }
         })
     {
-        Ok(_handle) => (sender, error_rx, true),
+        Ok(handle) => {
+            register_worker(handle);
+            (sender, error_rx, true, Some(stop_tx))
+        }
         Err(e) => {
             error!(
                 "Failed to spawn KVM worker thread for {} (idx {}): {} — target marked unavailable",
                 serial_path, idx, e
             );
-            (sender, error_rx, false)
+            (sender, error_rx, false, None)
         }
     }
 }
@@ -74,6 +193,14 @@ pub struct TargetKvmState {
     pub last_mouse_pos: Option<(i32, i32)>,
     /// KVM toggle state (passive ↔ active).
     pub kvm_state: KvmState,
+    /// Stop sender for the worker thread's device-claim wait (ticket 10).
+    /// Dropped with this state — when the target is removed or the manager
+    /// shuts down — so a worker waiting for its claim exits at once instead
+    /// of hanging `join_workers`. `None` when the worker never started or
+    /// the factory injected no thread. Never read: the field exists purely
+    /// for its Drop side effect.
+    #[allow(dead_code)]
+    claim_stop_tx: Option<Sender<()>>,
 }
 
 impl TargetKvmState {
@@ -105,7 +232,7 @@ impl TargetKvmState {
         // configuration automatically (config writes have bricked devices).
         // The field remains in the YAML schema for compatibility only; do not
         // reintroduce a config write to use it.
-        let (sender, error_rx, available) = factory(&serial_path, kvm.baud_rate, idx);
+        let (sender, error_rx, available, claim_stop_tx) = factory(&serial_path, kvm.baud_rate, idx);
         if !available {
             error!(
                 "TargetKvmState: {} — worker unavailable; target degraded to see-only",
@@ -119,6 +246,7 @@ impl TargetKvmState {
             Box::new(Ch9329Sink::new(sender)),
             error_rx,
             available,
+            claim_stop_tx,
         )
     }
 
@@ -129,6 +257,7 @@ impl TargetKvmState {
         sender: Box<dyn InputSink>,
         error_rx: Receiver<WorkerError>,
         enabled: bool,
+        claim_stop_tx: Option<Sender<()>>,
     ) -> Self {
         Self {
             serial_path,
@@ -139,6 +268,7 @@ impl TargetKvmState {
             mouse_buttons: 0,
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
+            claim_stop_tx,
         }
     }
 
@@ -158,6 +288,7 @@ impl TargetKvmState {
             Box::new(Ch9329Sink::new(sender)),
             error_rx,
             false,
+            None,
         )
     }
 
@@ -254,6 +385,59 @@ impl TargetKvmState {
     }
 }
 
+/// A target [`KvmManager::reconcile`] dropped from the list that could send
+/// input. The caller should deliver `release_all` to `sink` (keeping a
+/// `clone_sink` pending if the channel is full) before letting it go.
+pub struct RemovedTarget {
+    /// The name the target was configured under.
+    pub name: String,
+    /// The target's input sink; its worker exits once every handle is dropped.
+    pub sink: Box<dyn InputSink>,
+    /// The toggle state the target was in when it was removed.
+    pub kvm_state: KvmState,
+}
+
+/// What a target connects to; two targets of the same kind can share one
+/// worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetKind {
+    /// No input path (KVM off, no serial port, or the worker failed to start).
+    SeeOnly,
+    /// GameStream network input.
+    GameStream,
+    /// CH9329 over this serial port at this baud rate.
+    Serial { port: String, baud: u32 },
+}
+
+impl TargetKind {
+    /// The kind [`KvmManager::build_target`] produces for `device`.
+    fn of_device(device: &ConfigDevice) -> Self {
+        let kvm = device.kvm.as_ref();
+        if device.gamestream.is_some() {
+            return if kvm.is_some_and(|k| k.enabled) { Self::GameStream } else { Self::SeeOnly };
+        }
+        match kvm {
+            Some(k) if k.enabled => match k.serial_port.as_deref() {
+                Some(port) if !port.is_empty() => Self::Serial { port: port.to_string(), baud: k.baud_rate },
+                _ => Self::SeeOnly,
+            },
+            _ => Self::SeeOnly,
+        }
+    }
+
+    /// The kind an existing target actually is. A serial device whose worker
+    /// failed to start reads as see-only, so a reconcile retries it.
+    fn of_state(target: &TargetKvmState) -> Self {
+        if !target.enabled {
+            Self::SeeOnly
+        } else if target.serial_path.is_empty() {
+            Self::GameStream
+        } else {
+            Self::Serial { port: target.serial_path.clone(), baud: target.baud_rate }
+        }
+    }
+}
+
 /// Manages CH9329 connections for all configured targets.
 ///
 /// On startup, creates a worker thread for each KVM-enabled target.
@@ -287,62 +471,7 @@ impl KvmManager {
         let mut targets = Vec::with_capacity(devices.len());
 
         for (idx, device) in devices.iter().enumerate() {
-            let target = if device.gamestream.is_some() {
-                // Network feeds forward input over GameStream, never CH9329:
-                // `kvm.serial_port` is ignored for them (see sample_config.yaml).
-                if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
-                    warn!(
-                        "Target '{}' is a gamestream feed — ignoring kvm.serial_port",
-                        device.name
-                    );
-                }
-                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
-                    // GameStream input needs no serial worker: the moonlight
-                    // library owns its own network queue, so LiSend* calls are
-                    // process-global and safe from the event-loop thread.
-                    // Until a live session exists every LiSend* returns -2;
-                    // the sink logs at debug level and never panics.
-                    // Resolved (story 3): the session needs no error channel
-                    // here — session lifecycle events flow through the
-                    // capture thread's SessionEvent status channel instead,
-                    // and input is fire-and-forget on a best-effort basis.
-                    let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
-                    info!(
-                        "Target '{}' KVM: GameStream network input (no serial worker)",
-                        device.name
-                    );
-                    TargetKvmState::new(
-                        String::new(),
-                        0,
-                        Box::new(GameStreamSink::new()),
-                        error_rx,
-                        true,
-                    )
-                } else {
-                    TargetKvmState::disabled(&device.name)
-                }
-            } else if let Some(ref kvm) = device.kvm {
-                if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
-                    let target = TargetKvmState::new_from_config_with(device, idx, factory);
-                    info!(
-                        "Target '{}' KVM: {} — baud={}",
-                        device.name,
-                        target.serial_path,
-                        kvm.baud_rate
-                    );
-                    target
-                } else {
-                    info!(
-                        "Target '{}' KVM: enabled={}, serial_port={:?} — see-only mode",
-                        device.name, kvm.enabled, kvm.serial_port
-                    );
-                    TargetKvmState::disabled(&device.name)
-                }
-            } else {
-                // No KVM config at all — treat as see-only
-                TargetKvmState::disabled(&device.name)
-            };
-            targets.push(target);
+            targets.push(Self::build_target(device, idx, factory));
         }
 
         info!(
@@ -355,6 +484,180 @@ impl KvmManager {
             targets,
             active_feed: None,
         }
+    }
+
+    /// Build the target for one device: a serial worker for a KVM-enabled
+    /// capture card, a GameStream sink for a KVM-enabled network feed,
+    /// otherwise a see-only placeholder. Sends nothing to any device.
+    fn build_target(device: &ConfigDevice, idx: usize, factory: WorkerFactory) -> TargetKvmState {
+        if device.gamestream.is_some() {
+            // Network feeds forward input over GameStream, never CH9329:
+            // `kvm.serial_port` is ignored for them (see sample_config.yaml).
+            if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
+                warn!(
+                    "Target '{}' is a gamestream feed — ignoring kvm.serial_port",
+                    device.name
+                );
+            }
+            if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                // GameStream input needs no serial worker: the moonlight
+                // library owns its own network queue, so LiSend* calls are
+                // process-global and safe from the event-loop thread.
+                // Until a live session exists every LiSend* returns -2;
+                // the sink logs at debug level and never panics.
+                // Resolved (story 3): the session needs no error channel
+                // here — session lifecycle events flow through the
+                // capture thread's SessionEvent status channel instead,
+                // and input is fire-and-forget on a best-effort basis.
+                let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                info!(
+                    "Target '{}' KVM: GameStream network input (no serial worker)",
+                    device.name
+                );
+                TargetKvmState::new(
+                    String::new(),
+                    0,
+                    Box::new(GameStreamSink::new()),
+                    error_rx,
+                    true,
+                    // GameStream input has no serial port to claim.
+                    None,
+                )
+            } else {
+                TargetKvmState::disabled(&device.name)
+            }
+        } else if let Some(ref kvm) = device.kvm {
+            if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
+                let target = TargetKvmState::new_from_config_with(device, idx, factory);
+                info!(
+                    "Target '{}' KVM: {} — baud={}",
+                    device.name,
+                    target.serial_path,
+                    kvm.baud_rate
+                );
+                target
+            } else {
+                info!(
+                    "Target '{}' KVM: enabled={}, serial_port={:?} — see-only mode",
+                    device.name, kvm.enabled, kvm.serial_port
+                );
+                TargetKvmState::disabled(&device.name)
+            }
+        } else {
+            // No KVM config at all — treat as see-only
+            TargetKvmState::disabled(&device.name)
+        }
+    }
+
+    /// Rebuild the target list for a new device list without touching
+    /// targets that carry over (stage B1 of live apply; nothing calls this
+    /// outside tests yet).
+    ///
+    /// `old` is the device list this manager was built (or last reconciled)
+    /// with, `new` the list to move to; both are runtime (enabled) lists.
+    /// `active` becomes the active feed index (ignored when out of range).
+    ///
+    /// A target is **reused as is** (its worker, channel and serial port are
+    /// moved, never reopened; mouse tracking is reset) when a new device has
+    /// the same name and the same connection (see-only, GameStream, or the
+    /// same serial port and baud), or, for serial targets, when an unmatched
+    /// new device uses the same `(serial_port, baud_rate)` as a target whose
+    /// old name is gone (a rename). Everything else is built through
+    /// `factory`. Targets nobody claimed are returned so the caller can
+    /// deliver a `release_all` before dropping them; see-only targets never
+    /// sent input and are dropped silently.
+    ///
+    /// This never sends a command of any kind, and in particular never a
+    /// CH9329 configuration command: workers only open their serial port.
+    /// A removed target's worker keeps the port until its sink is dropped, so
+    /// a new target on the same port may need one reconnect interval to open
+    /// it (same-port changes are reused instead, to avoid exactly that).
+    pub fn reconcile(&mut self, old: &[ConfigDevice], new: &[ConfigDevice], active: Option<usize>) -> Vec<RemovedTarget> {
+        self.reconcile_with_factory(old, new, active, &default_worker_factory)
+    }
+
+    /// [`KvmManager::reconcile`] with an injectable worker factory.
+    fn reconcile_with_factory(
+        &mut self,
+        old: &[ConfigDevice],
+        new: &[ConfigDevice],
+        active: Option<usize>,
+        factory: WorkerFactory,
+    ) -> Vec<RemovedTarget> {
+        let targets = std::mem::take(&mut self.targets);
+        if old.len() != targets.len() {
+            warn!(
+                "KVM reconcile: old device list has {} entries but {} targets exist",
+                old.len(),
+                targets.len()
+            );
+        }
+        // Old targets with the name they were built for and what they connect to.
+        let mut pool: Vec<Option<(String, TargetKind, TargetKvmState)>> = targets
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let name = old.get(i).map(|d| d.name.clone()).unwrap_or_default();
+                Some((name, TargetKind::of_state(&t), t))
+            })
+            .collect();
+        let mut chosen: Vec<Option<TargetKvmState>> = new.iter().map(|_| None).collect();
+
+        // Same name, same connection: carry over unchanged.
+        for (slot, device) in chosen.iter_mut().zip(new) {
+            let kind = TargetKind::of_device(device);
+            let found = pool
+                .iter_mut()
+                .find(|e| e.as_ref().is_some_and(|(n, k, _)| *n == device.name && *k == kind));
+            if let Some(entry) = found {
+                *slot = entry.take().map(|(_, _, t)| t);
+            }
+        }
+        // Renamed serial target: same port and baud, old name no longer in the list.
+        for (slot, device) in chosen.iter_mut().zip(new) {
+            if slot.is_some() {
+                continue;
+            }
+            let kind = TargetKind::of_device(device);
+            if !matches!(kind, TargetKind::Serial { .. }) {
+                continue;
+            }
+            let found = pool.iter_mut().find(|e| {
+                e.as_ref()
+                    .is_some_and(|(n, k, _)| *k == kind && !new.iter().any(|d| d.name == *n))
+            });
+            if let Some(entry) = found {
+                *slot = entry.take().map(|(_, _, t)| t);
+            }
+        }
+        // Everything else is new.
+        let mut targets = Vec::with_capacity(new.len());
+        for (idx, (slot, device)) in chosen.into_iter().zip(new).enumerate() {
+            match slot {
+                Some(mut kept) => {
+                    kept.last_mouse_pos = None;
+                    kept.mouse_buttons = 0;
+                    targets.push(kept);
+                }
+                None => targets.push(Self::build_target(device, idx, factory)),
+            }
+        }
+        let removed: Vec<RemovedTarget> = pool
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, t)| t.enabled)
+            .map(|(name, _, t)| RemovedTarget { name, sink: t.sender, kvm_state: t.kvm_state })
+            .collect();
+
+        info!(
+            "KvmManager reconciled: {} targets ({} with active connections), {} removed with input access",
+            targets.len(),
+            targets.iter().filter(|t| t.enabled).count(),
+            removed.len()
+        );
+        self.active_feed = active.filter(|i| *i < targets.len());
+        self.targets = targets;
+        removed
     }
 
     /// Get the number of configured targets.
@@ -462,13 +765,23 @@ impl KvmManager {
             .enumerate()
             .map(|(idx, sink)| {
                 let (_error_tx, error_rx) = crossbeam::channel::unbounded();
-                TargetKvmState::new(format!("test-sink-{}", idx), 9_600, sink, error_rx, true)
+                TargetKvmState::new(format!("test-sink-{}", idx), 9_600, sink, error_rx, true, None)
             })
             .collect();
         Self {
             targets,
             active_feed: Some(0),
         }
+    }
+
+    /// Drop every target (and with it each worker's command sender), then wait
+    /// up to `timeout` for the worker threads to exit and close their ports.
+    /// The worker protocol is unchanged: workers already stop when their
+    /// channel disconnects. Returns `true` if all workers finished in time.
+    pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
+        self.targets.clear();
+        self.active_feed = None;
+        join_workers(timeout)
     }
 
     /// Get the KVM state of the currently active target.
@@ -617,6 +930,7 @@ mod tests {
     fn make_test_device(name: &str, kvm_enabled: bool) -> ConfigDevice {
         let mut device = ConfigDevice {
             name: name.to_string(),
+            enabled: true,
             by_id: format!("/dev/v4l/by-id/usb-Test_{}_video-if00", name),
             video_node: None,
             yuv_color_range: project_x_config::YuvColorRange::Full,
@@ -643,6 +957,18 @@ mod tests {
             });
         }
         device
+    }
+
+    #[test]
+    fn test_join_workers_waits_for_registered_threads() {
+        let (tx, rx) = crossbeam::channel::bounded::<()>(1);
+        register_worker(std::thread::spawn(move || {
+            let _ = rx.recv();
+        }));
+        // Still running: the bounded wait gives up.
+        assert!(!join_workers(std::time::Duration::from_millis(30)));
+        drop(tx);
+        assert!(join_workers(std::time::Duration::from_secs(2)));
     }
 
     #[test]
@@ -681,7 +1007,7 @@ mod tests {
             observed_rxs.lock().unwrap().push(rx);
             observed_bauds.lock().unwrap().push(baud_rate);
             let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
-            (tx, err_rx, true)
+            (tx, err_rx, true, None)
         };
 
         let mut device = make_test_device("kvm-target", true);
@@ -723,7 +1049,7 @@ mod tests {
             spawned.fetch_add(1, Ordering::SeqCst);
             let (tx, _rx) = crossbeam::channel::bounded::<CH9329Message>(32);
             let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
-            (tx, err_rx, true)
+            (tx, err_rx, true, None)
         };
 
         let mut device = make_test_device("office-pc", true);
@@ -739,6 +1065,30 @@ mod tests {
 
         assert_eq!(manager.target_count(), 1);
         assert_eq!(spawned.load(Ordering::SeqCst), 0);
+    }
+
+    // Ticket 10: a free path is claimed at once; a held path makes the wait
+    // responsive — dropping the stop sender ends it within ~100 ms instead
+    // of hanging the worker thread (join_workers must never block on it).
+    #[test]
+    fn wait_for_claim_takes_free_path_and_stops_promptly_when_held() {
+        let free = format!("/dev/v4l/by-id/kvm-claim-free-{}", std::process::id());
+        let (_stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+        match wait_for_claim(&free, &stop_rx) {
+            ClaimWait::Claimed(claim) => assert_eq!(claim.path(), std::path::Path::new(&free)),
+            other => panic!("expected Claimed on a free path, got {:?}", other),
+        }
+
+        let held_path = format!("/dev/v4l/by-id/kvm-claim-held-{}", std::process::id());
+        let held = device_manager::claims::try_claim(&held_path).expect("hold the path");
+        let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+        let handle = std::thread::spawn(move || wait_for_claim(&held_path, &stop_rx));
+        // Give the worker time to hit Busy and enter its wait, then end it.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(stop_tx);
+        let outcome = handle.join().expect("worker thread must not panic");
+        assert!(matches!(outcome, ClaimWait::Stopped), "expected Stopped, got {:?}", outcome);
+        drop(held);
     }
 
     use crate::input_sink::fake::{Call, RecordingSink};
@@ -804,5 +1154,267 @@ mod tests {
         assert!(manager.active_sender().unwrap().same_channel(&second));
         manager.targets[1].enabled = false;
         assert!(manager.active_sender_mut().is_none());
+    }
+
+    // ---- reconcile (live apply, stage B1) ----
+
+    fn serial_dev(name: &str, port: &str, baud: u32) -> ConfigDevice {
+        let mut d = make_test_device(name, false);
+        d.kvm = Some(KvmConfig {
+            enabled: true,
+            serial_port: Some(port.to_string()),
+            baud_rate: baud,
+            ..KvmConfig::default()
+        });
+        d
+    }
+
+    /// Factory that records every worker it is asked for and keeps the
+    /// command receivers, so a test can see what (if anything) was sent.
+    struct Recorder {
+        calls: std::cell::RefCell<Vec<(String, u32)>>,
+        rxs: std::cell::RefCell<Vec<Receiver<CH9329Message>>>,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            Self { calls: Default::default(), rxs: Default::default() }
+        }
+        fn factory(
+            &self,
+        ) -> impl Fn(&str, u32, usize) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool, Option<Sender<()>>) + '_ {
+            move |path: &str, baud: u32, _idx: usize| {
+                let (tx, rx) = crossbeam::channel::bounded::<CH9329Message>(32);
+                self.calls.borrow_mut().push((path.to_string(), baud));
+                self.rxs.borrow_mut().push(rx);
+                let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                (tx, err_rx, true, None)
+            }
+        }
+        fn call_count(&self) -> usize {
+            self.calls.borrow().len()
+        }
+        fn nothing_sent(&self) -> bool {
+            self.rxs.borrow().iter().all(|rx| rx.try_recv().is_err())
+        }
+    }
+
+    fn sink_of(m: &KvmManager, i: usize) -> Box<dyn InputSink> {
+        m.targets[i].sender.clone_sink()
+    }
+
+    #[test]
+    fn reconcile_reorder_keeps_every_channel_and_builds_nothing() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let (a, b) = (serial_dev("A", "/dev/ttyA", 9_600), serial_dev("B", "/dev/ttyB", 115_200));
+        let mut m = KvmManager::new_with_factory(&[a.clone(), b.clone()], &factory);
+        assert_eq!(rec.call_count(), 2);
+        let (sink_a, sink_b) = (sink_of(&m, 0), sink_of(&m, 1));
+
+        let removed = m.reconcile_with_factory(&[a.clone(), b.clone()], &[b, a], Some(0), &factory);
+
+        assert!(removed.is_empty());
+        assert_eq!(rec.call_count(), 2, "no worker started for kept targets");
+        assert!(m.targets[0].sender.same_channel(sink_b.as_ref()));
+        assert!(m.targets[1].sender.same_channel(sink_a.as_ref()));
+        assert_eq!(m.active_feed(), Some(0));
+        assert!(rec.nothing_sent());
+    }
+
+    #[test]
+    fn reconcile_adds_one_serial_target_through_the_factory_only() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let a = serial_dev("A", "/dev/ttyA", 9_600);
+        let c = serial_dev("C", "/dev/ttyC", 9_600);
+        let see_only = make_test_device("S", false);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let sink_a = sink_of(&m, 0);
+
+        let removed = m.reconcile_with_factory(&[a.clone()], &[a, see_only, c], Some(0), &factory);
+
+        assert!(removed.is_empty());
+        assert_eq!(m.target_count(), 3);
+        assert_eq!(rec.call_count(), 2, "A at startup, C now");
+        assert_eq!(rec.calls.borrow()[1].0, "/dev/ttyC");
+        assert!(m.targets[0].sender.same_channel(sink_a.as_ref()));
+        assert!(!m.targets[1].enabled, "see-only source stays see-only");
+        assert!(m.targets[2].enabled);
+        assert!(rec.nothing_sent());
+    }
+
+    #[test]
+    fn reconcile_returns_a_removed_serial_target_with_its_sink_and_state() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let (a, b) = (serial_dev("A", "/dev/ttyA", 9_600), serial_dev("B", "/dev/ttyB", 9_600));
+        let mut m = KvmManager::new_with_factory(&[a.clone(), b.clone()], &factory);
+        m.targets[1].kvm_state = KvmState::Active;
+        let sink_b = sink_of(&m, 1);
+
+        let mut removed = m.reconcile_with_factory(&[a.clone(), b], &[a], Some(0), &factory);
+
+        assert_eq!(m.target_count(), 1);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "B");
+        assert_eq!(removed[0].kvm_state, KvmState::Active);
+        assert!(removed[0].sink.same_channel(sink_b.as_ref()));
+        // The caller owns the release: it reaches B's worker channel, and the
+        // manager itself sent nothing.
+        assert!(rec.nothing_sent());
+        let _ = removed[0].sink.release_all();
+        assert!(rec.rxs.borrow()[1].try_recv().is_ok());
+    }
+
+    #[test]
+    fn reconcile_drops_see_only_targets_silently() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let (a, s) = (serial_dev("A", "/dev/ttyA", 9_600), make_test_device("S", false));
+        let mut m = KvmManager::new_with_factory(&[a.clone(), s.clone()], &factory);
+        let removed = m.reconcile_with_factory(&[a.clone(), s], &[a], None, &factory);
+        assert!(removed.is_empty());
+        assert_eq!(m.target_count(), 1);
+        assert_eq!(m.active_feed(), None);
+    }
+
+    #[test]
+    fn reconcile_rename_reuses_the_worker_by_port_and_baud() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let a = serial_dev("A", "/dev/ttyA", 9_600);
+        let mut renamed = a.clone();
+        renamed.name = "A2".into();
+        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let sink_a = sink_of(&m, 0);
+
+        let removed = m.reconcile_with_factory(&[a], &[renamed], Some(0), &factory);
+
+        assert!(removed.is_empty(), "a rename is not a removal");
+        assert_eq!(rec.call_count(), 1);
+        assert!(m.targets[0].sender.same_channel(sink_a.as_ref()));
+    }
+
+    #[test]
+    fn reconcile_rename_never_steals_a_target_whose_name_is_still_listed() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let a = serial_dev("A", "/dev/ttyShared", 9_600);
+        let mut b = a.clone();
+        b.name = "B".into();
+        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let sink_a = sink_of(&m, 0);
+        // B appears on the same port while A stays: A keeps its channel, B gets its own.
+        let removed = m.reconcile_with_factory(&[a.clone()], &[b, a], Some(1), &factory);
+        assert!(removed.is_empty());
+        assert!(m.targets[1].sender.same_channel(sink_a.as_ref()));
+        assert!(!m.targets[0].sender.same_channel(sink_a.as_ref()));
+        assert_eq!(rec.call_count(), 2);
+    }
+
+    #[test]
+    fn reconcile_changed_port_or_baud_replaces_the_target() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let a = serial_dev("A", "/dev/ttyA", 9_600);
+        let mut moved = a.clone();
+        moved.kvm.as_mut().unwrap().serial_port = Some("/dev/ttyNew".into());
+        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let sink_a = sink_of(&m, 0);
+
+        let removed = m.reconcile_with_factory(&[a.clone()], &[moved.clone()], Some(0), &factory);
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].sink.same_channel(sink_a.as_ref()));
+        assert_eq!(rec.calls.borrow().last().map(|c| c.0.clone()), Some("/dev/ttyNew".to_string()));
+        assert!(!m.targets[0].sender.same_channel(sink_a.as_ref()));
+
+        let mut rebauded = moved.clone();
+        rebauded.kvm.as_mut().unwrap().baud_rate = 115_200;
+        let removed = m.reconcile_with_factory(&[moved], &[rebauded], Some(0), &factory);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(rec.rxs.borrow().len(), 3);
+    }
+
+    #[test]
+    fn reconcile_resets_mouse_tracking_on_kept_targets_only() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let a = serial_dev("A", "/dev/ttyA", 9_600);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        m.targets[0].mouse_buttons = 0x03;
+        m.targets[0].last_mouse_pos = Some((4, 5));
+        m.targets[0].kvm_state = KvmState::Active;
+        m.reconcile_with_factory(&[a.clone()], &[a], Some(0), &factory);
+        assert_eq!(m.targets[0].mouse_buttons, 0);
+        assert_eq!(m.targets[0].last_mouse_pos, None);
+        assert_eq!(m.targets[0].kvm_state, KvmState::Active, "toggle state is the window's to change");
+    }
+
+    #[test]
+    fn reconcile_sanitises_the_active_index() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let a = serial_dev("A", "/dev/ttyA", 9_600);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        m.reconcile_with_factory(&[a.clone()], &[a.clone()], Some(7), &factory);
+        assert_eq!(m.active_feed(), None);
+        m.reconcile_with_factory(&[a.clone()], &[], Some(0), &factory);
+        assert_eq!(m.target_count(), 0);
+        assert_eq!(m.active_feed(), None);
+    }
+
+    #[test]
+    fn reconcile_keeps_a_gamestream_target_and_never_builds_a_worker_for_it() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let mut g = make_test_device("G", false);
+        g.by_id.clear();
+        g.gamestream = Some(project_x_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+        g.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
+        let mut m = KvmManager::new_with_factory(&[g.clone()], &factory);
+        let sink = sink_of(&m, 0);
+        let removed = m.reconcile_with_factory(&[g.clone()], &[make_test_device("X", false), g], Some(1), &factory);
+        assert!(removed.is_empty());
+        assert_eq!(rec.call_count(), 0);
+        assert!(m.targets[1].sender.same_channel(sink.as_ref()));
+    }
+
+    #[test]
+    fn reconcile_with_a_stale_old_list_still_returns_orphaned_targets() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let (a, b) = (serial_dev("A", "/dev/ttyA", 9_600), serial_dev("B", "/dev/ttyB", 9_600));
+        let mut m = KvmManager::new_with_factory(&[a.clone(), b], &factory);
+        // The caller's `old` lost an entry: the unnamed orphan is returned, not leaked.
+        let removed = m.reconcile_with_factory(&[a.clone()], &[a], Some(0), &factory);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "");
+    }
+
+    #[test]
+    fn target_kind_matches_what_build_target_creates() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let mut disabled_kvm = serial_dev("D", "/dev/ttyD", 9_600);
+        disabled_kvm.kvm.as_mut().unwrap().enabled = false;
+        let mut empty_port = serial_dev("E", "", 9_600);
+        empty_port.kvm.as_mut().unwrap().serial_port = Some(String::new());
+        let mut gs = make_test_device("G", false);
+        gs.gamestream = Some(Default::default());
+        gs.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
+        for (idx, d) in [
+            serial_dev("S", "/dev/ttyS", 19_200),
+            disabled_kvm,
+            empty_port,
+            make_test_device("N", false),
+            gs,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let target = KvmManager::build_target(d, idx, &factory);
+            assert_eq!(TargetKind::of_device(d), TargetKind::of_state(&target), "{}", d.name);
+        }
     }
 }

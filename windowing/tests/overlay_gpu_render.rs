@@ -37,6 +37,20 @@ fn render_scene(
     w: u32,
     h: u32,
 ) -> Vec<u8> {
+    render_scene_with(device, queue, overlay, list, w, h, &mut |_| {})
+}
+
+/// Like [`render_scene`], with `extra` run inside every egui pass (for the
+/// settings panel). An `extra` that draws Areas gets three passes.
+fn render_scene_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    overlay: &Overlay,
+    list: Option<(ListKind, &[ListSection])>,
+    w: u32,
+    h: u32,
+    extra: &mut dyn FnMut(&egui::Context),
+) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overlay-test-target"),
@@ -59,7 +73,7 @@ fn render_scene(
     let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
     // An egui Area spends its first frame measuring itself, so a list needs
     // more than one pass; texture uploads from every pass must be applied.
-    let passes = if list.is_some() { 3 } else { 1 };
+    let passes = 3;
     let mut last = None;
     for pass in 0..passes {
         let mut raw = egui::RawInput {
@@ -74,6 +88,7 @@ fn render_scene(
             if let Some((_, sections)) = list {
                 menu.render(ui.ctx(), sections);
             }
+            extra(ui.ctx());
         });
         for (id, delta) in &out.textures_delta.set {
             renderer.update_texture(device, queue, *id, delta);
@@ -267,7 +282,10 @@ fn top_bar_and_lists_reach_pixels() {
         Availability::Down,
         Availability::Unknown,
     ];
-    let feed_rows = feed_menu::feed_sections(&feeds, &status, 4, Some(Availability::Up));
+    // Ticket 10: "Spare card" is held by another Project X copy — the row
+    // shows the grey dot and the "in another window" suffix.
+    let claimed = [false, false, false, true, false];
+    let feed_rows = feed_menu::feed_sections(&feeds, &status, &claimed, 4, Some(Availability::Up));
 
     let mut apps = AppMenuState::default();
     let items = ["Desktop", "Steam Big Picture", "Heroic Games Launcher", "RetroArch"]
@@ -307,6 +325,20 @@ fn top_bar_and_lists_reach_pixels() {
     assert_eq!(bright(&bar, 0, 80, W2, 500), 0, "nothing is drawn under the bar with no list open");
     assert!(bright(&feeds_open, 0, 80, 580, 500) > 200, "feeds list is not drawn under the left end");
     assert_eq!(bright(&feeds_open, 700, 80, W2, 500), 0, "feeds list must stay at the left end");
+    // Ticket 11: the "open in new window" button is drawn at the right edge
+    // of eligible source rows. Row 0 (Proxmox, not active, not claimed) has
+    // one at x 518..554; the active row (my-server, row 4) must not.
+    assert!(
+        bright(&feeds_open, 518, 118, 554, 166) > 10,
+        "new-window button is not drawn on the first feed row"
+    );
+    // Row 4 (active my-server, under the Network header) spans y 358..406:
+    // its button zone stays empty.
+    assert_eq!(
+        bright(&feeds_open, 518, 358, 554, 406),
+        0,
+        "the active feed row must not offer a new window"
+    );
     assert!(bright(&apps_open, W2 - 500, 80, W2, 400) > 200, "apps list is not drawn under the right end");
     assert_eq!(bright(&apps_open, 0, 80, 1300, 400), 0, "apps list must stay at the right end");
 }
@@ -352,4 +384,590 @@ fn not_live_network_feed_dims_the_picture() {
         dim_px.iter().zip(live_px.iter()).all(|(d, l)| d < l),
         "Connecting must dim the picture: live {live_px:?}, not live {dim_px:?}"
     );
+}
+
+/// Epic 8, story 1: the open settings panel (Display section, with a text
+/// field and a checkbox) is drawn centered over the video, and the video
+/// stays visible around it. Writes `settings-panel.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_panel_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping settings panel GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    config.window.screenshot_directory = Some("/home/user/shots".to_string());
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Display);
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-panel.png"), &data, W2, H2);
+    }
+
+    let px = |x: u32, y: u32| {
+        let i = ((y * W2 + x) * 4) as usize;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+    // Panel centre: near-black (video 40,60,90 under ~92% black, then dimmed).
+    let centre = px(W2 / 2 + 300, H2 / 2 + 150);
+    assert!(centre.iter().all(|&c| c < 25), "panel body should be near black: {centre:?}");
+    // Far corner (below the bar): only the dimmed video background.
+    let corner = px(20, H2 - 20);
+    assert!(corner[2] > 40, "video must stay visible around the panel: {corner:?}");
+    // The panel's text and the cyan selection are drawn.
+    let mut bright = 0;
+    let mut cyan = 0;
+    for y in 200..880 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+            if data[i] < 40 && data[i + 1] > 150 && data[i + 2] > 160 {
+                cyan += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "panel text is not drawn ({bright})");
+    assert!(cyan > 100, "cyan selection outline is not drawn ({cyan})");
+}
+
+/// Live apply (ticket 8): the settings panel footer after a save that applied
+/// everything ("Applied", no Restart button) and after one that left a
+/// restart pending ("Saved · Restart needed for: ..." plus the Restart now
+/// button). Writes `settings-footer-applied.png` and
+/// `settings-footer-restart.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_footer_states_reach_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping settings footer GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let render = |report: windowing::live_apply::ApplyReport| {
+        let mut config = project_x_config::AppConfig::default();
+        config.devices = vec![project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a")];
+        let mut panel = windowing::settings_panel::SettingsPanel::default();
+        panel.open(&config, windowing::settings_panel::Section::Display);
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_result(Ok(()), report);
+        render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+            let _ = panel.render(ctx);
+        })
+    };
+    let applied = render(windowing::live_apply::ApplyReport {
+        applied: vec!["cursor dot".to_string()],
+        restart: Vec::new(),
+    });
+    let restart = render(windowing::live_apply::ApplyReport {
+        applied: vec!["hotkeys".to_string()],
+        restart: ["window settings", "sources changed", "KVM port of \"Console\"", "pipeline", "audio"]
+            .map(String::from)
+            .to_vec(),
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-footer-applied.png"), &applied, W2, H2);
+        write_png(&dir.join("settings-footer-restart.png"), &restart, W2, H2);
+    }
+
+    // The filled accent "Restart now" button only exists in the second render.
+    let accent = |data: &[u8]| {
+        let mut n = 0;
+        for y in 200..900u32 {
+            for x in 400..1520u32 {
+                let i = ((y * W2 + x) * 4) as usize;
+                if data[i] < 40 && data[i + 1] > 150 && data[i + 2] > 160 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert!(
+        accent(&restart) > accent(&applied) + 1500,
+        "Restart now button missing: applied={} restart={}",
+        accent(&applied),
+        accent(&restart)
+    );
+}
+
+/// The settings panel on the Sources section: a few sources, one disabled,
+/// one remote, one present, one with a validation problem. Writes
+/// `settings-sources.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_sources_section_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping settings sources GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Console", Some("HEVC"));
+    overlay.update_osd_info("Console", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    let mut console = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    console.enabled = true;
+    let mut pc = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    pc.gamestream = Some(project_x_config::GameStreamConfig::default());
+    let mut old = project_x_config::ConfigDevice::with_defaults("Old capture card", "/dev/v4l/by-id/usb-cam-b");
+    old.enabled = false;
+    let laptop = project_x_config::ConfigDevice::with_defaults("Laptop HDMI input with a very long name", "/dev/v4l/by-id/usb-cam-c");
+    config.devices = vec![console, pc, old, laptop];
+
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Sources);
+    panel.set_presence(vec![
+        ("Console".to_string(), true),
+        ("Gaming PC (Sunshine)".to_string(), false),
+        ("Laptop HDMI input with a very long name".to_string(), true),
+    ]);
+    panel.select_source(1);
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+
+    let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+    write_png(&dir.join("settings-sources.png"), &data, W2, H2);
+
+    // The green presence dots and the cyan selection outline are drawn.
+    let mut green = 0;
+    let mut cyan = 0;
+    for y in 200..880 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            let (r, g, b) = (data[i] as i32, data[i + 1] as i32, data[i + 2] as i32);
+            if g > 150 && r < 110 && b < 150 && g - r > 70 {
+                green += 1;
+            }
+            if r < 40 && g > 150 && b > 160 {
+                cyan += 1;
+            }
+        }
+    }
+    assert!(green > 40, "presence dots are not drawn ({green})");
+    assert!(cyan > 100, "selection outline is not drawn ({cyan})");
+}
+
+/// The card editor of a capture source with KVM on: the detail pane must
+/// reach pixels, and the KVM section's read-only overview must render.
+/// Writes `settings-card-editor.png` and `settings-kvm.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set (default `/tmp/claude-1000/png`).
+#[test]
+fn settings_card_editor_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping card editor GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Console", Some("HEVC"));
+    overlay.update_osd_info("Console", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    let mut capture = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    capture.kvm = Some(project_x_config::KvmConfig {
+        enabled: true,
+        serial_port: Some("/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0".into()),
+        ..Default::default()
+    });
+    let mut remote = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    remote.gamestream = Some(project_x_config::GameStreamConfig {
+        host: "living-room".to_string(),
+        ..Default::default()
+    });
+    config.devices = vec![capture, remote];
+
+    let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+
+    // The selected capture source shows its card editor + KVM block.
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Sources);
+    panel.select_source(0);
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-card-editor.png"), &data, W2, H2);
+
+    // Bright text pixels in the detail area: the card editor's labels, field
+    // values and KVM block (the region right of the source list).
+    let mut bright = 0;
+    for y in 200..950 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "card editor text is not drawn ({bright})");
+
+    // The KVM section: the read-only overview table.
+    let mut kvm_panel = windowing::settings_panel::SettingsPanel::default();
+    kvm_panel.open(&config, windowing::settings_panel::Section::Kvm);
+    let kvm_data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = kvm_panel.render(ctx);
+    });
+    write_png(&dir.join("settings-kvm.png"), &kvm_data, W2, H2);
+
+    let mut bright = 0;
+    for y in 200..880 {
+        for x in 700..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if kvm_data[i] > 180 && kvm_data[i + 1] > 180 && kvm_data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "KVM overview text is not drawn ({bright})");
+}
+
+/// A scriptable GameStream backend for the Remote PC editor snapshots: no
+/// network, `pair` blocks until the test drops `hold`.
+#[derive(Debug)]
+struct SnapshotBackend {
+    probe: gamestream_client::HostProbe,
+    hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl windowing::remote_editor::RemoteBackend for SnapshotBackend {
+    fn probe(&self, _host: &str, _port: u16) -> gamestream_client::HostProbe {
+        self.probe.clone()
+    }
+    fn generate_pin(&self) -> Result<String, String> {
+        Ok("4821".to_string())
+    }
+    fn already_paired(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
+    fn pair(
+        &self,
+        _host: &str,
+        _port: u16,
+        _pin: &str,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<gamestream_client::PairOutcome, String> {
+        progress("Waiting for the PIN to be entered on the host");
+        let hold = self.hold.lock().ok().and_then(|mut h| h.take());
+        if let Some(rx) = hold {
+            let _ = rx.recv();
+        }
+        Err("pairing was abandoned".to_string())
+    }
+    fn unpair(&self, _host: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+/// Count pixels in the detail area that are bright (text) and cyan (accent).
+fn detail_pixels(data: &[u8], w: u32) -> (usize, usize) {
+    let (mut bright, mut cyan) = (0, 0);
+    for y in 200..950 {
+        for x in 400..1520 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (data[i], data[i + 1], data[i + 2]);
+            if r > 180 && g > 180 && b > 180 {
+                bright += 1;
+            }
+            if r < 60 && g > 150 && b > 160 {
+                cyan += 1;
+            }
+        }
+    }
+    (bright, cyan)
+}
+
+/// The Remote PC editor of a GameStream source: paired with the host's app
+/// list (dropdown + F3 checklist), the PIN screen while pairing, and the
+/// offline free-text fallback. Writes `settings-remote-paired.png`,
+/// `settings-remote-pin.png` and `settings-remote-offline.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set (default `/tmp/claude-1000/png`).
+#[test]
+fn settings_remote_editor_reaches_pixels() {
+    use windowing::remote_editor::{PairState, StatusPill};
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping remote editor GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Gaming PC", Some("HEVC"));
+    overlay.update_osd_info("Gaming PC", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    let capture = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    let mut remote = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    remote.gamestream = Some(project_x_config::GameStreamConfig {
+        host: "living-room".to_string(),
+        app: "Steam Big Picture".to_string(),
+        apps: vec!["Steam Big Picture".to_string(), "Desktop".to_string()],
+        ..Default::default()
+    });
+    remote.kvm = Some(project_x_config::KvmConfig { enabled: true, ..Default::default() });
+    config.devices = vec![capture, remote];
+
+    let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+
+    let panel_for = |probe: gamestream_client::HostProbe| {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let mut panel = windowing::settings_panel::SettingsPanel::default();
+        panel.set_remote_backend(std::sync::Arc::new(SnapshotBackend {
+            probe,
+            hold: std::sync::Mutex::new(Some(hold)),
+        }));
+        panel.open(&config, windowing::settings_panel::Section::Sources);
+        panel.select_source(1);
+        // The first frame binds the editor to the source and starts the check.
+        let _ = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+            let _ = panel.render(ctx);
+        });
+        (panel, release)
+    };
+    let settle = |panel: &mut windowing::settings_panel::SettingsPanel, done: &dyn Fn(&windowing::remote_editor::RemoteEditor) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            panel.remote_mut().poll();
+            if done(panel.remote_mut()) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker did not report in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Paired, with the host's app list.
+    let apps = ["Desktop", "Steam Big Picture", "Playnite", "RetroArch"];
+    let (mut panel, _release) = panel_for(gamestream_client::HostProbe {
+        status: gamestream_client::HostStatus::Paired,
+        apps: apps.iter().map(|a| a.to_string()).collect(),
+    });
+    settle(&mut panel, &|e| *e.status() == StatusPill::Paired);
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-remote-paired.png"), &data, W2, H2);
+    let (bright, _) = detail_pixels(&data, W2);
+    assert!(bright > 300, "remote editor text is not drawn ({bright})");
+
+    // The PIN screen while pairing is in flight.
+    let (mut panel, release) = panel_for(gamestream_client::HostProbe {
+        status: gamestream_client::HostStatus::NotPaired,
+        apps: Vec::new(),
+    });
+    settle(&mut panel, &|e| *e.status() == StatusPill::NotPaired);
+    panel.remote_mut().start_pair("living-room", 47989);
+    settle(&mut panel, &|e| {
+        matches!(e.pair_state(), PairState::AwaitingPin { progress: Some(_), .. })
+    });
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-remote-pin.png"), &data, W2, H2);
+    let (bright, cyan) = detail_pixels(&data, W2);
+    assert!(bright > 300, "pairing text is not drawn ({bright})");
+    assert!(cyan > 500, "the large PIN is not drawn ({cyan})");
+    drop(release);
+
+    // Offline: free-text fallback.
+    let (mut panel, _release) = panel_for(gamestream_client::HostProbe {
+        status: gamestream_client::HostStatus::Unreachable("connection refused (os error 111)".to_string()),
+        apps: Vec::new(),
+    });
+    settle(&mut panel, &|e| matches!(e.status(), StatusPill::Unreachable(_)));
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-remote-offline.png"), &data, W2, H2);
+    let (bright, _) = detail_pixels(&data, W2);
+    assert!(bright > 300, "offline remote editor text is not drawn ({bright})");
+}
+
+/// Render the settings panel on `section` and return the pixels; writes
+/// `<name>.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+fn settings_section_snapshot(
+    config: &project_x_config::AppConfig,
+    section: windowing::settings_panel::Section,
+    arm: Option<windowing::settings_sections::Binding>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let (device, queue) = gpu()?;
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(config, section);
+    if let Some(binding) = arm {
+        panel.arm_capture(binding);
+    }
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join(name), &data, W2, H2);
+    }
+    // Panel text must be drawn on a near-black body (content column).
+    let mut bright = 0;
+    for y in 160..880 {
+        for x in 550..1640 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "{name}: section text is not drawn ({bright})");
+    // An empty spot inside the panel, right of the footer buttons.
+    let i = (((H2 / 2 + 370) * W2 + W2 / 2 + 600) * 4) as usize;
+    assert!(data[i] < 40 && data[i + 1] < 40, "{name}: panel body should be dark");
+    Some(data)
+}
+
+/// Input & hotkeys with one capture field waiting. Writes `settings-input.png`.
+#[test]
+fn settings_input_section_reaches_pixels() {
+    let mut config = project_x_config::AppConfig::default();
+    config.input.settings_key = "F2".to_string(); // shows the conflict error
+    let Some(data) = settings_section_snapshot(
+        &config,
+        windowing::settings_panel::Section::InputHotkeys,
+        Some(windowing::settings_sections::Binding::AppMenu),
+        "settings-input.png",
+    ) else {
+        eprintln!("no wgpu adapter — skipping settings input GPU render test");
+        return;
+    };
+    // The waiting field has a cyan outline and the conflict is red.
+    let (mut cyan, mut red) = (0, 0);
+    for y in 200..880 {
+        for x in 700..1520 {
+            let i = ((y * 1920 + x) * 4) as usize;
+            if data[i] < 40 && data[i + 1] > 150 && data[i + 2] > 160 {
+                cyan += 1;
+            }
+            if data[i] > 200 && data[i + 1] < 120 && data[i + 2] < 120 {
+                red += 1;
+            }
+        }
+    }
+    assert!(cyan > 50, "capture field outline missing ({cyan})");
+    assert!(red > 20, "conflict error missing ({red})");
+}
+
+/// Advanced section. Writes `settings-advanced.png`.
+#[test]
+fn settings_advanced_section_reaches_pixels() {
+    let config = project_x_config::AppConfig::default();
+    if settings_section_snapshot(
+        &config,
+        windowing::settings_panel::Section::Advanced,
+        None,
+        "settings-advanced.png",
+    )
+    .is_none()
+    {
+        eprintln!("no wgpu adapter — skipping settings advanced GPU render test");
+    }
+
+}
+
+/// First-run welcome screen with two detected cards (one unplugged) and one
+/// remote PC. Writes `welcome.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn welcome_screen_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping welcome screen GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let overlay = Overlay::default();
+    let mut welcome = windowing::welcome::WelcomeScreen::default();
+    welcome.open();
+    welcome.rows = vec![
+        windowing::welcome::WelcomeRow {
+            by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3.0_Video-video-index0".to_string(),
+            display_name: "MACROSILICON USB3.0 Video".to_string(),
+            connected: true,
+            ticked: true,
+            name: "MACROSILICON USB3.0 Video".to_string(),
+        },
+        windowing::welcome::WelcomeRow {
+            by_id: "/dev/v4l/by-id/usb-Elgato_Cam_Link_4K-video-index0".to_string(),
+            display_name: "Elgato Cam Link 4K".to_string(),
+            connected: false,
+            ticked: false,
+            name: "Elgato Cam Link 4K".to_string(),
+        },
+    ];
+    welcome.remotes = vec![windowing::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 }];
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = welcome.render(ctx);
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("welcome.png"), &data, W2, H2);
+    }
+
+    let mut bright = 0;
+    for y in 240..840 {
+        for x in 520..1400 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "welcome text is not drawn ({bright})");
 }

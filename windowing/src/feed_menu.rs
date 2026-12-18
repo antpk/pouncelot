@@ -52,8 +52,15 @@ pub struct FeedInfo {
 pub enum FeedStatusEvent {
     /// The device monitor saw capture device `name` present or absent.
     Presence { name: String, present: bool },
-    /// A probe of the network feed at config index `feed` finished.
-    Reachability { feed: usize, reachable: bool },
+    /// A probe of the network feed called `name` at `host:port` finished.
+    /// Keyed by name and target, not position, so a result that arrives
+    /// after the feed list changed (or the feed's host was edited) can never
+    /// land on a different feed or target.
+    Reachability { name: String, host: String, port: u16, reachable: bool },
+    /// Whether a capture feed's device is claimed by another Project X copy
+    /// (ticket 10). Sent by the claims worker while the feeds list is open;
+    /// this copy's active feed is never reported claimed.
+    Claim { name: String, claimed: bool },
 }
 
 /// Last known availability of a feed.
@@ -84,9 +91,15 @@ impl Availability {
 pub struct FeedTable {
     feeds: Vec<FeedInfo>,
     status: Vec<Availability>,
+    /// Per-feed "claimed by another Project X copy" flag, in feed order
+    /// (ticket 10). Only capture feeds are ever marked.
+    claimed: Vec<bool>,
     status_rx: Option<Receiver<FeedStatusEvent>>,
     /// One sender per network feed; dropping them ends the workers.
     probes: Vec<Sender<()>>,
+    /// Where probe workers report; kept so [`FeedTable::reconfigure`] can
+    /// start new ones. `None` for a table that was never built with `new`.
+    status_tx: Option<Sender<FeedStatusEvent>>,
 }
 
 impl FeedTable {
@@ -101,17 +114,65 @@ impl FeedTable {
         let mut probes = Vec::new();
         for (index, feed) in feeds.iter().enumerate() {
             if let FeedKind::Network { host, port, .. } = &feed.kind {
-                if let Some(tx) = spawn_probe_worker(index, host.clone(), *port, status_tx.clone()) {
+                if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
                     probes.push(tx);
                 }
             }
         }
         Self {
             status: vec![Availability::Unknown; feeds.len()],
+            claimed: vec![false; feeds.len()],
             feeds,
             status_rx: Some(status_rx),
             probes,
+            status_tx: Some(status_tx),
         }
+    }
+
+    /// Replace the feed list (live source changes; not wired yet).
+    ///
+    /// A feed keeps its last known availability when the new list has a feed
+    /// with the same name and the same target (capture card, or network host
+    /// and port); anything else starts as `Unknown`. The old probe workers
+    /// are stopped (their senders drop) and one new worker is started per
+    /// network feed, so a probe result from an old worker is keyed by name and
+    /// only ever reaches a network feed of that name. Never blocks.
+    pub fn reconfigure(&mut self, feeds: Vec<FeedInfo>) {
+        let mut status: Vec<Availability> = Vec::with_capacity(feeds.len());
+        let mut claimed: Vec<bool> = Vec::with_capacity(feeds.len());
+        for new in feeds.iter() {
+            let kept = self
+                .feeds
+                .iter()
+                .zip(self.status.iter())
+                .zip(self.claimed.iter())
+                .find(|((old, _), _)| old.name == new.name && same_target(&old.kind, &new.kind));
+            match kept {
+                Some(((_, s), c)) => {
+                    status.push(*s);
+                    claimed.push(*c);
+                }
+                None => {
+                    status.push(Availability::Unknown);
+                    claimed.push(false);
+                }
+            }
+        }
+        let mut probes = Vec::new();
+        if let Some(status_tx) = &self.status_tx {
+            for (index, feed) in feeds.iter().enumerate() {
+                if let FeedKind::Network { host, port, .. } = &feed.kind {
+                    if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
+                        probes.push(tx);
+                    }
+                }
+            }
+        }
+        // Assigning drops the old senders, which ends the old workers.
+        self.probes = probes;
+        self.feeds = feeds;
+        self.status = status;
+        self.claimed = claimed;
     }
 
     pub fn feeds(&self) -> &[FeedInfo] {
@@ -120,6 +181,17 @@ impl FeedTable {
 
     pub fn status(&self) -> &[Availability] {
         &self.status
+    }
+
+    /// "Claimed elsewhere" per feed, in feed order (ticket 10).
+    pub fn claimed(&self) -> &[bool] {
+        &self.claimed
+    }
+
+    /// Clone of the status sender the table was built with, so the window can
+    /// hand it to the claims worker. `None` when the table has no sender.
+    pub fn status_tx(&self) -> Option<Sender<FeedStatusEvent>> {
+        self.status_tx.clone()
     }
 
     /// Ask every probe worker for a fresh result. Never blocks: a worker that
@@ -138,14 +210,31 @@ impl FeedTable {
         };
         let mut changed = false;
         while let Ok(event) = rx.try_recv() {
-            apply_status_event(&self.feeds, &mut self.status, event);
+            apply_status_event(&self.feeds, &mut self.status, &mut self.claimed, event);
             changed = true;
         }
         changed
     }
 }
 
-fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: FeedStatusEvent) {
+/// Same place a feed points at: a capture card, or a network host and port
+/// (the codec alone does not change what is being probed).
+fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
+    match (a, b) {
+        (FeedKind::Capture, FeedKind::Capture) => true,
+        (FeedKind::Network { host: ha, port: pa, .. }, FeedKind::Network { host: hb, port: pb, .. }) => {
+            ha == hb && pa == pb
+        }
+        _ => false,
+    }
+}
+
+fn apply_status_event(
+    feeds: &[FeedInfo],
+    status: &mut [Availability],
+    claimed: &mut [bool],
+    event: FeedStatusEvent,
+) {
     match event {
         FeedStatusEvent::Presence { name, present } => {
             for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
@@ -154,10 +243,21 @@ fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: Fe
                 }
             }
         }
-        FeedStatusEvent::Reachability { feed, reachable } => {
-            if let (Some(info), Some(slot)) = (feeds.get(feed), status.get_mut(feed)) {
-                if matches!(info.kind, FeedKind::Network { .. }) {
+        FeedStatusEvent::Reachability { name, host, port, reachable } => {
+            for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
+                let same_target = matches!(
+                    &feed.kind,
+                    FeedKind::Network { host: h, port: p, .. } if *h == host && *p == port
+                );
+                if same_target && feed.name == name {
                     *slot = Availability::from_up(reachable);
+                }
+            }
+        }
+        FeedStatusEvent::Claim { name, claimed: other_copy } => {
+            for (feed, slot) in feeds.iter().zip(claimed.iter_mut()) {
+                if feed.kind == FeedKind::Capture && feed.name == name {
+                    *slot = other_copy;
                 }
             }
         }
@@ -168,6 +268,7 @@ fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: Fe
 /// the returned sender and exits when that sender is dropped.
 fn spawn_probe_worker(
     feed: usize,
+    name: String,
     host: String,
     port: u16,
     results: Sender<FeedStatusEvent>,
@@ -178,7 +279,12 @@ fn spawn_probe_worker(
         .spawn(move || {
             while rx.recv().is_ok() {
                 let reachable = probe_host(&host, port, PROBE_TIMEOUT);
-                let event = FeedStatusEvent::Reachability { feed, reachable };
+                let event = FeedStatusEvent::Reachability {
+                    name: name.clone(),
+                    host: host.clone(),
+                    port,
+                    reachable,
+                };
                 if results.send(event).is_err() {
                     break;
                 }
@@ -188,6 +294,65 @@ fn spawn_probe_worker(
         Ok(_) => Some(tx),
         Err(e) => {
             warn!("Feeds list: could not start reachability probe for feed {}: {}", feed + 1, e);
+            None
+        }
+    }
+}
+
+/// Take the exclusive claims on each target device and report [`FeedStatusEvent::Claim`]
+/// for them: first immediately (the feeds list just opened), then every 2 s
+/// while the list stays open. The worker exits promptly when `stop` is
+/// dropped — the window drops its sender on list close (ticket 10).
+///
+/// `targets` is `(feed name, device path)` for the capture feeds. Only
+/// changes are reported, so a steady state does not dirty the list.
+/// Returns the sender to drop to stop the worker, or `None` if the thread
+/// could not be spawned.
+pub fn spawn_claims_worker(
+    targets: Vec<(String, String)>,
+    results: Sender<FeedStatusEvent>,
+) -> Option<Sender<()>> {
+    let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("claims-worker".to_string())
+        .spawn(move || {
+            let mut last: Vec<(String, bool)> = Vec::with_capacity(targets.len());
+            loop {
+                for (name, path) in &targets {
+                    let claimed = device_manager::claims::claimed_elsewhere(path);
+                    let changed = match last.iter().position(|(n, _)| n == name) {
+                        Some(slot) => {
+                            if last[slot].1 == claimed {
+                                false
+                            } else {
+                                last[slot].1 = claimed;
+                                true
+                            }
+                        }
+                        None => {
+                            last.push((name.clone(), claimed));
+                            true
+                        }
+                    };
+                    if !changed {
+                        continue;
+                    }
+                    if results.send(FeedStatusEvent::Claim { name: name.clone(), claimed }).is_err() {
+                        return;
+                    }
+                }
+                // Wait up to 2 s for the next sweep; a dropped sender (list
+                // closed, app shutting down) ends the worker at once.
+                match stop_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(()) | Err(crossbeam::channel::RecvTimeoutError::Disconnected) => return,
+                    Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(stop_tx),
+        Err(e) => {
+            warn!("Feeds list: could not start claims worker: {}", e);
             None
         }
     }
@@ -280,6 +445,9 @@ pub enum ListAction {
     Move(isize),
     /// Activate the selected row.
     Pick,
+    /// Open the selected row's source in a new Project X window
+    /// (ticket 11): Shift+Enter, or the row's "open in new window" button.
+    PickNewWindow,
 }
 
 /// What asking for list `kind` does, whether by hotkey or by clicking its
@@ -318,6 +486,7 @@ pub fn route_key(
         Some(KeyCode::Escape) => ListAction::Close,
         Some(KeyCode::ArrowUp) => ListAction::Move(-1),
         Some(KeyCode::ArrowDown) => ListAction::Move(1),
+        Some(KeyCode::Enter | KeyCode::NumpadEnter) if mods.shift_key() => ListAction::PickNewWindow,
         Some(KeyCode::Enter | KeyCode::NumpadEnter) => ListAction::Pick,
         _ => ListAction::Swallow,
     }
@@ -333,6 +502,9 @@ pub struct ListRow {
     pub dot: Option<Availability>,
     /// The active feed / currently streamed app.
     pub active: bool,
+    /// The capture card is held by another Project X copy (ticket 10): the
+    /// label carries an "in another window" suffix and the dot is grey.
+    pub claimed: bool,
 }
 
 /// A group of rows with an optional heading.
@@ -345,10 +517,13 @@ pub struct ListSection {
 /// Rows of the feeds list: all configured feeds in config order, grouped into
 /// capture cards and network hosts. Empty groups are left out. `active` is the
 /// 0-based index of the active feed; `live` overrides the active row's dot
-/// with what the running session knows.
+/// with what the running session knows. `claimed` marks the capture feeds
+/// whose device another Project X copy holds (ticket 10); the active feed is
+/// never marked, whatever the slice says.
 pub fn feed_sections(
     feeds: &[FeedInfo],
     status: &[Availability],
+    claimed: &[bool],
     active: usize,
     live: Option<Availability>,
 ) -> Vec<ListSection> {
@@ -357,14 +532,23 @@ pub fn feed_sections(
     for (index, feed) in feeds.iter().enumerate() {
         let is_active = index == active;
         let known = status.get(index).copied().unwrap_or_default();
+        // Ticket 10: a capture card another copy holds is marked in the list;
+        // this copy's active feed never is, even if the flag says so.
+        let claimed_row =
+            feed.kind == FeedKind::Capture && !is_active && claimed.get(index).copied().unwrap_or(false);
         let row = ListRow {
             number: Some(index + 1),
-            label: feed.name.clone(),
+            label: if claimed_row {
+                format!("{} · in another window", feed.name)
+            } else {
+                feed.name.clone()
+            },
             dot: Some(match live {
                 Some(live) if is_active => live,
                 _ => known,
             }),
             active: is_active,
+            claimed: claimed_row,
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
@@ -396,6 +580,7 @@ pub fn app_sections(apps: &AppMenuState) -> Vec<ListSection> {
                 label: app.title.clone(),
                 dot: active.then_some(Availability::Up),
                 active,
+                claimed: false,
             }
         })
         .collect();
@@ -409,6 +594,60 @@ pub enum Pick {
     Feed(usize),
     /// Stream this app on the active GameStream feed.
     App(String),
+    /// Open the settings panel on its Sources section.
+    OpenSettings,
+    /// Open this 1-based feed number in a new Project X window
+    /// (ticket 11). The number counts like [`Pick::Feed`].
+    NewWindow(usize),
+}
+
+/// What a click inside an open list means: a row was activated, or the
+/// "open in new window" button at a row's right edge was pressed
+/// (ticket 11). Indices are display-order row indices, headers not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListClick {
+    Row(usize),
+    NewWindow(usize),
+}
+
+/// Whether a row offers "open in a new window" (ticket 11): a source row
+/// (capture or network) that is neither this copy's active feed nor a card
+/// another Project X copy holds.
+pub fn row_allows_new_window(row: &ListRow) -> bool {
+    row.number.is_some() && !row.active && !row.claimed
+}
+
+/// The "open in new window" button rect at a row's right edge, or `None`
+/// when the row does not offer it. Shared by painting and hit testing so
+/// the drawn glyph and the clickable area cannot drift apart.
+pub(crate) fn new_window_button_rect(row: &ListRow, rect: Rect, s: f32) -> Option<Rect> {
+    if !row_allows_new_window(row) {
+        return None;
+    }
+    let size = 36.0 * s;
+    let margin = 6.0 * s;
+    Some(Rect::from_min_size(
+        Pos2::new(rect.right() - size - margin, rect.center().y - size / 2.0),
+        Vec2::splat(size),
+    ))
+}
+
+/// Label of the last row of the feeds list.
+pub const ADD_SOURCES_LABEL: &str = "+ Add or edit sources...";
+
+/// The always-present last section of the feeds list: one row that opens
+/// the settings panel on Sources.
+pub fn settings_section() -> ListSection {
+    ListSection {
+        header: None,
+        rows: vec![ListRow {
+            number: None,
+            label: ADD_SOURCES_LABEL.to_string(),
+            dot: None,
+            active: false,
+            claimed: false,
+        }],
+    }
 }
 
 /// Resolve row `index` (display order, headers not counted) of list `kind`.
@@ -417,8 +656,28 @@ pub enum Pick {
 pub fn resolve_pick(kind: ListKind, sections: &[ListSection], index: usize) -> Option<Pick> {
     let row = sections.iter().flat_map(|s| s.rows.iter()).nth(index)?;
     match kind {
-        ListKind::Feeds => row.number.map(Pick::Feed),
+        ListKind::Feeds => match row.number {
+            Some(number) => Some(Pick::Feed(number)),
+            None if row.label == ADD_SOURCES_LABEL => Some(Pick::OpenSettings),
+            None => None,
+        },
         ListKind::Apps => (!row.active).then(|| Pick::App(row.label.clone())),
+    }
+}
+
+/// Resolve row `index` of list `kind` as "open in a new window" (ticket 11).
+/// `None` when the row does not exist or does not offer it: this copy's
+/// active feed, a card another copy holds, an app row, or the add-sources
+/// row. Attempting it there does nothing.
+pub fn resolve_new_window_pick(
+    kind: ListKind,
+    sections: &[ListSection],
+    index: usize,
+) -> Option<Pick> {
+    let row = sections.iter().flat_map(|s| s.rows.iter()).nth(index)?;
+    match kind {
+        ListKind::Feeds if row_allows_new_window(row) => row.number.map(Pick::NewWindow),
+        _ => None,
     }
 }
 
@@ -478,8 +737,9 @@ impl ListMenu {
         self.scroll_to_selected = true;
     }
 
-    /// Draw the open list, if any. Returns the row the user clicked.
-    pub fn render(&mut self, ctx: &egui::Context, sections: &[ListSection]) -> Option<usize> {
+    /// Draw the open list, if any. Returns what the user clicked: a row or
+    /// that row's "open in new window" button (ticket 11).
+    pub fn render(&mut self, ctx: &egui::Context, sections: &[ListSection]) -> Option<ListClick> {
         let kind = self.open?;
         // The list may have shrunk under the selection (new app list).
         self.selected = self.selected.min(row_count(sections).saturating_sub(1));
@@ -500,15 +760,16 @@ fn dot_color(dot: Availability) -> Color32 {
 }
 
 /// Paint list `kind` as a drop-down under its end of the top bar: feeds on
-/// the left, apps on the right. Returns the clicked row (display order,
-/// headers not counted).
+/// the left, apps on the right. Returns what the user clicked (display
+/// order, headers not counted): a row, or that row's "open in new window"
+/// button (ticket 11).
 pub fn render_list(
     ctx: &egui::Context,
     kind: ListKind,
     sections: &[ListSection],
     selected: usize,
     scroll_to_selected: bool,
-) -> Option<usize> {
+) -> Option<ListClick> {
     let viewport = ctx.content_rect();
     let s = overlay::ui_scale(viewport);
     let margin = overlay::OVERLAY_MARGIN;
@@ -589,7 +850,21 @@ pub fn render_list(
                                         ui.scroll_to_rect(rect, None);
                                     }
                                     if response.clicked() {
-                                        clicked = Some(index);
+                                        // The button is part of the row's click
+                                        // rect; a click inside it opens a new
+                                        // window instead of switching feed.
+                                        let on_button = new_window_button_rect(row, rect, s).is_some_and(
+                                            |btn| {
+                                                response
+                                                    .interact_pointer_pos()
+                                                    .is_some_and(|pos| btn.contains(pos))
+                                            },
+                                        );
+                                        clicked = Some(if on_button {
+                                            ListClick::NewWindow(index)
+                                        } else {
+                                            ListClick::Row(index)
+                                        });
                                     }
                                     index += 1;
                                 }
@@ -618,7 +893,12 @@ fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: boo
         x += 34.0 * s;
     }
     let dot_radius = 7.0 * s;
-    if let Some(dot) = row.dot {
+    if row.claimed {
+        // Claimed by another Project X copy: a grey dot regardless of
+        // presence (ticket 10).
+        let center = Pos2::new(x + dot_radius, rect.center().y);
+        p.circle_filled(center, dot_radius, Color32::from_gray(120));
+    } else if let Some(dot) = row.dot {
         let center = Pos2::new(x + dot_radius, rect.center().y);
         if dot == Availability::Unknown {
             p.circle_stroke(center, dot_radius - s, Stroke::new(2.0 * s, dot_color(dot)));
@@ -628,7 +908,31 @@ fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: boo
     }
     x += 2.0 * dot_radius + 14.0 * s;
     let color = if row.active { Color32::WHITE } else { overlay::OVERLAY_TEXT };
-    paint_label(p, &row.label, 24.0 * s, color, x, rect);
+    // Ticket 11: the label stops before the "open in new window" button.
+    let label_rect = match new_window_button_rect(row, rect, s) {
+        Some(btn) => Rect::from_min_max(rect.min, Pos2::new((btn.left() - 8.0 * s).max(x), rect.max.y)),
+        None => rect,
+    };
+    paint_label(p, &row.label, 24.0 * s, color, x, label_rect);
+    if let Some(btn) = new_window_button_rect(row, rect, s) {
+        paint_new_window_glyph(p, btn, color, s);
+    }
+}
+
+/// Paint the "open in new window" glyph (ticket 11): two overlapping
+/// outlined squares — the "⧉" shape — centred in `btn`, in the row's label
+/// colour (an interactive affordance, not dimmed secondary text). Drawn
+/// with the painter rather than as a character: egui's bundled font has no
+/// U+29C9, so the text glyph would fall back to a tofu box.
+fn paint_new_window_glyph(p: &egui::Painter, btn: Rect, color: Color32, s: f32) {
+    let d = 15.0 * s; // square size
+    let stroke = Stroke::new(2.0 * s, color);
+    let off = 3.5 * s; // offset between the two squares
+    let c = btn.center();
+    let first = Rect::from_center_size(Pos2::new(c.x - off / 2.0, c.y - off / 2.0), Vec2::splat(d));
+    let second = Rect::from_center_size(Pos2::new(c.x + off / 2.0, c.y + off / 2.0), Vec2::splat(d));
+    p.rect_stroke(first, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    p.rect_stroke(second, CornerRadius::same(2), stroke, StrokeKind::Inside);
 }
 
 /// One line of text, vertically centred in `row`, starting at `x` and
@@ -685,7 +989,7 @@ mod tests {
     #[test]
     fn feeds_are_grouped_in_config_order_with_config_numbers() {
         let feeds = [card("A"), net("B"), card("C"), net("D")];
-        let sections = feed_sections(&feeds, &[], 0, None);
+        let sections = feed_sections(&feeds, &[], &[], 0, None);
         assert_eq!(
             summary(&sections),
             vec![
@@ -698,18 +1002,18 @@ mod tests {
     // R6-01: a group with no feeds gets no header.
     #[test]
     fn empty_groups_are_left_out() {
-        let sections = feed_sections(&[card("A")], &[], 0, None);
+        let sections = feed_sections(&[card("A")], &[], &[], 0, None);
         assert_eq!(summary(&sections), vec![(Some("Capture cards"), vec![(Some(1), "A")])]);
-        let sections = feed_sections(&[net("B")], &[], 0, None);
+        let sections = feed_sections(&[net("B")], &[], &[], 0, None);
         assert_eq!(summary(&sections), vec![(Some("Network (Sunshine)"), vec![(Some(1), "B")])]);
-        assert!(feed_sections(&[], &[], 0, None).is_empty());
+        assert!(feed_sections(&[], &[], &[], 0, None).is_empty());
     }
 
     // R6-02: exactly the active feed's row is marked, wherever grouping put it.
     #[test]
     fn only_the_active_feed_row_is_marked() {
         let feeds = [card("A"), net("B"), card("C")];
-        let sections = feed_sections(&feeds, &[], 1, None);
+        let sections = feed_sections(&feeds, &[], &[], 1, None);
         let active: Vec<_> = sections
             .iter()
             .flat_map(|s| &s.rows)
@@ -724,9 +1028,9 @@ mod tests {
     fn opening_selects_the_active_row() {
         let feeds = [card("A"), net("B"), card("C")];
         let mut menu = ListMenu::default();
-        menu.open(ListKind::Feeds, &feed_sections(&feeds, &[], 1, None));
+        menu.open(ListKind::Feeds, &feed_sections(&feeds, &[], &[], 1, None));
         assert_eq!(menu.selected(), 2, "display order is A, C, B");
-        menu.open(ListKind::Feeds, &feed_sections(&feeds, &[], 99, None));
+        menu.open(ListKind::Feeds, &feed_sections(&feeds, &[], &[], 99, None));
         assert_eq!(menu.selected(), 0, "no active row: first row");
     }
 
@@ -753,7 +1057,7 @@ mod tests {
         assert_eq!(press(KeyCode::F2, false, true, Some(ListKind::Feeds)), ListAction::Close);
         assert_eq!(press(KeyCode::F3, false, true, Some(ListKind::Apps)), ListAction::Close);
 
-        let feeds = feed_sections(&[card("A")], &[], 0, None);
+        let feeds = feed_sections(&[card("A")], &[], &[], 0, None);
         let app_rows = app_sections(&apps(&["Desktop"], "Desktop"));
         let mut menu = ListMenu::default();
         menu.open(ListKind::Feeds, &feeds);
@@ -805,7 +1109,7 @@ mod tests {
     // R6-06: selection wraps in both directions.
     #[test]
     fn selection_wraps() {
-        let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], 0, None);
+        let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], &[], 0, None);
         let mut menu = ListMenu::default();
         menu.open(ListKind::Feeds, &sections);
         menu.move_selection(-1, &sections);
@@ -828,7 +1132,7 @@ mod tests {
     // R6-07: a feed row resolves to its 1-based config number, not its row.
     #[test]
     fn feed_pick_uses_the_config_number() {
-        let sections = feed_sections(&[card("A"), net("B"), card("C")], &[], 0, None);
+        let sections = feed_sections(&[card("A"), net("B"), card("C")], &[], &[], 0, None);
         assert_eq!(resolve_pick(ListKind::Feeds, &sections, 0), Some(Pick::Feed(1)));
         assert_eq!(resolve_pick(ListKind::Feeds, &sections, 1), Some(Pick::Feed(3)));
         assert_eq!(resolve_pick(ListKind::Feeds, &sections, 2), Some(Pick::Feed(2)));
@@ -843,21 +1147,218 @@ mod tests {
         assert_eq!(resolve_pick(ListKind::Apps, &sections, 1), Some(Pick::App("Steam".to_string())));
     }
 
-    // R6-09: presence applies to capture cards by name, reachability to hosts by index.
+    // R6-09: presence applies to capture cards by name, reachability to hosts by name.
     #[test]
     fn status_events_update_the_matching_feed() {
         let feeds = [card("A"), net("B"), card("C")];
         let mut status = vec![Availability::Unknown; 3];
+        let mut claimed = vec![false; 3];
         let presence = |name: &str, present| FeedStatusEvent::Presence { name: name.to_string(), present };
-        apply_status_event(&feeds, &mut status, presence("C", true));
-        apply_status_event(&feeds, &mut status, presence("A", false));
+        apply_status_event(&feeds, &mut status, &mut claimed, presence("C", true));
+        apply_status_event(&feeds, &mut status, &mut claimed, presence("A", false));
         // The monitor also tracks the (path-less) network entry: ignored.
-        apply_status_event(&feeds, &mut status, presence("B", false));
+        apply_status_event(&feeds, &mut status, &mut claimed, presence("B", false));
         assert_eq!(status, [Availability::Down, Availability::Unknown, Availability::Up]);
-        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 1, reachable: true });
-        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 0, reachable: true });
-        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 9, reachable: true });
+        let reach = |name: &str| FeedStatusEvent::Reachability {
+            name: name.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 47989,
+            reachable: true,
+        };
+        apply_status_event(&feeds, &mut status, &mut claimed, reach("B"));
+        // A card is never reachability-probed, and an unknown name hits nothing.
+        apply_status_event(&feeds, &mut status, &mut claimed, reach("A"));
+        apply_status_event(&feeds, &mut status, &mut claimed, reach("gone"));
         assert_eq!(status, [Availability::Down, Availability::Up, Availability::Up]);
+    }
+
+    // Ticket 10: a Claim event marks the capture feed by name; network feeds
+    // and unknown names are untouched.
+    #[test]
+    fn claim_events_mark_only_the_named_capture_feed() {
+        let feeds = [card("A"), net("B"), card("C")];
+        let mut status = vec![Availability::Unknown; 3];
+        let mut claimed = vec![false; 3];
+        let claim = |name: &str, claimed| FeedStatusEvent::Claim { name: name.to_string(), claimed };
+        apply_status_event(&feeds, &mut status, &mut claimed, claim("C", true));
+        apply_status_event(&feeds, &mut status, &mut claimed, claim("B", true));
+        apply_status_event(&feeds, &mut status, &mut claimed, claim("gone", true));
+        assert_eq!(claimed, [false, false, true]);
+        apply_status_event(&feeds, &mut status, &mut claimed, claim("C", false));
+        assert_eq!(claimed, [false, false, false]);
+    }
+
+    // Ticket 10: reconfigure keeps the claimed flag of a feed that stays the
+    // same place, and resets it for new feeds.
+    #[test]
+    fn reconfigure_carries_claimed_flags() {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let mut table = FeedTable::new(vec![card("A"), card("B")], tx.clone(), rx);
+        tx.send(FeedStatusEvent::Claim { name: "B".to_string(), claimed: true }).expect("send");
+        assert!(table.drain());
+        assert_eq!(table.claimed(), [false, true]);
+        // Same feeds, same targets: the flag survives.
+        table.reconfigure(vec![card("A"), card("B")]);
+        assert_eq!(table.claimed(), [false, true]);
+        // A new feed starts unclaimed; a removed one is gone.
+        table.reconfigure(vec![card("A"), card("C")]);
+        assert_eq!(table.claimed(), [false, false]);
+    }
+
+    // Ticket 10: the claims worker reports a held device as claimed and
+    // exits promptly when its stop sender is dropped.
+    #[test]
+    fn claims_worker_reports_held_devices_and_stops_on_sender_drop() {
+        let unique = format!("/dev/v4l/by-id/claims-worker-test-{}-{}", std::process::id(), line!());
+        let held = device_manager::claims::try_claim(&unique).expect("claim");
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let stop_tx = spawn_claims_worker(vec![("Held".to_string(), unique.clone())], tx).expect("spawn");
+        // First sweep runs immediately: the held path is claimed elsewhere.
+        let event = rx.recv_timeout(Duration::from_secs(5)).expect("first Claim event");
+        assert_eq!(event, FeedStatusEvent::Claim { name: "Held".to_string(), claimed: true });
+        // Dropping the stop sender ends the worker: after it, a state change
+        // on disk must NOT produce another event.
+        drop(stop_tx);
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(2500)).is_err(),
+            "worker must have exited when the stop sender was dropped"
+        );
+    }
+
+    // Ticket 10: a claimed capture row gets the suffix and the claimed flag;
+    // the active feed is never marked, network feeds never are.
+    #[test]
+    fn claimed_capture_rows_get_the_suffix_and_active_never_does() {
+        let feeds = [card("A"), card("B"), net("C")];
+        let status = [Availability::Up; 3];
+        let claimed = [true, true, true];
+        // Active feed is 0 ("A"): only "B" may show the suffix.
+        let sections = feed_sections(&feeds, &status, &claimed, 0, None);
+        let rows: Vec<&ListRow> = sections.iter().flat_map(|s| s.rows.iter()).collect();
+        let a = rows.iter().find(|r| r.label.starts_with('A')).expect("row A");
+        assert_eq!(a.label, "A", "active feed is never marked claimed");
+        assert!(!a.claimed);
+        let b = rows.iter().find(|r| r.label.starts_with('B')).expect("row B");
+        assert_eq!(b.label, "B · in another window");
+        assert!(b.claimed);
+        let c = rows.iter().find(|r| r.label.starts_with('C')).expect("row C");
+        assert_eq!(c.label, "C", "network feeds are never marked claimed");
+        assert!(!c.claimed);
+        // Empty claimed slice (worker not running): nothing marked.
+        let sections = feed_sections(&feeds, &status, &[], 0, None);
+        let rows: Vec<&ListRow> = sections.iter().flat_map(|s| s.rows.iter()).collect();
+        assert!(rows.iter().all(|r| !r.claimed && !r.label.contains("another window")));
+    }
+
+    fn table_with_status(feeds: Vec<FeedInfo>) -> FeedTable {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        FeedTable::new(feeds, tx, rx)
+    }
+
+    fn net_at(name: &str, host: &str, port: u16) -> FeedInfo {
+        FeedInfo {
+            name: name.to_string(),
+            kind: FeedKind::Network { host: host.to_string(), port, codec: None },
+        }
+    }
+
+    #[test]
+    fn reconfigure_keeps_availability_by_name_and_resets_new_feeds() {
+        let mut table = table_with_status(vec![card("A"), net_at("B", "127.0.0.1", 9), card("C")]);
+        table.status = vec![Availability::Up, Availability::Down, Availability::Up];
+
+        // Reorder, drop C, add D.
+        table.reconfigure(vec![net_at("B", "127.0.0.1", 9), card("A"), card("D")]);
+
+        assert_eq!(table.feeds().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["B", "A", "D"]);
+        assert_eq!(table.status(), [Availability::Down, Availability::Up, Availability::Unknown]);
+    }
+
+    #[test]
+    fn reconfigure_resets_a_feed_whose_target_changed() {
+        let mut table = table_with_status(vec![net_at("B", "127.0.0.1", 9), card("C")]);
+        table.status = vec![Availability::Up, Availability::Up];
+        // B moves to another host; C is now a network feed of the same name.
+        table.reconfigure(vec![net_at("B", "127.0.0.2", 9), net_at("C", "127.0.0.1", 9)]);
+        assert_eq!(table.status(), [Availability::Unknown, Availability::Unknown]);
+        // A codec change alone keeps what was learned about the host.
+        let mut table = table_with_status(vec![net_at("B", "127.0.0.1", 9)]);
+        table.status = vec![Availability::Up];
+        table.reconfigure(vec![FeedInfo {
+            name: "B".to_string(),
+            kind: FeedKind::Network { host: "127.0.0.1".to_string(), port: 9, codec: Some("HEVC".to_string()) },
+        }]);
+        assert_eq!(table.status(), [Availability::Up]);
+    }
+
+    #[test]
+    fn reconfigure_restarts_one_probe_worker_per_network_feed() {
+        let mut table = table_with_status(vec![net_at("B", "127.0.0.1", 9), net_at("D", "127.0.0.1", 9)]);
+        assert_eq!(table.probes.len(), 2);
+        table.reconfigure(vec![card("A"), net_at("B", "127.0.0.1", 9)]);
+        assert_eq!(table.probes.len(), 1);
+        table.reconfigure(Vec::new());
+        assert_eq!(table.probes.len(), 0);
+        assert!(table.feeds().is_empty() && table.status().is_empty());
+    }
+
+    #[test]
+    fn reconfigure_on_an_unwired_table_just_replaces_the_list() {
+        let mut table = FeedTable::default();
+        table.reconfigure(vec![card("A"), net_at("B", "127.0.0.1", 9)]);
+        assert_eq!(table.feeds().len(), 2);
+        assert!(table.probes.is_empty(), "no status channel, so no probe workers");
+    }
+
+    #[test]
+    fn late_reachability_for_a_gone_name_is_ignored_after_reconfigure() {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let mut table = FeedTable::new(vec![net_at("Old", "127.0.0.1", 9), net_at("Keep", "127.0.0.1", 9)], tx.clone(), rx);
+        table.reconfigure(vec![net_at("Keep", "127.0.0.1", 9), net_at("New", "127.0.0.1", 9)]);
+        // A result from the old workers, by name, after the list changed.
+        let reach = |name: &str, host: &str| FeedStatusEvent::Reachability {
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 9,
+            reachable: true,
+        };
+        let _ = tx.send(reach("Old", "127.0.0.1"));
+        let _ = tx.send(reach("Keep", "127.0.0.1"));
+        assert!(table.drain());
+        assert_eq!(table.status(), [Availability::Up, Availability::Unknown]);
+    }
+
+    #[test]
+    fn late_reachability_for_an_old_host_is_ignored_after_reconfigure() {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let mut table = FeedTable::new(vec![net_at("Remote", "10.0.0.5", 47989)], tx.clone(), rx);
+        table.reconfigure(vec![net_at("Remote", "10.0.0.6", 47989)]);
+        // The old worker finishes probing the old host after the edit.
+        let _ = tx.send(FeedStatusEvent::Reachability {
+            name: "Remote".to_string(),
+            host: "10.0.0.5".to_string(),
+            port: 47989,
+            reachable: true,
+        });
+        table.drain();
+        assert_eq!(table.status(), [Availability::Unknown]);
+    }
+
+    #[test]
+    fn reconfigured_probe_workers_report_under_the_feed_name() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut table = table_with_status(vec![card("A")]);
+        table.reconfigure(vec![card("A"), net_at("B", "127.0.0.1", port)]);
+        table.request_probes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while table.status()[1] == Availability::Unknown && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            table.drain();
+        }
+        assert_eq!(table.status(), [Availability::Unknown, Availability::Up]);
     }
 
     // R6-09: the active row prefers the live session status.
@@ -865,7 +1366,7 @@ mod tests {
     fn live_status_overrides_only_the_active_row() {
         let feeds = [net("B"), net("D")];
         let status = [Availability::Down, Availability::Down];
-        let sections = feed_sections(&feeds, &status, 0, Some(Availability::Up));
+        let sections = feed_sections(&feeds, &status, &[], 0, Some(Availability::Up));
         let dots: Vec<_> = sections[0].rows.iter().map(|r| r.dot).collect();
         assert_eq!(dots, vec![Some(Availability::Up), Some(Availability::Down)]);
     }
@@ -935,8 +1436,8 @@ mod tests {
     }
 
     /// Runs the list headlessly, with `events` delivered on the last pass, and
-    /// returns the clicked row.
-    fn click_at(menu: &mut ListMenu, sections: &[ListSection], pos: Pos2) -> Option<usize> {
+    /// returns what was clicked.
+    fn click_at(menu: &mut ListMenu, sections: &[ListSection], pos: Pos2) -> Option<ListClick> {
         let ctx = egui::Context::default();
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -970,11 +1471,11 @@ mod tests {
     // Row geometry at 1080p: list top 70, padding 8, header 38, rows 48, gap 2.
     #[test]
     fn click_on_a_feed_row_reports_that_row() {
-        let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], 0, None);
+        let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], &[], 0, None);
         let mut menu = ListMenu::default();
         menu.open(ListKind::Feeds, &sections);
         let second_row = Pos2::new(120.0, 70.0 + 8.0 + 38.0 + 2.0 + 48.0 + 2.0 + 24.0);
-        assert_eq!(click_at(&mut menu, &sections, second_row), Some(1));
+        assert_eq!(click_at(&mut menu, &sections, second_row), Some(ListClick::Row(1)));
     }
 
     #[test]
@@ -983,6 +1484,73 @@ mod tests {
         let mut menu = ListMenu::default();
         menu.open(ListKind::Apps, &sections);
         let third_row = Pos2::new(1920.0 - 120.0, 70.0 + 8.0 + 2.0 * 50.0 + 24.0);
-        assert_eq!(click_at(&mut menu, &sections, third_row), Some(2));
+        assert_eq!(click_at(&mut menu, &sections, third_row), Some(ListClick::Row(2)));
+    }
+
+    // ---- Ticket 11: open a source in a new window ----
+
+    #[test]
+    fn shift_enter_picks_the_selected_row_as_a_new_window() {
+        let mods = ModifiersState::new(true, false, false, false);
+        let action = route_key(Some(KeyCode::Enter), mods, &keys(), false, false, Some(ListKind::Feeds));
+        assert_eq!(action, ListAction::PickNewWindow);
+        // Numpad enter with shift too.
+        let action = route_key(Some(KeyCode::NumpadEnter), mods, &keys(), false, false, Some(ListKind::Feeds));
+        assert_eq!(action, ListAction::PickNewWindow);
+        // Bare enter still picks the row.
+        assert_eq!(press(KeyCode::Enter, false, false, Some(ListKind::Feeds)), ListAction::Pick);
+    }
+
+    #[test]
+    fn resolve_new_window_pick_offers_only_eligible_feed_rows() {
+        // A active, B claimed by another copy, C eligible; plus add-sources.
+        let feeds = [card("A"), card("B"), card("C")];
+        let mut sections = feed_sections(&feeds, &[], &[false, true, false], 0, None);
+        sections.push(settings_section());
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 0), None); // active
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 1), None); // claimed
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 2), Some(Pick::NewWindow(3)));
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 3), None); // add-sources
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 9), None); // out of range
+        // The apps list never offers it.
+        let apps = app_sections(&apps(&["Desktop"], "Desktop"));
+        assert_eq!(resolve_new_window_pick(ListKind::Apps, &apps, 0), None);
+    }
+
+    #[test]
+    fn new_window_button_is_absent_on_active_and_claimed_rows() {
+        let feeds = [card("A"), card("B")];
+        let sections = feed_sections(&feeds, &[], &[false, true], 0, None);
+        let rows: Vec<&ListRow> = sections.iter().flat_map(|s| s.rows.iter()).collect();
+        assert!(!row_allows_new_window(rows[0])); // this copy's active feed
+        assert!(!row_allows_new_window(rows[1])); // claimed by another copy
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(524.0, 48.0));
+        assert!(new_window_button_rect(rows[0], rect, 1.0).is_none());
+        assert!(new_window_button_rect(rows[1], rect, 1.0).is_none());
+        // An eligible row gets a button inside its rect.
+        let sections = feed_sections(&feeds, &[], &[], 99, None);
+        let rows: Vec<&ListRow> = sections.iter().flat_map(|s| s.rows.iter()).collect();
+        assert!(row_allows_new_window(rows[0]));
+        let btn = new_window_button_rect(rows[0], rect, 1.0).expect("button on eligible row");
+        assert!(rect.contains(btn.center()));
+        assert!(btn.right() <= rect.right());
+    }
+
+    #[test]
+    fn click_on_the_new_window_button_does_not_switch_feed() {
+        // No active row (index 99), no claims: every row offers the button.
+        let sections = feed_sections(&[card("A"), card("B")], &[], &[], 99, None);
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        // Row geometry at 1080p: list x 12, padding 8 -> rows span x 20..560;
+        // the button sits at the row's right edge (x 518..554 at scale 1).
+        let first_row_y = 70.0 + 8.0 + 38.0 + 2.0 + 24.0;
+        let on_button = Pos2::new(540.0, first_row_y);
+        assert_eq!(click_at(&mut menu, &sections, on_button), Some(ListClick::NewWindow(0)));
+        // The rest of the row still switches the feed.
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        let on_label = Pos2::new(120.0, first_row_y);
+        assert_eq!(click_at(&mut menu, &sections, on_label), Some(ListClick::Row(0)));
     }
 }

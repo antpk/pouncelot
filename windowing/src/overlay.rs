@@ -70,6 +70,9 @@ impl FeedbackColor {
 /// How long the persistent OSD (feed info bar + status dot) stays visible after last trigger.
 const OSD_TIMEOUT_MS: u64 = 3000;
 
+/// How long a transient centred notice (ticket 11) stays visible.
+const NOTICE_TIMEOUT_MS: u64 = 3000;
+
 /// Fade-out duration at the end of the OSD visibility window.
 const OSD_FADE_MS: u64 = 300;
 
@@ -281,6 +284,8 @@ pub struct BarHits {
     pub feeds: Option<Rect>,
     /// "Apps" + "F3" hint: opens the apps list. GameStream feeds only.
     pub apps: Option<Rect>,
+    /// "Settings" + key hint at the far right: opens the settings panel.
+    pub settings: Option<Rect>,
 }
 
 /// Measures the rate of frames received by the window, over windows of one
@@ -395,6 +400,18 @@ pub struct Overlay {
     /// Key names shown as hints next to the feed name and "Apps".
     feeds_key_hint: String,
     apps_key_hint: String,
+    settings_key_hint: String,
+    /// True while no sources are configured: a centred, persistent hint is drawn.
+    no_sources: bool,
+    /// Centred capture-problem line (ticket 10): why the active source could
+    /// not start ("… is in use in another Project X window", "Can't open
+    /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
+    /// `None` clears it. The capture thread owns the 3 s transient expiry.
+    capture_problem: Option<String>,
+    /// Transient centred notice (ticket 11): text plus when it was shown.
+    /// Drawn while younger than [`NOTICE_TIMEOUT_MS`], e.g. "Opening <name>
+    /// in a new window" after picking a feeds-list row's new-window button.
+    notice: Option<(String, Instant)>,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
@@ -435,6 +452,10 @@ impl Default for Overlay {
             app_title: None,
             feeds_key_hint: "F2".to_string(),
             apps_key_hint: "F3".to_string(),
+            settings_key_hint: "F12".to_string(),
+            no_sources: false,
+            capture_problem: None,
+            notice: None,
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -642,6 +663,73 @@ impl Overlay {
         }
     }
 
+    /// Set the settings-panel hotkey name shown at the right of the top bar.
+    pub fn set_settings_key_hint(&mut self, key: &str) {
+        if self.settings_key_hint != key {
+            self.settings_key_hint = key.to_string();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Show or clear the centred "No sources" hint (runtime device list empty).
+    pub fn set_no_sources(&mut self, no_sources: bool) {
+        if self.no_sources != no_sources {
+            self.no_sources = no_sources;
+            self.state_generation += 1;
+        }
+    }
+
+    /// Whether the "No sources" hint is showing.
+    pub fn no_sources(&self) -> bool {
+        self.no_sources
+    }
+
+    /// The hint text for the centred "No sources" message.
+    pub fn no_sources_text(&self) -> String {
+        format!("No sources \u{2014} press {} to add one", self.settings_key_hint)
+    }
+
+    /// Show or clear the centred capture-problem line (ticket 10). `Some(text)`
+    /// explains why the active source could not start; `None` clears it.
+    /// Persistent until replaced or cleared — the capture thread owns the
+    /// 3 s transient expiry for switch failures.
+    pub fn set_capture_problem(&mut self, problem: Option<String>) {
+        if self.capture_problem != problem {
+            self.capture_problem = problem;
+            self.state_generation += 1;
+        }
+    }
+
+    /// The capture-problem line currently showing, if any.
+    pub fn capture_problem(&self) -> Option<&str> {
+        self.capture_problem.as_deref()
+    }
+
+    /// Show a short centred notice (ticket 11) that disappears after
+    /// [`NOTICE_TIMEOUT_MS`]. A newer notice replaces the current one.
+    pub fn show_notice(&mut self, text: &str) {
+        self.notice = Some((text.to_string(), Instant::now()));
+        self.state_generation += 1;
+    }
+
+    /// Whether the transient notice is still on screen at `now`. Pure in
+    /// `now` so the expiry boundary can be tested without sleeping.
+    fn notice_visible_at(&self, now: Instant) -> bool {
+        self.notice
+            .as_ref()
+            .map(|(_, shown)| now.saturating_duration_since(*shown) < Duration::from_millis(NOTICE_TIMEOUT_MS))
+            .unwrap_or(false)
+    }
+
+    /// The transient notice currently showing, if any (ticket 11).
+    pub fn notice(&self) -> Option<&str> {
+        if self.notice_visible_at(Instant::now()) {
+            self.notice.as_ref().map(|(text, _)| text.as_str())
+        } else {
+            None
+        }
+    }
+
     /// Keep the top bar up while a list is open. Unpinning (pick or Esc)
     /// starts the usual visibility window, so the bar fades out from there.
     pub fn set_bar_pinned(&mut self, pinned: bool) {
@@ -721,6 +809,7 @@ impl Overlay {
             || self.has_kvm_toggle_flash()
             || self.has_telemetry()
             || self.network_animation_live()
+            || self.notice_visible_at(Instant::now())
     }
 
     /// Whether a network-status animation is still running and needs
@@ -779,6 +868,15 @@ impl Overlay {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
+        if self.no_sources {
+            self.render_no_sources(&p, viewport);
+        } else {
+            // Ticket 10: the centred capture-problem line. The "No sources"
+            // hint wins when both are set — an empty list is the bigger problem.
+            self.render_capture_problem(&p, viewport);
+        }
+        // Ticket 11: the transient "Opening … in a new window" notice.
+        self.render_notice(&p, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
@@ -832,6 +930,56 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+    }
+
+    /// Centred panel telling the user how to add a source. Persistent (no
+    /// timer), so it needs no repaint scheduling beyond state changes.
+    fn render_no_sources(&self, p: &egui::Painter, viewport: Rect) {
+        if !self.no_sources {
+            return;
+        }
+        let text = self.no_sources_text();
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+    }
+
+    /// Centred panel with the capture-problem line (ticket 10): why the
+    /// active source could not start. Persistent until the capture thread
+    /// clears it (a feed started) or its transient expiry fires.
+    fn render_capture_problem(&self, p: &egui::Painter, viewport: Rect) {
+        let Some(text) = self.capture_problem.as_deref() else {
+            return;
+        };
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), COLOR_ERROR);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+    }
+
+    /// Transient centred notice (ticket 11): drawn while younger than
+    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call.
+    fn render_notice(&self, p: &egui::Painter, viewport: Rect) {
+        if !self.notice_visible_at(Instant::now()) {
+            return;
+        }
+        let Some((text, _)) = self.notice.as_ref() else {
+            return;
+        };
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
@@ -926,6 +1074,21 @@ impl Overlay {
         // Right end first: the segments on the left get whatever is left over.
         let mut right = bar.right() - edge;
         let mut hits = BarHits { bar: Some(bar), ..BarHits::default() };
+        // The settings hint is always present, at the very right.
+        {
+            let label = layout_text(ctx, "Settings", font.clone(), text_color);
+            let key = layout_text(ctx, &self.settings_key_hint, small.clone(), dim_color);
+            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
+            let left = right - width;
+            let x = place(left, label, text_color);
+            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
+            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
+            hits.settings = Some(Rect::from_min_max(
+                Pos2::new(left - edge / 2.0, bar.top()),
+                Pos2::new(bar.right(), bar.bottom()),
+            ));
+            right = left - 32.0 * s;
+        }
         if self.apps_available {
             let label = layout_text(ctx, "Apps", font.clone(), text_color);
             let key = layout_text(ctx, &self.apps_key_hint, small.clone(), dim_color);
@@ -936,7 +1099,7 @@ impl Overlay {
             place(x + 2.0 * caret_gap + caret_size, key, dim_color);
             hits.apps = Some(Rect::from_min_max(
                 Pos2::new(left - edge / 2.0, bar.top()),
-                Pos2::new(bar.right(), bar.bottom()),
+                Pos2::new(right + 16.0 * s, bar.bottom()),
             ));
             right = left - 32.0 * s;
         }
@@ -1505,7 +1668,7 @@ mod tests {
                 .1
                 .x
         };
-        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3"];
+        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12"];
         for pair in order.windows(2) {
             assert!(x_of(pair[0]) < x_of(pair[1]), "{} must be left of {}", pair[0], pair[1]);
         }
@@ -1515,7 +1678,106 @@ mod tests {
         let feeds = hits.feeds.expect("feeds button");
         let apps = hits.apps.expect("apps button");
         assert!(feeds.min.x == 0.0 && feeds.max.x < 960.0, "{feeds:?}");
-        assert!(apps.max.x == 1920.0 && apps.min.x > 960.0, "{apps:?}");
+        let settings = hits.settings.expect("settings button");
+        assert!(settings.max.x == 1920.0 && settings.min.x > 960.0, "{settings:?}");
+        assert!(apps.min.x > 960.0 && apps.max.x <= settings.min.x + 16.0 + 1.0, "{apps:?} vs {settings:?}");
+    }
+
+    #[test]
+    fn top_bar_settings_hint_is_always_present_and_follows_the_key() {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("Cam Link", None);
+        overlay.update_osd_info("Cam Link", 1920, 1080, true);
+        overlay.set_settings_key_hint("Shift+F11");
+        overlay.show_osd();
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.apps.is_none());
+        assert!(hits.settings.is_some());
+        assert!(joined(&texts).contains("Settings"));
+        assert!(joined(&texts).contains("Shift+F11"));
+    }
+
+    #[test]
+    fn no_sources_hint_is_centred_and_uses_the_settings_key() {
+        let mut overlay = Overlay::default();
+        overlay.set_settings_key_hint("Shift+F11");
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(!joined(&texts).contains("No sources"));
+        let generation = overlay.state_generation;
+        overlay.set_no_sources(true);
+        assert!(overlay.state_generation > generation);
+        let (_, texts) = rendered_bar(&overlay);
+        let hint = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("No sources"))
+            .expect("hint drawn");
+        assert!(hint.0.contains("press Shift+F11 to add one"), "{}", hint.0);
+        let cx = hint.1.x + hint.2.x / 2.0;
+        let cy = hint.1.y + hint.2.y / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+        overlay.set_no_sources(false);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(!joined(&texts).contains("No sources"));
+    }
+
+    // Ticket 10: the capture-problem line is drawn centred, bumps the
+    // generation only on change, and clears.
+    #[test]
+    fn capture_problem_is_centred_and_cleared() {
+        let mut overlay = Overlay::default();
+        let problem = "Cam Link is in use in another Project X window".to_string();
+        let generation = overlay.state_generation;
+        overlay.set_capture_problem(Some(problem.clone()));
+        assert!(overlay.state_generation > generation);
+        assert_eq!(overlay.capture_problem(), Some(problem.as_str()));
+        let (_, texts) = rendered_bar(&overlay);
+        let drawn = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("in use in another Project X window"))
+            .expect("problem line drawn");
+        let cx = drawn.1.x + drawn.2.x / 2.0;
+        let cy = drawn.1.y + drawn.2.y / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+        // Setting the same value again does not bump the generation.
+        let generation = overlay.state_generation;
+        overlay.set_capture_problem(Some(problem.clone()));
+        assert_eq!(overlay.state_generation, generation);
+        overlay.set_capture_problem(None);
+        assert_eq!(overlay.capture_problem(), None);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(!joined(&texts).contains("in use in another"));
+    }
+
+    // Ticket 11: the transient notice is drawn centred, shows until its
+    // timeout, and drives repaints while visible.
+    #[test]
+    fn notice_is_centred_and_expires() {
+        let mut overlay = Overlay::default();
+        overlay.show_notice("Opening Cam Link in a new window");
+        assert_eq!(overlay.notice(), Some("Opening Cam Link in a new window"));
+        assert!(overlay.needs_repaint(), "a visible notice keeps frames coming");
+        let (_, texts) = rendered_bar(&overlay);
+        let drawn = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("Opening Cam Link in a new window"))
+            .expect("notice drawn");
+        let cx = drawn.1.x + drawn.2.x / 2.0;
+        let cy = drawn.1.y + drawn.2.y / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+
+        // Expiry is pure in `now`: past the timeout the notice is gone and
+        // stops forcing repaints (no clear call needed).
+        let shown = Instant::now();
+        overlay.notice.as_mut().expect("notice set").1 = shown;
+        let before_timeout = shown + Duration::from_millis(NOTICE_TIMEOUT_MS - 1);
+        assert!(overlay.notice_visible_at(before_timeout));
+        let after_timeout = shown + Duration::from_millis(NOTICE_TIMEOUT_MS + 1);
+        assert!(!overlay.notice_visible_at(after_timeout));
+        assert!(overlay.notice().is_some(), "still visible right now");
+
+        // A newer notice replaces the current one.
+        overlay.show_notice("Second notice");
+        assert_eq!(overlay.notice(), Some("Second notice"));
     }
 
     #[test]

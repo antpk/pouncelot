@@ -203,7 +203,7 @@ pub struct ConfigFile {
 // ============================================================
 
 /// V4L2 hardware control overrides for a capture device.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct V4l2Controls {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brightness: Option<i32>,
@@ -220,9 +220,14 @@ pub struct V4l2Controls {
 // ============================================================
 
 /// Single device entry in the YAML config.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigDevice {
     pub name: String,
+    /// Whether this source is active. Disabled sources are dropped from the
+    /// runtime device list (absent from F2, number keys and cycling) but keep
+    /// their settings. Default: true; omitted from serialized YAML when true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     /// V4L2 stable device path from /dev/v4l/by-id/ (empty for gamestream devices).
     #[serde(default)]
     pub by_id: String,
@@ -259,10 +264,19 @@ pub struct ConfigDevice {
     pub gamestream: Option<GameStreamConfig>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 impl ConfigDevice {
     pub fn with_defaults(name: &str, by_id: &str) -> Self {
         Self {
             name: name.to_string(),
+            enabled: true,
             by_id: by_id.to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
@@ -314,7 +328,7 @@ impl ConfigDevice {
 // ============================================================
 
 /// Configuration for the video capture pipeline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PipelineConfig {
     #[serde(default = "default_fps")]
@@ -371,7 +385,7 @@ impl PipelineConfig {
 // ============================================================
 
 /// Audio configuration for capture and playback.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     #[serde(default = "default_audio_enabled")]
@@ -441,7 +455,7 @@ impl AudioConfig {
 // ============================================================
 
 /// Per-device audio settings in the unified config.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceAudioSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -457,7 +471,7 @@ pub struct DeviceAudioSettings {
 // ============================================================
 
 /// Device monitor polling configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MonitorConfig {
     #[serde(default = "default_poll_interval_ms")]
@@ -479,7 +493,7 @@ impl Default for MonitorConfig {
 // ============================================================
 
 /// Persisted application state.
-#[derive(Debug, Copy, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -491,7 +505,7 @@ pub struct State {
 // ============================================================
 
 /// Configuration for creating a window.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowConfig {
     #[serde(default)]
@@ -612,7 +626,7 @@ impl std::fmt::Display for Edge {
 // ============================================================
 
 /// Configuration for numeric key feed switching.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NumericKeyConfig {
     #[serde(default = "default_bool_true")]
@@ -641,7 +655,7 @@ impl Default for NumericKeyConfig {
 // ============================================================
 
 /// Configuration for keyboard cycling commands.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CyclingConfig {
     #[serde(default = "default_bool_true")]
@@ -670,7 +684,7 @@ impl Default for CyclingConfig {
 // ============================================================
 
 /// Configuration for mouse edge detection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeDetectionConfig {
     #[serde(default = "default_bool_true")]
@@ -703,7 +717,7 @@ impl Default for EdgeDetectionConfig {
 // ============================================================
 
 /// Configuration for the pulse confirmation indicator.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PulseConfig {
     #[serde(default = "default_bool_true")]
@@ -732,7 +746,7 @@ impl Default for PulseConfig {
 // ============================================================
 
 /// Complete input configuration for direct-access navigation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     #[serde(default)]
@@ -753,6 +767,11 @@ pub struct InputConfig {
     /// Defaults to "F3"; config changes need an app restart.
     #[serde(default = "default_app_menu_key")]
     pub app_menu_key: String,
+    /// Key name that opens the in-app settings panel (epic 8). Parsed with
+    /// the same syntax as `cycling.next_key`. Defaults to "F12"; caught
+    /// locally only while KVM forwarding is off. Config changes need a restart.
+    #[serde(default = "default_settings_key")]
+    pub settings_key: String,
     /// Show a small fading dot at the pointer position while the system cursor
     /// is hidden, so the pointer stays visible over the video picture.
     /// Defaults to true; config changes need an app restart.
@@ -769,7 +788,47 @@ fn default_feed_menu_key() -> String { "F2".to_string() }
 
 fn default_app_menu_key() -> String { "F3".to_string() }
 
+fn default_settings_key() -> String { "F12".to_string() }
+
 fn default_cursor_dot() -> bool { true }
+
+impl InputConfig {
+    /// The five hotkey bindings as (field path, configured string).
+    pub fn key_bindings(&self) -> [(&'static str, &str); 5] {
+        [
+            ("input.feed_menu_key", self.feed_menu_key.as_str()),
+            ("input.app_menu_key", self.app_menu_key.as_str()),
+            ("input.settings_key", self.settings_key.as_str()),
+            ("input.cycling.next_key", self.cycling.next_key.as_str()),
+            ("input.cycling.prev_key", self.cycling.prev_key.as_str()),
+        ]
+    }
+
+    /// Hotkey rules: every binding must parse, and no two may be the same
+    /// key. The later binding of a clashing pair carries the error.
+    pub fn validate_key_bindings(&self) -> Vec<FieldError> {
+        let mut errors = Vec::new();
+        let mut seen: Vec<(&'static str, String)> = Vec::new();
+        for (path, value) in self.key_bindings() {
+            let Some(canonical) = normalize_key_binding(value) else {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("'{value}' is not a valid key (e.g. F2, Shift+F6, Ctrl+F10, Tab)"),
+                });
+                continue;
+            };
+            if let Some((first, _)) = seen.iter().find(|(_, c)| *c == canonical) {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("'{canonical}' is already used by {first}"),
+                });
+            } else {
+                seen.push((path, canonical));
+            }
+        }
+        errors
+    }
+}
 
 impl Default for InputConfig {
     fn default() -> Self {
@@ -780,10 +839,52 @@ impl Default for InputConfig {
             pulse_confirmation: PulseConfig::default(),
             feed_menu_key: default_feed_menu_key(),
             app_menu_key: default_app_menu_key(),
+            settings_key: default_settings_key(),
             cursor_dot: default_cursor_dot(),
             cursor_dot_in_kvm: default_cursor_dot(),
         }
     }
+}
+
+// ============================================================
+// Key binding syntax
+// ============================================================
+
+/// Key names a hotkey binding may use, in canonical spelling. Mirrors the key
+/// table of `windowing::input::parse_key_name` (a windowing test keeps the two
+/// in sync); the config crate cannot depend on windowing.
+pub const KEY_BINDING_KEYS: [&str; 27] = [
+    "Tab", "Escape", "Enter", "Space", "Left", "Right", "Up", "Down", "Home", "End",
+    "PageUp", "PageDown", "Insert", "Delete", "Backspace", "F1", "F2", "F3", "F4",
+    "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+];
+
+/// Canonical form of a key binding string ("Control+Return" -> "Ctrl+Enter"),
+/// or `None` when it is not valid syntax: an optional single modifier
+/// (Shift, Ctrl/Control, Alt, Meta/Super) followed by one key name. Two
+/// bindings that normalize equal are the same key.
+pub fn normalize_key_binding(name: &str) -> Option<String> {
+    let (modifier, key) = match name.split_once('+') {
+        Some((before, after)) => {
+            let m = match before.trim() {
+                "Shift" => "Shift",
+                "Ctrl" | "Control" => "Ctrl",
+                "Alt" => "Alt",
+                "Meta" | "Super" => "Meta",
+                _ => return None,
+            };
+            (Some(m), after.trim())
+        }
+        None => (None, name.trim()),
+    };
+    let key = if key == "Return" { "Enter" } else { key };
+    if !KEY_BINDING_KEYS.contains(&key) {
+        return None;
+    }
+    Some(match modifier {
+        Some(m) => format!("{m}+{key}"),
+        None => key.to_string(),
+    })
 }
 
 // ============================================================
@@ -794,7 +895,7 @@ impl Default for InputConfig {
 pub const KVM_VALID_BAUD_RATES: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
 
 /// KVM configuration for a single target device.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvmConfig {
     /// Whether KVM input forwarding is enabled for this target.
@@ -892,7 +993,7 @@ pub enum GameStreamCodec {
 /// V4L2 capture card. `device_manager::load_config` enforces that exactly one
 /// of a non-empty `by_id` or a `gamestream` block is present. All fields are
 /// optional — omitted fields fall back to the documented defaults below.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GameStreamConfig {
     /// Hostname or IP address of the GameStream host (required).
@@ -989,13 +1090,29 @@ impl GameStreamConfig {
 }
 
 // ============================================================
+// FieldError
+// ============================================================
+
+/// A single validation failure with a dotted field path, e.g. `"pipeline"`,
+/// `"audio"`, `"devices[0]"`, `"devices[1].name"`, `"devices[0].kvm"`.
+/// Produced by [`AppConfig::validate_all`] so a settings panel can show
+/// inline errors per field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    /// Path of the offending field within the config document.
+    pub path: String,
+    /// Human-readable description of the problem.
+    pub message: String,
+}
+
+// ============================================================
 // AppConfig
 // ============================================================
 
 /// Unified application configuration that aggregates all config sections.
 ///
 /// This is the root config type loaded from `~/.config/project-x/config.yaml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default)]
@@ -1039,6 +1156,182 @@ impl AppConfig {
         }
         true
     }
+
+    /// Collect every configuration problem at once. Never panics and never
+    /// stops at the first error — a settings panel needs the full list to
+    /// mark every offending field.
+    ///
+    /// Rules checked:
+    /// - [`PipelineConfig::validate`] → path `"pipeline"`
+    /// - [`AudioConfig::validate`] → path `"audio"`
+    /// - per device `i`: [`KvmConfig::validate`] (if present) →
+    ///   `"devices[i].kvm"`; [`GameStreamConfig::validate`] (if present) →
+    ///   `"devices[i].gamestream"`; exactly one of a non-empty `by_id` or a
+    ///   `gamestream` block → `"devices[i]"`; non-empty name →
+    ///   `"devices[i].name"`
+    /// - across devices: unique non-empty names (case-sensitive) →
+    ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
+    ///   two devices → `"devices[i].by_id"` on the duplicate.
+    ///
+    /// - hotkeys: each of `input.feed_menu_key`, `app_menu_key`, `settings_key`,
+    ///   `cycling.next_key`, `cycling.prev_key` must parse and no two may be
+    ///   equal -> `"input.<field>"` (e.g. `"input.cycling.next_key"`)
+    ///
+    /// Empty names are skipped by the uniqueness check — the non-empty-name
+    /// rule already reports them.
+    pub fn validate_all(&self) -> Vec<FieldError> {
+        let mut errors = Vec::new();
+
+        if let Err(messages) = self.pipeline.validate() {
+            errors.extend(messages.into_iter().map(|message| FieldError {
+                path: "pipeline".to_string(),
+                message,
+            }));
+        }
+        if let Err(messages) = self.audio.validate() {
+            errors.extend(messages.into_iter().map(|message| FieldError {
+                path: "audio".to_string(),
+                message,
+            }));
+        }
+
+        errors.extend(self.input.validate_key_bindings());
+
+        if self.window.width == 0 {
+            errors.push(FieldError {
+                path: "window.width".to_string(),
+                message: "window width must be greater than 0".to_string(),
+            });
+        }
+        if self.window.height == 0 {
+            errors.push(FieldError {
+                path: "window.height".to_string(),
+                message: "window height must be greater than 0".to_string(),
+            });
+        }
+        if self.monitor.poll_interval_ms == 0 {
+            errors.push(FieldError {
+                path: "monitor.poll_interval_ms".to_string(),
+                message: "poll interval must be greater than 0 ms".to_string(),
+            });
+        }
+
+        for (i, device) in self.devices.iter().enumerate() {
+            if let Some(ref kvm) = device.kvm {
+                if let Err(messages) = kvm.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].kvm", i),
+                        message,
+                    }));
+                }
+            }
+            if let Some(ref gamestream) = device.gamestream {
+                if let Err(messages) = gamestream.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].gamestream", i),
+                        message,
+                    }));
+                }
+            }
+
+            if let Some(res) = device.target_resolution {
+                if res.width == 0 || res.height == 0 {
+                    errors.push(FieldError {
+                        path: format!("devices[{}].target_resolution", i),
+                        message: "resolution width and height must be greater than 0".to_string(),
+                    });
+                }
+            }
+            if let Some(fps) = device.target_fps {
+                if !(1..=240).contains(&fps) {
+                    errors.push(FieldError {
+                        path: format!("devices[{}].target_fps", i),
+                        message: format!("target_fps must be between 1 and 240 (got {fps})"),
+                    });
+                }
+            }
+            if let Some(ref gamestream) = device.gamestream {
+                let res = gamestream.resolution;
+                if res.width == 0 || res.height == 0 {
+                    errors.push(FieldError {
+                        path: format!("devices[{}].gamestream.resolution", i),
+                        message: "resolution width and height must be greater than 0".to_string(),
+                    });
+                }
+            }
+
+            let has_by_id = !device.by_id.trim().is_empty();
+            let has_gamestream = device.gamestream.is_some();
+            if has_by_id == has_gamestream {
+                let message = if has_by_id {
+                    "specify either by_id (V4L2 capture card) or a gamestream block (network feed), not both".to_string()
+                } else {
+                    "missing feed source — set by_id (V4L2 capture card) or a gamestream block".to_string()
+                };
+                errors.push(FieldError {
+                    path: format!("devices[{}]", i),
+                    message,
+                });
+            }
+
+            if device.name.trim().is_empty() {
+                errors.push(FieldError {
+                    path: format!("devices[{}].name", i),
+                    message: "name must not be empty".to_string(),
+                });
+            }
+        }
+
+        // Cross-device uniqueness (case-sensitive names; non-empty by_id only).
+        let mut seen_names: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut seen_by_ids: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for (i, device) in self.devices.iter().enumerate() {
+            if !device.name.trim().is_empty() {
+                match seen_names.get(device.name.as_str()) {
+                    Some(&first) => errors.push(FieldError {
+                        path: format!("devices[{}].name", i),
+                        message: format!(
+                            "duplicate device name '{}' (first used by devices[{}])",
+                            device.name, first
+                        ),
+                    }),
+                    None => {
+                        seen_names.insert(device.name.as_str(), i);
+                    }
+                }
+            }
+            let by_id = device.by_id.trim();
+            if !by_id.is_empty() {
+                match seen_by_ids.get(by_id) {
+                    Some(&first) => errors.push(FieldError {
+                        path: format!("devices[{}].by_id", i),
+                        message: format!(
+                            "by_id '{}' is already used by devices[{}]",
+                            device.by_id, first
+                        ),
+                    }),
+                    None => {
+                        seen_by_ids.insert(by_id, i);
+                    }
+                }
+            }
+        }
+
+        errors
+    }
+
+    /// Indices (into `self.devices`) of the enabled devices — the runtime
+    /// feed order once disabled sources are dropped.
+    pub fn active_device_indices(&self) -> Vec<usize> {
+        self.devices
+            .iter()
+            .enumerate()
+            .filter(|(_, device)| device.enabled)
+            .map(|(i, _)| i)
+            .collect()
+    }
 }
 
 // ============================================================
@@ -1064,6 +1357,11 @@ mod tests {
             serde_yaml_ng::from_str("feed_menu_key: Shift+F6\napp_menu_key: F7\n").unwrap();
         assert_eq!(custom.feed_menu_key, "Shift+F6");
         assert_eq!(custom.app_menu_key, "F7");
+
+        assert_eq!(input.settings_key, "F12");
+        assert_eq!(omitted.settings_key, "F12");
+        let custom: InputConfig = serde_yaml_ng::from_str("settings_key: Shift+F11\n").unwrap();
+        assert_eq!(custom.settings_key, "Shift+F11");
     }
 
     // The cursor dot is on by default and can be turned off from YAML.
@@ -1388,5 +1686,320 @@ gamestream:
         let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(device.by_id, "");
         assert!(device.gamestream.is_some());
+    }
+
+    // ============================================================
+    // Story 0 (epic 8): enabled flag, validate_all, active_device_indices
+    // ============================================================
+
+    #[test]
+    fn device_enabled_defaults_to_true_and_round_trips() {
+        // Omitted → true.
+        let yaml = "name: \"Cam\"\nby_id: \"/dev/v4l/by-id/cam\"\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(device.enabled);
+        assert!(ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam").enabled);
+
+        // Explicit false parses back as false.
+        let yaml = "name: \"Cam\"\nby_id: \"/dev/v4l/by-id/cam\"\nenabled: false\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(!device.enabled);
+    }
+
+    #[test]
+    fn device_enabled_true_is_not_serialized() {
+        // enabled: true is the default, so it must never appear in YAML output.
+        let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        let yaml = serde_yaml_ng::to_string(&device).expect("serialize");
+        assert!(
+            !yaml.contains("enabled"),
+            "enabled: true must be skipped in serialization, got:\n{}",
+            yaml
+        );
+
+        // enabled: false IS emitted.
+        let mut device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        device.enabled = false;
+        let yaml = serde_yaml_ng::to_string(&device).expect("serialize");
+        assert!(yaml.contains("enabled: false"), "got:\n{}", yaml);
+
+        // ... and survives a round trip.
+        let parsed: ConfigDevice = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.name, "Cam");
+        assert_eq!(parsed.by_id, "/dev/v4l/by-id/cam");
+    }
+
+    fn test_device(name: &str, by_id: &str) -> ConfigDevice {
+        ConfigDevice::with_defaults(name, by_id)
+    }
+
+    #[test]
+    fn validate_all_reports_pipeline_and_audio_errors() {
+        let mut config = AppConfig::default();
+        assert!(config.validate_all().is_empty());
+
+        config.pipeline.fps = 0;
+        config.audio.sample_rate = 1_000;
+        let errors = config.validate_all();
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"pipeline"), "got paths: {:?}", paths);
+        assert!(paths.contains(&"audio"), "got paths: {:?}", paths);
+        assert!(errors.iter().all(|e| !e.message.is_empty()));
+    }
+
+    #[test]
+    fn validate_all_reports_kvm_and_gamestream_errors() {
+        // KVM with an invalid baud rate.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Cam", "/dev/v4l/by-id/cam");
+        let mut kvm = KvmConfig::default();
+        kvm.enabled = true;
+        kvm.baud_rate = 1234;
+        device.kvm = Some(kvm);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].kvm"),
+            "got: {:?}",
+            errors
+        );
+
+        // GameStream with a zero bitrate.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Office PC", "");
+        let mut gs = GameStreamConfig::default();
+        gs.host = "192.168.1.50".to_string();
+        gs.bitrate_kbps = 0;
+        device.gamestream = Some(gs);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].gamestream"),
+            "got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn validate_all_enforces_by_id_xor_gamestream_and_names() {
+        // Both by_id and gamestream → error on the device itself.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Cam", "/dev/v4l/by-id/cam");
+        let mut gs = GameStreamConfig::default();
+        gs.host = "192.168.1.50".to_string();
+        device.gamestream = Some(gs);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0]"),
+            "both sources set, got: {:?}",
+            errors
+        );
+
+        // Neither by_id nor gamestream → error on the device itself.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Empty", ""));
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0]"),
+            "no source set, got: {:?}",
+            errors
+        );
+
+        // Empty name → error on devices[i].name.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("", "/dev/v4l/by-id/cam"));
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].name"),
+            "got: {:?}",
+            errors
+        );
+
+        // Duplicate names (case-sensitive) → error on the later device.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Cam", "/dev/v4l/by-id/cam"));
+        config.devices.push(test_device("cam", "/dev/v4l/by-id/cam2"));
+        assert!(
+            config.validate_all().is_empty(),
+            "'Cam' and 'cam' differ case-sensitively and must not clash"
+        );
+        config.devices.push(test_device("CAM", "/dev/v4l/by-id/cam3"));
+        config.devices.push(test_device("Cam", "/dev/v4l/by-id/cam4"));
+        let errors = config.validate_all();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "devices[3].name" && e.message.contains("Cam")),
+            "duplicate name not reported, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn validate_all_rejects_zero_sizes_rates_and_intervals() {
+        let mut config = AppConfig::default();
+        config.devices = vec![ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a")];
+        assert!(config.validate_all().is_empty());
+
+        config.window.width = 0;
+        config.window.height = 0;
+        config.monitor.poll_interval_ms = 0;
+        config.devices[0].target_resolution = Some(TargetResolution { width: 0, height: 1080 });
+        config.devices[0].target_fps = Some(0);
+        let paths: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        for expected in [
+            "window.width",
+            "window.height",
+            "monitor.poll_interval_ms",
+            "devices[0].target_resolution",
+            "devices[0].target_fps",
+        ] {
+            assert!(paths.iter().any(|p| p == expected), "missing {expected}: {paths:?}");
+        }
+
+        config.devices[0].target_fps = Some(241);
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0].target_fps"));
+        config.devices[0].target_fps = Some(240);
+        config.devices[0].target_resolution = Some(TargetResolution { width: 1920, height: 0 });
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0].target_resolution"));
+    }
+
+    #[test]
+    fn validate_all_rejects_zero_gamestream_resolution() {
+        let mut config = AppConfig::default();
+        let mut dev = ConfigDevice::with_defaults("N", "");
+        let mut gs = GameStreamConfig::default();
+        gs.host = "10.0.0.2".to_string();
+        gs.resolution = TargetResolution { width: 0, height: 0 };
+        dev.gamestream = Some(gs);
+        config.devices = vec![dev];
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0].gamestream.resolution"));
+    }
+
+    #[test]
+    fn validate_all_reports_duplicate_by_id() {
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Cam A", "/dev/v4l/by-id/shared"));
+        config.devices.push(test_device("Cam B", "/dev/v4l/by-id/shared"));
+        let errors = config.validate_all();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "devices[1].by_id" && e.message.contains("shared")),
+            "got: {:?}",
+            errors
+        );
+
+        // GameStream devices have empty by_id — two of them must not clash.
+        let mut config = AppConfig::default();
+        let mut a = test_device("PC A", "");
+        let mut gs_a = GameStreamConfig::default();
+        gs_a.host = "192.168.1.50".to_string();
+        a.gamestream = Some(gs_a);
+        let mut b = test_device("PC B", "");
+        let mut gs_b = GameStreamConfig::default();
+        gs_b.host = "192.168.1.51".to_string();
+        b.gamestream = Some(gs_b);
+        config.devices.push(a);
+        config.devices.push(b);
+        assert!(config.validate_all().is_empty());
+    }
+
+    #[test]
+    fn validate_all_collects_every_rule_at_once() {
+        // One broken config exercising every rule; all paths must appear.
+        let mut config = AppConfig::default();
+        config.pipeline.buffer_count = 0;
+        config.audio.channels = 0;
+
+        let mut bad_kvm = test_device("Bad KVM", "/dev/v4l/by-id/kvm");
+        let mut kvm = KvmConfig::default();
+        kvm.enabled = true;
+        kvm.baud_rate = 7;
+        bad_kvm.kvm = Some(kvm);
+        config.devices.push(bad_kvm);
+
+        let mut both = test_device("Both", "/dev/v4l/by-id/both");
+        both.gamestream = Some(GameStreamConfig::default());
+        config.devices.push(both);
+
+        config.devices.push(test_device("Dup", "/dev/v4l/by-id/dup"));
+        config.devices.push(test_device("Dup", "/dev/v4l/by-id/dup"));
+        config.devices.push(test_device("", "/dev/v4l/by-id/dup3"));
+        config.devices.push(test_device("No Source", ""));
+
+        let errors = config.validate_all();
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        for expected in [
+            "pipeline",
+            "audio",
+            "devices[0].kvm",
+            "devices[1]",
+            "devices[3].name",
+            "devices[3].by_id",
+            "devices[4].name",
+            "devices[5]",
+        ] {
+            assert!(paths.contains(&expected), "missing {:?} in {:?}", expected, paths);
+        }
+    }
+
+    #[test]
+    fn active_device_indices_skips_disabled_devices() {
+        let mut config = AppConfig::default();
+        let mut a = test_device("A", "/dev/v4l/by-id/a");
+        let mut b = test_device("B", "/dev/v4l/by-id/b");
+        let mut c = test_device("C", "/dev/v4l/by-id/c");
+        b.enabled = false;
+        config.devices.push(a);
+        config.devices.push(b);
+        config.devices.push(c);
+        assert_eq!(config.active_device_indices(), vec![0, 2]);
+
+        // All disabled → empty.
+        for device in &mut config.devices {
+            device.enabled = false;
+        }
+        assert!(config.active_device_indices().is_empty());
+    }
+
+    #[test]
+    fn normalize_key_binding_canonicalizes_and_rejects() {
+        assert_eq!(normalize_key_binding("F2").as_deref(), Some("F2"));
+        assert_eq!(normalize_key_binding("Control+Return").as_deref(), Some("Ctrl+Enter"));
+        assert_eq!(normalize_key_binding(" Shift + Tab ").as_deref(), Some("Shift+Tab"));
+        assert_eq!(normalize_key_binding("Super+F1").as_deref(), Some("Meta+F1"));
+        assert_eq!(normalize_key_binding("F13"), None);
+        assert_eq!(normalize_key_binding("Hyper+F1"), None);
+        assert_eq!(normalize_key_binding(""), None);
+        assert_eq!(normalize_key_binding("Ctrl+Shift+F1"), None);
+    }
+
+    #[test]
+    fn validate_all_accepts_default_hotkeys() {
+        assert!(AppConfig::default().validate_all().is_empty());
+    }
+
+    #[test]
+    fn validate_all_reports_invalid_and_duplicate_hotkeys() {
+        let mut config = AppConfig::default();
+        config.input.app_menu_key = "F13".to_string();
+        let errors = config.validate_all();
+        assert!(errors.iter().any(|e| e.path == "input.app_menu_key"), "got: {errors:?}");
+
+        let mut config = AppConfig::default();
+        config.input.settings_key = "F2".to_string(); // clashes with feed_menu_key
+        let errors = config.validate_all();
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert_eq!(errors[0].path, "input.settings_key");
+
+        // Aliases of the same key clash too; cycling keys are checked.
+        let mut config = AppConfig::default();
+        config.input.feed_menu_key = "Control+Return".to_string();
+        config.input.cycling.next_key = "Ctrl+Enter".to_string();
+        let errors = config.validate_all();
+        assert!(errors.iter().any(|e| e.path == "input.cycling.next_key"), "got: {errors:?}");
     }
 }

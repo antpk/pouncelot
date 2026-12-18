@@ -962,6 +962,89 @@ pub fn enumerate_formats(fd: RawFd) -> Result<Vec<SupportedFormat>, String> {
     Ok(formats)
 }
 
+/// Query the modes supported by the capture device at `path`.
+///
+/// Opens the device read/write (non-blocking, close-on-exec — the same flags
+/// the capture provider uses), enumerates formats with [`enumerate_formats`],
+/// and closes the fd on every path, including error paths. Never sets a
+/// format and never starts streaming: only enumeration ioctls are issued.
+pub fn query_device_modes(path: &str) -> Result<Vec<SupportedFormat>, String> {
+    let c_path = std::ffi::CString::new(path).map_err(|_| "Invalid device path")?;
+    let fd = unsafe {
+        libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC)
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        error!("Failed to open '{}': {}", path, err);
+        return Err(format!("Failed to open '{}': {}", path, err));
+    }
+
+    // Close the fd on every path, including enumerate_formats errors.
+    let result = enumerate_formats(fd);
+    unsafe {
+        libc::close(fd);
+    }
+
+    match &result {
+        Ok(formats) => debug!("Query {}: {} formats", path, formats.len()),
+        Err(e) => warn!("Failed to enumerate modes for '{}': {}", path, e),
+    }
+    result
+}
+
+/// Flatten enumerated formats into plain `(format_name, width, height, fps)`
+/// tuples — one entry per [`FrameSize`] — for consumers that must not depend
+/// on core_pipeline types (the app converts these into editor data).
+///
+/// `format_name` comes from [`pixelformat_to_name`]; for fourccs it does not
+/// know ("UNKNOWN") it falls back to the raw fourcc spelling
+/// ([`pixelformat_to_string`]).
+///
+/// Orientation note: the [`Fraction`] values in [`FrameSize::intervals`] are
+/// *already* frames per second — [`interval_to_fps`] inverts the kernel's
+/// time-per-frame fraction during enumeration — so `as_f64()` needs no
+/// further conversion here. Each fps is rounded to the nearest whole number;
+/// zero/invalid values are dropped, duplicates removed, and the list sorted
+/// descending.
+pub fn flatten_modes(formats: &[SupportedFormat]) -> Vec<(String, u32, u32, Vec<u32>)> {
+    formats
+        .iter()
+        .map(|fmt| {
+            let name = pixelformat_to_name(fmt.pixelformat);
+            let format_name = if name.is_empty() || name == "UNKNOWN" {
+                pixelformat_to_string(fmt.pixelformat)
+            } else {
+                name.to_string()
+            };
+            (format_name, &fmt.frame_sizes)
+        })
+        .flat_map(|(format_name, frame_sizes)| {
+            frame_sizes.iter().map(move |fs| {
+                let mut fps: Vec<u32> = fs
+                    .intervals
+                    .iter()
+                    .filter_map(|iv| {
+                        let v = iv.as_f64();
+                        if !v.is_finite() || v <= 0.0 {
+                            return None;
+                        }
+                        let rounded = v.round() as u32;
+                        if rounded == 0 {
+                            None
+                        } else {
+                            Some(rounded)
+                        }
+                    })
+                    .collect();
+                fps.sort_unstable();
+                fps.dedup();
+                fps.reverse();
+                (format_name.clone(), fs.width, fs.height, fps)
+            })
+        })
+        .collect()
+}
+
 /// Enumerate frame sizes for a given pixel format.
 pub fn enumerate_frame_sizes(
     fd: RawFd,
@@ -4442,6 +4525,89 @@ mod tests {
             classify_raw_buffer_layout(1_000_000, 640, 0),
             RawBufferLayout::TooSmall
         );
+    }
+
+    // ---- Story 9 backend: card mode enumeration helpers ----
+
+    #[test]
+    fn test_flatten_modes_basic_and_rounding() {
+        // make_format takes kernel-shaped intervals (seconds per frame).
+        let formats = vec![make_format(
+            V4L2_PIX_FMT_NV12,
+            "NV12",
+            vec![
+                (1920, 1080, vec![(1, 60)]),      // 1/60 s -> 60 fps
+                (1280, 720, vec![(1001, 60000)]), // 1001/60000 s -> 59.94 -> 60
+            ],
+        )];
+        let flat = flatten_modes(&formats);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0], ("NV12".to_string(), 1920, 1080, vec![60]));
+        assert_eq!(flat[1], ("NV12".to_string(), 1280, 720, vec![60]));
+    }
+
+    #[test]
+    fn test_flatten_modes_dedupes_and_sorts_descending() {
+        // Duplicate kernel intervals and the NTSC 59.94 duplicate collapse
+        // into one deduped, descending list.
+        let formats = vec![make_format(
+            V4L2_PIX_FMT_YUYV,
+            "YUYV",
+            vec![(640, 480, vec![(1, 60), (1, 60), (1001, 60000), (1, 30)])],
+        )];
+        let flat = flatten_modes(&formats);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].0, "YUYV");
+        assert_eq!(flat[0].3, vec![60, 30]);
+    }
+
+    #[test]
+    fn test_flatten_modes_drops_zero_and_invalid_fps() {
+        // Build the struct directly: make_format's interval_to_fps already
+        // drops degenerate kernel intervals, but a stored Fraction can still
+        // be zero or have a zero denominator.
+        let formats = vec![SupportedFormat {
+            pixelformat: V4L2_PIX_FMT_MJPEG,
+            description: "MJPEG".to_string(),
+            frame_sizes: vec![FrameSize {
+                width: 1920,
+                height: 1080,
+                intervals: vec![
+                    Fraction { numerator: 0, denominator: 60 }, // 0 fps -> dropped
+                    Fraction { numerator: 60, denominator: 0 }, // invalid -> dropped
+                    Fraction { numerator: 30, denominator: 1 }, // 30 fps
+                ],
+            }],
+        }];
+        let flat = flatten_modes(&formats);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].3, vec![30]);
+    }
+
+    #[test]
+    fn test_flatten_modes_unknown_fourcc_falls_back_to_spelling() {
+        // pixelformat_to_name reports "UNKNOWN" for fourccs it does not
+        // know; flatten_modes falls back to the raw fourcc spelling.
+        // 0x30314752 = 'R','G','1','0' little-endian -> "RG10".
+        let formats = vec![make_format(0x30314752, "RG10", vec![(1920, 1080, vec![(1, 30)])])];
+        let flat = flatten_modes(&formats);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].0, "RG10");
+    }
+
+    #[test]
+    fn test_flatten_modes_empty() {
+        assert!(flatten_modes(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_query_device_modes_nonexistent_path() {
+        // Opening a nonexistent device must return Err, not panic.
+        let result = query_device_modes("/nonexistent/video99");
+        assert!(result.is_err());
+        // A path containing a NUL cannot become a CString: also Err, not panic.
+        let result = query_device_modes("/dev/video\099");
+        assert!(result.is_err());
     }
 
 }

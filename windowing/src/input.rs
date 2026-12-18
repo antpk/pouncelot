@@ -85,6 +85,8 @@ pub struct InputConfig {
     pub feed_menu_key: String,
     /// Key name that toggles the overlay apps list (stories 5.2, 5.5), e.g. "F3".
     pub app_menu_key: String,
+    /// Key name that opens the settings panel (epic 8), e.g. "F12".
+    pub settings_key: String,
     /// Show a fading dot at the pointer while the system cursor is hidden.
     pub cursor_dot: bool,
     /// Show the dot while KVM input forwarding is active.
@@ -100,6 +102,7 @@ impl Default for InputConfig {
             pulse_confirmation: PulseConfig::default(),
             feed_menu_key: "F2".to_string(),
             app_menu_key: "F3".to_string(),
+            settings_key: "F12".to_string(),
             cursor_dot: true,
             cursor_dot_in_kvm: true,
         }
@@ -126,6 +129,7 @@ impl InputConfig {
             pulse_confirmation: app.pulse_confirmation,
             feed_menu_key: app.feed_menu_key,
             app_menu_key: app.app_menu_key,
+            settings_key: app.settings_key,
             cursor_dot: app.cursor_dot,
             cursor_dot_in_kvm: app.cursor_dot_in_kvm,
         }
@@ -179,6 +183,13 @@ impl InputManager {
             last_mouse_pos: None,
             active_edges: HashSet::new(),
         }
+    }
+
+    /// Replace the runtime config (live settings apply). Modifier state, the
+    /// debouncer and the currently active edges are kept, so a save never
+    /// drops a held modifier or fakes an edge exit.
+    pub fn set_config(&mut self, config: InputConfig) {
+        self.config = config;
     }
 
     pub fn update_modifiers(&mut self, modifiers: ModifiersState) {
@@ -350,6 +361,11 @@ mod tests {
         let cfg = InputConfig::default();
         assert_eq!(cfg.feed_menu_key, "F2");
         assert_eq!(cfg.app_menu_key, "F3");
+        assert_eq!(cfg.settings_key, "F12");
+        assert_eq!(
+            parse_key_name(&cfg.settings_key),
+            Some(ParsedKey { code: KeyCode::F12, required_modifier: None })
+        );
         assert_eq!(
             parse_key_name(&cfg.feed_menu_key),
             Some(ParsedKey { code: KeyCode::F2, required_modifier: None })
@@ -464,6 +480,7 @@ mod tests {
             },
             feed_menu_key: "Shift+F6".to_string(),
             app_menu_key: "F7".to_string(),
+            settings_key: "Shift+F11".to_string(),
             cursor_dot: false,
             cursor_dot_in_kvm: true,
         };
@@ -471,6 +488,7 @@ mod tests {
         assert_eq!(runtime.edge_detection.edge_width, 50);
         assert_eq!(runtime.feed_menu_key, "Shift+F6");
         assert_eq!(runtime.app_menu_key, "F7");
+        assert_eq!(runtime.settings_key, "Shift+F11");
         assert_eq!(runtime.pulse_confirmation.color, "red");
         assert_eq!(runtime.pulse_confirmation.duration_ms, 500);
         assert!(!runtime.cursor_dot);

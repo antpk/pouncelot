@@ -20,6 +20,7 @@
 #   - target_resolution: "WxH" or { width: W, height: H }
 #     e.g. "2560x1440" or { width: 2560, height: 1440 } (default: 1920x1080)
 #   - target_fps: 1-120 (default: 60)
+#   - enabled: false  hides the source from F2 and number keys but keeps its settings
 #
 # Optional V4L2 hardware control overrides:
 #   - brightness: 0-255 (device native range, typically 127 = neutral)
@@ -114,6 +115,10 @@ window:
 # ============================================================
 # Controls keyboard and mouse navigation behavior.
 input:
+  # Key that opens the in-app settings panel (default F12). Like F2/F3 it is
+  # caught locally only while KVM forwarding is off. Needs an app restart.
+  settings_key: "F12"
+
   # Numeric key feed switching (0-9 keys)
   numeric_keys:
     enabled: true

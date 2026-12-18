@@ -1,0 +1,174 @@
+# Epic 8: In-App Configuration. Design: ../epic-in-app-configuration.md
+# Batch 1 = ids 0-4 (open the panel, manage capture-card sources, save, restart).
+# Batch 2 = ids 5-8. Id 9 is optional.
+
+[[entry]]
+id = 0
+type = "story"
+title = "Config save path, enabled flag and validate_all"
+description = """Pure logic, no UI. In project-x-config / device_manager:
+- Add `enabled: bool` to `ConfigDevice` (serde default true, skip_serializing_if true). When the runtime device list is built at startup, leave out disabled devices so they are absent from F2, number keys and cycling. Document it in sample_config.yaml and SAMPLE_CONFIG.
+- `AppConfig::validate_all() -> Vec<FieldError { path, message }>`: runs the existing PipelineConfig/AudioConfig/KvmConfig/GameStreamConfig validate(), the by_id XOR gamestream rule, unique non-empty names, no by_id used by two sources, and a valid key name for every hotkey. It never panics.
+- `save_config(path, &AppConfig) -> Result<SaveOutcome, SaveError>`: validate_all, then serialize with serde_yaml_ng omitting defaults, write `<path>.tmp`, fsync, rename. Copy the existing file to `config.yaml.orig` if that doesn't exist yet, otherwise to `config.yaml.bak`. Re-load the result with `load_config` and return an error if it fails.
+- Helpers: `remap_active_feed(old_order, new_order, active) -> Option<usize>` for state.yaml, and a rename that moves the `audio.per_device` key.
+- Detect a config changed on disk since load (mtime + content hash) so callers can warn."""
+verify = "Unit tests: round-trip sample_config.yaml and SAMPLE_CONFIG through save_config then load_config to an equal AppConfig; a disabled device is absent from the runtime list; validate_all reports every rule with a field path; .orig is written on the first save and .bak afterwards; save into a read-only dir returns Err and leaves the original untouched; remap_active_feed covers reorder, removal and disable. make native-test passes."
+covers = ["R1", "R4"]
+after = []
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 1
+type = "story"
+title = "Settings panel shell"
+description = """In windowing (+ cli_interface for restart):
+- Add `input.settings_key` (default "F12") to InputConfig in project-x-config and parse it with parse_key_name like feed_menu_key. Open with it, the new clickable "⚙ Settings F12" hint at the right of the top bar, and a last "＋ Add or edit sources…" row in the F2 list. Caught locally only while KVM forwarding is off, like F2/F3.
+- Centered modal egui panel in overlay style (black ~235 alpha, 12 px corners, cyan selection, 48 px rows at ui_scale 1). Left nav: Sources, Display, Input & hotkeys, KVM, Audio, Advanced. The sections are placeholders, filled in by stories 2-6.
+- Opening it pauses KVM forwarding the same way switch_feed does (flush pending releases first); closing restores the previous state.
+- Key routing: while the panel is open, all keys go to egui (first egui TextEdit in the app); local shortcuts (quit, Q double-tap, number keys, Tab cycling, screenshot) are suppressed; Esc closes the panel and Ctrl+S saves.
+- Working copy of AppConfig + dirty tracking; footer Save / Discard; Esc on a dirty copy asks Save / Discard / Keep editing.
+- Save calls save_config on a worker thread (never on the winit callback). It shows inline errors from validate_all, and on success "Saved · Restart now".
+- Restart now re-executes `$APPIMAGE` if set, else current_exe, with the same args, then exits cleanly (KVM released, capture stopped). It comes back on the same feed through state.yaml."""
+verify = "Xvfb windowing tests: F12 opens and closes; KVM is paused while open and restored after; typing in a TextEdit sends nothing to the KVM sink and triggers no quit/switch shortcut; Esc on dirty shows the prompt; save runs off-thread. overlay_gpu_render PNG of the open panel reviewed. Restart re-exec tested with a fake exe path."
+covers = ["R1", "R4"]
+after = [{ ticket = 0, needs = "save_config and validate_all (only for the Save/Restart wiring; the panel itself can be built in parallel)" }]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Sources list: reorder, disable, duplicate, remove"
+description = """Sources section of the panel: list in F2 order (= number-key order) with presence dots from FeedTable status, Card/Remote tag, disabled rows dimmed with an enabled toggle. Add source opens the add flow (story 3 for cards; remote stub until story 7). Alt+↑/↓ and up/down buttons reorder; Duplicate creates "Name (copy)"; Remove asks to confirm and can be undone until Save. A rename moves audio.per_device; on save, state.yaml active feed is remapped with remap_active_feed. Editing a selected source shows the editor on the right (stories 3/4/7)."""
+verify = "Unit tests on the list model (reorder, duplicate, remove, undo, disable, rename-migrates-audio-key). Xvfb test: reorder plus save writes devices in the new order and state.yaml points at the same source. PNG dump reviewed."
+covers = ["R1"]
+after = [{ ticket = 1, needs = "the settings panel shell" }]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Capture card editor and Add flow"
+description = """Add a capture card: the picker lists /dev/v4l/by-id devices from discovery::enumerate_devices + DeviceRegistry::suggest_new_devices (on a worker thread, refreshed on hot-plug via the device monitor), with already-configured ones marked "Already source N". The name defaults to the parsed card name. Editor fields: name, device (picker; a configured but unplugged card keeps its path with a grey dot and a 'not connected' hint), format Auto/NV12/YUYV/MJPEG (Auto = omit preferred_format), resolution presets 1080p/1440p/4K plus custom WxH, fps 30/60/custom, yuv colour range and matrix, V4L2 controls (each a slider plus a 'Device default' checkbox that writes null), audio enabled and input device. Invalid values show inline errors from validate_all."""
+verify = "Unit tests for the field-to-ConfigDevice mapping (Auto omits preferred_format, Device default writes null). Real-camera check with make dev-test: add the /dev/video0 by-id card via the panel, save, restart, it streams. PNG dump reviewed."
+covers = ["R1"]
+after = [{ ticket = 2, needs = "the sources list" }]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Per-source KVM fields (host side only)"
+description = """KVM block in the capture-card editor: enabled toggle, a serial port picker listing /dev/serial/by-id/* (free text also allowed), and a baud dropdown limited to KVM_VALID_BAUD_RATES with the fixed hint "Must match the baud the CH9329 is already set to. Project X never writes device settings." Two sources on one port gives a warning, not an error. GameStream sources show only the toggle. The KVM section shows default_mode (relative/absolute) and a read-only table of which source uses which port. keyboard_release_delay_ms is not shown.
+HARD RULE: no SetConfig / SET_PARA_CFG / GetConfig / Reset command is sent from any panel code path; do not modify input_forwarder."""
+verify = "Unit tests: the baud dropdown cannot produce an invalid rate; shared-port warning. grep confirms no panel code references SetConfig, Reset or build_set_config_frame. input_forwarder is unchanged in the diff."
+covers = ["R1", "R3"]
+after = [{ ticket = 3, needs = "the capture card editor" }]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 5
+type = "story"
+title = "First-run welcome screen"
+description = """When config.yaml does not exist, do not write SAMPLE_CONFIG and exit. Start the window with an empty in-memory AppConfig and show a welcome screen: a short intro, detected capture cards (by-id, presence dot, tick to add, editable name), "Add a remote PC" (opens the story 7 flow when it exists, host/port fields until then), and a Start button. Start saves config.yaml through save_config and restarts. Also make the app run with zero enabled sources: a "No sources — press F12 to add one" message instead of a capture error. Keep `project-x --generate-config` or similar for writing the commented sample if a CLI user wants it."""
+verify = "Run with PROJECT_X_CONFIG pointing at a missing file under Xvfb: welcome screen shows (PNG dump), Start with one detected card writes a valid config. Run with a config that has every device disabled: no crash, the no-sources message shows. The SAMPLE_CONFIG parse test still passes."
+covers = ["R2"]
+after = [{ ticket = 3, needs = "the capture card picker and save path" }]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Global sections: Display, Input & hotkeys, Audio, Advanced"
+description = """Display: window size, position, monitor index, decorationless, screenshot folder, cursor_dot, cursor_dot_in_kvm. Input & hotkeys: feed_menu_key (F2), app_menu_key (F3), settings_key (F12), next/prev cycling, a press-a-key capture field (Esc cancels, Backspace clears) with conflict detection across all bindings, numeric mapping, KVM toggle_window, edge detection, pulse. Audio: global enabled, output device, sample rate, channels, capture latency. Advanced: pipeline fps, buffer_count, latency_target_ms, monitor poll_interval_ms, and a row showing the config path. Every field validated by validate_all."""
+verify = "Unit tests: key capture produces parse_key_name-compatible strings; a conflicting binding blocks save. Round-trip test that changing each field survives save and load. PNG dump of each section reviewed."
+covers = ["R1"]
+after = [{ ticket = 1, needs = "the settings panel shell" }]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 7
+type = "story"
+title = "Remote PC editor and in-app pairing"
+description = """Add or edit a GameStream source: name, host, port, status pill (Paired / Not paired / Unreachable). Pair runs gamestream_client::pairing on a worker thread, shows the PIN large with "Enter this PIN in Sunshine's web UI on HOST", and has Cancel and a timeout. On success the pinned cert is saved as in the CLI flow; Unpair removes it. Once reachable and paired, the default app dropdown and a reorderable 'apps in F3' checklist are filled from the host's app list; otherwise they are free text. Also resolution, fps, bitrate, codec, and a KVM toggle only. The `project-x pair` CLI keeps working."""
+verify = "Unit tests with gamestream_client test_support fakes: pair success, wrong PIN/timeout, cancel, app list fill, offline falls back to free text. Live pairing check against a Sunshine host (my-server or my-workstation) needs the user to enter the PIN, so it's HITL."
+covers = ["R1"]
+after = [{ ticket = 2, needs = "the sources list" }]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 8
+type = "story"
+title = "Live apply without restart"
+description = """Apply saved changes without a restart where possible: cursor-dot options and hotkeys immediately; adding, removing, reordering or disabling a source by letting FeedTable and device_count grow and shrink at runtime and having the capture thread start or stop pipelines and KVM targets. Anything that can't be applied live (window, pipeline, audio) keeps the 'Restart now' prompt and lists what needs it."""
+verify = "Xvfb tests: add and remove a mock-capture source live, F2 updates, the active feed stays correct, and no frames are dropped on the active feed during the change (telemetry). KVM target releases are flushed before a removed source goes away."
+covers = ["R1", "R4"]
+after = [{ ticket = 2, needs = "the sources list" }, { ticket = 7, needs = "remote sources" }]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 9
+type = "story"
+title = "V4L2 mode enumeration for the resolution and fps pickers (optional)"
+description = """Query a card's real modes on a worker thread when it is not streaming (VIDIOC_ENUM_FMT / ENUM_FRAMESIZES / ENUM_FRAMEINTERVALS, or reuse core_pipeline negotiation), and show only supported format, resolution and fps combinations in the capture card editor. For the active card, use the negotiated mode instead of reopening the device."""
+verify = "make dev-test against /dev/video0: the picker shows the modes v4l2-ctl --list-formats-ext reports. The device is never opened while it is streaming."
+covers = ["R1"]
+after = [{ ticket = 3, needs = "the capture card editor" }]
+hitl = false
+risk = "low"
+
+# Batch 4 = ids 10-12: several copies side by side (2026-12-18). Each window
+# stays its own process (a stuck card or crash only takes down that window);
+# copies coordinate through OS lock files and config.yaml change events.
+
+[[entry]]
+id = 10
+type = "story"
+title = "Device claims: a card or KVM port is used by one copy at a time, and the user is told"
+description = """Context: on my-desktop a second copy opened while another still held the Elgato 4K X and showed a black screen; open errors are only logged today (cli_interface main.rs create_capture_for_feed / 'run loop).
+- device_manager/src/claims.rs (libc is already a dep): `DeviceClaim` = exclusive non-blocking flock (LOCK_EX|LOCK_NB) on `$XDG_RUNTIME_DIR/project-x/claims/<key>.lock` (fallback `/tmp/project-x-<uid>/claims/`), where key is the claimed path (by_id or serial path) with '/' replaced by '_'. Write this process's pid into the file after locking. `try_claim(path) -> Result<DeviceClaim, ClaimError>` with `ClaimError::Busy { pid: Option<u32> }` and `ClaimError::Io(String)`; `claimed_elsewhere(path) -> bool` (try-lock then release at once; false on Io errors). Dropping the claim releases it; the OS releases it if the process dies. An Io error never blocks capture (log and carry on unclaimed).
+- Capture thread (cli_interface): take the claim for a V4L2 source before opening it and keep it alive exactly as long as the capture (drop it with the capture, including Recreate and idle). Busy at startup: stay idle and report it. Busy on a switch: keep the current feed (existing Err path) and report it. Do not open that source's audio input while busy (use the audio placeholder).
+- Tell the user: add a capture-status message the capture thread pushes to the window (new WindowCommand variant, e.g. SetCaptureProblem(Option<String>)), shown centered on the video area in the overlay. Texts: "<name> is in use in another Project X window" for Busy, "Can't open <name>: <error>" for any other open failure; cleared when a feed starts. A rejected switch shows the text briefly (about 3 s) while the old feed keeps playing.
+- KVM: in windowing kvm_manager's worker thread (default_worker_factory), take a claim on the serial path before calling worker.run() and hold it for the thread's life; while Busy, log "in use in another Project X window" once and retry every 5 s (wake early and exit on shutdown). input_forwarder is not changed, and CH9329 configuration code (SET_PARA_CFG / config sync) is never touched.
+- F2 list: a capture-card row whose device is claimed by another copy shows a gray dot and the suffix " · in another window". Check claims on a worker thread when the list opens and every 2 s while it stays open (never on the winit callback), delivered as a new FeedStatusEvent. The active feed of this copy is never shown as claimed elsewhere."""
+verify = "Unit tests in device_manager: a second try_claim on the same path returns Busy with the holder pid (use a child process or a second fd: flock is per open file description); claim released on drop; claimed_elsewhere true while held by another fd and false after; Io fallback path. cli_interface test with mock capture: a pre-held claim on the source path makes startup idle and pushes the Busy message; switching to a claimed feed keeps the old feed. windowing test: the F2 row of a claimed card renders the suffix. make native-test passes."
+covers = ["R1"]
+after = []
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Open a source in a new window"
+description = """- cli_interface: new flag `--source <name|number>` (exact name, else case-insensitive name, else 1-based number) chooses the starting source instead of state.yaml; an unknown value logs a warning and falls back to state.yaml. A copy started with --source does not write state.yaml on feed switches (no StateSaver), so the main copy's remembered source is unchanged. Add it to --help.
+- windowing: `spawn_new_window(source_name)` starts another copy: exe = `$APPIMAGE` when set and non-empty (a new process gets its own mount, unlike the same-PID exec in restart_if_requested), else current_exe; args `--source <name>`; inherit env (PROJECT_X_CONFIG etc.); stdin/stdout null, stderr inherited. Run the spawn and a wait() for the child on a short-lived thread so the event loop never blocks and no zombie is left. Never reuse restart_if_requested / restart_exe for this.
+- F2 list: each source row gets an "open in new window" affordance: a small "⧉" button at the right edge of the row (click), and Shift+Enter on the selected row. Not offered on this copy's active row or on a row claimed by another copy (ticket 10); attempting it there does nothing. New Pick variant (e.g. Pick::NewWindow(usize)) resolved like Pick::Feed. The list closes after spawning; show a short "Opening <name> in a new window" message."""
+verify = "Unit tests: --source parsing by exact name, case-insensitive name, number, unknown value; a --source copy has no StateSaver; spawn command uses APPIMAGE when set and current_exe otherwise, with the right args (test the command builder, not a real spawn); Pick::NewWindow resolution and Shift+Enter; the button is absent on the active and claimed rows. overlay_gpu_render PNG of the F2 list with the button reviewed. make native-test passes."
+covers = ["R1"]
+after = [{ ticket = 10, needs = "claimed-row status to hide the action" }]
+hitl = true
+risk = "low"
+
+[[entry]]
+id = 12
+type = "story"
+title = "Settings saved in one window apply in the others"
+description = """- Watch config.yaml for changes with OS file notifications (the `notify` crate in windowing, or inotify via libc), event-driven: no polling timer. Watch the config directory (saves are tmp + rename) and react only to events for the config file name. Watcher on its own thread; never block the winit callback.
+- On a change: compare `fingerprint(path)` with this copy's `config_snapshot`; equal means it was our own save, ignore. Otherwise load_config on the worker thread; on success send the config to the window (event loop proxy, new WindowCommand variant e.g. ConfigChangedOnDisk(Box<AppConfig>, ConfigFingerprint)); on a load error log a warning and keep running config.
+- Window: apply it exactly like a successful own save (apply_saved_config, then full_config and config_snapshot updated), so live changes take effect and restart-only ones are listed. Show a short overlay message "Settings updated from another window" (plus "· restart needed for: …" when the report has restart reasons).
+- Settings panel open: not dirty → reload its working copy from the new config; dirty → keep the user's edits and show "Settings changed in another window" with Reload / Keep editing (reuse the existing changed-on-disk conflict UI where possible; Keep editing then saving goes through the existing Overwrite path).
+- Coalesce bursts: one apply per change even if the OS sends several events. state.yaml is not synced (each copy keeps its own source)."""
+verify = "Unit tests: own-save fingerprint is ignored; an external write (tmp + rename into the dir) produces exactly one ConfigChangedOnDisk; an invalid file is ignored with a warning; the window applies a hotkey change live from the event; a dirty panel keeps edits and shows the prompt, a clean one reloads. make native-test passes."
+covers = ["R1", "R4"]
+after = []
+hitl = true
+risk = "medium"

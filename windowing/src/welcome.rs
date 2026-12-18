@@ -1,0 +1,590 @@
+//! First-run welcome screen: pick capture cards and remote PCs before any
+//! config file exists, then hand the result to the config save path.
+//!
+//! Everything except [`WelcomeScreen::render`] is pure model code, so the
+//! selection logic is unit-testable without egui. Device discovery runs on a
+//! worker thread via [`crate::source_editor::PickerCache`] — never on the
+//! winit render thread.
+
+use crate::source_editor::{new_remote_source, PickerCache};
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
+use project_x_config::{AppConfig, ConfigDevice};
+
+/// Default GameStream/Sunshine port, used until the user edits it.
+const DEFAULT_REMOTE_PORT: u16 = 47989;
+
+/// Fixed frame size in points (the panel does not rescale with the window).
+const FRAME_W: f32 = 900.0;
+const FRAME_H: f32 = 540.0;
+const FRAME_CORNER_RADIUS: u8 = 12;
+const FRAME_FILL: Color32 = Color32::from_black_alpha(240);
+const BACKDROP: Color32 = Color32::from_black_alpha(160);
+const DOT_CONNECTED: Color32 = Color32::from_rgb(80, 200, 120);
+const DOT_DISCONNECTED: Color32 = Color32::from_rgb(120, 120, 120);
+const STATUS_ERROR: Color32 = Color32::from_rgb(240, 96, 96);
+
+/// One capture-card row in the welcome list.
+pub struct WelcomeRow {
+    /// The `/dev/v4l/by-id/...` symlink path (stable identity).
+    pub by_id: String,
+    /// Human-readable label from the picker.
+    pub display_name: String,
+    /// True when the device is currently present.
+    pub connected: bool,
+    /// Whether the user ticked this card as a source.
+    pub ticked: bool,
+    /// Editable source name (falls back to `display_name` when blank).
+    pub name: String,
+}
+
+/// One manually added remote PC.
+pub struct WelcomeRemote {
+    /// Hostname or IP (trimmed, never empty).
+    pub host: String,
+    /// GameStream/Sunshine port.
+    pub port: u16,
+}
+
+/// What the user asked the footer buttons to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeAction {
+    /// Nothing clicked this frame.
+    None,
+    /// "Save and start".
+    Start,
+    /// "Skip for now".
+    Skip,
+}
+
+/// Model + render state for the first-run welcome screen.
+pub struct WelcomeScreen {
+    open: bool,
+    /// See `SettingsPanel::raise_pending`: Foreground + raise on open, so
+    /// combo popups draw above the screen.
+    raise_pending: bool,
+    picker: PickerCache,
+    /// Card rows in picker order.
+    pub rows: Vec<WelcomeRow>,
+    /// Remotes added through the host/port row.
+    pub remotes: Vec<WelcomeRemote>,
+    host_buf: String,
+    port_buf: u16,
+    status: Option<Result<(), String>>,
+    saving: bool,
+}
+
+impl Default for WelcomeScreen {
+    fn default() -> Self {
+        Self {
+            open: false,
+            raise_pending: false,
+            picker: PickerCache::default(),
+            rows: Vec::new(),
+            remotes: Vec::new(),
+            host_buf: String::new(),
+            port_buf: DEFAULT_REMOTE_PORT,
+            status: None,
+            saving: false,
+        }
+    }
+}
+
+impl WelcomeScreen {
+    /// Show the screen and kick off device discovery.
+    pub fn open(&mut self) {
+        self.open = true;
+        self.raise_pending = true;
+        self.picker.refresh(Vec::new());
+    }
+
+    /// True while the screen should be drawn and driven.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Hide the screen.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Restart device discovery (the "Refresh" button).
+    pub fn refresh(&mut self) {
+        self.picker.refresh(Vec::new());
+    }
+
+    /// True while device discovery is running.
+    pub fn is_loading(&self) -> bool {
+        self.picker.loading
+    }
+
+    /// Apply a pending discovery reply, if one arrived.
+    pub fn poll(&mut self) {
+        if self.picker.poll() {
+            let cards = self.picker.cards.clone();
+            self.sync_rows(&cards);
+        }
+    }
+
+    /// Rebuild rows in card order. A row whose by-id already existed keeps
+    /// its tick state and edited name; new rows tick when connected and get
+    /// a unique default name.
+    pub fn sync_rows(&mut self, cards: &[device_manager::CaptureCandidate]) {
+        let mut rebuilt: Vec<WelcomeRow> = Vec::with_capacity(cards.len());
+        let mut names: Vec<String> = Vec::with_capacity(cards.len());
+        for card in cards {
+            let previous = self.rows.iter().find(|row| row.by_id == card.by_id);
+            let (ticked, name) = match previous {
+                Some(row) => (row.ticked, row.name.clone()),
+                None => (
+                    card.connected,
+                    device_manager::default_source_name(&card.display_name, &names),
+                ),
+            };
+            names.push(name.clone());
+            rebuilt.push(WelcomeRow {
+                by_id: card.by_id.clone(),
+                display_name: card.display_name.clone(),
+                connected: card.connected,
+                ticked,
+                name,
+            });
+        }
+        self.rows = rebuilt;
+    }
+
+    /// Turn the host buffer into a remote entry. Returns false (and keeps
+    /// the buffer) when the trimmed host is empty.
+    pub fn add_remote(&mut self) -> bool {
+        let host = self.host_buf.trim();
+        if host.is_empty() {
+            return false;
+        }
+        self.remotes.push(WelcomeRemote {
+            host: host.to_string(),
+            port: self.port_buf,
+        });
+        self.host_buf.clear();
+        true
+    }
+
+    /// Drop the remote at `index`; out-of-range indices are a no-op.
+    pub fn remove_remote(&mut self, index: usize) {
+        if index < self.remotes.len() {
+            self.remotes.remove(index);
+        }
+    }
+
+    /// True when there is at least one source to save and no save is running.
+    pub fn can_start(&self) -> bool {
+        !self.saving && (self.rows.iter().any(|row| row.ticked) || !self.remotes.is_empty())
+    }
+
+    /// Build the config to save: `base` with `devices` replaced by the
+    /// ticked cards (in order) followed by the added remotes. Names are
+    /// unique; a blank edited name falls back to the picker's display name.
+    pub fn build_config(&self, base: &AppConfig) -> AppConfig {
+        let mut config = base.clone();
+        let mut devices: Vec<ConfigDevice> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for row in self.rows.iter().filter(|row| row.ticked) {
+            let trimmed = row.name.trim();
+            let source = if trimmed.is_empty() {
+                row.display_name.as_str()
+            } else {
+                trimmed
+            };
+            let name = device_manager::default_source_name(source, &names);
+            names.push(name.clone());
+            devices.push(ConfigDevice::with_defaults(&name, &row.by_id));
+        }
+        for remote in self.remotes.iter() {
+            if let Some(device) = new_remote_source(&remote.host, remote.port, &names) {
+                names.push(device.name.clone());
+                devices.push(device);
+            }
+        }
+        config.devices = devices;
+        config
+    }
+
+    /// Mark a save as in flight (disables the footer buttons).
+    pub fn set_saving(&mut self) {
+        self.saving = true;
+        self.status = None;
+    }
+
+    /// Record the outcome of a save.
+    pub fn on_save_result(&mut self, result: Result<(), String>) {
+        self.saving = false;
+        self.status = Some(result);
+    }
+
+    /// True while a save is in flight.
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    /// Draw the screen when open; returns the footer action (always
+    /// [`WelcomeAction::None`] while closed).
+    pub fn render(&mut self, ctx: &egui::Context) -> WelcomeAction {
+        if !self.open {
+            return WelcomeAction::None;
+        }
+        let mut action = WelcomeAction::None;
+        let viewport = ctx.content_rect();
+
+        // Dim everything behind the modal; click_and_drag swallows input.
+        let backdrop = egui::Area::new(egui::Id::new("welcome-backdrop"))
+            .order(Order::Foreground)
+            .fixed_pos(viewport.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(viewport.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(rect, 0.0, BACKDROP);
+            });
+        // egui raises a pressed Area to the top of its Order: a click on the
+        // backdrop would cover the panel (same Order) and lock it under the
+        // dim. Put the panel back on top.
+        let backdrop_layer = backdrop.response.layer_id;
+        if ctx.memory(|m| m.areas().top_layer_id(Order::Foreground)) == Some(backdrop_layer) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-panel")));
+        }
+
+        if std::mem::take(&mut self.raise_pending) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-backdrop")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-panel")));
+        }
+        egui::Area::new(egui::Id::new("welcome-panel"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(FRAME_FILL)
+                    .corner_radius(CornerRadius::same(FRAME_CORNER_RADIUS))
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        // Fixed size: the layout never depends on content.
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(FRAME_W, FRAME_H),
+                            Sense::hover(),
+                        );
+                        // Body on top, footer pinned to the bottom edge.
+                        let footer_h = 64.0;
+                        let body_rect = egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(rect.max.x, rect.max.y - footer_h),
+                        );
+                        let footer_rect = egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x, rect.max.y - footer_h),
+                            rect.max,
+                        );
+                        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+                        body.set_clip_rect(body_rect);
+                        self.render_body(&mut body);
+                        let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
+                        footer.set_clip_rect(footer_rect);
+                        self.render_footer(&mut footer, &mut action);
+                    });
+            });
+
+        action
+    }
+
+    /// The screen contents inside the fixed frame rect.
+    fn render_body(&mut self, ui: &mut egui::Ui) {
+        // This screen is fixed-size (no window scale), so scale 1.0.
+        crate::settings_sections::apply_form_style(ui, 1.0);
+        ui.label(RichText::new("Welcome to Project X").heading().size(26.0).strong());
+        ui.add_space(6.0);
+        ui.label(
+            "No configuration file yet. Pick the capture cards and remote PCs you want \
+             as sources; you can change everything later with F12.",
+        );
+        ui.add_space(14.0);
+
+        // ---- Capture cards -------------------------------------------
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Capture cards").strong().size(18.0));
+            if ui.button("Refresh").clicked() {
+                self.refresh();
+            }
+            if self.picker.loading {
+                ui.label(RichText::new("Looking for cards…").weak());
+            }
+        });
+        ui.add_space(4.0);
+        if self.rows.is_empty() && !self.picker.loading {
+            ui.label(RichText::new("No capture cards found").weak());
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("welcome-card-list")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for row in self.rows.iter_mut() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut row.ticked, "");
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            let dot = if row.connected {
+                                DOT_CONNECTED
+                            } else {
+                                DOT_DISCONNECTED
+                            };
+                            ui.painter().circle_filled(rect.center(), 5.0, dot);
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.name)
+                                    .hint_text("source name")
+                                    .desired_width(260.0),
+                            );
+                            let tail = row.by_id.rsplit('/').next().unwrap_or(row.by_id.as_str());
+                            ui.label(RichText::new(tail).weak().monospace());
+                        });
+                    }
+                });
+        }
+        ui.add_space(14.0);
+
+        // ---- Remote PCs ----------------------------------------------
+        ui.label(RichText::new("Remote PCs (Sunshine / GameStream)").strong().size(18.0));
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.host_buf)
+                    .hint_text("host or IP")
+                    .desired_width(300.0),
+            );
+            ui.add(egui::DragValue::new(&mut self.port_buf).range(6..=65535));
+            if ui.button("Add").clicked() {
+                self.add_remote();
+            }
+        });
+        let mut remove_index = None;
+        for (index, remote) in self.remotes.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:{}", remote.host, remote.port));
+                if ui.button("Remove").clicked() {
+                    remove_index = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove_index {
+            self.remove_remote(index);
+        }
+
+    }
+
+    /// Status line and the two buttons, pinned to the bottom of the frame.
+    fn render_footer(&mut self, ui: &mut egui::Ui, action: &mut WelcomeAction) {
+        ui.separator();
+        if self.saving {
+            ui.label(RichText::new("Saving…"));
+        } else if let Some(Err(message)) = self.status.as_ref() {
+            ui.colored_label(STATUS_ERROR, message.as_str());
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(self.can_start(), egui::Button::new("Save and start"))
+                .clicked()
+            {
+                *action = WelcomeAction::Start;
+            }
+            if ui.add_enabled(!self.saving, egui::Button::new("Skip for now")).clicked() {
+                *action = WelcomeAction::Skip;
+            }
+            ui.label(
+                RichText::new("Skip runs without sources and writes nothing; press F12 later.")
+                    .weak(),
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use device_manager::CaptureCandidate;
+
+    fn candidate(by_id: &str, display_name: &str, connected: bool) -> CaptureCandidate {
+        CaptureCandidate {
+            by_id: by_id.to_string(),
+            display_name: display_name.to_string(),
+            video_node: None,
+            connected,
+            configured_as: None,
+        }
+    }
+
+    fn screen_with(cards: &[CaptureCandidate]) -> WelcomeScreen {
+        let mut screen = WelcomeScreen::default();
+        screen.sync_rows(cards);
+        screen
+    }
+
+    #[test]
+    fn sync_rows_keeps_selection_and_ticks_new_connected_cards() {
+        let first = [
+            candidate("/dev/v4l/by-id/aaaa", "Card A", true),
+            candidate("/dev/v4l/by-id/bbbb", "Card B", false),
+        ];
+        let mut screen = screen_with(&first);
+        assert_eq!(screen.rows.len(), 2);
+        assert!(screen.rows[0].ticked, "connected card starts ticked");
+        assert!(!screen.rows[1].ticked, "disconnected card starts unticked");
+
+        // User edits and re-picks after a refresh.
+        screen.rows[0].name = "My Card".to_string();
+        screen.rows[1].ticked = true;
+        let second = [
+            first[0].clone(),
+            first[1].clone(),
+            candidate("/dev/v4l/by-id/cccc", "Card C", true),
+            candidate("/dev/v4l/by-id/dddd", "Card D", false),
+        ];
+        screen.sync_rows(&second);
+        assert_eq!(screen.rows.len(), 4);
+        assert_eq!(screen.rows[0].name, "My Card");
+        assert!(screen.rows[0].ticked);
+        assert!(screen.rows[1].ticked, "user tick survives refresh");
+        assert!(screen.rows[2].ticked, "new connected card ticks");
+        assert_eq!(screen.rows[2].name, "Card C");
+        assert!(!screen.rows[3].ticked, "new disconnected card stays off");
+    }
+
+    #[test]
+    fn sync_rows_gives_duplicate_display_names_unique_names() {
+        let cards = [
+            candidate("/dev/v4l/by-id/aaaa", "Dup", true),
+            candidate("/dev/v4l/by-id/bbbb", "Dup", true),
+        ];
+        let screen = screen_with(&cards);
+        assert_eq!(screen.rows[0].name, "Dup");
+        assert_eq!(screen.rows[1].name, "Dup (2)");
+    }
+
+    #[test]
+    fn add_remote_rejects_blank_host_and_trims() {
+        let mut screen = WelcomeScreen::default();
+        screen.host_buf = "   ".to_string();
+        assert!(!screen.add_remote());
+        assert!(screen.remotes.is_empty());
+        assert_eq!(screen.host_buf, "   ", "failed add keeps the buffer");
+
+        screen.host_buf = "  pc.local ".to_string();
+        screen.port_buf = 47990;
+        assert!(screen.add_remote());
+        assert_eq!(screen.remotes.len(), 1);
+        assert_eq!(screen.remotes[0].host, "pc.local");
+        assert_eq!(screen.remotes[0].port, 47990);
+        assert!(screen.host_buf.is_empty());
+    }
+
+    #[test]
+    fn remove_remote_out_of_range_is_a_noop() {
+        let mut screen = WelcomeScreen::default();
+        screen.host_buf = "pc.local".to_string();
+        assert!(screen.add_remote());
+        screen.remove_remote(5);
+        assert_eq!(screen.remotes.len(), 1);
+        screen.remove_remote(0);
+        assert!(screen.remotes.is_empty());
+    }
+
+    #[test]
+    fn can_start_needs_a_choice_and_is_false_while_saving() {
+        let mut screen = WelcomeScreen::default();
+        assert!(!screen.can_start());
+
+        screen.sync_rows(&[candidate("/dev/v4l/by-id/aaaa", "Card A", false)]);
+        assert!(!screen.can_start(), "unticked rows do not count");
+        screen.rows[0].ticked = true;
+        assert!(screen.can_start());
+
+        screen.set_saving();
+        assert!(!screen.can_start());
+        screen.on_save_result(Ok(()));
+        assert!(screen.can_start());
+
+        // Remotes alone are enough.
+        let mut remote_only = WelcomeScreen::default();
+        remote_only.host_buf = "pc.local".to_string();
+        assert!(remote_only.add_remote());
+        assert!(remote_only.can_start());
+    }
+
+    #[test]
+    fn build_config_replaces_devices_and_keeps_base_settings() {
+        let base = AppConfig::default();
+        let cards = [
+            candidate("/dev/v4l/by-id/aaaa", "Card A", true),
+            candidate("/dev/v4l/by-id/bbbb", "Card B", false),
+            candidate("/dev/v4l/by-id/cccc", "Card C", true),
+        ];
+        let mut screen = screen_with(&cards);
+        screen.rows[0].name = "  ".to_string(); // blank -> display_name
+        screen.host_buf = "pc.local".to_string();
+        assert!(screen.add_remote());
+
+        let config = screen.build_config(&base);
+        assert_eq!(config.input.settings_key, base.input.settings_key);
+        assert_eq!(config.devices.len(), 3);
+        // Unticked row is skipped; order follows the card list.
+        assert_eq!(config.devices[0].name, "Card A");
+        assert_eq!(config.devices[0].by_id, "/dev/v4l/by-id/aaaa");
+        assert_eq!(config.devices[1].name, "Card C");
+        assert_eq!(config.devices[1].by_id, "/dev/v4l/by-id/cccc");
+        assert_eq!(config.devices[2].by_id, "");
+        let gamestream = config.devices[2].gamestream.as_ref().expect("gamestream block");
+        assert_eq!(gamestream.host, "pc.local");
+        assert_eq!(gamestream.port, DEFAULT_REMOTE_PORT);
+
+        // Duplicate display names stay unique in the built config too.
+        let dupes = [
+            candidate("/dev/v4l/by-id/eeee", "Dup", true),
+            candidate("/dev/v4l/by-id/ffff", "Dup", true),
+        ];
+        let config = screen_with(&dupes).build_config(&base);
+        assert_eq!(config.devices[0].name, "Dup");
+        assert_eq!(config.devices[1].name, "Dup (2)");
+    }
+
+    #[test]
+    fn build_config_output_validates_with_one_card_and_one_remote() {
+        let cards = [candidate("/dev/v4l/by-id/aaaa", "Card A", true)];
+        let mut screen = screen_with(&cards);
+        screen.host_buf = "pc.local".to_string();
+        assert!(screen.add_remote());
+
+        let config = screen.build_config(&AppConfig::default());
+        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(errors.is_empty(), "welcome output must validate: {errors:?}");
+    }
+
+    #[test]
+    fn render_open_screen_does_not_panic() {
+        let ctx = egui::Context::default();
+        let mut screen = WelcomeScreen::default();
+        screen.open();
+        screen.sync_rows(&[candidate("/dev/v4l/by-id/aaaa", "Card A", true)]);
+        screen.host_buf = "pc.local".to_string();
+        let _ = screen.add_remote();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let mut action = WelcomeAction::Start; // sentinel: render must overwrite
+        let _ = ctx.run_ui(input, |ui| {
+            action = screen.render(ui.ctx());
+        });
+        assert_eq!(action, WelcomeAction::None);
+
+        // Closed screen renders nothing and stays None.
+        screen.close();
+        let mut action = WelcomeAction::Start;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            action = screen.render(ui.ctx());
+        });
+        assert_eq!(action, WelcomeAction::None);
+    }
+}

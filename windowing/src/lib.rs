@@ -19,9 +19,20 @@ pub mod cursor_dot;
 mod shortcut_inhibit;
 pub mod app_menu;
 pub mod feed_menu;
+pub mod settings_panel;
+pub mod source_editor;
+pub mod card_modes;
+pub mod remote_editor;
+pub mod sources_list;
+pub mod config_save;
+pub mod config_watch;
+pub mod new_window;
+pub mod settings_sections;
+pub mod welcome;
+pub mod live_apply;
 pub mod telemetry;
 
-pub use kvm_manager::{KvmManager, TargetKvmState};
+pub use kvm_manager::{KvmManager, RemovedTarget, TargetKvmState};
 
 /// Global event loop proxy for signal handlers.
 /// Set by WindowManager::run() when the winit event loop starts.
@@ -39,7 +50,7 @@ pub use trigger_latency::{
     TriggerLatencySample, measure_trigger_latency,
 };
 pub use window::DeviceStatus;
-pub use state_saver::StateSaver;
+pub use state_saver::{initial_feed_index, state_path_for, StateSaver};
 pub use overlay::{BarHits, Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
 pub use network_status::NetworkFeedStatus;
 pub use app_menu::{AppMenuItem, AppMenuState};

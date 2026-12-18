@@ -52,3 +52,11 @@ title = "Error Handling & Resilience"
 description = "Ensure KVM errors do not crash the application or disrupt the video pipeline."
 covers = ["R12"]
 after = [{ epic = 1, needs = "the input_forwarder crate, CH9329 protocol and worker thread" }]
+
+[[epic]]
+id = 8
+slug = "epic-in-app-configuration"
+title = "In-App Configuration"
+description = "Add, edit, reorder, disable and remove every source (capture cards, remote PCs) and edit all settings from an overlay panel; first run shows a welcome screen instead of writing a sample config and exiting."
+covers = ["R14", "R15", "R16"]
+after = [{ epic = 6, needs = "the per-target kvm config schema and KVM manager" }]

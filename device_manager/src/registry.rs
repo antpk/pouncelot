@@ -42,6 +42,7 @@ impl DeviceRegistry {
                 .cloned()
                 .map(|m| ConfigDevice {
                     name: m.name,
+                    enabled: true,
                     by_id: m.by_id_path,
                     video_node: m.video_node,
                     yuv_color_range: YuvColorRange::default(),

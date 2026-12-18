@@ -370,8 +370,16 @@ audio:
 
 ### Getting Started with Configuration
 
+Start Project X without a config file and it shows a welcome screen: tick the
+detected capture cards, add remote PCs, and "Save and start" writes
+`~/.config/project-x/config.yaml` and restarts. Everything can be changed later
+in the settings panel (F12). To edit YAML by hand instead:
+
 ```bash
-# 1. Copy the sample config
+# Write the commented sample (never overwrites an existing config)
+project-x --generate-config
+
+# Or: 1. Copy the sample config
 cp sample_config.yaml ~/.config/project-x/config.yaml
 
 # 2. Edit it — update device paths, window size, etc.

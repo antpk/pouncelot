@@ -123,6 +123,7 @@ devices:
   #   by_id: "/dev/v4l/by-id/usb-XXXX-video-index0"
   #   target_resolution: { width: 1920, height: 1080 }
   #   target_fps: 60
+  # - enabled: false  hides the source from F2 and number keys but keeps its settings
 
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
   # When kvm.enabled is true, CH9329 serial port opens at startup and
@@ -232,21 +233,7 @@ fn use_mock_capture() -> bool {
 
 /// Name and kind of one configured feed, as the overlay's feeds list shows it.
 fn feed_info(device: &project_x_config::ConfigDevice) -> windowing::FeedInfo {
-    use project_x_config::GameStreamCodec;
-    let kind = match &device.gamestream {
-        None => windowing::FeedKind::Capture,
-        Some(gs) => windowing::FeedKind::Network {
-            host: gs.host.clone(),
-            port: gs.port,
-            codec: match gs.codec {
-                GameStreamCodec::Auto => None,
-                GameStreamCodec::H264 => Some("H.264".to_string()),
-                GameStreamCodec::Hevc => Some("HEVC".to_string()),
-                GameStreamCodec::Av1 => Some("AV1".to_string()),
-            },
-        },
-    };
-    windowing::FeedInfo { name: device.name.clone(), kind }
+    windowing::live_apply::feed_info(device)
 }
 
 /// Whether a GameStream setup failure is terminal for the automatic
@@ -258,8 +245,27 @@ fn setup_failure_parks_reconnect(err: &NetworkFeedError) -> bool {
     matches!(err, NetworkFeedError::NotPaired { .. })
 }
 
+/// A capture and its exclusive device claim (ticket 10), kept in one struct
+/// so the claim can never outlive the capture: struct fields drop in
+/// declaration order, so the capture (and its V4L2 fd) closes BEFORE the
+/// claim's flock releases. A `(capture, claim)` tuple would drop in reverse
+/// declaration order and release the claim while the fd is still open.
+struct ClaimedCapture {
+    capture: VideoCapture,
+    claim: Option<device_manager::claims::DeviceClaim>,
+}
+
 /// Create a VideoCapture for a specific device index (feed).
 /// This is the primary function used by both initial capture and feed switching.
+///
+/// Returns the capture together with its exclusive device claim (ticket 10)
+/// as a [`ClaimedCapture`]: the caller holds the
+/// [`DeviceClaim`](device_manager::claims::DeviceClaim) exactly as long as
+/// the capture and drops it with it (feed switch, Recreate, idle, shutdown).
+/// On `Err` the claim — if one was taken — is already dropped again, and the
+/// error text is the line the overlay shows (Busy: "<name> is in use in
+/// another Project X window", other open failures: "Can't open <name>:
+/// <error>").
 ///
 /// `not_paired` is set to `true` when the GameStream setup failed because
 /// the host is not paired — the caller should then park the automatic
@@ -274,11 +280,14 @@ fn create_capture_for_feed(
     app_overrides: &std::collections::HashMap<String, String>,
     not_paired: &mut bool,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<VideoCapture, String> {
+) -> Result<ClaimedCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
     // Clear any stale network status first (story 5.1): V4L2 and mock feeds
     // show nothing new; the gamestream branch below publishes its own state.
     publish_network_status(proxy, None);
+    // Ticket 10: a new start attempt clears the previous capture-problem
+    // line; the Busy / open-failure paths below report their own reason.
+    publish_capture_problem(proxy, None);
     if use_mock_capture() {
         info!("Using mock capture (PROJECT_X_MOCK set)");
         let mut capture = VideoCapture::new_mock(10000);
@@ -287,7 +296,7 @@ fn create_capture_for_feed(
         // Story 5.2: a mock feed is not a GameStream feed — clear the menu.
         publish_app_list(proxy, false, Vec::new(), None);
         stop_session_if_any(network_feed);
-        return Ok(capture);
+        return Ok(ClaimedCapture { capture, claim: None });
     }
 
     let device = app_config.devices.get(feed_index)
@@ -312,7 +321,7 @@ fn create_capture_for_feed(
         ) {
             Ok(capture) => {
                 publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
-                return Ok(capture);
+                return Ok(ClaimedCapture { capture, claim: None });
             }
             Err(e) => {
                 // R3-a/R3-b/R3-c: log the actionable error and fall back to
@@ -325,7 +334,10 @@ fn create_capture_for_feed(
                 // Story 5.1: tell the caller when retrying is pointless so
                 // it can park the auto-reconnect right away.
                 *not_paired = setup_failure_parks_reconnect(&e);
-                return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
+                return Ok(ClaimedCapture {
+                    capture: idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger),
+                    claim: None,
+                });
             }
         }
     }
@@ -349,6 +361,31 @@ fn create_capture_for_feed(
         "Creating capture from feed {} — device: {} ({})",
         feed_index, device.name, device_path
     );
+
+    // Ticket 10: one Project X copy at a time per capture card. Only the
+    // stable by-id path is claimed — a video_node fallback may point at a
+    // node another copy already holds through its by-id symlink, so a
+    // node-keyed claim would protect nothing. An Io error never blocks
+    // capture: log it and carry on unclaimed.
+    let mut device_claim = None;
+    if !device.by_id.is_empty() {
+        match device_manager::claims::try_claim(device_path) {
+            Ok(claim) => device_claim = Some(claim),
+            Err(device_manager::claims::ClaimError::Busy { pid }) => {
+                // The caller turns this Err into the overlay line and the
+                // idle/keep-old-feed behaviour; the holder pid goes to the
+                // log, not the screen.
+                error!(
+                    "Capture '{}' is claimed by another Project X copy (holder pid: {:?})",
+                    device.name, pid
+                );
+                return Err(format!("{} is in use in another Project X window", device.name));
+            }
+            Err(device_manager::claims::ClaimError::Io(e)) => {
+                warn!("Device claim for {} failed ({}); carrying on unclaimed", device_path, e);
+            }
+        }
+    }
 
     // Build target spec from config (or use defaults). A missing or zero
     // target_fps falls back to 60.
@@ -383,7 +420,11 @@ fn create_capture_for_feed(
         }
         Err(e) => {
             warn!("V4L2 init failed, falling back: {}", e);
-            VideoCapture::new_auto(device_path).map_err(|e| format!("Auto-capture failed: {}", e))?
+            // Ticket 10: "Can't open <name>: <error>" is the overlay line
+            // for any other open failure. The claim (if taken) drops with
+            // this Err — a failed open must not hold the card.
+            VideoCapture::new_auto(device_path)
+                .map_err(|e| format!("Can't open {}: {}", device.name, e))?
         }
     };
 
@@ -394,7 +435,7 @@ fn create_capture_for_feed(
     // Story 5.2: a V4L2 feed is not a GameStream feed — clear the menu.
     publish_app_list(proxy, false, Vec::new(), None);
     stop_session_if_any(network_feed);
-    Ok(capture)
+    Ok(ClaimedCapture { capture, claim: device_claim })
 }
 
 /// R3-d/R3-f: stop any active GameStream session when switching to a local
@@ -561,6 +602,28 @@ fn publish_app_list(
     }
 }
 
+/// Push a capture-problem line (or clear it) to the overlay via the
+/// event-loop proxy (ticket 10). Same poison-safe pattern as
+/// [`publish_network_status`]: the window only ever stores the latest line —
+/// no I/O on the winit thread. `None` clears the line.
+fn publish_capture_problem(
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    problem: Option<String>,
+) {
+    let holder = match proxy.lock() {
+        Ok(h) => h,
+        Err(_) => {
+            debug!("publish_capture_problem: proxy lock poisoned — problem dropped");
+            return;
+        }
+    };
+    if let Some(proxy) = holder.as_ref() {
+        if let Err(e) = proxy.send_event(windowing::WindowCommand::SetCaptureProblem(problem)) {
+            debug!("publish_capture_problem: send_event failed: {}", e);
+        }
+    }
+}
+
 /// Automatically reconnect the active network feed with exponential
 /// backoff (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; the
 /// counter resets after a successful connection. Runs ONLY on the capture
@@ -586,7 +649,7 @@ fn reconnect_network_feed(
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     app_overrides: &mut std::collections::HashMap<String, String>,
     shutdown: &AtomicBool,
-    feed_switch_rx: &crossbeam::channel::Receiver<usize>,
+    feed_switch_rx: &crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
     app_switch_rx: &crossbeam::channel::Receiver<String>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     backoff: &mut ReconnectBackoff,
@@ -611,7 +674,7 @@ fn reconnect_network_feed(
                 return None;
             }
             if !feed_switch_rx.is_empty() {
-                info!("Feed {}: reconnect aborted — feed switch pending", current_feed);
+                info!("Feed {}: reconnect aborted — command pending", current_feed);
                 return None;
             }
             // A new app pick supersedes this retry; the capture loop handles
@@ -680,6 +743,130 @@ fn reconnect_network_feed(
     }
 }
 
+/// (Re)start the capture for feed `idx` — the exact steps a feed switch
+/// takes: create the capture for the feed, reset the reconnect state and
+/// pacing, and switch the audio. `capture`, `current_feed` and the
+/// pacing/reconnect state are updated in place on success. Returns the
+/// error message when the new capture could not be created; the caller
+/// decides what to keep (a plain switch keeps the old capture, a live
+/// recreate goes idle).
+/// Why a feed switch was rejected and what the window needs to know about
+/// it: the feed the capture thread is still on (`active`), plus the switch's
+/// sequence number and the applied source-list epoch, echoed back on the
+/// `SwitchRejected` event so the window can ignore superseded rejections.
+#[derive(Debug)]
+struct SwitchRejection {
+    reason: String,
+    active: usize,
+    seq: u64,
+    epoch: u64,
+}
+
+fn switch_capture_for_feed(
+    app_config: &device_manager::AppConfig,
+    idx: usize,
+    // Sequence number the window stamped on this switch, and the source-list
+    // epoch the capture thread has applied; both are echoed back on a
+    // rejection so the window can tell a stale one apart (review fix).
+    switch_seq: u64,
+    capture_epoch: u64,
+    // Ticket 10: the running capture together with the outgoing device claim.
+    // Both are replaced with the new feed's on success (or left untouched
+    // when the switch fails).
+    claimed: &mut ClaimedCapture,
+    current_feed: &mut usize,
+    network_feed: &mut Option<NetworkFeed>,
+    status_tx: &crossbeam::channel::Sender<SessionEvent>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    app_overrides: &std::collections::HashMap<String, String>,
+    reconnect_parked: &mut bool,
+    reconnect_backoff: &mut ReconnectBackoff,
+    frame_accumulator: &mut Duration,
+    errors: &mut u64,
+    #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+    #[cfg(feature = "telemetry")] telemetry_logger: &Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Result<(), SwitchRejection> {
+    info!("Feed switch requested: {} → {}", *current_feed, idx);
+    #[cfg(feature = "telemetry")]
+    let telemetry_clone = telemetry_logger.clone();
+    let mut not_paired = false;
+    match create_capture_for_feed(app_config, idx, network_feed, status_tx, proxy, app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
+        Ok(ClaimedCapture { capture: new_capture, claim: new_claim }) => {
+            // Ticket 10: replace the capture FIRST, then the claim — the old
+            // card's claim is released only once the old capture (and its
+            // V4L2 fd) is gone.
+            claimed.capture = new_capture;
+            claimed.claim = new_claim;
+            *current_feed = idx;
+            // An unpaired host parks the auto-reconnect right
+            // away — retrying cannot fix a missing pairing.
+            *reconnect_parked = use_mock_capture() || not_paired;
+            reconnect_backoff.reset();
+            // Reset pacing accumulator on feed switch — debt from old feed's
+            // frame timing would corrupt pacing for the new feed's fps target.
+            *frame_accumulator = Duration::ZERO;
+            // Reset the error budget on feed switch — the old feed's
+            // accumulated errors must not kill the thread after a switch.
+            *errors = 0;
+            info!("Capture reinitialized for feed {}", *current_feed);
+
+            // Switch audio to match the new video feed
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(idx) {
+                let device_name = device.name.as_str();
+                if let Ok(mut audio) = audio_pipeline.lock() {
+                    if device.gamestream.is_some() {
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                    } else if let Err(e) = audio.set_active_device(device_name) {
+                        warn!("Failed to switch audio to '{}': {}", device_name, e);
+                        // A card added while running has no audio stream
+                        // registered until restart: play silence rather than
+                        // leave the previous feed's audio under this video.
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                    } else {
+                        debug!("Audio switched to '{}' (feed {})", device_name, idx);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // Ticket 10 review: the window already moved its state to the
+            // requested feed (switch_feed ran before the capture thread saw
+            // the command). Tell it which feed actually still runs — with
+            // this switch's seq and the applied epoch so a late rejection
+            // cannot revert a newer switch — so it can restore its state;
+            // the error itself becomes the overlay line in the caller.
+            publish_switch_rejected(proxy, *current_feed, switch_seq, capture_epoch);
+            Err(SwitchRejection { reason: e, active: *current_feed, seq: switch_seq, epoch: capture_epoch })
+        }
+    }
+}
+
+/// Tell the window a feed switch was rejected and the capture thread is
+/// still on `active` (device index, 0-based): the window restores its feed
+/// state to that feed (ticket 10 review). Same poison-safe pattern as
+/// [`publish_capture_problem`]: fire-and-forget, no I/O on either thread.
+fn publish_switch_rejected(
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    active: usize,
+    seq: u64,
+    epoch: u64,
+) {
+    let holder = match proxy.lock() {
+        Ok(h) => h,
+        Err(_) => {
+            debug!("publish_switch_rejected: proxy lock poisoned — rejection dropped");
+            return;
+        }
+    };
+    if let Some(proxy) = holder.as_ref() {
+        if let Err(e) = proxy.send_event(windowing::WindowCommand::SwitchRejected { active, seq, epoch }) {
+            debug!("publish_switch_rejected: send_event failed: {}", e);
+        }
+    }
+}
+
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
 /// them through the crossbeam channel to the main thread.
 ///
@@ -697,10 +884,11 @@ fn reconnect_network_feed(
 fn spawn_capture_thread(
     frame_tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
     app_config: device_manager::AppConfig,
+    initial_feed: usize,
     shutdown: Arc<AtomicBool>,
     drop_counter: Arc<AtomicU64>,
     redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    feed_switch_rx: crossbeam::channel::Receiver<usize>,
+    feed_switch_rx: crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
     app_switch_rx: crossbeam::channel::Receiver<String>,
     status_tx: crossbeam::channel::Sender<SessionEvent>,
     // Session events from the network-feed pump — drained and logged each
@@ -710,9 +898,20 @@ fn spawn_capture_thread(
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-
+        // The runtime source list can be replaced live (Stage B2): keep the
+        // config mutable so an ApplySources command updates it in place.
+        let mut app_config = app_config;
         // Create the capture source using the full app config
-        let mut current_feed = 0;
+        let mut current_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
+        // Source-list epoch the newest applied ApplySources carried (0 before
+        // the first apply); echoed back on SwitchRejected so the window can
+        // tell a rejection that predates a newer apply apart (review fix).
+        let mut current_epoch: u64 = 0;
+        // True while the thread has no capture and must not try to start
+        // one immediately: set when startup fails or a live apply goes
+        // idle; the idle loop below then waits for a command that brings
+        // sources back.
+        let mut need_start = false;
         // Live GameStream session slot (story 3): switching to a network
         // feed starts one here; switching away drops it (Session::stop,
         // never /cancel — R3-d). Owned by this thread so provider setup and
@@ -726,372 +925,403 @@ fn spawn_capture_thread(
         // reports the Opus config and torn down when the session goes away.
         #[cfg(feature = "audio")]
         let mut network_audio: Option<network_feed::NetworkAudio> = None;
-        // Exponential backoff for automatic network-feed reconnects
-        // (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; reset
-        // after a successful connection.
-        let mut reconnect_backoff = ReconnectBackoff::default();
-        #[cfg(feature = "telemetry")]
-        let telemetry_clone = telemetry_logger.clone();
-        let mut not_paired = false;
-        let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
-            Ok(c) => c,
-            Err(e) => {
-                error!("Failed to create capture: {}", e);
-                return;
-            }
-        };
-        // Set when automatic reconnect gave up (unpaired host, or interrupted
-        // by a feed switch/shutdown). Cleared by any user-driven (re)start of
-        // the feed, so re-selecting it or picking an app tries again.
-        // Mock capture never opens a session, so it must not auto-reconnect.
-        // An unpaired host at startup parks immediately too: retrying cannot
-        // fix a missing pairing (story 5.1).
-        let mut reconnect_parked = use_mock_capture() || not_paired;
 
-        // Share the telemetry logger with this capture for cross-thread correlation (FR14)
-        #[cfg(feature = "telemetry")]
-        capture.set_logger(telemetry_logger.clone());
-
-        info!("Capture thread initialized for feed {}", current_feed);
-
-        // Start audio for the initial feed
-        #[cfg(feature = "audio")]
-        if let Some(device) = app_config.devices.get(current_feed) {
-            let device_name = device.name.as_str();
-            if let Ok(mut audio) = audio_pipeline.lock() {
-                if device.gamestream.is_some() {
-                    network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                } else if let Err(e) = audio.set_active_device(device_name) {
-                    warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
-                } else {
-                    info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
+        'run: loop {
+            // ---- Idle state ----
+            // Nothing to capture: wait for a command that brings a non-empty
+            // source list back instead of opening a missing device; the
+            // window shows the "No sources" hint and the settings panel.
+            // `need_start = false` below is defensively redundant (both paths
+            // that set it `continue 'run` into this idle state, and every
+            // `continue 'run` out of the frame loop sets it first), but the
+            // assignment documents the invariant that startup always runs with
+            // need_start cleared.
+            #[allow(unused_assignments)]
+            if app_config.devices.is_empty() || need_start {
+                if app_config.devices.is_empty() {
+                    info!("No sources configured — capture thread idle");
                 }
-            }
-        }
-
-        let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
-        // Adaptive pacing accumulator: tracks total frame time across iterations.
-        // sleep_time = target_interval - accumulated_frame_time, which corrects systematic
-        // drift over time — unlike naive `frame_interval - elapsed` that resets every iteration.
-        // Capped at 2× frame_interval to prevent unbounded growth from sustained slow frames.
-        let mut frame_accumulator = Duration::ZERO;
-        let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
-        let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
-        let mut send_count: u64 = 0;   // Increments only on successful channel sends
-        // No drop tracking needed — blocking send() waits for consumer, never drops
-        let mut errors: u64 = 0;
-        info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
-
-        loop {
-            #[cfg(feature = "audio")]
-            network_feed::sync_network_audio(network_feed.as_ref(), &mut network_audio, &audio_pipeline);
-            // Drain GameStream session events forwarded by the feed pump
-            // (story 5.1). Log-only — automatic reconnect is driven by
-            // EndOfStream, not by individual events.
-            while let Ok(event) = status_rx.try_recv() {
-                match event {
-                    SessionEvent::ConnectionTerminated { code } => {
-                        warn!("GameStream session terminated (code {})", code);
-                    }
-                    SessionEvent::StageFailed { stage, code } => {
-                        warn!("GameStream stage {} failed (code {})", stage, code);
-                    }
-                    SessionEvent::ConnectionStarted => {
-                        debug!("GameStream connection started");
-                    }
-                    _ => {}
-                }
-            }
-
-            // Check for feed switch commands (non-blocking — check between frames)
-            while let Ok(new_feed) = feed_switch_rx.try_recv() {
-                // Re-selecting the current feed is a no-op, except for a
-                // GameStream feed whose session has died: that reconnects.
-                let reconnect = new_feed == current_feed
-                    && network_feed.is_none()
-                    && app_config.devices.get(new_feed).is_some_and(|d| d.gamestream.is_some());
-                if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
-                    info!("Feed switch requested: {} → {}", current_feed, new_feed);
-                    #[cfg(feature = "telemetry")]
-                    let telemetry_clone = telemetry_logger.clone();
-                    let mut not_paired = false;
-                    match create_capture_for_feed(&app_config, new_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
-                        Ok(new_capture) => {
-                            capture = new_capture;
-                            current_feed = new_feed;
-                            // An unpaired host parks the auto-reconnect right
-                            // away — retrying cannot fix a missing pairing.
-                            reconnect_parked = use_mock_capture() || not_paired;
-                            reconnect_backoff.reset();
-                            // Reset pacing accumulator on feed switch — debt from old feed's
-                            // frame timing would corrupt pacing for the new feed's fps target.
-                            frame_accumulator = Duration::ZERO;
-                            // Reset the error budget on feed switch — the old feed's
-                            // accumulated errors must not kill the thread after a switch.
-                            errors = 0;
-                            info!("Capture reinitialized for feed {}", current_feed);
-
-                            // Switch audio to match the new video feed
-                            #[cfg(feature = "audio")]
-                            if let Some(device) = app_config.devices.get(new_feed) {
-                                let device_name = device.name.as_str();
-                                if let Ok(mut audio) = audio_pipeline.lock() {
-                                    if device.gamestream.is_some() {
-                                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                                    } else if let Err(e) = audio.set_active_device(device_name) {
-                                        warn!("Failed to switch audio to '{}': {}", device_name, e);
-                                    } else {
-                                        debug!("Audio switched to '{}' (feed {})", device_name, new_feed);
-                                    }
-                                }
+                while !shutdown.load(Ordering::Relaxed) {
+                    // Keep the channels drained so senders never see them full.
+                    while app_switch_rx.try_recv().is_ok() {}
+                    while status_rx.try_recv().is_ok() {}
+                    // Drain the whole command batch at once: an apply
+                    // replaces the list, then any switch sent after it (and
+                    // within range) picks the active feed. Leaving the idle
+                    // loop requires a command that chose an index.
+                    let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
+                    if !cmds.is_empty() {
+                        let (switches, apply) = windowing::live_apply::latest_apply(cmds);
+                        let mut chosen: Option<usize> = None;
+                        if let Some((epoch, devices, active)) = apply {
+                            current_epoch = epoch;
+                            app_config.devices = devices;
+                            app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
+                            if !app_config.devices.is_empty() {
+                                chosen = Some(active.filter(|a| *a < app_config.devices.len()).unwrap_or(0));
                             }
                         }
-                        Err(e) => {
-                            error!("Failed to switch to feed {}: {}", new_feed, e);
+                        // The last in-range switch wins, matching the main
+                        // loop where surviving switches run in order and the
+                        // final index is the last valid one.
+                        if let Some((i, _seq)) =
+                            switches.into_iter().filter(|(i, _)| *i < app_config.devices.len()).last()
+                        {
+                            chosen = Some(i);
                         }
-                    }
-                }
-            }
-
-            // Story 5.2: drain app-switch requests from the overlay app menu.
-            // The /cancel + /launch + session restart happen HERE, off the
-            // winit event-loop thread. The picked app is sticky per feed
-            // (in memory only) until the user picks another.
-            while let Ok(app_title) = app_switch_rx.try_recv() {
-                let device_name = match app_config.devices.get(current_feed) {
-                    Some(d) => d.name.clone(),
-                    None => continue,
-                };
-                // R6-06: only GameStream feeds may switch apps.
-                if app_config.devices[current_feed].gamestream.is_none() {
-                    debug!(
-                        "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
-                        app_title, current_feed
-                    );
-                    continue;
-                }
-                info!("Feed {} app switch requested: '{}'", current_feed, app_title);
-                reconnect_parked = use_mock_capture();
-                reconnect_backoff.reset();
-                app_overrides.insert(device_name.clone(), app_title.clone());
-                publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Connecting));
-                // /cancel the running app (best effort — the host may already
-                // have stopped it). LiStopConnection in try_start_gamestream
-                // stops the session; it never replaces /cancel during a switch.
-                if let Some(feed) = network_feed.as_ref() {
-                    if let Err(e) = feed.cancel_current() {
-                        warn!(
-                            "Feed '{}': /cancel failed ({e}); continuing with the launch",
-                            device_name
-                        );
-                    }
-                }
-                // Restart the session with the new app through the existing
-                // feed lifecycle: try_start_gamestream stops the old session
-                // and runs resume-or-launch (the override is now recorded).
-                #[cfg(feature = "telemetry")]
-                let telemetry_clone = telemetry_logger.clone();
-                match try_start_gamestream(
-                    &app_config,
-                    current_feed,
-                    &mut network_feed,
-                    &status_tx,
-                    &app_overrides,
-                    &redraw_proxy_holder,
-                    #[cfg(feature = "telemetry")] telemetry_clone,
-                ) {
-                    Ok(new_capture) => {
-                        capture = new_capture;
-                        frame_accumulator = Duration::ZERO;
-                        errors = 0;
-                        publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
-                        info!("Feed {} switched to app '{}'", current_feed, app_title);
-                    }
-                    Err(e) => {
-                        error!("Feed {}: app switch to '{}' failed: {}", current_feed, app_title, e);
-                        // Keep the thread alive with an idle capture rather
-                        // than killing video.
-                        if let Some(gs) = app_config.devices.get(current_feed).and_then(|d| d.gamestream.as_ref()) {
-                            capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
-                        }
-                        frame_accumulator = Duration::ZERO;
-                        // Keep the app list published (unlike a failed feed
-                        // setup): the host and its apps are known, and the
-                        // user must be able to pick another app while the
-                        // retry below runs — it yields to a pending pick.
-                        publish_network_status(&redraw_proxy_holder, Some(e.status()));
-                        // A failed switch is usually transient: Sunshine
-                        // stops answering HTTP while it runs the old app's
-                        // undo command (e.g. closing Big Picture). The
-                        // auto-reconnect below retries it with backoff — the
-                        // pick is recorded, so each attempt cancels and
-                        // launches it.
-                    }
-                }
-            }
-
-            // Story 5.1: a GameStream feed with no live session (setup
-            // failed at startup or on a switch, or an app switch failed)
-            // reconnects with backoff instead of staying black. Pending feed
-            // switches go first — reconnect_network_feed bails out on them.
-            if network_feed.is_none()
-                && !reconnect_parked
-                && feed_switch_rx.is_empty()
-                && !shutdown.load(Ordering::Relaxed)
-                && app_config.devices.get(current_feed).is_some_and(|d| d.gamestream.is_some())
-            {
-                match reconnect_network_feed(
-                    &app_config,
-                    current_feed,
-                    &mut network_feed,
-                    &status_tx,
-                    &mut app_overrides,
-                    &shutdown,
-                    &feed_switch_rx,
-                    &app_switch_rx,
-                    &redraw_proxy_holder,
-                    &mut reconnect_backoff,
-                    #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                ) {
-                    Some(new_capture) => {
-                        capture = new_capture;
-                        frame_accumulator = Duration::ZERO;
-                        errors = 0;
-                        info!("Capture reinitialized for feed {} after reconnect", current_feed);
-                    }
-                    None => reconnect_parked = true,
-                }
-            }
-
-            // Check shutdown flag each iteration — exit within ~1/fps of signal
-            if shutdown.load(Ordering::Relaxed) {
-                info!("Capture thread: shutdown requested, exiting");
-                break;
-            }
-
-            let frame_start = std::time::Instant::now();
-
-            // Phase A: Capture + split planes
-            let t_phase_a = std::time::Instant::now();
-            match core_pipeline::capture_and_split_planes(&mut capture) {
-                Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane)) => {
-                    capture_count += 1;
-                    // A successful frame clears the consecutive-error budget.
-                    // Without this, `errors` accumulated over the whole thread
-                    // lifetime and the >10 check below killed the thread after
-                    // 11 cumulative (not consecutive) errors.
-                    errors = 0;
-
-                    let phase_a_elapsed = t_phase_a.elapsed();
-
-                    // Capture plane sizes before moving into the channel send.
-                    let y_len = y_plane.len();
-                    let uv_len = uv_plane.len();
-
-                    // Phase B: Channel send (non-blocking — latest-frame policy)
-                    let t_phase_b = std::time::Instant::now();
-
-                    // Send through the bounded channel (capacity 1).
-                    // If the channel is full (renderer hasn't consumed the previous
-                    // frame yet), we drop the frame without blocking. This keeps the
-                    // capture loop running continuously, preventing V4L2 kernel
-                    // ring-buffer buildup and guaranteeing zero latency lag.
-                    match frame_tx.try_send(windowing::IncomingFrame {
-                        width,
-                        height,
-                        y_plane,
-                        uv_plane,
-                    }) {
-                        Ok(_) => {
-                            send_count += 1;
-
-                            let phase_b_elapsed = t_phase_b.elapsed();
-
-                            // Wake the event loop to process this frame immediately.
-                            if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
-                                let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
-                            }
-
-                            let total_frame_time = phase_a_elapsed + phase_b_elapsed;
-
-                            // Periodic detailed timing log (every 60 frames)
-                            if capture_count % 60 == 0 {
-                                debug!(
-                                    "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms) {}x{} Y={}B UV={}B",
-                                    capture_count,
-                                    total_frame_time.as_secs_f64() * 1000.0,
-                                    phase_a_elapsed.as_secs_f64() * 1000.0,
-                                    phase_b_elapsed.as_secs_f64() * 1000.0,
-                                    width, height,
-                                    y_len, uv_len
-                                );
-                            }
-
-                            if send_count % 60 == 0 {
-                                debug!("Capture: {} frames sent (latest-frame non-blocking mode)", send_count);
-                            }
-                        }
-                        Err(crossbeam::channel::TrySendError::Full(_)) => {
-                            drop_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let dropped = drop_counter.load(std::sync::atomic::Ordering::Relaxed);
-                            if dropped % 60 == 1 {
-                                debug!(
-                                    "CaptureDrop: frame #{} dropped (channel full, total dropped={})",
-                                    capture_count, dropped
-                                );
-                            }
-                        }
-                        Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
-                            // Channel disconnected — the renderer's event loop has
-                            // exited, which only happens when the app is ending
-                            // (on a normal Ctrl-C this fires before the shutdown
-                            // flag is set). Expected, so not an error.
-                            info!("Frame channel closed — renderer exited, stopping capture");
+                        if let Some(i) = chosen {
+                            current_feed = i;
                             break;
                         }
                     }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                Ok(CaptureOutcome::NoFrameYet) => {
-                    // No frame available right now — e.g. the capture card has
-                    // no HDMI signal (target PC asleep/rebooting), which is a
-                    // normal state for a KVM tool. This is NOT an error: do not
-                    // count it toward `errors`. The loop top re-checks the
-                    // shutdown flag and feed-switch requests each iteration, so
-                    // switching away from a dead feed and quitting still work.
-                    debug!(
-                        "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
-                        capture_count, send_count
-                    );
-                    // Real V4L2 devices already block ~1s inside dqbuf before
-                    // reporting no frame; this short sleep only prevents a busy
-                    // spin on sources that return no frame immediately.
-                    frame_accumulator = Duration::ZERO;
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
+                if shutdown.load(Ordering::Relaxed) {
+                    info!("Capture thread: shutdown requested while idle, exiting");
+                    return;
                 }
-                Ok(CaptureOutcome::EndOfStream) if network_feed.is_some() => {
-                    // The GameStream session died mid-stream (host reboot,
-                    // network drop). Unlike a file/mock EOF this must NOT end
-                    // the capture thread — that would freeze the window and
-                    // turn every later feed switch into a no-op. Stop the dead
-                    // session, show no signal, then reconnect automatically
-                    // with exponential backoff (story 5.1). The reconnect
-                    // helper stops if the user switches feeds or the app shuts
-                    // down; re-selecting this feed also reconnects manually.
-                    warn!(
-                        "Feed {}: GameStream session ended (host disconnected?) — reconnecting",
-                        current_feed
-                    );
-                    network_feed.take();
-                    let fps = app_config
-                        .devices
-                        .get(current_feed)
-                        .and_then(|d| d.gamestream.as_ref())
-                        .map(|g| g.fps)
-                        .unwrap_or(60);
-                    capture = idle_capture(fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
-                    frame_accumulator = Duration::ZERO;
-                    if let Some(new_capture) = reconnect_network_feed(
+                // Leaving the idle loop with a non-empty list and a chosen
+                // index: the startup path below opens the capture.
+                need_start = false;
+            }
+            // Exponential backoff for automatic network-feed reconnects
+            // (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; reset
+            // after a successful connection.
+            let mut reconnect_backoff = ReconnectBackoff::default();
+            #[cfg(feature = "telemetry")]
+            let telemetry_clone = telemetry_logger.clone();
+            let mut not_paired = false;
+            // Ticket 10: the device claim lives next to the capture in a
+            // ClaimedCapture and is dropped with it — the capture (and its
+            // V4L2 fd) closes first, then the claim — on a feed switch, on
+            // Recreate (`continue 'run` drops both at the end of the
+            // iteration, before the reopen) and on idle/shutdown.
+            let mut claimed = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    error!("Failed to create capture: {}", e);
+                    // Ticket 10: report why (Busy / "Can't open …" / a config
+                    // problem). The line stays while idle until a feed starts
+                    // — the next attempt clears it.
+                    publish_capture_problem(&redraw_proxy_holder, Some(e));
+                    // Do not kill the thread: go idle and wait for a command
+                    // that can restart the capture with a (re)saved source list.
+                    network_feed = None;
+                    publish_network_status(&redraw_proxy_holder, None);
+                    publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
+                    #[cfg(feature = "audio")]
+                    {
+                        network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                        if let Ok(mut audio) = audio_pipeline.lock() {
+                            network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
+                        }
+                    }
+                    need_start = true;
+                    continue 'run;
+                }
+            };
+            // Set when automatic reconnect gave up (unpaired host, or interrupted
+            // by a feed switch/shutdown). Cleared by any user-driven (re)start of
+            // the feed, so re-selecting it or picking an app tries again.
+            // Mock capture never opens a session, so it must not auto-reconnect.
+            // An unpaired host at startup parks immediately too: retrying cannot
+            // fix a missing pairing (story 5.1).
+            let mut reconnect_parked = use_mock_capture() || not_paired;
+
+            // Share the telemetry logger with this capture for cross-thread correlation (FR14)
+            #[cfg(feature = "telemetry")]
+            claimed.capture.set_logger(telemetry_logger.clone());
+
+            info!("Capture thread initialized for feed {}", current_feed);
+
+            // Start audio for the initial feed
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(current_feed) {
+                let device_name = device.name.as_str();
+                if let Ok(mut audio) = audio_pipeline.lock() {
+                    if device.gamestream.is_some() {
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                    } else if let Err(e) = audio.set_active_device(device_name) {
+                        warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
+                        // A card added while running has no audio stream
+                        // registered until restart: play silence rather than
+                        // leave the previous feed's audio under this video.
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                    } else {
+                        info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
+                    }
+                }
+            }
+
+            let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
+            // Adaptive pacing accumulator: tracks total frame time across iterations.
+            // sleep_time = target_interval - accumulated_frame_time, which corrects systematic
+            // drift over time — unlike naive `frame_interval - elapsed` that resets every iteration.
+            // Capped at 2× frame_interval to prevent unbounded growth from sustained slow frames.
+            let mut frame_accumulator = Duration::ZERO;
+            let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
+            let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
+            let mut send_count: u64 = 0;   // Increments only on successful channel sends
+            // No drop tracking needed — blocking send() waits for consumer, never drops
+            let mut errors: u64 = 0;
+            // Ticket 10: a rejected switch shows its capture-problem line
+            // briefly (~3 s) while the old feed keeps playing; startup
+            // problems persist until the next attempt clears them.
+            let mut problem_clear_at: Option<std::time::Instant> = None;
+            info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
+
+            loop {
+                // Ticket 10: expire the brief capture-problem line.
+                if let Some(until) = problem_clear_at {
+                    if std::time::Instant::now() >= until {
+                        problem_clear_at = None;
+                        publish_capture_problem(&redraw_proxy_holder, None);
+                    }
+                }
+                #[cfg(feature = "audio")]
+                network_feed::sync_network_audio(network_feed.as_ref(), &mut network_audio, &audio_pipeline);
+                // Drain GameStream session events forwarded by the feed pump
+                // (story 5.1). Log-only — automatic reconnect is driven by
+                // EndOfStream, not by individual events.
+                while let Ok(event) = status_rx.try_recv() {
+                    match event {
+                        SessionEvent::ConnectionTerminated { code } => {
+                            warn!("GameStream session terminated (code {})", code);
+                        }
+                        SessionEvent::StageFailed { stage, code } => {
+                            warn!("GameStream stage {} failed (code {})", stage, code);
+                        }
+                        SessionEvent::ConnectionStarted => {
+                            debug!("GameStream connection started");
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Handle pending capture commands (non-blocking — check between
+                // frames): take the whole batch at once. latest_apply keeps only
+                // the newest ApplySources and the Switches sent after it; the
+                // apply is handled FIRST, then each surviving switch index runs
+                // the existing switch logic against the (possibly new) list.
+                let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
+                if !cmds.is_empty() {
+                    let (mut switches, mut apply) = windowing::live_apply::latest_apply(cmds);
+                    if let Some((epoch, devices, _active)) = &apply {
+                        // A switch sent after the apply targets the NEW list.
+                        // The Recreate arm below `continue 'run`s (skipping the
+                        // switch loop), so fold the last in-range switch into
+                        // the apply's active feed here — otherwise a recreate
+                        // drops it.
+                        if let Some((last, _seq)) =
+                            switches.iter().copied().filter(|(i, _)| *i < devices.len()).last()
+                        {
+                            apply = Some((*epoch, devices.clone(), Some(last)));
+                        }
+                        // Out-of-range switches target nothing in the new list.
+                        switches.clear();
+                    }
+                    if let Some((epoch, devices, active)) = apply {
+                        let step = windowing::live_apply::plan_capture_apply(
+                            &app_config.devices,
+                            Some(current_feed),
+                            &devices,
+                            active,
+                        );
+                        app_config.devices = devices;
+                        // The window's epoch moved: rejections stamped with an
+                        // older epoch are stale from now on.
+                        current_epoch = epoch;
+                        // App-menu picks are keyed by device name: drop the ones
+                        // whose source is no longer configured.
+                        app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
+                        info!(
+                            "ApplySources epoch {}: {} device(s), active {:?} → {:?}",
+                            epoch,
+                            app_config.devices.len(),
+                            active,
+                            step
+                        );
+                        match step {
+                            windowing::live_apply::CaptureApply::Retarget(i) => {
+                                // The running pipeline is still the right one —
+                                // only its index moved. Touch nothing else.
+                                current_feed = i;
+                                // A GameStream reconnect interrupted by this apply
+                                // resumes: an unpaired host parks itself again
+                                // after its next failed attempt.
+                                if network_feed.is_none() {
+                                    reconnect_parked = use_mock_capture();
+                                }
+                            }
+                            windowing::live_apply::CaptureApply::Recreate(i) => {
+                                // Reopen the capture from the top of 'run: the
+                                // old capture still holds the same V4L2 device
+                                // (editing the active card's resolution/fps/format
+                                // reopens the same path) and must be dropped
+                                // first, so switch_capture_for_feed would EBUSY.
+                                // The startup path opens a fresh capture with new
+                                // backoff/pacing/error locals and restarts audio.
+                                current_feed = i;
+                                network_feed = None;
+                                // Tear down the old session's stream audio now,
+                                // before the startup path registers the new
+                                // feed's placeholder under the same name.
+                                #[cfg(feature = "audio")]
+                                network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                                need_start = false;
+                                continue 'run;
+                            }
+                            windowing::live_apply::CaptureApply::Idle => {
+                                // Empty list: drop the running capture and its
+                                // session; the idle state takes over.
+                                network_feed = None;
+                                publish_network_status(&redraw_proxy_holder, None);
+                                publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
+                                #[cfg(feature = "audio")]
+                                {
+                                    network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                                    if let Ok(mut audio) = audio_pipeline.lock() {
+                                        network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
+                                    }
+                                }
+                                need_start = true;
+                                continue 'run;
+                            }
+                        }
+                    }
+                    // Switches that survived latest_apply (sent after the kept
+                    // ApplySources) run against the new list. Only the switch
+                    // actually attempted reports its seq on a rejection.
+                    for (new_feed, seq) in switches {
+                        // Re-selecting the current feed is a no-op, except for a
+                        // GameStream feed whose session has died: that reconnects.
+                        let reconnect = new_feed == current_feed
+                            && network_feed.is_none()
+                            && app_config.devices.get(new_feed).is_some_and(|d| d.gamestream.is_some());
+                        if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
+                            if let Err(rej) = switch_capture_for_feed(
+                                &app_config,
+                                new_feed,
+                                seq,
+                                current_epoch,
+                                &mut claimed,
+                                &mut current_feed,
+                                &mut network_feed,
+                                &status_tx,
+                                &redraw_proxy_holder,
+                                &app_overrides,
+                                &mut reconnect_parked,
+                                &mut reconnect_backoff,
+                                &mut frame_accumulator,
+                                &mut errors,
+                                #[cfg(feature = "audio")]
+                                &audio_pipeline,
+                                #[cfg(feature = "telemetry")]
+                                &telemetry_logger,
+                            ) {
+                                error!(
+                                    "Failed to switch to feed {}: {} — capture still on feed {} (rejection seq {}, epoch {})",
+                                    new_feed, rej.reason, rej.active, rej.seq, rej.epoch
+                                );
+                                // Ticket 10: the rejected switch keeps the old
+                                // feed playing; show the reason (Busy /
+                                // "Can't open …") briefly instead of letting
+                                // it persist over the running feed.
+                                publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
+                                problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                            }
+                        }
+                    }
+                }
+
+                // Story 5.2: drain app-switch requests from the overlay app menu.
+                // The /cancel + /launch + session restart happen HERE, off the
+                // winit event-loop thread. The picked app is sticky per feed
+                // (in memory only) until the user picks another.
+                while let Ok(app_title) = app_switch_rx.try_recv() {
+                    let device_name = match app_config.devices.get(current_feed) {
+                        Some(d) => d.name.clone(),
+                        None => continue,
+                    };
+                    // R6-06: only GameStream feeds may switch apps.
+                    if app_config.devices.get(current_feed).map_or(true, |d| d.gamestream.is_none()) {
+                        debug!(
+                            "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
+                            app_title, current_feed
+                        );
+                        continue;
+                    }
+                    info!("Feed {} app switch requested: '{}'", current_feed, app_title);
+                    reconnect_parked = use_mock_capture();
+                    reconnect_backoff.reset();
+                    app_overrides.insert(device_name.clone(), app_title.clone());
+                    publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Connecting));
+                    // /cancel the running app (best effort — the host may already
+                    // have stopped it). LiStopConnection in try_start_gamestream
+                    // stops the session; it never replaces /cancel during a switch.
+                    if let Some(feed) = network_feed.as_ref() {
+                        if let Err(e) = feed.cancel_current() {
+                            warn!(
+                                "Feed '{}': /cancel failed ({e}); continuing with the launch",
+                                device_name
+                            );
+                        }
+                    }
+                    // Restart the session with the new app through the existing
+                    // feed lifecycle: try_start_gamestream stops the old session
+                    // and runs resume-or-launch (the override is now recorded).
+                    #[cfg(feature = "telemetry")]
+                    let telemetry_clone = telemetry_logger.clone();
+                    match try_start_gamestream(
+                        &app_config,
+                        current_feed,
+                        &mut network_feed,
+                        &status_tx,
+                        &app_overrides,
+                        &redraw_proxy_holder,
+                        #[cfg(feature = "telemetry")] telemetry_clone,
+                    ) {
+                        Ok(new_capture) => {
+                            claimed.capture = new_capture;
+                            frame_accumulator = Duration::ZERO;
+                            errors = 0;
+                            publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
+                            info!("Feed {} switched to app '{}'", current_feed, app_title);
+                        }
+                        Err(e) => {
+                            error!("Feed {}: app switch to '{}' failed: {}", current_feed, app_title, e);
+                            // Keep the thread alive with an idle capture rather
+                            // than killing video.
+                            if let Some(gs) = app_config.devices.get(current_feed).and_then(|d| d.gamestream.as_ref()) {
+                                claimed.capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
+                            }
+                            frame_accumulator = Duration::ZERO;
+                            // Keep the app list published (unlike a failed feed
+                            // setup): the host and its apps are known, and the
+                            // user must be able to pick another app while the
+                            // retry below runs — it yields to a pending pick.
+                            publish_network_status(&redraw_proxy_holder, Some(e.status()));
+                            // A failed switch is usually transient: Sunshine
+                            // stops answering HTTP while it runs the old app's
+                            // undo command (e.g. closing Big Picture). The
+                            // auto-reconnect below retries it with backoff — the
+                            // pick is recorded, so each attempt cancels and
+                            // launches it.
+                        }
+                    }
+                }
+
+                // Story 5.1: a GameStream feed with no live session (setup
+                // failed at startup or on a switch, or an app switch failed)
+                // reconnects with backoff instead of staying black. Pending feed
+                // switches go first — reconnect_network_feed bails out on them.
+                if network_feed.is_none()
+                    && !reconnect_parked
+                    && feed_switch_rx.is_empty()
+                    && !shutdown.load(Ordering::Relaxed)
+                    && app_config.devices.get(current_feed).is_some_and(|d| d.gamestream.is_some())
+                {
+                    match reconnect_network_feed(
                         &app_config,
                         current_feed,
                         &mut network_feed,
@@ -1104,71 +1334,227 @@ fn spawn_capture_thread(
                         &mut reconnect_backoff,
                         #[cfg(feature = "telemetry")] telemetry_logger.clone(),
                     ) {
-                        capture = new_capture;
-                        frame_accumulator = Duration::ZERO;
-                        errors = 0;
-                        info!("Capture reinitialized for feed {} after reconnect", current_feed);
-                    } else {
-                        reconnect_parked = true;
+                        Some(new_capture) => {
+                            claimed.capture = new_capture;
+                            frame_accumulator = Duration::ZERO;
+                            errors = 0;
+                            info!("Capture reinitialized for feed {} after reconnect", current_feed);
+                        }
+                        None => reconnect_parked = true,
                     }
-                    continue;
                 }
-                Ok(CaptureOutcome::EndOfStream) => {
-                    // The source is permanently exhausted (file/mock EOF) —
-                    // retrying will never produce a frame again. Exit cleanly
-                    // instead of spinning forever.
-                    info!(
-                        "Capture thread: end of stream after {} captures ({} sent), exiting",
-                        capture_count, send_count
-                    );
+
+                // Check shutdown flag each iteration — exit within ~1/fps of signal
+                if shutdown.load(Ordering::Relaxed) {
+                    info!("Capture thread: shutdown requested, exiting");
                     break;
                 }
-                Err(e) => {
-                    errors += 1;
-                    error!("CaptureThread ERROR (#{}): {}", errors, e);
-                    if errors > 10 {
-                        warn!("Too many consecutive errors, stopping capture thread");
+
+                let frame_start = std::time::Instant::now();
+
+                // Phase A: Capture + split planes
+                let t_phase_a = std::time::Instant::now();
+                match core_pipeline::capture_and_split_planes(&mut claimed.capture) {
+                    Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane)) => {
+                        capture_count += 1;
+                        // A successful frame clears the consecutive-error budget.
+                        // Without this, `errors` accumulated over the whole thread
+                        // lifetime and the >10 check below killed the thread after
+                        // 11 cumulative (not consecutive) errors.
+                        errors = 0;
+
+                        let phase_a_elapsed = t_phase_a.elapsed();
+
+                        // Capture plane sizes before moving into the channel send.
+                        let y_len = y_plane.len();
+                        let uv_len = uv_plane.len();
+
+                        // Phase B: Channel send (non-blocking — latest-frame policy)
+                        let t_phase_b = std::time::Instant::now();
+
+                        // Send through the bounded channel (capacity 1).
+                        // If the channel is full (renderer hasn't consumed the previous
+                        // frame yet), we drop the frame without blocking. This keeps the
+                        // capture loop running continuously, preventing V4L2 kernel
+                        // ring-buffer buildup and guaranteeing zero latency lag.
+                        match frame_tx.try_send(windowing::IncomingFrame {
+                            width,
+                            height,
+                            y_plane,
+                            uv_plane,
+                        }) {
+                            Ok(_) => {
+                                send_count += 1;
+
+                                let phase_b_elapsed = t_phase_b.elapsed();
+
+                                // Wake the event loop to process this frame immediately.
+                                if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
+                                    let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
+                                }
+
+                                let total_frame_time = phase_a_elapsed + phase_b_elapsed;
+
+                                // Periodic detailed timing log (every 60 frames)
+                                if capture_count % 60 == 0 {
+                                    debug!(
+                                        "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms) {}x{} Y={}B UV={}B",
+                                        capture_count,
+                                        total_frame_time.as_secs_f64() * 1000.0,
+                                        phase_a_elapsed.as_secs_f64() * 1000.0,
+                                        phase_b_elapsed.as_secs_f64() * 1000.0,
+                                        width, height,
+                                        y_len, uv_len
+                                    );
+                                }
+
+                                if send_count % 60 == 0 {
+                                    debug!("Capture: {} frames sent (latest-frame non-blocking mode)", send_count);
+                                }
+                            }
+                            Err(crossbeam::channel::TrySendError::Full(_)) => {
+                                drop_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let dropped = drop_counter.load(std::sync::atomic::Ordering::Relaxed);
+                                if dropped % 60 == 1 {
+                                    debug!(
+                                        "CaptureDrop: frame #{} dropped (channel full, total dropped={})",
+                                        capture_count, dropped
+                                    );
+                                }
+                            }
+                            Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
+                                // Channel disconnected — the renderer's event loop has
+                                // exited, which only happens when the app is ending
+                                // (on a normal Ctrl-C this fires before the shutdown
+                                // flag is set). Expected, so not an error.
+                                info!("Frame channel closed — renderer exited, stopping capture");
+                                break;
+                            }
+                        }
+                    }
+                    Ok(CaptureOutcome::NoFrameYet) => {
+                        // No frame available right now — e.g. the capture card has
+                        // no HDMI signal (target PC asleep/rebooting), which is a
+                        // normal state for a KVM tool. This is NOT an error: do not
+                        // count it toward `errors`. The loop top re-checks the
+                        // shutdown flag and feed-switch requests each iteration, so
+                        // switching away from a dead feed and quitting still work.
+                        debug!(
+                            "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
+                            capture_count, send_count
+                        );
+                        // Real V4L2 devices already block ~1s inside dqbuf before
+                        // reporting no frame; this short sleep only prevents a busy
+                        // spin on sources that return no frame immediately.
+                        frame_accumulator = Duration::ZERO;
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    Ok(CaptureOutcome::EndOfStream) if network_feed.is_some() => {
+                        // The GameStream session died mid-stream (host reboot,
+                        // network drop). Unlike a file/mock EOF this must NOT end
+                        // the capture thread — that would freeze the window and
+                        // turn every later feed switch into a no-op. Stop the dead
+                        // session, show no signal, then reconnect automatically
+                        // with exponential backoff (story 5.1). The reconnect
+                        // helper stops if the user switches feeds or the app shuts
+                        // down; re-selecting this feed also reconnects manually.
+                        warn!(
+                            "Feed {}: GameStream session ended (host disconnected?) — reconnecting",
+                            current_feed
+                        );
+                        network_feed.take();
+                        let fps = app_config
+                            .devices
+                            .get(current_feed)
+                            .and_then(|d| d.gamestream.as_ref())
+                            .map(|g| g.fps)
+                            .unwrap_or(60);
+                        claimed.capture = idle_capture(fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
+                        frame_accumulator = Duration::ZERO;
+                        if let Some(new_capture) = reconnect_network_feed(
+                            &app_config,
+                            current_feed,
+                            &mut network_feed,
+                            &status_tx,
+                            &mut app_overrides,
+                            &shutdown,
+                            &feed_switch_rx,
+                            &app_switch_rx,
+                            &redraw_proxy_holder,
+                            &mut reconnect_backoff,
+                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                        ) {
+                            claimed.capture = new_capture;
+                            frame_accumulator = Duration::ZERO;
+                            errors = 0;
+                            info!("Capture reinitialized for feed {} after reconnect", current_feed);
+                        } else {
+                            reconnect_parked = true;
+                        }
+                        continue;
+                    }
+                    Ok(CaptureOutcome::EndOfStream) => {
+                        // The source is permanently exhausted (file/mock EOF) —
+                        // retrying will never produce a frame again. Exit cleanly
+                        // instead of spinning forever.
+                        info!(
+                            "Capture thread: end of stream after {} captures ({} sent), exiting",
+                            capture_count, send_count
+                        );
                         break;
                     }
-                    // Brief pause before retry to avoid busy-looping on persistent errors.
-                    // Reset accumulator to prevent error-retry sleep (100ms) from corrupting
-                    // pacing when the next frame succeeds — the 100ms would otherwise be
-                    // added as elapsed time, causing sleep starvation.
+                    Err(e) => {
+                        errors += 1;
+                        error!("CaptureThread ERROR (#{}): {}", errors, e);
+                        if errors > 10 {
+                            warn!("Too many consecutive errors, stopping capture thread");
+                            break;
+                        }
+                        // Brief pause before retry to avoid busy-looping on persistent errors.
+                        // Reset accumulator to prevent error-retry sleep (100ms) from corrupting
+                        // pacing when the next frame succeeds — the 100ms would otherwise be
+                        // added as elapsed time, causing sleep starvation.
+                        frame_accumulator = Duration::ZERO;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+
+                // Adaptive FPS throttling with drift-accumulating accumulator.
+                // Instead of naive `frame_interval - elapsed` (which resets every iteration and
+                // lets small timing errors compound), we maintain a running total so that
+                // slow frames borrow from future sleep time and fast frames accumulate spare sleep.
+                // Cap accumulator growth to prevent permanent sleep starvation.
+                // Without this cap, sustained slow frames (e.g., GC pauses) cause the
+                // accumulator to grow monotonically — once it exceeds frame_interval,
+                // sleep_time is always zero and throttling never recovers.
+                if frame_accumulator > max_accumulator {
+                    frame_accumulator = max_accumulator;
+                }
+
+                let elapsed = frame_start.elapsed();
+                if capture_count % 60 == 0 {
+                    debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
+                }
+                frame_accumulator += elapsed;
+                let sleep_time = frame_interval.saturating_sub(frame_accumulator);
+                if sleep_time > Duration::from_millis(1) {
+                    std::thread::sleep(sleep_time);
+                    // Reset only after spending credit — keeps accumulated drift
+                    // available for future slow frames to consume.
                     frame_accumulator = Duration::ZERO;
-                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
 
-            // Adaptive FPS throttling with drift-accumulating accumulator.
-            // Instead of naive `frame_interval - elapsed` (which resets every iteration and
-            // lets small timing errors compound), we maintain a running total so that
-            // slow frames borrow from future sleep time and fast frames accumulate spare sleep.
-            // Cap accumulator growth to prevent permanent sleep starvation.
-            // Without this cap, sustained slow frames (e.g., GC pauses) cause the
-            // accumulator to grow monotonically — once it exceeds frame_interval,
-            // sleep_time is always zero and throttling never recovers.
-            if frame_accumulator > max_accumulator {
-                frame_accumulator = max_accumulator;
-            }
-
-            let elapsed = frame_start.elapsed();
-            if capture_count % 60 == 0 {
-                debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
-            }
-            frame_accumulator += elapsed;
-            let sleep_time = frame_interval.saturating_sub(frame_accumulator);
-            if sleep_time > Duration::from_millis(1) {
-                std::thread::sleep(sleep_time);
-                // Reset only after spending credit — keeps accumulated drift
-                // available for future slow frames to consume.
-                frame_accumulator = Duration::ZERO;
-            }
-        }
-
-        info!(
-            "Capture thread exiting: {} captures, {} sent, {} errors",
-            capture_count, send_count, errors
-        );
+            info!(
+                "Capture thread exiting: {} captures, {} sent, {} errors",
+                capture_count, send_count, errors
+            );
+            // The main loop only breaks on terminal conditions (shutdown, end of
+            // stream, exhausted error budget, renderer exit) — the thread is
+            // done. A live apply going idle uses `continue 'run` instead.
+            return;
+        } // 'run
     })
 }
 
@@ -1194,6 +1580,16 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
+/// The `--source <name|number>` value (ticket 11): the source this copy
+/// should open, set by another copy's feeds list. `None` when the flag is
+/// absent or has no value after it.
+fn source_flag(args: &[String]) -> Option<String> {
+    args.iter()
+        .position(|a| a == "--source")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 /// Print a short usage summary and exit. Runs before any device or window
 /// initialization so `--help` never touches hardware or the config file.
 fn handle_help_if_requested(args: &[String]) {
@@ -1206,6 +1602,10 @@ fn handle_help_if_requested(args: &[String]) {
              \n\
              Options:\n\
              \x20 --list-devices        List detected V4L2 capture devices and exit\n\
+             \x20 --generate-config     Write a commented sample config (if none exists) and exit\n\
+             \x20 --source <name|number> Start on this source; feed switches are not\n\
+             \x20                        remembered (used for windows opened from\n\
+             \x20                        another window's feeds list)\n\
              \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
              \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
              \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
@@ -1422,18 +1822,16 @@ fn main() {
         std::process::exit(1);
     }
 
-    // First-run check: if no config exists, generate a sample and exit.
-    // The user edits the sample with their device paths, then restarts.
-    if !config_path.exists() {
+    // --generate-config: write the commented sample config for hand editing
+    // and exit. Never overwrites an existing file.
+    if args.iter().any(|a| a == "--generate-config") {
+        if config_path.exists() {
+            eprintln!("A config already exists at {}; not overwriting it.", config_path.display());
+            std::process::exit(1);
+        }
         match generate_sample_config(&config_path) {
             Ok(()) => {
-                info!("First run — generated sample config at: {}", config_path.display());
-                eprintln!("Welcome to Project X!");
-                eprintln!("No configuration found. Created a sample config at:");
-                eprintln!("  {}", config_path.display());
-                eprintln!();
-                eprintln!("Please edit this file with your actual capture device paths,");
-                eprintln!("then restart the application.");
+                println!("Wrote a sample config to {}", config_path.display());
                 std::process::exit(0);
             }
             Err(e) => {
@@ -1443,6 +1841,10 @@ fn main() {
         }
     }
 
+    // First run: no config file yet. Start with an empty in-memory config
+    // and show the welcome screen, which writes config.yaml and restarts.
+    let first_run = !config_path.exists();
+
     // Load configuration
     let config_str = config_path
         .to_str()
@@ -1451,7 +1853,16 @@ fn main() {
             std::process::exit(1);
         });
 
-    let config = match device_manager::load_config(config_str) {
+    // Fingerprint taken just before loading: the settings panel warns when the
+    // file changed since (a hand edit while the app runs).
+    let config_snapshot = device_manager::fingerprint(&config_path);
+    let loaded = if first_run {
+        info!("First run — no config at {}; showing the welcome screen", config_path.display());
+        Ok(project_x_config::AppConfig::default())
+    } else {
+        device_manager::load_config(config_str)
+    };
+    let mut config = match loaded {
         Ok(cfg) => {
             info!("Configuration loaded successfully");
             cfg
@@ -1477,6 +1888,60 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    // Disabled sources (enabled: false) are dropped from the runtime device
+    // list: they keep their settings in the config file but stay absent from
+    // the feed list (F2), number keys and cycling.
+    // The settings panel edits the FULL config, disabled sources included.
+    let full_config = config.clone();
+    let total_devices = config.devices.len();
+    config.devices.retain(|d| d.enabled);
+    let skipped = total_devices - config.devices.len();
+    if skipped > 0 {
+        info!(
+            "Skipped {} disabled device(s) (enabled: false); {} active",
+            skipped,
+            config.devices.len()
+        );
+    }
+
+    // Names in runtime (enabled) order — the order the feed list and number
+    // keys use; also what `--source` resolves against (ticket 11).
+    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
+
+    // Remembered feed: state.yaml sits next to the config file (the settings
+    // save worker remaps it with the same path). Clamped to the runtime
+    // (enabled) device list; anything out of range falls back to feed 0.
+    let state_path = windowing::state_path_for(&config_path);
+    let saved_feed = state_path.to_str().and_then(device_manager::load_state);
+    // Ticket 11: `--source <name|number>` opens this copy on a source given
+    // by another copy's feeds list. It resolves against the runtime
+    // (enabled) device list by name (exact, then case-insensitive) or by
+    // 1-based number; an unknown value warns and falls back to the
+    // remembered feed.
+    let source = source_flag(&args);
+    let initial_feed = match source.as_deref() {
+        Some(spec) => match windowing::new_window::resolve_source(&device_names, spec) {
+            Some(index) => index,
+            None => {
+                warn!(
+                    "--source {spec:?} did not match any active source; falling back to the remembered feed"
+                );
+                windowing::initial_feed_index(saved_feed, config.devices.len())
+            }
+        },
+        None => windowing::initial_feed_index(saved_feed, config.devices.len()),
+    };
+    info!(
+        "Initial feed: {} (saved: {:?}, source: {:?}, {} active device(s))",
+        initial_feed,
+        saved_feed,
+        source,
+        config.devices.len()
+    );
+    if config.devices.is_empty() {
+        info!("No active sources — starting with the \"No sources\" screen");
+    }
 
     // Conversion benchmarks cost ~150 CPU conversions and would delay the
     // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
@@ -1659,6 +2124,7 @@ fn main() {
         },
         feed_menu_key: config.input.feed_menu_key.clone(),
         app_menu_key: config.input.app_menu_key.clone(),
+        settings_key: config.input.settings_key.clone(),
         edge_detection: windowing::config::EdgeDetectionConfig {
             enabled: config.input.edge_detection.enabled,
             sensitivity: config.input.edge_detection.sensitivity,
@@ -1690,8 +2156,34 @@ fn main() {
     let mut wm = WindowManager::new_with_toggle_window(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count, Duration::from_secs_f64(toggle_window));
 
     // Wire all device names, matrices, and ranges to WindowManager.
-    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
+    // Start on the initial feed before the names are wired (the OSD name follows it).
+    wm.set_initial_feed(initial_feed);
+    if source.is_some() {
+        // Ticket 11: a copy opened with --source is a secondary window — it
+        // must not overwrite the remembered feed of the copy that spawned it.
+        info!("--source given: feed switches will not be remembered (no StateSaver)");
+    } else {
+        match state_path.to_str() {
+            Some(p) => wm.set_state_saver(windowing::StateSaver::new(p.to_string())),
+            None => warn!("state path is not valid UTF-8; active feed will not be remembered"),
+        }
+    }
     wm.set_device_names(device_names.clone());
+    // Seed for the in-app settings panel's working copy.
+    wm.set_app_config(full_config);
+    wm.set_config_path(config_path.clone(), Some(config_snapshot));
+    if first_run {
+        wm.show_welcome();
+    }
+    // The capture card editor lists the modes each card reports. Runs on the
+    // panel's worker thread; the panel never queries a card that is streaming.
+    wm.set_mode_query(Some(std::sync::Arc::new(|path: &str| {
+        let formats = core_pipeline::v4l2_capture::query_device_modes(path)?;
+        Ok(core_pipeline::v4l2_capture::flatten_modes(&formats)
+            .into_iter()
+            .map(|(format, width, height, fps)| device_manager::CardMode { format, width, height, fps })
+            .collect())
+    })));
     wm.set_device_matrices(device_matrices);
     let device_ranges: Vec<device_manager::YuvColorRange> = config
         .devices
@@ -1699,7 +2191,7 @@ fn main() {
         .map(|d| network_feed::feed_color_override(d).1)
         .collect();
     wm.set_device_ranges(device_ranges);
-    if let Some(first_name) = device_names.first() {
+    if let Some(first_name) = device_names.get(initial_feed) {
         info!("Initial device: '{}'", first_name);
     }
 
@@ -1864,6 +2356,7 @@ fn main() {
     let capture_handle = spawn_capture_thread(
         frame_tx,
         config.clone(),
+        initial_feed,
         shutdown.clone(),
         drop_counter.clone(),
         redraw_proxy_holder.clone(),
@@ -1963,10 +2456,13 @@ fn main() {
     let mut kvm_manager = KvmManager::new(&config.devices);
     info!("KVM manager installed — multi-target support enabled");
     // Initialize the KvmManager's active feed to match WindowManager's initial
-    // feed (0). Without this, switch_target() is never called and active_feed
-    // stays None, so all KVM commands are silently dropped.
-    if let Err(e) = kvm_manager.switch_target(0) {
-        warn!("KVM: failed to initialize active feed: {}", e);
+    // feed. Without this, switch_target() is never called and active_feed
+    // stays None, so all KVM commands are silently dropped. With no sources
+    // there is no target to select.
+    if !config.devices.is_empty() {
+        if let Err(e) = kvm_manager.switch_target(initial_feed) {
+            warn!("KVM: failed to initialize active feed: {}", e);
+        }
     }
     wm.set_kvm_manager(kvm_manager);
 
@@ -2047,6 +2543,11 @@ fn main() {
     }
     if !capture_handle.is_finished() {
         warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
+        // No restart here: the stalled capture thread may still hold the
+        // video device, so the new process could not take it over.
+        if windowing::config_save::restart_requested() {
+            warn!("Restart requested but skipped: capture thread still holds its device");
+        }
         std::process::exit(if run_result.is_err() { 1 } else { 0 });
     }
     if let Err(e) = capture_handle.join() {
@@ -2069,6 +2570,19 @@ fn main() {
         // the run error still means a non-zero exit.
         std::process::exit(1);
     }
+
+    // "Restart now" from the settings panel: release every device first (the
+    // audio pipeline holds an exclusive ALSA device; the KVM workers hold
+    // serial ports), then replace the process image. Only after a clean run.
+    #[cfg(feature = "audio")]
+    drop(audio_pipeline);
+    // `wm` (and the KvmManager inside it) was consumed by run(), so every
+    // worker's command sender is already dropped; give the threads a bounded
+    // moment to close their serial ports.
+    if !windowing::kvm_manager::join_workers(std::time::Duration::from_secs(2)) {
+        warn!("KVM workers still running at shutdown");
+    }
+    windowing::config_save::restart_if_requested();
 
     info!("Shutdown complete (exit code 0)");
 }
@@ -2108,6 +2622,29 @@ mod tests {
         // Flags that merely contain "help" must not trigger usage output.
         assert!(wants_help(&s("--list-devices")) == false);
         assert!(wants_help(&s("-hacked")) == false);
+    }
+
+    // Ticket 11: `--source <name|number>` parsing for a spawned copy.
+    #[test]
+    fn test_source_flag() {
+        assert_eq!(source_flag(&["project-x".into()]), None);
+        assert_eq!(
+            source_flag(&["project-x".into(), "--source".into(), "Cam Link".into()]).as_deref(),
+            Some("Cam Link")
+        );
+        assert_eq!(
+            source_flag(&["project-x".into(), "--fps".into(), "30".into(), "--source".into(), "2".into()])
+                .as_deref(),
+            Some("2")
+        );
+        // The flag with no value after it: treated as absent (falls back to
+        // the remembered feed) rather than swallowing another flag.
+        assert_eq!(source_flag(&["project-x".into(), "--source".into()]), None);
+        // Empty value is still a value: resolve_source rejects it.
+        assert_eq!(
+            source_flag(&["project-x".into(), "--source".into(), "".into()]).as_deref(),
+            Some("")
+        );
     }
 
     #[test]
@@ -2388,7 +2925,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
+                frame_tx, app_config.clone(), 0, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
@@ -2406,7 +2943,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config.clone(), shutdown.clone(), drop_counter,
+                frame_tx, app_config.clone(), 0, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
@@ -2415,6 +2952,268 @@ mod tests {
             let result = handle.join();
             assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
         }
+
+        env::remove_var("PROJECT_X_MOCK");
+    }
+
+    /// Spawn a capture thread (mock capture) wired to fresh channels.
+    /// The caller must set PROJECT_X_MOCK before calling and reset it after.
+    /// Returns (join handle, command sender, frame receiver, shutdown flag).
+    fn spawn_mock_capture_thread(
+        devices: Vec<device_manager::ConfigDevice>,
+        initial_feed: usize,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        crossbeam::channel::Sender<windowing::live_apply::CaptureCommand>,
+        crossbeam::channel::Receiver<windowing::IncomingFrame>,
+        Arc<AtomicBool>,
+    ) {
+        // Let RUST_LOG surface capture-thread logs while debugging these
+        // tests; try_init is a no-op when a logger is already installed.
+        let _ = env_logger::Builder::from_default_env().try_init();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let drop_counter = Arc::new(AtomicU64::new(0));
+        let (frame_tx, frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
+        let (cmd_tx, feed_switch_rx) =
+            crossbeam::channel::bounded::<windowing::live_apply::CaptureCommand>(16);
+        let (_app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(1);
+        let (status_tx, status_rx) =
+            crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
+        let app_config = device_manager::AppConfig { devices, ..Default::default() };
+        let redraw_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
+            Arc::new(Mutex::new(None));
+
+        // Build thread arguments matching spawn_capture_thread's signature.
+        // With default features (audio), we need AudioPipeline — construct a minimal one.
+        #[cfg(feature = "audio")]
+        {
+            let audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>> =
+                Arc::new(std::sync::Mutex::new(
+                    core_pipeline::audio::AudioPipeline::new(core_pipeline::audio::AudioConfig::default())
+                ));
+            #[cfg(feature = "telemetry")]
+            let telemetry_logger = Arc::new(Mutex::new(
+                core_pipeline::telemetry::LatencyLogger::new()
+            ));
+
+            let handle = spawn_capture_thread(
+                frame_tx, app_config, initial_feed, shutdown.clone(), drop_counter,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
+            );
+            (handle, cmd_tx, frame_rx, shutdown)
+        }
+
+        #[cfg(not(feature = "audio"))]
+        {
+            #[cfg(feature = "telemetry")]
+            let telemetry_logger = Arc::new(Mutex::new(
+                core_pipeline::telemetry::LatencyLogger::new()
+            ));
+
+            let handle = spawn_capture_thread(
+                frame_tx, app_config, initial_feed, shutdown.clone(), drop_counter,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
+            );
+            (handle, cmd_tx, frame_rx, shutdown)
+        }
+    }
+
+    #[test]
+    fn test_capture_thread_idle_until_apply_sources() {
+        // A thread started with no sources must idle without frames, then
+        // come alive when an ApplySources command supplies a source list.
+        env::set_var("PROJECT_X_MOCK", "1");
+
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(vec![], 0);
+
+        // No frames while idle.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "idle capture thread must not send frames"
+        );
+
+        // Apply a single source: the thread must leave the idle state and
+        // start delivering frames.
+        let device = device_manager::ConfigDevice::with_defaults("Mock", "/dev/v4l/by-id/mock-0");
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 1,
+                devices: vec![device],
+                active: Some(0),
+            })
+            .unwrap();
+
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "capture thread must produce frames after ApplySources"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
+
+        env::remove_var("PROJECT_X_MOCK");
+    }
+
+    #[test]
+    fn test_capture_thread_live_source_list_changes() {
+        // Live source-list changes: removing an inactive device keeps frames
+        // flowing; emptying the list stops them; shutdown still joins cleanly.
+        env::set_var("PROJECT_X_MOCK", "1");
+
+        let devices = vec![
+            device_manager::ConfigDevice::with_defaults("Mock A", "/dev/v4l/by-id/mock-a"),
+            device_manager::ConfigDevice::with_defaults("Mock B", "/dev/v4l/by-id/mock-b"),
+        ];
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(devices, 0);
+
+        // Frames flow on the initial feed.
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "frames should flow with two devices configured"
+        );
+
+        // Remove device 1 while the active feed stays 0: the running capture
+        // is retargeted, frames keep flowing.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 2,
+                devices: vec![device_manager::ConfigDevice::with_defaults(
+                    "Mock A",
+                    "/dev/v4l/by-id/mock-a",
+                )],
+                active: Some(0),
+            })
+            .unwrap();
+        // Let the thread process the apply, drain what is in flight, then
+        // require fresh frames.
+        std::thread::sleep(Duration::from_millis(200));
+        while frame_rx.try_recv().is_ok() {}
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "frames should keep flowing after removing the inactive device"
+        );
+
+        // Empty the list: frames must stop.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 3,
+                devices: vec![],
+                active: None,
+            })
+            .unwrap();
+        // Give the thread time to process the apply and drop the capture,
+        // drain whatever is still in flight, then require silence.
+        std::thread::sleep(Duration::from_millis(300));
+        while frame_rx.try_recv().is_ok() {}
+        assert!(
+            frame_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "frames must stop after the source list is emptied"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
+
+        env::remove_var("PROJECT_X_MOCK");
+    }
+
+    #[test]
+    fn test_capture_thread_recreate_on_pipeline_change() {
+        // Changing the active device's target_resolution forces a Recreate:
+        // the old capture is dropped and a fresh one opens from the top of
+        // 'run, so frames keep arriving. With mock capture there is no EBUSY,
+        // but this proves the continue-'run restart path works.
+        env::set_var("PROJECT_X_MOCK", "1");
+
+        let devices = vec![device_manager::ConfigDevice::with_defaults(
+            "Mock",
+            "/dev/v4l/by-id/mock-0",
+        )];
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(devices, 0);
+
+        // Frames flow on the initial feed.
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "frames should flow initially"
+        );
+
+        // Apply a change to the active device's resolution: this forces a
+        // Recreate (same_pipeline_config returns false when target_resolution
+        // differs). The old capture must be dropped and a new one opened.
+        let mut changed = device_manager::ConfigDevice::with_defaults(
+            "Mock",
+            "/dev/v4l/by-id/mock-0",
+        );
+        changed.target_resolution = Some(project_x_config::TargetResolution {
+            width: 1280,
+            height: 720,
+        });
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 2,
+                devices: vec![changed],
+                active: Some(0),
+            })
+            .unwrap();
+        // Let the thread process the apply, drop the old capture, and open a
+        // fresh one, then drain what is in flight and require new frames.
+        std::thread::sleep(Duration::from_millis(300));
+        while frame_rx.try_recv().is_ok() {}
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "frames should keep flowing after a Recreate (pipeline change)"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
+
+        env::remove_var("PROJECT_X_MOCK");
+    }
+
+    #[test]
+    fn test_capture_thread_idle_batch_switch_and_apply() {
+        // An idle thread receiving [Switch(5), ApplySources{1 device,
+        // active Some(0)}] in one batch must honour the apply (switch 5 is
+        // out of range for the new 1-device list) and start delivering frames.
+        env::set_var("PROJECT_X_MOCK", "1");
+
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(vec![], 0);
+
+        // No frames while idle.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "idle capture thread must not send frames"
+        );
+
+        // Send a batch: Switch(5) then ApplySources with 1 device. The switch
+        // is out of range for the new list, so the apply's active (Some(0))
+        // wins. The thread must leave the idle state and start delivering.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::Switch { feed: 5, seq: 1 })
+            .unwrap();
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 1,
+                devices: vec![device_manager::ConfigDevice::with_defaults(
+                    "Mock",
+                    "/dev/v4l/by-id/mock-0",
+                )],
+                active: Some(0),
+            })
+            .unwrap();
+
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "capture thread must produce frames after idle batch with Switch + ApplySources"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
 
         env::remove_var("PROJECT_X_MOCK");
     }
@@ -2651,4 +3450,121 @@ fn test_adaptive_pacing_accumulator_reset_on_overflow() {
     // After the 30ms frame, accumulator is ~46ms which far exceeds 16.67ms target.
     // Sleep should be zero for subsequent frames (no more credit to spend).
     assert_eq!(sleeps[2], 0, "After large overflow, sleep should saturate to 0");
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 10: device claims. A source path already claimed by another copy
+// (simulated with a second fd in this process — flock is per open file
+// description) must block the open with the Busy text before any V4L2 open
+// happens, so these tests never touch real hardware.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pre_held_claim_makes_startup_busy() {
+    let claimed_path =
+        format!("/dev/v4l/by-id/usb-claim-test-startup-{}", std::process::id());
+    let held = device_manager::claims::try_claim(&claimed_path).expect("hold the test claim");
+
+    let mut config = device_manager::AppConfig::default();
+    config.devices.push(device_manager::ConfigDevice::with_defaults("Claimed card", &claimed_path));
+
+    // A None proxy is the poison-free "no window" case: publishing is a
+    // no-op, and the Busy text still travels back as the Err.
+    let proxy = Arc::new(Mutex::new(None));
+    let (status_tx, _status_rx) = crossbeam::channel::unbounded();
+    let mut network_feed = None;
+    let app_overrides = std::collections::HashMap::new();
+    let mut not_paired = false;
+    let result = create_capture_for_feed(
+        &config,
+        0,
+        &mut network_feed,
+        &status_tx,
+        &proxy,
+        &app_overrides,
+        &mut not_paired,
+        #[cfg(feature = "telemetry")]
+        Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
+    );
+    drop(held);
+
+    // The startup Err path turns this into idle + the overlay problem line;
+    // the exact text is the contract with the overlay.
+    match result {
+        Err(msg) => assert_eq!(msg, "Claimed card is in use in another Project X window"),
+        Ok(_) => panic!("a claimed source must never open"),
+    }
+}
+
+#[test]
+fn test_switch_to_claimed_feed_keeps_old_feed() {
+    let claimed_path =
+        format!("/dev/v4l/by-id/usb-claim-test-switch-{}", std::process::id());
+    let held = device_manager::claims::try_claim(&claimed_path).expect("hold the test claim");
+
+    let mut config = device_manager::AppConfig::default();
+    config.devices.push(device_manager::ConfigDevice::with_defaults(
+        "Old card",
+        "/dev/v4l/by-id/usb-claim-test-old",
+    ));
+    config.devices.push(device_manager::ConfigDevice::with_defaults("Claimed card", &claimed_path));
+
+    // The old feed is a mock capture; switching to the claimed feed must
+    // fail and leave the old capture, its claim slot and the feed index
+    // untouched.
+    let mut claimed = ClaimedCapture {
+        capture: VideoCapture::new_mock(10000),
+        claim: None,
+    };
+    let mut current_feed = 0;
+    let mut network_feed = None;
+    let proxy = Arc::new(Mutex::new(None));
+    let (status_tx, _status_rx) = crossbeam::channel::unbounded();
+    let app_overrides = std::collections::HashMap::new();
+    let mut reconnect_parked = false;
+    let mut reconnect_backoff = ReconnectBackoff::default();
+    let mut frame_accumulator = Duration::ZERO;
+    let mut errors = 0;
+    #[cfg(feature = "audio")]
+    let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
+        core_pipeline::audio::AudioConfig::default(),
+    )));
+    let result = switch_capture_for_feed(
+        &config,
+        1,
+        42, // switch_seq
+        7,  // capture_epoch
+        &mut claimed,
+        &mut current_feed,
+        &mut network_feed,
+        &status_tx,
+        &proxy,
+        &app_overrides,
+        &mut reconnect_parked,
+        &mut reconnect_backoff,
+        &mut frame_accumulator,
+        &mut errors,
+        #[cfg(feature = "audio")]
+        &audio_pipeline,
+        #[cfg(feature = "telemetry")]
+        &Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
+    );
+    drop(held);
+
+    let rej = result.unwrap_err();
+    assert_eq!(rej.reason, "Claimed card is in use in another Project X window");
+    // The rejection carries the seq and epoch of the FAILED switch and the
+    // feed the capture is still on, so the window can ignore superseded
+    // rejections (review fix).
+    assert_eq!(rej.seq, 42);
+    assert_eq!(rej.epoch, 7);
+    assert_eq!(rej.active, 0);
+    // The old feed keeps playing: same index, no claim taken, and the mock
+    // capture was never replaced or stopped. (The SwitchRejected event the
+    // failure path sends back to the window is a no-op with this None proxy;
+    // the window-side restore is covered by the windowing crate's
+    // switch_rejected_* tests.)
+    assert_eq!(current_feed, 0);
+    assert!(claimed.claim.is_none());
+    assert!(matches!(claimed.capture.next_frame(), Ok(Some(_))));
 }

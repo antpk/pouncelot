@@ -20,7 +20,9 @@
 // Re-export ALL config type definitions from the canonical crate.
 pub use project_x_config::*;
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The default path for the device configuration file.
 pub const DEFAULT_CONFIG_PATH: &str = "~/.config/project-x/config.yaml";
@@ -239,6 +241,212 @@ pub fn save_state(path: &str, active_feed: usize) -> Result<(), ConfigError> {
     Ok(())
 }
 
+// ============================================================
+// Config saving (epic 8 story 0: in-app configuration)
+// ============================================================
+
+/// Errors that can occur while saving a config via [`save_config`].
+#[derive(Debug, Clone)]
+pub enum SaveError {
+    /// The config failed [`AppConfig::validate_all`]; nothing was written.
+    Invalid(Vec<FieldError>),
+    /// Serialization or a filesystem operation failed; the original file is
+    /// left untouched.
+    Io(String),
+    /// The file was written, but re-loading it via [`load_config`] failed —
+    /// the new file may be unusable.
+    RoundTrip(String),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::Invalid(errors) => {
+                write!(f, "config is invalid ({} problem(s)):", errors.len())?;
+                for err in errors {
+                    write!(f, "\n  - {}: {}", err.path, err.message)?;
+                }
+                Ok(())
+            }
+            SaveError::Io(e) => write!(f, "I/O error writing config: {}", e),
+            SaveError::RoundTrip(e) => {
+                write!(f, "re-loaded config failed to parse/validate: {}", e)
+            }
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+/// Sibling path of `path` with `suffix` appended to the file name
+/// (`config.yaml` + `.orig` → `config.yaml.orig`).
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("config"));
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Save `cfg` to `path` atomically, with validation, backups and a
+/// round-trip check.
+///
+/// Steps:
+/// 1. [`AppConfig::validate_all`] — a non-empty error list fails with
+///    [`SaveError::Invalid`] and nothing is written.
+/// 2. Serialize with `serde_yaml_ng::to_string` — a serialization failure
+///    fails with [`SaveError::Io`] before the filesystem is touched.
+/// 3. If `path` exists, back it up: when `<name>.orig` does not exist yet
+///    (first save) copy the current file there — preserving the hand-written
+///    original; otherwise copy the current file to `<name>.bak` (overwritten).
+/// 4. Write `<name>.tmp`, `sync_all`, then `rename` over `path` (atomic).
+///    A failure here leaves the original file untouched.
+/// 5. Re-load the written file via [`load_config`]; a failure restores the
+///    previous content and returns [`SaveError::RoundTrip`].
+pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
+    // 1. Validate first — an invalid config must never reach disk.
+    let errors = cfg.validate_all();
+    if !errors.is_empty() {
+        return Err(SaveError::Invalid(errors));
+    }
+
+    // 2. Serialize before touching the filesystem: if serialization fails,
+    //    the original file is untouched.
+    let yaml =
+        serde_yaml_ng::to_string(cfg).map_err(|e| SaveError::Io(e.to_string()))?;
+
+    write_verified(path, &yaml)
+}
+
+/// Back up the current file, atomically replace it with `yaml`, then
+/// round-trip load it. If the round-trip fails the previous content is
+/// restored (or the file removed when there was none) and
+/// [`SaveError::RoundTrip`] is returned, so a bad file never stays live.
+fn write_verified(path: &Path, yaml: &str) -> Result<(), SaveError> {
+    // Previous content, held in memory for the rollback.
+    let previous = if path.exists() {
+        Some(std::fs::read(path).map_err(|e| {
+            SaveError::Io(format!("read {} failed: {}", path.display(), e))
+        })?)
+    } else {
+        None
+    };
+
+    // 3. Back up the current file, if any.
+    if path.exists() {
+        let first_backup = sibling_with_suffix(path, ".orig");
+        let target = if first_backup.exists() {
+            sibling_with_suffix(path, ".bak")
+        } else {
+            first_backup
+        };
+        std::fs::copy(path, &target).map_err(|e| {
+            SaveError::Io(format!("backup to {} failed: {}", target.display(), e))
+        })?;
+    }
+
+    // 4. Atomic write: tmp file, fsync, rename over the target. If any step
+    //    fails the original file is still untouched.
+    let tmp = sibling_with_suffix(path, ".tmp");
+    if let Err(e) = write_atomic(path, &tmp, yaml.as_bytes()) {
+        // Best effort: don't leave a stray .tmp next to the config.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // 5. Round-trip: re-load what was just written.
+    let round_trip = match path.to_str() {
+        Some(path_str) => load_config(path_str).map(|_| ()).map_err(|e| e.to_string()),
+        None => Err("config path is not valid UTF-8".to_string()),
+    };
+    if let Err(message) = round_trip {
+        let restored = match &previous {
+            Some(bytes) => write_atomic(path, &tmp, bytes),
+            None => std::fs::remove_file(path).map_err(|e| SaveError::Io(e.to_string())),
+        };
+        if let Err(e) = restored {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SaveError::RoundTrip(format!(
+                "{message}; restoring the previous config failed: {e}"
+            )));
+        }
+        return Err(SaveError::RoundTrip(message));
+    }
+
+    Ok(())
+}
+
+fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+    let mut file = std::fs::File::create(tmp)
+        .map_err(|e| SaveError::Io(format!("create {} failed: {}", tmp.display(), e)))?;
+    file.write_all(bytes)
+        .map_err(|e| SaveError::Io(format!("write {} failed: {}", tmp.display(), e)))?;
+    file.sync_all()
+        .map_err(|e| SaveError::Io(format!("sync {} failed: {}", tmp.display(), e)))?;
+    std::fs::rename(tmp, path).map_err(|e| {
+        SaveError::Io(format!("rename {} -> {} failed: {}", tmp.display(), path.display(), e))
+    })
+}
+
+/// Map a previously active feed (identified by its name) to its index in a
+/// new list of enabled source names.
+///
+/// Returns `None` when `active` is `None`, out of range for `old_names`, or
+/// when the name no longer appears in `new_names` — a rename counts as a
+/// removal, so the caller must re-pick a feed instead of keeping a stale
+/// index.
+///
+/// Indices are positions in the enabled-source lists (disabled devices are
+/// dropped by the caller), not indices into `AppConfig::devices`.
+pub fn remap_active_feed(
+    old_names: &[String],
+    new_names: &[String],
+    active: Option<usize>,
+) -> Option<usize> {
+    let idx = active?;
+    let name = old_names.get(idx)?;
+    new_names.iter().position(|n| n == name)
+}
+
+/// Move the per-device audio settings of a renamed device so settings follow
+/// the device across a rename. No-op when `old` has no entry.
+pub fn rename_audio_key(cfg: &mut AppConfig, old: &str, new: &str) {
+    if let Some(settings) = cfg.audio.per_device.remove(old) {
+        cfg.audio.per_device.insert(new.to_string(), settings);
+    }
+}
+
+/// A snapshot of a config file, used to detect external edits (e.g. the user
+/// hand-editing `config.yaml` while the app is running).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigFingerprint {
+    mtime: Option<SystemTime>,
+    hash: u64,
+}
+
+/// Fingerprint the current contents of `path`. A missing file fingerprints
+/// as `{ mtime: None, hash: 0 }`.
+pub fn fingerprint(path: &Path) -> ConfigFingerprint {
+    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let hash = std::fs::read(path)
+        .map(|bytes| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hasher::write(&mut hasher, &bytes);
+            std::hash::Hasher::finish(&mut hasher)
+        })
+        .unwrap_or(0);
+    ConfigFingerprint { mtime, hash }
+}
+
+/// True when `path` differs from `snapshot`: missing file, changed mtime, or
+/// changed contents (an in-place edit that leaves mtime untouched is still
+/// caught by the content hash).
+pub fn changed_since(path: &Path, snapshot: &ConfigFingerprint) -> bool {
+    let current = fingerprint(path);
+    current.mtime != snapshot.mtime || current.hash != snapshot.hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +470,31 @@ mod tests {
             ),
             other => panic!("expected ValidationError, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn write_verified_restores_previous_content_on_round_trip_failure() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let good = "devices:\n  - name: \"Cam\"\n    by_id: \"/dev/v4l/by-id/cam\"\n";
+        let path = write_config(&dir, good);
+        let path_buf = std::path::PathBuf::from(&path);
+
+        // Not valid config: loads as a device with no feed source.
+        let bad = "devices:\n  - name: \"Broken\"\n";
+        let err = write_verified(&path_buf, bad).expect_err("round trip must fail");
+        assert!(matches!(err, SaveError::RoundTrip(_)), "got {:?}", err);
+        assert_eq!(std::fs::read_to_string(&path_buf).expect("read"), good);
+        assert!(!sibling_with_suffix(&path_buf, ".tmp").exists());
+    }
+
+    #[test]
+    fn write_verified_removes_new_file_on_round_trip_failure() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path_buf = dir.path().join("config.yaml");
+        let bad = "devices:\n  - name: \"Broken\"\n";
+        let err = write_verified(&path_buf, bad).expect_err("round trip must fail");
+        assert!(matches!(err, SaveError::RoundTrip(_)));
+        assert!(!path_buf.exists());
     }
 
     #[test]
@@ -358,6 +591,282 @@ mod tests {
                 device.name
             );
         }
+    }
+
+    // ============================================================
+    // Story 0 (epic 8): save_config, remap_active_feed,
+    // rename_audio_key, ConfigFingerprint
+    // ============================================================
+
+    fn name_list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn assert_core_config_eq(a: &AppConfig, b: &AppConfig) {
+        assert_eq!(a.devices.len(), b.devices.len(), "device count");
+        for (x, y) in a.devices.iter().zip(&b.devices) {
+            assert_eq!(x.name, y.name, "device name");
+            assert_eq!(x.enabled, y.enabled, "device enabled: {}", x.name);
+            assert_eq!(x.by_id, y.by_id, "device by_id: {}", x.name);
+            assert_eq!(x.video_node, y.video_node, "device video_node: {}", x.name);
+            assert_eq!(x.kvm.is_some(), y.kvm.is_some(), "device kvm presence: {}", x.name);
+            assert_eq!(
+                x.gamestream.is_some(),
+                y.gamestream.is_some(),
+                "device gamestream presence: {}",
+                x.name
+            );
+        }
+        assert_eq!(a.pipeline.fps, b.pipeline.fps, "pipeline.fps");
+        assert_eq!(a.pipeline.buffer_count, b.pipeline.buffer_count, "pipeline.buffer_count");
+        assert_eq!(
+            a.pipeline.latency_target_ms, b.pipeline.latency_target_ms,
+            "pipeline.latency_target_ms"
+        );
+        assert_eq!(a.audio.enabled, b.audio.enabled, "audio.enabled");
+        assert_eq!(a.audio.sample_rate, b.audio.sample_rate, "audio.sample_rate");
+        assert_eq!(a.audio.channels, b.audio.channels, "audio.channels");
+        assert_eq!(
+            a.audio.capture_latency_ms, b.audio.capture_latency_ms,
+            "audio.capture_latency_ms"
+        );
+        assert_eq!(
+            a.audio.per_device.len(),
+            b.audio.per_device.len(),
+            "audio.per_device count"
+        );
+        assert_eq!(a.input.feed_menu_key, b.input.feed_menu_key, "input.feed_menu_key");
+        assert_eq!(a.input.app_menu_key, b.input.app_menu_key, "input.app_menu_key");
+        assert_eq!(a.input.cursor_dot, b.input.cursor_dot, "input.cursor_dot");
+        assert_eq!(
+            a.input.cursor_dot_in_kvm, b.input.cursor_dot_in_kvm,
+            "input.cursor_dot_in_kvm"
+        );
+        assert_eq!(a.input.cycling.next_key, b.input.cycling.next_key, "input.cycling.next_key");
+        assert_eq!(a.input.cycling.prev_key, b.input.cycling.prev_key, "input.cycling.prev_key");
+    }
+
+    #[test]
+    fn save_config_round_trips_repo_sample_config() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample_config.yaml");
+        let loaded = load_config(sample).expect("sample config must load");
+
+        save_config(&path, &loaded).expect("save_config must succeed on a valid sample");
+
+        let reloaded = load_config(path.to_str().expect("utf8 path")).expect("reload after save");
+        assert_core_config_eq(&loaded, &reloaded);
+
+        // The file on disk is exactly the serialized config.
+        let on_disk = std::fs::read_to_string(&path).expect("read saved file");
+        assert_eq!(on_disk, serde_yaml_ng::to_string(&loaded).expect("serialize"));
+
+        // First save on a fresh path creates no backups.
+        assert!(!dir.path().join("config.yaml.orig").exists());
+        assert!(!dir.path().join("config.yaml.bak").exists());
+        assert!(!dir.path().join("config.yaml.tmp").exists());
+    }
+
+    #[test]
+    fn save_config_first_save_writes_orig_then_second_writes_bak() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let hand_written =
+            "devices:\n  - name: \"Hand Written\"\n    by_id: \"/dev/v4l/by-id/x\"\n";
+        std::fs::write(&path, hand_written).expect("write hand-written config");
+        let cfg = load_config(path.to_str().expect("utf8")).expect("load hand-written");
+
+        let orig = dir.path().join("config.yaml.orig");
+        let bak = dir.path().join("config.yaml.bak");
+
+        // First save: the hand-written file is preserved as .orig.
+        save_config(&path, &cfg).expect("first save");
+        assert!(orig.exists(), ".orig must exist after the first save");
+        assert!(!bak.exists(), ".bak must not exist after the first save");
+        assert_eq!(
+            std::fs::read_to_string(&orig).expect("read .orig"),
+            hand_written,
+            ".orig must keep the hand-written original"
+        );
+
+        // Second save: the current (serialized) file rotates into .bak;
+        // .orig keeps the first original untouched.
+        let serialized = serde_yaml_ng::to_string(&cfg).expect("serialize");
+        save_config(&path, &cfg).expect("second save");
+        assert!(bak.exists(), ".bak must exist after the second save");
+        assert_eq!(
+            std::fs::read_to_string(&bak).expect("read .bak"),
+            serialized,
+            ".bak must hold the previous saved content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&orig).expect("read .orig"),
+            hand_written,
+            ".orig must not change on later saves"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read config"), serialized);
+    }
+
+    #[test]
+    fn save_config_rejects_invalid_config_and_writes_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let mut cfg = AppConfig::default();
+        cfg.devices
+            .push(ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam"));
+        cfg.pipeline.fps = 0; // invalid: must be 1..=120
+
+        let err = save_config(&path, &cfg).expect_err("fps 0 must be rejected");
+        match &err {
+            SaveError::Invalid(errors) => assert!(
+                errors.iter().any(|e| e.path == "pipeline"),
+                "expected a pipeline FieldError, got: {:?}",
+                errors
+            ),
+            other => panic!("expected SaveError::Invalid, got {:?}", other),
+        }
+        assert!(!path.exists(), "an invalid config must not be written");
+        assert!(!dir.path().join("config.yaml.orig").exists());
+        assert!(!dir.path().join("config.yaml.tmp").exists());
+    }
+
+    #[test]
+    fn save_config_to_unwritable_path_fails_and_leaves_original_untouched() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let original =
+            "devices:\n  - name: \"Original\"\n    by_id: \"/dev/v4l/by-id/x\"\n";
+        std::fs::write(&path, original).expect("write config");
+        let cfg = load_config(path.to_str().expect("utf8")).expect("load");
+
+        // A missing parent directory fails cleanly.
+        let missing = dir.path().join("nope").join("config.yaml");
+        let err = save_config(&missing, &cfg).expect_err("missing parent dir must fail");
+        assert!(matches!(err, SaveError::Io(_)), "got {:?}", err);
+
+        // Make the directory read-only so neither backup nor tmp can be created.
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o555),
+        )
+        .expect("chmod read-only");
+        let err = save_config(&path, &cfg).expect_err("read-only dir must fail");
+        assert!(matches!(err, SaveError::Io(_)), "got {:?}", err);
+
+        // Restore permissions so TempDir can clean up, then verify the
+        // original file was never touched.
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("chmod back");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read original"),
+            original,
+            "the original file must be untouched after a failed save"
+        );
+        assert!(!dir.path().join("config.yaml.orig").exists());
+        assert!(!dir.path().join("config.yaml.bak").exists());
+    }
+
+    #[test]
+    fn remap_active_feed_follows_names_across_reorder_and_removal() {
+        let old = name_list(&["A", "B", "C"]);
+
+        // Reorder: B (old index 1) moves to index 2 in [C, A, B].
+        let new = name_list(&["C", "A", "B"]);
+        assert_eq!(remap_active_feed(&old, &new, Some(1)), Some(2));
+
+        // Removal: C (old index 2) is gone from [A, B]; A still maps.
+        let new = name_list(&["A", "B"]);
+        assert_eq!(remap_active_feed(&old, &new, Some(2)), None);
+        assert_eq!(remap_active_feed(&old, &new, Some(0)), Some(0));
+
+        // A rename counts as a removal: "B" became "B2".
+        let new = name_list(&["A", "B2"]);
+        assert_eq!(remap_active_feed(&old, &new, Some(1)), None);
+
+        // None and out-of-range indices.
+        assert_eq!(remap_active_feed(&old, &new, None), None);
+        assert_eq!(remap_active_feed(&old, &new, Some(9)), None);
+
+        // Identical list → identity mapping.
+        assert_eq!(remap_active_feed(&old, &old, Some(2)), Some(2));
+    }
+
+    #[test]
+    fn rename_audio_key_moves_per_device_settings() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.per_device.insert(
+            "Old Name".to_string(),
+            DeviceAudioSettings {
+                audio_enabled: Some(false),
+                audio_input_device: Some("alsa_input.usb-Mic".to_string()),
+                sample_rate: Some(44_100),
+            },
+        );
+        cfg.audio.per_device.insert(
+            "Other".to_string(),
+            DeviceAudioSettings {
+                audio_enabled: Some(true),
+                audio_input_device: None,
+                sample_rate: None,
+            },
+        );
+
+        rename_audio_key(&mut cfg, "Old Name", "New Name");
+        assert!(!cfg.audio.per_device.contains_key("Old Name"));
+        let moved = cfg.audio.per_device.get("New Name").expect("moved entry");
+        assert_eq!(moved.audio_enabled, Some(false));
+        assert_eq!(
+            moved.audio_input_device.as_deref(),
+            Some("alsa_input.usb-Mic")
+        );
+        assert_eq!(moved.sample_rate, Some(44_100));
+        assert_eq!(cfg.audio.per_device.len(), 2, "other entries untouched");
+
+        // Renaming a key that has no entry is a no-op.
+        rename_audio_key(&mut cfg, "Missing", "Whatever");
+        assert_eq!(cfg.audio.per_device.len(), 2);
+    }
+
+    #[test]
+    fn config_fingerprint_detects_creation_modification_and_same_mtime_edits() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+
+        std::fs::write(&path, b"v1").expect("write");
+        let fp = fingerprint(&path);
+        assert!(!changed_since(&path, &fp), "an unchanged file must not report changes");
+
+        // A file that disappears (or never existed) counts as changed.
+        std::fs::remove_file(&path).expect("remove");
+        assert!(changed_since(&path, &fp), "a deleted (missing) file must count as changed");
+        let fp_missing = fingerprint(&path);
+        assert!(!changed_since(&path, &fp_missing), "still missing → unchanged");
+
+        // Content change → detected.
+        std::fs::write(&path, b"v2").expect("write");
+        assert!(changed_since(&path, &fp));
+
+        // An in-place edit that leaves mtime untouched → the hash catches it.
+        std::fs::write(&path, b"v3").expect("write");
+        let fp = fingerprint(&path);
+        let old_mtime = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        std::fs::write(&path, b"v3-edited").expect("overwrite");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopen for set_modified");
+        file.set_modified(old_mtime).expect("restore mtime");
+        assert!(
+            changed_since(&path, &fp),
+            "a content edit with untouched mtime must still be detected"
+        );
     }
 }
 

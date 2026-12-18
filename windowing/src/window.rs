@@ -18,16 +18,20 @@ use winit::{
 };
 
 use crate::app_menu::{AppMenuItem, AppMenuState};
-use crate::feed_menu::{self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListKind, ListMenu, ListSection, MenuKeys, Pick};
+use crate::feed_menu::{
+    self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListClick,
+    ListKind, ListMenu, ListSection, MenuKeys, Pick,
+};
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
-use crate::input::{InputEvent, InputManager};
+use crate::input::{InputEvent, InputManager, ParsedKey};
 use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, Overlay};
 use crate::renderer::Renderer;
+use crate::settings_panel::{self, ConfirmChoice, PanelAction, PanelKey, Section, SettingsPanel};
 use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
@@ -75,7 +79,25 @@ pub enum WindowCommand {
         apps: Vec<AppMenuItem>,
         current: Option<String>,
     },
+    /// Capture-problem line for the overlay (ticket 10), pushed by the
+    /// capture thread: why the active source could not start ("… is in use
+    /// in another Project X window", "Can't open …: …"). `Some(text)` shows
+    /// it centred on the video area; `None` clears it.
+    SetCaptureProblem(Option<String>),
+    /// The config file changed on disk and the watcher loaded it cleanly
+    /// (ticket 12), pushed by the config-watch thread: apply it like a
+    /// successful own save and tell the user.
+    ConfigChangedOnDisk(Box<project_x_config::AppConfig>, device_manager::ConfigFingerprint),
     SwitchFeed(usize),
+    /// The capture thread rejected a feed switch (Busy / open failure) and
+    /// is still streaming `active` (device index, 0-based), pushed by the
+    /// capture thread (ticket 10 review): the window restores its feed state
+    /// to that feed instead of leaving it desynced from the running feed.
+    /// `seq` is the sequence number the failed switch carried and `epoch`
+    /// the source-list epoch the capture thread had applied; a rejection
+    /// that is no longer the window's latest switch (or predates the
+    /// current epoch) is stale and ignored.
+    SwitchRejected { active: usize, seq: u64, epoch: u64 },
     Hide,
     Show,
     RedrawRequested,
@@ -102,6 +124,8 @@ pub struct WindowManager {
     brightness_offset: f32,
     contrast: f32,
     active_feed: usize,
+    /// Persists the active feed index to `state.yaml` on every confirmed switch.
+    state_saver: Option<crate::state_saver::StateSaver>,
     visible: bool,
     event_loop_proxy: Option<EventLoopProxy<WindowCommand>>,
     /// Receiver for frames from the capture thread.
@@ -114,7 +138,20 @@ pub struct WindowManager {
     /// instability indicator (yellow border) when drop rate is high.
     drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Sender for feed switch commands to the capture thread.
-    feed_switch_tx: Option<crossbeam::channel::Sender<usize>>,
+    feed_switch_tx: Option<crossbeam::channel::Sender<crate::live_apply::CaptureCommand>>,
+    /// Monotonic epoch stamped on every `CaptureCommand::ApplySources`; the
+    /// capture thread keeps the highest epoch it has seen.
+    capture_epoch: u64,
+    /// Monotonic counter stamped on every `CaptureCommand::Switch` the
+    /// window sends, and advanced on every `ApplySources` too (an apply
+    /// supersedes any in-flight switch). A `SwitchRejected` is only
+    /// honoured while its `seq` still equals this counter (review fix: a
+    /// late rejection must not revert a newer switch).
+    switch_seq: u64,
+    /// An `ApplySources` command a full capture channel refused. Retried from
+    /// `about_to_wait`; `switch_feed` folds its target into this command
+    /// instead of overtaking it.
+    pending_capture_apply: Option<crate::live_apply::CaptureCommand>,
     /// Number of configured capture devices (for cycling bounds).
     device_count: usize,
     /// Whether the cursor is currently visible.
@@ -229,6 +266,10 @@ pub struct WindowManager {
     app_switch_tx: Option<crossbeam::channel::Sender<String>>,
     /// Configured feeds and their presence/reachability (story 5.5).
     feed_table: FeedTable,
+    /// Stop sender of the claims worker (ticket 10) that marks capture feeds
+    /// another Project X copy holds while the feeds list is open. Dropping
+    /// it ends the worker; the window holds it only while the list is open.
+    claims_stop_tx: Option<crossbeam::channel::Sender<()>>,
     /// Which drop-down list is open, if any (story 5.5).
     list_menu: ListMenu,
     /// Cached rows of the open list. Rebuilt only when
@@ -244,11 +285,46 @@ pub struct WindowManager {
     /// Configured hotkey names, shown as hints in the top bar.
     feed_menu_key_hint: String,
     app_menu_key_hint: String,
+    settings_key_hint: String,
     /// Where the last render drew the top bar and its list buttons (points).
     bar_hits: BarHits,
     /// Input events queued for egui (pointer buttons, list scrolling);
     /// drained into raw_input at render, so the Vec's capacity is reused.
     pending_egui_events: Vec<egui::Event>,
+    /// Full app config, cloned at startup; seeds the settings panel's
+    /// working copy. Nothing on the render path reads it.
+    full_config: project_x_config::AppConfig,
+    /// What the process is actually running: `full_config` as loaded, with
+    /// each save's live-applied fields merged in but restart-only fields left
+    /// at their startup values. Baseline of `live_apply::plan` so restart
+    /// reasons stay accurate across several saves.
+    running_config: project_x_config::AppConfig,
+    /// The in-app settings panel (epic 8).
+    settings_panel: SettingsPanel,
+    /// Config file the panel saves to, and its fingerprint as of the last
+    /// load/save (for the "changed on disk" warning). The fingerprint is
+    /// shared with the config watcher thread (ticket 12) so it can tell this
+    /// window's own saves apart from another window's changes.
+    config_path: Option<std::path::PathBuf>,
+    config_snapshot: crate::config_watch::KnownFingerprint,
+    /// Watcher for config changes made in another window (ticket 12); started
+    /// in `run()` once the event-loop proxy exists, stopped on exit.
+    config_watcher: Option<crate::config_watch::ConfigWatcher>,
+    /// Outcome channel of the running save worker, polled once per tick.
+    save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
+    /// First-run welcome screen (no config file yet).
+    welcome: crate::welcome::WelcomeScreen,
+    /// By-id of each running source in feed order (fixed at startup).
+    running_by_ids: Vec<String>,
+    /// Save worker started by the welcome screen's "Save and start".
+    welcome_save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
+    /// Parsed `input.settings_key` (`None` disables the hotkey).
+    settings_key: Option<ParsedKey>,
+    /// KVM forwarding was Active when the panel opened and must be restored
+    /// when it closes.
+    panel_resume_kvm: bool,
+    /// Ticket 11: replaces actually spawning a new window when set (tests).
+    new_window_spawner: Option<Box<dyn Fn(&str)>>,
 }
 
 impl WindowManager {
@@ -260,6 +336,11 @@ impl WindowManager {
         debug!("Creating WindowManager with config: {:?}, input_config: {:?}, yuv_color_range: {:?}, brightness: {}, contrast: {}", config, input_config, yuv_color_range, brightness_offset, contrast);
         // Parse before input_config is moved into the InputManager.
         let menu_keys = MenuKeys::from_names(&input_config.feed_menu_key, &input_config.app_menu_key);
+        let settings_key = crate::input::parse_key_name(&input_config.settings_key);
+        if settings_key.is_none() {
+            warn!("Unrecognized key name '{}' for input.settings_key — hotkey disabled", input_config.settings_key);
+        }
+        let settings_key_hint = input_config.settings_key.clone();
         let feed_menu_key_hint = input_config.feed_menu_key.clone();
         let app_menu_key_hint = input_config.app_menu_key.clone();
         let cursor_dot_enabled = input_config.cursor_dot;
@@ -276,6 +357,7 @@ impl WindowManager {
             brightness_offset,
             contrast,
             active_feed: 0,
+            state_saver: None,
             visible: false,
             event_loop_proxy: None,
             frame_receiver: None,
@@ -285,6 +367,9 @@ impl WindowManager {
             last_frame: None,
             drop_counter: None,
             feed_switch_tx: None,
+            capture_epoch: 0,
+            switch_seq: 0,
+            pending_capture_apply: None,
             device_count,
             cursor_visible: true,
             last_edge_time: None,
@@ -319,16 +404,595 @@ impl WindowManager {
             shortcut_inhibit: ShortcutInhibit::default(),
             app_menu: AppMenuState::default(),
             app_switch_tx: None,
+            new_window_spawner: None,
             feed_table: FeedTable::default(),
+            claims_stop_tx: None,
             list_menu: ListMenu::default(),
             list_sections_cache: Vec::new(),
             list_sections_dirty: false,
             menu_keys,
             feed_menu_key_hint,
             app_menu_key_hint,
+            settings_key_hint,
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
+            full_config: project_x_config::AppConfig::default(),
+            running_config: project_x_config::AppConfig::default(),
+            settings_panel: SettingsPanel::default(),
+            config_path: None,
+            config_snapshot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            config_watcher: None,
+            save_rx: None,
+            welcome: crate::welcome::WelcomeScreen::default(),
+            running_by_ids: Vec::new(),
+            welcome_save_rx: None,
+            settings_key,
+            panel_resume_kvm: false,
         }
+    }
+
+    /// Give the window the full app config, used to seed the settings
+    /// panel's working copy each time it opens.
+    pub fn set_app_config(&mut self, config: project_x_config::AppConfig) {
+        // By-id of each running (enabled) source, in feed order, as started.
+        self.running_by_ids = config
+            .devices
+            .iter()
+            .filter(|d| d.enabled)
+            .map(|d| d.by_id.clone())
+            .collect();
+        self.running_config = config.clone();
+        self.full_config = config;
+    }
+
+    /// Re-read the input settings that apply without a restart: list and
+    /// settings hotkeys (and their top-bar hints), numeric/cycling keys, edge
+    /// sensitivity and the cursor dot. Everything is read at use, so this
+    /// only replaces state; modifier and debounce state are kept.
+    pub fn apply_input_config(&mut self, input: &project_x_config::InputConfig) {
+        self.menu_keys = MenuKeys::from_names(&input.feed_menu_key, &input.app_menu_key);
+        self.settings_key = crate::input::parse_key_name(&input.settings_key);
+        if self.settings_key.is_none() {
+            warn!("Unrecognized key name '{}' for input.settings_key — hotkey disabled", input.settings_key);
+        }
+        self.feed_menu_key_hint = input.feed_menu_key.clone();
+        self.app_menu_key_hint = input.app_menu_key.clone();
+        self.settings_key_hint = input.settings_key.clone();
+        self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
+        self.cursor_dot.enabled = input.cursor_dot;
+        self.cursor_dot.enabled_in_kvm = input.cursor_dot_in_kvm;
+        self.list_sections_dirty = true;
+    }
+
+    /// Rebuild the per-source colour matrix/range tables from `config`'s
+    /// runtime (enabled) source list, which must be the list the window was
+    /// started with. The next frame picks the active source's values up; the
+    /// renderer is also updated now so a paused picture re-renders correctly.
+    pub fn apply_color_settings(&mut self, config: &project_x_config::AppConfig) {
+        let overrides: Vec<_> = crate::live_apply::runtime_devices(config)
+            .into_iter()
+            .map(crate::live_apply::feed_color_override)
+            .collect();
+        self.device_matrices = overrides.iter().map(|(m, _)| *m).collect();
+        self.device_ranges = overrides.iter().map(|(_, r)| *r).collect();
+        if let (Some(renderer), Some(matrix), Some(range)) = (
+            self.renderer.as_mut(),
+            self.device_matrices.get(self.active_feed).copied(),
+            self.device_ranges.get(self.active_feed).copied(),
+        ) {
+            renderer.set_active_settings(matrix, range);
+        }
+    }
+
+    /// Apply what `saved` changes compared with what is running, without a
+    /// restart where that is safe, and report the rest. Runs on the winit
+    /// thread after a successful save; nothing here blocks or touches disk.
+    /// Source list changes apply live when [`crate::live_apply::sources_apply_live`]
+    /// allows it ([`Self::apply_sources`]); anything else shows up as a restart
+    /// reason.
+    pub fn apply_saved_config(&mut self, saved: &project_x_config::AppConfig) -> crate::live_apply::ApplyReport {
+        use crate::live_apply::LiveChange;
+        let plan = crate::live_apply::plan(&self.running_config, saved);
+        let merged = crate::live_apply::merge_live(&self.running_config, saved);
+        let mut input_applied = false;
+        for change in &plan.live {
+            match change {
+                LiveChange::Hotkeys | LiveChange::InputRouting | LiveChange::CursorDot => {
+                    if !input_applied {
+                        input_applied = true;
+                        self.apply_input_config(&merged.input);
+                    }
+                }
+                LiveChange::ScreenshotDir => {
+                    self.config.screenshot_directory = merged.window.screenshot_directory.clone();
+                }
+                LiveChange::ToggleWindow(secs) => match Duration::try_from_secs_f64(*secs) {
+                    Ok(d) => self.set_toggle_window(d),
+                    Err(e) => warn!("Ignoring invalid KVM toggle_window {secs}: {e}"),
+                },
+                LiveChange::ColorSettings => self.apply_color_settings(&merged),
+                LiveChange::Sources => {
+                    // Snapshot the runtime lists BEFORE the merged baseline
+                    // replaces `self.running_config`; cloning into owned Vecs
+                    // keeps the borrows of `self` and `merged` disjoint.
+                    let old_rt: Vec<project_x_config::ConfigDevice> =
+                        crate::live_apply::runtime_devices(&self.running_config)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    let new_rt: Vec<project_x_config::ConfigDevice> =
+                        crate::live_apply::runtime_devices(&merged)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    self.apply_sources(&old_rt, &new_rt);
+                }
+            }
+        }
+        self.running_config = merged;
+        let report = crate::live_apply::ApplyReport {
+            applied: plan.live.iter().map(|c| c.label().to_string()).collect(),
+            restart: plan.restart_reasons,
+        };
+        if report.applied.is_empty() && report.restart.is_empty() {
+            debug!("Settings saved: nothing to apply");
+        } else {
+            info!("Settings applied live: [{}]; restart needed for: [{}]", report.applied.join(", "), report.restart.join(", "));
+        }
+        report
+    }
+
+    /// The config file changed on disk and the watcher loaded it cleanly
+    /// (ticket 12). Runs on the winit thread via
+    /// [`WindowCommand::ConfigChangedOnDisk`]; all disk work happened on the
+    /// watcher thread. Apply exactly like a successful own save, then tell
+    /// the user.
+    fn on_config_changed_on_disk(
+        &mut self,
+        config: project_x_config::AppConfig,
+        fp: device_manager::ConfigFingerprint,
+    ) {
+        // First run: the watcher cannot tell the welcome screen's own save
+        // (known fingerprint = the missing file) from another window's edit,
+        // and the welcome flow reports its own outcome — apply and record
+        // nothing while the welcome screen is open.
+        if self.welcome_open() {
+            info!("Config changed on disk while the welcome screen is open; ignoring");
+            return;
+        }
+        // Ticket 12 review: own-save race. The save worker records the new
+        // fingerprint in the shared slot on its own thread, but this event
+        // may already be in flight. An event whose fingerprint equals the
+        // snapshot this window already knows is our own save (or a duplicate
+        // event), not an external change.
+        if self.current_snapshot().as_ref() == Some(&fp) {
+            debug!("Config change event matches the known fingerprint; ignoring");
+            return;
+        }
+        info!("Config changed on disk: applying");
+        // From now on this window knows the new file: the watcher ignores
+        // events for it, and the panel's save-conflict check passes.
+        self.set_snapshot(fp);
+        // Apply before `full_config` takes the new config (same order as a
+        // successful own save in `poll_save_result`).
+        let report = self.apply_saved_config(&config);
+        if self.settings_panel.is_open() {
+            if self.settings_panel.is_dirty() {
+                // Keep the user's edits; the panel footer asks Reload /
+                // Keep editing. After "Keep editing", a save goes through
+                // the normal path — the snapshot matches the file, so it
+                // succeeds without the Overwrite prompt.
+                self.settings_panel.on_external_change(&config);
+            } else {
+                self.settings_panel.reload_working(&config);
+            }
+        }
+        self.full_config = config;
+        // The welcome screen already returned above, so the notice always
+        // shows here.
+        let mut notice = "Settings updated from another window".to_string();
+        if !report.restart.is_empty() {
+            notice.push_str(&format!(" · {}", crate::settings_panel::restart_summary(&report.restart)));
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.show_notice(&notice);
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Where the settings panel saves, and the fingerprint of that file taken
+    /// when the config was loaded (so a hand edit made since is detected).
+    pub fn set_config_path(
+        &mut self,
+        path: std::path::PathBuf,
+        snapshot: Option<device_manager::ConfigFingerprint>,
+    ) {
+        self.settings_panel.set_config_path(Some(path.clone()));
+        self.config_path = Some(path);
+        *self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
+    /// Fingerprint of the config file as this window last saw it (startup
+    /// load, own save, or applied external change).
+    fn current_snapshot(&self) -> Option<device_manager::ConfigFingerprint> {
+        self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Record a new fingerprint (own save or applied external change).
+    fn set_snapshot(&self, fp: device_manager::ConfigFingerprint) {
+        *self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+    }
+
+    /// Whether the settings panel is open.
+    pub fn settings_panel_open(&self) -> bool {
+        self.settings_panel.is_open()
+    }
+
+    /// How the settings panel reads a capture card's supported modes (the
+    /// app injects the V4L2 query; runs on the panel's worker thread).
+    pub fn set_mode_query(&mut self, query: Option<crate::card_modes::ModeQuery>) {
+        self.settings_panel.set_mode_query(query);
+    }
+
+    /// Show the first-run welcome screen (started without a config file).
+    pub fn show_welcome(&mut self) {
+        self.welcome.open();
+    }
+
+    /// Whether the first-run welcome screen is showing.
+    pub fn welcome_open(&self) -> bool {
+        self.welcome.is_open()
+    }
+
+    /// Whether a modal screen (settings panel or welcome) owns keys and clicks.
+    pub fn modal_open(&self) -> bool {
+        self.settings_panel.is_open() || self.welcome.is_open()
+    }
+
+    /// Act on the welcome screen's button press from the frame just drawn.
+    pub fn apply_welcome_action(&mut self, action: crate::welcome::WelcomeAction) {
+        match action {
+            crate::welcome::WelcomeAction::None => {}
+            // Not while the first config is being written: its result
+            // (restart or error) must still be handled by the open screen.
+            crate::welcome::WelcomeAction::Skip if self.welcome_save_rx.is_some() => {}
+            crate::welcome::WelcomeAction::Skip => {
+                info!("Welcome screen skipped; running without a config file");
+                self.welcome.close();
+            }
+            crate::welcome::WelcomeAction::Start => self.begin_welcome_save(),
+        }
+    }
+
+    /// Write the welcome screen's choices as the first config.yaml on a
+    /// worker thread; a successful save restarts into the new config.
+    fn begin_welcome_save(&mut self) {
+        if self.welcome_save_rx.is_some() || !self.welcome.can_start() {
+            return;
+        }
+        let Some(path) = self.config_path.clone() else {
+            self.welcome.on_save_result(Err("no config file path known".to_string()));
+            return;
+        };
+        let config = self.welcome.build_config(&self.full_config);
+        let errors = config.validate_all();
+        if let Some(first) = errors.first() {
+            self.welcome.on_save_result(Err(format!("{}: {}", first.path, first.message)));
+            return;
+        }
+        let job = crate::config_save::SaveJob {
+            path,
+            config,
+            // Fingerprint of the missing file: a config.yaml created in the
+            // meantime (by hand) is a conflict, never silently overwritten.
+            snapshot: self.current_snapshot(),
+            overwrite: false,
+            old_enabled: Vec::new(),
+            active_feed: 0,
+            // Same shared-fingerprint and state.yaml rules as begin_save.
+            known: self.config_snapshot.clone(),
+            write_state: self.state_saver.is_some(),
+        };
+        self.welcome.set_saving();
+        self.welcome_save_rx = Some(crate::config_save::spawn_save(job));
+        info!("Welcome screen: writing the first config");
+    }
+
+    /// Picker refresh and save result of the welcome screen. try_recv only;
+    /// called every tick.
+    /// Returns true when the screen needs redrawing.
+    fn poll_welcome(&mut self) -> bool {
+        if !self.welcome.is_open() {
+            return false;
+        }
+        let was_loading = self.welcome.is_loading();
+        self.welcome.poll();
+        let mut redraw = was_loading && !self.welcome.is_loading();
+        if let Some(rx) = &self.welcome_save_rx {
+            let outcome = match rx.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(
+                    crate::config_save::SaveOutcome::Failed("save worker stopped unexpectedly".to_string()),
+                ),
+            };
+            if let Some(outcome) = outcome {
+                self.welcome_save_rx = None;
+                redraw = true;
+                match outcome {
+                    crate::config_save::SaveOutcome::Saved { .. } => {
+                        info!("Welcome screen: config written; restarting into it");
+                        self.welcome.on_save_result(Ok(()));
+                        self.restart_now();
+                    }
+                    crate::config_save::SaveOutcome::Conflict => {
+                        self.welcome.on_save_result(Err(
+                            "a config.yaml appeared on disk meanwhile; restart Project X to use it".to_string(),
+                        ));
+                    }
+                    crate::config_save::SaveOutcome::Failed(message) => {
+                        warn!("Welcome screen: save failed: {}", message);
+                        self.welcome.on_save_result(Err(message));
+                    }
+                }
+            }
+        }
+        if redraw {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        redraw
+    }
+
+    /// Open the settings panel on `section`. Pauses KVM forwarding first
+    /// (releases flushed to the target exactly like a feed switch / toggle to
+    /// Passive does), and remembers whether to resume it on close.
+    pub fn open_settings_panel(&mut self, section: Section) {
+        if self.settings_panel.is_open() {
+            self.settings_panel.select_section(section);
+            return;
+        }
+        // A list may be open: the panel replaces it.
+        if self.list_menu.is_open() {
+            self.close_list();
+        }
+        self.panel_resume_kvm = self.kvm_active_state();
+        if self.panel_resume_kvm {
+            // Passive transition: ToggleForward(false) + ReleaseAll to the
+            // target, mouse state reset, cursor released.
+            self.set_kvm_state(KvmState::Passive);
+        } else {
+            // Not forwarding, but a late release may still be owed.
+            self.reset_kvm_mouse_state();
+        }
+        self.settings_panel.open(&self.full_config, section);
+        self.refresh_panel_presence();
+        self.cursor_visible = true;
+        self.apply_cursor_visibility();
+        info!("Settings panel opened on {:?} (resume KVM on close: {})", section, self.panel_resume_kvm);
+    }
+
+    /// React to what the panel returned. `Closed` restores the KVM state
+    /// opening paused.
+    fn apply_panel_action(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::None => {}
+            PanelAction::SaveRequested => self.begin_save(false),
+            PanelAction::SaveOverwriteRequested => self.begin_save(true),
+            PanelAction::RestartRequested => self.restart_now(),
+            PanelAction::Closed => {
+                self.last_edge_time = Some(Instant::now());
+                if self.panel_resume_kvm {
+                    self.panel_resume_kvm = false;
+                    self.set_kvm_state(KvmState::Active);
+                }
+                info!("Settings panel closed");
+            }
+        }
+    }
+
+    /// Which sources the runtime reports as present, for the Sources dots.
+    fn refresh_panel_presence(&mut self) {
+        if !self.settings_panel.is_open() {
+            return;
+        }
+        let presence = self
+            .feed_table
+            .feeds()
+            .iter()
+            .zip(self.feed_table.status())
+            .map(|(feed, status)| (feed.name.clone(), *status == Availability::Up))
+            .collect();
+        self.settings_panel.set_presence(presence);
+        // Only the active feed streams; its card must not be opened for modes.
+        let streaming = self
+            .running_by_ids
+            .get(self.active_feed)
+            .filter(|by_id| !by_id.is_empty())
+            .cloned();
+        self.settings_panel.set_streaming_card(streaming);
+    }
+
+    /// Validate, then save the panel's working copy on a worker thread.
+    fn begin_save(&mut self, overwrite: bool) {
+        if self.save_rx.is_some() {
+            return;
+        }
+        self.settings_panel.commit_name();
+        // Recomputes the panel's inline errors from the working copy.
+        self.settings_panel.mark_edited();
+        let errors = self.settings_panel.errors().len();
+        if errors > 0 {
+            let action = self.settings_panel.on_save_result(Err(format!(
+                "{errors} problem{} - fix before saving",
+                if errors == 1 { "" } else { "s" }
+            )), Default::default());
+            self.apply_panel_action(action);
+            return;
+        }
+        let Some(path) = self.config_path.clone() else {
+            let action = self.settings_panel.on_save_result(Err("no config file path known".to_string()), Default::default());
+            self.apply_panel_action(action);
+            return;
+        };
+        let job = crate::config_save::SaveJob {
+            path,
+            config: self.settings_panel.working().clone(),
+            snapshot: self.current_snapshot(),
+            overwrite,
+            // The runtime list `active_feed` indexes (fixed at startup), not the
+            // config as last saved: a second save before restart must still
+            // remap relative to what is actually running.
+            old_enabled: self.device_names.clone(),
+            active_feed: self.active_feed,
+            // Ticket 12 review: the worker updates the shared fingerprint
+            // itself, so the watcher never sees our own save as external.
+            known: self.config_snapshot.clone(),
+            // Ticket 11 review: a --source copy has no StateSaver — its save
+            // must not remap the state.yaml the spawning copy remembers.
+            write_state: self.state_saver.is_some(),
+        };
+        self.settings_panel.set_saving();
+        self.save_rx = Some(crate::config_save::spawn_save(job));
+        info!("Settings panel: saving config (overwrite={})", overwrite);
+    }
+
+    /// Pick up the save worker's result. try_recv only; called every tick.
+    /// Returns true when an outcome was handled (the caller marks the frame
+    /// dirty: the footer and live-applied settings must redraw even when no
+    /// video frame arrives).
+    fn poll_save_result(&mut self) -> bool {
+        let Some(rx) = &self.save_rx else {
+            return false;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crate::config_save::SaveOutcome::Failed("save worker stopped unexpectedly".to_string())
+            }
+        };
+        self.save_rx = None;
+        let action = match outcome {
+            crate::config_save::SaveOutcome::Saved { fingerprint, config } => {
+                info!("Settings panel: config saved");
+                self.set_snapshot(fingerprint);
+                // Apply before `full_config` takes the new config.
+                let report = self.apply_saved_config(&config);
+                self.full_config = *config;
+                self.settings_panel.on_save_result(Ok(()), report)
+            }
+            crate::config_save::SaveOutcome::Conflict => {
+                warn!("Settings panel: config changed on disk since it was loaded");
+                self.settings_panel.on_save_conflict();
+                PanelAction::None
+            }
+            crate::config_save::SaveOutcome::Failed(message) => {
+                warn!("Settings panel: save failed: {}", message);
+                self.settings_panel.on_save_result(Err(message), Default::default())
+            }
+        };
+        self.apply_panel_action(action);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        true
+    }
+
+    /// "Restart now": shut down the way quit does; the process re-launches
+    /// itself once everything has stopped (see `config_save::restart_if_requested`).
+    fn restart_now(&mut self) {
+        info!("Settings panel: restart requested");
+        crate::config_save::request_restart();
+        match &self.event_loop_proxy {
+            Some(proxy) => {
+                let _ = proxy.send_event(WindowCommand::Shutdown);
+            }
+            None => warn!("Restart requested but no event loop proxy is available"),
+        }
+    }
+
+    /// Route one key event while the panel is open. Everything is the
+    /// panel's: Esc asks to close, Ctrl+S saves, the rest goes to egui as key
+    /// and text events. Nothing reaches local shortcuts or the KVM sink.
+    /// Returns true when a redraw is needed.
+    pub fn route_panel_key(
+        &mut self,
+        pressed: bool,
+        repeat: bool,
+        code: Option<winit::keyboard::KeyCode>,
+        text: Option<&str>,
+    ) -> bool {
+        if !self.settings_panel.is_open() && !self.welcome.is_open() {
+            return false;
+        }
+        let welcome_only = !self.settings_panel.is_open();
+        let mods = self.input_manager.modifiers();
+        // An armed hotkey capture field owns every key: F-keys and Tab (which
+        // egui never gets) become the binding, Esc cancels only the capture.
+        if !welcome_only && self.settings_panel.is_capturing() {
+            if pressed && !repeat {
+                if let Some(code) = code {
+                    self.settings_panel.capture_key(code, mods);
+                }
+            }
+            return true;
+        }
+        if welcome_only {
+            // The welcome screen has no Esc/Ctrl+S shortcuts: every key is
+            // egui's (its buttons are clicked).
+        } else if pressed && !repeat {
+            match settings_panel::classify_panel_key(code, mods) {
+                PanelKey::Close => {
+                    let action = self.settings_panel.request_close();
+                    self.apply_panel_action(action);
+                    return true;
+                }
+                PanelKey::Save => {
+                    let action = self.settings_panel.request_save();
+                    self.apply_panel_action(action);
+                    return true;
+                }
+                PanelKey::ToEgui => {}
+            }
+        } else if matches!(settings_panel::classify_panel_key(code, mods), PanelKey::Close | PanelKey::Save) {
+            // Releases and repeats of Esc / Ctrl+S are ours too.
+            return false;
+        }
+        let egui_mods = egui::Modifiers {
+            alt: mods.alt_key(),
+            ctrl: mods.control_key(),
+            shift: mods.shift_key(),
+            mac_cmd: false,
+            command: mods.control_key(),
+        };
+        if let Some(key) = code.and_then(settings_panel::egui_key) {
+            self.pending_egui_events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat,
+                modifiers: egui_mods,
+            });
+        }
+        // Printable text, but not control chords (Ctrl+A is a command).
+        if pressed && !mods.control_key() && !mods.alt_key() {
+            if let Some(text) = text {
+                if !text.is_empty() && !text.chars().any(char::is_control) {
+                    self.pending_egui_events.push(egui::Event::Text(text.to_string()));
+                }
+            }
+        }
+        true
+    }
+
+    /// Answer the panel's unsaved-changes prompt (also used by tests).
+    pub fn confirm_settings_prompt(&mut self, choice: ConfirmChoice) {
+        let action = self.settings_panel.confirm(choice);
+        self.apply_panel_action(action);
     }
 
     /// Hold the compositor shortcut inhibitor iff KVM is Active and the
@@ -344,7 +1008,7 @@ impl WindowManager {
     }
 
     /// Set the feed switch sender for communicating with the capture thread.
-    pub fn set_feed_switch_tx(&mut self, tx: crossbeam::channel::Sender<usize>) {
+    pub fn set_feed_switch_tx(&mut self, tx: crossbeam::channel::Sender<crate::live_apply::CaptureCommand>) {
         self.feed_switch_tx = Some(tx);
     }
 
@@ -374,12 +1038,15 @@ impl WindowManager {
         status_rx: crossbeam::channel::Receiver<FeedStatusEvent>,
     ) {
         self.feed_table = FeedTable::new(feeds, status_tx, status_rx);
+        // The old table's receiver is gone with it: stop any claims worker
+        // reporting into it. The next list open starts a fresh one.
+        self.claims_stop_tx = None;
         self.list_sections_dirty = true;
     }
 
     /// Whether the feeds or the apps list is currently open.
     pub fn list_open(&self) -> bool {
-        self.list_menu.is_open()
+        self.list_menu.is_open() || self.modal_open()
     }
 
     /// Rows of list `kind` as they should be drawn right now.
@@ -393,12 +1060,16 @@ impl WindowManager {
                     Some(NetworkFeedStatus::HostUnreachable) => Some(Availability::Down),
                     _ => None,
                 };
-                feed_menu::feed_sections(
+                let mut sections = feed_menu::feed_sections(
                     self.feed_table.feeds(),
                     self.feed_table.status(),
+                    self.feed_table.claimed(),
                     self.active_feed,
                     live,
-                )
+                );
+                // Last row: opens the settings panel on Sources.
+                sections.push(feed_menu::settings_section());
+                sections
             }
             ListKind::Apps => feed_menu::app_sections(&self.app_menu),
         }
@@ -410,6 +1081,7 @@ impl WindowManager {
         if self.feed_table.drain() {
             // A status changed: the open feeds list may need new rows.
             self.list_sections_dirty = true;
+            self.refresh_panel_presence();
         }
     }
 
@@ -428,8 +1100,35 @@ impl WindowManager {
 
     fn close_list(&mut self) {
         self.list_menu.close();
+        // Ticket 10: the claims worker only runs while the feeds list is
+        // open. Dropping the sender ends it (it checks at once, then every
+        // 2 s; a dropped sender returns it within microseconds).
+        self.claims_stop_tx = None;
         // Let the cursor auto-hide again after the usual timeout.
         self.last_edge_time = Some(Instant::now());
+    }
+
+    /// Start (or restart) the claims worker for the open feeds list
+    /// (ticket 10): it checks which capture devices another Project X copy
+    /// holds, immediately and every 2 s while the list stays open, reporting
+    /// [`FeedStatusEvent::Claim`] on the table's status channel. Claim paths
+    /// come from the running source list (by-id per feed); feeds without one
+    /// cannot be claimed and are skipped. The window stops the worker by
+    /// dropping [`Self::claims_stop_tx`] (list close, shutdown).
+    fn start_claims_worker(&mut self) {
+        let targets: Vec<(String, String)> = self
+            .feed_table
+            .feeds()
+            .iter()
+            .zip(self.running_by_ids.iter())
+            .filter(|(feed, _)| feed.kind == FeedKind::Capture)
+            .filter(|(_, by_id)| !by_id.is_empty())
+            .map(|(feed, by_id)| (feed.name.clone(), by_id.clone()))
+            .collect();
+        let Some(status_tx) = self.feed_table.status_tx() else {
+            return;
+        };
+        self.claims_stop_tx = feed_menu::spawn_claims_worker(targets, status_tx);
     }
 
     /// Apply what [`feed_menu::route_key`] decided. Returns false when the
@@ -443,6 +1142,8 @@ impl WindowManager {
                 if kind == ListKind::Feeds {
                     // Non-blocking: wakes the probe workers.
                     self.feed_table.request_probes();
+                    // Ticket 10: mark capture feeds another copy holds.
+                    self.start_claims_worker();
                 }
                 self.list_sections_cache = self.list_sections(kind);
                 self.list_sections_dirty = false;
@@ -459,6 +1160,10 @@ impl WindowManager {
             ListAction::Pick => {
                 let selected = self.list_menu.selected();
                 self.pick_list_row(selected);
+            }
+            ListAction::PickNewWindow => {
+                let selected = self.list_menu.selected();
+                self.pick_new_window_row(selected);
             }
         }
         true
@@ -501,7 +1206,46 @@ impl WindowManager {
                     }
                 }
             }
+            Some(Pick::OpenSettings) => self.open_settings_panel(Section::Sources),
+            Some(Pick::NewWindow(_)) => {}
             None => {}
+        }
+    }
+
+    /// Open the source of row `index` of the open list in a new Project X
+    /// window (ticket 11) and close the list. Rows that do not offer it —
+    /// this copy's active feed, a card another copy holds, apps, the
+    /// add-sources row — do nothing and leave the list open.
+    fn pick_new_window_row(&mut self, index: usize) {
+        let Some(kind) = self.list_menu.open_kind() else {
+            return;
+        };
+        // Act on the rows that are actually on screen.
+        self.refresh_list_sections();
+        if self.list_sections_cache.is_empty() {
+            return;
+        }
+        let pick = feed_menu::resolve_new_window_pick(kind, &self.list_sections_cache, index);
+        let Some(Pick::NewWindow(number)) = pick else {
+            // Not offered on this row (active / claimed / not a source).
+            return;
+        };
+        let name = match self.feed_table.feeds().get(number.wrapping_sub(1)) {
+            Some(feed) => feed.name.clone(),
+            None => {
+                warn!("Feeds list: no feed #{number} to open in a new window");
+                return;
+            }
+        };
+        self.close_list();
+        // The spawn (and the child's reaping) happens on a short-lived
+        // thread: the event loop must not block.
+        match &self.new_window_spawner {
+            Some(spawn) => spawn(&name),
+            None => crate::new_window::spawn_new_window(&name),
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.show_notice(&format!("Opening {name} in a new window"));
         }
     }
 
@@ -519,6 +1263,8 @@ impl WindowManager {
         overlay.set_feed(&self.device_name, codec);
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
+        overlay.set_settings_key_hint(&self.settings_key_hint);
+        overlay.set_no_sources(self.device_count == 0);
         overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
@@ -1624,149 +2370,520 @@ impl WindowManager {
         }
     }
 
+    /// Capture-problem line for the overlay (ticket 10), pushed by the
+    /// capture thread via [`WindowCommand::SetCaptureProblem`]: why the
+    /// active source could not start. `Some(text)` shows it centred on the
+    /// video area; `None` clears it. Stored on the overlay only — no I/O on
+    /// the event-loop path.
+    pub fn set_capture_problem(&mut self, problem: Option<String>) {
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.set_capture_problem(problem);
+        }
+    }
+
     pub fn active_feed(&self) -> usize { self.active_feed }
+
+    /// Start on `index` (a 0-based device index) instead of feed 0, e.g. the
+    /// feed remembered from the last run. Out-of-range indexes are ignored.
+    /// Call before `set_device_names` so the OSD name follows. Does not
+    /// trigger a save.
+    pub fn set_initial_feed(&mut self, index: usize) {
+        if index < self.device_count {
+            self.active_feed = index;
+            self.list_sections_dirty = true;
+        }
+    }
+
+    /// Install the saver that persists the active feed on every switch. It
+    /// is stopped (and flushed) when the window manager is dropped.
+    pub fn set_state_saver(&mut self, saver: crate::state_saver::StateSaver) {
+        self.state_saver = Some(saver);
+    }
+
+    /// Flush the pending must-deliver KVM state to the CURRENT target before
+    /// the target changes (feed switch, live source-list change). The pending
+    /// flags (ReleaseAll / ReleaseKeys / mouse-button resend) belong to the
+    /// OLD target, and any key/button still held was pressed on the OLD
+    /// target.
+    ///
+    /// Ordering fix: best-effort flush a ReleaseAll to the current sink NOW —
+    /// while `get_kvm_sink_mut()` still points at the old target. This used to
+    /// be gated on the pending flags alone: a key or button held WITHOUT a
+    /// pending flag stayed stuck down on the OLD target, and the tracked
+    /// button mask leaked into the NEW target's first report. A retry after
+    /// the switch would deliver a stale release to the NEW target, which never
+    /// saw the key presses, so nothing is re-armed here.
+    /// A pending old-target ReleaseAll on the channel the (new) active
+    /// target also uses becomes the active target's own pending release, so
+    /// it is ordered with that target's input instead of firing after a
+    /// later key press and releasing a held key.
+    fn reclaim_pending_release_for_active(&mut self) {
+        if self.pending_old_target_releases.is_empty() {
+            return;
+        }
+        if let Some(new_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
+            let before = self.pending_old_target_releases.len();
+            self.pending_old_target_releases
+                .retain(|p| !p.same_channel(new_sink.as_ref()));
+            if self.pending_old_target_releases.len() != before {
+                self.pending_release_all = true;
+            }
+        }
+    }
+
+    fn flush_release_before_target_change(&mut self) {
+        let kvm_busy = self.kvm_active_state()
+            || self.kvm_mouse_buttons != 0
+            || self.pending_release_all
+            || self.pending_key_release
+            || self.pending_button_len > 0;
+        if kvm_busy {
+            if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+                match result {
+                    Ok(_) => {
+                        debug!("KVM: target change — ReleaseAll flushed to old target");
+                    }
+                    Err(SinkError::Full) => {
+                        // Do NOT drop it: a held key would stay stuck on
+                        // the old target. Keep the release for the OLD
+                        // target's sender and retry it every tick until
+                        // it is delivered or that channel disconnects.
+                        warn!("KVM: target change — channel FULL, old-target ReleaseAll kept pending for retry");
+                        // One entry per channel: repeated switches away
+                        // from a still-Full target must not stack copies.
+                        if let Some(old_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
+                            if !self
+                                .pending_old_target_releases
+                                .iter()
+                                .any(|p| p.same_channel(old_sink.as_ref()))
+                            {
+                                self.pending_old_target_releases.push(old_sink);
+                            }
+                        }
+                    }
+                    Err(SinkError::Disconnected) => {
+                        warn!("KVM: target change — channel DISCONNECTED, old-target release dropped");
+                    }
+                }
+            }
+        }
+        // Always drop every pending flag and reset tracked mouse state,
+        // even when nothing was pending: a held key/button carries no
+        // flag of its own, and the old target's masks must not survive
+        // the change.
+        self.pending_release_all = false;
+        self.pending_key_release = false;
+        self.clear_pending_button_queue();
+        self.pending_toggle_forward = None;
+        self.reset_kvm_mouse_state();
+    }
+
+    /// Window side of [`crate::live_apply::LiveChange::Sources`]: apply a new
+    /// runtime source list without a restart. `old_rt` / `new_rt` are the
+    /// enabled sources before and after, in order.
+    ///
+    /// Order of operations: flush the old target's pending KVM releases,
+    /// follow the active source by name (a rename keeps the active source),
+    /// reconcile the KVM targets (releasing every removed target's sink —
+    /// never a CH9329 configuration command), rebuild the feed tables, names
+    /// and running-by-id list, then tell the capture thread the new list.
+    /// Never blocks: the capture command is try_sent and kept pending when
+    /// the channel is full ([`Self::retry_pending_capture_apply`]).
+    fn apply_sources(
+        &mut self,
+        old_rt: &[project_x_config::ConfigDevice],
+        new_rt: &[project_x_config::ConfigDevice],
+    ) {
+        // The pending must-deliver flags belong to the OLD target: flush a
+        // ReleaseAll while the sink still points at it, exactly as a feed
+        // switch does before it changes the target.
+        self.flush_release_before_target_change();
+
+        let old_names: Vec<String> = old_rt.iter().map(|d| d.name.clone()).collect();
+        let new_names: Vec<String> = new_rt.iter().map(|d| d.name.clone()).collect();
+        let old_index = self.active_feed;
+        let old_active_name = old_names.get(old_index).cloned().unwrap_or_default();
+
+        // Follow the active source by name; a rename counts as the same
+        // source under a new name, so it is kept and followed.
+        let diff = crate::live_apply::diff_sources(old_rt, new_rt, None);
+        let mut new_active = device_manager::remap_active_feed(&old_names, &new_names, Some(old_index));
+        if new_active.is_none() {
+            if let Some((_, to)) = diff.renamed.iter().find(|(from, _)| *from == old_active_name) {
+                new_active = new_names.iter().position(|n| n == to);
+            }
+        }
+        let new_active = new_active.unwrap_or(0);
+        let new_active_name = new_names.get(new_active).cloned().unwrap_or_default();
+
+        // A different source becomes active (or the list emptied): closing
+        // the settings panel must not re-enable KVM on a different PC. The
+        // same source under a new name is not a target change.
+        let same_source = new_active_name == old_active_name
+            || diff
+                .renamed
+                .iter()
+                .any(|(from, to)| *from == old_active_name && *to == new_active_name);
+        let active_changed = new_rt.is_empty() || !same_source;
+        if active_changed {
+            // The old feed's app menu belongs to a source that is gone; the
+            // capture thread publishes the new feed's list once it connects.
+            self.set_app_list(false, Vec::new(), None);
+            self.panel_resume_kvm = false;
+        }
+
+        // KVM: rebuild the target list around the new sources. A removed
+        // target keeps its input path until released, so flush every removed
+        // target's sink before dropping it (release_all only — the app never
+        // writes CH9329 configuration).
+        if let Some(manager) = self.kvm_manager.as_mut() {
+            let removed = manager.reconcile(old_rt, new_rt, (!new_rt.is_empty()).then_some(new_active));
+            for mut target in removed {
+                match target.sink.release_all() {
+                    Ok(_) => {
+                        debug!("KVM: source list change — ReleaseAll flushed to removed target '{}'", target.name);
+                    }
+                    Err(SinkError::Full) => {
+                        // Keep the release for the removed target's channel
+                        // and retry until delivered or disconnected. One
+                        // entry per channel, as in a feed switch.
+                        warn!("KVM: source list change — channel FULL, removed target '{}' ReleaseAll kept pending", target.name);
+                        let clone = target.sink.clone_sink();
+                        if !self
+                            .pending_old_target_releases
+                            .iter()
+                            .any(|p| p.same_channel(clone.as_ref()))
+                        {
+                            self.pending_old_target_releases.push(clone);
+                        }
+                    }
+                    Err(SinkError::Disconnected) => {
+                        warn!("KVM: source list change — channel DISCONNECTED, removed target '{}' release dropped", target.name);
+                    }
+                }
+            }
+            if !new_rt.is_empty() {
+                if let Err(e) = manager.switch_target(new_active) {
+                    warn!("KVM: source list change — target switch failed: {}", e);
+                }
+                manager.reset_mouse_state(new_active);
+            }
+        }
+        // KVM state is per target: the new one may be Passive.
+        self.sync_shortcut_inhibit();
+        self.reclaim_pending_release_for_active();
+
+        // The target changed: clear accumulated mouse state (the stale
+        // position and pending deltas belong to the previous target) and
+        // reset the disconnect latch so the new target can be used again.
+        self.kvm_pending_mouse_dx = 0;
+        self.kvm_pending_mouse_dy = 0;
+        self.kvm_last_mouse_pos = None;
+        self.kvm_target_unavailable = false;
+
+        // Rebuild the window's view of the source list.
+        self.device_count = new_rt.len();
+        self.active_feed = new_active;
+        let overrides: Vec<_> = new_rt.iter().map(crate::live_apply::feed_color_override).collect();
+        self.set_device_matrices(overrides.iter().map(|(m, _)| *m).collect());
+        self.set_device_ranges(overrides.iter().map(|(_, r)| *r).collect());
+        self.feed_table.reconfigure(new_rt.iter().map(crate::live_apply::feed_info).collect());
+        // By-id of each running source, in feed order, as `set_app_config`
+        // builds it.
+        self.running_by_ids = new_rt.iter().map(|d| d.by_id.clone()).collect();
+        if self.claims_stop_tx.is_some() {
+            // Ticket 10: the feeds list is open and the source list changed:
+            // re-check claims against the new list (after `running_by_ids`
+            // is rebuilt, so the worker sees the new paths).
+            self.start_claims_worker();
+        }
+        self.set_device_names(new_names.clone());
+        // The OSD name follows the active source; an empty list has none.
+        self.set_device_name(new_names.get(new_active).map(String::as_str).unwrap_or(""));
+        if new_rt.is_empty() {
+            self.last_frame = None;
+        }
+        // The renderer's conversion follows the new active source.
+        if let (Some(renderer), Some(matrix), Some(range)) = (
+            self.renderer.as_mut(),
+            self.device_matrices.get(new_active).copied(),
+            self.device_ranges.get(new_active).copied(),
+        ) {
+            renderer.set_active_settings(matrix, range);
+        }
+
+        // The active source or its position changed: persist the new index.
+        if new_active != old_index || active_changed {
+            if let Some(saver) = &self.state_saver {
+                saver.request_save(new_active);
+            }
+        }
+
+        // The feeds list rows, presence and the "no sources" hint follow the
+        // new list.
+        self.list_sections_dirty = true;
+        self.refresh_panel_presence();
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.show_osd();
+        }
+        self.sync_top_bar();
+
+        // Tell the capture thread the new list.
+        self.send_capture_apply(
+            crate::live_apply::CaptureCommand::ApplySources {
+                epoch: self.capture_epoch + 1,
+                devices: new_rt.to_vec(),
+                active: (!new_rt.is_empty()).then_some(new_active),
+            },
+        );
+    }
+
+    /// Send an `ApplySources` command to the capture thread. Never blocks: a
+    /// full channel keeps the command in [`Self::pending_capture_apply`],
+    /// replacing any older one — the newest list wins and its epoch keeps the
+    /// capture thread's view newest — until
+    /// [`Self::retry_pending_capture_apply`] delivers it.
+    fn send_capture_apply(&mut self, cmd: crate::live_apply::CaptureCommand) {
+        self.capture_epoch += 1;
+        // An apply supersedes any in-flight switch: a rejection of a switch
+        // sent before it is stale from now on.
+        self.switch_seq += 1;
+        if let crate::live_apply::CaptureCommand::ApplySources { epoch, .. } = cmd {
+            debug!("Capture: applying source list (epoch {})", epoch);
+        }
+        let Some(ref tx) = self.feed_switch_tx else {
+            return;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(kept)) => {
+                debug!("Capture channel full — ApplySources kept pending for retry");
+                self.pending_capture_apply = Some(kept);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                warn!("Capture channel DISCONNECTED — ApplySources dropped");
+            }
+        }
+    }
+
+    /// Retry the pending [`crate::live_apply::CaptureCommand::ApplySources`]
+    /// a full capture channel refused. Delivered or disconnected: dropped.
+    /// Still full: kept for the next tick. Called from `about_to_wait` and
+    /// before any other capture command is sent, so an apply is never
+    /// overtaken.
+    fn retry_pending_capture_apply(&mut self) {
+        let Some(cmd) = self.pending_capture_apply.take() else {
+            return;
+        };
+        let Some(ref tx) = self.feed_switch_tx else {
+            self.pending_capture_apply = Some(cmd);
+            return;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {
+                debug!("Capture: pending ApplySources delivered");
+            }
+            Err(crossbeam_channel::TrySendError::Full(kept)) => {
+                self.pending_capture_apply = Some(kept);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                warn!("Capture channel DISCONNECTED — pending ApplySources dropped");
+            }
+        }
+    }
+
+    /// Send a capture-thread command without blocking, never overtaking a
+    /// pending [`crate::live_apply::CaptureCommand::ApplySources`]: flush it
+    /// first; if the channel is still full, fold a `Switch` into the pending
+    /// apply's `active` index instead of queueing it — the apply carries the
+    /// new source list, so the switch's index refers to that list, and the
+    /// capture thread honours the apply's `active` when it delivers it.
+    fn send_capture_command(&mut self, mut cmd: crate::live_apply::CaptureCommand) {
+        use crate::live_apply::CaptureCommand;
+        // Every switch carries a fresh sequence number: a rejection is only
+        // honoured while it is still the window's latest switch.
+        if let CaptureCommand::Switch { seq, .. } = &mut cmd {
+            self.switch_seq += 1;
+            *seq = self.switch_seq;
+        }
+        if self.pending_capture_apply.is_some() {
+            self.retry_pending_capture_apply();
+            // Still pending: fold a Switch into the apply's active index.
+            if let CaptureCommand::Switch { feed, .. } = &cmd {
+                if let Some(CaptureCommand::ApplySources { active, .. }) = &mut self.pending_capture_apply {
+                    debug!("Capture channel still full: folding feed switch {} into the pending ApplySources", feed);
+                    *active = Some(*feed);
+                    return;
+                }
+            }
+            // Otherwise the pending apply was delivered (or the command is
+            // not a Switch): fall through and send normally.
+        }
+        if let Some(ref tx) = self.feed_switch_tx {
+            match tx.try_send(cmd) {
+                Ok(()) => {}
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    // Only ApplySources is kept pending; a full Switch is
+                    // dropped, as before.
+                    debug!("Capture channel full — Switch dropped");
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("Capture channel DISCONNECTED — command dropped");
+                }
+            }
+        }
+    }
 
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
         if device_index != self.active_feed {
-            let now = Instant::now();
-            debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
-
-            // Ordering fix: the pending must-deliver flags (ReleaseAll /
-            // ReleaseKeys / mouse-button resend) belong to the OLD target,
-            // and any key/button still held was pressed on the OLD target.
-            // Best-effort flush a ReleaseAll to the current sink NOW —
-            // while get_kvm_sink_mut() still points at the old target.
-            // This used to be gated on the pending flags alone: a key or
-            // button held WITHOUT a pending flag stayed stuck down on the
-            // OLD target, and the tracked button mask leaked into the NEW
-            // target's first report. A retry after the switch would deliver
-            // a stale release to the NEW target, which never saw the key
-            // presses, so nothing is re-armed here.
-            let kvm_busy = self.kvm_active_state()
-                || self.kvm_mouse_buttons != 0
-                || self.pending_release_all
-                || self.pending_key_release
-                || self.pending_button_len > 0;
-            if kvm_busy {
-                if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
-                    match result {
-                        Ok(_) => {
-                            debug!("KVM: feed switch — ReleaseAll flushed to old target");
-                        }
-                        Err(SinkError::Full) => {
-                            // Do NOT drop it: a held key would stay stuck on
-                            // the old target. Keep the release for the OLD
-                            // target's sender and retry it every tick until
-                            // it is delivered or that channel disconnects.
-                            warn!("KVM: feed switch — channel FULL, old-target ReleaseAll kept pending for retry");
-                            // One entry per channel: repeated switches away
-                            // from a still-Full target must not stack copies.
-                            if let Some(old_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
-                                if !self
-                                    .pending_old_target_releases
-                                    .iter()
-                                    .any(|p| p.same_channel(old_sink.as_ref()))
-                                {
-                                    self.pending_old_target_releases.push(old_sink);
-                                }
-                            }
-                        }
-                        Err(SinkError::Disconnected) => {
-                            warn!("KVM: feed switch — channel DISCONNECTED, old-target release dropped");
-                        }
-                    }
-                }
-            }
-            // Always drop every pending flag and reset tracked mouse state,
-            // even when nothing was pending: a held key/button carries no
-            // flag of its own, and the old target's masks must not survive
-            // the switch.
-            self.pending_release_all = false;
-            self.pending_key_release = false;
-            self.clear_pending_button_queue();
-            self.pending_toggle_forward = None;
-            self.reset_kvm_mouse_state();
-            // Switch KVM target (per-target CH9329 management — Story F.1).
-            if let Some(ref mut manager) = self.kvm_manager {
-                if let Err(e) = manager.switch_target(device_index) {
-                    warn!("KVM switch failed: {}", e);
-                }
-            }
-            // KVM state is per target: the new one may be Passive.
-            self.sync_shortcut_inhibit();
-
-            // Reset mouse tracking for the new target.
-            if let Some(ref mut manager) = self.kvm_manager {
-                manager.reset_mouse_state(device_index);
-            }
-
-            // If the NEW target's channel still has an old-target release
-            // pending (switched back to it, legacy single-sender mode, or two
-            // feeds sharing one CH9329), that entry now belongs to the current
-            // target. Leaving it in the old-target list would let it land
-            // AFTER a fresh key press and release a key the user is holding.
-            // Hand it to the current target's must-deliver ReleaseAll instead,
-            // which key presses supersede.
-            if !self.pending_old_target_releases.is_empty() {
-                if let Some(new_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
-                    let before = self.pending_old_target_releases.len();
-                    self.pending_old_target_releases
-                        .retain(|p| !p.same_channel(new_sink.as_ref()));
-                    if self.pending_old_target_releases.len() != before {
-                        self.pending_release_all = true;
-                    }
-                }
-            }
-
-            // Target changed: clear accumulated mouse state (the stale
-            // position and pending deltas belong to the previous target) and
-            // reset the disconnect latch so the new target can be used again.
-            self.kvm_pending_mouse_dx = 0;
-            self.kvm_pending_mouse_dy = 0;
-            self.kvm_last_mouse_pos = None;
-            self.kvm_target_unavailable = false;
-
-            self.active_feed = device_index;
-            // The active row's dot and "active" mark in the feeds list moved.
-            self.list_sections_dirty = true;
-            // Update device name and YUV matrix for OSD if we have names configured
-            if device_index < self.device_names.len() {
-                let new_name = &self.device_names[device_index];
-                if self.device_name != *new_name {
-                    debug!("Device name changed on feed switch: '{}'", new_name);
-                    self.device_name = new_name.clone();
-                }
-            }
-            // Switch YUV color matrix AND range for the target feed (if renderer is ready)
-            if device_index < self.device_matrices.len() && device_index < self.device_ranges.len() {
-                if let Some(ref mut renderer) = self.renderer {
-                    renderer.set_active_settings(
-                        self.device_matrices[device_index],
-                        self.device_ranges[device_index],
-                    );
-                }
-            }
-            self.latency_tracker.record_transition(now);
-            // Flash feed ID in overlay (display as 1-based number)
+            self.change_feed_state(device_index);
+            // Flash feed ID in overlay (display as 1-based number) — only for
+            // a user's switch: a rejected switch restores state via
+            // [`Self::on_switch_rejected`] without the confirmation flash.
             if let Some(ref mut overlay) = self.overlay {
                 overlay.flash_feed_id(feed);
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
                 overlay.show_osd();
             }
-            // Update KVM connection status in overlay for the new target
-            self.update_kvm_connection_status();
-            // Send feed switch command to capture thread (non-blocking - drop if channel full)
-            if let Some(ref tx) = self.feed_switch_tx {
-                let _ = tx.try_send(device_index);
-            }
-        } else if let Some(ref tx) = self.feed_switch_tx {
+            // Send feed switch command to capture thread (non-blocking; a
+            // pending ApplySources is never overtaken). The seq placeholder
+            // is stamped by `send_capture_command`.
+            self.send_capture_command(crate::live_apply::CaptureCommand::Switch {
+                feed: device_index,
+                seq: 0,
+            });
+        } else {
             // Re-selecting the active feed: forward it anyway. The capture
             // thread ignores it unless the feed is a GameStream feed whose
             // session has died, in which case it reconnects.
-            let _ = tx.try_send(device_index);
+            self.send_capture_command(crate::live_apply::CaptureCommand::Switch {
+                feed: device_index,
+                seq: 0,
+            });
         }
+    }
+
+    /// Move the window's feed-dependent state to `device_index` (0-based):
+    /// active_feed, KVM target, device name, YUV color settings, state.yaml
+    /// and the list caches. Shared by [`Self::switch_feed`] (a user switch —
+    /// the caller then commands the capture thread) and the restoration
+    /// after the capture thread rejected a switch
+    /// ([`Self::on_switch_rejected`]), which only restores state and sends
+    /// no capture command.
+    fn change_feed_state(&mut self, device_index: usize) {
+        let now = Instant::now();
+        debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, device_index + 1, device_index);
+
+        // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
+        // mouse-button resend) belong to the OLD target: flush them to
+        // the current sink while it still points there, then drop every
+        // pending flag and reset the tracked mouse state.
+        self.flush_release_before_target_change();
+        // Switch KVM target (per-target CH9329 management — Story F.1).
+        if let Some(ref mut manager) = self.kvm_manager {
+            if let Err(e) = manager.switch_target(device_index) {
+                warn!("KVM switch failed: {}", e);
+            }
+        }
+        // KVM state is per target: the new one may be Passive.
+        self.sync_shortcut_inhibit();
+
+        // Reset mouse tracking for the new target.
+        if let Some(ref mut manager) = self.kvm_manager {
+            manager.reset_mouse_state(device_index);
+        }
+
+        // If the NEW target's channel still has an old-target release
+        // pending (switched back to it, legacy single-sender mode, or two
+        // feeds sharing one CH9329), that entry now belongs to the current
+        // target. Leaving it in the old-target list would let it land
+        // AFTER a fresh key press and release a key the user is holding.
+        // Hand it to the current target's must-deliver ReleaseAll instead,
+        // which key presses supersede.
+        self.reclaim_pending_release_for_active();
+
+        // Target changed: clear accumulated mouse state (the stale
+        // position and pending deltas belong to the previous target) and
+        // reset the disconnect latch so the new target can be used again.
+        self.kvm_pending_mouse_dx = 0;
+        self.kvm_pending_mouse_dy = 0;
+        self.kvm_last_mouse_pos = None;
+        self.kvm_target_unavailable = false;
+
+        self.active_feed = device_index;
+        if let Some(saver) = &self.state_saver {
+            saver.request_save(device_index);
+        }
+        // The active row's dot and "active" mark in the feeds list moved.
+        self.list_sections_dirty = true;
+        // Update device name and YUV matrix for OSD if we have names configured
+        if device_index < self.device_names.len() {
+            let new_name = &self.device_names[device_index];
+            if self.device_name != *new_name {
+                debug!("Device name changed on feed switch: '{}'", new_name);
+                self.device_name = new_name.clone();
+            }
+        }
+        // Switch YUV color matrix AND range for the target feed (if renderer is ready)
+        if device_index < self.device_matrices.len() && device_index < self.device_ranges.len() {
+            if let Some(ref mut renderer) = self.renderer {
+                renderer.set_active_settings(
+                    self.device_matrices[device_index],
+                    self.device_ranges[device_index],
+                );
+            }
+        }
+        self.latency_tracker.record_transition(now);
+        // Update KVM connection status in overlay for the new target
+        self.update_kvm_connection_status();
+    }
+
+    /// The capture thread rejected the pending switch (Busy / open failure)
+    /// and is still streaming `active` (device index, 0-based) — ticket 10
+    /// review. Restore the window's feed state to that feed through the same
+    /// code path a normal switch uses, so the feeds list, OSD name, KVM
+    /// target and color settings follow the feed that actually runs instead
+    /// of the rejected target. Runs on the winit thread via
+    /// [`WindowCommand::SwitchRejected`]. Sends NO capture command (the
+    /// capture thread already keeps the old feed), does not flash the
+    /// switch confirmation, and leaves the capture-problem notice visible.
+    ///
+    /// `seq` is the sequence number the failed switch carried and `epoch`
+    /// the source-list epoch the capture thread had applied. A rejection
+    /// that is no longer the window's latest switch (a newer switch or an
+    /// apply superseded it) or predates the current epoch is stale: the
+    /// window already moved on, and restoring here would desync it from
+    /// the running video. Returns whether the state was restored.
+    pub fn on_switch_rejected(&mut self, active: usize, seq: u64, epoch: u64) -> bool {
+        if seq != self.switch_seq {
+            debug!(
+                "Ignoring stale SwitchRejected (seq {} vs latest {})",
+                seq, self.switch_seq
+            );
+            return false;
+        }
+        if epoch != self.capture_epoch {
+            debug!(
+                "Ignoring stale SwitchRejected (epoch {} vs current {})",
+                epoch, self.capture_epoch
+            );
+            return false;
+        }
+        if active >= self.device_count || active == self.active_feed {
+            debug!(
+                "Switch rejected, but the window is already on feed {} (device index {})",
+                self.active_feed + 1, active
+            );
+            return false;
+        }
+        info!(
+            "Switch to feed {} rejected; staying on feed {} (device index {})",
+            self.active_feed + 1, active + 1, active
+        );
+        self.change_feed_state(active);
+        true
     }
 
     pub fn latency_tracker(&self) -> &TriggerLatencyTracker { &self.latency_tracker }
@@ -1923,6 +3040,22 @@ impl WindowManager {
         // still usable — recover it instead of panicking the event-loop
         // setup path (no .unwrap() in production code).
         *super::SIGNAL_PROXY.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
+        // Config watcher (ticket 12): applies settings saved in another
+        // window. Started here because it needs the event-loop proxy; the
+        // config path was set before run(). A failed watch must not stop the
+        // app: it simply runs without live config sync.
+        if let Some(path) = self.config_path.clone() {
+            let known = self.config_snapshot.clone();
+            let proxy = proxy.clone();
+            match crate::config_watch::start(path, known, move |config, fp| {
+                if let Err(e) = proxy.send_event(WindowCommand::ConfigChangedOnDisk(config, fp)) {
+                    warn!("Config watcher: event loop gone, cannot deliver change: {e}");
+                }
+            }) {
+                Ok(watcher) => self.config_watcher = Some(watcher),
+                Err(e) => warn!("Config watcher: not started: {e}"),
+            }
+        }
 
         let mut handler = WindowAppHandler::new(self);
         event_loop.run_app(&mut handler)?;
@@ -1953,6 +3086,11 @@ struct WindowAppHandler {
     cursor_dot_was_live: bool,
     /// Track whether we have a new frame to render - skip render pass if nothing changed.
     frame_dirty: bool,
+    /// When egui asked for another pass (a popup's sizing pass, a text
+    /// cursor blink, an animation): the next frame is owed at this time.
+    /// Without it a combo box opened on a no-video screen never appears,
+    /// because nothing else marks the frame dirty.
+    egui_repaint_at: Option<Instant>,
     /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
     last_q_press: Instant,
     /// Set when a new capture frame was collected this tick; cleared by
@@ -1993,6 +3131,7 @@ impl WindowAppHandler {
             overlay_was_live: false,
             cursor_dot_was_live: false,
             frame_dirty: false,
+            egui_repaint_at: None,
             last_q_press: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now), // Ensure first 'q' is never a double-tap
             new_frame_pending: false,
             // Start "stale" so the first overlay-driven redraw is not delayed
@@ -2096,7 +3235,7 @@ impl WindowAppHandler {
         self.wm.sync_shortcut_inhibit();
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
-        self.wm.overlay = Some(Overlay::default());
+        self.wm.overlay = Some(crate::overlay::Overlay::default());
         self.wm.visible = true;
 
         info!("Renderer initialized successfully - window visible, surface configured");
@@ -2117,8 +3256,11 @@ impl WindowAppHandler {
         // only when one of their inputs changed, so a dirty video frame
         // never re-allocates the rows.
         self.wm.refresh_list_sections();
-        let mut clicked_row: Option<usize> = None;
+        let mut clicked_row: Option<ListClick> = None;
         let mut click_pos: Option<egui::Pos2> = None;
+        let mut panel_action = PanelAction::None;
+        let panel_was_open = self.wm.modal_open();
+        let mut welcome_action = crate::welcome::WelcomeAction::None;
 
         // Cursor dot state at draw time (the system cursor is hidden
         // 500 ms after leaving an edge zone, so the dot stands in for
@@ -2296,6 +3438,10 @@ impl WindowAppHandler {
                     }
                     // Story 5.5: the feeds or apps drop-down under the bar.
                     clicked_row = self.wm.list_menu.render(ctx, &self.wm.list_sections_cache);
+                    // Settings panel (epic 8): drawn above the lists.
+                    panel_action = self.wm.settings_panel.render(ctx);
+                    // First-run welcome screen: topmost, modal.
+                    welcome_action = self.wm.welcome.render(ctx);
                     click_pos = ctx.input(|i| {
                         if i.pointer.primary_clicked() {
                             i.pointer.interact_pos()
@@ -2406,6 +3552,14 @@ impl WindowAppHandler {
                         // tessellated output stay consistent.
                         pixels_per_point: full_output.pixels_per_point,
                     };
+                    // egui's own repaint request (popup sizing pass, cursor
+                    // blink, hover animation). Long delays mean "idle".
+                    self.egui_repaint_at = full_output
+                        .viewport_output
+                        .get(&egui::ViewportId::ROOT)
+                        .map(|v| v.repaint_delay)
+                        .filter(|d| *d < Duration::from_secs(5))
+                        .map(|d| Instant::now() + d);
                     let jobs = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                     if let Some(ref mut egui_renderer) = self.egui_renderer {
                         // Upload any new/changed font or image textures.
@@ -2526,14 +3680,49 @@ impl WindowAppHandler {
             }
         }
 
-        self.handle_list_click(clicked_row, click_pos);
+        if panel_was_open {
+            // The panel is modal: this frame's click was its own.
+            if welcome_action != crate::welcome::WelcomeAction::None {
+                self.wm.apply_welcome_action(welcome_action);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
+            if panel_action != PanelAction::None {
+                self.wm.apply_panel_action(panel_action);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
+        } else {
+            self.handle_list_click(clicked_row, click_pos);
+        }
     }
 
-    /// Act on what was clicked in the frame just drawn: a list row picks it,
-    /// one of the top bar's hints does what that list's hotkey does.
-    fn handle_list_click(&mut self, clicked_row: Option<usize>, click_pos: Option<egui::Pos2>) {
-        let changed = if let Some(row) = clicked_row {
-            self.wm.pick_list_row(row);
+    /// Act on what was clicked in the frame just drawn: a list row picks it
+    /// (or opens its source in a new window, ticket 11), one of the top
+    /// bar's hints does what that list's hotkey does.
+    fn handle_list_click(&mut self, clicked_row: Option<ListClick>, click_pos: Option<egui::Pos2>) {
+        // The "Settings" hint in the top bar (KVM off only, like F2/F3).
+        if let Some(pos) = click_pos {
+            if self.wm.bar_hits.settings.is_some_and(|r| r.contains(pos))
+                && !self.wm.kvm_active_state()
+            {
+                self.wm.open_settings_panel(Section::Sources);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+                return;
+            }
+        }
+        let changed = if let Some(click) = clicked_row {
+            match click {
+                ListClick::Row(row) => self.wm.pick_list_row(row),
+                ListClick::NewWindow(row) => self.wm.pick_new_window_row(row),
+            }
             true
         } else if let Some(kind) = click_pos.and_then(|pos| bar_button_at(&self.wm.bar_hits, pos)) {
             let action = feed_menu::route_toggle(
@@ -2573,6 +3762,18 @@ impl WindowAppHandler {
             }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
             WindowCommand::SetNetworkStatus(status) => { self.wm.set_network_status(status); }
+            WindowCommand::ConfigChangedOnDisk(config, fp) => {
+                self.wm.on_config_changed_on_disk(*config, fp);
+            }
+            WindowCommand::SetCaptureProblem(problem) => {
+                self.wm.set_capture_problem(problem);
+                // The line can appear while no frames are coming (a startup
+                // failure leaves the window idle): force a repaint.
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
             WindowCommand::SetAppList { active, apps, current } => {
                 self.wm.set_app_list(active, apps, current);
                 self.frame_dirty = true;
@@ -2581,6 +3782,15 @@ impl WindowAppHandler {
                 }
             }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
+            WindowCommand::SwitchRejected { active, seq, epoch } => {
+                if self.wm.on_switch_rejected(active, seq, epoch) {
+                    // The feeds list and OSD state moved back: repaint.
+                    self.frame_dirty = true;
+                    if let Some(window) = &self.wm.window {
+                        window.request_redraw();
+                    }
+                }
+            }
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }
             // RedrawRequested: capture thread woke us up - process frames and render
@@ -2662,9 +3872,50 @@ impl WindowAppHandler {
     }
 
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
+        // Settings panel (epic 8): while it is open EVERY key is the panel's
+        // — before the repeat filter (text fields need repeats), the
+        // triple-Ctrl gesture, local shortcuts and KVM forwarding.
+        if self.wm.modal_open() {
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            let pressed = event.state == winit::event::ElementState::Pressed;
+            let text = event.text.as_ref().map(|t| t.as_str());
+            if self.wm.route_panel_key(pressed, event.repeat, code, text) {
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
+            return;
+        }
+
         // Skip auto-repeat events — they are not distinct presses.
         if event.repeat {
             return;
+        }
+
+        // The settings hotkey (default F12): opens the panel with KVM off;
+        // with KVM on the key belongs to the target like F2/F3.
+        if event.state == winit::event::ElementState::Pressed {
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            if settings_panel::settings_key_opens(
+                self.wm.settings_key,
+                code,
+                self.wm.input_manager.modifiers(),
+                self.wm.kvm_active_state(),
+            ) {
+                self.wm.open_settings_panel(Section::Sources);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+                return;
+            }
         }
 
         // Story 5.5: the feeds/apps list hotkeys (default F2/F3) and input
@@ -3107,7 +4358,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 let kvm_active = self.wm.kvm_active_state();
                 let dot_visible = (kvm_active && self.wm.cursor_dot.enabled_in_kvm)
                     || (!kvm_active && !self.wm.cursor_visible);
-                if dot_visible {
+                // An open list or panel shows hover feedback (and a combo
+                // popup tracks the pointer), so moves must reach egui.
+                if dot_visible || self.wm.list_open() {
                     self.frame_dirty = true;
                     if let Some(window) = &self.wm.window {
                         window.request_redraw();
@@ -3263,6 +4516,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Exit paths that bypass Shutdown/Destroyed. The handler outlives the
         // event loop, so the inhibitor must go now, not on drop.
         self.wm.shortcut_inhibit.shutdown();
+        // Stop the config watcher (ticket 12): dropping the handle closes
+        // its control channel and the thread exits on its own.
+        self.wm.config_watcher = None;
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -3293,12 +4549,24 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Capture-card presence and host reachability for the feeds list,
         // produced on other threads. try_recv only.
         self.wm.apply_feed_status_updates();
+        // Result of the settings panel's save worker, if one is running.
+        if self.wm.poll_save_result() {
+            self.frame_dirty = true;
+        }
+        // First-run welcome screen: picker refresh and its save worker.
+        if self.wm.poll_welcome() {
+            self.frame_dirty = true;
+        }
 
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
         // mouse button reports) and leftover coalesced mouse motion. These are
         // critical and must not be dropped; retry until successful or
         // disconnected.
         self.wm.retry_pending_kvm_must_deliver();
+
+        // A source-list apply the capture channel refused while it was full:
+        // retry until delivered or disconnected. try_send only, never blocks.
+        self.wm.retry_pending_capture_apply();
 
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
@@ -3330,6 +4598,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // successful present): keep retrying at the throttled rate, so a
         // trigger consumed below is not stranded if render() bailed out on a
         // still-visible window (acquire Timeout after the retry cap).
+        if self.egui_repaint_at.is_some_and(|at| at <= Instant::now()) {
+            self.egui_repaint_at = None;
+            self.frame_dirty = true;
+        }
         let present_owed = self.frame_dirty;
         if overlay_redraw_due(
             overlay_live || dot_animating,
@@ -3392,7 +4664,7 @@ impl WindowManager {
         // Keep the cursor visible while a list is open so its rows can be
         // clicked, and while it is over the top bar (KVM off) so the bar's
         // list buttons can be.
-        if self.list_menu.is_open() || self.cursor_over_top_bar() {
+        if self.list_open() || self.cursor_over_top_bar() {
             let was_visible = self.cursor_visible;
             self.cursor_visible = true;
             return was_visible != self.cursor_visible;
@@ -3799,6 +5071,70 @@ mod tests {
         let (clamped, remainder) = clamp_to_i8_with_remainder(-128);
         assert_eq!(clamped, -127);
         assert_eq!(remainder, -1);
+    }
+
+    fn wm_with_devices(n: usize) -> WindowManager {
+        WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            1.0,
+            n,
+        )
+    }
+
+    #[test]
+    fn zero_sources_feed_keys_and_cycling_are_noops() {
+        let mut wm = wm_with_devices(0);
+        wm.switch_feed(1);
+        wm.switch_feed(0);
+        wm.switch_feed(9);
+        assert_eq!(wm.active_feed(), 0);
+        assert_eq!(cycle_feed_index(wm.active_feed, wm.device_count, true), None);
+        assert_eq!(cycle_feed_index(wm.active_feed, wm.device_count, false), None);
+        wm.set_initial_feed(0);
+        assert_eq!(wm.active_feed(), 0);
+        // Empty feed table and list rows: only the settings row remains.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        wm.set_feeds(Vec::new(), tx, rx);
+        wm.set_device_names(Vec::new());
+        wm.list_sections_dirty = true;
+        let rows = wm.list_sections(crate::feed_menu::ListKind::Feeds);
+        assert!(!rows.is_empty());
+    }
+
+    #[test]
+    fn zero_sources_sets_no_sources_overlay_state() {
+        let mut wm = wm_with_devices(0);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(wm.overlay.as_ref().map_or(false, |o| o.no_sources()));
+
+        let mut wm = wm_with_devices(2);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(!wm.overlay.as_ref().map_or(true, |o| o.no_sources()));
+    }
+
+    #[test]
+    fn initial_feed_is_applied_and_switches_are_saved() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state = dir.path().join("state.yaml");
+        let mut wm = wm_with_devices(3);
+        wm.set_initial_feed(5); // out of range: ignored
+        assert_eq!(wm.active_feed(), 0);
+        wm.set_initial_feed(2);
+        assert_eq!(wm.active_feed(), 2);
+        wm.set_device_names(vec!["a".into(), "b".into(), "c".into()]);
+        assert_eq!(wm.device_name, "c");
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            state.to_string_lossy().into_owned(),
+        ));
+        wm.switch_feed(2); // feed number 2 -> device index 1
+        assert_eq!(wm.active_feed(), 1);
+        drop(wm); // stops the saver and flushes
+        assert_eq!(device_manager::load_state(&state.to_string_lossy()), Some(1));
     }
 
     /// Regression: switching feeds with a mouse button HELD (no pending
@@ -5278,6 +6614,7 @@ mod tests {
     // Call-site routing: what WindowManager asks of its InputSink.
 
     use crate::input_sink::fake::{Call, RecordingSink};
+    use crate::settings_panel::{ConfirmChoice, Section};
     use winit::keyboard::KeyCode;
 
     fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
@@ -5457,6 +6794,131 @@ mod tests {
         assert_eq!(legacy.take(), vec![], "the manager's target wins over the legacy sink");
     }
 
+    // Ticket 10 review: when the capture thread rejects a switch (Busy / open
+    // failure) it reports the feed it is actually still on via
+    // SwitchRejected. The window must restore its feed-dependent state
+    // through the same code path a normal switch uses — and must NOT command
+    // the capture thread again (the desync made F2 show the wrong row and the
+    // claims worker mark our own streaming card as claimed elsewhere).
+    #[test]
+    fn rejected_switch_restores_the_window_to_the_running_feed() {
+        let (old, new) = (RecordingSink::default(), RecordingSink::default());
+        let (mut wm, legacy) = wm_with_fake_sink();
+        let mut manager =
+            KvmManager::with_sinks(vec![Box::new(old.clone()), Box::new(new.clone())]);
+        manager.set_active_kvm_state(KvmState::Active);
+        wm.set_kvm_manager(manager);
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        // The user switches to feed 2 (device index 1): the window moves
+        // there, KVM follows, and the capture thread is commanded.
+        wm.switch_feed(2);
+        assert_eq!(wm.active_feed(), 1);
+        assert_eq!(wm.device_name, "B");
+        assert_eq!(wm.kvm_manager.as_ref().unwrap().active_feed(), Some(1));
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::Switch { feed: 1, .. }) => {}
+            other => panic!("expected Switch {{ feed: 1, .. }}, got {other:?}"),
+        }
+
+        // The capture thread rejects (the claimed feed is busy) and reports
+        // the feed it is still on: the window restores that feed — and sends
+        // no further command to the capture thread.
+        wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch);
+        assert_eq!(wm.active_feed(), 0, "restored to the running feed");
+        assert_eq!(wm.device_name, "A");
+        assert_eq!(
+            wm.kvm_manager.as_ref().unwrap().active_feed(),
+            Some(0),
+            "the KVM target is restored"
+        );
+        match rx.try_recv() {
+            Err(_) => {}
+            other => panic!("a rejected switch must not send another command, got {other:?}"),
+        }
+
+        // No-ops: the feed the window is already on, and unknown indices.
+        wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch);
+        assert_eq!(wm.active_feed(), 0);
+        wm.on_switch_rejected(9, wm.switch_seq, wm.capture_epoch);
+        assert_eq!(wm.active_feed(), 0, "unknown indices are ignored");
+        assert!(matches!(rx.try_recv(), Err(_)));
+        assert_eq!(legacy.take(), vec![], "no stray input reaches the legacy sink");
+    }
+
+    // Review fix: a late SwitchRejected must not revert a LATER successful
+    // switch. The window moves A → B → C; the rejection of B arrives after
+    // C succeeded and carries B's seq: stale, ignored, the window stays on
+    // C. A rejection stamped with the latest seq is still honoured.
+    #[test]
+    fn stale_switch_rejected_after_a_newer_switch_is_ignored() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        // Seed the two-source baseline, then apply the three-source list:
+        // `device_count` only follows `apply_sources`.
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        wm.switch_feed(2); // B
+        let rejected_seq = wm.switch_seq;
+        wm.switch_feed(3); // C — the window moves on; B's switch is stale now
+        assert_eq!(wm.active_feed(), 2);
+
+        // B's rejection arrives late: stale seq, ignored.
+        assert!(
+            !wm.on_switch_rejected(1, rejected_seq, wm.capture_epoch),
+            "a rejection of a superseded switch must be ignored"
+        );
+        assert_eq!(wm.active_feed(), 2, "a stale rejection must not move the window back");
+
+        // A rejection stamped with the latest seq is honoured: restore B.
+        assert!(wm.on_switch_rejected(1, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(wm.active_feed(), 1);
+    }
+
+    // Review fix: a SwitchRejected stamped with a source-list epoch older
+    // than the window's current one is stale (an ApplySources superseded
+    // the switch): ignored even when the seq matches.
+    #[test]
+    fn switch_rejected_with_a_pre_apply_epoch_is_ignored() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        wm.switch_feed(2); // B (index 1); the capture thread would report epoch 0
+        let epoch_before_apply = wm.capture_epoch;
+        // A save that reorders the sources moves the window to a new epoch.
+        wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+        let epoch_after_apply = wm.capture_epoch;
+        assert!(epoch_after_apply > epoch_before_apply, "the apply moved the epoch");
+        // The reversed list keeps feed B, now at index 0.
+        assert_eq!(wm.active_feed(), 0);
+
+        // A rejection stamped with the pre-apply epoch: stale, ignored.
+        assert!(
+            !wm.on_switch_rejected(1, wm.switch_seq, epoch_before_apply),
+            "a pre-apply rejection must be ignored"
+        );
+        assert_eq!(wm.active_feed(), 0, "a stale-epoch rejection must not move the window");
+
+        // The same rejection with the current epoch: honoured.
+        assert!(wm.on_switch_rejected(1, wm.switch_seq, epoch_after_apply));
+        assert_eq!(wm.active_feed(), 1);
+    }
+
     // Story 5.5: keyboard picks in the apps list reach the capture thread.
     #[test]
     fn apps_list_pick_sends_the_title_and_closes_the_list() {
@@ -5508,6 +6970,77 @@ mod tests {
         assert!(wm.apply_list_action(ListAction::Pick));
         assert!(!wm.list_open());
         assert_eq!(wm.active_feed(), before);
+    }
+
+    // Ticket 11: Shift+Enter / the row button opens the selected source in
+    // a new window: the list closes, the spawner runs with the feed's name,
+    // and the overlay shows the transient notice. The active row offers
+    // nothing — attempting it there does nothing and the list stays open.
+    #[test]
+    fn pick_new_window_row_opens_the_feed_in_a_new_window() {
+        use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind};
+        use std::sync::{Arc, Mutex};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, rx);
+        let spawned: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let spawned = spawned.clone();
+            wm.new_window_spawner = Some(Box::new(move |name: &str| {
+                spawned.lock().expect("spawner lock").push(name.to_string())
+            }));
+        }
+        wm.overlay = Some(crate::overlay::Overlay::default());
+
+        // The list opens on the active row (A); the second row (B) opens in
+        // a new window.
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::Move(1)));
+        assert!(wm.apply_list_action(ListAction::PickNewWindow));
+        assert!(!wm.list_open());
+        assert_eq!(*spawned.lock().expect("spawner lock"), vec!["B".to_string()]);
+        assert_eq!(
+            wm.overlay.as_ref().and_then(|o| o.notice()),
+            Some("Opening B in a new window")
+        );
+
+        // The active row (A) offers no new window: attempting it there does
+        // nothing — no spawn, and the list stays open.
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::PickNewWindow));
+        assert!(wm.list_open());
+        assert_eq!(spawned.lock().expect("spawner lock").len(), 1);
+    }
+
+    // Ticket 11: a copy started with --source has no StateSaver — its feed
+    // switches are not remembered, so the spawner's remembered feed survives.
+    #[test]
+    fn a_window_without_a_state_saver_forgets_feed_switches() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state = dir.path().join("state.yaml");
+        // With a saver (the normal copy), a switch is remembered.
+        let mut wm = wm_with_devices(3);
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            state.to_string_lossy().into_owned(),
+        ));
+        wm.switch_feed(2); // feed number 2 -> device index 1
+        drop(wm);
+        assert_eq!(device_manager::load_state(&state.to_string_lossy()), Some(1));
+        // The --source copy never installs one: switching must not touch
+        // the remembered feed on disk.
+        let mut wm = wm_with_devices(3);
+        wm.switch_feed(3); // feed number 3 -> device index 2
+        drop(wm);
+        assert_eq!(
+            device_manager::load_state(&state.to_string_lossy()),
+            Some(1),
+            "a --source copy must not overwrite the remembered feed"
+        );
     }
 
     // Story 5.5: losing the app list closes the apps list but not the feeds list.
@@ -5721,6 +7254,961 @@ mod tests {
 
         edges.insert(Edge::Right);
         assert_eq!(active_edges_mask(&edges), 15);
+    }
+
+    // ---- Settings panel (epic 8, story 1) ----
+
+    /// Same as `wm_with_fake_sink`, with KVM Active in both the legacy flag
+    /// and the state enum (the transition code reads the enum).
+    fn wm_kvm_active() -> (WindowManager, RecordingSink) {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_state = KvmState::Active;
+        (wm, sink)
+    }
+
+    #[test]
+    fn settings_open_pauses_kvm_and_close_restores_it() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.open_settings_panel(Section::Sources);
+        assert!(wm.settings_panel_open());
+        assert!(!wm.kvm_active_state(), "forwarding is paused while open");
+        let calls = sink.take();
+        assert!(calls.contains(&Call::SetForwarding(false)), "{calls:?}");
+        assert!(calls.contains(&Call::ReleaseAll), "pending releases are flushed: {calls:?}");
+
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.settings_panel_open());
+        assert!(wm.kvm_active_state(), "previous KVM state is restored");
+        assert!(sink.take().contains(&Call::SetForwarding(true)));
+    }
+
+    #[test]
+    fn settings_open_with_kvm_off_leaves_kvm_off_on_close() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.open_settings_panel(Section::Display);
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.kvm_active_state());
+        assert!(!sink.take().contains(&Call::SetForwarding(true)));
+    }
+
+    #[test]
+    fn keys_while_settings_open_never_reach_the_sink_or_quit() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.open_settings_panel(Section::Display);
+        sink.take();
+
+        // Typing, Tab, number keys, F2/F3/F12, Q, Right Ctrl: all the panel's.
+        for (code, text) in [
+            (KeyCode::KeyQ, Some("q")),
+            (KeyCode::KeyQ, Some("q")),
+            (KeyCode::Digit1, Some("1")),
+            (KeyCode::Tab, None),
+            (KeyCode::F2, None),
+            (KeyCode::F3, None),
+            (KeyCode::F12, None),
+            (KeyCode::ControlRight, None),
+            (KeyCode::KeyA, Some("a")),
+        ] {
+            assert!(wm.route_panel_key(true, false, Some(code), text));
+            assert!(wm.route_panel_key(false, false, Some(code), None));
+        }
+        assert!(wm.settings_panel_open(), "none of these closes or quits");
+        assert!(!wm.list_menu.is_open(), "F2/F3 do not open lists over the panel");
+        assert_eq!(sink.take(), Vec::<Call>::new(), "nothing reaches the KVM sink");
+        // Typed text and keys were queued for egui instead.
+        assert!(wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "q")));
+        assert!(wm.pending_egui_events.iter().any(|e| matches!(
+            e,
+            egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }
+        )));
+    }
+
+    #[test]
+    fn armed_capture_field_gets_raw_keys_and_esc_cancels_only_the_capture() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.open_settings_panel(Section::InputHotkeys);
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::AppMenu);
+
+        // F-keys and Tab never reach egui (no mapping / no focus move): they
+        // become the binding.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::F6), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::F6), None));
+        assert_eq!(wm.settings_panel.working().input.app_menu_key, "F6");
+        assert!(wm.settings_panel.is_dirty());
+        assert!(!wm.settings_panel.is_capturing());
+        assert!(wm.pending_egui_events.is_empty(), "the captured key is not forwarded to egui");
+
+        // Esc while armed cancels the capture; the panel stays open.
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::CycleNext);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(wm.settings_panel_open() && !wm.settings_panel.is_capturing());
+        assert!(!wm.settings_panel.is_confirming());
+        assert_eq!(wm.settings_panel.working().input.cycling.next_key, "Tab");
+
+        // Tab binds too, without moving egui focus.
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::CyclePrev);
+        wm.route_panel_key(true, false, Some(KeyCode::Tab), None);
+        assert_eq!(wm.settings_panel.working().input.cycling.prev_key, "Tab");
+        assert!(wm.pending_egui_events.is_empty());
+        assert_eq!(sink.take(), Vec::<Call>::new());
+
+        // Disarmed: Esc is the panel's again.
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(wm.settings_panel.is_confirming(), "dirty panel asks before closing");
+    }
+
+    #[test]
+    fn escape_closes_clean_panel_and_asks_when_dirty() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.open_settings_panel(Section::Display);
+        wm.settings_panel.working_mut().input.cursor_dot = false;
+        wm.settings_panel.mark_edited();
+
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(wm.settings_panel_open() && wm.settings_panel.is_confirming());
+        wm.confirm_settings_prompt(ConfirmChoice::KeepEditing);
+        assert!(wm.settings_panel_open() && wm.settings_panel.is_dirty());
+
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.confirm_settings_prompt(ConfirmChoice::Discard);
+        assert!(!wm.settings_panel_open());
+
+        // Clean: Esc closes at once.
+        wm.open_settings_panel(Section::Display);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        assert!(!wm.settings_panel_open());
+    }
+
+    #[test]
+    fn ctrl_s_requests_save_only_when_dirty_and_is_not_forwarded() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.open_settings_panel(Section::Display);
+        sink.take();
+        wm.input_manager_mut()
+            .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
+        // Clean: nothing to save, still consumed.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.pending_egui_events.is_empty());
+        wm.settings_panel.working_mut().input.cursor_dot = false;
+        wm.settings_panel.mark_edited();
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.pending_egui_events.is_empty(), "Ctrl+S is not typed into a field");
+        assert_eq!(sink.take(), Vec::<Call>::new());
+        assert!(wm.settings_panel.is_dirty(), "the save is only requested, not wired yet");
+    }
+
+    #[test]
+    fn welcome_screen_owns_keys_and_skip_closes_it() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.show_welcome();
+        assert!(wm.welcome_open() && wm.modal_open() && wm.list_open());
+        sink.take();
+        // Esc does not close the welcome screen; Ctrl+S is not a shortcut;
+        // keys go to egui, never to local shortcuts or the KVM sink.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Escape), None));
+        assert!(wm.welcome_open());
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), Some("a")));
+        assert!(!wm.pending_egui_events.is_empty(), "keys reach egui text fields");
+        assert_eq!(sink.take(), Vec::<Call>::new());
+        // Start with nothing chosen does nothing.
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
+        assert!(wm.welcome_save_rx.is_none());
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        assert!(!wm.welcome_open() && !wm.modal_open());
+    }
+
+    #[test]
+    fn welcome_start_writes_first_config_and_requests_restart() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut base = project_x_config::AppConfig::default();
+        base.input.settings_key = "F11".to_string();
+        wm.set_app_config(base);
+        wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
+        wm.show_welcome();
+        wm.welcome.remotes.push(crate::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 });
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
+        assert!(wm.welcome.is_saving());
+        // Skip is ignored while the first config is being written.
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        assert!(wm.welcome_open());
+        for _ in 0..500 {
+            wm.poll_welcome();
+            if wm.welcome_save_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wm.welcome_save_rx.is_none(), "save worker reported");
+        assert!(wm.welcome_open(), "the screen stays until the restart");
+        let written = device_manager::load_config(path.to_str().expect("utf8")).expect("valid config written");
+        assert_eq!(written.devices.len(), 1);
+        assert_eq!(written.input.settings_key, "F11", "base settings kept");
+        assert!(written.devices[0].gamestream.is_some());
+        assert!(crate::config_save::restart_requested());
+    }
+
+    fn two_source_config() -> project_x_config::AppConfig {
+        let mut cfg = project_x_config::AppConfig::default();
+        cfg.devices = vec![
+            project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            project_x_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+        ];
+        cfg
+    }
+
+    /// Poll the save worker until it reports (bounded wait).
+    fn wait_for_save(wm: &mut WindowManager) {
+        for _ in 0..500 {
+            wm.poll_save_result();
+            if wm.save_rx.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("save worker did not report");
+    }
+
+    #[test]
+    fn save_runs_on_worker_writes_file_and_reports_saved() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        // The normal copy remembers the feed: its saves remap state.yaml
+        // (a --source copy installs no saver and must not touch it).
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            dir.path().join("state.yaml").to_string_lossy().into_owned(),
+        ));
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.settings_panel.working_mut().devices.swap(0, 1);
+        wm.settings_panel.mark_edited();
+        wm.active_feed = 1;
+
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        assert!(wm.settings_panel.is_saving());
+        wait_for_save(&mut wm);
+
+        assert!(!wm.settings_panel.is_saving() && !wm.settings_panel.is_dirty());
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        // The reorder applies live: no restart is needed any more.
+        assert!(!wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().restart, Vec::<String>::new());
+        assert_eq!(wm.settings_panel.apply_report().applied, vec!["Sources".to_string()]);
+        // The runtime follows the saved order; active B moved from 1 to 0.
+        assert_eq!(wm.device_names, vec!["B".to_string(), "A".to_string()]);
+        assert_eq!(wm.active_feed(), 0);
+        assert_eq!(wm.device_name, "B");
+        assert_eq!(wm.full_config.devices[0].name, "B", "reopening shows the saved order");
+        let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
+        assert_eq!(loaded.devices[0].name, "B");
+        // Active feed B moved from 1 to 0: state.yaml follows.
+        let state = dir.path().join("state.yaml");
+        assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
+    }
+
+    /// A config file on disk with a real fingerprint (the watcher's key).
+    fn temp_config_file(dir: &tempfile::TempDir) -> (std::path::PathBuf, device_manager::ConfigFingerprint) {
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "devices: []\n").expect("write config");
+        let fp = device_manager::fingerprint(&path);
+        (path, fp)
+    }
+
+    #[test]
+    fn config_changed_on_disk_applies_hotkey_live() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = project_x_config::AppConfig::default();
+        cfg.input.settings_key = "F12".to_string();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (path, fp) = temp_config_file(&dir);
+
+        cfg.input.settings_key = "F7".to_string();
+        wm.on_config_changed_on_disk(cfg, fp);
+
+        // The hotkey applied live, exactly like a successful own save.
+        assert_eq!(wm.settings_key_hint, "F7");
+        assert_eq!(wm.full_config.input.settings_key, "F7");
+        // The window now knows the new file: the watcher ignores its events.
+        let snap = wm.current_snapshot().expect("snapshot recorded");
+        assert!(!device_manager::changed_since(&path, &snap));
+    }
+
+    #[test]
+    fn config_changed_on_disk_dirty_panel_keeps_edits_and_asks() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.settings_panel.working_mut().devices[0].name = "mine".to_string();
+        wm.settings_panel.mark_edited();
+        assert!(wm.settings_panel.is_dirty());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (_path, fp) = temp_config_file(&dir);
+
+        let mut changed = cfg.clone();
+        changed.input.settings_key = "F7".to_string();
+        wm.on_config_changed_on_disk(changed, fp);
+
+        // The edits stay and the prompt shows; the rest applied anyway.
+        assert!(wm.settings_panel.is_external_prompt());
+        assert_eq!(wm.settings_panel.working().devices[0].name, "mine");
+        assert_eq!(wm.full_config.input.settings_key, "F7");
+        // "Keep editing" dismisses the prompt and keeps the edits.
+        wm.settings_panel.resolve_external(false);
+        assert!(!wm.settings_panel.is_external_prompt());
+        assert_eq!(wm.settings_panel.working().devices[0].name, "mine");
+        assert!(wm.settings_panel.is_dirty());
+    }
+
+    #[test]
+    fn config_changed_on_disk_clean_panel_reloads() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        assert!(!wm.settings_panel.is_dirty());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (_path, fp) = temp_config_file(&dir);
+
+        let mut changed = cfg.clone();
+        changed.devices[0].name = "theirs".to_string();
+        wm.on_config_changed_on_disk(changed, fp);
+
+        // A clean panel adopts the new config without asking.
+        assert!(!wm.settings_panel.is_external_prompt());
+        assert!(!wm.settings_panel.is_dirty());
+        assert_eq!(wm.settings_panel.working().devices[0].name, "theirs");
+        assert_eq!(wm.full_config.devices[0].name, "theirs");
+    }
+
+    #[test]
+    fn config_changed_on_disk_is_ignored_while_welcome_is_open() {
+        // Ticket 12 review: while the welcome screen is open the watcher
+        // cannot tell the welcome flow's own save from another window's edit,
+        // and the welcome flow reports its own outcome — an external change
+        // must be ignored entirely: no apply, no snapshot update.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        wm.show_welcome();
+        assert!(wm.welcome_open());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (path, fp) = temp_config_file(&dir);
+        wm.set_config_path(path, Some(fp.clone()));
+
+        // A different fingerprint than the known one, so only the welcome
+        // guard can catch this event.
+        let other_path = dir.path().join("other.yaml");
+        std::fs::write(&other_path, "devices:\n  - name: theirs\n").expect("write other");
+        let other_fp = device_manager::fingerprint(&other_path);
+
+        let mut changed = cfg.clone();
+        changed.devices[0].name = "theirs".to_string();
+        wm.on_config_changed_on_disk(changed, other_fp);
+
+        assert_eq!(wm.full_config.devices[0].name, "A", "nothing is applied");
+        assert_eq!(wm.current_snapshot(), Some(fp), "the snapshot is not updated");
+    }
+
+    #[test]
+    fn config_changed_on_disk_matching_the_known_fingerprint_is_ignored() {
+        // Ticket 12 review: own-save race. The save worker records the new
+        // fingerprint in the shared slot on its own thread, but the watcher
+        // event may already be in flight. An event whose fingerprint equals
+        // the snapshot this window knows is our own save (or a duplicate
+        // event), not an external change — ignore it.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (path, fp) = temp_config_file(&dir);
+        wm.set_config_path(path, Some(fp.clone()));
+
+        let mut changed = cfg.clone();
+        changed.devices[0].name = "theirs".to_string();
+        wm.on_config_changed_on_disk(changed, fp);
+
+        assert_eq!(wm.full_config.devices[0].name, "A", "our own save is not re-applied");
+    }
+
+    #[test]
+    fn second_save_before_restart_remaps_against_the_running_order() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(cfg);
+        wm.set_config_path(path.clone(), None);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.active_feed = 2; // running on C
+        let state = dir.path().join("state.yaml");
+        let stored = || device_manager::load_state(state.to_str().expect("utf8"));
+        // The normal copy remembers the feed: its saves remap state.yaml.
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            state.to_string_lossy().into_owned(),
+        ));
+
+        // First save: C, A, B.
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().devices.rotate_right(1);
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(stored(), Some(0));
+        assert_eq!(wm.full_config.devices[0].name, "C");
+
+        // Second save before restart: B, C, A. Still running on C.
+        wm.settings_panel.working_mut().devices.rotate_right(1);
+        wm.settings_panel.mark_edited();
+        let names: Vec<_> = wm.settings_panel.working().devices.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, ["B", "C", "A"].map(String::from), "setup: C is in the middle");
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(stored(), Some(1), "state.yaml points at the running source C");
+        assert_eq!(wm.full_config.devices[1].name, "C");
+    }
+
+    #[test]
+    fn save_from_a_window_without_a_state_saver_does_not_write_state_yaml() {
+        // Ticket 11 review: a --source copy installs no StateSaver, and its
+        // settings save must not clobber the state.yaml the normal copy
+        // remembers.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let state = dir.path().join("state.yaml");
+        std::fs::write(&state, "active_feed: 1\n").expect("seed state");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path, None);
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.settings_panel.working_mut().devices.swap(0, 1);
+        wm.settings_panel.mark_edited();
+        wm.active_feed = 1;
+
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        assert_eq!(
+            device_manager::load_state(state.to_str().expect("utf8")),
+            Some(1),
+            "a --source copy's save must not remap the remembered feed"
+        );
+    }
+
+    fn wm_running(cfg: project_x_config::AppConfig) -> WindowManager {
+        let mut wm = wm_with_devices(cfg.devices.len());
+        wm.set_app_config(cfg);
+        wm
+    }
+
+    fn saved_with(edit: impl FnOnce(&mut project_x_config::AppConfig)) -> project_x_config::AppConfig {
+        let mut cfg = two_source_config();
+        edit(&mut cfg);
+        cfg
+    }
+
+    fn key(code: KeyCode) -> Option<crate::input::ParsedKey> {
+        Some(crate::input::ParsedKey { code, required_modifier: None })
+    }
+
+    fn pause_for_debounce() {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    #[test]
+    fn live_apply_hotkeys_replace_menu_keys_settings_key_and_hints() {
+        let mut wm = wm_running(two_source_config());
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F2));
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.input.feed_menu_key = "F4".into();
+            c.input.app_menu_key = "F5".into();
+            c.input.settings_key = "F6".into();
+        }));
+        assert_eq!(report.applied, vec!["hotkeys".to_string()]);
+        assert!(report.restart.is_empty());
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4));
+        assert_eq!(wm.menu_keys.apps, key(KeyCode::F5));
+        assert_eq!(wm.settings_key, key(KeyCode::F6));
+        assert_eq!(
+            (wm.feed_menu_key_hint.as_str(), wm.app_menu_key_hint.as_str(), wm.settings_key_hint.as_str()),
+            ("F4", "F5", "F6")
+        );
+        assert!(wm.list_sections_dirty);
+    }
+
+    #[test]
+    fn live_apply_unparseable_settings_key_disables_the_hotkey_without_panicking() {
+        let mut wm = wm_running(two_source_config());
+        wm.apply_saved_config(&saved_with(|c| c.input.settings_key = "NotAKey".into()));
+        assert_eq!(wm.settings_key, None);
+    }
+
+    #[test]
+    fn live_apply_input_routing_reaches_the_input_manager() {
+        let mods = crate::input::ModifiersState::default();
+        let mut wm = wm_running(two_source_config());
+        assert_eq!(wm.input_manager.process_key(KeyCode::Tab, mods, None), Some(crate::input::InputEvent::CycleNext));
+
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.input.cycling.next_key = "F9".into();
+            c.input.numeric_keys.mapping.insert("x".into(), 3);
+            c.input.edge_detection.sensitivity = 50;
+        }));
+        assert_eq!(report.applied, vec!["input routing".to_string()]);
+
+        pause_for_debounce();
+        assert_eq!(wm.input_manager.process_key(KeyCode::F9, mods, None), Some(crate::input::InputEvent::CycleNext));
+        pause_for_debounce();
+        assert_eq!(wm.input_manager.process_key(KeyCode::Tab, mods, None), None, "old cycling key released");
+        pause_for_debounce();
+        assert_eq!(
+            wm.input_manager.process_key(KeyCode::KeyX, mods, Some("x")),
+            Some(crate::input::InputEvent::FeedSwitch(3))
+        );
+        // Edge width 50: x = 40 is inside the left edge zone (default 20 is not).
+        wm.input_manager.process_mouse_motion(40.0, 500.0, 1000.0, 1000.0);
+        assert!(wm.input_manager.active_edges().contains(&Edge::Left));
+    }
+
+    #[test]
+    fn live_apply_input_config_keeps_modifiers_and_active_edges() {
+        let mut wm = wm_running(two_source_config());
+        wm.input_manager.update_modifiers(crate::input::ModifiersState::new(true, false, false, false));
+        wm.input_manager.process_mouse_motion(10.0, 500.0, 1000.0, 1000.0);
+        assert!(wm.input_manager.active_edges().contains(&Edge::Left));
+        wm.apply_saved_config(&saved_with(|c| c.input.edge_detection.sensitivity = 30));
+        assert!(wm.input_manager.modifiers().shift_key());
+        assert!(wm.input_manager.active_edges().contains(&Edge::Left));
+    }
+
+    #[test]
+    fn live_apply_cursor_dot_flags() {
+        let mut wm = wm_running(two_source_config());
+        assert!(wm.cursor_dot.enabled && wm.cursor_dot.enabled_in_kvm);
+        let report = wm.apply_saved_config(&saved_with(|c| c.input.cursor_dot = false));
+        assert_eq!(report.applied, vec!["cursor dot".to_string()]);
+        assert!(!wm.cursor_dot.enabled && wm.cursor_dot.enabled_in_kvm);
+        wm.apply_saved_config(&saved_with(|c| {
+            c.input.cursor_dot = false;
+            c.input.cursor_dot_in_kvm = false;
+        }));
+        assert!(!wm.cursor_dot.enabled_in_kvm);
+    }
+
+    #[test]
+    fn live_apply_screenshot_directory() {
+        let mut wm = wm_running(two_source_config());
+        assert_eq!(wm.config.screenshot_directory, None);
+        let report = wm.apply_saved_config(&saved_with(|c| c.window.screenshot_directory = Some("/tmp/shots".into())));
+        assert_eq!(report.applied, vec!["screenshot folder".to_string()]);
+        assert_eq!(wm.config.screenshot_directory.as_deref(), Some("/tmp/shots"));
+        // Cleared again.
+        wm.apply_saved_config(&two_source_config());
+        assert_eq!(wm.config.screenshot_directory, None);
+    }
+
+    #[test]
+    fn live_apply_toggle_window_of_the_first_source() {
+        let mut running = two_source_config();
+        running.devices[0].kvm = Some(project_x_config::KvmConfig::default());
+        let mut wm = wm_running(running.clone());
+        let mut saved = running.clone();
+        saved.devices[0].kvm.as_mut().unwrap().toggle_window = 2.5;
+        let report = wm.apply_saved_config(&saved);
+        assert_eq!(report.applied, vec!["KVM toggle window".to_string()]);
+        assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
+        // Source 2 gains a KVM block with its own window.
+        saved.devices[1].kvm = Some(project_x_config::KvmConfig { toggle_window: 9.0, ..Default::default() });
+        let report = wm.apply_saved_config(&saved);
+        // Adding a KVM block to source 2 is a port change (restart), not a toggle change.
+        assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
+        assert_eq!(report.restart, vec!["KVM port of \"B\"".to_string()]);
+    }
+
+    #[test]
+    fn live_apply_color_settings_rebuild_the_per_source_tables() {
+        let mut wm = wm_running(two_source_config());
+        wm.set_device_matrices(vec![device_manager::YuvColorMatrix::Bt601; 2]);
+        wm.set_device_ranges(vec![device_manager::YuvColorRange::Full; 2]);
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.devices[1].yuv_color_matrix = device_manager::YuvColorMatrix::Bt709;
+            c.devices[1].yuv_color_range = device_manager::YuvColorRange::Limited;
+        }));
+        assert_eq!(report.applied, vec!["colour settings".to_string()]);
+        assert!(report.restart.is_empty());
+        assert_eq!(wm.device_matrices, vec![device_manager::YuvColorMatrix::Bt601, device_manager::YuvColorMatrix::Bt709]);
+        assert_eq!(wm.device_ranges, vec![device_manager::YuvColorRange::Full, device_manager::YuvColorRange::Limited]);
+    }
+
+    #[test]
+    fn live_apply_gamestream_source_colours_stay_forced() {
+        let mut cfg = two_source_config();
+        cfg.devices[1].by_id.clear();
+        cfg.devices[1].gamestream = Some(project_x_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+        let mut wm = wm_running(cfg.clone());
+        let mut saved = cfg;
+        saved.devices[0].yuv_color_matrix = device_manager::YuvColorMatrix::Bt709;
+        wm.apply_saved_config(&saved);
+        assert_eq!(wm.device_matrices[1], device_manager::YuvColorMatrix::Bt709);
+        assert_eq!(wm.device_ranges[1], device_manager::YuvColorRange::Limited);
+    }
+
+    #[test]
+    fn live_apply_reports_restart_reasons_and_keeps_running_baseline() {
+        let mut wm = wm_running(two_source_config());
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.window.width = 800;
+            c.input.feed_menu_key = "F4".into();
+        }));
+        assert_eq!(report.applied, vec!["hotkeys".to_string()]);
+        assert_eq!(report.restart, vec!["window settings".to_string()]);
+        // A later hotkey-only save still reports the pending window change.
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.window.width = 800;
+            c.input.feed_menu_key = "F7".into();
+        }));
+        assert_eq!(report.restart, vec!["window settings".to_string()]);
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F7));
+        assert_eq!(wm.running_config.window.width, two_source_config().window.width);
+    }
+
+    #[test]
+    fn live_apply_source_changes_apply_live() {
+        let mut wm = wm_running(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1;
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.devices.reverse();
+            c.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        }));
+        // The reorder applies live; only the new source's audio needs a
+        // restart until the live path opens audio. The colour settings are
+        // listed too: the per-source colour list changed length with the
+        // new source (apply_sources rebuilds it again anyway).
+        assert_eq!(report.restart, vec!["audio for new source \"C\"".to_string()]);
+        assert_eq!(report.applied, vec!["colour settings".to_string(), "Sources".to_string()]);
+        // The runtime follows the saved list: names, count, active by name.
+        assert_eq!(wm.device_names, vec!["B".to_string(), "A".to_string(), "C".to_string()]);
+        assert_eq!(wm.device_count, 3);
+        // Active was B (index 1); B is now at index 0 and stays active.
+        assert_eq!(wm.active_feed, 0);
+        assert_eq!(wm.device_name, "B");
+        // The merged baseline is the new list.
+        let names: Vec<_> = wm.running_config.devices.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, vec!["B", "A", "C"]);
+    }
+
+    #[test]
+    fn live_source_reorder_follows_active_by_name_and_notifies_capture() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1; // running on B
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        let report = wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+
+        assert_eq!(report.restart, Vec::<String>::new());
+        assert_eq!(wm.active_feed(), 0, "active source B moved to index 0");
+        assert_eq!(wm.device_name, "B");
+        assert_eq!(wm.device_count, 2);
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { epoch, devices, active }) => {
+                assert_eq!(epoch, 1);
+                let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["B", "A"]);
+                assert_eq!(active, Some(0));
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_source_removal_of_the_active_source_disarms_panel_resume() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1; // running on B
+        wm.panel_resume_kvm = true;
+        wm.set_app_list(true, vec![crate::app_menu::AppMenuItem { app_id: 1, title: "Desktop".into() }], Some("Desktop".into()));
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        let report = wm.apply_saved_config(&saved_with(|c| c.devices.retain(|d| d.name != "B")));
+        assert!(!wm.app_menu.feed_active, "the removed host's app menu is cleared");
+        assert_eq!(wm.app_menu.current, None);
+
+        assert_eq!(report.restart, Vec::<String>::new());
+        assert_eq!(wm.active_feed(), 0, "active falls back to feed 0");
+        assert_eq!(wm.device_name, "A");
+        assert!(!wm.panel_resume_kvm, "closing the panel must not re-enable KVM on a different PC");
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { devices, active, .. }) => {
+                let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["A"]);
+                assert_eq!(active, Some(0));
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_source_removal_of_all_clears_the_list() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1;
+        wm.last_frame = Some((1, 1, vec![0], vec![0]));
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        let report = wm.apply_saved_config(&saved_with(|c| c.devices.clear()));
+
+        assert_eq!(report.restart, Vec::<String>::new());
+        assert_eq!(wm.device_count, 0);
+        assert!(wm.last_frame.is_none(), "no frame survives the last source leaving");
+        assert!(!wm.panel_resume_kvm);
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { devices, active, .. }) => {
+                assert!(devices.is_empty());
+                assert_eq!(active, None);
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_apply_sources_is_retried_from_the_event_loop() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        // Bounded channel pre-filled: the apply cannot be sent right away.
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        tx.try_send(crate::live_apply::CaptureCommand::Switch { feed: 0, seq: 0 }).expect("fill");
+        wm.set_feed_switch_tx(tx);
+
+        wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+
+        // The apply is kept pending, not dropped.
+        assert!(matches!(
+            wm.pending_capture_apply,
+            Some(crate::live_apply::CaptureCommand::ApplySources { .. })
+        ));
+        // The older queued command is still first; the apply waits behind it.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::live_apply::CaptureCommand::Switch { feed: 0, .. })
+        ));
+
+        // The about_to_wait retry delivers it once the channel has room.
+        wm.retry_pending_capture_apply();
+        assert!(wm.pending_capture_apply.is_none());
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { epoch, devices, active }) => {
+                assert_eq!(epoch, 1);
+                let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["B", "A"]);
+                assert_eq!(active, Some(1));
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_feed_folds_into_a_pending_apply_instead_of_overtaking() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        tx.try_send(crate::live_apply::CaptureCommand::Switch { feed: 0, seq: 0 }).expect("fill");
+        wm.set_feed_switch_tx(tx);
+
+        wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+        assert!(wm.pending_capture_apply.is_some());
+
+        // Switch to feed 2 (index 1): the pending apply must not be overtaken;
+        // the switch folds into its active index instead.
+        wm.switch_feed(2);
+        assert!(wm.pending_capture_apply.is_some(), "still pending");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::live_apply::CaptureCommand::Switch { feed: 0, .. })
+        ));
+        wm.retry_pending_capture_apply();
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { active, .. }) => {
+                assert_eq!(active, Some(1), "the switch folded into the pending apply");
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+        assert_eq!(wm.active_feed(), 1);
+    }
+
+    #[test]
+    fn hotkey_only_save_applies_without_a_restart_prompt() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        assert!(!wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4), "live without restart");
+    }
+
+    #[test]
+    fn window_save_lists_its_reason_and_a_later_hotkey_save_keeps_it() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+
+        wm.settings_panel.working_mut().window.width = 800;
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert!(wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
+
+        wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
+        assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4));
+    }
+
+    #[test]
+    fn save_with_validation_errors_never_starts_a_worker() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().devices[0].name.clear();
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        assert!(wm.save_rx.is_none());
+        assert!(matches!(wm.settings_panel.status(), Some(Err(_))));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn external_edit_prompts_then_overwrite_saves() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "devices: []\n").expect("write");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
+        wm.open_settings_panel(Section::Sources);
+        std::fs::write(&path, "devices: []\n# hand edit\n").expect("edit");
+        wm.settings_panel.working_mut().devices[0].enabled = false;
+        wm.settings_panel.mark_edited();
+
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert!(wm.settings_panel.is_conflict());
+        assert!(wm.settings_panel.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "devices: []\n# hand edit\n");
+
+        let action = wm.settings_panel.resolve_conflict(true);
+        assert_eq!(action, crate::settings_panel::PanelAction::SaveOverwriteRequested);
+        wm.apply_panel_action(action);
+        wait_for_save(&mut wm);
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
+        assert!(!loaded.devices[0].enabled);
+    }
+
+    #[test]
+    fn feeds_list_ends_with_the_add_sources_row_that_opens_settings() {
+        use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind, ADD_SOURCES_LABEL};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, rx);
+
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        let last = wm.list_sections_cache.last().and_then(|s| s.rows.last());
+        assert_eq!(last.map(|r| r.label.as_str()), Some(ADD_SOURCES_LABEL));
+
+        // Select the last row (A, B, add-sources) and pick it.
+        assert!(wm.apply_list_action(ListAction::Move(-1)));
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(!wm.list_menu.is_open());
+        assert!(wm.settings_panel_open());
+        assert_eq!(wm.settings_panel.section(), Section::Sources);
+    }
+
+    #[test]
+    fn feeds_list_with_no_feeds_still_offers_add_sources() {
+        use crate::feed_menu::{ListAction, ListKind};
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::Pick));
+        assert!(wm.settings_panel_open());
     }
 }
 

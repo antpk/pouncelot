@@ -118,13 +118,62 @@ impl MockVideoCapture {
     }
 }
 
+/// Mock frame resolution: small enough to fill quickly, large enough to
+/// exercise the plane-split path end to end.
+const MOCK_FRAME_WIDTH: u32 = 320;
+const MOCK_FRAME_HEIGHT: u32 = 240;
+
+/// Allocate (if the pool slot is still empty) and fill a pool buffer's frame
+/// with deterministic YUV420P content: a horizontal Y gradient that shifts
+/// each frame, neutral chroma — the same visual convention as
+/// [`MockCaptureSource`]. The capture path treats 0×0 frames as "no signal",
+/// so a mock that handed out empty pool slots would never deliver a frame.
+fn fill_mock_frame(video: &mut ffmpeg::frame::Video, frame_id: u64) {
+    if video.width() == 0 || video.height() == 0 {
+        // SAFETY: a fresh pool slot owns an av_frame_alloc'd frame with no
+        // buffer attached (width/height are 0). `Video::alloc` — the same
+        // call `Video::new` makes — sets the format and allocates the buffer
+        // via av_frame_get_buffer.
+        unsafe {
+            video.alloc(ffmpeg::format::Pixel::YUV420P, MOCK_FRAME_WIDTH, MOCK_FRAME_HEIGHT);
+        }
+    }
+
+    let width = video.width() as usize;
+    let height = video.height() as usize;
+    let y_stride = video.stride(0) as usize;
+    let shift = (frame_id % 256) as u8;
+
+    // Y plane: horizontal gradient that shifts each frame.
+    let y_plane = video.data_mut(0);
+    for row in 0..height {
+        let row_start = row * y_stride;
+        let row_end = (row_start + width).min(y_plane.len());
+        for x in row_start..row_end {
+            y_plane[x] = ((x - row_start) as u8).wrapping_add(shift);
+        }
+    }
+
+    // Chroma planes: neutral gray.
+    for idx in 1..=2 {
+        let plane = video.data_mut(idx);
+        for byte in plane.iter_mut() {
+            *byte = 128;
+        }
+    }
+}
+
 impl VideoCaptureProvider for MockVideoCapture {
     fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
         if self.frame_count < self.max_frames {
             self.frame_count += 1;
             // Acquire from the pool — this is the zero-copy path:
             // no allocation happens during frame acquisition.
-            let buf = self.pool.acquire();
+            let mut buf = self.pool.acquire();
+            // Fill the slot with valid YUV420P content. The first acquire of
+            // a slot allocates its buffer; later reuses skip that allocation
+            // and only refresh the pixel data.
+            fill_mock_frame(buf.as_mut_video(), self.frame_count as u64);
             Ok(Some(buf))
         } else {
             Ok(None)
