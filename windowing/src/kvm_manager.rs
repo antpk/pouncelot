@@ -22,9 +22,12 @@ use crate::kvm_gesture::KvmState;
 /// started successfully — `false` means the thread spawn failed, and the
 /// target is then marked unavailable (see-only) instead of panicking.
 /// Production uses [`default_worker_factory`]; tests inject a factory that
-/// observes the channels instead of spawning a real worker.
+/// observes the channels instead of spawning a real worker. The last element
+/// is the device-claim stop sender (ticket 10): `Some` when the factory
+/// spawned a thread that may still be waiting for its claim, `None` when the
+/// worker never started or the factory injected no thread.
 type WorkerFactory<'a> = &'a dyn Fn(&str, u32, usize)
-    -> (Sender<CH9329Message>, Receiver<WorkerError>, bool);
+    -> (Sender<CH9329Message>, Receiver<WorkerError>, bool, Option<Sender<()>>);
 
 /// Join handles of the worker threads spawned by [`default_worker_factory`],
 /// so shutdown can wait (bounded) for them to release their serial ports.
@@ -65,8 +68,68 @@ pub fn join_workers(timeout: std::time::Duration) -> bool {
     true
 }
 
+/// Outcome of waiting for a device claim (ticket 10).
+#[derive(Debug)]
+enum ClaimWait {
+    /// The claim was taken; hold it until the device is released.
+    Claimed(device_manager::claims::DeviceClaim),
+    /// The claims dir could not be used ([`device_manager::claims::ClaimError::Io`]):
+    /// carry on unclaimed rather than losing KVM.
+    Unclaimed,
+    /// The stop sender was dropped (target removed, app shutting down): exit.
+    Stopped,
+}
+
+/// Wait until `device_path` is claimed, or until `stop` fires (ticket 10).
+/// `Busy` is logged once and retried every 5 s; an `Io` error never blocks
+/// the worker — it logs and returns [`ClaimWait::Unclaimed`]. The wait checks
+/// `stop` at least every 100 ms, so the thread exits promptly when the target
+/// is removed or the app shuts down: `join_workers` must never hang on a
+/// waiting worker.
+fn wait_for_claim(device_path: &str, stop: &Receiver<()>) -> ClaimWait {
+    use device_manager::claims::{try_claim, ClaimError};
+    let mut logged_busy = false;
+    loop {
+        match try_claim(device_path) {
+            Ok(claim) => return ClaimWait::Claimed(claim),
+            Err(ClaimError::Busy { pid }) => {
+                if !logged_busy {
+                    info!(
+                        "KVM serial {} is in use in another Project X window{} — waiting for it to be released",
+                        device_path,
+                        pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
+                    );
+                    logged_busy = true;
+                }
+            }
+            Err(ClaimError::Io(e)) => {
+                warn!("KVM claim for {} failed ({}); carrying on unclaimed", device_path, e);
+                return ClaimWait::Unclaimed;
+            }
+        }
+        // Retry every 5 s, but wake as soon as the stop sender drops.
+        let start = std::time::Instant::now();
+        let retry_every = std::time::Duration::from_secs(5);
+        while start.elapsed() < retry_every {
+            match stop.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(()) | Err(crossbeam::channel::RecvTimeoutError::Disconnected) => {
+                    return ClaimWait::Stopped;
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
 /// Default factory: build a [`Worker`] that opens the serial port at
-/// `baud_rate`, spawn it on a dedicated thread, and return its channels.
+/// `baud_rate`, spawn it on a dedicated thread, and return its channels plus
+/// the claim stop sender (ticket 10).
+///
+/// The worker thread takes the exclusive device claim on `serial_path`
+/// before it opens the port (inside `run`) and holds it for the thread's
+/// life; while another Project X copy holds the claim it waits (5 s between
+/// attempts). The stop sender is held by the target and dropped when the
+/// target is removed or the app shuts down, ending the wait at once.
 ///
 /// A failed thread spawn is logged and reported as `false` — never a panic:
 /// release builds use `panic = "abort"`, so a panic would kill the whole app.
@@ -76,24 +139,38 @@ fn default_worker_factory(
     serial_path: &str,
     baud_rate: u32,
     idx: usize,
-) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool) {
+) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool, Option<Sender<()>>) {
     let (worker, sender, error_rx) = Worker::new_with_baud(serial_path, baud_rate);
+    let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+    let claim_path = serial_path.to_string();
     match std::thread::Builder::new()
         .name(format!("kvm-worker-{}", idx))
         .spawn(move || {
-            let _ = worker.run();
+            match wait_for_claim(&claim_path, &stop_rx) {
+                ClaimWait::Claimed(claim) => {
+                    let _ = worker.run();
+                    drop(claim);
+                }
+                ClaimWait::Unclaimed => {
+                    // The claims dir is unusable: carry on unclaimed.
+                    let _ = worker.run();
+                }
+                ClaimWait::Stopped => {
+                    debug!("KVM worker for {} stopped while waiting for its claim", claim_path);
+                }
+            }
         })
     {
         Ok(handle) => {
             register_worker(handle);
-            (sender, error_rx, true)
+            (sender, error_rx, true, Some(stop_tx))
         }
         Err(e) => {
             error!(
                 "Failed to spawn KVM worker thread for {} (idx {}): {} — target marked unavailable",
                 serial_path, idx, e
             );
-            (sender, error_rx, false)
+            (sender, error_rx, false, None)
         }
     }
 }
@@ -116,6 +193,14 @@ pub struct TargetKvmState {
     pub last_mouse_pos: Option<(i32, i32)>,
     /// KVM toggle state (passive ↔ active).
     pub kvm_state: KvmState,
+    /// Stop sender for the worker thread's device-claim wait (ticket 10).
+    /// Dropped with this state — when the target is removed or the manager
+    /// shuts down — so a worker waiting for its claim exits at once instead
+    /// of hanging `join_workers`. `None` when the worker never started or
+    /// the factory injected no thread. Never read: the field exists purely
+    /// for its Drop side effect.
+    #[allow(dead_code)]
+    claim_stop_tx: Option<Sender<()>>,
 }
 
 impl TargetKvmState {
@@ -147,7 +232,7 @@ impl TargetKvmState {
         // configuration automatically (config writes have bricked devices).
         // The field remains in the YAML schema for compatibility only; do not
         // reintroduce a config write to use it.
-        let (sender, error_rx, available) = factory(&serial_path, kvm.baud_rate, idx);
+        let (sender, error_rx, available, claim_stop_tx) = factory(&serial_path, kvm.baud_rate, idx);
         if !available {
             error!(
                 "TargetKvmState: {} — worker unavailable; target degraded to see-only",
@@ -161,6 +246,7 @@ impl TargetKvmState {
             Box::new(Ch9329Sink::new(sender)),
             error_rx,
             available,
+            claim_stop_tx,
         )
     }
 
@@ -171,6 +257,7 @@ impl TargetKvmState {
         sender: Box<dyn InputSink>,
         error_rx: Receiver<WorkerError>,
         enabled: bool,
+        claim_stop_tx: Option<Sender<()>>,
     ) -> Self {
         Self {
             serial_path,
@@ -181,6 +268,7 @@ impl TargetKvmState {
             mouse_buttons: 0,
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
+            claim_stop_tx,
         }
     }
 
@@ -200,6 +288,7 @@ impl TargetKvmState {
             Box::new(Ch9329Sink::new(sender)),
             error_rx,
             false,
+            None,
         )
     }
 
@@ -431,6 +520,8 @@ impl KvmManager {
                     Box::new(GameStreamSink::new()),
                     error_rx,
                     true,
+                    // GameStream input has no serial port to claim.
+                    None,
                 )
             } else {
                 TargetKvmState::disabled(&device.name)
@@ -674,7 +765,7 @@ impl KvmManager {
             .enumerate()
             .map(|(idx, sink)| {
                 let (_error_tx, error_rx) = crossbeam::channel::unbounded();
-                TargetKvmState::new(format!("test-sink-{}", idx), 9_600, sink, error_rx, true)
+                TargetKvmState::new(format!("test-sink-{}", idx), 9_600, sink, error_rx, true, None)
             })
             .collect();
         Self {
@@ -916,7 +1007,7 @@ mod tests {
             observed_rxs.lock().unwrap().push(rx);
             observed_bauds.lock().unwrap().push(baud_rate);
             let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
-            (tx, err_rx, true)
+            (tx, err_rx, true, None)
         };
 
         let mut device = make_test_device("kvm-target", true);
@@ -958,7 +1049,7 @@ mod tests {
             spawned.fetch_add(1, Ordering::SeqCst);
             let (tx, _rx) = crossbeam::channel::bounded::<CH9329Message>(32);
             let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
-            (tx, err_rx, true)
+            (tx, err_rx, true, None)
         };
 
         let mut device = make_test_device("office-pc", true);
@@ -974,6 +1065,30 @@ mod tests {
 
         assert_eq!(manager.target_count(), 1);
         assert_eq!(spawned.load(Ordering::SeqCst), 0);
+    }
+
+    // Ticket 10: a free path is claimed at once; a held path makes the wait
+    // responsive — dropping the stop sender ends it within ~100 ms instead
+    // of hanging the worker thread (join_workers must never block on it).
+    #[test]
+    fn wait_for_claim_takes_free_path_and_stops_promptly_when_held() {
+        let free = format!("/dev/v4l/by-id/kvm-claim-free-{}", std::process::id());
+        let (_stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+        match wait_for_claim(&free, &stop_rx) {
+            ClaimWait::Claimed(claim) => assert_eq!(claim.path(), std::path::Path::new(&free)),
+            other => panic!("expected Claimed on a free path, got {:?}", other),
+        }
+
+        let held_path = format!("/dev/v4l/by-id/kvm-claim-held-{}", std::process::id());
+        let held = device_manager::claims::try_claim(&held_path).expect("hold the path");
+        let (stop_tx, stop_rx) = crossbeam::channel::bounded::<()>(1);
+        let handle = std::thread::spawn(move || wait_for_claim(&held_path, &stop_rx));
+        // Give the worker time to hit Busy and enter its wait, then end it.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(stop_tx);
+        let outcome = handle.join().expect("worker thread must not panic");
+        assert!(matches!(outcome, ClaimWait::Stopped), "expected Stopped, got {:?}", outcome);
+        drop(held);
     }
 
     use crate::input_sink::fake::{Call, RecordingSink};
@@ -1065,13 +1180,15 @@ mod tests {
         fn new() -> Self {
             Self { calls: Default::default(), rxs: Default::default() }
         }
-        fn factory(&self) -> impl Fn(&str, u32, usize) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool) + '_ {
+        fn factory(
+            &self,
+        ) -> impl Fn(&str, u32, usize) -> (Sender<CH9329Message>, Receiver<WorkerError>, bool, Option<Sender<()>>) + '_ {
             move |path: &str, baud: u32, _idx: usize| {
                 let (tx, rx) = crossbeam::channel::bounded::<CH9329Message>(32);
                 self.calls.borrow_mut().push((path.to_string(), baud));
                 self.rxs.borrow_mut().push(rx);
                 let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
-                (tx, err_rx, true)
+                (tx, err_rx, true, None)
             }
         }
         fn call_count(&self) -> usize {

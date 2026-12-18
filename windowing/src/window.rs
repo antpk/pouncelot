@@ -76,6 +76,11 @@ pub enum WindowCommand {
         apps: Vec<AppMenuItem>,
         current: Option<String>,
     },
+    /// Capture-problem line for the overlay (ticket 10), pushed by the
+    /// capture thread: why the active source could not start ("… is in use
+    /// in another Project X window", "Can't open …: …"). `Some(text)` shows
+    /// it centred on the video area; `None` clears it.
+    SetCaptureProblem(Option<String>),
     SwitchFeed(usize),
     Hide,
     Show,
@@ -239,6 +244,10 @@ pub struct WindowManager {
     app_switch_tx: Option<crossbeam::channel::Sender<String>>,
     /// Configured feeds and their presence/reachability (story 5.5).
     feed_table: FeedTable,
+    /// Stop sender of the claims worker (ticket 10) that marks capture feeds
+    /// another Project X copy holds while the feeds list is open. Dropping
+    /// it ends the worker; the window holds it only while the list is open.
+    claims_stop_tx: Option<crossbeam::channel::Sender<()>>,
     /// Which drop-down list is open, if any (story 5.5).
     list_menu: ListMenu,
     /// Cached rows of the open list. Rebuilt only when
@@ -366,6 +375,7 @@ impl WindowManager {
             app_menu: AppMenuState::default(),
             app_switch_tx: None,
             feed_table: FeedTable::default(),
+            claims_stop_tx: None,
             list_menu: ListMenu::default(),
             list_sections_cache: Vec::new(),
             list_sections_dirty: false,
@@ -916,6 +926,9 @@ impl WindowManager {
         status_rx: crossbeam::channel::Receiver<FeedStatusEvent>,
     ) {
         self.feed_table = FeedTable::new(feeds, status_tx, status_rx);
+        // The old table's receiver is gone with it: stop any claims worker
+        // reporting into it. The next list open starts a fresh one.
+        self.claims_stop_tx = None;
         self.list_sections_dirty = true;
     }
 
@@ -938,6 +951,7 @@ impl WindowManager {
                 let mut sections = feed_menu::feed_sections(
                     self.feed_table.feeds(),
                     self.feed_table.status(),
+                    self.feed_table.claimed(),
                     self.active_feed,
                     live,
                 );
@@ -974,8 +988,35 @@ impl WindowManager {
 
     fn close_list(&mut self) {
         self.list_menu.close();
+        // Ticket 10: the claims worker only runs while the feeds list is
+        // open. Dropping the sender ends it (it checks at once, then every
+        // 2 s; a dropped sender returns it within microseconds).
+        self.claims_stop_tx = None;
         // Let the cursor auto-hide again after the usual timeout.
         self.last_edge_time = Some(Instant::now());
+    }
+
+    /// Start (or restart) the claims worker for the open feeds list
+    /// (ticket 10): it checks which capture devices another Project X copy
+    /// holds, immediately and every 2 s while the list stays open, reporting
+    /// [`FeedStatusEvent::Claim`] on the table's status channel. Claim paths
+    /// come from the running source list (by-id per feed); feeds without one
+    /// cannot be claimed and are skipped. The window stops the worker by
+    /// dropping [`Self::claims_stop_tx`] (list close, shutdown).
+    fn start_claims_worker(&mut self) {
+        let targets: Vec<(String, String)> = self
+            .feed_table
+            .feeds()
+            .iter()
+            .zip(self.running_by_ids.iter())
+            .filter(|(feed, _)| feed.kind == FeedKind::Capture)
+            .filter(|(_, by_id)| !by_id.is_empty())
+            .map(|(feed, by_id)| (feed.name.clone(), by_id.clone()))
+            .collect();
+        let Some(status_tx) = self.feed_table.status_tx() else {
+            return;
+        };
+        self.claims_stop_tx = feed_menu::spawn_claims_worker(targets, status_tx);
     }
 
     /// Apply what [`feed_menu::route_key`] decided. Returns false when the
@@ -989,6 +1030,8 @@ impl WindowManager {
                 if kind == ListKind::Feeds {
                     // Non-blocking: wakes the probe workers.
                     self.feed_table.request_probes();
+                    // Ticket 10: mark capture feeds another copy holds.
+                    self.start_claims_worker();
                 }
                 self.list_sections_cache = self.list_sections(kind);
                 self.list_sections_dirty = false;
@@ -2173,6 +2216,17 @@ impl WindowManager {
         }
     }
 
+    /// Capture-problem line for the overlay (ticket 10), pushed by the
+    /// capture thread via [`WindowCommand::SetCaptureProblem`]: why the
+    /// active source could not start. `Some(text)` shows it centred on the
+    /// video area; `None` clears it. Stored on the overlay only — no I/O on
+    /// the event-loop path.
+    pub fn set_capture_problem(&mut self, problem: Option<String>) {
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.set_capture_problem(problem);
+        }
+    }
+
     pub fn active_feed(&self) -> usize { self.active_feed }
 
     /// Start on `index` (a 0-based device index) instead of feed 0, e.g. the
@@ -2383,6 +2437,12 @@ impl WindowManager {
         // By-id of each running source, in feed order, as `set_app_config`
         // builds it.
         self.running_by_ids = new_rt.iter().map(|d| d.by_id.clone()).collect();
+        if self.claims_stop_tx.is_some() {
+            // Ticket 10: the feeds list is open and the source list changed:
+            // re-check claims against the new list (after `running_by_ids`
+            // is rebuilt, so the worker sees the new paths).
+            self.start_claims_worker();
+        }
         self.set_device_names(new_names.clone());
         // The OSD name follows the active source; an empty list has none.
         self.set_device_name(new_names.get(new_active).map(String::as_str).unwrap_or(""));
@@ -3453,6 +3513,15 @@ impl WindowAppHandler {
             }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
             WindowCommand::SetNetworkStatus(status) => { self.wm.set_network_status(status); }
+            WindowCommand::SetCaptureProblem(problem) => {
+                self.wm.set_capture_problem(problem);
+                // The line can appear while no frames are coming (a startup
+                // failure leaves the window idle): force a repaint.
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
             WindowCommand::SetAppList { active, apps, current } => {
                 self.wm.set_app_list(active, apps, current);
                 self.frame_dirty = true;

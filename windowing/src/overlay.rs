@@ -400,6 +400,11 @@ pub struct Overlay {
     settings_key_hint: String,
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
+    /// Centred capture-problem line (ticket 10): why the active source could
+    /// not start ("… is in use in another Project X window", "Can't open
+    /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
+    /// `None` clears it. The capture thread owns the 3 s transient expiry.
+    capture_problem: Option<String>,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
@@ -442,6 +447,7 @@ impl Default for Overlay {
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
             no_sources: false,
+            capture_problem: None,
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -675,6 +681,22 @@ impl Overlay {
         format!("No sources \u{2014} press {} to add one", self.settings_key_hint)
     }
 
+    /// Show or clear the centred capture-problem line (ticket 10). `Some(text)`
+    /// explains why the active source could not start; `None` clears it.
+    /// Persistent until replaced or cleared — the capture thread owns the
+    /// 3 s transient expiry for switch failures.
+    pub fn set_capture_problem(&mut self, problem: Option<String>) {
+        if self.capture_problem != problem {
+            self.capture_problem = problem;
+            self.state_generation += 1;
+        }
+    }
+
+    /// The capture-problem line currently showing, if any.
+    pub fn capture_problem(&self) -> Option<&str> {
+        self.capture_problem.as_deref()
+    }
+
     /// Keep the top bar up while a list is open. Unpinning (pick or Esc)
     /// starts the usual visibility window, so the bar fades out from there.
     pub fn set_bar_pinned(&mut self, pinned: bool) {
@@ -812,7 +834,13 @@ impl Overlay {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
-        self.render_no_sources(&p, viewport);
+        if self.no_sources {
+            self.render_no_sources(&p, viewport);
+        } else {
+            // Ticket 10: the centred capture-problem line. The "No sources"
+            // hint wins when both are set — an empty list is the bigger problem.
+            self.render_capture_problem(&p, viewport);
+        }
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
@@ -882,6 +910,22 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+    }
+
+    /// Centred panel with the capture-problem line (ticket 10): why the
+    /// active source could not start. Persistent until the capture thread
+    /// clears it (a feed started) or its transient expiry fires.
+    fn render_capture_problem(&self, p: &egui::Painter, viewport: Rect) {
+        let Some(text) = self.capture_problem.as_deref() else {
+            return;
+        };
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), COLOR_ERROR);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
@@ -1620,6 +1664,34 @@ mod tests {
         overlay.set_no_sources(false);
         let (_, texts) = rendered_bar(&overlay);
         assert!(!joined(&texts).contains("No sources"));
+    }
+
+    // Ticket 10: the capture-problem line is drawn centred, bumps the
+    // generation only on change, and clears.
+    #[test]
+    fn capture_problem_is_centred_and_cleared() {
+        let mut overlay = Overlay::default();
+        let problem = "Cam Link is in use in another Project X window".to_string();
+        let generation = overlay.state_generation;
+        overlay.set_capture_problem(Some(problem.clone()));
+        assert!(overlay.state_generation > generation);
+        assert_eq!(overlay.capture_problem(), Some(problem.as_str()));
+        let (_, texts) = rendered_bar(&overlay);
+        let drawn = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("in use in another Project X window"))
+            .expect("problem line drawn");
+        let cx = drawn.1.x + drawn.2.x / 2.0;
+        let cy = drawn.1.y + drawn.2.y / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+        // Setting the same value again does not bump the generation.
+        let generation = overlay.state_generation;
+        overlay.set_capture_problem(Some(problem.clone()));
+        assert_eq!(overlay.state_generation, generation);
+        overlay.set_capture_problem(None);
+        assert_eq!(overlay.capture_problem(), None);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(!joined(&texts).contains("in use in another"));
     }
 
     #[test]

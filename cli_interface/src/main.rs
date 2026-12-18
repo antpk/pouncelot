@@ -248,6 +248,14 @@ fn setup_failure_parks_reconnect(err: &NetworkFeedError) -> bool {
 /// Create a VideoCapture for a specific device index (feed).
 /// This is the primary function used by both initial capture and feed switching.
 ///
+/// Returns the capture together with its exclusive device claim (ticket 10):
+/// the caller holds the [`DeviceClaim`](device_manager::claims::DeviceClaim)
+/// exactly as long as the capture and drops it with it (feed switch,
+/// Recreate, idle, shutdown). On `Err` the claim — if one was taken — is
+/// already dropped again, and the error text is the line the overlay shows
+/// (Busy: "<name> is in use in another Project X window", other open
+/// failures: "Can't open <name>: <error>").
+///
 /// `not_paired` is set to `true` when the GameStream setup failed because
 /// the host is not paired — the caller should then park the automatic
 /// reconnect (see [`setup_failure_parks_reconnect`]).
@@ -261,11 +269,14 @@ fn create_capture_for_feed(
     app_overrides: &std::collections::HashMap<String, String>,
     not_paired: &mut bool,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<VideoCapture, String> {
+) -> Result<(VideoCapture, Option<device_manager::claims::DeviceClaim>), String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
     // Clear any stale network status first (story 5.1): V4L2 and mock feeds
     // show nothing new; the gamestream branch below publishes its own state.
     publish_network_status(proxy, None);
+    // Ticket 10: a new start attempt clears the previous capture-problem
+    // line; the Busy / open-failure paths below report their own reason.
+    publish_capture_problem(proxy, None);
     if use_mock_capture() {
         info!("Using mock capture (PROJECT_X_MOCK set)");
         let mut capture = VideoCapture::new_mock(10000);
@@ -274,7 +285,7 @@ fn create_capture_for_feed(
         // Story 5.2: a mock feed is not a GameStream feed — clear the menu.
         publish_app_list(proxy, false, Vec::new(), None);
         stop_session_if_any(network_feed);
-        return Ok(capture);
+        return Ok((capture, None));
     }
 
     let device = app_config.devices.get(feed_index)
@@ -299,7 +310,7 @@ fn create_capture_for_feed(
         ) {
             Ok(capture) => {
                 publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
-                return Ok(capture);
+                return Ok((capture, None));
             }
             Err(e) => {
                 // R3-a/R3-b/R3-c: log the actionable error and fall back to
@@ -312,7 +323,7 @@ fn create_capture_for_feed(
                 // Story 5.1: tell the caller when retrying is pointless so
                 // it can park the auto-reconnect right away.
                 *not_paired = setup_failure_parks_reconnect(&e);
-                return Ok(idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger));
+                return Ok((idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger), None));
             }
         }
     }
@@ -336,6 +347,31 @@ fn create_capture_for_feed(
         "Creating capture from feed {} — device: {} ({})",
         feed_index, device.name, device_path
     );
+
+    // Ticket 10: one Project X copy at a time per capture card. Only the
+    // stable by-id path is claimed — a video_node fallback may point at a
+    // node another copy already holds through its by-id symlink, so a
+    // node-keyed claim would protect nothing. An Io error never blocks
+    // capture: log it and carry on unclaimed.
+    let mut device_claim = None;
+    if !device.by_id.is_empty() {
+        match device_manager::claims::try_claim(device_path) {
+            Ok(claim) => device_claim = Some(claim),
+            Err(device_manager::claims::ClaimError::Busy { pid }) => {
+                // The caller turns this Err into the overlay line and the
+                // idle/keep-old-feed behaviour; the holder pid goes to the
+                // log, not the screen.
+                error!(
+                    "Capture '{}' is claimed by another Project X copy (holder pid: {:?})",
+                    device.name, pid
+                );
+                return Err(format!("{} is in use in another Project X window", device.name));
+            }
+            Err(device_manager::claims::ClaimError::Io(e)) => {
+                warn!("Device claim for {} failed ({}); carrying on unclaimed", device_path, e);
+            }
+        }
+    }
 
     // Build target spec from config (or use defaults). A missing or zero
     // target_fps falls back to 60.
@@ -370,7 +406,11 @@ fn create_capture_for_feed(
         }
         Err(e) => {
             warn!("V4L2 init failed, falling back: {}", e);
-            VideoCapture::new_auto(device_path).map_err(|e| format!("Auto-capture failed: {}", e))?
+            // Ticket 10: "Can't open <name>: <error>" is the overlay line
+            // for any other open failure. The claim (if taken) drops with
+            // this Err — a failed open must not hold the card.
+            VideoCapture::new_auto(device_path)
+                .map_err(|e| format!("Can't open {}: {}", device.name, e))?
         }
     };
 
@@ -381,7 +421,7 @@ fn create_capture_for_feed(
     // Story 5.2: a V4L2 feed is not a GameStream feed — clear the menu.
     publish_app_list(proxy, false, Vec::new(), None);
     stop_session_if_any(network_feed);
-    Ok(capture)
+    Ok((capture, device_claim))
 }
 
 /// R3-d/R3-f: stop any active GameStream session when switching to a local
@@ -548,6 +588,28 @@ fn publish_app_list(
     }
 }
 
+/// Push a capture-problem line (or clear it) to the overlay via the
+/// event-loop proxy (ticket 10). Same poison-safe pattern as
+/// [`publish_network_status`]: the window only ever stores the latest line —
+/// no I/O on the winit thread. `None` clears the line.
+fn publish_capture_problem(
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    problem: Option<String>,
+) {
+    let holder = match proxy.lock() {
+        Ok(h) => h,
+        Err(_) => {
+            debug!("publish_capture_problem: proxy lock poisoned — problem dropped");
+            return;
+        }
+    };
+    if let Some(proxy) = holder.as_ref() {
+        if let Err(e) = proxy.send_event(windowing::WindowCommand::SetCaptureProblem(problem)) {
+            debug!("publish_capture_problem: send_event failed: {}", e);
+        }
+    }
+}
+
 /// Automatically reconnect the active network feed with exponential
 /// backoff (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; the
 /// counter resets after a successful connection. Runs ONLY on the capture
@@ -678,6 +740,9 @@ fn switch_capture_for_feed(
     app_config: &device_manager::AppConfig,
     idx: usize,
     capture: &mut VideoCapture,
+    // Ticket 10: the outgoing device claim. Replaced with the new feed's
+    // claim (or left untouched when the switch fails).
+    claim: &mut Option<device_manager::claims::DeviceClaim>,
     current_feed: &mut usize,
     network_feed: &mut Option<NetworkFeed>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
@@ -695,8 +760,12 @@ fn switch_capture_for_feed(
     let telemetry_clone = telemetry_logger.clone();
     let mut not_paired = false;
     match create_capture_for_feed(app_config, idx, network_feed, status_tx, proxy, app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
-        Ok(new_capture) => {
+        Ok((new_capture, new_claim)) => {
             *capture = new_capture;
+            // Ticket 10: swap the claim with the capture — the old card's
+            // claim is released only once the old capture (and its V4L2 fd)
+            // is gone.
+            *claim = new_claim;
             *current_feed = idx;
             // An unpaired host parks the auto-reconnect right
             // away — retrying cannot fix a missing pairing.
@@ -851,10 +920,18 @@ fn spawn_capture_thread(
             #[cfg(feature = "telemetry")]
             let telemetry_clone = telemetry_logger.clone();
             let mut not_paired = false;
-            let mut capture = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
-                Ok(c) => c,
+            // Ticket 10: the device claim lives next to the capture and is
+            // dropped with it — on a feed switch, on Recreate (`continue 'run`
+            // drops both at the end of the iteration, before the reopen) and
+            // on idle/shutdown.
+            let (mut capture, mut device_claim) = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
+                Ok(pair) => pair,
                 Err(e) => {
                     error!("Failed to create capture: {}", e);
+                    // Ticket 10: report why (Busy / "Can't open …" / a config
+                    // problem). The line stays while idle until a feed starts
+                    // — the next attempt clears it.
+                    publish_capture_problem(&redraw_proxy_holder, Some(e));
                     // Do not kill the thread: go idle and wait for a command
                     // that can restart the capture with a (re)saved source list.
                     network_feed = None;
@@ -915,9 +992,20 @@ fn spawn_capture_thread(
             let mut send_count: u64 = 0;   // Increments only on successful channel sends
             // No drop tracking needed — blocking send() waits for consumer, never drops
             let mut errors: u64 = 0;
+            // Ticket 10: a rejected switch shows its capture-problem line
+            // briefly (~3 s) while the old feed keeps playing; startup
+            // problems persist until the next attempt clears them.
+            let mut problem_clear_at: Option<std::time::Instant> = None;
             info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
 
             loop {
+                // Ticket 10: expire the brief capture-problem line.
+                if let Some(until) = problem_clear_at {
+                    if std::time::Instant::now() >= until {
+                        problem_clear_at = None;
+                        publish_capture_problem(&redraw_proxy_holder, None);
+                    }
+                }
                 #[cfg(feature = "audio")]
                 network_feed::sync_network_audio(network_feed.as_ref(), &mut network_audio, &audio_pipeline);
                 // Drain GameStream session events forwarded by the feed pump
@@ -1037,6 +1125,7 @@ fn spawn_capture_thread(
                                 &app_config,
                                 new_feed,
                                 &mut capture,
+                                &mut device_claim,
                                 &mut current_feed,
                                 &mut network_feed,
                                 &status_tx,
@@ -1052,6 +1141,12 @@ fn spawn_capture_thread(
                                 &telemetry_logger,
                             ) {
                                 error!("Failed to switch to feed {}: {}", new_feed, e);
+                                // Ticket 10: the rejected switch keeps the old
+                                // feed playing; show the reason (Busy /
+                                // "Can't open …") briefly instead of letting
+                                // it persist over the running feed.
+                                publish_capture_problem(&redraw_proxy_holder, Some(e));
+                                problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                             }
                         }
                     }
@@ -3210,4 +3305,111 @@ fn test_adaptive_pacing_accumulator_reset_on_overflow() {
     // After the 30ms frame, accumulator is ~46ms which far exceeds 16.67ms target.
     // Sleep should be zero for subsequent frames (no more credit to spend).
     assert_eq!(sleeps[2], 0, "After large overflow, sleep should saturate to 0");
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 10: device claims. A source path already claimed by another copy
+// (simulated with a second fd in this process — flock is per open file
+// description) must block the open with the Busy text before any V4L2 open
+// happens, so these tests never touch real hardware.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pre_held_claim_makes_startup_busy() {
+    let claimed_path =
+        format!("/dev/v4l/by-id/usb-claim-test-startup-{}", std::process::id());
+    let held = device_manager::claims::try_claim(&claimed_path).expect("hold the test claim");
+
+    let mut config = device_manager::AppConfig::default();
+    config.devices.push(device_manager::ConfigDevice::with_defaults("Claimed card", &claimed_path));
+
+    // A None proxy is the poison-free "no window" case: publishing is a
+    // no-op, and the Busy text still travels back as the Err.
+    let proxy = Arc::new(Mutex::new(None));
+    let (status_tx, _status_rx) = crossbeam::channel::unbounded();
+    let mut network_feed = None;
+    let app_overrides = std::collections::HashMap::new();
+    let mut not_paired = false;
+    let result = create_capture_for_feed(
+        &config,
+        0,
+        &mut network_feed,
+        &status_tx,
+        &proxy,
+        &app_overrides,
+        &mut not_paired,
+        #[cfg(feature = "telemetry")]
+        Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
+    );
+    drop(held);
+
+    // The startup Err path turns this into idle + the overlay problem line;
+    // the exact text is the contract with the overlay.
+    match result {
+        Err(msg) => assert_eq!(msg, "Claimed card is in use in another Project X window"),
+        Ok(_) => panic!("a claimed source must never open"),
+    }
+}
+
+#[test]
+fn test_switch_to_claimed_feed_keeps_old_feed() {
+    let claimed_path =
+        format!("/dev/v4l/by-id/usb-claim-test-switch-{}", std::process::id());
+    let held = device_manager::claims::try_claim(&claimed_path).expect("hold the test claim");
+
+    let mut config = device_manager::AppConfig::default();
+    config.devices.push(device_manager::ConfigDevice::with_defaults(
+        "Old card",
+        "/dev/v4l/by-id/usb-claim-test-old",
+    ));
+    config.devices.push(device_manager::ConfigDevice::with_defaults("Claimed card", &claimed_path));
+
+    // The old feed is a mock capture; switching to the claimed feed must
+    // fail and leave the old capture, its claim slot and the feed index
+    // untouched.
+    let mut capture = VideoCapture::new_mock(10000);
+    let mut claim = None;
+    let mut current_feed = 0;
+    let mut network_feed = None;
+    let proxy = Arc::new(Mutex::new(None));
+    let (status_tx, _status_rx) = crossbeam::channel::unbounded();
+    let app_overrides = std::collections::HashMap::new();
+    let mut reconnect_parked = false;
+    let mut reconnect_backoff = ReconnectBackoff::default();
+    let mut frame_accumulator = Duration::ZERO;
+    let mut errors = 0;
+    #[cfg(feature = "audio")]
+    let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
+        core_pipeline::audio::AudioConfig::default(),
+    )));
+    let result = switch_capture_for_feed(
+        &config,
+        1,
+        &mut capture,
+        &mut claim,
+        &mut current_feed,
+        &mut network_feed,
+        &status_tx,
+        &proxy,
+        &app_overrides,
+        &mut reconnect_parked,
+        &mut reconnect_backoff,
+        &mut frame_accumulator,
+        &mut errors,
+        #[cfg(feature = "audio")]
+        &audio_pipeline,
+        #[cfg(feature = "telemetry")]
+        &Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
+    );
+    drop(held);
+
+    assert_eq!(
+        result.unwrap_err(),
+        "Claimed card is in use in another Project X window"
+    );
+    // The old feed keeps playing: same index, no claim taken, and the mock
+    // capture was never replaced or stopped.
+    assert_eq!(current_feed, 0);
+    assert!(claim.is_none());
+    assert!(matches!(capture.next_frame(), Ok(Some(_))));
 }

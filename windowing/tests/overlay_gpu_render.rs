@@ -282,7 +282,10 @@ fn top_bar_and_lists_reach_pixels() {
         Availability::Down,
         Availability::Unknown,
     ];
-    let feed_rows = feed_menu::feed_sections(&feeds, &status, 4, Some(Availability::Up));
+    // Ticket 10: "Spare card" is held by another Project X copy — the row
+    // shows the grey dot and the "in another window" suffix.
+    let claimed = [false, false, false, true, false];
+    let feed_rows = feed_menu::feed_sections(&feeds, &status, &claimed, 4, Some(Availability::Up));
 
     let mut apps = AppMenuState::default();
     let items = ["Desktop", "Steam Big Picture", "Heroic Games Launcher", "RetroArch"]
