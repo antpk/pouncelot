@@ -794,6 +794,12 @@ fn spawn_capture_thread(
             // Nothing to capture: wait for a command that brings a non-empty
             // source list back instead of opening a missing device; the
             // window shows the "No sources" hint and the settings panel.
+            // `need_start = false` below is defensively redundant (both paths
+            // that set it `continue 'run` into this idle state, and every
+            // `continue 'run` out of the frame loop sets it first), but the
+            // assignment documents the invariant that startup always runs with
+            // need_start cleared.
+            #[allow(unused_assignments)]
             if app_config.devices.is_empty() || need_start {
                 if app_config.devices.is_empty() {
                     info!("No sources configured — capture thread idle");
@@ -802,21 +808,31 @@ fn spawn_capture_thread(
                     // Keep the channels drained so senders never see them full.
                     while app_switch_rx.try_recv().is_ok() {}
                     while status_rx.try_recv().is_ok() {}
-                    match feed_switch_rx.try_recv() {
-                        Ok(windowing::live_apply::CaptureCommand::ApplySources { devices, active, .. }) => {
+                    // Drain the whole command batch at once: an apply
+                    // replaces the list, then any switch sent after it (and
+                    // within range) picks the active feed. Leaving the idle
+                    // loop requires a command that chose an index.
+                    let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
+                    if !cmds.is_empty() {
+                        let (switches, apply) = windowing::live_apply::latest_apply(cmds);
+                        let mut chosen: Option<usize> = None;
+                        if let Some((_epoch, devices, active)) = apply {
                             app_config.devices = devices;
+                            app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
                             if !app_config.devices.is_empty() {
-                                current_feed = active.unwrap_or(0).min(app_config.devices.len() - 1);
-                                break;
+                                chosen = Some(active.filter(|a| *a < app_config.devices.len()).unwrap_or(0));
                             }
                         }
-                        Ok(windowing::live_apply::CaptureCommand::Switch(i)) => {
-                            if i < app_config.devices.len() {
-                                current_feed = i;
-                                break;
-                            }
+                        // The last in-range switch wins, matching the main
+                        // loop where surviving switches run in order and the
+                        // final index is the last valid one.
+                        if let Some(i) = switches.into_iter().filter(|i| *i < app_config.devices.len()).last() {
+                            chosen = Some(i);
                         }
-                        Err(_) => {}
+                        if let Some(i) = chosen {
+                            current_feed = i;
+                            break;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -824,6 +840,9 @@ fn spawn_capture_thread(
                     info!("Capture thread: shutdown requested while idle, exiting");
                     return;
                 }
+                // Leaving the idle loop with a non-empty list and a chosen
+                // index: the startup path below opens the capture.
+                need_start = false;
             }
             // Exponential backoff for automatic network-feed reconnects
             // (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; reset
@@ -838,6 +857,16 @@ fn spawn_capture_thread(
                     error!("Failed to create capture: {}", e);
                     // Do not kill the thread: go idle and wait for a command
                     // that can restart the capture with a (re)saved source list.
+                    network_feed = None;
+                    publish_network_status(&redraw_proxy_holder, None);
+                    publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
+                    #[cfg(feature = "audio")]
+                    {
+                        network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                        if let Ok(mut audio) = audio_pipeline.lock() {
+                            network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
+                        }
+                    }
                     need_start = true;
                     continue 'run;
                 }
@@ -916,7 +945,20 @@ fn spawn_capture_thread(
                 // the existing switch logic against the (possibly new) list.
                 let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
                 if !cmds.is_empty() {
-                    let (switches, apply) = windowing::live_apply::latest_apply(cmds);
+                    let (mut switches, mut apply) = windowing::live_apply::latest_apply(cmds);
+                    if let Some((epoch, devices, _active)) = &apply {
+                        // A switch sent after the apply targets the NEW list.
+                        // The Recreate arm below `continue 'run`s (skipping the
+                        // switch loop), so fold the last in-range switch into
+                        // the apply's active feed here — otherwise a recreate
+                        // drops it.
+                        if let Some(&last) = switches.last() {
+                            if last < devices.len() {
+                                apply = Some((*epoch, devices.clone(), Some(last)));
+                                switches.clear();
+                            }
+                        }
+                    }
                     if let Some((epoch, devices, active)) = apply {
                         let step = windowing::live_apply::plan_capture_apply(
                             &app_config.devices,
@@ -940,47 +982,39 @@ fn spawn_capture_thread(
                                 // The running pipeline is still the right one —
                                 // only its index moved. Touch nothing else.
                                 current_feed = i;
+                                // A GameStream reconnect interrupted by this apply
+                                // resumes: an unpaired host parks itself again
+                                // after its next failed attempt.
+                                if network_feed.is_none() {
+                                    reconnect_parked = use_mock_capture();
+                                }
                             }
                             windowing::live_apply::CaptureApply::Recreate(i) => {
-                                // Open a fresh capture for feed i with the same
-                                // steps a feed switch takes.
-                                if let Err(e) = switch_capture_for_feed(
-                                    &app_config,
-                                    i,
-                                    &mut capture,
-                                    &mut current_feed,
-                                    &mut network_feed,
-                                    &status_tx,
-                                    &redraw_proxy_holder,
-                                    &app_overrides,
-                                    &mut reconnect_parked,
-                                    &mut reconnect_backoff,
-                                    &mut frame_accumulator,
-                                    &mut errors,
-                                    #[cfg(feature = "audio")]
-                                    &audio_pipeline,
-                                    #[cfg(feature = "telemetry")]
-                                    &telemetry_logger,
-                                ) {
-                                    error!("Failed to recreate capture for feed {}: {}", i, e);
-                                    // The old capture belongs to a source that is
-                                    // no longer configured — dropping it and
-                                    // idling is the only safe state.
-                                    network_feed = None;
-                                    publish_network_status(&redraw_proxy_holder, None);
-                                    #[cfg(feature = "audio")]
-                                    network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
-                                    need_start = true;
-                                    continue 'run;
-                                }
+                                // Reopen the capture from the top of 'run: the
+                                // old capture still holds the same V4L2 device
+                                // (editing the active card's resolution/fps/format
+                                // reopens the same path) and must be dropped
+                                // first, so switch_capture_for_feed would EBUSY.
+                                // The startup path opens a fresh capture with new
+                                // backoff/pacing/error locals and restarts audio.
+                                current_feed = i;
+                                network_feed = None;
+                                need_start = false;
+                                continue 'run;
                             }
                             windowing::live_apply::CaptureApply::Idle => {
                                 // Empty list: drop the running capture and its
                                 // session; the idle state takes over.
                                 network_feed = None;
                                 publish_network_status(&redraw_proxy_holder, None);
+                                publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
                                 #[cfg(feature = "audio")]
-                                network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                                {
+                                    network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                                    if let Ok(mut audio) = audio_pipeline.lock() {
+                                        network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
+                                    }
+                                }
                                 need_start = true;
                                 continue 'run;
                             }
@@ -2832,6 +2866,105 @@ mod tests {
         assert!(
             frame_rx.recv_timeout(Duration::from_millis(500)).is_err(),
             "frames must stop after the source list is emptied"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
+
+        env::remove_var("PROJECT_X_MOCK");
+    }
+
+    #[test]
+    fn test_capture_thread_recreate_on_pipeline_change() {
+        // Changing the active device's target_resolution forces a Recreate:
+        // the old capture is dropped and a fresh one opens from the top of
+        // 'run, so frames keep arriving. With mock capture there is no EBUSY,
+        // but this proves the continue-'run restart path works.
+        env::set_var("PROJECT_X_MOCK", "1");
+
+        let devices = vec![device_manager::ConfigDevice::with_defaults(
+            "Mock",
+            "/dev/v4l/by-id/mock-0",
+        )];
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(devices, 0);
+
+        // Frames flow on the initial feed.
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "frames should flow initially"
+        );
+
+        // Apply a change to the active device's resolution: this forces a
+        // Recreate (same_pipeline_config returns false when target_resolution
+        // differs). The old capture must be dropped and a new one opened.
+        let mut changed = device_manager::ConfigDevice::with_defaults(
+            "Mock",
+            "/dev/v4l/by-id/mock-0",
+        );
+        changed.target_resolution = Some(project_x_config::TargetResolution {
+            width: 1280,
+            height: 720,
+        });
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 2,
+                devices: vec![changed],
+                active: Some(0),
+            })
+            .unwrap();
+        // Let the thread process the apply, drop the old capture, and open a
+        // fresh one, then drain what is in flight and require new frames.
+        std::thread::sleep(Duration::from_millis(300));
+        while frame_rx.try_recv().is_ok() {}
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "frames should keep flowing after a Recreate (pipeline change)"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
+
+        env::remove_var("PROJECT_X_MOCK");
+    }
+
+    #[test]
+    fn test_capture_thread_idle_batch_switch_and_apply() {
+        // An idle thread receiving [Switch(5), ApplySources{1 device,
+        // active Some(0)}] in one batch must honour the apply (switch 5 is
+        // out of range for the new 1-device list) and start delivering frames.
+        env::set_var("PROJECT_X_MOCK", "1");
+
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(vec![], 0);
+
+        // No frames while idle.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "idle capture thread must not send frames"
+        );
+
+        // Send a batch: Switch(5) then ApplySources with 1 device. The switch
+        // is out of range for the new list, so the apply's active (Some(0))
+        // wins. The thread must leave the idle state and start delivering.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::Switch(5))
+            .unwrap();
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 1,
+                devices: vec![device_manager::ConfigDevice::with_defaults(
+                    "Mock",
+                    "/dev/v4l/by-id/mock-0",
+                )],
+                active: Some(0),
+            })
+            .unwrap();
+
+        assert!(
+            frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "capture thread must produce frames after idle batch with Switch + ApplySources"
         );
 
         shutdown.store(true, Ordering::Relaxed);
