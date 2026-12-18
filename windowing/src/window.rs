@@ -560,9 +560,10 @@ impl WindowManager {
 
     /// Picker refresh and save result of the welcome screen. try_recv only;
     /// called every tick.
-    fn poll_welcome(&mut self) {
+    /// Returns true when the screen needs redrawing.
+    fn poll_welcome(&mut self) -> bool {
         if !self.welcome.is_open() {
-            return;
+            return false;
         }
         let was_loading = self.welcome.is_loading();
         self.welcome.poll();
@@ -601,6 +602,7 @@ impl WindowManager {
                 window.request_redraw();
             }
         }
+        redraw
     }
 
     /// Open the settings panel on `section`. Pauses KVM forwarding first
@@ -711,13 +713,16 @@ impl WindowManager {
     }
 
     /// Pick up the save worker's result. try_recv only; called every tick.
-    fn poll_save_result(&mut self) {
+    /// Returns true when an outcome was handled (the caller marks the frame
+    /// dirty: the footer and live-applied settings must redraw even when no
+    /// video frame arrives).
+    fn poll_save_result(&mut self) -> bool {
         let Some(rx) = &self.save_rx else {
-            return;
+            return false;
         };
         let outcome = match rx.try_recv() {
             Ok(outcome) => outcome,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 crate::config_save::SaveOutcome::Failed("save worker stopped unexpectedly".to_string())
             }
@@ -746,6 +751,7 @@ impl WindowManager {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+        true
     }
 
     /// "Restart now": shut down the way quit does; the process re-launches
@@ -3910,9 +3916,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // produced on other threads. try_recv only.
         self.wm.apply_feed_status_updates();
         // Result of the settings panel's save worker, if one is running.
-        self.wm.poll_save_result();
+        if self.wm.poll_save_result() {
+            self.frame_dirty = true;
+        }
         // First-run welcome screen: picker refresh and its save worker.
-        self.wm.poll_welcome();
+        if self.wm.poll_welcome() {
+            self.frame_dirty = true;
+        }
 
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
         // mouse button reports) and leftover coalesced mouse motion. These are

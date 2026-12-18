@@ -52,10 +52,11 @@ pub struct FeedInfo {
 pub enum FeedStatusEvent {
     /// The device monitor saw capture device `name` present or absent.
     Presence { name: String, present: bool },
-    /// A probe of the network feed called `name` finished. Keyed by name,
-    /// not position, so a result that arrives after the feed list changed
-    /// can never land on a different feed.
-    Reachability { name: String, reachable: bool },
+    /// A probe of the network feed called `name` at `host:port` finished.
+    /// Keyed by name and target, not position, so a result that arrives
+    /// after the feed list changed (or the feed's host was edited) can never
+    /// land on a different feed or target.
+    Reachability { name: String, host: String, port: u16, reachable: bool },
 }
 
 /// Last known availability of a feed.
@@ -208,9 +209,13 @@ fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: Fe
                 }
             }
         }
-        FeedStatusEvent::Reachability { name, reachable } => {
+        FeedStatusEvent::Reachability { name, host, port, reachable } => {
             for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
-                if matches!(feed.kind, FeedKind::Network { .. }) && feed.name == name {
+                let same_target = matches!(
+                    &feed.kind,
+                    FeedKind::Network { host: h, port: p, .. } if *h == host && *p == port
+                );
+                if same_target && feed.name == name {
                     *slot = Availability::from_up(reachable);
                 }
             }
@@ -233,7 +238,12 @@ fn spawn_probe_worker(
         .spawn(move || {
             while rx.recv().is_ok() {
                 let reachable = probe_host(&host, port, PROBE_TIMEOUT);
-                let event = FeedStatusEvent::Reachability { name: name.clone(), reachable };
+                let event = FeedStatusEvent::Reachability {
+                    name: name.clone(),
+                    host: host.clone(),
+                    port,
+                    reachable,
+                };
                 if results.send(event).is_err() {
                     break;
                 }
@@ -932,7 +942,12 @@ mod tests {
         // The monitor also tracks the (path-less) network entry: ignored.
         apply_status_event(&feeds, &mut status, presence("B", false));
         assert_eq!(status, [Availability::Down, Availability::Unknown, Availability::Up]);
-        let reach = |name: &str| FeedStatusEvent::Reachability { name: name.to_string(), reachable: true };
+        let reach = |name: &str| FeedStatusEvent::Reachability {
+            name: name.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 47989,
+            reachable: true,
+        };
         apply_status_event(&feeds, &mut status, reach("B"));
         // A card is never reachability-probed, and an unknown name hits nothing.
         apply_status_event(&feeds, &mut status, reach("A"));
@@ -1006,10 +1021,32 @@ mod tests {
         let mut table = FeedTable::new(vec![net_at("Old", "127.0.0.1", 9), net_at("Keep", "127.0.0.1", 9)], tx.clone(), rx);
         table.reconfigure(vec![net_at("Keep", "127.0.0.1", 9), net_at("New", "127.0.0.1", 9)]);
         // A result from the old workers, by name, after the list changed.
-        let _ = tx.send(FeedStatusEvent::Reachability { name: "Old".to_string(), reachable: true });
-        let _ = tx.send(FeedStatusEvent::Reachability { name: "Keep".to_string(), reachable: true });
+        let reach = |name: &str, host: &str| FeedStatusEvent::Reachability {
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 9,
+            reachable: true,
+        };
+        let _ = tx.send(reach("Old", "127.0.0.1"));
+        let _ = tx.send(reach("Keep", "127.0.0.1"));
         assert!(table.drain());
         assert_eq!(table.status(), [Availability::Up, Availability::Unknown]);
+    }
+
+    #[test]
+    fn late_reachability_for_an_old_host_is_ignored_after_reconfigure() {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let mut table = FeedTable::new(vec![net_at("Remote", "10.0.0.5", 47989)], tx.clone(), rx);
+        table.reconfigure(vec![net_at("Remote", "10.0.0.6", 47989)]);
+        // The old worker finishes probing the old host after the edit.
+        let _ = tx.send(FeedStatusEvent::Reachability {
+            name: "Remote".to_string(),
+            host: "10.0.0.5".to_string(),
+            port: 47989,
+            reachable: true,
+        });
+        table.drain();
+        assert_eq!(table.status(), [Availability::Unknown]);
     }
 
     #[test]

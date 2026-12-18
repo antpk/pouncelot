@@ -150,7 +150,10 @@ pub fn merge_live(running: &AppConfig, new: &AppConfig) -> AppConfig {
             dev.contrast = nd.contrast;
         }
         if let (Some(rk), Some(nk)) = (dev.kvm.as_mut(), nd.kvm.as_ref()) {
-            rk.toggle_window = nk.toggle_window;
+            // Only a value the gesture detector accepts becomes the baseline.
+            if nk.toggle_window.is_finite() && nk.toggle_window >= 0.0 {
+                rk.toggle_window = nk.toggle_window;
+            }
             rk.default_mode = nk.default_mode.clone();
             rk.keyboard_release_delay_ms = nk.keyboard_release_delay_ms;
         }
@@ -182,7 +185,8 @@ fn live_changes(running: &AppConfig, merged: &AppConfig) -> Vec<LiveChange> {
         live.push(LiveChange::ToggleWindow(new_toggle));
     }
     let colors = |c: &AppConfig| -> Vec<(YuvColorMatrix, YuvColorRange)> {
-        runtime_devices(c).iter().map(|d| (d.yuv_color_matrix, d.yuv_color_range)).collect()
+        // As the renderer sees them: GameStream feeds are forced to BT.709 limited.
+        runtime_devices(c).iter().map(|d| feed_color_override(d)).collect()
     };
     if colors(running) != colors(merged) {
         live.push(LiveChange::ColorSettings);
