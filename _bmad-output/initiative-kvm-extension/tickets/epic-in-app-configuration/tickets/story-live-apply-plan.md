@@ -4,7 +4,8 @@ type: feature
 ticket: "8"
 created: "2026-12-18"
 status: in-progress
-stages_done: "A, B1"
+stages_done: "A, B1, B2, C (active-source reopen)"
+hitl_pending: "live add/remove/edit of sources on my-desktop with real cards; B3 (serial-KVM sources) on CH9329 hardware"
 ---
 
 # Plan — Live apply without restart (ticket 8)
@@ -23,7 +24,24 @@ Research only; nothing implemented. Line numbers are against branch
 - **Stage B1 — done, unwired**: `live_apply::{diff_sources, same_pipeline_config, runtime_devices,
   feed_info, feed_color_override}`, name-keyed `FeedStatusEvent::Reachability` +
   `FeedTable::reconfigure`, `KvmManager::{build_target, reconcile}` + `RemovedTarget`.
-- B2, B3, C — not started.
+- **Stage B2 — done, on by default** (`PROJECT_X_LIVE_SOURCES=0` turns it off): one ordered
+  `CaptureCommand` channel (`Switch` / `ApplySources`), `plan_capture_apply` + `latest_apply`;
+  capture thread has an outer `'run` loop with an idle state (empty list, failed open) and
+  applies `Retarget` (index only) / `Recreate` (drop then reopen via the startup path, so the
+  same V4L2 device is never opened twice) / `Idle` (session dropped, audio silenced, app menu
+  cleared). Window `apply_sources` follows the active source by name (renames included),
+  flushes KVM releases, `KvmManager::reconcile`, rebuilds names/colours/feed table/by-ids,
+  disarms `panel_resume_kvm` when the target changes, sends `ApplySources` with a retry that a
+  later `Switch` cannot overtake. `live_apply::plan_with` decides: live unless a serial-KVM
+  source is added/removed or a kept source's `kvm` changed.
+- **Decision (made while the user was away, default chosen):** editing the active source's
+  capture settings reopens it live (brief blip) instead of asking for a restart.
+- **Audio shim:** a card added/enabled live plays silence and keeps the restart reason
+  `audio for new source "X"` until restart (no live `add_capture` yet).
+- **Not done:** B3 serial-worker add/remove live (needs CH9329 hardware with the user),
+  device-monitor presence for a card added live (its dot updates after restart), live audio
+  capture add/remove, pipeline fps / window changes (still restart).
+- Reviews: Neon round 1 (8 findings, all fixed: 6eebc40, 1b65697).
 
 ## 0. Findings that reshape the ticket
 
