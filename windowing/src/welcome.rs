@@ -59,6 +59,9 @@ pub enum WelcomeAction {
 /// Model + render state for the first-run welcome screen.
 pub struct WelcomeScreen {
     open: bool,
+    /// See `SettingsPanel::raise_pending`: Foreground + raise on open, so
+    /// combo popups draw above the screen.
+    raise_pending: bool,
     picker: PickerCache,
     /// Card rows in picker order.
     pub rows: Vec<WelcomeRow>,
@@ -74,6 +77,7 @@ impl Default for WelcomeScreen {
     fn default() -> Self {
         Self {
             open: false,
+            raise_pending: false,
             picker: PickerCache::default(),
             rows: Vec::new(),
             remotes: Vec::new(),
@@ -89,6 +93,7 @@ impl WelcomeScreen {
     /// Show the screen and kick off device discovery.
     pub fn open(&mut self) {
         self.open = true;
+        self.raise_pending = true;
         self.picker.refresh(Vec::new());
     }
 
@@ -237,8 +242,12 @@ impl WelcomeScreen {
                 ui.painter().rect_filled(rect, 0.0, BACKDROP);
             });
 
+        if std::mem::take(&mut self.raise_pending) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-backdrop")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-panel")));
+        }
         egui::Area::new(egui::Id::new("welcome-panel"))
-            .order(Order::Tooltip)
+            .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Frame::new()

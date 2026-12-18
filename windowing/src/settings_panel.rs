@@ -94,6 +94,10 @@ pub enum ConfirmChoice {
 #[derive(Debug, Default)]
 pub struct SettingsPanel {
     open: bool,
+    /// Raise the backdrop and panel above the other Foreground layers on
+    /// the first frame after opening. They live in Foreground (not Tooltip)
+    /// so combo-box popups, which egui puts in Foreground, open above them.
+    raise_pending: bool,
     section: Section,
     /// The config as it was when the panel opened (or last saved).
     original: AppConfig,
@@ -295,6 +299,7 @@ impl SettingsPanel {
             return;
         }
         self.open = true;
+        self.raise_pending = true;
         self.original = base.clone();
         self.working = base.clone();
         self.original_fingerprint = fingerprint(base);
@@ -543,8 +548,12 @@ impl SettingsPanel {
                 ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(90));
             });
 
+        if std::mem::take(&mut self.raise_pending) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-backdrop")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel")));
+        }
         egui::Area::new(egui::Id::new("settings-panel"))
-            .order(Order::Tooltip)
+            .order(Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -2372,6 +2381,48 @@ mod tests {
         assert!(!panel.is_conflict());
         assert!(!panel.is_confirming());
         assert!(panel.is_open() && panel.is_dirty());
+    }
+
+    /// Regression: the panel lived in Order::Tooltip, and egui puts combo
+    /// popups in Order::Foreground, so dropdowns opened behind the panel.
+    /// A popup-like Foreground area shown after the panel (also after a
+    /// close and re-open) must be the topmost layer at the panel's centre.
+    #[test]
+    fn popups_open_above_the_panel() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let centre = screen.center();
+        let frame = |panel: &mut SettingsPanel, popup: bool| {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                panel.render(ctx);
+                if popup {
+                    egui::Area::new(egui::Id::new("probe-popup"))
+                        .order(Order::Foreground)
+                        .fixed_pos(centre - Vec2::splat(20.0))
+                        .show(ctx, |ui| {
+                            ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                        });
+                }
+            });
+        };
+        let probe = egui::LayerId::new(Order::Foreground, egui::Id::new("probe-popup"));
+        let mut panel = opened();
+        frame(&mut panel, false);
+        frame(&mut panel, true);
+        frame(&mut panel, true);
+        assert_eq!(ctx.layer_id_at(centre), Some(probe), "popup must draw above the panel");
+
+        // Re-open: the panel is raised once, then a newly opened popup still wins.
+        panel.close();
+        frame(&mut panel, false);
+        panel.open(&AppConfig::default(), Section::Sources);
+        frame(&mut panel, false);
+        assert_eq!(
+            ctx.layer_id_at(centre),
+            Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
+            "a re-opened panel is above stale layers"
+        );
     }
 
     #[test]

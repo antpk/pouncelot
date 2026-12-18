@@ -2496,6 +2496,11 @@ struct WindowAppHandler {
     cursor_dot_was_live: bool,
     /// Track whether we have a new frame to render - skip render pass if nothing changed.
     frame_dirty: bool,
+    /// When egui asked for another pass (a popup's sizing pass, a text
+    /// cursor blink, an animation): the next frame is owed at this time.
+    /// Without it a combo box opened on a no-video screen never appears,
+    /// because nothing else marks the frame dirty.
+    egui_repaint_at: Option<Instant>,
     /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
     last_q_press: Instant,
     /// Set when a new capture frame was collected this tick; cleared by
@@ -2536,6 +2541,7 @@ impl WindowAppHandler {
             overlay_was_live: false,
             cursor_dot_was_live: false,
             frame_dirty: false,
+            egui_repaint_at: None,
             last_q_press: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now), // Ensure first 'q' is never a double-tap
             new_frame_pending: false,
             // Start "stale" so the first overlay-driven redraw is not delayed
@@ -2956,6 +2962,14 @@ impl WindowAppHandler {
                         // tessellated output stay consistent.
                         pixels_per_point: full_output.pixels_per_point,
                     };
+                    // egui's own repaint request (popup sizing pass, cursor
+                    // blink, hover animation). Long delays mean "idle".
+                    self.egui_repaint_at = full_output
+                        .viewport_output
+                        .get(&egui::ViewportId::ROOT)
+                        .map(|v| v.repaint_delay)
+                        .filter(|d| *d < Duration::from_secs(5))
+                        .map(|d| Instant::now() + d);
                     let jobs = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                     if let Some(ref mut egui_renderer) = self.egui_renderer {
                         // Upload any new/changed font or image textures.
@@ -3729,7 +3743,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 let kvm_active = self.wm.kvm_active_state();
                 let dot_visible = (kvm_active && self.wm.cursor_dot.enabled_in_kvm)
                     || (!kvm_active && !self.wm.cursor_visible);
-                if dot_visible {
+                // An open list or panel shows hover feedback (and a combo
+                // popup tracks the pointer), so moves must reach egui.
+                if dot_visible || self.wm.list_open() {
                     self.frame_dirty = true;
                     if let Some(window) = &self.wm.window {
                         window.request_redraw();
@@ -3960,6 +3976,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // successful present): keep retrying at the throttled rate, so a
         // trigger consumed below is not stranded if render() bailed out on a
         // still-visible window (acquire Timeout after the retry cap).
+        if self.egui_repaint_at.is_some_and(|at| at <= Instant::now()) {
+            self.egui_repaint_at = None;
+            self.frame_dirty = true;
+        }
         let present_owed = self.frame_dirty;
         if overlay_redraw_due(
             overlay_live || dot_animating,
