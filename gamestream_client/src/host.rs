@@ -436,6 +436,70 @@ fn parse_session_url(xml: &str) -> Result<String, crate::error::SessionError> {
         .ok_or(crate::error::SessionError::MissingSessionUrl)
 }
 
+/// Reachability and pairing state of a host, as the settings panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostStatus {
+    /// Reachable, and the host accepts this client's pinned certificate.
+    Paired,
+    /// Reachable, but this client is not paired (no pin, or the host no
+    /// longer lists it as paired).
+    NotPaired,
+    /// The host could not be asked (offline, wrong port, pinned certificate
+    /// mismatch, ...). Carries the reason for display.
+    Unreachable(String),
+}
+
+/// Result of [`probe_host`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProbe {
+    pub status: HostStatus,
+    /// App titles in host order. Empty unless `status` is
+    /// [`HostStatus::Paired`] and `/applist` answered.
+    pub apps: Vec<String>,
+}
+
+/// Ask `host` whether this client is paired and, if so, for its app titles.
+///
+/// Never fails: every error becomes [`HostStatus::Unreachable`] (or an empty
+/// app list). Blocks on the network for up to a few `timeout`s — call it from
+/// a worker thread only.
+pub fn probe_host(
+    identity: &ClientIdentity,
+    host: &str,
+    base_port: u16,
+    timeout: Duration,
+) -> HostProbe {
+    let unreachable = |reason: String| HostProbe {
+        status: HostStatus::Unreachable(reason),
+        apps: Vec::new(),
+    };
+    let mut client = match HostClient::new(identity, host, base_port) {
+        Ok(client) => client.with_timeout(timeout),
+        Err(e) => return unreachable(e.to_string()),
+    };
+    let info = match client.server_info() {
+        Ok(info) => info,
+        Err(e) => return unreachable(e.to_string()),
+    };
+    if !info.pair_status {
+        return HostProbe {
+            status: HostStatus::NotPaired,
+            apps: Vec::new(),
+        };
+    }
+    let apps = match client.app_list() {
+        Ok(apps) => apps.into_iter().map(|app| app.title).collect(),
+        Err(e) => {
+            log::debug!("probe_host: app list of {host} failed: {e}");
+            Vec::new()
+        }
+    };
+    HostProbe {
+        status: HostStatus::Paired,
+        apps,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +855,79 @@ mod tests {
             ),
             "expected LaunchFailed(404), got {result:?}"
         );
+    }
+    #[test]
+    fn probe_unpaired_host_is_not_paired_without_apps() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let plain = support::http_server("200 OK", "", UNPAIRED)?;
+        let probe = probe_host(&identity, "127.0.0.1", plain.port, Duration::from_secs(2));
+        assert_eq!(probe.status, HostStatus::NotPaired);
+        assert!(probe.apps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn probe_paired_host_fills_the_app_list() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let cert = TestCert::generate()?;
+        identity.save_pinned_cert("127.0.0.1", cert.pem.as_bytes())?;
+        let tls = support::tls_server_routed(
+            &cert,
+            &identity,
+            &TLS13,
+            vec![
+                ("/applist".to_string(), APPS.to_string()),
+                ("/serverinfo".to_string(), paired()),
+            ],
+        )?;
+        let plain = support::http_server("200 OK", "", &advertising(tls.port))?;
+        let probe = probe_host(&identity, "127.0.0.1", plain.port, Duration::from_secs(2));
+        assert_eq!(probe.status, HostStatus::Paired);
+        assert_eq!(
+            probe.apps,
+            ["Desktop", "Steam Big Picture", "Ratchet & Clank \u{2014} Rift"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_paired_host_with_broken_applist_keeps_paired() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let cert = TestCert::generate()?;
+        identity.save_pinned_cert("127.0.0.1", cert.pem.as_bytes())?;
+        let tls = support::tls_server_routed(
+            &cert,
+            &identity,
+            &TLS13,
+            vec![("/serverinfo".to_string(), paired())],
+        )?;
+        let plain = support::http_server("200 OK", "", &advertising(tls.port))?;
+        let probe = probe_host(&identity, "127.0.0.1", plain.port, Duration::from_secs(2));
+        assert_eq!(probe.status, HostStatus::Paired);
+        assert!(probe.apps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn probe_offline_host_is_unreachable() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        // A port nothing listens on: bind, note the port, drop the listener.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let probe = probe_host(&identity, "127.0.0.1", port, Duration::from_millis(500));
+        assert!(matches!(probe.status, HostStatus::Unreachable(_)), "{probe:?}");
+        assert!(probe.apps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn probe_pin_mismatch_is_unreachable_not_paired() -> TestResult {
+        let (_dir, identity) = support::identity()?;
+        let served = TestCert::generate()?;
+        identity.save_pinned_cert("127.0.0.1", TestCert::generate()?.pem.as_bytes())?;
+        let tls = support::tls_server(&served, &identity, &TLS13, &paired())?;
+        let plain = support::http_server("200 OK", "", &advertising(tls.port))?;
+        let probe = probe_host(&identity, "127.0.0.1", plain.port, Duration::from_secs(2));
+        assert!(matches!(probe.status, HostStatus::Unreachable(_)), "{probe:?}");
+        Ok(())
     }
 }

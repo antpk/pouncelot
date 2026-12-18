@@ -21,6 +21,7 @@ pub mod app_menu;
 pub mod feed_menu;
 pub mod settings_panel;
 pub mod source_editor;
+pub mod remote_editor;
 pub mod sources_list;
 pub mod config_save;
 pub mod settings_sections;

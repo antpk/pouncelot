@@ -130,6 +130,8 @@ pub struct SettingsPanel {
     /// Explicit "Custom" resolution/FPS state of the card editor, reset
     /// when the selected source changes.
     editor_ui: crate::source_editor::EditorUi,
+    /// Remote PC editor state: pairing worker, status check, app list.
+    remote: crate::remote_editor::RemoteEditor,
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
@@ -243,6 +245,18 @@ impl SettingsPanel {
         self.sources.selected
     }
 
+    /// Replace the GameStream backend of the Remote PC editor (tests inject
+    /// fakes; the default talks to the real host).
+    pub fn set_remote_backend(&mut self, backend: std::sync::Arc<dyn crate::remote_editor::RemoteBackend>) {
+        self.remote = crate::remote_editor::RemoteEditor::with_backend(backend);
+    }
+
+    /// The Remote PC editor state (tests drive pairing through it).
+    #[doc(hidden)]
+    pub fn remote_mut(&mut self) -> &mut crate::remote_editor::RemoteEditor {
+        &mut self.remote
+    }
+
     /// Which sources the runtime reports as present (name, up).
     pub fn set_presence(&mut self, presence: Vec<(String, bool)>) {
         self.sources.presence = presence;
@@ -278,6 +292,7 @@ impl SettingsPanel {
         // Stale custom-mode state from a previous panel session must not
         // leak into the new one.
         self.editor_ui = Default::default();
+        self.remote.reset();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -418,6 +433,7 @@ impl SettingsPanel {
         self.sources.name_error = None;
         self.sources.adding = None;
         self.editor_ui = Default::default();
+        self.remote.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
     }
 
@@ -472,6 +488,7 @@ impl SettingsPanel {
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
         self.picker.poll();
+        self.remote.poll();
         if !self.open {
             return PanelAction::None;
         }
@@ -994,6 +1011,7 @@ impl SettingsPanel {
         self.sources.name_error = None;
         // The card editor state belonged to the old source list.
         self.editor_ui = Default::default();
+        self.remote.reset();
         self.mark_edited();
     }
 
@@ -1306,7 +1324,11 @@ impl SettingsPanel {
         let avail_height = ui.available_height();
         let mut changed = false;
         let Self {
-            working, editor_ui, picker, ..
+            working,
+            editor_ui,
+            picker,
+            remote,
+            ..
         } = self;
         let dev = &mut working.devices[index];
         egui::ScrollArea::vertical()
@@ -1314,11 +1336,7 @@ impl SettingsPanel {
             .max_height(avail_height)
             .show(ui, |ui| {
                 if is_remote {
-                    ui.label(
-                        egui::RichText::new("Remote PC settings come in a later story")
-                            .size(19.0 * s)
-                            .color(OVERLAY_TEXT_DIM),
-                    );
+                    changed |= crate::remote_editor::render_remote_editor(ui, s, index, dev, remote);
                 } else {
                     changed |= crate::source_editor::render_capture_editor(
                         ui, s, dev, picker, editor_ui,
@@ -2105,6 +2123,75 @@ mod tests {
         panel.apply_sources_action(SourcesAction::Duplicate);
         assert!(!panel.editor_ui.custom_resolution);
         assert!(!panel.editor_ui.custom_fps);
+    }
+
+    /// A backend that is always offline, for panel-level reset tests.
+    #[derive(Debug)]
+    struct OfflineBackend;
+
+    impl crate::remote_editor::RemoteBackend for OfflineBackend {
+        fn probe(&self, _host: &str, _port: u16) -> gamestream_client::HostProbe {
+            gamestream_client::HostProbe {
+                status: gamestream_client::HostStatus::Unreachable("offline".to_string()),
+                apps: Vec::new(),
+            }
+        }
+        fn generate_pin(&self) -> Result<String, String> {
+            Ok("0000".to_string())
+        }
+        fn already_paired(&self, _host: &str, _port: u16) -> bool {
+            false
+        }
+        fn pair(
+            &self,
+            _host: &str,
+            _port: u16,
+            _pin: &str,
+            _progress: &mut dyn FnMut(&str),
+        ) -> Result<gamestream_client::PairOutcome, String> {
+            Err("offline".to_string())
+        }
+        fn unpair(&self, _host: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// A panel whose Remote PC editor was bound to a source (status
+    /// "Checking"), for the reset tests below.
+    fn panel_with_bound_remote() -> SettingsPanel {
+        use crate::remote_editor::{RemoteEditor, StatusPill};
+        let mut panel = opened_abc();
+        panel.remote = RemoteEditor::with_backend(std::sync::Arc::new(OfflineBackend));
+        let gs = project_x_config::GameStreamConfig { host: "pc.lan".to_string(), ..Default::default() };
+        panel.remote.sync_for(0, &gs);
+        assert_eq!(*panel.remote.status(), StatusPill::Checking);
+        panel
+    }
+
+    #[test]
+    fn open_resets_remote_editor_state() {
+        use crate::remote_editor::StatusPill;
+        let mut panel = panel_with_bound_remote();
+        panel.request_close();
+        panel.open(&config_abc(), Section::Sources);
+        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
+    }
+
+    #[test]
+    fn discard_edits_resets_remote_editor_state() {
+        use crate::remote_editor::StatusPill;
+        let mut panel = panel_with_bound_remote();
+        panel.discard_edits();
+        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
+    }
+
+    #[test]
+    fn sources_edit_resets_remote_editor_state() {
+        use crate::remote_editor::StatusPill;
+        let mut panel = panel_with_bound_remote();
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
     }
 
     #[test]

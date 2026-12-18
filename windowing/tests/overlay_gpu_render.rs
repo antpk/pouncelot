@@ -572,6 +572,171 @@ fn settings_card_editor_reaches_pixels() {
     assert!(bright > 300, "KVM overview text is not drawn ({bright})");
 }
 
+/// A scriptable GameStream backend for the Remote PC editor snapshots: no
+/// network, `pair` blocks until the test drops `hold`.
+#[derive(Debug)]
+struct SnapshotBackend {
+    probe: gamestream_client::HostProbe,
+    hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl windowing::remote_editor::RemoteBackend for SnapshotBackend {
+    fn probe(&self, _host: &str, _port: u16) -> gamestream_client::HostProbe {
+        self.probe.clone()
+    }
+    fn generate_pin(&self) -> Result<String, String> {
+        Ok("4821".to_string())
+    }
+    fn already_paired(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
+    fn pair(
+        &self,
+        _host: &str,
+        _port: u16,
+        _pin: &str,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<gamestream_client::PairOutcome, String> {
+        progress("Waiting for the PIN to be entered on the host");
+        let hold = self.hold.lock().ok().and_then(|mut h| h.take());
+        if let Some(rx) = hold {
+            let _ = rx.recv();
+        }
+        Err("pairing was abandoned".to_string())
+    }
+    fn unpair(&self, _host: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+/// Count pixels in the detail area that are bright (text) and cyan (accent).
+fn detail_pixels(data: &[u8], w: u32) -> (usize, usize) {
+    let (mut bright, mut cyan) = (0, 0);
+    for y in 200..950 {
+        for x in 400..1520 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (data[i], data[i + 1], data[i + 2]);
+            if r > 180 && g > 180 && b > 180 {
+                bright += 1;
+            }
+            if r < 60 && g > 150 && b > 160 {
+                cyan += 1;
+            }
+        }
+    }
+    (bright, cyan)
+}
+
+/// The Remote PC editor of a GameStream source: paired with the host's app
+/// list (dropdown + F3 checklist), the PIN screen while pairing, and the
+/// offline free-text fallback. Writes `settings-remote-paired.png`,
+/// `settings-remote-pin.png` and `settings-remote-offline.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set (default `/tmp/claude-1000/png`).
+#[test]
+fn settings_remote_editor_reaches_pixels() {
+    use windowing::remote_editor::{PairState, StatusPill};
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping remote editor GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Gaming PC", Some("HEVC"));
+    overlay.update_osd_info("Gaming PC", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let mut config = project_x_config::AppConfig::default();
+    let capture = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    let mut remote = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    remote.gamestream = Some(project_x_config::GameStreamConfig {
+        host: "living-room".to_string(),
+        app: "Steam Big Picture".to_string(),
+        apps: vec!["Steam Big Picture".to_string(), "Desktop".to_string()],
+        ..Default::default()
+    });
+    remote.kvm = Some(project_x_config::KvmConfig { enabled: true, ..Default::default() });
+    config.devices = vec![capture, remote];
+
+    let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+
+    let panel_for = |probe: gamestream_client::HostProbe| {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let mut panel = windowing::settings_panel::SettingsPanel::default();
+        panel.set_remote_backend(std::sync::Arc::new(SnapshotBackend {
+            probe,
+            hold: std::sync::Mutex::new(Some(hold)),
+        }));
+        panel.open(&config, windowing::settings_panel::Section::Sources);
+        panel.select_source(1);
+        // The first frame binds the editor to the source and starts the check.
+        let _ = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+            let _ = panel.render(ctx);
+        });
+        (panel, release)
+    };
+    let settle = |panel: &mut windowing::settings_panel::SettingsPanel, done: &dyn Fn(&windowing::remote_editor::RemoteEditor) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            panel.remote_mut().poll();
+            if done(panel.remote_mut()) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker did not report in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Paired, with the host's app list.
+    let apps = ["Desktop", "Steam Big Picture", "Playnite", "RetroArch"];
+    let (mut panel, _release) = panel_for(gamestream_client::HostProbe {
+        status: gamestream_client::HostStatus::Paired,
+        apps: apps.iter().map(|a| a.to_string()).collect(),
+    });
+    settle(&mut panel, &|e| *e.status() == StatusPill::Paired);
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-remote-paired.png"), &data, W2, H2);
+    let (bright, _) = detail_pixels(&data, W2);
+    assert!(bright > 300, "remote editor text is not drawn ({bright})");
+
+    // The PIN screen while pairing is in flight.
+    let (mut panel, release) = panel_for(gamestream_client::HostProbe {
+        status: gamestream_client::HostStatus::NotPaired,
+        apps: Vec::new(),
+    });
+    settle(&mut panel, &|e| *e.status() == StatusPill::NotPaired);
+    panel.remote_mut().start_pair("living-room", 47989);
+    settle(&mut panel, &|e| {
+        matches!(e.pair_state(), PairState::AwaitingPin { progress: Some(_), .. })
+    });
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-remote-pin.png"), &data, W2, H2);
+    let (bright, cyan) = detail_pixels(&data, W2);
+    assert!(bright > 300, "pairing text is not drawn ({bright})");
+    assert!(cyan > 500, "the large PIN is not drawn ({cyan})");
+    drop(release);
+
+    // Offline: free-text fallback.
+    let (mut panel, _release) = panel_for(gamestream_client::HostProbe {
+        status: gamestream_client::HostStatus::Unreachable("connection refused (os error 111)".to_string()),
+        apps: Vec::new(),
+    });
+    settle(&mut panel, &|e| matches!(e.status(), StatusPill::Unreachable(_)));
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    write_png(&dir.join("settings-remote-offline.png"), &data, W2, H2);
+    let (bright, _) = detail_pixels(&data, W2);
+    assert!(bright > 300, "offline remote editor text is not drawn ({bright})");
+}
+
 /// Render the settings panel on `section` and return the pixels; writes
 /// `<name>.png` when `OVERLAY_SNAPSHOT_DIR` is set.
 fn settings_section_snapshot(
