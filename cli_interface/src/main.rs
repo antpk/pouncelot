@@ -1222,6 +1222,7 @@ fn handle_help_if_requested(args: &[String]) {
              \n\
              Options:\n\
              \x20 --list-devices        List detected V4L2 capture devices and exit\n\
+             \x20 --generate-config     Write a commented sample config (if none exists) and exit\n\
              \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
              \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
              \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
@@ -1438,18 +1439,16 @@ fn main() {
         std::process::exit(1);
     }
 
-    // First-run check: if no config exists, generate a sample and exit.
-    // The user edits the sample with their device paths, then restarts.
-    if !config_path.exists() {
+    // --generate-config: write the commented sample config for hand editing
+    // and exit. Never overwrites an existing file.
+    if args.iter().any(|a| a == "--generate-config") {
+        if config_path.exists() {
+            eprintln!("A config already exists at {}; not overwriting it.", config_path.display());
+            std::process::exit(1);
+        }
         match generate_sample_config(&config_path) {
             Ok(()) => {
-                info!("First run — generated sample config at: {}", config_path.display());
-                eprintln!("Welcome to Project X!");
-                eprintln!("No configuration found. Created a sample config at:");
-                eprintln!("  {}", config_path.display());
-                eprintln!();
-                eprintln!("Please edit this file with your actual capture device paths,");
-                eprintln!("then restart the application.");
+                println!("Wrote a sample config to {}", config_path.display());
                 std::process::exit(0);
             }
             Err(e) => {
@@ -1458,6 +1457,10 @@ fn main() {
             }
         }
     }
+
+    // First run: no config file yet. Start with an empty in-memory config
+    // and show the welcome screen, which writes config.yaml and restarts.
+    let first_run = !config_path.exists();
 
     // Load configuration
     let config_str = config_path
@@ -1470,7 +1473,13 @@ fn main() {
     // Fingerprint taken just before loading: the settings panel warns when the
     // file changed since (a hand edit while the app runs).
     let config_snapshot = device_manager::fingerprint(&config_path);
-    let mut config = match device_manager::load_config(config_str) {
+    let loaded = if first_run {
+        info!("First run — no config at {}; showing the welcome screen", config_path.display());
+        Ok(project_x_config::AppConfig::default())
+    } else {
+        device_manager::load_config(config_str)
+    };
+    let mut config = match loaded {
         Ok(cfg) => {
             info!("Configuration loaded successfully");
             cfg
@@ -1753,6 +1762,9 @@ fn main() {
     // Seed for the in-app settings panel's working copy.
     wm.set_app_config(full_config);
     wm.set_config_path(config_path.clone(), Some(config_snapshot));
+    if first_run {
+        wm.show_welcome();
+    }
     wm.set_device_matrices(device_matrices);
     let device_ranges: Vec<device_manager::YuvColorRange> = config
         .devices

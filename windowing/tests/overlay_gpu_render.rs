@@ -664,3 +664,57 @@ fn settings_advanced_section_reaches_pixels() {
     }
 
 }
+
+/// First-run welcome screen with two detected cards (one unplugged) and one
+/// remote PC. Writes `welcome.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn welcome_screen_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping welcome screen GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let overlay = Overlay::default();
+    let mut welcome = windowing::welcome::WelcomeScreen::default();
+    welcome.open();
+    welcome.rows = vec![
+        windowing::welcome::WelcomeRow {
+            by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3.0_Video-video-index0".to_string(),
+            display_name: "MACROSILICON USB3.0 Video".to_string(),
+            connected: true,
+            ticked: true,
+            name: "MACROSILICON USB3.0 Video".to_string(),
+        },
+        windowing::welcome::WelcomeRow {
+            by_id: "/dev/v4l/by-id/usb-Elgato_Cam_Link_4K-video-index0".to_string(),
+            display_name: "Elgato Cam Link 4K".to_string(),
+            connected: false,
+            ticked: false,
+            name: "Elgato Cam Link 4K".to_string(),
+        },
+    ];
+    welcome.remotes = vec![windowing::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 }];
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = welcome.render(ctx);
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("welcome.png"), &data, W2, H2);
+    }
+
+    let mut bright = 0;
+    for y in 240..840 {
+        for x in 520..1400 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "welcome text is not drawn ({bright})");
+}

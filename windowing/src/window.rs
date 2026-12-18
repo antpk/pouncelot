@@ -264,6 +264,10 @@ pub struct WindowManager {
     config_snapshot: Option<device_manager::ConfigFingerprint>,
     /// Outcome channel of the running save worker, polled once per tick.
     save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
+    /// First-run welcome screen (no config file yet).
+    welcome: crate::welcome::WelcomeScreen,
+    /// Save worker started by the welcome screen's "Save and start".
+    welcome_save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
     /// Parsed `input.settings_key` (`None` disables the hotkey).
     settings_key: Option<ParsedKey>,
     /// KVM forwarding was Active when the panel opened and must be restored
@@ -360,6 +364,8 @@ impl WindowManager {
             config_path: None,
             config_snapshot: None,
             save_rx: None,
+            welcome: crate::welcome::WelcomeScreen::default(),
+            welcome_save_rx: None,
             settings_key,
             panel_resume_kvm: false,
         }
@@ -386,6 +392,109 @@ impl WindowManager {
     /// Whether the settings panel is open.
     pub fn settings_panel_open(&self) -> bool {
         self.settings_panel.is_open()
+    }
+
+    /// Show the first-run welcome screen (started without a config file).
+    pub fn show_welcome(&mut self) {
+        self.welcome.open();
+    }
+
+    /// Whether the first-run welcome screen is showing.
+    pub fn welcome_open(&self) -> bool {
+        self.welcome.is_open()
+    }
+
+    /// Whether a modal screen (settings panel or welcome) owns keys and clicks.
+    pub fn modal_open(&self) -> bool {
+        self.settings_panel.is_open() || self.welcome.is_open()
+    }
+
+    /// Act on the welcome screen's button press from the frame just drawn.
+    pub fn apply_welcome_action(&mut self, action: crate::welcome::WelcomeAction) {
+        match action {
+            crate::welcome::WelcomeAction::None => {}
+            crate::welcome::WelcomeAction::Skip => {
+                info!("Welcome screen skipped; running without a config file");
+                self.welcome.close();
+            }
+            crate::welcome::WelcomeAction::Start => self.begin_welcome_save(),
+        }
+    }
+
+    /// Write the welcome screen's choices as the first config.yaml on a
+    /// worker thread; a successful save restarts into the new config.
+    fn begin_welcome_save(&mut self) {
+        if self.welcome_save_rx.is_some() || !self.welcome.can_start() {
+            return;
+        }
+        let Some(path) = self.config_path.clone() else {
+            self.welcome.on_save_result(Err("no config file path known".to_string()));
+            return;
+        };
+        let config = self.welcome.build_config(&self.full_config);
+        let errors = config.validate_all();
+        if let Some(first) = errors.first() {
+            self.welcome.on_save_result(Err(format!("{}: {}", first.path, first.message)));
+            return;
+        }
+        let job = crate::config_save::SaveJob {
+            path,
+            config,
+            // Fingerprint of the missing file: a config.yaml created in the
+            // meantime (by hand) is a conflict, never silently overwritten.
+            snapshot: self.config_snapshot.clone(),
+            overwrite: false,
+            old_enabled: Vec::new(),
+            active_feed: 0,
+        };
+        self.welcome.set_saving();
+        self.welcome_save_rx = Some(crate::config_save::spawn_save(job));
+        info!("Welcome screen: writing the first config");
+    }
+
+    /// Picker refresh and save result of the welcome screen. try_recv only;
+    /// called every tick.
+    fn poll_welcome(&mut self) {
+        if !self.welcome.is_open() {
+            return;
+        }
+        let was_loading = self.welcome.is_loading();
+        self.welcome.poll();
+        let mut redraw = was_loading && !self.welcome.is_loading();
+        if let Some(rx) = &self.welcome_save_rx {
+            let outcome = match rx.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(
+                    crate::config_save::SaveOutcome::Failed("save worker stopped unexpectedly".to_string()),
+                ),
+            };
+            if let Some(outcome) = outcome {
+                self.welcome_save_rx = None;
+                redraw = true;
+                match outcome {
+                    crate::config_save::SaveOutcome::Saved { .. } => {
+                        info!("Welcome screen: config written; restarting into it");
+                        self.welcome.on_save_result(Ok(()));
+                        self.restart_now();
+                    }
+                    crate::config_save::SaveOutcome::Conflict => {
+                        self.welcome.on_save_result(Err(
+                            "a config.yaml appeared on disk meanwhile; restart Project X to use it".to_string(),
+                        ));
+                    }
+                    crate::config_save::SaveOutcome::Failed(message) => {
+                        warn!("Welcome screen: save failed: {}", message);
+                        self.welcome.on_save_result(Err(message));
+                    }
+                }
+            }
+        }
+        if redraw {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
     }
 
     /// Open the settings panel on `section`. Pauses KVM forwarding first
@@ -548,13 +657,14 @@ impl WindowManager {
         code: Option<winit::keyboard::KeyCode>,
         text: Option<&str>,
     ) -> bool {
-        if !self.settings_panel.is_open() {
+        if !self.settings_panel.is_open() && !self.welcome.is_open() {
             return false;
         }
+        let welcome_only = !self.settings_panel.is_open();
         let mods = self.input_manager.modifiers();
         // An armed hotkey capture field owns every key: F-keys and Tab (which
         // egui never gets) become the binding, Esc cancels only the capture.
-        if self.settings_panel.is_capturing() {
+        if !welcome_only && self.settings_panel.is_capturing() {
             if pressed && !repeat {
                 if let Some(code) = code {
                     self.settings_panel.capture_key(code, mods);
@@ -562,7 +672,10 @@ impl WindowManager {
             }
             return true;
         }
-        if pressed && !repeat {
+        if welcome_only {
+            // The welcome screen has no Esc/Ctrl+S shortcuts: every key is
+            // egui's (its buttons are clicked).
+        } else if pressed && !repeat {
             match settings_panel::classify_panel_key(code, mods) {
                 PanelKey::Close => {
                     let action = self.settings_panel.request_close();
@@ -661,7 +774,7 @@ impl WindowManager {
 
     /// Whether the feeds or the apps list is currently open.
     pub fn list_open(&self) -> bool {
-        self.list_menu.is_open() || self.settings_panel.is_open()
+        self.list_menu.is_open() || self.modal_open()
     }
 
     /// Rows of list `kind` as they should be drawn right now.
@@ -2429,7 +2542,8 @@ impl WindowAppHandler {
         let mut clicked_row: Option<usize> = None;
         let mut click_pos: Option<egui::Pos2> = None;
         let mut panel_action = PanelAction::None;
-        let panel_was_open = self.wm.settings_panel_open();
+        let panel_was_open = self.wm.modal_open();
+        let mut welcome_action = crate::welcome::WelcomeAction::None;
 
         // Cursor dot state at draw time (the system cursor is hidden
         // 500 ms after leaving an edge zone, so the dot stands in for
@@ -2609,6 +2723,8 @@ impl WindowAppHandler {
                     clicked_row = self.wm.list_menu.render(ctx, &self.wm.list_sections_cache);
                     // Settings panel (epic 8): drawn above the lists.
                     panel_action = self.wm.settings_panel.render(ctx);
+                    // First-run welcome screen: topmost, modal.
+                    welcome_action = self.wm.welcome.render(ctx);
                     click_pos = ctx.input(|i| {
                         if i.pointer.primary_clicked() {
                             i.pointer.interact_pos()
@@ -2841,6 +2957,13 @@ impl WindowAppHandler {
 
         if panel_was_open {
             // The panel is modal: this frame's click was its own.
+            if welcome_action != crate::welcome::WelcomeAction::None {
+                self.wm.apply_welcome_action(welcome_action);
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
             if panel_action != PanelAction::None {
                 self.wm.apply_panel_action(panel_action);
                 self.frame_dirty = true;
@@ -3002,7 +3125,7 @@ impl WindowAppHandler {
         // Settings panel (epic 8): while it is open EVERY key is the panel's
         // — before the repeat filter (text fields need repeats), the
         // triple-Ctrl gesture, local shortcuts and KVM forwarding.
-        if self.wm.settings_panel_open() {
+        if self.wm.modal_open() {
             let code = match event.physical_key {
                 PhysicalKey::Code(code) => Some(code),
                 PhysicalKey::Unidentified(_) => None,
@@ -3673,6 +3796,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         self.wm.apply_feed_status_updates();
         // Result of the settings panel's save worker, if one is running.
         self.wm.poll_save_result();
+        // First-run welcome screen: picker refresh and its save worker.
+        self.wm.poll_welcome();
 
         // Retry pending must-deliver KVM commands (key releases, ReleaseAll,
         // mouse button reports) and leftover coalesced mouse motion. These are
@@ -6312,6 +6437,56 @@ mod tests {
         assert!(wm.pending_egui_events.is_empty(), "Ctrl+S is not typed into a field");
         assert_eq!(sink.take(), Vec::<Call>::new());
         assert!(wm.settings_panel.is_dirty(), "the save is only requested, not wired yet");
+    }
+
+    #[test]
+    fn welcome_screen_owns_keys_and_skip_closes_it() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.show_welcome();
+        assert!(wm.welcome_open() && wm.modal_open() && wm.list_open());
+        sink.take();
+        // Esc does not close the welcome screen; Ctrl+S is not a shortcut;
+        // keys go to egui, never to local shortcuts or the KVM sink.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Escape), None));
+        assert!(wm.welcome_open());
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), Some("a")));
+        assert!(!wm.pending_egui_events.is_empty(), "keys reach egui text fields");
+        assert_eq!(sink.take(), Vec::<Call>::new());
+        // Start with nothing chosen does nothing.
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
+        assert!(wm.welcome_save_rx.is_none());
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        assert!(!wm.welcome_open() && !wm.modal_open());
+    }
+
+    #[test]
+    fn welcome_start_writes_first_config_and_requests_restart() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut base = project_x_config::AppConfig::default();
+        base.input.settings_key = "F11".to_string();
+        wm.set_app_config(base);
+        wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
+        wm.show_welcome();
+        wm.welcome.remotes.push(crate::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 });
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
+        assert!(wm.welcome.is_saving());
+        for _ in 0..500 {
+            wm.poll_welcome();
+            if wm.welcome_save_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wm.welcome_save_rx.is_none(), "save worker reported");
+        let written = device_manager::load_config(path.to_str().expect("utf8")).expect("valid config written");
+        assert_eq!(written.devices.len(), 1);
+        assert_eq!(written.input.settings_key, "F11", "base settings kept");
+        assert!(written.devices[0].gamestream.is_some());
+        assert!(crate::config_save::restart_requested());
     }
 
     fn two_source_config() -> project_x_config::AppConfig {

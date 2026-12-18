@@ -15,7 +15,7 @@ const DEFAULT_REMOTE_PORT: u16 = 47989;
 
 /// Fixed frame size in points (the panel does not rescale with the window).
 const FRAME_W: f32 = 900.0;
-const FRAME_H: f32 = 620.0;
+const FRAME_H: f32 = 540.0;
 const FRAME_CORNER_RADIUS: u8 = 12;
 const FRAME_FILL: Color32 = Color32::from_black_alpha(240);
 const BACKDROP: Color32 = Color32::from_black_alpha(160);
@@ -105,6 +105,11 @@ impl WelcomeScreen {
     /// Restart device discovery (the "Refresh" button).
     pub fn refresh(&mut self) {
         self.picker.refresh(Vec::new());
+    }
+
+    /// True while device discovery is running.
+    pub fn is_loading(&self) -> bool {
+        self.picker.loading
     }
 
     /// Apply a pending discovery reply, if one arrived.
@@ -246,8 +251,22 @@ impl WelcomeScreen {
                             Vec2::new(FRAME_W, FRAME_H),
                             Sense::hover(),
                         );
-                        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                        self.render_body(&mut ui, &mut action);
+                        // Body on top, footer pinned to the bottom edge.
+                        let footer_h = 64.0;
+                        let body_rect = egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(rect.max.x, rect.max.y - footer_h),
+                        );
+                        let footer_rect = egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x, rect.max.y - footer_h),
+                            rect.max,
+                        );
+                        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+                        body.set_clip_rect(body_rect);
+                        self.render_body(&mut body);
+                        let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
+                        footer.set_clip_rect(footer_rect);
+                        self.render_footer(&mut footer, &mut action);
                     });
             });
 
@@ -255,8 +274,8 @@ impl WelcomeScreen {
     }
 
     /// The screen contents inside the fixed frame rect.
-    fn render_body(&mut self, ui: &mut egui::Ui, action: &mut WelcomeAction) {
-        ui.label(RichText::new("Welcome to Project X").heading());
+    fn render_body(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Welcome to Project X").heading().size(26.0).strong());
         ui.add_space(6.0);
         ui.label(
             "No configuration file yet. Pick the capture cards and remote PCs you want \
@@ -333,8 +352,10 @@ impl WelcomeScreen {
             self.remove_remote(index);
         }
 
-        // ---- Footer ---------------------------------------------------
-        ui.add_space(10.0);
+    }
+
+    /// Status line and the two buttons, pinned to the bottom of the frame.
+    fn render_footer(&mut self, ui: &mut egui::Ui, action: &mut WelcomeAction) {
         ui.separator();
         if self.saving {
             ui.label(RichText::new("Saving…"));
@@ -351,6 +372,10 @@ impl WelcomeScreen {
             if ui.button("Skip for now").clicked() {
                 *action = WelcomeAction::Skip;
             }
+            ui.label(
+                RichText::new("Skip runs without sources and writes nothing; press F12 later.")
+                    .weak(),
+            );
         });
     }
 }
