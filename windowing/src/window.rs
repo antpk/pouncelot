@@ -256,6 +256,11 @@ pub struct WindowManager {
     /// Full app config, cloned at startup; seeds the settings panel's
     /// working copy. Nothing on the render path reads it.
     full_config: project_x_config::AppConfig,
+    /// What the process is actually running: `full_config` as loaded, with
+    /// each save's live-applied fields merged in but restart-only fields left
+    /// at their startup values. Baseline of `live_apply::plan` so restart
+    /// reasons stay accurate across several saves.
+    running_config: project_x_config::AppConfig,
     /// The in-app settings panel (epic 8).
     settings_panel: SettingsPanel,
     /// Config file the panel saves to, and its fingerprint as of the last
@@ -360,6 +365,7 @@ impl WindowManager {
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
             full_config: project_x_config::AppConfig::default(),
+            running_config: project_x_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
             config_path: None,
             config_snapshot: None,
@@ -374,7 +380,88 @@ impl WindowManager {
     /// Give the window the full app config, used to seed the settings
     /// panel's working copy each time it opens.
     pub fn set_app_config(&mut self, config: project_x_config::AppConfig) {
+        self.running_config = config.clone();
         self.full_config = config;
+    }
+
+    /// Re-read the input settings that apply without a restart: list and
+    /// settings hotkeys (and their top-bar hints), numeric/cycling keys, edge
+    /// sensitivity and the cursor dot. Everything is read at use, so this
+    /// only replaces state; modifier and debounce state are kept.
+    pub fn apply_input_config(&mut self, input: &project_x_config::InputConfig) {
+        self.menu_keys = MenuKeys::from_names(&input.feed_menu_key, &input.app_menu_key);
+        self.settings_key = crate::input::parse_key_name(&input.settings_key);
+        if self.settings_key.is_none() {
+            warn!("Unrecognized key name '{}' for input.settings_key — hotkey disabled", input.settings_key);
+        }
+        self.feed_menu_key_hint = input.feed_menu_key.clone();
+        self.app_menu_key_hint = input.app_menu_key.clone();
+        self.settings_key_hint = input.settings_key.clone();
+        self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
+        self.cursor_dot.enabled = input.cursor_dot;
+        self.cursor_dot.enabled_in_kvm = input.cursor_dot_in_kvm;
+        self.list_sections_dirty = true;
+    }
+
+    /// Rebuild the per-source colour matrix/range tables from `config`'s
+    /// runtime (enabled) source list, which must be the list the window was
+    /// started with. The next frame picks the active source's values up; the
+    /// renderer is also updated now so a paused picture re-renders correctly.
+    pub fn apply_color_settings(&mut self, config: &project_x_config::AppConfig) {
+        let overrides: Vec<_> = crate::live_apply::runtime_devices(config)
+            .into_iter()
+            .map(crate::live_apply::feed_color_override)
+            .collect();
+        self.device_matrices = overrides.iter().map(|(m, _)| *m).collect();
+        self.device_ranges = overrides.iter().map(|(_, r)| *r).collect();
+        if let (Some(renderer), Some(matrix), Some(range)) = (
+            self.renderer.as_mut(),
+            self.device_matrices.get(self.active_feed).copied(),
+            self.device_ranges.get(self.active_feed).copied(),
+        ) {
+            renderer.set_active_settings(matrix, range);
+        }
+    }
+
+    /// Apply what `saved` changes compared with what is running, without a
+    /// restart where that is safe, and report the rest. Runs on the winit
+    /// thread after a successful save; nothing here blocks or touches disk.
+    /// Source list changes (add/remove/reorder/enable/rename) are restart-only
+    /// in this stage and show up as the reason "sources changed".
+    pub fn apply_saved_config(&mut self, saved: &project_x_config::AppConfig) -> crate::live_apply::ApplyReport {
+        use crate::live_apply::LiveChange;
+        let plan = crate::live_apply::plan(&self.running_config, saved);
+        let merged = crate::live_apply::merge_live(&self.running_config, saved);
+        let mut input_applied = false;
+        for change in &plan.live {
+            match change {
+                LiveChange::Hotkeys | LiveChange::InputRouting | LiveChange::CursorDot => {
+                    if !input_applied {
+                        input_applied = true;
+                        self.apply_input_config(&merged.input);
+                    }
+                }
+                LiveChange::ScreenshotDir => {
+                    self.config.screenshot_directory = merged.window.screenshot_directory.clone();
+                }
+                LiveChange::ToggleWindow(secs) => match Duration::try_from_secs_f64(*secs) {
+                    Ok(d) => self.set_toggle_window(d),
+                    Err(e) => warn!("Ignoring invalid KVM toggle_window {secs}: {e}"),
+                },
+                LiveChange::ColorSettings => self.apply_color_settings(&merged),
+            }
+        }
+        self.running_config = merged;
+        let report = crate::live_apply::ApplyReport {
+            applied: plan.live.iter().map(|c| c.label().to_string()).collect(),
+            restart: plan.restart_reasons,
+        };
+        if report.applied.is_empty() && report.restart.is_empty() {
+            debug!("Settings saved: nothing to apply");
+        } else {
+            info!("Settings applied live: [{}]; restart needed for: [{}]", report.applied.join(", "), report.restart.join(", "));
+        }
+        report
     }
 
     /// Where the settings panel saves, and the fingerprint of that file taken
@@ -572,12 +659,12 @@ impl WindowManager {
             let action = self.settings_panel.on_save_result(Err(format!(
                 "{errors} problem{} - fix before saving",
                 if errors == 1 { "" } else { "s" }
-            )));
+            )), Default::default());
             self.apply_panel_action(action);
             return;
         }
         let Some(path) = self.config_path.clone() else {
-            let action = self.settings_panel.on_save_result(Err("no config file path known".to_string()));
+            let action = self.settings_panel.on_save_result(Err("no config file path known".to_string()), Default::default());
             self.apply_panel_action(action);
             return;
         };
@@ -614,8 +701,10 @@ impl WindowManager {
             crate::config_save::SaveOutcome::Saved { fingerprint, config } => {
                 info!("Settings panel: config saved");
                 self.config_snapshot = Some(fingerprint);
+                // Apply before `full_config` takes the new config.
+                let report = self.apply_saved_config(&config);
                 self.full_config = *config;
-                self.settings_panel.on_save_result(Ok(()))
+                self.settings_panel.on_save_result(Ok(()), report)
             }
             crate::config_save::SaveOutcome::Conflict => {
                 warn!("Settings panel: config changed on disk since it was loaded");
@@ -624,7 +713,7 @@ impl WindowManager {
             }
             crate::config_save::SaveOutcome::Failed(message) => {
                 warn!("Settings panel: save failed: {}", message);
-                self.settings_panel.on_save_result(Err(message))
+                self.settings_panel.on_save_result(Err(message), Default::default())
             }
         };
         self.apply_panel_action(action);
@@ -6531,6 +6620,7 @@ mod tests {
         assert!(!wm.settings_panel.is_saving() && !wm.settings_panel.is_dirty());
         assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
         assert!(wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().restart, vec!["sources changed".to_string()]);
         assert_eq!(wm.full_config.devices[0].name, "B", "reopening shows the saved order");
         let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
         assert_eq!(loaded.devices[0].name, "B");
@@ -6572,6 +6662,243 @@ mod tests {
         wait_for_save(&mut wm);
         assert_eq!(stored(), Some(1), "state.yaml points at the running source C");
         assert_eq!(wm.full_config.devices[1].name, "C");
+    }
+
+    fn wm_running(cfg: project_x_config::AppConfig) -> WindowManager {
+        let mut wm = wm_with_devices(cfg.devices.len());
+        wm.set_app_config(cfg);
+        wm
+    }
+
+    fn saved_with(edit: impl FnOnce(&mut project_x_config::AppConfig)) -> project_x_config::AppConfig {
+        let mut cfg = two_source_config();
+        edit(&mut cfg);
+        cfg
+    }
+
+    fn key(code: KeyCode) -> Option<crate::input::ParsedKey> {
+        Some(crate::input::ParsedKey { code, required_modifier: None })
+    }
+
+    fn pause_for_debounce() {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    #[test]
+    fn live_apply_hotkeys_replace_menu_keys_settings_key_and_hints() {
+        let mut wm = wm_running(two_source_config());
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F2));
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.input.feed_menu_key = "F4".into();
+            c.input.app_menu_key = "F5".into();
+            c.input.settings_key = "F6".into();
+        }));
+        assert_eq!(report.applied, vec!["hotkeys".to_string()]);
+        assert!(report.restart.is_empty());
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4));
+        assert_eq!(wm.menu_keys.apps, key(KeyCode::F5));
+        assert_eq!(wm.settings_key, key(KeyCode::F6));
+        assert_eq!(
+            (wm.feed_menu_key_hint.as_str(), wm.app_menu_key_hint.as_str(), wm.settings_key_hint.as_str()),
+            ("F4", "F5", "F6")
+        );
+        assert!(wm.list_sections_dirty);
+    }
+
+    #[test]
+    fn live_apply_unparseable_settings_key_disables_the_hotkey_without_panicking() {
+        let mut wm = wm_running(two_source_config());
+        wm.apply_saved_config(&saved_with(|c| c.input.settings_key = "NotAKey".into()));
+        assert_eq!(wm.settings_key, None);
+    }
+
+    #[test]
+    fn live_apply_input_routing_reaches_the_input_manager() {
+        let mods = crate::input::ModifiersState::default();
+        let mut wm = wm_running(two_source_config());
+        assert_eq!(wm.input_manager.process_key(KeyCode::Tab, mods, None), Some(crate::input::InputEvent::CycleNext));
+
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.input.cycling.next_key = "F9".into();
+            c.input.numeric_keys.mapping.insert("x".into(), 3);
+            c.input.edge_detection.sensitivity = 50;
+        }));
+        assert_eq!(report.applied, vec!["input routing".to_string()]);
+
+        pause_for_debounce();
+        assert_eq!(wm.input_manager.process_key(KeyCode::F9, mods, None), Some(crate::input::InputEvent::CycleNext));
+        pause_for_debounce();
+        assert_eq!(wm.input_manager.process_key(KeyCode::Tab, mods, None), None, "old cycling key released");
+        pause_for_debounce();
+        assert_eq!(
+            wm.input_manager.process_key(KeyCode::KeyX, mods, Some("x")),
+            Some(crate::input::InputEvent::FeedSwitch(3))
+        );
+        // Edge width 50: x = 40 is inside the left edge zone (default 20 is not).
+        wm.input_manager.process_mouse_motion(40.0, 500.0, 1000.0, 1000.0);
+        assert!(wm.input_manager.active_edges().contains(&Edge::Left));
+    }
+
+    #[test]
+    fn live_apply_input_config_keeps_modifiers_and_active_edges() {
+        let mut wm = wm_running(two_source_config());
+        wm.input_manager.update_modifiers(crate::input::ModifiersState::new(true, false, false, false));
+        wm.input_manager.process_mouse_motion(10.0, 500.0, 1000.0, 1000.0);
+        assert!(wm.input_manager.active_edges().contains(&Edge::Left));
+        wm.apply_saved_config(&saved_with(|c| c.input.edge_detection.sensitivity = 30));
+        assert!(wm.input_manager.modifiers().shift_key());
+        assert!(wm.input_manager.active_edges().contains(&Edge::Left));
+    }
+
+    #[test]
+    fn live_apply_cursor_dot_flags() {
+        let mut wm = wm_running(two_source_config());
+        assert!(wm.cursor_dot.enabled && wm.cursor_dot.enabled_in_kvm);
+        let report = wm.apply_saved_config(&saved_with(|c| c.input.cursor_dot = false));
+        assert_eq!(report.applied, vec!["cursor dot".to_string()]);
+        assert!(!wm.cursor_dot.enabled && wm.cursor_dot.enabled_in_kvm);
+        wm.apply_saved_config(&saved_with(|c| {
+            c.input.cursor_dot = false;
+            c.input.cursor_dot_in_kvm = false;
+        }));
+        assert!(!wm.cursor_dot.enabled_in_kvm);
+    }
+
+    #[test]
+    fn live_apply_screenshot_directory() {
+        let mut wm = wm_running(two_source_config());
+        assert_eq!(wm.config.screenshot_directory, None);
+        let report = wm.apply_saved_config(&saved_with(|c| c.window.screenshot_directory = Some("/tmp/shots".into())));
+        assert_eq!(report.applied, vec!["screenshot folder".to_string()]);
+        assert_eq!(wm.config.screenshot_directory.as_deref(), Some("/tmp/shots"));
+        // Cleared again.
+        wm.apply_saved_config(&two_source_config());
+        assert_eq!(wm.config.screenshot_directory, None);
+    }
+
+    #[test]
+    fn live_apply_toggle_window_of_the_first_source() {
+        let mut running = two_source_config();
+        running.devices[0].kvm = Some(project_x_config::KvmConfig::default());
+        let mut wm = wm_running(running.clone());
+        let mut saved = running.clone();
+        saved.devices[0].kvm.as_mut().unwrap().toggle_window = 2.5;
+        let report = wm.apply_saved_config(&saved);
+        assert_eq!(report.applied, vec!["KVM toggle window".to_string()]);
+        assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
+        // Source 2 gains a KVM block with its own window.
+        saved.devices[1].kvm = Some(project_x_config::KvmConfig { toggle_window: 9.0, ..Default::default() });
+        let report = wm.apply_saved_config(&saved);
+        // Adding a KVM block to source 2 is a port change (restart), not a toggle change.
+        assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
+        assert_eq!(report.restart, vec!["KVM port of \"B\"".to_string()]);
+    }
+
+    #[test]
+    fn live_apply_color_settings_rebuild_the_per_source_tables() {
+        let mut wm = wm_running(two_source_config());
+        wm.set_device_matrices(vec![device_manager::YuvColorMatrix::Bt601; 2]);
+        wm.set_device_ranges(vec![device_manager::YuvColorRange::Full; 2]);
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.devices[1].yuv_color_matrix = device_manager::YuvColorMatrix::Bt709;
+            c.devices[1].yuv_color_range = device_manager::YuvColorRange::Limited;
+        }));
+        assert_eq!(report.applied, vec!["colour settings".to_string()]);
+        assert!(report.restart.is_empty());
+        assert_eq!(wm.device_matrices, vec![device_manager::YuvColorMatrix::Bt601, device_manager::YuvColorMatrix::Bt709]);
+        assert_eq!(wm.device_ranges, vec![device_manager::YuvColorRange::Full, device_manager::YuvColorRange::Limited]);
+    }
+
+    #[test]
+    fn live_apply_gamestream_source_colours_stay_forced() {
+        let mut cfg = two_source_config();
+        cfg.devices[1].by_id.clear();
+        cfg.devices[1].gamestream = Some(project_x_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+        let mut wm = wm_running(cfg.clone());
+        let mut saved = cfg;
+        saved.devices[0].yuv_color_matrix = device_manager::YuvColorMatrix::Bt709;
+        wm.apply_saved_config(&saved);
+        assert_eq!(wm.device_matrices[1], device_manager::YuvColorMatrix::Bt709);
+        assert_eq!(wm.device_ranges[1], device_manager::YuvColorRange::Limited);
+    }
+
+    #[test]
+    fn live_apply_reports_restart_reasons_and_keeps_running_baseline() {
+        let mut wm = wm_running(two_source_config());
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.window.width = 800;
+            c.input.feed_menu_key = "F4".into();
+        }));
+        assert_eq!(report.applied, vec!["hotkeys".to_string()]);
+        assert_eq!(report.restart, vec!["window settings".to_string()]);
+        // A later hotkey-only save still reports the pending window change.
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.window.width = 800;
+            c.input.feed_menu_key = "F7".into();
+        }));
+        assert_eq!(report.restart, vec!["window settings".to_string()]);
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F7));
+        assert_eq!(wm.running_config.window.width, two_source_config().window.width);
+    }
+
+    #[test]
+    fn live_apply_source_changes_are_restart_only_with_a_reason_and_leave_runtime_alone() {
+        let mut wm = wm_running(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1;
+        let report = wm.apply_saved_config(&saved_with(|c| {
+            c.devices.reverse();
+            c.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        }));
+        assert_eq!(report.restart, vec!["sources changed".to_string()]);
+        assert_eq!(wm.active_feed, 1);
+        assert_eq!(wm.device_names, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(wm.device_count, 2);
+    }
+
+    #[test]
+    fn hotkey_only_save_applies_without_a_restart_prompt() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
+        assert!(!wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4), "live without restart");
+    }
+
+    #[test]
+    fn window_save_lists_its_reason_and_a_later_hotkey_save_keeps_it() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_config_path(path.clone(), None);
+        wm.open_settings_panel(Section::Sources);
+
+        wm.settings_panel.working_mut().window.width = 800;
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert!(wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
+
+        wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
+        wm.settings_panel.mark_edited();
+        wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+        wait_for_save(&mut wm);
+        assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
+        assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
+        assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4));
     }
 
     #[test]

@@ -26,9 +26,10 @@ pub mod sources_list;
 pub mod config_save;
 pub mod settings_sections;
 pub mod welcome;
+pub mod live_apply;
 pub mod telemetry;
 
-pub use kvm_manager::{KvmManager, TargetKvmState};
+pub use kvm_manager::{KvmManager, RemovedTarget, TargetKvmState};
 
 /// Global event loop proxy for signal handlers.
 /// Set by WindowManager::run() when the winit event loop starts.

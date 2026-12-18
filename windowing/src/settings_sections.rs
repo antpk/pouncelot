@@ -359,7 +359,7 @@ fn section(
             }
             changed = body(ui);
             ui.add_space(6.0 * s);
-            note(ui, s, "Changes apply after Save and a restart.");
+            note(ui, s, "Changes apply when you save; the footer lists any that need a restart.");
         });
     changed
 }

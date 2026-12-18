@@ -15,6 +15,7 @@ use project_x_config::{AppConfig, FieldError};
 use winit::keyboard::KeyCode;
 
 use crate::input::{ModifiersState, ParsedKey};
+use crate::live_apply::ApplyReport;
 use crate::overlay::{ui_scale, OVERLAY_TEXT, OVERLAY_TEXT_DIM};
 use crate::settings_sections::{self, SectionsState};
 use crate::sources_list::{self, RemovedSource};
@@ -117,8 +118,9 @@ pub struct SettingsPanel {
     /// The file changed on disk since the panel last saw it: the
     /// "Overwrite / Cancel" prompt is showing.
     conflict: bool,
-    /// A save succeeded: the footer offers "Restart now".
-    restart_needed: bool,
+    /// What the last successful save left pending: the footer lists
+    /// `restart` and offers "Restart now" only while it is non-empty.
+    report: ApplyReport,
     /// Global sections' UI state (armed hotkey capture field).
     sections: SectionsState,
     /// State of the Sources section.
@@ -236,8 +238,15 @@ impl SettingsPanel {
         self.conflict
     }
 
+    /// Whether something saved still needs a restart to take effect.
     pub fn restart_needed(&self) -> bool {
-        self.restart_needed
+        !self.report.restart.is_empty()
+    }
+
+    /// What the last successful save applied live and what still waits for a
+    /// restart.
+    pub fn apply_report(&self) -> &ApplyReport {
+        &self.report
     }
 
     /// Selected source row.
@@ -459,7 +468,10 @@ impl SettingsPanel {
     /// The owner reports the outcome of a save. On success the working copy
     /// becomes the new baseline and, if the save came from the prompt, the
     /// panel closes.
-    pub fn on_save_result(&mut self, result: Result<(), String>) -> PanelAction {
+    ///
+    /// `report` says what the save applied live and what still needs a
+    /// restart (ignored on failure; the previous report stays).
+    pub fn on_save_result(&mut self, result: Result<(), String>, report: ApplyReport) -> PanelAction {
         self.saving = false;
         self.conflict = false;
         match result {
@@ -468,7 +480,7 @@ impl SettingsPanel {
                 self.original_fingerprint = fingerprint(&self.original);
                 self.dirty = false;
                 self.status = Some(Ok(()));
-                self.restart_needed = true;
+                self.report = report;
                 // The removal can no longer be undone once saved.
                 self.sources.removed = None;
                 self.sources.confirm_remove = false;
@@ -705,9 +717,14 @@ impl SettingsPanel {
                 let label = format!("{n} problem{} - fix before saving", if n == 1 { "" } else { "s" });
                 ui.label(egui::RichText::new(label).size(20.0 * s).color(ERROR_COLOR));
             } else {
+                let pending = restart_summary(&self.report.restart);
                 match &self.status {
+                    Some(Ok(())) if self.report.restart.is_empty() => {
+                        ui.label(egui::RichText::new("Applied").size(20.0 * s).color(ACCENT));
+                    }
                     Some(Ok(())) => {
-                        ui.label(egui::RichText::new("Saved \u{b7}").size(20.0 * s).color(ACCENT));
+                        let label = format!("Saved \u{b7} {pending}");
+                        self.render_pending_label(ui, &label, button_size.x, s, ACCENT);
                     }
                     Some(Err(message)) => {
                         ui.label(egui::RichText::new(message.as_str()).size(20.0 * s).color(ERROR_COLOR));
@@ -715,10 +732,13 @@ impl SettingsPanel {
                     None if self.dirty => {
                         ui.label(egui::RichText::new("Unsaved changes").size(20.0 * s).color(OVERLAY_TEXT_DIM));
                     }
+                    None if !self.report.restart.is_empty() => {
+                        self.render_pending_label(ui, &pending, button_size.x, s, OVERLAY_TEXT_DIM);
+                    }
                     None => {}
                 }
             }
-            if self.restart_needed {
+            if self.restart_needed() {
                 let restart = ui.add(
                     egui::Button::new(text("Restart now").color(Color32::BLACK))
                         .fill(ACCENT)
@@ -732,6 +752,18 @@ impl SettingsPanel {
         action
     }
 
+    /// One truncated footer line (full text on hover) that leaves room for
+    /// the "Restart now" button to its right.
+    fn render_pending_label(&self, ui: &mut egui::Ui, text: &str, reserve: f32, s: f32, color: Color32) {
+        let max_width = (ui.available_width() - reserve - ui.spacing().item_spacing.x * 2.0).max(120.0 * s);
+        ui.scope(|ui| {
+            ui.set_max_width(max_width);
+            let full = self.report.restart.join(", ");
+            ui.add(egui::Label::new(egui::RichText::new(text).size(20.0 * s).color(color)).truncate())
+                .on_hover_text(format!("Restart needed for: {full}"));
+        });
+    }
+
     /// Inline list of the validation problems that belong to this section.
     fn render_section_errors(&self, ui: &mut egui::Ui, s: f32) {
         for error in self.errors.iter().filter(|e| section_for_path(&e.path) == self.section) {
@@ -742,6 +774,16 @@ impl SettingsPanel {
             );
         }
     }
+}
+
+/// "Restart needed for: a, b" (at most three reasons, then "+N more").
+fn restart_summary(reasons: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = format!("Restart needed for: {}", reasons.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "));
+    if reasons.len() > SHOWN {
+        text.push_str(&format!(" +{} more", reasons.len() - SHOWN));
+    }
+    text
 }
 
 /// What a click or key in the Sources section asks for; applied after the
@@ -1731,7 +1773,7 @@ mod tests {
         panel.request_close();
         assert_eq!(panel.confirm(ConfirmChoice::Save), PanelAction::SaveRequested);
         assert!(panel.is_open(), "stays open until the save reports back");
-        assert_eq!(panel.on_save_result(Ok(())), PanelAction::Closed);
+        assert_eq!(panel.on_save_result(Ok(()), ApplyReport::default()), PanelAction::Closed);
         assert!(!panel.is_open());
     }
 
@@ -1792,10 +1834,51 @@ mod tests {
         panel.set_saving();
         assert!(panel.is_saving());
         assert_eq!(panel.request_save(), PanelAction::None);
-        assert_eq!(panel.on_save_result(Ok(())), PanelAction::None);
+        let report = ApplyReport {
+            applied: vec!["hotkeys".to_string()],
+            restart: vec!["sources changed".to_string()],
+        };
+        assert_eq!(panel.on_save_result(Ok(()), report.clone()), PanelAction::None);
         assert!(!panel.is_saving() && !panel.is_dirty());
         assert!(panel.restart_needed());
+        assert_eq!(panel.apply_report(), &report);
         assert_eq!(panel.status(), Some(&Ok(())));
+    }
+
+    #[test]
+    fn save_without_pending_restart_needs_no_restart_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].target_fps = Some(30);
+        panel.mark_edited();
+        panel.set_saving();
+        let report = ApplyReport { applied: vec!["hotkeys".to_string()], restart: Vec::new() };
+        assert_eq!(panel.on_save_result(Ok(()), report), PanelAction::None);
+        assert!(!panel.restart_needed());
+        assert_eq!(panel.status(), Some(&Ok(())));
+    }
+
+    #[test]
+    fn failed_save_keeps_the_pending_restart_from_an_earlier_save() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].enabled = false;
+        panel.mark_edited();
+        panel.set_saving();
+        let report = ApplyReport { applied: Vec::new(), restart: vec!["pipeline".to_string()] };
+        panel.on_save_result(Ok(()), report.clone());
+        panel.working_mut().devices[1].enabled = false;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_result(Err("disk full".to_string()), ApplyReport::default());
+        assert_eq!(panel.apply_report(), &report);
+        assert!(panel.restart_needed());
+    }
+
+    #[test]
+    fn restart_summary_lists_three_reasons_then_counts_the_rest() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(restart_summary(&r(&["a"])), "Restart needed for: a");
+        assert_eq!(restart_summary(&r(&["a", "b", "c"])), "Restart needed for: a, b, c");
+        assert_eq!(restart_summary(&r(&["a", "b", "c", "d", "e"])), "Restart needed for: a, b, c +2 more");
     }
 
     #[test]
@@ -1873,7 +1956,7 @@ mod tests {
         assert_eq!(panel.working().devices.len(), 3);
 
         panel.apply_sources_action(SourcesAction::ConfirmRemove);
-        panel.on_save_result(Ok(()));
+        panel.on_save_result(Ok(()), ApplyReport::default());
         assert!(panel.sources.removed.is_none());
         assert_eq!(panel.working().devices.len(), 2);
     }
@@ -2059,7 +2142,7 @@ mod tests {
         panel.mark_edited();
         panel.request_close();
         panel.confirm(ConfirmChoice::Save);
-        assert_eq!(panel.on_save_result(Err("bad".to_string())), PanelAction::None);
+        assert_eq!(panel.on_save_result(Err("bad".to_string()), ApplyReport::default()), PanelAction::None);
         assert!(panel.is_open() && panel.is_dirty());
         assert_eq!(panel.status(), Some(&Err("bad".to_string())));
         // The failed save must not turn a later Esc into a close.
@@ -2074,7 +2157,7 @@ mod tests {
         panel.working_mut().input.cursor_dot = false;
         panel.mark_edited();
         assert_eq!(panel.request_save(), PanelAction::SaveRequested);
-        assert_eq!(panel.on_save_result(Ok(())), PanelAction::None);
+        assert_eq!(panel.on_save_result(Ok(()), ApplyReport::default()), PanelAction::None);
         assert!(!panel.is_dirty());
         assert_eq!(panel.request_close(), PanelAction::Closed);
     }

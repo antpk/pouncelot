@@ -185,6 +185,13 @@ impl InputManager {
         }
     }
 
+    /// Replace the runtime config (live settings apply). Modifier state, the
+    /// debouncer and the currently active edges are kept, so a save never
+    /// drops a held modifier or fakes an edge exit.
+    pub fn set_config(&mut self, config: InputConfig) {
+        self.config = config;
+    }
+
     pub fn update_modifiers(&mut self, modifiers: ModifiersState) {
         self.modifiers = modifiers;
     }

@@ -233,21 +233,7 @@ fn use_mock_capture() -> bool {
 
 /// Name and kind of one configured feed, as the overlay's feeds list shows it.
 fn feed_info(device: &project_x_config::ConfigDevice) -> windowing::FeedInfo {
-    use project_x_config::GameStreamCodec;
-    let kind = match &device.gamestream {
-        None => windowing::FeedKind::Capture,
-        Some(gs) => windowing::FeedKind::Network {
-            host: gs.host.clone(),
-            port: gs.port,
-            codec: match gs.codec {
-                GameStreamCodec::Auto => None,
-                GameStreamCodec::H264 => Some("H.264".to_string()),
-                GameStreamCodec::Hevc => Some("HEVC".to_string()),
-                GameStreamCodec::Av1 => Some("AV1".to_string()),
-            },
-        },
-    };
-    windowing::FeedInfo { name: device.name.clone(), kind }
+    windowing::live_apply::feed_info(device)
 }
 
 /// Whether a GameStream setup failure is terminal for the automatic
