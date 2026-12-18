@@ -151,7 +151,7 @@ pub fn merge_live(running: &AppConfig, new: &AppConfig) -> AppConfig {
         }
         if let (Some(rk), Some(nk)) = (dev.kvm.as_mut(), nd.kvm.as_ref()) {
             // Only a value the gesture detector accepts becomes the baseline.
-            if nk.toggle_window.is_finite() && nk.toggle_window >= 0.0 {
+            if std::time::Duration::try_from_secs_f64(nk.toggle_window).is_ok() {
                 rk.toggle_window = nk.toggle_window;
             }
             rk.default_mode = nk.default_mode.clone();
