@@ -124,3 +124,51 @@ covers = ["R1"]
 after = [{ ticket = 3, needs = "the capture card editor" }]
 hitl = false
 risk = "low"
+
+# Batch 4 = ids 10-12: several copies side by side (2026-12-18). Each window
+# stays its own process (a stuck card or crash only takes down that window);
+# copies coordinate through OS lock files and config.yaml change events.
+
+[[entry]]
+id = 10
+type = "story"
+title = "Device claims: a card or KVM port is used by one copy at a time, and the user is told"
+description = """Context: on my-desktop a second copy opened while another still held the Elgato 4K X and showed a black screen; open errors are only logged today (cli_interface main.rs create_capture_for_feed / 'run loop).
+- device_manager/src/claims.rs (libc is already a dep): `DeviceClaim` = exclusive non-blocking flock (LOCK_EX|LOCK_NB) on `$XDG_RUNTIME_DIR/project-x/claims/<key>.lock` (fallback `/tmp/project-x-<uid>/claims/`), where key is the claimed path (by_id or serial path) with '/' replaced by '_'. Write this process's pid into the file after locking. `try_claim(path) -> Result<DeviceClaim, ClaimError>` with `ClaimError::Busy { pid: Option<u32> }` and `ClaimError::Io(String)`; `claimed_elsewhere(path) -> bool` (try-lock then release at once; false on Io errors). Dropping the claim releases it; the OS releases it if the process dies. An Io error never blocks capture (log and carry on unclaimed).
+- Capture thread (cli_interface): take the claim for a V4L2 source before opening it and keep it alive exactly as long as the capture (drop it with the capture, including Recreate and idle). Busy at startup: stay idle and report it. Busy on a switch: keep the current feed (existing Err path) and report it. Do not open that source's audio input while busy (use the audio placeholder).
+- Tell the user: add a capture-status message the capture thread pushes to the window (new WindowCommand variant, e.g. SetCaptureProblem(Option<String>)), shown centered on the video area in the overlay. Texts: "<name> is in use in another Project X window" for Busy, "Can't open <name>: <error>" for any other open failure; cleared when a feed starts. A rejected switch shows the text briefly (about 3 s) while the old feed keeps playing.
+- KVM: input_forwarder worker takes a claim on the serial path before serialport open; Busy is treated like an open failure (existing 5 s retry, WorkerError::SerialOpen with text "in use in another Project X window"). Only the open path changes: never touch CH9329 configuration code (SET_PARA_CFG / config sync).
+- F2 list: a capture-card row whose device is claimed by another copy shows a gray dot and the suffix " · in another window". Check claims on a worker thread when the list opens and every 2 s while it stays open (never on the winit callback), delivered as a new FeedStatusEvent. The active feed of this copy is never shown as claimed elsewhere."""
+verify = "Unit tests in device_manager: a second try_claim on the same path returns Busy with the holder pid (use a child process or a second fd: flock is per open file description); claim released on drop; claimed_elsewhere true while held by another fd and false after; Io fallback path. cli_interface test with mock capture: a pre-held claim on the source path makes startup idle and pushes the Busy message; switching to a claimed feed keeps the old feed. windowing test: the F2 row of a claimed card renders the suffix. make native-test passes."
+covers = ["R1"]
+after = []
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Open a source in a new window"
+description = """- cli_interface: new flag `--source <name|number>` (exact name, else case-insensitive name, else 1-based number) chooses the starting source instead of state.yaml; an unknown value logs a warning and falls back to state.yaml. A copy started with --source does not write state.yaml on feed switches (no StateSaver), so the main copy's remembered source is unchanged. Add it to --help.
+- windowing: `spawn_new_window(source_name)` starts another copy: exe = `$APPIMAGE` when set and non-empty (a new process gets its own mount, unlike the same-PID exec in restart_if_requested), else current_exe; args `--source <name>`; inherit env (PROJECT_X_CONFIG etc.); stdin/stdout null, stderr inherited. Run the spawn and a wait() for the child on a short-lived thread so the event loop never blocks and no zombie is left. Never reuse restart_if_requested / restart_exe for this.
+- F2 list: each source row gets an "open in new window" affordance: a small "⧉" button at the right edge of the row (click), and Shift+Enter on the selected row. Not offered on this copy's active row or on a row claimed by another copy (ticket 10); attempting it there does nothing. New Pick variant (e.g. Pick::NewWindow(usize)) resolved like Pick::Feed. The list closes after spawning; show a short "Opening <name> in a new window" message."""
+verify = "Unit tests: --source parsing by exact name, case-insensitive name, number, unknown value; a --source copy has no StateSaver; spawn command uses APPIMAGE when set and current_exe otherwise, with the right args (test the command builder, not a real spawn); Pick::NewWindow resolution and Shift+Enter; the button is absent on the active and claimed rows. overlay_gpu_render PNG of the F2 list with the button reviewed. make native-test passes."
+covers = ["R1"]
+after = [{ ticket = 10, needs = "claimed-row status to hide the action" }]
+hitl = true
+risk = "low"
+
+[[entry]]
+id = 12
+type = "story"
+title = "Settings saved in one window apply in the others"
+description = """- Watch config.yaml for changes with OS file notifications (the `notify` crate in windowing, or inotify via libc), event-driven: no polling timer. Watch the config directory (saves are tmp + rename) and react only to events for the config file name. Watcher on its own thread; never block the winit callback.
+- On a change: compare `fingerprint(path)` with this copy's `config_snapshot`; equal means it was our own save, ignore. Otherwise load_config on the worker thread; on success send the config to the window (event loop proxy, new WindowCommand variant e.g. ConfigChangedOnDisk(Box<AppConfig>, ConfigFingerprint)); on a load error log a warning and keep running config.
+- Window: apply it exactly like a successful own save (apply_saved_config, then full_config and config_snapshot updated), so live changes take effect and restart-only ones are listed. Show a short overlay message "Settings updated from another window" (plus "· restart needed for: …" when the report has restart reasons).
+- Settings panel open: not dirty → reload its working copy from the new config; dirty → keep the user's edits and show "Settings changed in another window" with Reload / Keep editing (reuse the existing changed-on-disk conflict UI where possible; Keep editing then saving goes through the existing Overwrite path).
+- Coalesce bursts: one apply per change even if the OS sends several events. state.yaml is not synced (each copy keeps its own source)."""
+verify = "Unit tests: own-save fingerprint is ignored; an external write (tmp + rename into the dir) produces exactly one ConfigChangedOnDisk; an invalid file is ignored with a warning; the window applies a hotkey change live from the event; a dirty panel keeps edits and shows the prompt, a clean one reloads. make native-test passes."
+covers = ["R1", "R4"]
+after = []
+hitl = true
+risk = "medium"
