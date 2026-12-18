@@ -1,3 +1,11 @@
+---
+title: "Capture card editor and KVM fields"
+type: feature
+ticket: "3,4"
+created: "2026-12-17"
+status: done
+---
+
 # Plan — Settings card editor + add-source chooser + KVM section (tickets 3 & 4)
 
 Branch: `feat/settings-card-editor` (base f51879c).
