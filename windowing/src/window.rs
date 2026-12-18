@@ -2205,6 +2205,24 @@ impl WindowManager {
     /// button mask leaked into the NEW target's first report. A retry after
     /// the switch would deliver a stale release to the NEW target, which never
     /// saw the key presses, so nothing is re-armed here.
+    /// A pending old-target ReleaseAll on the channel the (new) active
+    /// target also uses becomes the active target's own pending release, so
+    /// it is ordered with that target's input instead of firing after a
+    /// later key press and releasing a held key.
+    fn reclaim_pending_release_for_active(&mut self) {
+        if self.pending_old_target_releases.is_empty() {
+            return;
+        }
+        if let Some(new_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
+            let before = self.pending_old_target_releases.len();
+            self.pending_old_target_releases
+                .retain(|p| !p.same_channel(new_sink.as_ref()));
+            if self.pending_old_target_releases.len() != before {
+                self.pending_release_all = true;
+            }
+        }
+    }
+
     fn flush_release_before_target_change(&mut self) {
         let kvm_busy = self.kvm_active_state()
             || self.kvm_mouse_buttons != 0
@@ -2300,6 +2318,9 @@ impl WindowManager {
                 .any(|(from, to)| *from == old_active_name && *to == new_active_name);
         let active_changed = new_rt.is_empty() || !same_source;
         if active_changed {
+            // The old feed's app menu belongs to a source that is gone; the
+            // capture thread publishes the new feed's list once it connects.
+            self.set_app_list(false, Vec::new(), None);
             self.panel_resume_kvm = false;
         }
 
@@ -2342,6 +2363,7 @@ impl WindowManager {
         }
         // KVM state is per target: the new one may be Passive.
         self.sync_shortcut_inhibit();
+        self.reclaim_pending_release_for_active();
 
         // The target changed: clear accumulated mouse state (the stale
         // position and pending deltas belong to the previous target) and
@@ -2522,16 +2544,7 @@ impl WindowManager {
             // AFTER a fresh key press and release a key the user is holding.
             // Hand it to the current target's must-deliver ReleaseAll instead,
             // which key presses supersede.
-            if !self.pending_old_target_releases.is_empty() {
-                if let Some(new_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
-                    let before = self.pending_old_target_releases.len();
-                    self.pending_old_target_releases
-                        .retain(|p| !p.same_channel(new_sink.as_ref()));
-                    if self.pending_old_target_releases.len() != before {
-                        self.pending_release_all = true;
-                    }
-                }
-            }
+            self.reclaim_pending_release_for_active();
 
             // Target changed: clear accumulated mouse state (the stale
             // position and pending deltas belong to the previous target) and
@@ -7244,10 +7257,13 @@ mod tests {
         wm.set_device_names(vec!["A".into(), "B".into()]);
         wm.active_feed = 1; // running on B
         wm.panel_resume_kvm = true;
+        wm.set_app_list(true, vec![crate::app_menu::AppMenuItem { app_id: 1, title: "Desktop".into() }], Some("Desktop".into()));
         let (tx, rx) = crossbeam::channel::unbounded();
         wm.set_feed_switch_tx(tx);
 
         let report = wm.apply_saved_config(&saved_with(|c| c.devices.retain(|d| d.name != "B")));
+        assert!(!wm.app_menu.feed_active, "the removed host's app menu is cleared");
+        assert_eq!(wm.app_menu.current, None);
 
         assert_eq!(report.restart, Vec::<String>::new());
         assert_eq!(wm.active_feed(), 0, "active falls back to feed 0");

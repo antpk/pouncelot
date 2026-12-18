@@ -540,13 +540,20 @@ impl SettingsPanel {
         let mut action = PanelAction::None;
 
         // Dim the video behind the modal. Sense::click swallows pointer input.
-        egui::Area::new(egui::Id::new("settings-backdrop"))
+        let backdrop = egui::Area::new(egui::Id::new("settings-backdrop"))
             .order(Order::Foreground)
             .fixed_pos(viewport.min)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(viewport.size(), Sense::click_and_drag());
                 ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(90));
             });
+        // egui raises a pressed Area to the top of its Order: a click on the
+        // backdrop would cover the panel (same Order) and lock it under the
+        // dim. Put the panel back on top.
+        let backdrop_layer = backdrop.response.layer_id;
+        if ctx.memory(|m| m.areas().top_layer_id(Order::Foreground)) == Some(backdrop_layer) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel")));
+        }
 
         if std::mem::take(&mut self.raise_pending) {
             ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-backdrop")));
@@ -2422,6 +2429,36 @@ mod tests {
             ctx.layer_id_at(centre),
             Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
             "a re-opened panel is above stale layers"
+        );
+    }
+
+    /// Regression: with panel and backdrop in the same Order, a click on the
+    /// backdrop made egui raise it above the panel, locking the panel.
+    #[test]
+    fn clicking_the_backdrop_keeps_the_panel_on_top() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let corner = Pos2::new(5.0, 5.0);
+        let mut panel = opened();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                panel.render(ctx);
+            });
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(corner), button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![]);
+        assert_eq!(
+            ctx.layer_id_at(screen.center()),
+            Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
         );
     }
 

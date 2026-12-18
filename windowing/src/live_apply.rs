@@ -117,13 +117,27 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
     if sources_live {
         // A new capture card with audio on needs a restart: its audio input
         // cannot be opened by the live path yet.
+        let mut new_audio: Vec<String> = Vec::new();
         for name in diff_sources(&running.devices, &new.devices, None).added {
             let Some(d) = new.devices.iter().find(|d| d.name == name) else {
                 continue;
             };
             if d.gamestream.is_none() && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
+                new_audio.push(name);
             }
+        }
+        // merge_live records a new card's audio as off (it plays silence),
+        // which also shows up as the generic audio reason. Keep only the
+        // specific one unless another source's audio changed too.
+        let other_audio_change = runtime_devices(&merged).iter().any(|m| {
+            !new_audio.contains(&m.name)
+                && new.devices.iter().find(|n| n.enabled && n.name == m.name).is_some_and(|n| {
+                    m.audio_enabled != n.audio_enabled || m.audio_input_device != n.audio_input_device
+                })
+        });
+        if !new_audio.is_empty() && !other_audio_change {
+            restart_reasons.retain(|r| r != REASON_AUDIO);
         }
     }
     ApplyPlan { live, restart_reasons }
@@ -144,7 +158,8 @@ fn serial_kvm(d: &ConfigDevice) -> bool {
 /// own live changes or restart reasons.
 fn runtime_list_changed(running: &AppConfig, new: &AppConfig) -> bool {
     let diff = diff_sources(&running.devices, &new.devices, None);
-    if !diff.added.is_empty() || !diff.removed.is_empty() || diff.reordered {
+    // A rename alone changes the names the window and capture thread use.
+    if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.renamed.is_empty() || diff.reordered {
         return true;
     }
     let pipeline_changed = |old: &ConfigDevice, kept: &ConfigDevice| !same_pipeline_config(old, kept);
@@ -246,14 +261,24 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
                         .find(|(_, to)| *to == dev.name)
                         .and_then(|(from, _)| running.devices.iter().find(|d| &d.name == from))
                 });
+            // A card that was not running before (new, or just enabled) has
+            // no audio stream until restart; it plays silence. Record audio
+            // as off in the running baseline so the restart reason persists
+            // across later saves instead of vanishing after one.
+            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev.gamestream.is_none() && dev.is_audio_enabled() {
+                dev.audio_enabled = Some(false);
+            }
             let Some(rd) = rd else {
-                continue; // genuinely new source: everything comes from `new`
+                continue; // genuinely new source: everything else comes from `new`
             };
+            if !rd.enabled {
+                continue; // was not running: nothing of it was read at startup
+            }
             // Audio selection is read per source: keep the running value so a
             // pending change stays pending.
             dev.audio_enabled = rd.audio_enabled;
             dev.audio_input_device = rd.audio_input_device.clone();
-            if first_running.as_deref() == Some(dev.name.as_str()) {
+            if first_running.as_deref() == Some(rd.name.as_str()) {
                 // Brightness/contrast are read only for the first source, at
                 // startup; other sources' values are unread and `new`'s just
                 // apply (same as the restart path below).
@@ -702,6 +727,41 @@ mod tests {
 
     fn assert_nothing(p: &ApplyPlan) {
         assert_eq!(p, &ApplyPlan::default());
+    }
+
+    // ---- review fixes (live sources) ----
+
+    #[test]
+    fn rename_alone_applies_sources_live() {
+        let mut new = base();
+        new.devices[1].name = "Xbox".into();
+        let p = plan_with(&base(), &new, true);
+        assert!(p.live.contains(&LiveChange::Sources), "{p:?}");
+        assert!(p.restart_reasons.is_empty(), "{p:?}");
+        assert_eq!(merge_live_with(&base(), &new, true).devices[1].name, "Xbox");
+    }
+
+    #[test]
+    fn new_card_audio_reason_survives_a_later_save() {
+        let mut new = base();
+        new.devices.push(dev("Cam", "/dev/v4l/by-id/c"));
+        let p1 = plan_with(&base(), &new, true);
+        assert!(p1.restart_reasons.iter().any(|r| r.contains("Cam")), "{p1:?}");
+        // The running baseline after that save, then an unrelated save.
+        let running = merge_live_with(&base(), &new, true);
+        let mut later = new.clone();
+        later.input.feed_menu_key = "F4".into();
+        let p2 = plan_with(&running, &later, true);
+        assert!(!p2.restart_reasons.is_empty(), "audio of the new card still needs a restart: {p2:?}");
+    }
+
+    #[test]
+    fn renaming_the_first_source_keeps_its_brightness_reason() {
+        let mut new = base();
+        new.devices[0].name = "Desk".into();
+        new.devices[0].contrast = Some(1.5);
+        let p = plan_with(&base(), &new, true);
+        assert!(p.restart_reasons.contains(&REASON_BRIGHTNESS_CONTRAST.to_string()), "{p:?}");
     }
 
     // ---- Stage A: classifier ----

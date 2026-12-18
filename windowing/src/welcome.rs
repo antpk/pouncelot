@@ -234,13 +234,20 @@ impl WelcomeScreen {
         let viewport = ctx.content_rect();
 
         // Dim everything behind the modal; click_and_drag swallows input.
-        egui::Area::new(egui::Id::new("welcome-backdrop"))
+        let backdrop = egui::Area::new(egui::Id::new("welcome-backdrop"))
             .order(Order::Foreground)
             .fixed_pos(viewport.min)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(viewport.size(), Sense::click_and_drag());
                 ui.painter().rect_filled(rect, 0.0, BACKDROP);
             });
+        // egui raises a pressed Area to the top of its Order: a click on the
+        // backdrop would cover the panel (same Order) and lock it under the
+        // dim. Put the panel back on top.
+        let backdrop_layer = backdrop.response.layer_id;
+        if ctx.memory(|m| m.areas().top_layer_id(Order::Foreground)) == Some(backdrop_layer) {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-panel")));
+        }
 
         if std::mem::take(&mut self.raise_pending) {
             ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-backdrop")));
