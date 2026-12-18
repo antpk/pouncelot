@@ -117,7 +117,7 @@ pub struct WindowManager {
     /// instability indicator (yellow border) when drop rate is high.
     drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Sender for feed switch commands to the capture thread.
-    feed_switch_tx: Option<crossbeam::channel::Sender<usize>>,
+    feed_switch_tx: Option<crossbeam::channel::Sender<crate::live_apply::CaptureCommand>>,
     /// Number of configured capture devices (for cycling bounds).
     device_count: usize,
     /// Whether the cursor is currently visible.
@@ -860,7 +860,7 @@ impl WindowManager {
     }
 
     /// Set the feed switch sender for communicating with the capture thread.
-    pub fn set_feed_switch_tx(&mut self, tx: crossbeam::channel::Sender<usize>) {
+    pub fn set_feed_switch_tx(&mut self, tx: crossbeam::channel::Sender<crate::live_apply::CaptureCommand>) {
         self.feed_switch_tx = Some(tx);
     }
 
@@ -2302,13 +2302,13 @@ impl WindowManager {
             self.update_kvm_connection_status();
             // Send feed switch command to capture thread (non-blocking - drop if channel full)
             if let Some(ref tx) = self.feed_switch_tx {
-                let _ = tx.try_send(device_index);
+                let _ = tx.try_send(crate::live_apply::CaptureCommand::Switch(device_index));
             }
         } else if let Some(ref tx) = self.feed_switch_tx {
             // Re-selecting the active feed: forward it anyway. The capture
             // thread ignores it unless the feed is a GameStream feed whose
             // session has died, in which case it reconnects.
-            let _ = tx.try_send(device_index);
+            let _ = tx.try_send(crate::live_apply::CaptureCommand::Switch(device_index));
         }
     }
 

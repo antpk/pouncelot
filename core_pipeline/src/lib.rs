@@ -960,8 +960,8 @@ mod tests {
     fn test_capture_and_split_planes_exhausted_provider_is_end_of_stream() {
         let mut capture = VideoCapture::new_mock(2);
 
-        // Mock frames are empty (zero-dimension) Video frames — the call
-        // must stay a non-error "no frame yet" while the provider is alive.
+        // Mock frames are valid YUV420P frames — the call must deliver a
+        // Frame while the provider is alive.
         for _ in 0..2 {
             let result = capture_and_split_planes(&mut capture);
             assert!(
@@ -969,7 +969,10 @@ mod tests {
                 "frame while provider alive must be Ok, got {:?}",
                 result.err()
             );
-            assert!(matches!(result.unwrap(), CaptureOutcome::NoFrameYet));
+            assert!(
+                matches!(result.unwrap(), CaptureOutcome::Frame(_, _, _, _)),
+                "mock frames must be delivered while the provider is alive"
+            );
         }
 
         // Provider exhausted → EndOfStream, not Err, not NoFrameYet.
