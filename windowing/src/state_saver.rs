@@ -67,6 +67,20 @@ const CHANNEL_CAPACITY: usize = 4;
 /// Minimum time between saves (debounce interval).
 const DEBOUNCE_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How often an idle background thread checks the stop flag.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the background thread waits for the next request: the rest of
+/// the debounce window while a save is pending, otherwise one stop-flag poll.
+/// Never longer than `STOP_POLL_INTERVAL`, so `stop()` returns promptly.
+fn wait_timeout(pending: bool, since_last_save: Option<Duration>) -> Duration {
+    let wait = match (pending, since_last_save) {
+        (true, Some(elapsed)) => DEBOUNCE_INTERVAL.saturating_sub(elapsed),
+        _ => STOP_POLL_INTERVAL,
+    };
+    wait.min(STOP_POLL_INTERVAL)
+}
+
 /// A save request sent from the GTK thread to the background thread.
 struct SaveRequest {
     /// The feed index to save.
@@ -170,10 +184,12 @@ impl StateSaver {
         let mut pending_feed: Option<usize> = None;
 
         loop {
-            // Wait for next request or debounce timeout
-            let timeout = last_save
-                .map(|t| t.elapsed())
-                .unwrap_or(DEBOUNCE_INTERVAL);
+            // Wait for the next request, the end of the debounce window when a
+            // save is pending, or a short poll so `stop()` is seen promptly.
+            // (This used to wait for the time since the last save, which grew
+            // without bound: hours after the last save, closing the window
+            // hung in `stop()` with the capture card still open.)
+            let timeout = wait_timeout(pending_feed.is_some(), last_save.map(|t| t.elapsed()));
 
             let recv_result = rx.recv_timeout(timeout.max(Duration::from_millis(10)));
 
@@ -355,6 +371,33 @@ mod tests {
 
         let loaded = device_manager::load_state(&path);
         assert_eq!(loaded, Some(7));
+    }
+
+    #[test]
+    fn wait_timeout_is_bounded_long_after_the_last_save() {
+        // Hours after the last save the wait must stay short, or stop() hangs.
+        let hours = Some(Duration::from_secs(3 * 3600));
+        assert_eq!(wait_timeout(false, hours), STOP_POLL_INTERVAL);
+        assert_eq!(wait_timeout(true, hours), Duration::ZERO);
+        assert_eq!(wait_timeout(false, None), STOP_POLL_INTERVAL);
+        assert_eq!(wait_timeout(true, Some(Duration::from_millis(450))), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn state_saver_stop_is_prompt_long_after_the_last_save() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.yaml").to_str().unwrap().to_string();
+
+        let mut saver = StateSaver::new(path.clone());
+        saver.request_save(2);
+        // Let the idle wait grow: the old code slept for the time since the
+        // last save, so after 1.5 s stop() could block for over a second.
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let started = std::time::Instant::now();
+        saver.stop();
+        assert!(started.elapsed() < Duration::from_millis(400), "stop took {:?}", started.elapsed());
+        assert_eq!(device_manager::load_state(&path), Some(2));
     }
 
     #[test]
