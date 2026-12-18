@@ -84,6 +84,10 @@ pub enum WindowCommand {
     /// in another Project X window", "Can't open …: …"). `Some(text)` shows
     /// it centred on the video area; `None` clears it.
     SetCaptureProblem(Option<String>),
+    /// The config file changed on disk and the watcher loaded it cleanly
+    /// (ticket 12), pushed by the config-watch thread: apply it like a
+    /// successful own save and tell the user.
+    ConfigChangedOnDisk(Box<project_x_config::AppConfig>, device_manager::ConfigFingerprint),
     SwitchFeed(usize),
     Hide,
     Show,
@@ -283,9 +287,14 @@ pub struct WindowManager {
     /// The in-app settings panel (epic 8).
     settings_panel: SettingsPanel,
     /// Config file the panel saves to, and its fingerprint as of the last
-    /// load/save (for the "changed on disk" warning).
+    /// load/save (for the "changed on disk" warning). The fingerprint is
+    /// shared with the config watcher thread (ticket 12) so it can tell this
+    /// window's own saves apart from another window's changes.
     config_path: Option<std::path::PathBuf>,
-    config_snapshot: Option<device_manager::ConfigFingerprint>,
+    config_snapshot: crate::config_watch::KnownFingerprint,
+    /// Watcher for config changes made in another window (ticket 12); started
+    /// in `run()` once the event-loop proxy exists, stopped on exit.
+    config_watcher: Option<crate::config_watch::ConfigWatcher>,
     /// Outcome channel of the running save worker, polled once per tick.
     save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
     /// First-run welcome screen (no config file yet).
@@ -395,7 +404,8 @@ impl WindowManager {
             running_config: project_x_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
             config_path: None,
-            config_snapshot: None,
+            config_snapshot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            config_watcher: None,
             save_rx: None,
             welcome: crate::welcome::WelcomeScreen::default(),
             running_by_ids: Vec::new(),
@@ -516,6 +526,52 @@ impl WindowManager {
         report
     }
 
+    /// The config file changed on disk and the watcher loaded it cleanly
+    /// (ticket 12). Runs on the winit thread via
+    /// [`WindowCommand::ConfigChangedOnDisk`]; all disk work happened on the
+    /// watcher thread. Apply exactly like a successful own save, then tell
+    /// the user.
+    fn on_config_changed_on_disk(
+        &mut self,
+        config: project_x_config::AppConfig,
+        fp: device_manager::ConfigFingerprint,
+    ) {
+        info!("Config changed on disk: applying");
+        // From now on this window knows the new file: the watcher ignores
+        // events for it, and the panel's save-conflict check passes.
+        self.set_snapshot(fp);
+        // Apply before `full_config` takes the new config (same order as a
+        // successful own save in `poll_save_result`).
+        let report = self.apply_saved_config(&config);
+        if self.settings_panel.is_open() {
+            if self.settings_panel.is_dirty() {
+                // Keep the user's edits; the panel footer asks Reload /
+                // Keep editing. After "Keep editing", a save goes through
+                // the normal path — the snapshot matches the file, so it
+                // succeeds without the Overwrite prompt.
+                self.settings_panel.on_external_change(&config);
+            } else {
+                self.settings_panel.reload_working(&config);
+            }
+        }
+        self.full_config = config;
+        // First run: the watcher cannot tell the welcome screen's own save
+        // (known fingerprint = the missing file) from another window's edit;
+        // the welcome flow reports its own outcome, so stay quiet.
+        if !self.welcome_open() {
+            let mut notice = "Settings updated from another window".to_string();
+            if !report.restart.is_empty() {
+                notice.push_str(&format!(" · {}", crate::settings_panel::restart_summary(&report.restart)));
+            }
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.show_notice(&notice);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     /// Where the settings panel saves, and the fingerprint of that file taken
     /// when the config was loaded (so a hand edit made since is detected).
     pub fn set_config_path(
@@ -525,7 +581,18 @@ impl WindowManager {
     ) {
         self.settings_panel.set_config_path(Some(path.clone()));
         self.config_path = Some(path);
-        self.config_snapshot = snapshot;
+        *self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
+    /// Fingerprint of the config file as this window last saw it (startup
+    /// load, own save, or applied external change).
+    fn current_snapshot(&self) -> Option<device_manager::ConfigFingerprint> {
+        self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Record a new fingerprint (own save or applied external change).
+    fn set_snapshot(&self, fp: device_manager::ConfigFingerprint) {
+        *self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
     }
 
     /// Whether the settings panel is open.
@@ -590,7 +657,7 @@ impl WindowManager {
             config,
             // Fingerprint of the missing file: a config.yaml created in the
             // meantime (by hand) is a conflict, never silently overwritten.
-            snapshot: self.config_snapshot.clone(),
+            snapshot: self.current_snapshot(),
             overwrite: false,
             old_enabled: Vec::new(),
             active_feed: 0,
@@ -741,7 +808,7 @@ impl WindowManager {
         let job = crate::config_save::SaveJob {
             path,
             config: self.settings_panel.working().clone(),
-            snapshot: self.config_snapshot.clone(),
+            snapshot: self.current_snapshot(),
             overwrite,
             // The runtime list `active_feed` indexes (fixed at startup), not the
             // config as last saved: a second save before restart must still
@@ -773,7 +840,7 @@ impl WindowManager {
         let action = match outcome {
             crate::config_save::SaveOutcome::Saved { fingerprint, config } => {
                 info!("Settings panel: config saved");
-                self.config_snapshot = Some(fingerprint);
+                self.set_snapshot(fingerprint);
                 // Apply before `full_config` takes the new config.
                 let report = self.apply_saved_config(&config);
                 self.full_config = *config;
@@ -2859,6 +2926,22 @@ impl WindowManager {
         // still usable — recover it instead of panicking the event-loop
         // setup path (no .unwrap() in production code).
         *super::SIGNAL_PROXY.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
+        // Config watcher (ticket 12): applies settings saved in another
+        // window. Started here because it needs the event-loop proxy; the
+        // config path was set before run(). A failed watch must not stop the
+        // app: it simply runs without live config sync.
+        if let Some(path) = self.config_path.clone() {
+            let known = self.config_snapshot.clone();
+            let proxy = proxy.clone();
+            match crate::config_watch::start(path, known, move |config, fp| {
+                if let Err(e) = proxy.send_event(WindowCommand::ConfigChangedOnDisk(config, fp)) {
+                    warn!("Config watcher: event loop gone, cannot deliver change: {e}");
+                }
+            }) {
+                Ok(watcher) => self.config_watcher = Some(watcher),
+                Err(e) => warn!("Config watcher: not started: {e}"),
+            }
+        }
 
         let mut handler = WindowAppHandler::new(self);
         event_loop.run_app(&mut handler)?;
@@ -3565,6 +3648,9 @@ impl WindowAppHandler {
             }
             WindowCommand::SetDeviceStatus(status) => { self.wm.set_device_status(status); }
             WindowCommand::SetNetworkStatus(status) => { self.wm.set_network_status(status); }
+            WindowCommand::ConfigChangedOnDisk(config, fp) => {
+                self.wm.on_config_changed_on_disk(*config, fp);
+            }
             WindowCommand::SetCaptureProblem(problem) => {
                 self.wm.set_capture_problem(problem);
                 // The line can appear while no frames are coming (a startup
@@ -4307,6 +4393,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Exit paths that bypass Shutdown/Destroyed. The handler outlives the
         // event loop, so the inhibitor must go now, not on drop.
         self.wm.shortcut_inhibit.shutdown();
+        // Stop the config watcher (ticket 12): dropping the handle closes
+        // its control channel and the thread exits on its own.
+        self.wm.config_watcher = None;
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -7174,6 +7263,93 @@ mod tests {
         // Active feed B moved from 1 to 0: state.yaml follows.
         let state = dir.path().join("state.yaml");
         assert_eq!(device_manager::load_state(state.to_str().expect("utf8")), Some(0));
+    }
+
+    /// A config file on disk with a real fingerprint (the watcher's key).
+    fn temp_config_file(dir: &tempfile::TempDir) -> (std::path::PathBuf, device_manager::ConfigFingerprint) {
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "devices: []\n").expect("write config");
+        let fp = device_manager::fingerprint(&path);
+        (path, fp)
+    }
+
+    #[test]
+    fn config_changed_on_disk_applies_hotkey_live() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = project_x_config::AppConfig::default();
+        cfg.input.settings_key = "F12".to_string();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (path, fp) = temp_config_file(&dir);
+
+        cfg.input.settings_key = "F7".to_string();
+        wm.on_config_changed_on_disk(cfg, fp);
+
+        // The hotkey applied live, exactly like a successful own save.
+        assert_eq!(wm.settings_key_hint, "F7");
+        assert_eq!(wm.full_config.input.settings_key, "F7");
+        // The window now knows the new file: the watcher ignores its events.
+        let snap = wm.current_snapshot().expect("snapshot recorded");
+        assert!(!device_manager::changed_since(&path, &snap));
+    }
+
+    #[test]
+    fn config_changed_on_disk_dirty_panel_keeps_edits_and_asks() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.settings_panel.working_mut().devices[0].name = "mine".to_string();
+        wm.settings_panel.mark_edited();
+        assert!(wm.settings_panel.is_dirty());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (_path, fp) = temp_config_file(&dir);
+
+        let mut changed = cfg.clone();
+        changed.input.settings_key = "F7".to_string();
+        wm.on_config_changed_on_disk(changed, fp);
+
+        // The edits stay and the prompt shows; the rest applied anyway.
+        assert!(wm.settings_panel.is_external_prompt());
+        assert_eq!(wm.settings_panel.working().devices[0].name, "mine");
+        assert_eq!(wm.full_config.input.settings_key, "F7");
+        // "Keep editing" dismisses the prompt and keeps the edits.
+        wm.settings_panel.resolve_external(false);
+        assert!(!wm.settings_panel.is_external_prompt());
+        assert_eq!(wm.settings_panel.working().devices[0].name, "mine");
+        assert!(wm.settings_panel.is_dirty());
+    }
+
+    #[test]
+    fn config_changed_on_disk_clean_panel_reloads() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let cfg = two_source_config();
+        wm.set_app_config(cfg.clone());
+        wm.running_config = cfg.clone();
+        wm.full_config = cfg.clone();
+        wm.open_settings_panel(Section::Sources);
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        assert!(!wm.settings_panel.is_dirty());
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (_path, fp) = temp_config_file(&dir);
+
+        let mut changed = cfg.clone();
+        changed.devices[0].name = "theirs".to_string();
+        wm.on_config_changed_on_disk(changed, fp);
+
+        // A clean panel adopts the new config without asking.
+        assert!(!wm.settings_panel.is_external_prompt());
+        assert!(!wm.settings_panel.is_dirty());
+        assert_eq!(wm.settings_panel.working().devices[0].name, "theirs");
+        assert_eq!(wm.full_config.devices[0].name, "theirs");
     }
 
     #[test]

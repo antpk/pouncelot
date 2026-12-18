@@ -122,6 +122,10 @@ pub struct SettingsPanel {
     /// The file changed on disk since the panel last saw it: the
     /// "Overwrite / Cancel" prompt is showing.
     conflict: bool,
+    /// A valid config from another window arrived while the panel had
+    /// unsaved edits (ticket 12): the "Reload / Keep editing" prompt is
+    /// showing and the edits stay until answered.
+    external: Option<AppConfig>,
     /// What the last successful save left pending: the footer lists
     /// `restart` and offers "Restart now" only while it is non-empty.
     report: ApplyReport,
@@ -313,6 +317,7 @@ impl SettingsPanel {
         self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
         self.saving = false;
         self.conflict = false;
+        self.external = None;
         self.sources.selected = 0;
         self.sources.removed = None;
         self.sources.confirm_remove = false;
@@ -391,6 +396,12 @@ impl SettingsPanel {
             // The visible prompt is "Overwrite / Cancel": Esc cancels it.
             return self.resolve_conflict(false);
         }
+        if self.external.is_some() {
+            // The visible prompt is "Reload / Keep editing" (ticket 12):
+            // Esc keeps editing.
+            self.resolve_external(false);
+            return PanelAction::None;
+        }
         if self.confirming {
             // A second Esc on the prompt keeps editing.
             self.confirming = false;
@@ -410,6 +421,7 @@ impl SettingsPanel {
         self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;
+        self.external = None;
         PanelAction::Closed
     }
 
@@ -439,6 +451,66 @@ impl SettingsPanel {
         self.saving = false;
         self.conflict = true;
         self.close_after_save = false;
+    }
+
+    /// A valid config from another window arrived while the panel was open
+    /// with unsaved edits (ticket 12): keep the edits and show the
+    /// "Reload / Keep editing" prompt. Does nothing when the panel is closed
+    /// (the window reloads a closed panel's config from `full_config`).
+    pub fn on_external_change(&mut self, config: &AppConfig) {
+        if self.open {
+            self.external = Some(config.clone());
+        }
+    }
+
+    /// Whether the "Reload / Keep editing" prompt is showing.
+    pub fn is_external_prompt(&self) -> bool {
+        self.external.is_some()
+    }
+
+    /// Answer the "Reload / Keep editing" prompt. Reload discards the edits
+    /// and adopts the config from the other window; Keep editing keeps them —
+    /// a later save then goes through the normal path, and succeeds without
+    /// the Overwrite prompt because the window's snapshot already matches
+    /// the file on disk.
+    pub fn resolve_external(&mut self, reload: bool) {
+        match self.external.take() {
+            Some(config) if reload => self.reload_working(&config),
+            _ => {}
+        }
+    }
+
+    /// Replace the working copy (and baseline) with `config`, as a fresh
+    /// open would seed it: used when another window's save is adopted
+    /// (ticket 12), clean panel or "Reload".
+    pub fn reload_working(&mut self, config: &AppConfig) {
+        self.original = config.clone();
+        self.working = config.clone();
+        self.original_fingerprint = fingerprint(config);
+        self.dirty = false;
+        self.sync_text_buffers();
+        self.errors = self.working.validate_all();
+        self.kvm_warnings = crate::source_editor::shared_port_warnings(&self.working.devices);
+        self.status = None;
+        self.external = None;
+        // Undo-able states from the edited copy must not leak into the new one.
+        self.sources.removed = None;
+        self.sources.confirm_remove = false;
+        self.sources.name_for = None;
+        self.sources.name_error = None;
+        self.sources.adding = None;
+        self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
+        self.editor_ui = Default::default();
+        // The source list may have changed: refresh the off-thread caches.
+        let by_ids: Vec<String> = self
+            .working
+            .devices
+            .iter()
+            .map(|d| d.by_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.picker.refresh(by_ids);
+        self.modes.clear();
     }
 
     /// Answer the "Overwrite / Cancel" prompt.
@@ -719,6 +791,22 @@ impl SettingsPanel {
                 }
                 return;
             }
+            if self.external.is_some() {
+                // Another window's save arrived (ticket 12): the edits stay
+                // until the user answers.
+                ui.label(
+                    egui::RichText::new("Settings changed in another window")
+                        .size(22.0 * s)
+                        .color(ACCENT),
+                );
+                if ui.add_sized(button_size, egui::Button::new(text("Reload"))).clicked() {
+                    self.resolve_external(true);
+                }
+                if ui.add_sized(button_size, egui::Button::new(text("Keep editing"))).clicked() {
+                    self.resolve_external(false);
+                }
+                return;
+            }
             if self.confirming {
                 ui.label(egui::RichText::new("Unsaved changes").size(22.0 * s).color(ACCENT));
                 if ui.add_sized(button_size, egui::Button::new(text("Save"))).clicked() {
@@ -816,7 +904,7 @@ impl SettingsPanel {
 }
 
 /// "Restart needed for: a, b" (at most three reasons, then "+N more").
-fn restart_summary(reasons: &[String]) -> String {
+pub fn restart_summary(reasons: &[String]) -> String {
     const SHOWN: usize = 3;
     let mut text = format!("Restart needed for: {}", reasons.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "));
     if reasons.len() > SHOWN {
@@ -1923,6 +2011,58 @@ mod tests {
         assert_eq!(restart_summary(&r(&["a"])), "Restart needed for: a");
         assert_eq!(restart_summary(&r(&["a", "b", "c"])), "Restart needed for: a, b, c");
         assert_eq!(restart_summary(&r(&["a", "b", "c", "d", "e"])), "Restart needed for: a, b, c +2 more");
+    }
+
+    #[test]
+    fn external_change_dirty_panel_keeps_edits_and_prompt() {
+        let mut panel = opened_abc();
+        panel.working_mut().devices[0].name = "mine".to_string();
+        panel.mark_edited();
+        let mut other = config_abc();
+        other.devices[0].name = "theirs".to_string();
+
+        // Ticket 12: the edits stay and the "Reload / Keep editing" prompt
+        // shows.
+        panel.on_external_change(&other);
+        assert!(panel.is_external_prompt());
+        assert_eq!(panel.working().devices[0].name, "mine");
+        assert!(panel.is_dirty());
+
+        // "Keep editing" dismisses the prompt and keeps the edits.
+        panel.resolve_external(false);
+        assert!(!panel.is_external_prompt());
+        assert_eq!(panel.working().devices[0].name, "mine");
+        assert!(panel.is_dirty());
+
+        // Esc dismisses it too (stays open, keeps editing).
+        panel.on_external_change(&other);
+        assert_eq!(panel.request_close(), PanelAction::None);
+        assert!(!panel.is_external_prompt());
+        assert!(panel.is_open() && panel.is_dirty());
+
+        // "Reload" discards the edits and adopts the other window's config.
+        panel.on_external_change(&other);
+        panel.resolve_external(true);
+        assert!(!panel.is_external_prompt());
+        assert_eq!(panel.working().devices[0].name, "theirs");
+        assert!(!panel.is_dirty());
+    }
+
+    #[test]
+    fn external_change_clean_panel_reloads_and_closed_panel_ignores() {
+        let mut panel = opened_abc();
+        let mut other = config_abc();
+        other.input.settings_key = "F7".to_string();
+        // A clean panel adopts the new config outright (window.rs calls this
+        // instead of raising the prompt).
+        panel.reload_working(&other);
+        assert!(!panel.is_dirty());
+        assert_eq!(panel.working().input.settings_key, "F7");
+        assert_eq!(panel.working().devices.len(), 3);
+        // A closed panel never raises the prompt.
+        let mut closed = SettingsPanel::default();
+        closed.on_external_change(&other);
+        assert!(!closed.is_external_prompt());
     }
 
     #[test]
