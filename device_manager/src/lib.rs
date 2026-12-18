@@ -7,6 +7,7 @@
 pub mod config;
 pub mod device;
 pub mod discovery;
+pub mod modes;
 pub mod monitor;
 pub mod pickers;
 pub mod registry;
@@ -32,6 +33,7 @@ pub use config::{
 pub use device::{DeviceMapping, DeviceState};
 pub use discovery::{enumerate_devices, enumerate_devices_in, generate_device_name, parse_by_id_name};
 pub use pickers::{CaptureCandidate, capture_candidates, default_source_name, serial_port_candidates};
+pub use modes::{CardMode, mode_formats, mode_resolutions, mode_fps};
 pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
 pub use registry::DeviceRegistry;
 
