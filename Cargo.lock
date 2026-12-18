@@ -4341,6 +4341,7 @@ dependencies = [
  "crossbeam",
  "crossbeam-channel",
  "device_manager",
+ "dirs",
  "egui",
  "egui-wgpu",
  "epaint",

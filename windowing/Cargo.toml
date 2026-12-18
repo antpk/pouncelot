@@ -23,6 +23,7 @@ project-x-config = { path = "../project-x-config" }
 input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
 png = "0.17"
+dirs = "6"
 serde_yaml_ng = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]

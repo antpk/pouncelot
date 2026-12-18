@@ -123,6 +123,18 @@ impl ClientIdentity {
         write_file(&self.pinned_cert_path(host), pem, PUBLIC_MODE)
     }
 
+    /// Delete the pinned certificate for `host` (the settings panel's
+    /// "Unpair"). Returns `true` when a pin existed and was removed, `false`
+    /// when the host had none. The client identity is never touched.
+    pub fn forget_host(&self, host: &str) -> Result<bool, IdentityError> {
+        let path = self.pinned_cert_path(host);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(IdentityError::WriteFile { path, source }),
+        }
+    }
+
     /// Generate a 16-byte random AES key for remote input encryption.
     ///
     /// The key is used as `remoteInputAesKey` in the stream configuration
@@ -455,6 +467,24 @@ mod tests {
             id.load_pinned_cert("empty"),
             Err(IdentityError::Corrupt { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn forget_host_removes_only_that_pin() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let id = ClientIdentity::load_or_create(dir.path())?;
+        let pem = b"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n";
+        id.save_pinned_cert("a.lan", pem)?;
+        id.save_pinned_cert("b.lan", pem)?;
+        assert!(id.forget_host("a.lan")?);
+        assert_eq!(id.load_pinned_cert("a.lan")?, None);
+        assert!(id.load_pinned_cert("b.lan")?.is_some());
+        // Forgetting twice, or a host that was never paired, is not an error.
+        assert!(!id.forget_host("a.lan")?);
+        assert!(!id.forget_host("never.lan")?);
+        // The client identity survives.
+        assert!(dir.path().join("client.crt").exists());
         Ok(())
     }
 

@@ -147,6 +147,18 @@ pub fn tls_server(
     version: &'static SupportedProtocolVersion,
     body: &str,
 ) -> BoxResult<TestServer> {
+    tls_server_routed(cert, client, version, vec![(String::new(), body.to_owned())])
+}
+
+/// Like [`tls_server`], but picks the body by request path: the first
+/// `(prefix, body)` whose prefix the request target starts with wins (an
+/// empty prefix matches everything); no match answers an empty 404.
+pub fn tls_server_routed(
+    cert: &TestCert,
+    client: &ClientIdentity,
+    version: &'static SupportedProtocolVersion,
+    routes: Vec<(String, String)>,
+) -> BoxResult<TestServer> {
     let provider = Arc::new(crate::http::ring_provider());
     let key = provider
         .key_provider
@@ -161,13 +173,23 @@ pub fn tls_server(
         }))
         .with_cert_resolver(Arc::new(resolver));
     let config = Arc::new(config);
-    let response = response("200 OK", "", body);
+    let routes: Vec<(String, String)> = routes
+        .into_iter()
+        .map(|(prefix, body)| (prefix, response("200 OK", "", &body)))
+        .collect();
     serve(move |socket, requests| {
         let Ok(connection) = ServerConnection::new(config.clone()) else {
             return;
         };
         let mut stream = StreamOwned::new(connection, socket);
-        if answer(&mut stream, &response, requests) {
+        let respond = |target: &str| {
+            routes
+                .iter()
+                .find(|(prefix, _)| target.starts_with(prefix.as_str()))
+                .map(|(_, response)| response.clone())
+                .unwrap_or_else(|| response("404 Not Found", "", ""))
+        };
+        if answer(&mut stream, &respond, requests) {
             stream.conn.send_close_notify();
             let _ = stream.flush();
         }
@@ -178,7 +200,7 @@ pub fn tls_server(
 pub fn http_server(status: &str, extra_headers: &str, body: &str) -> BoxResult<TestServer> {
     let response = response(status, extra_headers, body);
     serve(move |mut socket, requests| {
-        answer(&mut socket, &response, requests);
+        answer(&mut socket, &|_: &str| response.clone(), requests);
     })
 }
 
@@ -207,7 +229,11 @@ fn serve(
 }
 
 /// Read one request head, record its request line, write `response`.
-fn answer(stream: &mut (impl Read + Write), response: &str, requests: &Mutex<Vec<String>>) -> bool {
+fn answer(
+    stream: &mut (impl Read + Write),
+    respond: &dyn Fn(&str) -> String,
+    requests: &Mutex<Vec<String>>,
+) -> bool {
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -217,8 +243,12 @@ fn answer(stream: &mut (impl Read + Write), response: &str, requests: &Mutex<Vec
         }
     }
     let text = String::from_utf8_lossy(&head);
-    if let (Some(line), Ok(mut requests)) = (text.lines().next(), requests.lock()) {
+    let line = text.lines().next().unwrap_or_default();
+    if let Ok(mut requests) = requests.lock() {
         requests.push(line.to_owned());
     }
+    // "GET /applist?uniqueid=... HTTP/1.1" -> "/applist?uniqueid=..."
+    let target = line.split_whitespace().nth(1).unwrap_or_default();
+    let response = respond(target);
     stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
 }
