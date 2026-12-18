@@ -118,6 +118,13 @@ pub struct WindowManager {
     drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Sender for feed switch commands to the capture thread.
     feed_switch_tx: Option<crossbeam::channel::Sender<crate::live_apply::CaptureCommand>>,
+    /// Monotonic epoch stamped on every `CaptureCommand::ApplySources`; the
+    /// capture thread keeps the highest epoch it has seen.
+    capture_epoch: u64,
+    /// An `ApplySources` command a full capture channel refused. Retried from
+    /// `about_to_wait`; `switch_feed` folds its target into this command
+    /// instead of overtaking it.
+    pending_capture_apply: Option<crate::live_apply::CaptureCommand>,
     /// Number of configured capture devices (for cycling bounds).
     device_count: usize,
     /// Whether the cursor is currently visible.
@@ -322,6 +329,8 @@ impl WindowManager {
             last_frame: None,
             drop_counter: None,
             feed_switch_tx: None,
+            capture_epoch: 0,
+            pending_capture_apply: None,
             device_count,
             cursor_visible: true,
             last_edge_time: None,
@@ -436,8 +445,9 @@ impl WindowManager {
     /// Apply what `saved` changes compared with what is running, without a
     /// restart where that is safe, and report the rest. Runs on the winit
     /// thread after a successful save; nothing here blocks or touches disk.
-    /// Source list changes (add/remove/reorder/enable/rename) are restart-only
-    /// in this stage and show up as the reason "sources changed".
+    /// Source list changes apply live when [`crate::live_apply::sources_apply_live`]
+    /// allows it ([`Self::apply_sources`]); anything else shows up as a restart
+    /// reason.
     pub fn apply_saved_config(&mut self, saved: &project_x_config::AppConfig) -> crate::live_apply::ApplyReport {
         use crate::live_apply::LiveChange;
         let plan = crate::live_apply::plan(&self.running_config, saved);
@@ -459,8 +469,22 @@ impl WindowManager {
                     Err(e) => warn!("Ignoring invalid KVM toggle_window {secs}: {e}"),
                 },
                 LiveChange::ColorSettings => self.apply_color_settings(&merged),
-                // Applied by apply_sources (window side, next task).
-                LiveChange::Sources => {}
+                LiveChange::Sources => {
+                    // Snapshot the runtime lists BEFORE the merged baseline
+                    // replaces `self.running_config`; cloning into owned Vecs
+                    // keeps the borrows of `self` and `merged` disjoint.
+                    let old_rt: Vec<project_x_config::ConfigDevice> =
+                        crate::live_apply::runtime_devices(&self.running_config)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    let new_rt: Vec<project_x_config::ConfigDevice> =
+                        crate::live_apply::runtime_devices(&merged)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    self.apply_sources(&old_rt, &new_rt);
+                }
             }
         }
         self.running_config = merged;
@@ -2168,6 +2192,303 @@ impl WindowManager {
         self.state_saver = Some(saver);
     }
 
+    /// Flush the pending must-deliver KVM state to the CURRENT target before
+    /// the target changes (feed switch, live source-list change). The pending
+    /// flags (ReleaseAll / ReleaseKeys / mouse-button resend) belong to the
+    /// OLD target, and any key/button still held was pressed on the OLD
+    /// target.
+    ///
+    /// Ordering fix: best-effort flush a ReleaseAll to the current sink NOW —
+    /// while `get_kvm_sink_mut()` still points at the old target. This used to
+    /// be gated on the pending flags alone: a key or button held WITHOUT a
+    /// pending flag stayed stuck down on the OLD target, and the tracked
+    /// button mask leaked into the NEW target's first report. A retry after
+    /// the switch would deliver a stale release to the NEW target, which never
+    /// saw the key presses, so nothing is re-armed here.
+    fn flush_release_before_target_change(&mut self) {
+        let kvm_busy = self.kvm_active_state()
+            || self.kvm_mouse_buttons != 0
+            || self.pending_release_all
+            || self.pending_key_release
+            || self.pending_button_len > 0;
+        if kvm_busy {
+            if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
+                match result {
+                    Ok(_) => {
+                        debug!("KVM: target change — ReleaseAll flushed to old target");
+                    }
+                    Err(SinkError::Full) => {
+                        // Do NOT drop it: a held key would stay stuck on
+                        // the old target. Keep the release for the OLD
+                        // target's sender and retry it every tick until
+                        // it is delivered or that channel disconnects.
+                        warn!("KVM: target change — channel FULL, old-target ReleaseAll kept pending for retry");
+                        // One entry per channel: repeated switches away
+                        // from a still-Full target must not stack copies.
+                        if let Some(old_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
+                            if !self
+                                .pending_old_target_releases
+                                .iter()
+                                .any(|p| p.same_channel(old_sink.as_ref()))
+                            {
+                                self.pending_old_target_releases.push(old_sink);
+                            }
+                        }
+                    }
+                    Err(SinkError::Disconnected) => {
+                        warn!("KVM: target change — channel DISCONNECTED, old-target release dropped");
+                    }
+                }
+            }
+        }
+        // Always drop every pending flag and reset tracked mouse state,
+        // even when nothing was pending: a held key/button carries no
+        // flag of its own, and the old target's masks must not survive
+        // the change.
+        self.pending_release_all = false;
+        self.pending_key_release = false;
+        self.clear_pending_button_queue();
+        self.pending_toggle_forward = None;
+        self.reset_kvm_mouse_state();
+    }
+
+    /// Window side of [`crate::live_apply::LiveChange::Sources`]: apply a new
+    /// runtime source list without a restart. `old_rt` / `new_rt` are the
+    /// enabled sources before and after, in order.
+    ///
+    /// Order of operations: flush the old target's pending KVM releases,
+    /// follow the active source by name (a rename keeps the active source),
+    /// reconcile the KVM targets (releasing every removed target's sink —
+    /// never a CH9329 configuration command), rebuild the feed tables, names
+    /// and running-by-id list, then tell the capture thread the new list.
+    /// Never blocks: the capture command is try_sent and kept pending when
+    /// the channel is full ([`Self::retry_pending_capture_apply`]).
+    fn apply_sources(
+        &mut self,
+        old_rt: &[project_x_config::ConfigDevice],
+        new_rt: &[project_x_config::ConfigDevice],
+    ) {
+        // The pending must-deliver flags belong to the OLD target: flush a
+        // ReleaseAll while the sink still points at it, exactly as a feed
+        // switch does before it changes the target.
+        self.flush_release_before_target_change();
+
+        let old_names: Vec<String> = old_rt.iter().map(|d| d.name.clone()).collect();
+        let new_names: Vec<String> = new_rt.iter().map(|d| d.name.clone()).collect();
+        let old_index = self.active_feed;
+        let old_active_name = old_names.get(old_index).cloned().unwrap_or_default();
+
+        // Follow the active source by name; a rename counts as the same
+        // source under a new name, so it is kept and followed.
+        let diff = crate::live_apply::diff_sources(old_rt, new_rt, None);
+        let mut new_active = device_manager::remap_active_feed(&old_names, &new_names, Some(old_index));
+        if new_active.is_none() {
+            if let Some((_, to)) = diff.renamed.iter().find(|(from, _)| *from == old_active_name) {
+                new_active = new_names.iter().position(|n| n == to);
+            }
+        }
+        let new_active = new_active.unwrap_or(0);
+        let new_active_name = new_names.get(new_active).cloned().unwrap_or_default();
+
+        // A different source becomes active (or the list emptied): closing
+        // the settings panel must not re-enable KVM on a different PC. The
+        // same source under a new name is not a target change.
+        let same_source = new_active_name == old_active_name
+            || diff
+                .renamed
+                .iter()
+                .any(|(from, to)| *from == old_active_name && *to == new_active_name);
+        let active_changed = new_rt.is_empty() || !same_source;
+        if active_changed {
+            self.panel_resume_kvm = false;
+        }
+
+        // KVM: rebuild the target list around the new sources. A removed
+        // target keeps its input path until released, so flush every removed
+        // target's sink before dropping it (release_all only — the app never
+        // writes CH9329 configuration).
+        if let Some(manager) = self.kvm_manager.as_mut() {
+            let removed = manager.reconcile(old_rt, new_rt, (!new_rt.is_empty()).then_some(new_active));
+            for mut target in removed {
+                match target.sink.release_all() {
+                    Ok(_) => {
+                        debug!("KVM: source list change — ReleaseAll flushed to removed target '{}'", target.name);
+                    }
+                    Err(SinkError::Full) => {
+                        // Keep the release for the removed target's channel
+                        // and retry until delivered or disconnected. One
+                        // entry per channel, as in a feed switch.
+                        warn!("KVM: source list change — channel FULL, removed target '{}' ReleaseAll kept pending", target.name);
+                        let clone = target.sink.clone_sink();
+                        if !self
+                            .pending_old_target_releases
+                            .iter()
+                            .any(|p| p.same_channel(clone.as_ref()))
+                        {
+                            self.pending_old_target_releases.push(clone);
+                        }
+                    }
+                    Err(SinkError::Disconnected) => {
+                        warn!("KVM: source list change — channel DISCONNECTED, removed target '{}' release dropped", target.name);
+                    }
+                }
+            }
+            if !new_rt.is_empty() {
+                if let Err(e) = manager.switch_target(new_active) {
+                    warn!("KVM: source list change — target switch failed: {}", e);
+                }
+                manager.reset_mouse_state(new_active);
+            }
+        }
+        // KVM state is per target: the new one may be Passive.
+        self.sync_shortcut_inhibit();
+
+        // The target changed: clear accumulated mouse state (the stale
+        // position and pending deltas belong to the previous target) and
+        // reset the disconnect latch so the new target can be used again.
+        self.kvm_pending_mouse_dx = 0;
+        self.kvm_pending_mouse_dy = 0;
+        self.kvm_last_mouse_pos = None;
+        self.kvm_target_unavailable = false;
+
+        // Rebuild the window's view of the source list.
+        self.device_count = new_rt.len();
+        self.active_feed = new_active;
+        let overrides: Vec<_> = new_rt.iter().map(crate::live_apply::feed_color_override).collect();
+        self.set_device_matrices(overrides.iter().map(|(m, _)| *m).collect());
+        self.set_device_ranges(overrides.iter().map(|(_, r)| *r).collect());
+        self.feed_table.reconfigure(new_rt.iter().map(crate::live_apply::feed_info).collect());
+        // By-id of each running source, in feed order, as `set_app_config`
+        // builds it.
+        self.running_by_ids = new_rt.iter().map(|d| d.by_id.clone()).collect();
+        self.set_device_names(new_names.clone());
+        // The OSD name follows the active source; an empty list has none.
+        self.set_device_name(new_names.get(new_active).map(String::as_str).unwrap_or(""));
+        if new_rt.is_empty() {
+            self.last_frame = None;
+        }
+        // The renderer's conversion follows the new active source.
+        if let (Some(renderer), Some(matrix), Some(range)) = (
+            self.renderer.as_mut(),
+            self.device_matrices.get(new_active).copied(),
+            self.device_ranges.get(new_active).copied(),
+        ) {
+            renderer.set_active_settings(matrix, range);
+        }
+
+        // The active source or its position changed: persist the new index.
+        if new_active != old_index || active_changed {
+            if let Some(saver) = &self.state_saver {
+                saver.request_save(new_active);
+            }
+        }
+
+        // The feeds list rows, presence and the "no sources" hint follow the
+        // new list.
+        self.list_sections_dirty = true;
+        self.refresh_panel_presence();
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.show_osd();
+        }
+        self.sync_top_bar();
+
+        // Tell the capture thread the new list.
+        self.send_capture_apply(
+            crate::live_apply::CaptureCommand::ApplySources {
+                epoch: self.capture_epoch + 1,
+                devices: new_rt.to_vec(),
+                active: (!new_rt.is_empty()).then_some(new_active),
+            },
+        );
+    }
+
+    /// Send an `ApplySources` command to the capture thread. Never blocks: a
+    /// full channel keeps the command in [`Self::pending_capture_apply`],
+    /// replacing any older one — the newest list wins and its epoch keeps the
+    /// capture thread's view newest — until
+    /// [`Self::retry_pending_capture_apply`] delivers it.
+    fn send_capture_apply(&mut self, cmd: crate::live_apply::CaptureCommand) {
+        self.capture_epoch += 1;
+        if let crate::live_apply::CaptureCommand::ApplySources { epoch, .. } = cmd {
+            debug!("Capture: applying source list (epoch {})", epoch);
+        }
+        let Some(ref tx) = self.feed_switch_tx else {
+            return;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(kept)) => {
+                debug!("Capture channel full — ApplySources kept pending for retry");
+                self.pending_capture_apply = Some(kept);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                warn!("Capture channel DISCONNECTED — ApplySources dropped");
+            }
+        }
+    }
+
+    /// Retry the pending [`crate::live_apply::CaptureCommand::ApplySources`]
+    /// a full capture channel refused. Delivered or disconnected: dropped.
+    /// Still full: kept for the next tick. Called from `about_to_wait` and
+    /// before any other capture command is sent, so an apply is never
+    /// overtaken.
+    fn retry_pending_capture_apply(&mut self) {
+        let Some(cmd) = self.pending_capture_apply.take() else {
+            return;
+        };
+        let Some(ref tx) = self.feed_switch_tx else {
+            self.pending_capture_apply = Some(cmd);
+            return;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {
+                debug!("Capture: pending ApplySources delivered");
+            }
+            Err(crossbeam_channel::TrySendError::Full(kept)) => {
+                self.pending_capture_apply = Some(kept);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                warn!("Capture channel DISCONNECTED — pending ApplySources dropped");
+            }
+        }
+    }
+
+    /// Send a capture-thread command without blocking, never overtaking a
+    /// pending [`crate::live_apply::CaptureCommand::ApplySources`]: flush it
+    /// first; if the channel is still full, fold a `Switch` into the pending
+    /// apply's `active` index instead of queueing it — the apply carries the
+    /// new source list, so the switch's index refers to that list, and the
+    /// capture thread honours the apply's `active` when it delivers it.
+    fn send_capture_command(&mut self, cmd: crate::live_apply::CaptureCommand) {
+        use crate::live_apply::CaptureCommand;
+        if self.pending_capture_apply.is_some() {
+            self.retry_pending_capture_apply();
+            // Still pending: fold a Switch into the apply's active index.
+            if let CaptureCommand::Switch(index) = &cmd {
+                if let Some(CaptureCommand::ApplySources { active, .. }) = &mut self.pending_capture_apply {
+                    debug!("Capture channel still full: folding feed switch {} into the pending ApplySources", index);
+                    *active = Some(*index);
+                    return;
+                }
+            }
+            // Otherwise the pending apply was delivered (or the command is
+            // not a Switch): fall through and send normally.
+        }
+        if let Some(ref tx) = self.feed_switch_tx {
+            match tx.try_send(cmd) {
+                Ok(()) => {}
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    // Only ApplySources is kept pending; a full Switch is
+                    // dropped, as before.
+                    debug!("Capture channel full — Switch dropped");
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("Capture channel DISCONNECTED — command dropped");
+                }
+            }
+        }
+    }
+
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
@@ -2175,61 +2496,11 @@ impl WindowManager {
             let now = Instant::now();
             debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, feed, device_index);
 
-            // Ordering fix: the pending must-deliver flags (ReleaseAll /
-            // ReleaseKeys / mouse-button resend) belong to the OLD target,
-            // and any key/button still held was pressed on the OLD target.
-            // Best-effort flush a ReleaseAll to the current sink NOW —
-            // while get_kvm_sink_mut() still points at the old target.
-            // This used to be gated on the pending flags alone: a key or
-            // button held WITHOUT a pending flag stayed stuck down on the
-            // OLD target, and the tracked button mask leaked into the NEW
-            // target's first report. A retry after the switch would deliver
-            // a stale release to the NEW target, which never saw the key
-            // presses, so nothing is re-armed here.
-            let kvm_busy = self.kvm_active_state()
-                || self.kvm_mouse_buttons != 0
-                || self.pending_release_all
-                || self.pending_key_release
-                || self.pending_button_len > 0;
-            if kvm_busy {
-                if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
-                    match result {
-                        Ok(_) => {
-                            debug!("KVM: feed switch — ReleaseAll flushed to old target");
-                        }
-                        Err(SinkError::Full) => {
-                            // Do NOT drop it: a held key would stay stuck on
-                            // the old target. Keep the release for the OLD
-                            // target's sender and retry it every tick until
-                            // it is delivered or that channel disconnects.
-                            warn!("KVM: feed switch — channel FULL, old-target ReleaseAll kept pending for retry");
-                            // One entry per channel: repeated switches away
-                            // from a still-Full target must not stack copies.
-                            if let Some(old_sink) = self.get_kvm_sink().map(|sink| sink.clone_sink()) {
-                                if !self
-                                    .pending_old_target_releases
-                                    .iter()
-                                    .any(|p| p.same_channel(old_sink.as_ref()))
-                                {
-                                    self.pending_old_target_releases.push(old_sink);
-                                }
-                            }
-                        }
-                        Err(SinkError::Disconnected) => {
-                            warn!("KVM: feed switch — channel DISCONNECTED, old-target release dropped");
-                        }
-                    }
-                }
-            }
-            // Always drop every pending flag and reset tracked mouse state,
-            // even when nothing was pending: a held key/button carries no
-            // flag of its own, and the old target's masks must not survive
-            // the switch.
-            self.pending_release_all = false;
-            self.pending_key_release = false;
-            self.clear_pending_button_queue();
-            self.pending_toggle_forward = None;
-            self.reset_kvm_mouse_state();
+            // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
+            // mouse-button resend) belong to the OLD target: flush them to
+            // the current sink while it still points there, then drop every
+            // pending flag and reset the tracked mouse state.
+            self.flush_release_before_target_change();
             // Switch KVM target (per-target CH9329 management — Story F.1).
             if let Some(ref mut manager) = self.kvm_manager {
                 if let Err(e) = manager.switch_target(device_index) {
@@ -2302,15 +2573,14 @@ impl WindowManager {
             }
             // Update KVM connection status in overlay for the new target
             self.update_kvm_connection_status();
-            // Send feed switch command to capture thread (non-blocking - drop if channel full)
-            if let Some(ref tx) = self.feed_switch_tx {
-                let _ = tx.try_send(crate::live_apply::CaptureCommand::Switch(device_index));
-            }
-        } else if let Some(ref tx) = self.feed_switch_tx {
+            // Send feed switch command to capture thread (non-blocking; a
+            // pending ApplySources is never overtaken).
+            self.send_capture_command(crate::live_apply::CaptureCommand::Switch(device_index));
+        } else {
             // Re-selecting the active feed: forward it anyway. The capture
             // thread ignores it unless the feed is a GameStream feed whose
             // session has died, in which case it reconnects.
-            let _ = tx.try_send(crate::live_apply::CaptureCommand::Switch(device_index));
+            self.send_capture_command(crate::live_apply::CaptureCommand::Switch(device_index));
         }
     }
 
@@ -3947,6 +4217,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // critical and must not be dropped; retry until successful or
         // disconnected.
         self.wm.retry_pending_kvm_must_deliver();
+
+        // A source-list apply the capture channel refused while it was full:
+        // retry until delivered or disconnected. try_send only, never blocks.
+        self.wm.retry_pending_capture_apply();
 
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
@@ -6681,8 +6955,14 @@ mod tests {
 
         assert!(!wm.settings_panel.is_saving() && !wm.settings_panel.is_dirty());
         assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
-        assert!(wm.settings_panel.restart_needed());
-        assert_eq!(wm.settings_panel.apply_report().restart, vec!["sources changed".to_string()]);
+        // The reorder applies live: no restart is needed any more.
+        assert!(!wm.settings_panel.restart_needed());
+        assert_eq!(wm.settings_panel.apply_report().restart, Vec::<String>::new());
+        assert_eq!(wm.settings_panel.apply_report().applied, vec!["Sources".to_string()]);
+        // The runtime follows the saved order; active B moved from 1 to 0.
+        assert_eq!(wm.device_names, vec!["B".to_string(), "A".to_string()]);
+        assert_eq!(wm.active_feed(), 0);
+        assert_eq!(wm.device_name, "B");
         assert_eq!(wm.full_config.devices[0].name, "B", "reopening shows the saved order");
         let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
         assert_eq!(loaded.devices[0].name, "B");
@@ -6904,7 +7184,7 @@ mod tests {
     }
 
     #[test]
-    fn live_apply_source_changes_are_restart_only_with_a_reason_and_leave_runtime_alone() {
+    fn live_apply_source_changes_apply_live() {
         let mut wm = wm_running(two_source_config());
         wm.set_device_names(vec!["A".into(), "B".into()]);
         wm.active_feed = 1;
@@ -6912,10 +7192,164 @@ mod tests {
             c.devices.reverse();
             c.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
         }));
-        assert_eq!(report.restart, vec!["sources changed".to_string()]);
-        assert_eq!(wm.active_feed, 1);
-        assert_eq!(wm.device_names, vec!["A".to_string(), "B".to_string()]);
+        // The reorder applies live; only the new source's audio needs a
+        // restart until the live path opens audio. The colour settings are
+        // listed too: the per-source colour list changed length with the
+        // new source (apply_sources rebuilds it again anyway).
+        assert_eq!(report.restart, vec!["audio for new source \"C\"".to_string()]);
+        assert_eq!(report.applied, vec!["colour settings".to_string(), "Sources".to_string()]);
+        // The runtime follows the saved list: names, count, active by name.
+        assert_eq!(wm.device_names, vec!["B".to_string(), "A".to_string(), "C".to_string()]);
+        assert_eq!(wm.device_count, 3);
+        // Active was B (index 1); B is now at index 0 and stays active.
+        assert_eq!(wm.active_feed, 0);
+        assert_eq!(wm.device_name, "B");
+        // The merged baseline is the new list.
+        let names: Vec<_> = wm.running_config.devices.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, vec!["B", "A", "C"]);
+    }
+
+    #[test]
+    fn live_source_reorder_follows_active_by_name_and_notifies_capture() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1; // running on B
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        let report = wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+
+        assert_eq!(report.restart, Vec::<String>::new());
+        assert_eq!(wm.active_feed(), 0, "active source B moved to index 0");
+        assert_eq!(wm.device_name, "B");
         assert_eq!(wm.device_count, 2);
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { epoch, devices, active }) => {
+                assert_eq!(epoch, 1);
+                let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["B", "A"]);
+                assert_eq!(active, Some(0));
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_source_removal_of_the_active_source_disarms_panel_resume() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1; // running on B
+        wm.panel_resume_kvm = true;
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        let report = wm.apply_saved_config(&saved_with(|c| c.devices.retain(|d| d.name != "B")));
+
+        assert_eq!(report.restart, Vec::<String>::new());
+        assert_eq!(wm.active_feed(), 0, "active falls back to feed 0");
+        assert_eq!(wm.device_name, "A");
+        assert!(!wm.panel_resume_kvm, "closing the panel must not re-enable KVM on a different PC");
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { devices, active, .. }) => {
+                let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["A"]);
+                assert_eq!(active, Some(0));
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_source_removal_of_all_clears_the_list() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.active_feed = 1;
+        wm.last_frame = Some((1, 1, vec![0], vec![0]));
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        let report = wm.apply_saved_config(&saved_with(|c| c.devices.clear()));
+
+        assert_eq!(report.restart, Vec::<String>::new());
+        assert_eq!(wm.device_count, 0);
+        assert!(wm.last_frame.is_none(), "no frame survives the last source leaving");
+        assert!(!wm.panel_resume_kvm);
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { devices, active, .. }) => {
+                assert!(devices.is_empty());
+                assert_eq!(active, None);
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_apply_sources_is_retried_from_the_event_loop() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        // Bounded channel pre-filled: the apply cannot be sent right away.
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        tx.try_send(crate::live_apply::CaptureCommand::Switch(0)).expect("fill");
+        wm.set_feed_switch_tx(tx);
+
+        wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+
+        // The apply is kept pending, not dropped.
+        assert!(matches!(
+            wm.pending_capture_apply,
+            Some(crate::live_apply::CaptureCommand::ApplySources { .. })
+        ));
+        // The older queued command is still first; the apply waits behind it.
+        assert!(matches!(rx.try_recv(), Ok(crate::live_apply::CaptureCommand::Switch(0))));
+
+        // The about_to_wait retry delivers it once the channel has room.
+        wm.retry_pending_capture_apply();
+        assert!(wm.pending_capture_apply.is_none());
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { epoch, devices, active }) => {
+                assert_eq!(epoch, 1);
+                let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["B", "A"]);
+                assert_eq!(active, Some(1));
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_feed_folds_into_a_pending_apply_instead_of_overtaking() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        tx.try_send(crate::live_apply::CaptureCommand::Switch(0)).expect("fill");
+        wm.set_feed_switch_tx(tx);
+
+        wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+        assert!(wm.pending_capture_apply.is_some());
+
+        // Switch to feed 2 (index 1): the pending apply must not be overtaken;
+        // the switch folds into its active index instead.
+        wm.switch_feed(2);
+        assert!(wm.pending_capture_apply.is_some(), "still pending");
+        assert!(matches!(rx.try_recv(), Ok(crate::live_apply::CaptureCommand::Switch(0))));
+        wm.retry_pending_capture_apply();
+        match rx.try_recv() {
+            Ok(crate::live_apply::CaptureCommand::ApplySources { active, .. }) => {
+                assert_eq!(active, Some(1), "the switch folded into the pending apply");
+            }
+            other => panic!("expected ApplySources, got {other:?}"),
+        }
+        assert_eq!(wm.active_feed(), 1);
     }
 
     #[test]
