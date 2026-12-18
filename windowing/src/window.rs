@@ -93,7 +93,11 @@ pub enum WindowCommand {
     /// is still streaming `active` (device index, 0-based), pushed by the
     /// capture thread (ticket 10 review): the window restores its feed state
     /// to that feed instead of leaving it desynced from the running feed.
-    SwitchRejected { active: usize },
+    /// `seq` is the sequence number the failed switch carried and `epoch`
+    /// the source-list epoch the capture thread had applied; a rejection
+    /// that is no longer the window's latest switch (or predates the
+    /// current epoch) is stale and ignored.
+    SwitchRejected { active: usize, seq: u64, epoch: u64 },
     Hide,
     Show,
     RedrawRequested,
@@ -138,6 +142,12 @@ pub struct WindowManager {
     /// Monotonic epoch stamped on every `CaptureCommand::ApplySources`; the
     /// capture thread keeps the highest epoch it has seen.
     capture_epoch: u64,
+    /// Monotonic counter stamped on every `CaptureCommand::Switch` the
+    /// window sends, and advanced on every `ApplySources` too (an apply
+    /// supersedes any in-flight switch). A `SwitchRejected` is only
+    /// honoured while its `seq` still equals this counter (review fix: a
+    /// late rejection must not revert a newer switch).
+    switch_seq: u64,
     /// An `ApplySources` command a full capture channel refused. Retried from
     /// `about_to_wait`; `switch_feed` folds its target into this command
     /// instead of overtaking it.
@@ -358,6 +368,7 @@ impl WindowManager {
             drop_counter: None,
             feed_switch_tx: None,
             capture_epoch: 0,
+            switch_seq: 0,
             pending_capture_apply: None,
             device_count,
             cursor_visible: true,
@@ -577,17 +588,14 @@ impl WindowManager {
             }
         }
         self.full_config = config;
-        // First run: the watcher cannot tell the welcome screen's own save
-        // (known fingerprint = the missing file) from another window's edit;
-        // the welcome flow reports its own outcome, so stay quiet.
-        if !self.welcome_open() {
-            let mut notice = "Settings updated from another window".to_string();
-            if !report.restart.is_empty() {
-                notice.push_str(&format!(" · {}", crate::settings_panel::restart_summary(&report.restart)));
-            }
-            if let Some(overlay) = self.overlay.as_mut() {
-                overlay.show_notice(&notice);
-            }
+        // The welcome screen already returned above, so the notice always
+        // shows here.
+        let mut notice = "Settings updated from another window".to_string();
+        if !report.restart.is_empty() {
+            notice.push_str(&format!(" · {}", crate::settings_panel::restart_summary(&report.restart)));
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.show_notice(&notice);
         }
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -2637,6 +2645,9 @@ impl WindowManager {
     /// [`Self::retry_pending_capture_apply`] delivers it.
     fn send_capture_apply(&mut self, cmd: crate::live_apply::CaptureCommand) {
         self.capture_epoch += 1;
+        // An apply supersedes any in-flight switch: a rejection of a switch
+        // sent before it is stale from now on.
+        self.switch_seq += 1;
         if let crate::live_apply::CaptureCommand::ApplySources { epoch, .. } = cmd {
             debug!("Capture: applying source list (epoch {})", epoch);
         }
@@ -2687,15 +2698,21 @@ impl WindowManager {
     /// apply's `active` index instead of queueing it — the apply carries the
     /// new source list, so the switch's index refers to that list, and the
     /// capture thread honours the apply's `active` when it delivers it.
-    fn send_capture_command(&mut self, cmd: crate::live_apply::CaptureCommand) {
+    fn send_capture_command(&mut self, mut cmd: crate::live_apply::CaptureCommand) {
         use crate::live_apply::CaptureCommand;
+        // Every switch carries a fresh sequence number: a rejection is only
+        // honoured while it is still the window's latest switch.
+        if let CaptureCommand::Switch { seq, .. } = &mut cmd {
+            self.switch_seq += 1;
+            *seq = self.switch_seq;
+        }
         if self.pending_capture_apply.is_some() {
             self.retry_pending_capture_apply();
             // Still pending: fold a Switch into the apply's active index.
-            if let CaptureCommand::Switch(index) = &cmd {
+            if let CaptureCommand::Switch { feed, .. } = &cmd {
                 if let Some(CaptureCommand::ApplySources { active, .. }) = &mut self.pending_capture_apply {
-                    debug!("Capture channel still full: folding feed switch {} into the pending ApplySources", index);
-                    *active = Some(*index);
+                    debug!("Capture channel still full: folding feed switch {} into the pending ApplySources", feed);
+                    *active = Some(*feed);
                     return;
                 }
             }
@@ -2731,13 +2748,20 @@ impl WindowManager {
                 overlay.show_osd();
             }
             // Send feed switch command to capture thread (non-blocking; a
-            // pending ApplySources is never overtaken).
-            self.send_capture_command(crate::live_apply::CaptureCommand::Switch(device_index));
+            // pending ApplySources is never overtaken). The seq placeholder
+            // is stamped by `send_capture_command`.
+            self.send_capture_command(crate::live_apply::CaptureCommand::Switch {
+                feed: device_index,
+                seq: 0,
+            });
         } else {
             // Re-selecting the active feed: forward it anyway. The capture
             // thread ignores it unless the feed is a GameStream feed whose
             // session has died, in which case it reconnects.
-            self.send_capture_command(crate::live_apply::CaptureCommand::Switch(device_index));
+            self.send_capture_command(crate::live_apply::CaptureCommand::Switch {
+                feed: device_index,
+                seq: 0,
+            });
         }
     }
 
@@ -2825,19 +2849,41 @@ impl WindowManager {
     /// [`WindowCommand::SwitchRejected`]. Sends NO capture command (the
     /// capture thread already keeps the old feed), does not flash the
     /// switch confirmation, and leaves the capture-problem notice visible.
-    pub fn on_switch_rejected(&mut self, active: usize) {
+    ///
+    /// `seq` is the sequence number the failed switch carried and `epoch`
+    /// the source-list epoch the capture thread had applied. A rejection
+    /// that is no longer the window's latest switch (a newer switch or an
+    /// apply superseded it) or predates the current epoch is stale: the
+    /// window already moved on, and restoring here would desync it from
+    /// the running video. Returns whether the state was restored.
+    pub fn on_switch_rejected(&mut self, active: usize, seq: u64, epoch: u64) -> bool {
+        if seq != self.switch_seq {
+            debug!(
+                "Ignoring stale SwitchRejected (seq {} vs latest {})",
+                seq, self.switch_seq
+            );
+            return false;
+        }
+        if epoch != self.capture_epoch {
+            debug!(
+                "Ignoring stale SwitchRejected (epoch {} vs current {})",
+                epoch, self.capture_epoch
+            );
+            return false;
+        }
         if active >= self.device_count || active == self.active_feed {
             debug!(
                 "Switch rejected, but the window is already on feed {} (device index {})",
                 self.active_feed + 1, active
             );
-            return;
+            return false;
         }
         info!(
             "Switch to feed {} rejected; staying on feed {} (device index {})",
             self.active_feed + 1, active + 1, active
         );
         self.change_feed_state(active);
+        true
     }
 
     pub fn latency_tracker(&self) -> &TriggerLatencyTracker { &self.latency_tracker }
@@ -3736,12 +3782,13 @@ impl WindowAppHandler {
                 }
             }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
-            WindowCommand::SwitchRejected { active } => {
-                self.wm.on_switch_rejected(active);
-                // The feeds list and OSD state moved back: repaint.
-                self.frame_dirty = true;
-                if let Some(window) = &self.wm.window {
-                    window.request_redraw();
+            WindowCommand::SwitchRejected { active, seq, epoch } => {
+                if self.wm.on_switch_rejected(active, seq, epoch) {
+                    // The feeds list and OSD state moved back: repaint.
+                    self.frame_dirty = true;
+                    if let Some(window) = &self.wm.window {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowCommand::Hide => { self.wm.hide(); }
@@ -6773,14 +6820,14 @@ mod tests {
         assert_eq!(wm.device_name, "B");
         assert_eq!(wm.kvm_manager.as_ref().unwrap().active_feed(), Some(1));
         match rx.try_recv() {
-            Ok(crate::live_apply::CaptureCommand::Switch(1)) => {}
-            other => panic!("expected Switch(1), got {other:?}"),
+            Ok(crate::live_apply::CaptureCommand::Switch { feed: 1, .. }) => {}
+            other => panic!("expected Switch {{ feed: 1, .. }}, got {other:?}"),
         }
 
         // The capture thread rejects (the claimed feed is busy) and reports
         // the feed it is still on: the window restores that feed — and sends
         // no further command to the capture thread.
-        wm.on_switch_rejected(0);
+        wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch);
         assert_eq!(wm.active_feed(), 0, "restored to the running feed");
         assert_eq!(wm.device_name, "A");
         assert_eq!(
@@ -6794,12 +6841,82 @@ mod tests {
         }
 
         // No-ops: the feed the window is already on, and unknown indices.
-        wm.on_switch_rejected(0);
+        wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch);
         assert_eq!(wm.active_feed(), 0);
-        wm.on_switch_rejected(9);
+        wm.on_switch_rejected(9, wm.switch_seq, wm.capture_epoch);
         assert_eq!(wm.active_feed(), 0, "unknown indices are ignored");
         assert!(matches!(rx.try_recv(), Err(_)));
         assert_eq!(legacy.take(), vec![], "no stray input reaches the legacy sink");
+    }
+
+    // Review fix: a late SwitchRejected must not revert a LATER successful
+    // switch. The window moves A → B → C; the rejection of B arrives after
+    // C succeeded and carries B's seq: stale, ignored, the window stays on
+    // C. A rejection stamped with the latest seq is still honoured.
+    #[test]
+    fn stale_switch_rejected_after_a_newer_switch_is_ignored() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        // Seed the two-source baseline, then apply the three-source list:
+        // `device_count` only follows `apply_sources`.
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        wm.switch_feed(2); // B
+        let rejected_seq = wm.switch_seq;
+        wm.switch_feed(3); // C — the window moves on; B's switch is stale now
+        assert_eq!(wm.active_feed(), 2);
+
+        // B's rejection arrives late: stale seq, ignored.
+        assert!(
+            !wm.on_switch_rejected(1, rejected_seq, wm.capture_epoch),
+            "a rejection of a superseded switch must be ignored"
+        );
+        assert_eq!(wm.active_feed(), 2, "a stale rejection must not move the window back");
+
+        // A rejection stamped with the latest seq is honoured: restore B.
+        assert!(wm.on_switch_rejected(1, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(wm.active_feed(), 1);
+    }
+
+    // Review fix: a SwitchRejected stamped with a source-list epoch older
+    // than the window's current one is stale (an ApplySources superseded
+    // the switch): ignored even when the seq matches.
+    #[test]
+    fn switch_rejected_with_a_pre_apply_epoch_is_ignored() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+
+        wm.switch_feed(2); // B (index 1); the capture thread would report epoch 0
+        let epoch_before_apply = wm.capture_epoch;
+        // A save that reorders the sources moves the window to a new epoch.
+        wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
+        let epoch_after_apply = wm.capture_epoch;
+        assert!(epoch_after_apply > epoch_before_apply, "the apply moved the epoch");
+        // The reversed list keeps feed B, now at index 0.
+        assert_eq!(wm.active_feed(), 0);
+
+        // A rejection stamped with the pre-apply epoch: stale, ignored.
+        assert!(
+            !wm.on_switch_rejected(1, wm.switch_seq, epoch_before_apply),
+            "a pre-apply rejection must be ignored"
+        );
+        assert_eq!(wm.active_feed(), 0, "a stale-epoch rejection must not move the window");
+
+        // The same rejection with the current epoch: honoured.
+        assert!(wm.on_switch_rejected(1, wm.switch_seq, epoch_after_apply));
+        assert_eq!(wm.active_feed(), 1);
     }
 
     // Story 5.5: keyboard picks in the apps list reach the capture thread.
@@ -7907,7 +8024,7 @@ mod tests {
         wm.set_device_names(vec!["A".into(), "B".into()]);
         // Bounded channel pre-filled: the apply cannot be sent right away.
         let (tx, rx) = crossbeam::channel::bounded(1);
-        tx.try_send(crate::live_apply::CaptureCommand::Switch(0)).expect("fill");
+        tx.try_send(crate::live_apply::CaptureCommand::Switch { feed: 0, seq: 0 }).expect("fill");
         wm.set_feed_switch_tx(tx);
 
         wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
@@ -7918,7 +8035,10 @@ mod tests {
             Some(crate::live_apply::CaptureCommand::ApplySources { .. })
         ));
         // The older queued command is still first; the apply waits behind it.
-        assert!(matches!(rx.try_recv(), Ok(crate::live_apply::CaptureCommand::Switch(0))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::live_apply::CaptureCommand::Switch { feed: 0, .. })
+        ));
 
         // The about_to_wait retry delivers it once the channel has room.
         wm.retry_pending_capture_apply();
@@ -7941,7 +8061,7 @@ mod tests {
         wm.set_app_config(two_source_config());
         wm.set_device_names(vec!["A".into(), "B".into()]);
         let (tx, rx) = crossbeam::channel::bounded(1);
-        tx.try_send(crate::live_apply::CaptureCommand::Switch(0)).expect("fill");
+        tx.try_send(crate::live_apply::CaptureCommand::Switch { feed: 0, seq: 0 }).expect("fill");
         wm.set_feed_switch_tx(tx);
 
         wm.apply_saved_config(&saved_with(|c| c.devices.reverse()));
@@ -7951,7 +8071,10 @@ mod tests {
         // the switch folds into its active index instead.
         wm.switch_feed(2);
         assert!(wm.pending_capture_apply.is_some(), "still pending");
-        assert!(matches!(rx.try_recv(), Ok(crate::live_apply::CaptureCommand::Switch(0))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::live_apply::CaptureCommand::Switch { feed: 0, .. })
+        ));
         wm.retry_pending_capture_apply();
         match rx.try_recv() {
             Ok(crate::live_apply::CaptureCommand::ApplySources { active, .. }) => {

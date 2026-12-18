@@ -750,9 +750,26 @@ fn reconnect_network_feed(
 /// error message when the new capture could not be created; the caller
 /// decides what to keep (a plain switch keeps the old capture, a live
 /// recreate goes idle).
+/// Why a feed switch was rejected and what the window needs to know about
+/// it: the feed the capture thread is still on (`active`), plus the switch's
+/// sequence number and the applied source-list epoch, echoed back on the
+/// `SwitchRejected` event so the window can ignore superseded rejections.
+#[derive(Debug)]
+struct SwitchRejection {
+    reason: String,
+    active: usize,
+    seq: u64,
+    epoch: u64,
+}
+
 fn switch_capture_for_feed(
     app_config: &device_manager::AppConfig,
     idx: usize,
+    // Sequence number the window stamped on this switch, and the source-list
+    // epoch the capture thread has applied; both are echoed back on a
+    // rejection so the window can tell a stale one apart (review fix).
+    switch_seq: u64,
+    capture_epoch: u64,
     // Ticket 10: the running capture together with the outgoing device claim.
     // Both are replaced with the new feed's on success (or left untouched
     // when the switch fails).
@@ -768,7 +785,7 @@ fn switch_capture_for_feed(
     errors: &mut u64,
     #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
     #[cfg(feature = "telemetry")] telemetry_logger: &Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<(), String> {
+) -> Result<(), SwitchRejection> {
     info!("Feed switch requested: {} → {}", *current_feed, idx);
     #[cfg(feature = "telemetry")]
     let telemetry_clone = telemetry_logger.clone();
@@ -816,11 +833,12 @@ fn switch_capture_for_feed(
         Err(e) => {
             // Ticket 10 review: the window already moved its state to the
             // requested feed (switch_feed ran before the capture thread saw
-            // the command). Tell it which feed actually still runs so it can
-            // restore its state; the error itself becomes the overlay line
-            // in the caller.
-            publish_switch_rejected(proxy, *current_feed);
-            Err(e)
+            // the command). Tell it which feed actually still runs — with
+            // this switch's seq and the applied epoch so a late rejection
+            // cannot revert a newer switch — so it can restore its state;
+            // the error itself becomes the overlay line in the caller.
+            publish_switch_rejected(proxy, *current_feed, switch_seq, capture_epoch);
+            Err(SwitchRejection { reason: e, active: *current_feed, seq: switch_seq, epoch: capture_epoch })
         }
     }
 }
@@ -832,6 +850,8 @@ fn switch_capture_for_feed(
 fn publish_switch_rejected(
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     active: usize,
+    seq: u64,
+    epoch: u64,
 ) {
     let holder = match proxy.lock() {
         Ok(h) => h,
@@ -841,7 +861,7 @@ fn publish_switch_rejected(
         }
     };
     if let Some(proxy) = holder.as_ref() {
-        if let Err(e) = proxy.send_event(windowing::WindowCommand::SwitchRejected { active }) {
+        if let Err(e) = proxy.send_event(windowing::WindowCommand::SwitchRejected { active, seq, epoch }) {
             debug!("publish_switch_rejected: send_event failed: {}", e);
         }
     }
@@ -883,6 +903,10 @@ fn spawn_capture_thread(
         let mut app_config = app_config;
         // Create the capture source using the full app config
         let mut current_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
+        // Source-list epoch the newest applied ApplySources carried (0 before
+        // the first apply); echoed back on SwitchRejected so the window can
+        // tell a rejection that predates a newer apply apart (review fix).
+        let mut current_epoch: u64 = 0;
         // True while the thread has no capture and must not try to start
         // one immediately: set when startup fails or a live apply goes
         // idle; the idle loop below then waits for a command that brings
@@ -929,7 +953,8 @@ fn spawn_capture_thread(
                     if !cmds.is_empty() {
                         let (switches, apply) = windowing::live_apply::latest_apply(cmds);
                         let mut chosen: Option<usize> = None;
-                        if let Some((_epoch, devices, active)) = apply {
+                        if let Some((epoch, devices, active)) = apply {
+                            current_epoch = epoch;
                             app_config.devices = devices;
                             app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
                             if !app_config.devices.is_empty() {
@@ -939,7 +964,9 @@ fn spawn_capture_thread(
                         // The last in-range switch wins, matching the main
                         // loop where surviving switches run in order and the
                         // final index is the last valid one.
-                        if let Some(i) = switches.into_iter().filter(|i| *i < app_config.devices.len()).last() {
+                        if let Some((i, _seq)) =
+                            switches.into_iter().filter(|(i, _)| *i < app_config.devices.len()).last()
+                        {
                             chosen = Some(i);
                         }
                         if let Some(i) = chosen {
@@ -1085,7 +1112,9 @@ fn spawn_capture_thread(
                         // switch loop), so fold the last in-range switch into
                         // the apply's active feed here — otherwise a recreate
                         // drops it.
-                        if let Some(last) = switches.iter().copied().filter(|&i| i < devices.len()).last() {
+                        if let Some((last, _seq)) =
+                            switches.iter().copied().filter(|(i, _)| *i < devices.len()).last()
+                        {
                             apply = Some((*epoch, devices.clone(), Some(last)));
                         }
                         // Out-of-range switches target nothing in the new list.
@@ -1099,6 +1128,9 @@ fn spawn_capture_thread(
                             active,
                         );
                         app_config.devices = devices;
+                        // The window's epoch moved: rejections stamped with an
+                        // older epoch are stale from now on.
+                        current_epoch = epoch;
                         // App-menu picks are keyed by device name: drop the ones
                         // whose source is no longer configured.
                         app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
@@ -1158,17 +1190,20 @@ fn spawn_capture_thread(
                         }
                     }
                     // Switches that survived latest_apply (sent after the kept
-                    // ApplySources) run against the new list.
-                    for new_feed in switches {
+                    // ApplySources) run against the new list. Only the switch
+                    // actually attempted reports its seq on a rejection.
+                    for (new_feed, seq) in switches {
                         // Re-selecting the current feed is a no-op, except for a
                         // GameStream feed whose session has died: that reconnects.
                         let reconnect = new_feed == current_feed
                             && network_feed.is_none()
                             && app_config.devices.get(new_feed).is_some_and(|d| d.gamestream.is_some());
                         if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
-                            if let Err(e) = switch_capture_for_feed(
+                            if let Err(rej) = switch_capture_for_feed(
                                 &app_config,
                                 new_feed,
+                                seq,
+                                current_epoch,
                                 &mut claimed,
                                 &mut current_feed,
                                 &mut network_feed,
@@ -1184,12 +1219,15 @@ fn spawn_capture_thread(
                                 #[cfg(feature = "telemetry")]
                                 &telemetry_logger,
                             ) {
-                                error!("Failed to switch to feed {}: {}", new_feed, e);
+                                error!(
+                                    "Failed to switch to feed {}: {} — capture still on feed {} (rejection seq {}, epoch {})",
+                                    new_feed, rej.reason, rej.active, rej.seq, rej.epoch
+                                );
                                 // Ticket 10: the rejected switch keeps the old
                                 // feed playing; show the reason (Busy /
                                 // "Can't open …") briefly instead of letting
                                 // it persist over the running feed.
-                                publish_capture_problem(&redraw_proxy_holder, Some(e));
+                                publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
                                 problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                             }
                         }
@@ -3155,7 +3193,7 @@ mod tests {
         // is out of range for the new list, so the apply's active (Some(0))
         // wins. The thread must leave the idle state and start delivering.
         cmd_tx
-            .send(windowing::live_apply::CaptureCommand::Switch(5))
+            .send(windowing::live_apply::CaptureCommand::Switch { feed: 5, seq: 1 })
             .unwrap();
         cmd_tx
             .send(windowing::live_apply::CaptureCommand::ApplySources {
@@ -3494,6 +3532,8 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     let result = switch_capture_for_feed(
         &config,
         1,
+        42, // switch_seq
+        7,  // capture_epoch
         &mut claimed,
         &mut current_feed,
         &mut network_feed,
@@ -3511,10 +3551,14 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     );
     drop(held);
 
-    assert_eq!(
-        result.unwrap_err(),
-        "Claimed card is in use in another Project X window"
-    );
+    let rej = result.unwrap_err();
+    assert_eq!(rej.reason, "Claimed card is in use in another Project X window");
+    // The rejection carries the seq and epoch of the FAILED switch and the
+    // feed the capture is still on, so the window can ignore superseded
+    // rejections (review fix).
+    assert_eq!(rej.seq, 42);
+    assert_eq!(rej.epoch, 7);
+    assert_eq!(rej.active, 0);
     // The old feed keeps playing: same index, no claim taken, and the mock
     // capture was never replaced or stopped. (The SwitchRejected event the
     // failure path sends back to the window is a no-op with this None proxy;

@@ -619,8 +619,12 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
 /// `ApplySources` is read against the new list, never the old one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureCommand {
-    /// Switch to this index of the capture thread's CURRENT list.
-    Switch(usize),
+    /// Switch to this index of the capture thread's CURRENT list. `seq`
+    /// numbers the switch against the window's switch counter so a
+    /// rejection can be told apart from switches superseded by a newer
+    /// switch or an apply (review fix: a late `SwitchRejected` must not
+    /// revert a later successful switch).
+    Switch { feed: usize, seq: u64 },
     /// Replace the whole runtime source list (enabled sources only, in
     /// order) and make `active` the active feed (None only when empty).
     /// Idempotent; the newest epoch wins.
@@ -682,12 +686,12 @@ pub fn plan_capture_apply(
 /// the kept apply are returned in order.
 pub fn latest_apply(
     cmds: Vec<CaptureCommand>,
-) -> (Vec<usize>, Option<(u64, Vec<ConfigDevice>, Option<usize>)>) {
+) -> (Vec<(usize, u64)>, Option<(u64, Vec<ConfigDevice>, Option<usize>)>) {
     let mut best: Option<(u64, usize, Vec<ConfigDevice>, Option<usize>)> = None; // (epoch, position, devices, active)
-    let mut switches: Vec<(usize, usize)> = Vec::new(); // (position, index)
+    let mut switches: Vec<(usize, usize, u64)> = Vec::new(); // (position, index, seq)
     for (pos, cmd) in cmds.into_iter().enumerate() {
         match cmd {
-            CaptureCommand::Switch(i) => switches.push((pos, i)),
+            CaptureCommand::Switch { feed, seq } => switches.push((pos, feed, seq)),
             CaptureCommand::ApplySources { epoch, devices, active } => {
                 let keeps = match &best {
                     Some((best_epoch, ..)) => epoch >= *best_epoch,
@@ -700,9 +704,13 @@ pub fn latest_apply(
         }
     }
     match best {
-        None => (switches.into_iter().map(|(_, i)| i).collect(), None),
+        None => (switches.into_iter().map(|(_, i, s)| (i, s)).collect(), None),
         Some((epoch, pos, devices, active)) => (
-            switches.into_iter().filter(|(p, _)| *p > pos).map(|(_, i)| i).collect(),
+            switches
+                .into_iter()
+                .filter(|(p, _, _)| *p > pos)
+                .map(|(_, i, s)| (i, s))
+                .collect(),
             Some((epoch, devices, active)),
         ),
     }
@@ -1572,12 +1580,12 @@ mod tests {
     fn latest_apply_switches_before_the_apply_are_dropped() {
         let d = vec![dev("PC", "a")];
         let cmds = vec![
-            CaptureCommand::Switch(1),
+            CaptureCommand::Switch { feed: 1, seq: 10 },
             apply(1, d.clone(), Some(0)),
-            CaptureCommand::Switch(2),
+            CaptureCommand::Switch { feed: 2, seq: 11 },
         ];
         let (switches, kept) = latest_apply(cmds);
-        assert_eq!(switches, vec![2]);
+        assert_eq!(switches, vec![(2, 11)]);
         assert_eq!(kept, Some((1, d, Some(0))));
     }
 
@@ -1596,7 +1604,7 @@ mod tests {
         let d = vec![dev("PC", "a")];
         let cmds = vec![
             apply(1, d.clone(), Some(0)),
-            CaptureCommand::Switch(3),
+            CaptureCommand::Switch { feed: 3, seq: 5 },
             apply(1, d.clone(), Some(0)),
         ];
         let (switches, kept) = latest_apply(cmds);
@@ -1607,12 +1615,12 @@ mod tests {
     #[test]
     fn latest_apply_without_apply_keeps_all_switches() {
         let cmds = vec![
-            CaptureCommand::Switch(0),
-            CaptureCommand::Switch(2),
-            CaptureCommand::Switch(1),
+            CaptureCommand::Switch { feed: 0, seq: 1 },
+            CaptureCommand::Switch { feed: 2, seq: 2 },
+            CaptureCommand::Switch { feed: 1, seq: 3 },
         ];
         let (switches, kept) = latest_apply(cmds);
-        assert_eq!(switches, vec![0, 2, 1]);
+        assert_eq!(switches, vec![(0, 1), (2, 2), (1, 3)]);
         assert_eq!(kept, None);
     }
 }
