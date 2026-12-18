@@ -45,6 +45,9 @@ pub enum LiveChange {
     ToggleWindow(f64),
     /// Per-source YUV matrix / range.
     ColorSettings,
+    /// The runtime source list changed (add/remove/reorder/enable/disable or
+    /// capture settings of kept sources); the capture thread applies it live.
+    Sources,
 }
 
 impl LiveChange {
@@ -57,6 +60,7 @@ impl LiveChange {
             LiveChange::ScreenshotDir => "screenshot folder",
             LiveChange::ToggleWindow(_) => "KVM toggle window",
             LiveChange::ColorSettings => "colour settings",
+            LiveChange::Sources => "Sources",
         }
     }
 }
@@ -78,6 +82,14 @@ pub struct ApplyReport {
     pub restart: Vec<String>,
 }
 
+/// Env var that disables live source changes when set to exactly "0".
+pub const ENV_LIVE_SOURCES: &str = "PROJECT_X_LIVE_SOURCES";
+
+/// Live source changes are on unless [`ENV_LIVE_SOURCES`] is exactly "0".
+pub fn live_sources_enabled() -> bool {
+    std::env::var(ENV_LIVE_SOURCES).as_deref() != Ok("0")
+}
+
 /// Restart reason used when the runtime source list differs from the saved one.
 pub const REASON_SOURCES: &str = "sources changed";
 pub const REASON_BRIGHTNESS_CONTRAST: &str = "brightness/contrast";
@@ -93,17 +105,105 @@ pub fn runtime_devices(config: &AppConfig) -> Vec<&ConfigDevice> {
 
 /// Classify the difference between the running config and a saved one.
 pub fn plan(running: &AppConfig, new: &AppConfig) -> ApplyPlan {
-    let merged = merge_live(running, new);
-    ApplyPlan {
-        live: live_changes(running, &merged),
-        restart_reasons: restart_reasons(&merged, new),
-    }
+    plan_with(running, new, live_sources_enabled())
 }
 
-/// `running` with every live-applicable field of `new` copied over. This is
-/// what the process looks like once the live changes are applied, and the
-/// baseline for the next [`plan`]. Fields not copied here are restart-only.
+/// [`plan`] with the live-sources switch spelled out.
+pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> ApplyPlan {
+    let sources_live = live_sources && sources_apply_live(running, new);
+    let merged = merge_live_with(running, new, sources_live);
+    let live = live_changes(running, &merged, sources_live && runtime_list_changed(running, new));
+    let mut restart_reasons = restart_reasons(&merged, new);
+    if sources_live {
+        // A new capture card with audio on needs a restart: its audio input
+        // cannot be opened by the live path yet.
+        for name in diff_sources(&running.devices, &new.devices, None).added {
+            let Some(d) = new.devices.iter().find(|d| d.name == name) else {
+                continue;
+            };
+            if d.gamestream.is_none() && d.is_audio_enabled() {
+                add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
+            }
+        }
+    }
+    ApplyPlan { live, restart_reasons }
+}
+
+/// True when `d` is a capture card driven through a CH9329 serial bridge.
+/// Opening or closing such a worker live is not proven on hardware yet, so
+/// adding or removing one of these still needs a restart.
+fn serial_kvm(d: &ConfigDevice) -> bool {
+    d.gamestream.is_none()
+        && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
+}
+
+/// Does the capture thread's view of the source list actually change: a
+/// source added/removed, the order changed, or a kept source's capture
+/// pipeline (everything [`same_pipeline_config`] covers) edited? Colour,
+/// brightness/contrast, audio and KVM changes do not count — they have their
+/// own live changes or restart reasons.
+fn runtime_list_changed(running: &AppConfig, new: &AppConfig) -> bool {
+    let diff = diff_sources(&running.devices, &new.devices, None);
+    if !diff.added.is_empty() || !diff.removed.is_empty() || diff.reordered {
+        return true;
+    }
+    let pipeline_changed = |old: &ConfigDevice, kept: &ConfigDevice| !same_pipeline_config(old, kept);
+    let (old_rt, new_rt) = (runtime_devices(running), runtime_devices(new));
+    old_rt.iter().any(|o| {
+        let kept = new_rt.iter().find(|n| {
+            n.name == o.name
+                || diff
+                    .renamed
+                    .iter()
+                    .any(|(from, to)| from == &o.name && to == &n.name)
+        });
+        kept.is_some_and(|n| pipeline_changed(o, n))
+    })
+}
+
+/// May the enabled-source list be replaced by `new` without a restart?
+///
+/// All of these must hold:
+/// - no added or removed source uses serial KVM (those restart until the
+///   CH9329 worker lifecycle is tested on real hardware);
+/// - every kept source (same name, or a renamed pair) keeps its KVM block —
+///   a KVM change keeps its own restart reason.
+fn sources_apply_live(running: &AppConfig, new: &AppConfig) -> bool {
+    let diff = diff_sources(&running.devices, &new.devices, None);
+    let in_new = |name: &str| new.devices.iter().find(|d| d.name == name);
+    let in_running = |name: &str| running.devices.iter().find(|d| d.name == name);
+    let serial = diff
+        .added
+        .iter()
+        .filter_map(|n| in_new(n))
+        .chain(diff.removed.iter().filter_map(|n| in_running(n)))
+        .any(|d| serial_kvm(d));
+    if serial {
+        return false;
+    }
+    let rt_new = runtime_devices(new);
+    runtime_devices(running).iter().all(|o| {
+        let kept = rt_new.iter().find(|n| {
+            n.name == o.name
+                || diff
+                    .renamed
+                    .iter()
+                    .any(|(from, to)| from == &o.name && to == &n.name)
+        });
+        // Removed sources carry no KVM requirement (the serial check above
+        // already excluded the dangerous ones).
+        kept.is_none_or(|n| o.kvm == n.kvm)
+    })
+}
+
+/// `running` with every live-applicable field of `new` copied over, using the
+/// [`live_sources_enabled`] switch for the source list.
 pub fn merge_live(running: &AppConfig, new: &AppConfig) -> AppConfig {
+    merge_live_with(running, new, live_sources_enabled())
+}
+
+/// [`merge_live`] with the live-sources switch spelled out.
+pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> AppConfig {
     let mut merged = running.clone();
 
     // ---- input: every field is read at use or has no runtime reader ----
@@ -129,6 +229,40 @@ pub fn merge_live(running: &AppConfig, new: &AppConfig) -> AppConfig {
     // The first running source is the one whose brightness/contrast were
     // baked into the renderer at startup.
     let first_running = running.devices.iter().find(|d| d.enabled).map(|d| d.name.clone());
+    if live_sources && sources_apply_live(running, new) {
+        // The whole source list applies live: take `new`'s list (all devices,
+        // in the new order) and copy the restart-only fields back from the
+        // running source they belong to.
+        let diff = diff_sources(&running.devices, &new.devices, None);
+        merged.devices = new.devices.clone();
+        for dev in merged.devices.iter_mut() {
+            let rd = running
+                .devices
+                .iter()
+                .find(|d| d.name == dev.name)
+                .or_else(|| {
+                    diff.renamed
+                        .iter()
+                        .find(|(_, to)| *to == dev.name)
+                        .and_then(|(from, _)| running.devices.iter().find(|d| &d.name == from))
+                });
+            let Some(rd) = rd else {
+                continue; // genuinely new source: everything comes from `new`
+            };
+            // Audio selection is read per source: keep the running value so a
+            // pending change stays pending.
+            dev.audio_enabled = rd.audio_enabled;
+            dev.audio_input_device = rd.audio_input_device.clone();
+            if first_running.as_deref() == Some(dev.name.as_str()) {
+                // Brightness/contrast are read only for the first source, at
+                // startup; other sources' values are unread and `new`'s just
+                // apply (same as the restart path below).
+                dev.brightness_offset = rd.brightness_offset;
+                dev.contrast = rd.contrast;
+            }
+        }
+        return merged;
+    }
     for dev in merged.devices.iter_mut() {
         let Some(nd) = new.devices.iter().find(|d| d.name == dev.name) else {
             continue;
@@ -161,7 +295,7 @@ pub fn merge_live(running: &AppConfig, new: &AppConfig) -> AppConfig {
     merged
 }
 
-fn live_changes(running: &AppConfig, merged: &AppConfig) -> Vec<LiveChange> {
+fn live_changes(running: &AppConfig, merged: &AppConfig, sources_live: bool) -> Vec<LiveChange> {
     let mut live = Vec::new();
     let (r, m) = (&running.input, &merged.input);
     if (&r.feed_menu_key, &r.app_menu_key, &r.settings_key)
@@ -190,6 +324,9 @@ fn live_changes(running: &AppConfig, merged: &AppConfig) -> Vec<LiveChange> {
     };
     if colors(running) != colors(merged) {
         live.push(LiveChange::ColorSettings);
+    }
+    if sources_live {
+        live.push(LiveChange::Sources);
     }
     live
 }
@@ -700,6 +837,8 @@ mod tests {
         let mut new = base();
         new.devices[1].yuv_color_matrix = YuvColorMatrix::Bt709;
         new.devices[1].yuv_color_range = YuvColorRange::Limited;
+        // Colour alone is a live change; the source list (and its capture
+        // pipelines) is untouched, so no Sources entry.
         let p = plan(&base(), &new);
         assert_eq!(p.live, vec![LiveChange::ColorSettings]);
         assert!(p.restart_reasons.is_empty());
@@ -732,7 +871,8 @@ mod tests {
         ] {
             let mut new = base();
             edit(&mut new.devices[1]);
-            let p = plan(&base(), &new);
+            // Restart path (live sources disabled).
+            let p = plan_with(&base(), &new, false);
             assert!(p.live.is_empty());
             assert_eq!(p.restart_reasons, vec!["capture settings of \"Console\"".to_string()]);
         }
@@ -788,7 +928,8 @@ mod tests {
         let mut rename = base();
         rename.devices[0].name = "Gaming PC".into();
         for new in [add, remove, reorder, disable, rename] {
-            let p = plan(&base(), &new);
+            // Restart path (live sources disabled).
+            let p = plan_with(&base(), &new, false);
             assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
         }
     }
@@ -797,7 +938,8 @@ mod tests {
     fn enabling_a_disabled_source_restarts() {
         let mut running = base();
         running.devices[1].enabled = false;
-        let p = plan(&running, &base());
+        // Restart path (live sources disabled).
+        let p = plan_with(&running, &base(), false);
         assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
     }
 
@@ -868,18 +1010,22 @@ mod tests {
         let mut save = base();
         save.devices.reverse();
         save.devices[0].yuv_color_matrix = YuvColorMatrix::Bt709; // "Console"
-        let p = plan(&running, &save);
+        // Restart path (live sources disabled).
+        let p = plan_with(&running, &save, false);
         assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
         // Colour is applied by name even though the list order is pending.
         assert_eq!(p.live, vec![LiveChange::ColorSettings]);
-        let merged = merge_live(&running, &save);
+        let merged = merge_live_with(&running, &save, false);
         let names: Vec<_> = merged.devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["PC", "Console"]);
         assert_eq!(merged.devices[1].yuv_color_matrix, YuvColorMatrix::Bt709);
         // A later unrelated save still reports the pending source change.
         let mut next = save.clone();
         next.input.cursor_dot = false;
-        assert_eq!(plan(&merged, &next).restart_reasons, vec![REASON_SOURCES.to_string()]);
+        assert_eq!(
+            plan_with(&merged, &next, false).restart_reasons,
+            vec![REASON_SOURCES.to_string()]
+        );
     }
 
     #[test]
@@ -890,6 +1036,133 @@ mod tests {
         new.audio.channels = 1;
         let p = plan(&base(), &new);
         assert_eq!(p.restart_reasons, vec![REASON_AUDIO.to_string()]);
+    }
+
+    // ---- live source changes ----
+
+    fn kvm_card(name: &str, by_id: &str) -> ConfigDevice {
+        let mut d = dev(name, by_id);
+        d.kvm = Some(KvmConfig {
+            enabled: true,
+            serial_port: Some("/dev/ttyUSB0".into()),
+            ..KvmConfig::default()
+        });
+        d
+    }
+
+    #[test]
+    fn add_see_only_card_is_live_sources_with_audio_restart_reason() {
+        let mut new = base();
+        new.devices.push(dev("New", "/dev/v4l/by-id/c"));
+        let p = plan_with(&base(), &new, true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert!(!p.restart_reasons.contains(&REASON_SOURCES.to_string()));
+        assert_eq!(p.restart_reasons, vec!["audio for new source \"New\"".to_string()]);
+        // The merged baseline adopts the new list.
+        let merged = merge_live_with(&base(), &new, true);
+        let names: Vec<_> = merged.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["PC", "Console", "New"]);
+
+        // Restart path unchanged.
+        let p = plan_with(&base(), &new, false);
+        assert!(p.live.is_empty());
+        assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
+    }
+
+    #[test]
+    fn add_gamestream_feed_or_muted_card_has_no_audio_reason() {
+        let mut new = base();
+        new.devices.push(gs("Remote", "10.0.0.9", 47989));
+        let p = plan_with(&base(), &new, true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert!(p.restart_reasons.is_empty(), "network feed: no audio reason");
+
+        let mut new = base();
+        let mut muted = dev("Muted", "/dev/v4l/by-id/m");
+        muted.audio_enabled = Some(false);
+        new.devices.push(muted);
+        let p = plan_with(&base(), &new, true);
+        assert!(p.restart_reasons.is_empty(), "audio disabled on the new card");
+    }
+
+    #[test]
+    fn remove_reorder_disable_are_live_sources_without_restart() {
+        // (The colour comparison is positional, so list membership/order
+        // changes also carry a ColorSettings entry; harmless — the window
+        // rebuilds its per-device vectors from the merged config.)
+        let mut remove = base();
+        remove.devices.pop();
+        let p = plan_with(&base(), &remove, true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert!(p.restart_reasons.is_empty());
+
+        let mut reorder = base();
+        reorder.devices.reverse();
+        let p = plan_with(&base(), &reorder, true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert!(p.restart_reasons.is_empty());
+
+        let mut disable = base();
+        disable.devices[1].enabled = false;
+        let p = plan_with(&base(), &disable, true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert!(p.restart_reasons.is_empty());
+
+        // Re-enabling a disabled source is an addition: live, but the card's
+        // audio still needs a restart.
+        let mut running = base();
+        running.devices[1].enabled = false;
+        let p = plan_with(&running, &base(), true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert_eq!(p.restart_reasons, vec!["audio for new source \"Console\"".to_string()]);
+    }
+
+    #[test]
+    fn serial_kvm_add_or_remove_still_restarts() {
+        let mut running = base();
+        running.devices.push(kvm_card("KvmCard", "/dev/v4l/by-id/k"));
+
+        // Add: not live, REASON_SOURCES as before.
+        let mut new = base();
+        new.devices.push(kvm_card("KvmCard", "/dev/v4l/by-id/k"));
+        let p = plan_with(&base(), &new, true);
+        assert!(!p.live.contains(&LiveChange::Sources));
+        assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
+
+        // Remove: not live either.
+        let p = plan_with(&running, &base(), true);
+        assert!(!p.live.contains(&LiveChange::Sources));
+        assert!(p.restart_reasons.contains(&REASON_SOURCES.to_string()));
+    }
+
+    #[test]
+    fn capture_setting_edit_of_kept_source_is_live() {
+        let mut new = base();
+        new.devices[1].target_resolution = Some("1280x720".parse().unwrap());
+        let p = plan_with(&base(), &new, true);
+        assert_eq!(p.live, vec![LiveChange::Sources]);
+        assert!(
+            !p.restart_reasons.iter().any(|r| r.starts_with("capture settings")),
+            "got {:?}",
+            p.restart_reasons
+        );
+        assert!(p.restart_reasons.is_empty());
+    }
+
+    #[test]
+    fn contrast_edit_with_reorder_keeps_reason_and_running_value() {
+        let mut running = base();
+        running.devices[0].contrast = Some(1.0);
+        let mut new = base();
+        new.devices.reverse();
+        new.devices[1].contrast = Some(1.5); // "PC" after the reorder
+        let p = plan_with(&running, &new, true);
+        assert!(p.live.contains(&LiveChange::Sources));
+        assert_eq!(p.restart_reasons, vec![REASON_BRIGHTNESS_CONTRAST.to_string()]);
+        // The merged baseline keeps the running (baked-in) contrast.
+        let merged = merge_live_with(&running, &new, true);
+        let pc = merged.devices.iter().find(|d| d.name == "PC").unwrap();
+        assert_eq!(pc.contrast, Some(1.0));
     }
 
     // ---- exhaustive guards: a new config field must be classified here ----

@@ -459,6 +459,8 @@ impl WindowManager {
                     Err(e) => warn!("Ignoring invalid KVM toggle_window {secs}: {e}"),
                 },
                 LiveChange::ColorSettings => self.apply_color_settings(&merged),
+                // Applied by apply_sources (window side, next task).
+                LiveChange::Sources => {}
             }
         }
         self.running_config = merged;
