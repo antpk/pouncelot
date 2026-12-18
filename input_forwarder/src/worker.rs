@@ -370,10 +370,13 @@ impl Worker {
         if !self.needs_release {
             return;
         }
-        self.needs_release = false;
         info!("Releasing all keys and buttons after (re)connect");
-        if let CommandResult::WriteError(e) = self.send_release_all_frame() {
-            error!("Release-all after reconnect failed: {}", e);
+        match self.send_release_all_frame() {
+            // Only a delivered release clears the flag: a failed one must be
+            // retried on the next (re)open, or a held key stays stuck.
+            CommandResult::Ok => self.needs_release = false,
+            CommandResult::WriteError(e) => error!("Release-all after reconnect failed: {}", e),
+            _ => {}
         }
     }
 
@@ -518,6 +521,8 @@ impl Worker {
         // Fresh connection: the device has no memory of what we last sent,
         // so no report may be suppressed until a new ACK confirms its state.
         self.last_sent_buttons.set(0);
+        // Every successful (re)open releases first if anything may be held.
+        self.release_after_reconnect();
         CommandResult::Ok
     }
 
@@ -1726,6 +1731,22 @@ mod tests {
         // A second reconnect with nothing held sends nothing more.
         worker.release_after_reconnect();
         assert_eq!(writes.lock().unwrap().len(), expected.len());
+    }
+
+    #[test]
+    fn undelivered_release_keeps_needs_release_set() {
+        // No port open: the release-all cannot be delivered, so the flag
+        // must survive for the next (re)open instead of being cleared.
+        let (mut worker, _tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        worker.needs_release = true;
+        worker.release_after_reconnect();
+        assert!(worker.needs_release, "a failed release must be retried later");
+
+        // Once a port is there, the release goes out and the flag clears.
+        let port = MockPort::with_auto_ack();
+        *lock_port(&worker.port) = Some(Box::new(port) as Box<dyn SerialPort>);
+        worker.release_after_reconnect();
+        assert!(!worker.needs_release);
     }
 
     #[test]
