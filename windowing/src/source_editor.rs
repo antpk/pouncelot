@@ -9,6 +9,7 @@ use project_x_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES,
     TargetResolution, V4l2Controls, YuvColorMatrix, YuvColorRange,
 };
+use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// Resolution presets offered by the editor.
@@ -104,6 +105,144 @@ pub fn fps_from_option(option: Option<u32>) -> FpsChoice {
         None => FpsChoice::Auto,
         Some(fps) if FPS_PRESETS.contains(&fps) => FpsChoice::Preset(fps),
         Some(fps) => FpsChoice::Custom(fps),
+    }
+}
+
+// ============================================================
+// Card-mode-derived picker lists (story 9: the card's real modes)
+// ============================================================
+
+/// Fourcc-style name of a config format, matching what cards report.
+pub(crate) fn format_name(format: CaptureFormat) -> &'static str {
+    match format {
+        CaptureFormat::NV12 => "NV12",
+        CaptureFormat::YUYV => "YUYV",
+        CaptureFormat::MJPG => "MJPG",
+    }
+}
+
+/// Label for a format choice (combo entries and selected text).
+pub(crate) fn format_choice_label(choice: FormatChoice) -> &'static str {
+    match choice {
+        FormatChoice::Auto => "Auto",
+        FormatChoice::Nv12 => "NV12",
+        FormatChoice::Yuyv => "YUYV",
+        FormatChoice::Mjpg => "MJPG",
+    }
+}
+
+/// The formats the editor can express, taken from the card's reported
+/// fourcc names. Unknown fourccs are dropped (the config cannot store
+/// them), so the combo never offers a value it cannot save.
+pub(crate) fn card_format_choices(modes: &[device_manager::CardMode]) -> Vec<FormatChoice> {
+    device_manager::mode_formats(modes)
+        .iter()
+        .filter_map(|name| match name.as_str() {
+            "NV12" => Some(FormatChoice::Nv12),
+            "YUYV" => Some(FormatChoice::Yuyv),
+            "MJPG" => Some(FormatChoice::Mjpg),
+            _ => None,
+        })
+        .collect()
+}
+
+/// True when the editor should offer the card's own mode lists.
+fn card_modes_active(modes: Option<&ModeState>) -> bool {
+    matches!(modes, Some(ModeState::Ready(m)) if !m.is_empty())
+}
+
+/// The format name to query modes with: `None` for Auto, and `None` when
+/// the saved format is not one the card reports — then the size/fps lists
+/// fall back to "any format" instead of emptying.
+pub(crate) fn query_format_name(
+    modes: Option<&ModeState>,
+    format: Option<CaptureFormat>,
+) -> Option<String> {
+    let name = format.map(|f| format_name(f).to_string())?;
+    match modes {
+        Some(ModeState::Ready(m)) if !m.is_empty() => {
+            if device_manager::mode_formats(m).contains(&name) {
+                Some(name)
+            } else {
+                None
+            }
+        }
+        _ => Some(name),
+    }
+}
+
+/// Resolution presets the editor offers: the card's reported sizes when
+/// Ready and non-empty, otherwise the standard presets.
+pub(crate) fn resolution_options(
+    modes: Option<&ModeState>,
+    fmt: Option<&str>,
+) -> Vec<(u32, u32)> {
+    match modes {
+        Some(ModeState::Ready(m)) if !m.is_empty() => device_manager::mode_resolutions(m, fmt),
+        _ => RESOLUTION_PRESETS.to_vec(),
+    }
+}
+
+/// FPS presets the editor offers: the card's frame rates for `fmt`/`size`
+/// when Ready and non-empty, otherwise the standard presets.
+pub(crate) fn fps_options(
+    modes: Option<&ModeState>,
+    fmt: Option<&str>,
+    size: Option<(u32, u32)>,
+) -> Vec<u32> {
+    match modes {
+        Some(ModeState::Ready(m)) if !m.is_empty() => device_manager::mode_fps(m, fmt, size),
+        _ => FPS_PRESETS.to_vec(),
+    }
+}
+
+/// Derive the resolution choice from the saved target against a card mode
+/// list: a listed size is a preset, anything else stays custom (its drag
+/// values show, exactly like a non-preset saved value today).
+pub(crate) fn card_resolution_choice(
+    target: Option<TargetResolution>,
+    list: &[(u32, u32)],
+) -> ResolutionChoice {
+    match target {
+        None => ResolutionChoice::Auto,
+        Some(res) => {
+            if list.contains(&(res.width, res.height)) {
+                ResolutionChoice::Preset(res.width, res.height)
+            } else {
+                ResolutionChoice::Custom(res.width, res.height)
+            }
+        }
+    }
+}
+
+/// Derive the FPS choice from the saved target against a card fps list.
+pub(crate) fn card_fps_choice(target: Option<u32>, list: &[u32]) -> FpsChoice {
+    match target {
+        None => FpsChoice::Auto,
+        Some(fps) => {
+            if list.contains(&fps) {
+                FpsChoice::Preset(fps)
+            } else {
+                FpsChoice::Custom(fps)
+            }
+        }
+    }
+}
+
+/// Weak hint line under the format row describing what the editor knows
+/// about the card's modes. `None` shows no line.
+pub(crate) fn mode_hint(modes: Option<&ModeState>) -> Option<String> {
+    match modes {
+        Some(ModeState::Loading) => Some("Reading the card's modes…".to_string()),
+        Some(ModeState::Ready(_)) => Some("Showing the modes this card reports".to_string()),
+        Some(ModeState::InUse) => {
+            Some("Card is streaming: showing standard presets".to_string())
+        }
+        Some(ModeState::Failed(err)) => Some(format!(
+            "Could not read modes: {}; showing standard presets",
+            err
+        )),
+        None => None,
     }
 }
 
@@ -418,12 +557,15 @@ impl EditorUi {
 
 /// Render the capture-card editor for one source. Returns true when the
 /// user changed anything. `ui_state` carries the explicit "Custom"
-/// resolution/FPS mode across frames (see [`EditorUi`]).
+/// resolution/FPS mode across frames (see [`EditorUi`]). `modes` is the
+/// edited card's cached mode state (see [`crate::card_modes::ModeCache`]);
+/// only a non-empty `Ready` replaces the standard preset lists.
 pub fn render_capture_editor(
     ui: &mut egui::Ui,
     s: f32,
     dev: &mut ConfigDevice,
     cache: &PickerCache,
+    modes: Option<&ModeState>,
     ui_state: &mut EditorUi,
 ) -> bool {
     let mut changed = false;
@@ -499,27 +641,47 @@ pub fn render_capture_editor(
             ui.end_row();
         });
 
-    // Format.
+    // Format. With the card's modes, offer Auto plus only the formats the
+    // card reports; a saved format the card lacks still shows, marked.
+    let card_formats: Option<Vec<FormatChoice>> = match modes {
+        Some(ModeState::Ready(m)) if !m.is_empty() => Some(card_format_choices(m)),
+        _ => None,
+    };
+    let fmt_name = query_format_name(modes, dev.preferred_format);
     egui::Grid::new("source-editor-format")
         .num_columns(2)
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
             ui.label(egui::RichText::new("Format").size(20.0 * s));
             let mut choice = format_from_option(dev.preferred_format);
+            let mut selected_text = format_choice_label(choice).to_string();
+            if let Some(list) = &card_formats {
+                if choice != FormatChoice::Auto && !list.contains(&choice) {
+                    selected_text.push_str(" (not supported)");
+                }
+            }
             egui::ComboBox::from_id_salt("source-editor-format-combo")
-                .selected_text(match choice {
-                    FormatChoice::Auto => "Auto".to_string(),
-                    FormatChoice::Nv12 => "NV12".to_string(),
-                    FormatChoice::Yuyv => "YUYV".to_string(),
-                    FormatChoice::Mjpg => "MJPG".to_string(),
-                })
+                .selected_text(selected_text)
                 .show_ui(ui, |ui| {
-                    for (value, label) in [
-                        (FormatChoice::Auto, "Auto"),
-                        (FormatChoice::Nv12, "NV12"),
-                        (FormatChoice::Yuyv, "YUYV"),
-                        (FormatChoice::Mjpg, "MJPG"),
-                    ] {
+                    if ui
+                        .selectable_value(&mut choice, FormatChoice::Auto, "Auto")
+                        .changed()
+                    {
+                        dev.preferred_format = format_to_option(choice);
+                        changed = true;
+                    }
+                    let offered: Vec<(FormatChoice, &'static str)> = match &card_formats {
+                        Some(list) => list
+                            .iter()
+                            .map(|c| (*c, format_choice_label(*c)))
+                            .collect(),
+                        None => vec![
+                            (FormatChoice::Nv12, "NV12"),
+                            (FormatChoice::Yuyv, "YUYV"),
+                            (FormatChoice::Mjpg, "MJPG"),
+                        ],
+                    };
+                    for (value, label) in offered {
                         if ui.selectable_value(&mut choice, value, label).changed() {
                             dev.preferred_format = format_to_option(choice);
                             changed = true;
@@ -528,16 +690,27 @@ pub fn render_capture_editor(
                 });
             ui.end_row();
         });
+    if let Some(hint) = mode_hint(modes) {
+        ui.label(
+            egui::RichText::new(hint)
+                .size(15.0 * s)
+                .color(overlay_text_dim()),
+        );
+    }
 
-    // Resolution: presets plus a custom W×H pair. "Custom" is explicit UI
-    // state so a custom value equal to a preset (1920x1080) does not snap
-    // back to the preset on the next frame.
+    // Resolution: the card's reported sizes when known, else the standard
+    // presets, plus a custom W×H pair. "Custom" is explicit UI state so a
+    // custom value equal to a listed size does not snap back on the next
+    // frame.
+    let res_list = resolution_options(modes, fmt_name.as_deref());
     let mut res_choice = if ui_state.custom_resolution {
         let (w, h) = match dev.target_resolution {
             Some(res) => (res.width, res.height),
             None => (1920, 1080),
         };
         ResolutionChoice::Custom(w, h)
+    } else if card_modes_active(modes) {
+        card_resolution_choice(dev.target_resolution, &res_list)
     } else {
         resolution_from_option(dev.target_resolution)
     };
@@ -549,7 +722,12 @@ pub fn render_capture_editor(
             let selected_text = match res_choice {
                 ResolutionChoice::Auto => "Auto".to_string(),
                 ResolutionChoice::Preset(w, h) | ResolutionChoice::Custom(w, h) => {
-                    format!("{}×{}", w, h)
+                    let base = format!("{}×{}", w, h);
+                    if card_modes_active(modes) && !res_list.contains(&(w, h)) {
+                        format!("{} (not supported)", base)
+                    } else {
+                        base
+                    }
                 }
             };
             egui::ComboBox::from_id_salt("source-editor-resolution-combo")
@@ -563,7 +741,7 @@ pub fn render_capture_editor(
                         dev.target_resolution = resolution_to_option(res_choice);
                         changed = true;
                     }
-                    for (w, h) in RESOLUTION_PRESETS {
+                    for &(w, h) in res_list.iter() {
                         let label = format!("{}×{}", w, h);
                         if ui
                             .selectable_value(&mut res_choice, ResolutionChoice::Preset(w, h), label)
@@ -631,8 +809,15 @@ pub fn render_capture_editor(
     }
 
     // FPS. Same explicit "Custom" UI state as the resolution.
+    let fps_list = fps_options(
+        modes,
+        fmt_name.as_deref(),
+        dev.target_resolution.map(|r| (r.width, r.height)),
+    );
     let mut fps_choice = if ui_state.custom_fps {
         FpsChoice::Custom(dev.target_fps.unwrap_or(60))
+    } else if card_modes_active(modes) {
+        card_fps_choice(dev.target_fps, &fps_list)
     } else {
         fps_from_option(dev.target_fps)
     };
@@ -643,7 +828,14 @@ pub fn render_capture_editor(
             ui.label(egui::RichText::new("FPS").size(20.0 * s));
             let selected_text = match fps_choice {
                 FpsChoice::Auto => "Auto".to_string(),
-                FpsChoice::Preset(fps) | FpsChoice::Custom(fps) => format!("{}", fps),
+                FpsChoice::Preset(fps) | FpsChoice::Custom(fps) => {
+                    let base = format!("{}", fps);
+                    if card_modes_active(modes) && !fps_list.contains(&fps) {
+                        format!("{} (not supported)", base)
+                    } else {
+                        base
+                    }
+                }
             };
             egui::ComboBox::from_id_salt("source-editor-fps-combo")
                 .selected_text(selected_text)
@@ -656,7 +848,7 @@ pub fn render_capture_editor(
                         dev.target_fps = fps_to_option(fps_choice);
                         changed = true;
                     }
-                    for fps in FPS_PRESETS {
+                    for &fps in fps_list.iter() {
                         if ui
                             .selectable_value(&mut fps_choice, FpsChoice::Preset(fps), format!("{}", fps))
                             .changed()
@@ -1261,6 +1453,157 @@ mod tests {
         assert_eq!(fps_from_option(None), FpsChoice::Auto);
         assert_eq!(fps_from_option(Some(30)), FpsChoice::Preset(30));
         assert_eq!(fps_from_option(Some(144)), FpsChoice::Custom(144));
+    }
+
+    fn card_mode(format: &str, w: u32, h: u32, fps: Vec<u32>) -> device_manager::CardMode {
+        device_manager::CardMode {
+            format: format.to_string(),
+            width: w,
+            height: h,
+            fps,
+        }
+    }
+
+    #[test]
+    fn card_format_choices_maps_known_fourccs_only() {
+        let modes = vec![
+            card_mode("RGB3", 640, 480, vec![30]),
+            card_mode("MJPG", 1920, 1080, vec![60]),
+            card_mode("NV12", 1920, 1080, vec![60, 30]),
+        ];
+        // Preferred order NV12 > YUYV > MJPG; unknown fourccs are dropped.
+        assert_eq!(
+            card_format_choices(&modes),
+            vec![FormatChoice::Nv12, FormatChoice::Mjpg]
+        );
+    }
+
+    #[test]
+    fn resolution_options_falls_back_to_presets() {
+        assert_eq!(resolution_options(None, None), RESOLUTION_PRESETS.to_vec());
+        assert_eq!(
+            resolution_options(Some(&ModeState::Loading), None),
+            RESOLUTION_PRESETS.to_vec()
+        );
+        // Ready but empty also keeps the presets.
+        assert_eq!(
+            resolution_options(Some(&ModeState::Ready(vec![])), None),
+            RESOLUTION_PRESETS.to_vec()
+        );
+        let modes = vec![card_mode("NV12", 1280, 720, vec![30])];
+        assert_eq!(
+            resolution_options(Some(&ModeState::Ready(modes)), None),
+            vec![(1280, 720)]
+        );
+    }
+
+    #[test]
+    fn resolution_options_filters_by_format() {
+        let modes = vec![
+            card_mode("NV12", 1920, 1080, vec![60]),
+            card_mode("YUYV", 1280, 720, vec![30]),
+        ];
+        let state = ModeState::Ready(modes);
+        assert_eq!(
+            resolution_options(Some(&state), Some("YUYV")),
+            vec![(1280, 720)]
+        );
+        assert_eq!(
+            resolution_options(Some(&state), None),
+            vec![(1920, 1080), (1280, 720)]
+        );
+    }
+
+    #[test]
+    fn fps_options_uses_card_rates() {
+        assert_eq!(fps_options(None, None, None), FPS_PRESETS.to_vec());
+        let modes = vec![card_mode("NV12", 1920, 1080, vec![60, 30, 0])];
+        let state = ModeState::Ready(modes);
+        // Zero fps dropped, sorted descending; format and size filters apply.
+        assert_eq!(fps_options(Some(&state), None, None), vec![60, 30]);
+        assert_eq!(
+            fps_options(Some(&state), Some("NV12"), Some((1920, 1080))),
+            vec![60, 30]
+        );
+        assert_eq!(
+            fps_options(Some(&state), Some("YUYV"), None),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            fps_options(Some(&state), None, Some((640, 480))),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn card_resolution_choice_marks_unlisted_as_custom() {
+        let list = vec![(1920, 1080), (1280, 720)];
+        assert_eq!(card_resolution_choice(None, &list), ResolutionChoice::Auto);
+        assert_eq!(
+            card_resolution_choice(
+                Some(TargetResolution { width: 1280, height: 720 }),
+                &list
+            ),
+            ResolutionChoice::Preset(1280, 720)
+        );
+        assert_eq!(
+            card_resolution_choice(
+                Some(TargetResolution { width: 640, height: 480 }),
+                &list
+            ),
+            ResolutionChoice::Custom(640, 480)
+        );
+    }
+
+    #[test]
+    fn card_fps_choice_marks_unlisted_as_custom() {
+        let list = vec![60, 30];
+        assert_eq!(card_fps_choice(None, &list), FpsChoice::Auto);
+        assert_eq!(card_fps_choice(Some(30), &list), FpsChoice::Preset(30));
+        assert_eq!(card_fps_choice(Some(144), &list), FpsChoice::Custom(144));
+    }
+
+    #[test]
+    fn query_format_name_drops_unsupported_saved_format() {
+        let modes = vec![card_mode("NV12", 1920, 1080, vec![60])];
+        let state = ModeState::Ready(modes);
+        // Without card modes the saved format passes through unchanged.
+        assert_eq!(
+            query_format_name(None, Some(CaptureFormat::MJPG)),
+            Some("MJPG".to_string())
+        );
+        assert_eq!(query_format_name(None, None), None);
+        assert_eq!(query_format_name(Some(&state), None), None);
+        assert_eq!(
+            query_format_name(Some(&state), Some(CaptureFormat::NV12)),
+            Some("NV12".to_string())
+        );
+        // Saved MJPG but the card only reports NV12: fall back to "any".
+        assert_eq!(
+            query_format_name(Some(&state), Some(CaptureFormat::MJPG)),
+            None
+        );
+    }
+
+    #[test]
+    fn mode_hint_covers_every_state() {
+        assert_eq!(mode_hint(None), None);
+        assert_eq!(
+            mode_hint(Some(&ModeState::Loading)),
+            Some("Reading the card's modes…".to_string())
+        );
+        assert_eq!(
+            mode_hint(Some(&ModeState::Ready(vec![]))),
+            Some("Showing the modes this card reports".to_string())
+        );
+        assert_eq!(
+            mode_hint(Some(&ModeState::InUse)),
+            Some("Card is streaming: showing standard presets".to_string())
+        );
+        assert_eq!(
+            mode_hint(Some(&ModeState::Failed("nope".to_string()))),
+            Some("Could not read modes: nope; showing standard presets".to_string())
+        );
     }
 
     #[test]

@@ -125,6 +125,8 @@ pub struct SettingsPanel {
     sources: SourcesUi,
     /// Off-thread device-picker cache for the source card editor.
     picker: crate::source_editor::PickerCache,
+    /// Off-thread capture-card mode cache for the source card editor.
+    modes: crate::card_modes::ModeCache,
     /// Where the config lives, shown read-only in the Advanced section.
     config_path: Option<std::path::PathBuf>,
     /// Explicit "Custom" resolution/FPS state of the card editor, reset
@@ -262,6 +264,12 @@ impl SettingsPanel {
         self.sources.presence = presence;
     }
 
+    /// Install the capture-card mode query the source editor uses (the app
+    /// injects the real device query; tests inject a fake).
+    pub fn set_mode_query(&mut self, q: Option<crate::card_modes::ModeQuery>) {
+        self.modes.set_query(q);
+    }
+
     /// Open on `section`, seeding the working copy from `base`. Opening an
     /// already open panel only switches the section.
     pub fn open(&mut self, base: &AppConfig, section: Section) {
@@ -302,6 +310,9 @@ impl SettingsPanel {
             .filter(|id| !id.is_empty())
             .collect();
         self.picker.refresh(by_ids);
+        // Mode caches from a previous panel session are stale: cards may
+        // have been re-plugged or reconfigured since.
+        self.modes.clear();
     }
 
     pub fn select_section(&mut self, section: Section) {
@@ -488,6 +499,8 @@ impl SettingsPanel {
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
         self.picker.poll();
+        // Apply any pending card-mode reply off the render path.
+        self.modes.poll();
         self.remote.poll();
         if !self.open {
             return PanelAction::None;
@@ -1327,10 +1340,18 @@ impl SettingsPanel {
             working,
             editor_ui,
             picker,
+            modes,
+            sources,
             remote,
             ..
         } = self;
         let dev = &mut working.devices[index];
+        // A card that is streaming right now must not be queried for modes.
+        let in_use = sources
+            .presence
+            .iter()
+            .any(|(n, up)| *up && *n == dev.name);
+        let mode_state = modes.get(&dev.by_id, in_use);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(avail_height)
@@ -1339,7 +1360,7 @@ impl SettingsPanel {
                     changed |= crate::remote_editor::render_remote_editor(ui, s, index, dev, remote);
                 } else {
                     changed |= crate::source_editor::render_capture_editor(
-                        ui, s, dev, picker, editor_ui,
+                        ui, s, dev, picker, mode_state, editor_ui,
                     );
                 }
                 changed |= crate::source_editor::render_kvm_block(
