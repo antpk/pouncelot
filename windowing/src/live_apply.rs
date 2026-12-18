@@ -449,10 +449,107 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
     FeedInfo { name: device.name.clone(), kind }
 }
 
+// ============================================================
+// Stage B2 — capture-thread protocol
+// ============================================================
+
+/// One ordered window→capture channel: a `Switch` sent after an
+/// `ApplySources` is read against the new list, never the old one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureCommand {
+    /// Switch to this index of the capture thread's CURRENT list.
+    Switch(usize),
+    /// Replace the whole runtime source list (enabled sources only, in
+    /// order) and make `active` the active feed (None only when empty).
+    /// Idempotent; the newest epoch wins.
+    ApplySources { epoch: u64, devices: Vec<ConfigDevice>, active: Option<usize> },
+}
+
+/// What the capture thread does with its running pipeline after an
+/// [`CaptureCommand::ApplySources`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureApply {
+    /// The list is empty: drop the capture and idle.
+    Idle,
+    /// The running pipeline is still right; only its index changed.
+    Retarget(usize),
+    /// Open a new capture for this index (active removed, changed, or idle before).
+    Recreate(usize),
+}
+
+/// Decide how the capture thread reacts to a new runtime list.
+///
+/// `old` / `current` describe what runs now (the runtime list and the active
+/// index, `None` while idle); `new` / `active` are the requested list and
+/// active index. An empty `new` means idle; a `None` or out-of-range `active`
+/// falls back to the first source when `new` is non-empty. The running
+/// pipeline is kept only when the active source is the same physical source
+/// (same name, or a [`diff_sources`] rename pair) and its pipeline config is
+/// unchanged.
+pub fn plan_capture_apply(
+    old: &[ConfigDevice],
+    current: Option<usize>,
+    new: &[ConfigDevice],
+    active: Option<usize>,
+) -> CaptureApply {
+    if new.is_empty() {
+        return CaptureApply::Idle;
+    }
+    let active = active.filter(|a| *a < new.len()).unwrap_or(0);
+    let Some(current) = current.filter(|c| *c < old.len()) else {
+        return CaptureApply::Recreate(active);
+    };
+    let o = &old[current];
+    let n = &new[active];
+    let same_source = o.name == n.name
+        || diff_sources(old, new, Some(&o.name))
+            .renamed
+            .iter()
+            .any(|(from, to)| *from == o.name && *to == n.name);
+    if same_source && same_pipeline_config(o, n) {
+        CaptureApply::Retarget(active)
+    } else {
+        CaptureApply::Recreate(active)
+    }
+}
+
+/// Drain an ordered command batch in one pass: an [`CaptureCommand::ApplySources`]
+/// discards every [`CaptureCommand::Switch`] sent before it (those targeted the
+/// old list) and replaces an earlier apply whose epoch is lower or equal
+/// (newest epoch wins; equal epoch: the later command wins). Switches after
+/// the kept apply are returned in order.
+pub fn latest_apply(
+    cmds: Vec<CaptureCommand>,
+) -> (Vec<usize>, Option<(u64, Vec<ConfigDevice>, Option<usize>)>) {
+    let mut best: Option<(u64, usize, Vec<ConfigDevice>, Option<usize>)> = None; // (epoch, position, devices, active)
+    let mut switches: Vec<(usize, usize)> = Vec::new(); // (position, index)
+    for (pos, cmd) in cmds.into_iter().enumerate() {
+        match cmd {
+            CaptureCommand::Switch(i) => switches.push((pos, i)),
+            CaptureCommand::ApplySources { epoch, devices, active } => {
+                let keeps = match &best {
+                    Some((best_epoch, ..)) => epoch >= *best_epoch,
+                    None => true,
+                };
+                if keeps {
+                    best = Some((epoch, pos, devices, active));
+                }
+            }
+        }
+    }
+    match best {
+        None => (switches.into_iter().map(|(_, i)| i).collect(), None),
+        Some((epoch, pos, devices, active)) => (
+            switches.into_iter().filter(|(p, _)| *p > pos).map(|(_, i)| i).collect(),
+            Some((epoch, devices, active)),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_x_config::{GameStreamConfig, KvmConfig};
+    use project_x_config::{CaptureFormat, GameStreamConfig, KvmConfig, TargetResolution};
 
     fn dev(name: &str, by_id: &str) -> ConfigDevice {
         ConfigDevice::with_defaults(name, by_id)
@@ -1051,5 +1148,129 @@ mod tests {
         c.devices.push(dev("Z", "z"));
         let names: Vec<_> = runtime_devices(&c).iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["Console", "Z"]);
+    }
+
+    // ---- Stage B2: capture-thread protocol ----
+
+    fn apply(epoch: u64, devices: Vec<ConfigDevice>, active: Option<usize>) -> CaptureCommand {
+        CaptureCommand::ApplySources { epoch, devices, active }
+    }
+
+    #[test]
+    fn capture_apply_empty_new_list_is_idle() {
+        let old = base().devices;
+        assert_eq!(plan_capture_apply(&old, Some(0), &[], None), CaptureApply::Idle);
+        assert_eq!(plan_capture_apply(&[], None, &[], Some(3)), CaptureApply::Idle);
+    }
+
+    #[test]
+    fn capture_apply_idle_or_stale_current_recreates() {
+        let new = base().devices;
+        // Thread was idle.
+        assert_eq!(plan_capture_apply(&[], None, &new, Some(1)), CaptureApply::Recreate(1));
+        // `current` out of range behaves like idle.
+        assert_eq!(plan_capture_apply(&new, Some(5), &new, Some(0)), CaptureApply::Recreate(0));
+    }
+
+    #[test]
+    fn capture_apply_reorder_only_retargets() {
+        let old = vec![dev("PC", "a"), dev("Console", "b"), dev("Third", "c")];
+        let mut new = old.clone();
+        new.reverse(); // PC moved from index 0 to 2
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, Some(2)), CaptureApply::Retarget(2));
+    }
+
+    #[test]
+    fn capture_apply_rename_with_same_config_retargets() {
+        let old = vec![dev("PC", "/dev/v4l/by-id/a"), dev("Console", "/dev/v4l/by-id/b")];
+        let new = vec![dev("PC v2", "/dev/v4l/by-id/a"), dev("Console", "/dev/v4l/by-id/b")];
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, Some(0)), CaptureApply::Retarget(0));
+
+        // Rename that also moves the source to another index.
+        let new2 = vec![dev("Console", "/dev/v4l/by-id/b"), dev("PC v2", "/dev/v4l/by-id/a")];
+        assert_eq!(plan_capture_apply(&old, Some(0), &new2, Some(1)), CaptureApply::Retarget(1));
+    }
+
+    #[test]
+    fn capture_apply_active_removed_recreates() {
+        let old = vec![dev("PC", "a"), dev("Console", "b")];
+        // Active source gone; the replacement list has a different source at 0.
+        let new = vec![dev("Third", "c")];
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, Some(0)), CaptureApply::Recreate(0));
+        // Active index None falls back to 0, which is a different source → recreate.
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, None), CaptureApply::Recreate(0));
+        // Active survives at a new index with an unchanged pipeline → retarget.
+        let new2 = vec![dev("Console", "b")];
+        assert_eq!(plan_capture_apply(&old, Some(1), &new2, Some(0)), CaptureApply::Retarget(0));
+    }
+
+    #[test]
+    fn capture_apply_active_reconfigured_recreates() {
+        let old = base().devices;
+        // Resolution changed.
+        let mut new = base().devices;
+        new[0].target_resolution = Some(TargetResolution { width: 1280, height: 720 });
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, Some(0)), CaptureApply::Recreate(0));
+        // Capture format changed.
+        let mut new2 = base().devices;
+        new2[0].preferred_format = Some(CaptureFormat::MJPG);
+        assert_eq!(plan_capture_apply(&old, Some(0), &new2, Some(0)), CaptureApply::Recreate(0));
+    }
+
+    #[test]
+    fn capture_apply_none_or_oob_active_defaults_to_zero() {
+        let old = vec![dev("PC", "a")];
+        let new = vec![dev("PC", "a"), dev("Console", "b")];
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, None), CaptureApply::Retarget(0));
+        // Out-of-range active is treated as 0 (same source here → retarget).
+        assert_eq!(plan_capture_apply(&old, Some(0), &new, Some(7)), CaptureApply::Retarget(0));
+    }
+
+    #[test]
+    fn latest_apply_switches_before_the_apply_are_dropped() {
+        let d = vec![dev("PC", "a")];
+        let cmds = vec![
+            CaptureCommand::Switch(1),
+            apply(1, d.clone(), Some(0)),
+            CaptureCommand::Switch(2),
+        ];
+        let (switches, kept) = latest_apply(cmds);
+        assert_eq!(switches, vec![2]);
+        assert_eq!(kept, Some((1, d, Some(0))));
+    }
+
+    #[test]
+    fn latest_apply_newest_epoch_wins() {
+        let d1 = vec![dev("PC", "a")];
+        let d2 = vec![dev("PC", "a"), dev("Console", "b")];
+        let cmds = vec![apply(2, d2.clone(), Some(1)), apply(1, d1, Some(0))];
+        let (switches, kept) = latest_apply(cmds);
+        assert!(switches.is_empty());
+        assert_eq!(kept, Some((2, d2, Some(1))));
+    }
+
+    #[test]
+    fn latest_apply_equal_epoch_later_wins_and_drops_earlier_switches() {
+        let d = vec![dev("PC", "a")];
+        let cmds = vec![
+            apply(1, d.clone(), Some(0)),
+            CaptureCommand::Switch(3),
+            apply(1, d.clone(), Some(0)),
+        ];
+        let (switches, kept) = latest_apply(cmds);
+        assert!(switches.is_empty());
+        assert_eq!(kept, Some((1, d, Some(0))));
+    }
+
+    #[test]
+    fn latest_apply_without_apply_keeps_all_switches() {
+        let cmds = vec![
+            CaptureCommand::Switch(0),
+            CaptureCommand::Switch(2),
+            CaptureCommand::Switch(1),
+        ];
+        let (switches, kept) = latest_apply(cmds);
+        assert_eq!(switches, vec![0, 2, 1]);
+        assert_eq!(kept, None);
     }
 }
