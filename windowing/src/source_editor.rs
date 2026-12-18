@@ -570,13 +570,9 @@ pub fn render_capture_editor(
 ) -> bool {
     let mut changed = false;
 
-    // Bigger editor text, consistent with the rest of the settings panel.
-    ui.style_mut()
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(20.0 * s));
-    ui.style_mut()
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(20.0 * s));
+    // Bigger editor text and widget chrome, consistent with the rest of the
+    // settings panel.
+    crate::settings_sections::apply_form_style(ui, s);
 
     // Candidate list: discovered + configured cards, plus the current
     // by-id when it is missing (so the selection is never lost). Built by

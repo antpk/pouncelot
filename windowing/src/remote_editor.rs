@@ -665,15 +665,7 @@ pub fn render_remote_editor(
     }
     let mut changed = false;
 
-    ui.style_mut()
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(20.0 * s));
-    ui.style_mut()
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(20.0 * s));
-    ui.style_mut()
-        .text_styles
-        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(20.0 * s));
+    crate::settings_sections::apply_form_style(ui, s);
 
     // Host and port.
     egui::Grid::new("remote-editor-host")

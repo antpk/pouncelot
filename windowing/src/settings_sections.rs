@@ -335,6 +335,43 @@ fn error_line(ui: &mut egui::Ui, s: f32, message: &str) {
     ui.label(RichText::new(message.to_string()).size(18.0 * s).color(ERROR_COLOR));
 }
 
+/// Scale the form widget chrome (fonts, hit sizes, tick boxes, text-edit
+/// fill) to match the enlarged settings labels. Without this, DragValue,
+/// checkbox and TextEdit widgets render at egui's tiny default sizes while
+/// the labels are large (the 1440p settings panel bug).
+pub(crate) fn apply_form_style(ui: &mut egui::Ui, s: f32) {
+    let style = ui.style_mut();
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(21.0 * s));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(21.0 * s));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, FontId::monospace(20.0 * s));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(16.0 * s));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::proportional(24.0 * s));
+    style.drag_value_text_style = egui::TextStyle::Button;
+    style.spacing.interact_size = Vec2::new(48.0 * s, 32.0 * s);
+    style.spacing.icon_width = 22.0 * s;
+    style.spacing.icon_width_inner = 12.0 * s;
+    style.spacing.icon_spacing = 8.0 * s;
+    style.spacing.item_spacing = Vec2::new(12.0 * s, 6.0 * s);
+    style.spacing.button_padding = Vec2::new(8.0 * s, 4.0 * s);
+    // Text edits need a visible frame: the default fill is near-black and
+    // blends into the panel.
+    style.visuals.extreme_bg_color = Color32::from_gray(38);
+    style.visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0 * s, Color32::from_gray(90));
+    style.visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0 * s, Color32::from_gray(140));
+}
+
 /// Section chrome: scroll area, readable font and widget heights, errors on
 /// top, then the 2-column grid body.
 fn section(
@@ -350,8 +387,7 @@ fn section(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.style_mut().override_font_id = Some(FontId::proportional(21.0 * s));
-            ui.spacing_mut().interact_size.y = 32.0 * s;
-            ui.spacing_mut().item_spacing = Vec2::new(12.0 * s, 6.0 * s);
+            apply_form_style(ui, s);
             // Always-visible scrollbar: long sections must not look clipped.
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             for e in errors {
@@ -840,6 +876,22 @@ mod tests {
         assert_eq!(section_errors(&config.validate_all(), &["input"])[0].path, "input.app_menu_key");
         assert!(section_errors(&config.validate_all(), &["window"]).is_empty());
         assert!(section_errors(&config.validate_all(), &["inp"]).is_empty(), "prefix is path-aware");
+    }
+
+    #[test]
+    fn apply_form_style_scales_widget_chrome() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_form_style(ui, 2.0);
+                assert_eq!(ui.spacing().icon_width, 44.0);
+                assert_eq!(ui.spacing().interact_size.y, 64.0);
+                assert_eq!(
+                    ui.style().text_styles[&egui::TextStyle::Monospace].size,
+                    40.0
+                );
+            });
+        });
     }
 
     /// Run `f` for one frame inside a bare egui Ui; no input, so any change

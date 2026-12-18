@@ -284,6 +284,8 @@ impl WelcomeScreen {
 
     /// The screen contents inside the fixed frame rect.
     fn render_body(&mut self, ui: &mut egui::Ui) {
+        // This screen is fixed-size (no window scale), so scale 1.0.
+        crate::settings_sections::apply_form_style(ui, 1.0);
         ui.label(RichText::new("Welcome to Project X").heading().size(26.0).strong());
         ui.add_space(6.0);
         ui.label(
