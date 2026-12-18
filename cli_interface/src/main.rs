@@ -1765,6 +1765,15 @@ fn main() {
     if first_run {
         wm.show_welcome();
     }
+    // The capture card editor lists the modes each card reports. Runs on the
+    // panel's worker thread; the panel never queries a card that is streaming.
+    wm.set_mode_query(Some(std::sync::Arc::new(|path: &str| {
+        let formats = core_pipeline::v4l2_capture::query_device_modes(path)?;
+        Ok(core_pipeline::v4l2_capture::flatten_modes(&formats)
+            .into_iter()
+            .map(|(format, width, height, fps)| device_manager::CardMode { format, width, height, fps })
+            .collect())
+    })));
     wm.set_device_matrices(device_matrices);
     let device_ranges: Vec<device_manager::YuvColorRange> = config
         .devices

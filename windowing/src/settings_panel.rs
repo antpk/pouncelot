@@ -127,6 +127,9 @@ pub struct SettingsPanel {
     picker: crate::source_editor::PickerCache,
     /// Off-thread capture-card mode cache for the source card editor.
     modes: crate::card_modes::ModeCache,
+    /// By-id of the capture card the app is streaming right now (only the
+    /// active feed streams); never queried for modes.
+    streaming_by_id: Option<String>,
     /// Where the config lives, shown read-only in the Advanced section.
     config_path: Option<std::path::PathBuf>,
     /// Explicit "Custom" resolution/FPS state of the card editor, reset
@@ -262,6 +265,11 @@ impl SettingsPanel {
     /// Which sources the runtime reports as present (name, up).
     pub fn set_presence(&mut self, presence: Vec<(String, bool)>) {
         self.sources.presence = presence;
+    }
+
+    /// The capture card currently streaming (by-id), if the active feed is one.
+    pub fn set_streaming_card(&mut self, by_id: Option<String>) {
+        self.streaming_by_id = by_id;
     }
 
     /// Install the capture-card mode query the source editor uses (the app
@@ -1341,16 +1349,13 @@ impl SettingsPanel {
             editor_ui,
             picker,
             modes,
-            sources,
+            streaming_by_id,
             remote,
             ..
         } = self;
         let dev = &mut working.devices[index];
-        // A card that is streaming right now must not be queried for modes.
-        let in_use = sources
-            .presence
-            .iter()
-            .any(|(n, up)| *up && *n == dev.name);
+        // The card that is streaming right now must not be opened for modes.
+        let in_use = streaming_by_id.as_deref() == Some(dev.by_id.as_str());
         let mode_state = modes.get(&dev.by_id, in_use);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])

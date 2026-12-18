@@ -266,6 +266,8 @@ pub struct WindowManager {
     save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
     /// First-run welcome screen (no config file yet).
     welcome: crate::welcome::WelcomeScreen,
+    /// By-id of each running source in feed order (fixed at startup).
+    running_by_ids: Vec<String>,
     /// Save worker started by the welcome screen's "Save and start".
     welcome_save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
     /// Parsed `input.settings_key` (`None` disables the hotkey).
@@ -365,6 +367,7 @@ impl WindowManager {
             config_snapshot: None,
             save_rx: None,
             welcome: crate::welcome::WelcomeScreen::default(),
+            running_by_ids: Vec::new(),
             welcome_save_rx: None,
             settings_key,
             panel_resume_kvm: false,
@@ -374,6 +377,13 @@ impl WindowManager {
     /// Give the window the full app config, used to seed the settings
     /// panel's working copy each time it opens.
     pub fn set_app_config(&mut self, config: project_x_config::AppConfig) {
+        // By-id of each running (enabled) source, in feed order, as started.
+        self.running_by_ids = config
+            .devices
+            .iter()
+            .filter(|d| d.enabled)
+            .map(|d| d.by_id.clone())
+            .collect();
         self.full_config = config;
     }
 
@@ -392,6 +402,12 @@ impl WindowManager {
     /// Whether the settings panel is open.
     pub fn settings_panel_open(&self) -> bool {
         self.settings_panel.is_open()
+    }
+
+    /// How the settings panel reads a capture card's supported modes (the
+    /// app injects the V4L2 query; runs on the panel's worker thread).
+    pub fn set_mode_query(&mut self, query: Option<crate::card_modes::ModeQuery>) {
+        self.settings_panel.set_mode_query(query);
     }
 
     /// Show the first-run welcome screen (started without a config file).
@@ -557,6 +573,13 @@ impl WindowManager {
             .map(|(feed, status)| (feed.name.clone(), *status == Availability::Up))
             .collect();
         self.settings_panel.set_presence(presence);
+        // Only the active feed streams; its card must not be opened for modes.
+        let streaming = self
+            .running_by_ids
+            .get(self.active_feed)
+            .filter(|by_id| !by_id.is_empty())
+            .cloned();
+        self.settings_panel.set_streaming_card(streaming);
     }
 
     /// Validate, then save the panel's working copy on a worker thread.
