@@ -719,6 +719,10 @@ fn switch_capture_for_feed(
                         network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                     } else if let Err(e) = audio.set_active_device(device_name) {
                         warn!("Failed to switch audio to '{}': {}", device_name, e);
+                        // A card added while running has no audio stream
+                        // registered until restart: play silence rather than
+                        // leave the previous feed's audio under this video.
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                     } else {
                         debug!("Audio switched to '{}' (feed {})", device_name, idx);
                     }
@@ -861,6 +865,10 @@ fn spawn_capture_thread(
                         network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                     } else if let Err(e) = audio.set_active_device(device_name) {
                         warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
+                        // A card added while running has no audio stream
+                        // registered until restart: play silence rather than
+                        // leave the previous feed's audio under this video.
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                     } else {
                         info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
                     }
