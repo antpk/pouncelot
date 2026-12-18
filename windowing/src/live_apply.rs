@@ -1,0 +1,1051 @@
+//! Live apply of settings-panel saves (ticket 8, stages A and B1).
+//!
+//! Pure functions, no window and no I/O. [`plan`] compares what the process
+//! is *running* with what was just *saved* and says which differences can
+//! take effect now ([`LiveChange`]) and which still need a restart
+//! ([`ApplyPlan::restart_reasons`]).
+//!
+//! # Safe by default
+//!
+//! The classifier never lists restart-only fields. [`merge_live`] copies
+//! exactly the fields known to apply live from `new` onto a clone of
+//! `running`; whatever then still differs from `new` needs a restart. A field
+//! added to the config later is not copied, so it lands in "restart" until
+//! somebody classifies it here. The `every_*_field_is_classified` tests
+//! destructure each config struct exhaustively so that such an addition also
+//! fails to compile there.
+//!
+//! The merged config is also the baseline for the next save
+//! ([`merge_live`] result becomes `WindowManager::running_config`), so
+//! restart reasons stay accurate across several saves.
+//!
+//! # Stage B1
+//!
+//! [`diff_sources`] and the helpers at the bottom are unwired groundwork for
+//! live source changes; nothing calls them outside tests yet.
+
+use project_x_config::{
+    AppConfig, ConfigDevice, GameStreamCodec, YuvColorMatrix, YuvColorRange,
+};
+
+use crate::feed_menu::{FeedInfo, FeedKind};
+
+/// One thing that changed and takes effect without a restart.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveChange {
+    /// `input.feed_menu_key`, `app_menu_key` or `settings_key`.
+    Hotkeys,
+    /// Numeric keys, cycling keys, edge detection, pulse confirmation.
+    InputRouting,
+    /// `input.cursor_dot`, `input.cursor_dot_in_kvm`.
+    CursorDot,
+    /// `window.screenshot_directory`.
+    ScreenshotDir,
+    /// The Triple-Ctrl window (seconds) of the first running source.
+    ToggleWindow(f64),
+    /// Per-source YUV matrix / range.
+    ColorSettings,
+}
+
+impl LiveChange {
+    /// Short label for the log.
+    pub fn label(&self) -> &'static str {
+        match self {
+            LiveChange::Hotkeys => "hotkeys",
+            LiveChange::InputRouting => "input routing",
+            LiveChange::CursorDot => "cursor dot",
+            LiveChange::ScreenshotDir => "screenshot folder",
+            LiveChange::ToggleWindow(_) => "KVM toggle window",
+            LiveChange::ColorSettings => "colour settings",
+        }
+    }
+}
+
+/// What a save changed, split into "apply now" and "needs a restart".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApplyPlan {
+    pub live: Vec<LiveChange>,
+    /// Human-readable, deduplicated, stable order. Empty = nothing pending.
+    pub restart_reasons: Vec<String>,
+}
+
+/// What a save did, for the settings panel footer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// Labels of the changes that took effect immediately.
+    pub applied: Vec<String>,
+    /// Reasons a restart is still needed; empty means nothing is pending.
+    pub restart: Vec<String>,
+}
+
+/// Restart reason used when the runtime source list differs from the saved one.
+pub const REASON_SOURCES: &str = "sources changed";
+pub const REASON_BRIGHTNESS_CONTRAST: &str = "brightness/contrast";
+pub const REASON_WINDOW: &str = "window settings";
+pub const REASON_PIPELINE: &str = "pipeline";
+pub const REASON_AUDIO: &str = "audio";
+pub const REASON_MONITOR: &str = "device monitor interval";
+
+/// The sources the runtime actually uses: enabled ones, in order.
+pub fn runtime_devices(config: &AppConfig) -> Vec<&ConfigDevice> {
+    config.devices.iter().filter(|d| d.enabled).collect()
+}
+
+/// Classify the difference between the running config and a saved one.
+pub fn plan(running: &AppConfig, new: &AppConfig) -> ApplyPlan {
+    let merged = merge_live(running, new);
+    ApplyPlan {
+        live: live_changes(running, &merged),
+        restart_reasons: restart_reasons(&merged, new),
+    }
+}
+
+/// `running` with every live-applicable field of `new` copied over. This is
+/// what the process looks like once the live changes are applied, and the
+/// baseline for the next [`plan`]. Fields not copied here are restart-only.
+pub fn merge_live(running: &AppConfig, new: &AppConfig) -> AppConfig {
+    let mut merged = running.clone();
+
+    // ---- input: every field is read at use or has no runtime reader ----
+    let ri = &mut merged.input;
+    let ni = &new.input;
+    ri.feed_menu_key = ni.feed_menu_key.clone();
+    ri.app_menu_key = ni.app_menu_key.clone();
+    ri.settings_key = ni.settings_key.clone();
+    ri.numeric_keys = ni.numeric_keys.clone();
+    ri.cycling = ni.cycling.clone();
+    ri.edge_detection = ni.edge_detection.clone();
+    ri.pulse_confirmation = ni.pulse_confirmation.clone();
+    ri.cursor_dot = ni.cursor_dot;
+    ri.cursor_dot_in_kvm = ni.cursor_dot_in_kvm;
+
+    // ---- window: only the screenshot folder is read at use ----
+    merged.window.screenshot_directory = new.window.screenshot_directory.clone();
+
+    // ---- state: nothing reads `AppConfig::state` (state.yaml is separate) ----
+    merged.state = new.state;
+
+    // ---- devices ----
+    // The first running source is the one whose brightness/contrast were
+    // baked into the renderer at startup.
+    let first_running = running.devices.iter().find(|d| d.enabled).map(|d| d.name.clone());
+    for dev in merged.devices.iter_mut() {
+        let Some(nd) = new.devices.iter().find(|d| d.name == dev.name) else {
+            continue;
+        };
+        if dev.enabled != nd.enabled {
+            // Enable/disable changes the runtime list: restart (sources changed).
+            continue;
+        }
+        if !dev.enabled {
+            // Disabled in both: no runtime effect at all, a pure config edit.
+            *dev = nd.clone();
+            continue;
+        }
+        dev.yuv_color_range = nd.yuv_color_range;
+        dev.yuv_color_matrix = nd.yuv_color_matrix;
+        if first_running.as_deref() != Some(dev.name.as_str()) {
+            // Read only for the first source, at startup.
+            dev.brightness_offset = nd.brightness_offset;
+            dev.contrast = nd.contrast;
+        }
+        if let (Some(rk), Some(nk)) = (dev.kvm.as_mut(), nd.kvm.as_ref()) {
+            rk.toggle_window = nk.toggle_window;
+            rk.default_mode = nk.default_mode.clone();
+            rk.keyboard_release_delay_ms = nk.keyboard_release_delay_ms;
+        }
+    }
+    merged
+}
+
+fn live_changes(running: &AppConfig, merged: &AppConfig) -> Vec<LiveChange> {
+    let mut live = Vec::new();
+    let (r, m) = (&running.input, &merged.input);
+    if (&r.feed_menu_key, &r.app_menu_key, &r.settings_key)
+        != (&m.feed_menu_key, &m.app_menu_key, &m.settings_key)
+    {
+        live.push(LiveChange::Hotkeys);
+    }
+    if (&r.numeric_keys, &r.cycling, &r.edge_detection, &r.pulse_confirmation)
+        != (&m.numeric_keys, &m.cycling, &m.edge_detection, &m.pulse_confirmation)
+    {
+        live.push(LiveChange::InputRouting);
+    }
+    if (r.cursor_dot, r.cursor_dot_in_kvm) != (m.cursor_dot, m.cursor_dot_in_kvm) {
+        live.push(LiveChange::CursorDot);
+    }
+    if running.window.screenshot_directory != merged.window.screenshot_directory {
+        live.push(LiveChange::ScreenshotDir);
+    }
+    let (old_toggle, new_toggle) = (toggle_window_secs(running), toggle_window_secs(merged));
+    if old_toggle != new_toggle {
+        live.push(LiveChange::ToggleWindow(new_toggle));
+    }
+    let colors = |c: &AppConfig| -> Vec<(YuvColorMatrix, YuvColorRange)> {
+        runtime_devices(c).iter().map(|d| (d.yuv_color_matrix, d.yuv_color_range)).collect()
+    };
+    if colors(running) != colors(merged) {
+        live.push(LiveChange::ColorSettings);
+    }
+    live
+}
+
+/// Triple-Ctrl window of the first enabled source (default 1.0 s), exactly as
+/// `main` derives it at startup.
+pub fn toggle_window_secs(config: &AppConfig) -> f64 {
+    runtime_devices(config)
+        .first()
+        .and_then(|d| d.kvm.as_ref())
+        .map(|k| k.toggle_window)
+        .unwrap_or(1.0)
+}
+
+/// Everything in `new` that `merged` (running + live changes) does not match.
+fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
+    let mut reasons: Vec<String> = Vec::new();
+
+    let merged_rt = runtime_devices(merged);
+    let new_rt = runtime_devices(new);
+    let names = |l: &[&ConfigDevice]| l.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
+    if names(&merged_rt) != names(&new_rt) {
+        add_reason(&mut reasons, REASON_SOURCES.to_string());
+    }
+    // Existing sources that stay in the runtime list: which group of fields
+    // still differs.
+    for m in &merged_rt {
+        let Some(n) = new_rt.iter().find(|d| d.name == m.name) else {
+            continue;
+        };
+        if m.brightness_offset != n.brightness_offset || m.contrast != n.contrast {
+            add_reason(&mut reasons, REASON_BRIGHTNESS_CONTRAST.to_string());
+        }
+        if m.kvm != n.kvm {
+            add_reason(&mut reasons, format!("KVM port of \"{}\"", m.name));
+        }
+        if m.audio_enabled != n.audio_enabled || m.audio_input_device != n.audio_input_device {
+            add_reason(&mut reasons, REASON_AUDIO.to_string());
+        }
+        // Whatever else differs (including a field added later) is capture.
+        let mut rest = (*n).clone();
+        rest.brightness_offset = m.brightness_offset;
+        rest.contrast = m.contrast;
+        rest.kvm = m.kvm.clone();
+        rest.audio_enabled = m.audio_enabled;
+        rest.audio_input_device = m.audio_input_device.clone();
+        if rest != **m {
+            add_reason(&mut reasons, format!("capture settings of \"{}\"", m.name));
+        }
+    }
+
+    if merged.window != new.window {
+        add_reason(&mut reasons, REASON_WINDOW.to_string());
+    }
+    if merged.pipeline != new.pipeline {
+        add_reason(&mut reasons, REASON_PIPELINE.to_string());
+    }
+    if merged.audio != new.audio {
+        add_reason(&mut reasons, REASON_AUDIO.to_string());
+    }
+    if merged.monitor != new.monitor {
+        add_reason(&mut reasons, REASON_MONITOR.to_string());
+    }
+    // Backstop for sections not named above (`input` is fully merged, device
+    // lists were handled per source): any leftover difference needs a restart.
+    if reasons.is_empty() && !same_ignoring_disabled(merged, new) {
+        add_reason(&mut reasons, "other settings".to_string());
+    }
+    reasons
+}
+
+fn add_reason(reasons: &mut Vec<String>, reason: String) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+/// Equality of two configs that ignores devices outside the runtime list
+/// (disabled sources have no runtime effect).
+fn same_ignoring_disabled(a: &AppConfig, b: &AppConfig) -> bool {
+    let strip = |c: &AppConfig| {
+        let mut c = c.clone();
+        c.devices.retain(|d| d.enabled);
+        c
+    };
+    strip(a) == strip(b)
+}
+
+// ============================================================
+// Stage B1 — pure groundwork for live source changes (unwired)
+// ============================================================
+
+/// How the enabled-source list changed between two configs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceDiff {
+    /// Enabled source names before / after, in order.
+    pub old: Vec<String>,
+    pub new: Vec<String>,
+    /// Names only in `new` (and not a rename).
+    pub added: Vec<String>,
+    /// Names only in `old` (and not a rename).
+    pub removed: Vec<String>,
+    /// `(old name, new name)` pairs recognised as the same source: same
+    /// non-empty `by_id`, or same GameStream host and port.
+    pub renamed: Vec<(String, String)>,
+    /// Surviving sources (kept or renamed) appear in a different order.
+    pub reordered: bool,
+    /// The active source survives (kept or renamed) but its capture/network
+    /// settings changed, so its pipeline must be rebuilt.
+    pub active_reconfigured: bool,
+}
+
+impl SourceDiff {
+    /// Nothing about the enabled list changed.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.renamed.is_empty()
+            && !self.reordered
+            && !self.active_reconfigured
+    }
+}
+
+/// Same physical/network source under another name?
+fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    if let (Some(ga), Some(gb)) = (&a.gamestream, &b.gamestream) {
+        return !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port;
+    }
+    !a.by_id.is_empty() && a.by_id == b.by_id
+}
+
+/// True when `a` and `b` would build the identical capture/network pipeline:
+/// every field except the name, enable flag, colours, brightness/contrast,
+/// KVM and audio selection is equal. A field added to `ConfigDevice` later
+/// counts as a pipeline field until listed here.
+pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    let mut rest = b.clone();
+    rest.name = a.name.clone();
+    rest.enabled = a.enabled;
+    rest.yuv_color_range = a.yuv_color_range;
+    rest.yuv_color_matrix = a.yuv_color_matrix;
+    rest.brightness_offset = a.brightness_offset;
+    rest.contrast = a.contrast;
+    rest.kvm = a.kvm.clone();
+    rest.audio_enabled = a.audio_enabled;
+    rest.audio_input_device = a.audio_input_device.clone();
+    rest == *a
+}
+
+/// Compare two device lists (only enabled sources count, in order). `active`
+/// is the running active source's name in `old`.
+pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&str>) -> SourceDiff {
+    let old: Vec<&ConfigDevice> = old.iter().filter(|d| d.enabled).collect();
+    let new: Vec<&ConfigDevice> = new.iter().filter(|d| d.enabled).collect();
+
+    // Pair every old source with its new identity.
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut claimed: Vec<&str> = Vec::new();
+    for o in &old {
+        if let Some(n) = new.iter().find(|n| n.name == o.name) {
+            claimed.push(n.name.as_str());
+        }
+    }
+    for o in &old {
+        if new.iter().any(|n| n.name == o.name) {
+            continue;
+        }
+        let candidate = new.iter().find(|n| {
+            !claimed.contains(&n.name.as_str())
+                && !old.iter().any(|x| x.name == n.name)
+                && same_endpoint(o, n)
+        });
+        match candidate {
+            Some(n) => {
+                claimed.push(n.name.as_str());
+                renamed.push((o.name.clone(), n.name.clone()));
+            }
+            None => removed.push(o.name.clone()),
+        }
+    }
+    // Survivors in old order, as their new names.
+    let survivors_old_order: Vec<String> = old
+        .iter()
+        .filter_map(|o| {
+            if new.iter().any(|n| n.name == o.name) {
+                Some(o.name.clone())
+            } else {
+                renamed.iter().find(|(from, _)| *from == o.name).map(|(_, to)| to.clone())
+            }
+        })
+        .collect();
+    let added: Vec<String> = new
+        .iter()
+        .filter(|n| !claimed.contains(&n.name.as_str()))
+        .map(|n| n.name.clone())
+        .collect();
+    let survivors_new_order: Vec<String> = new
+        .iter()
+        .filter(|n| claimed.contains(&n.name.as_str()))
+        .map(|n| n.name.clone())
+        .collect();
+    let reordered = survivors_old_order != survivors_new_order;
+
+    let active_reconfigured = active
+        .and_then(|name| old.iter().find(|d| d.name == name))
+        .map(|o| {
+            let new_name = renamed
+                .iter()
+                .find(|(from, _)| *from == o.name)
+                .map(|(_, to)| to.as_str())
+                .unwrap_or(o.name.as_str());
+            new.iter()
+                .find(|n| n.name == new_name)
+                .map(|n| !same_pipeline_config(o, n))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    SourceDiff {
+        old: old.iter().map(|d| d.name.clone()).collect(),
+        new: new.iter().map(|d| d.name.clone()).collect(),
+        added,
+        removed,
+        renamed,
+        reordered,
+        active_reconfigured,
+    }
+}
+
+/// Matrix and range the renderer should use for `device`: GameStream feeds
+/// are always decoded to limited-range BT.709, capture cards use the
+/// configured values.
+pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
+    if device.gamestream.is_some() {
+        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
+    } else {
+        (device.yuv_color_matrix, device.yuv_color_range)
+    }
+}
+
+/// Name and kind of one configured feed, as the overlay's feeds list shows it.
+pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
+    let kind = match &device.gamestream {
+        None => FeedKind::Capture,
+        Some(gs) => FeedKind::Network {
+            host: gs.host.clone(),
+            port: gs.port,
+            codec: match gs.codec {
+                GameStreamCodec::Auto => None,
+                GameStreamCodec::H264 => Some("H.264".to_string()),
+                GameStreamCodec::Hevc => Some("HEVC".to_string()),
+                GameStreamCodec::Av1 => Some("AV1".to_string()),
+            },
+        },
+    };
+    FeedInfo { name: device.name.clone(), kind }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_x_config::{GameStreamConfig, KvmConfig};
+
+    fn dev(name: &str, by_id: &str) -> ConfigDevice {
+        ConfigDevice::with_defaults(name, by_id)
+    }
+
+    fn cfg(devices: Vec<ConfigDevice>) -> AppConfig {
+        AppConfig { devices, ..AppConfig::default() }
+    }
+
+    fn base() -> AppConfig {
+        cfg(vec![dev("PC", "/dev/v4l/by-id/a"), dev("Console", "/dev/v4l/by-id/b")])
+    }
+
+    fn assert_nothing(p: &ApplyPlan) {
+        assert_eq!(p, &ApplyPlan::default());
+    }
+
+    // ---- Stage A: classifier ----
+
+    #[test]
+    fn identical_configs_plan_nothing() {
+        assert_nothing(&plan(&base(), &base()));
+    }
+
+    #[test]
+    fn hotkeys_are_live() {
+        let mut new = base();
+        new.input.feed_menu_key = "F4".into();
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::Hotkeys]);
+        assert!(p.restart_reasons.is_empty());
+        let mut new = base();
+        new.input.app_menu_key = "F5".into();
+        new.input.settings_key = "F6".into();
+        assert_eq!(plan(&base(), &new).live, vec![LiveChange::Hotkeys]);
+    }
+
+    #[test]
+    fn input_routing_fields_are_live() {
+        let mut n = base();
+        n.input.numeric_keys.enabled = false;
+        let mut c = base();
+        c.input.cycling.next_key = "F9".into();
+        let mut e = base();
+        e.input.edge_detection.sensitivity = 40;
+        let mut pulse = base();
+        pulse.input.pulse_confirmation.duration_ms = 10;
+        let mut edges = base();
+        edges.input.edge_detection.trigger_action = "other".into();
+        for new in [n, c, e, pulse, edges] {
+            let p = plan(&base(), &new);
+            assert_eq!(p.live, vec![LiveChange::InputRouting]);
+            assert!(p.restart_reasons.is_empty());
+        }
+    }
+
+    #[test]
+    fn cursor_dot_options_are_live() {
+        let mut new = base();
+        new.input.cursor_dot = false;
+        assert_eq!(plan(&base(), &new).live, vec![LiveChange::CursorDot]);
+        let mut new = base();
+        new.input.cursor_dot_in_kvm = false;
+        assert_eq!(plan(&base(), &new).live, vec![LiveChange::CursorDot]);
+    }
+
+    #[test]
+    fn screenshot_directory_is_live_other_window_fields_restart() {
+        let mut new = base();
+        new.window.screenshot_directory = Some("/tmp/shots".into());
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::ScreenshotDir]);
+        assert!(p.restart_reasons.is_empty());
+
+        for edit in [
+            (|w: &mut project_x_config::WindowConfig| w.width = 800) as fn(&mut project_x_config::WindowConfig),
+            |w| w.height = 600,
+            |w| w.x = 5,
+            |w| w.y = 5,
+            |w| w.title = "t".into(),
+            |w| w.monitor_index = Some(1),
+            |w| w.decorationless = false,
+            |w| w.transparent = true,
+            |w| w.resizable = true,
+        ] {
+            let mut new = base();
+            edit(&mut new.window);
+            let p = plan(&base(), &new);
+            assert!(p.live.is_empty());
+            assert_eq!(p.restart_reasons, vec![REASON_WINDOW.to_string()]);
+        }
+    }
+
+    #[test]
+    fn first_source_toggle_window_is_live() {
+        let mut running = base();
+        running.devices[0].kvm = Some(KvmConfig::default());
+        let mut new = running.clone();
+        new.devices[0].kvm.as_mut().unwrap().toggle_window = 2.5;
+        let p = plan(&running, &new);
+        assert_eq!(p.live, vec![LiveChange::ToggleWindow(2.5)]);
+        assert!(p.restart_reasons.is_empty());
+    }
+
+    #[test]
+    fn second_source_toggle_window_is_unread_so_no_live_change_and_no_restart() {
+        let mut running = base();
+        running.devices[1].kvm = Some(KvmConfig::default());
+        let mut new = running.clone();
+        new.devices[1].kvm.as_mut().unwrap().toggle_window = 2.5;
+        assert_nothing(&plan(&running, &new));
+    }
+
+    #[test]
+    fn kvm_unread_fields_are_noops() {
+        let mut running = base();
+        running.devices[0].kvm = Some(KvmConfig::default());
+        let mut new = running.clone();
+        let k = new.devices[0].kvm.as_mut().unwrap();
+        k.default_mode = "absolute".into();
+        k.keyboard_release_delay_ms = 9;
+        assert_nothing(&plan(&running, &new));
+    }
+
+    #[test]
+    fn kvm_port_edit_needs_restart_naming_the_source() {
+        let mut running = base();
+        running.devices[0].kvm = Some(KvmConfig::default());
+        for edit in [
+            (|k: &mut KvmConfig| k.enabled = true) as fn(&mut KvmConfig),
+            |k| k.serial_port = Some("/dev/ttyUSB0".into()),
+            |k| k.baud_rate = 115200,
+        ] {
+            let mut new = running.clone();
+            edit(new.devices[0].kvm.as_mut().unwrap());
+            let p = plan(&running, &new);
+            assert!(p.live.is_empty());
+            assert_eq!(p.restart_reasons, vec!["KVM port of \"PC\"".to_string()]);
+        }
+        // Adding a KVM block to a source that had none is a port change too.
+        let mut new = base();
+        new.devices[0].kvm = Some(KvmConfig::default());
+        assert_eq!(plan(&base(), &new).restart_reasons, vec!["KVM port of \"PC\"".to_string()]);
+    }
+
+    #[test]
+    fn colour_settings_are_live_per_source() {
+        let mut new = base();
+        new.devices[1].yuv_color_matrix = YuvColorMatrix::Bt709;
+        new.devices[1].yuv_color_range = YuvColorRange::Limited;
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::ColorSettings]);
+        assert!(p.restart_reasons.is_empty());
+    }
+
+    #[test]
+    fn brightness_contrast_of_first_source_restarts_others_are_unread() {
+        let mut new = base();
+        new.devices[0].brightness_offset = Some(0.1);
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_BRIGHTNESS_CONTRAST.to_string()]);
+        let mut new = base();
+        new.devices[0].contrast = Some(1.2);
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_BRIGHTNESS_CONTRAST.to_string()]);
+        let mut new = base();
+        new.devices[1].brightness_offset = Some(0.1);
+        new.devices[1].contrast = Some(1.2);
+        assert_nothing(&plan(&base(), &new));
+    }
+
+    #[test]
+    fn capture_edits_restart_naming_the_source() {
+        for edit in [
+            (|d: &mut ConfigDevice| d.by_id = "/dev/v4l/by-id/z".into()) as fn(&mut ConfigDevice),
+            |d| d.video_node = Some("/dev/video9".into()),
+            |d| d.preferred_format = Some(project_x_config::CaptureFormat::MJPG),
+            |d| d.target_fps = Some(30),
+            |d| d.target_resolution = Some("1280x720".parse().unwrap()),
+            |d| d.controls = Some(project_x_config::V4l2Controls { brightness: Some(3), ..Default::default() }),
+            |d| d.gamestream = Some(GameStreamConfig { host: "h".into(), ..Default::default() }),
+        ] {
+            let mut new = base();
+            edit(&mut new.devices[1]);
+            let p = plan(&base(), &new);
+            assert!(p.live.is_empty());
+            assert_eq!(p.restart_reasons, vec!["capture settings of \"Console\"".to_string()]);
+        }
+    }
+
+    #[test]
+    fn audio_edits_restart() {
+        let mut new = base();
+        new.audio.sample_rate = 44_100;
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_AUDIO.to_string()]);
+        let mut new = base();
+        new.devices[0].audio_enabled = Some(false);
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_AUDIO.to_string()]);
+        let mut new = base();
+        new.devices[0].audio_input_device = Some("hw:1".into());
+        new.audio.channels = 1;
+        // one label for both
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_AUDIO.to_string()]);
+    }
+
+    #[test]
+    fn pipeline_and_monitor_restart() {
+        let mut new = base();
+        new.pipeline.fps = 30;
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_PIPELINE.to_string()]);
+        let mut new = base();
+        new.monitor.poll_interval_ms = 5000;
+        assert_eq!(plan(&base(), &new).restart_reasons, vec![REASON_MONITOR.to_string()]);
+    }
+
+    #[test]
+    fn state_section_is_a_noop() {
+        let mut new = base();
+        new.state = Some(project_x_config::State { active_feed: Some(1) });
+        assert_nothing(&plan(&base(), &new));
+    }
+
+    #[test]
+    fn source_list_changes_restart_with_explicit_reason() {
+        // add
+        let mut add = base();
+        add.devices.push(dev("New", "/dev/v4l/by-id/c"));
+        // remove
+        let mut remove = base();
+        remove.devices.pop();
+        // reorder
+        let mut reorder = base();
+        reorder.devices.reverse();
+        // disable
+        let mut disable = base();
+        disable.devices[1].enabled = false;
+        // rename
+        let mut rename = base();
+        rename.devices[0].name = "Gaming PC".into();
+        for new in [add, remove, reorder, disable, rename] {
+            let p = plan(&base(), &new);
+            assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
+        }
+    }
+
+    #[test]
+    fn enabling_a_disabled_source_restarts() {
+        let mut running = base();
+        running.devices[1].enabled = false;
+        let p = plan(&running, &base());
+        assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
+    }
+
+    #[test]
+    fn editing_a_disabled_source_is_a_pure_config_change() {
+        let mut running = base();
+        running.devices[1].enabled = false;
+        let mut new = running.clone();
+        new.devices[1].by_id = "/dev/v4l/by-id/changed".into();
+        new.devices[1].target_fps = Some(24);
+        new.devices[1].kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
+        assert_nothing(&plan(&running, &new));
+        // Adding or removing an already-disabled source does not matter either.
+        let mut new = running.clone();
+        new.devices.push({
+            let mut d = dev("Spare", "/dev/v4l/by-id/s");
+            d.enabled = false;
+            d
+        });
+        assert_nothing(&plan(&running, &new));
+        let mut new = running.clone();
+        new.devices.pop();
+        assert_nothing(&plan(&running, &new));
+    }
+
+    #[test]
+    fn live_and_restart_changes_in_one_save_are_both_reported() {
+        let mut new = base();
+        new.input.feed_menu_key = "F4".into();
+        new.window.width = 800;
+        new.pipeline.fps = 30;
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::Hotkeys]);
+        assert_eq!(p.restart_reasons, vec![REASON_WINDOW.to_string(), REASON_PIPELINE.to_string()]);
+    }
+
+    #[test]
+    fn restart_reasons_persist_across_saves_via_merged_baseline() {
+        let running0 = base();
+        // Save 1: window width (restart) + hotkey (live).
+        let mut save1 = base();
+        save1.window.width = 800;
+        save1.input.feed_menu_key = "F4".into();
+        let p1 = plan(&running0, &save1);
+        assert_eq!(p1.restart_reasons, vec![REASON_WINDOW.to_string()]);
+        let running1 = merge_live(&running0, &save1);
+        // The live field was adopted, the restart-only one was not.
+        assert_eq!(running1.input.feed_menu_key, "F4");
+        assert_eq!(running1.window.width, running0.window.width);
+
+        // Save 2: only a hotkey change. The window reason must persist.
+        let mut save2 = save1.clone();
+        save2.input.app_menu_key = "F5".into();
+        let p2 = plan(&running1, &save2);
+        assert_eq!(p2.live, vec![LiveChange::Hotkeys]);
+        assert_eq!(p2.restart_reasons, vec![REASON_WINDOW.to_string()]);
+        let running2 = merge_live(&running1, &save2);
+
+        // Save 3: reverting the width clears the reason.
+        let mut save3 = save2.clone();
+        save3.window.width = running0.window.width;
+        assert!(plan(&running2, &save3).restart_reasons.is_empty());
+    }
+
+    #[test]
+    fn merged_baseline_keeps_running_source_order_after_a_source_change() {
+        let running = base();
+        let mut save = base();
+        save.devices.reverse();
+        save.devices[0].yuv_color_matrix = YuvColorMatrix::Bt709; // "Console"
+        let p = plan(&running, &save);
+        assert_eq!(p.restart_reasons, vec![REASON_SOURCES.to_string()]);
+        // Colour is applied by name even though the list order is pending.
+        assert_eq!(p.live, vec![LiveChange::ColorSettings]);
+        let merged = merge_live(&running, &save);
+        let names: Vec<_> = merged.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["PC", "Console"]);
+        assert_eq!(merged.devices[1].yuv_color_matrix, YuvColorMatrix::Bt709);
+        // A later unrelated save still reports the pending source change.
+        let mut next = save.clone();
+        next.input.cursor_dot = false;
+        assert_eq!(plan(&merged, &next).restart_reasons, vec![REASON_SOURCES.to_string()]);
+    }
+
+    #[test]
+    fn restart_reasons_are_deduplicated_and_stable() {
+        let mut new = base();
+        new.devices[0].audio_enabled = Some(false);
+        new.devices[1].audio_enabled = Some(false);
+        new.audio.channels = 1;
+        let p = plan(&base(), &new);
+        assert_eq!(p.restart_reasons, vec![REASON_AUDIO.to_string()]);
+    }
+
+    // ---- exhaustive guards: a new config field must be classified here ----
+
+    #[test]
+    fn every_app_config_section_is_classified() {
+        // Fails to compile when a section is added to AppConfig.
+        let AppConfig { devices: _, window: _, input: _, pipeline: _, audio: _, monitor: _, state: _ } =
+            AppConfig::default();
+    }
+
+    #[test]
+    fn every_input_field_is_classified() {
+        // Fails to compile when InputConfig grows; then add the field to
+        // `merge_live` (if it is read at use) or leave it restart-only and
+        // extend this list.
+        let project_x_config::InputConfig {
+            numeric_keys: _, cycling: _, edge_detection: _, pulse_confirmation: _,
+            feed_menu_key: _, app_menu_key: _, settings_key: _, cursor_dot: _, cursor_dot_in_kvm: _,
+        } = project_x_config::InputConfig::default();
+    }
+
+    #[test]
+    fn every_window_field_is_classified() {
+        let project_x_config::WindowConfig {
+            title: _, width: _, height: _, x: _, y: _, monitor_index: _, decorationless: _,
+            transparent: _, resizable: _, screenshot_directory: _,
+        } = project_x_config::WindowConfig::default();
+    }
+
+    #[test]
+    fn every_device_field_is_classified() {
+        let ConfigDevice {
+            name: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
+            brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
+            target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
+        } = dev("x", "y");
+    }
+
+    #[test]
+    fn every_kvm_field_is_classified() {
+        let KvmConfig {
+            enabled: _, serial_port: _, baud_rate: _, toggle_window: _, default_mode: _,
+            keyboard_release_delay_ms: _,
+        } = KvmConfig::default();
+    }
+
+    #[test]
+    fn unlisted_pipeline_audio_monitor_fields_default_to_restart() {
+        // Each top-level section other than input/window/state/devices is
+        // wholly restart-only: any field change in it must be reported.
+        let mut new = base();
+        new.pipeline.buffer_count = 8;
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        let mut new = base();
+        new.pipeline.latency_target_ms = 30;
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        let mut new = base();
+        new.audio.output_device = Some("x".into());
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        let mut new = base();
+        new.audio.enabled = false;
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        let mut new = base();
+        new.audio.per_device.insert("PC".into(), Default::default());
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+    }
+
+    // ---- Stage B1: diff_sources ----
+
+    fn gs(name: &str, host: &str, port: u16) -> ConfigDevice {
+        let mut d = dev(name, "");
+        d.gamestream = Some(GameStreamConfig { host: host.into(), port, ..GameStreamConfig::default() });
+        d
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn diff_identical_lists_is_empty() {
+        let l = base().devices;
+        let d = diff_sources(&l, &l, Some("PC"));
+        assert!(d.is_empty());
+        assert_eq!(d.old, names(&["PC", "Console"]));
+        assert_eq!(d.new, d.old);
+    }
+
+    #[test]
+    fn diff_added_and_removed() {
+        let old = base().devices;
+        let mut new = base().devices;
+        new.push(dev("Third", "/dev/v4l/by-id/c"));
+        let d = diff_sources(&old, &new, Some("PC"));
+        assert_eq!(d.added, names(&["Third"]));
+        assert!(d.removed.is_empty() && d.renamed.is_empty() && !d.reordered);
+
+        let d = diff_sources(&new, &old, Some("PC"));
+        assert_eq!(d.removed, names(&["Third"]));
+        assert!(d.added.is_empty());
+    }
+
+    #[test]
+    fn diff_reorder() {
+        let old = base().devices;
+        let mut new = base().devices;
+        new.reverse();
+        let d = diff_sources(&old, &new, Some("PC"));
+        assert!(d.reordered);
+        assert!(d.added.is_empty() && d.removed.is_empty());
+        assert!(!d.is_empty());
+    }
+
+    #[test]
+    fn diff_add_in_front_is_not_a_reorder() {
+        let old = base().devices;
+        let mut new = base().devices;
+        new.insert(0, dev("Front", "/dev/v4l/by-id/f"));
+        let d = diff_sources(&old, &new, None);
+        assert_eq!(d.added, names(&["Front"]));
+        assert!(!d.reordered);
+    }
+
+    #[test]
+    fn diff_remove_does_not_count_as_reorder() {
+        let old = vec![dev("A", "a"), dev("B", "b"), dev("C", "c")];
+        let new = vec![dev("A", "a"), dev("C", "c")];
+        let d = diff_sources(&old, &new, None);
+        assert_eq!(d.removed, names(&["B"]));
+        assert!(!d.reordered);
+    }
+
+    #[test]
+    fn diff_rename_by_by_id() {
+        let old = base().devices;
+        let mut new = base().devices;
+        new[0].name = "Gaming PC".into();
+        let d = diff_sources(&old, &new, Some("PC"));
+        assert_eq!(d.renamed, vec![("PC".to_string(), "Gaming PC".to_string())]);
+        assert!(d.added.is_empty() && d.removed.is_empty() && !d.reordered);
+        assert!(!d.active_reconfigured, "a pure rename keeps the capture");
+    }
+
+    #[test]
+    fn diff_rename_by_gamestream_host_and_port() {
+        let old = vec![gs("Remote", "10.0.0.5", 47989)];
+        let new = vec![gs("Remote PC", "10.0.0.5", 47989)];
+        let d = diff_sources(&old, &new, Some("Remote"));
+        assert_eq!(d.renamed, vec![("Remote".to_string(), "Remote PC".to_string())]);
+        assert!(d.added.is_empty() && d.removed.is_empty());
+        // Different host: remove + add, not a rename.
+        let new = vec![gs("Remote PC", "10.0.0.6", 47989)];
+        let d = diff_sources(&old, &new, Some("Remote"));
+        assert!(d.renamed.is_empty());
+        assert_eq!(d.removed, names(&["Remote"]));
+        assert_eq!(d.added, names(&["Remote PC"]));
+        // Empty host never pairs.
+        let d = diff_sources(&[gs("A", "", 1)], &[gs("B", "", 1)], None);
+        assert!(d.renamed.is_empty());
+    }
+
+    #[test]
+    fn diff_empty_by_id_never_pairs_a_rename() {
+        let d = diff_sources(&[dev("A", "")], &[dev("B", "")], None);
+        assert!(d.renamed.is_empty());
+        assert_eq!(d.removed, names(&["A"]));
+        assert_eq!(d.added, names(&["B"]));
+    }
+
+    #[test]
+    fn diff_rename_plus_reorder() {
+        let old = vec![dev("A", "a"), dev("B", "b")];
+        let new = vec![dev("B2", "b"), dev("A", "a")];
+        let d = diff_sources(&old, &new, None);
+        assert_eq!(d.renamed, vec![("B".to_string(), "B2".to_string())]);
+        assert!(d.reordered);
+    }
+
+    #[test]
+    fn diff_ignores_disabled_sources() {
+        let mut old = base().devices;
+        old[1].enabled = false;
+        let new = vec![base().devices.remove(0)];
+        assert!(diff_sources(&old, &new, Some("PC")).is_empty());
+        // Enabling it again is an addition.
+        let d = diff_sources(&old, &base().devices, Some("PC"));
+        assert_eq!(d.added, names(&["Console"]));
+    }
+
+    #[test]
+    fn diff_active_reconfigured() {
+        let old = base().devices;
+        // Capture edit on the active source.
+        let mut new = base().devices;
+        new[0].target_fps = Some(30);
+        assert!(diff_sources(&old, &new, Some("PC")).active_reconfigured);
+        // The same edit on a non-active source does not flag.
+        assert!(!diff_sources(&old, &new, Some("Console")).active_reconfigured);
+        // Colour/KVM/audio/brightness edits do not rebuild the pipeline.
+        let mut new = base().devices;
+        new[0].yuv_color_matrix = YuvColorMatrix::Bt709;
+        new[0].kvm = Some(KvmConfig::default());
+        new[0].audio_enabled = Some(false);
+        new[0].brightness_offset = Some(0.2);
+        assert!(!diff_sources(&old, &new, Some("PC")).active_reconfigured);
+        // Removed active: reported as removed, not reconfigured.
+        let d = diff_sources(&old, &old[1..], Some("PC"));
+        assert!(!d.active_reconfigured);
+        assert_eq!(d.removed, names(&["PC"]));
+        // Unknown active name.
+        assert!(!diff_sources(&old, &new, None).active_reconfigured);
+        // Renamed and edited active source.
+        let mut new = base().devices;
+        new[0].name = "PC2".into();
+        new[0].target_fps = Some(30);
+        let d = diff_sources(&old, &new, Some("PC"));
+        assert_eq!(d.renamed.len(), 1);
+        assert!(d.active_reconfigured);
+    }
+
+    #[test]
+    fn same_pipeline_config_ignores_non_pipeline_fields() {
+        let a = dev("A", "a");
+        let mut b = a.clone();
+        b.name = "other".into();
+        b.yuv_color_range = YuvColorRange::Limited;
+        b.audio_input_device = Some("x".into());
+        assert!(same_pipeline_config(&a, &b));
+        b.target_fps = Some(1);
+        assert!(!same_pipeline_config(&a, &b));
+    }
+
+    #[test]
+    fn feed_helpers_match_the_old_main_versions() {
+        let (m, r) = feed_color_override(&gs("G", "h", 1));
+        assert_eq!((m, r), (YuvColorMatrix::Bt709, YuvColorRange::Limited));
+        let mut d = dev("C", "x");
+        d.yuv_color_matrix = YuvColorMatrix::Bt709;
+        assert_eq!(feed_color_override(&d), (YuvColorMatrix::Bt709, YuvColorRange::Full));
+        assert_eq!(feed_info(&d).kind, FeedKind::Capture);
+        let mut g = gs("G", "host", 47989);
+        g.gamestream.as_mut().unwrap().codec = GameStreamCodec::Hevc;
+        match feed_info(&g).kind {
+            FeedKind::Network { host, port, codec } => {
+                assert_eq!((host.as_str(), port, codec.as_deref()), ("host", 47989, Some("HEVC")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runtime_devices_keeps_enabled_in_order() {
+        let mut c = base();
+        c.devices[0].enabled = false;
+        c.devices.push(dev("Z", "z"));
+        let names: Vec<_> = runtime_devices(&c).iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["Console", "Z"]);
+    }
+}

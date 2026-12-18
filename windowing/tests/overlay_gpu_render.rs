@@ -430,6 +430,77 @@ fn settings_panel_reaches_pixels() {
     assert!(cyan > 100, "cyan selection outline is not drawn ({cyan})");
 }
 
+/// Live apply (ticket 8): the settings panel footer after a save that applied
+/// everything ("Applied", no Restart button) and after one that left a
+/// restart pending ("Saved · Restart needed for: ..." plus the Restart now
+/// button). Writes `settings-footer-applied.png` and
+/// `settings-footer-restart.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_footer_states_reach_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping settings footer GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("my-server", Some("HEVC"));
+    overlay.update_osd_info("my-server", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+
+    let render = |report: windowing::live_apply::ApplyReport| {
+        let mut config = project_x_config::AppConfig::default();
+        config.devices = vec![project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a")];
+        let mut panel = windowing::settings_panel::SettingsPanel::default();
+        panel.open(&config, windowing::settings_panel::Section::Display);
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        panel.set_saving();
+        panel.on_save_result(Ok(()), report);
+        render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+            let _ = panel.render(ctx);
+        })
+    };
+    let applied = render(windowing::live_apply::ApplyReport {
+        applied: vec!["cursor dot".to_string()],
+        restart: Vec::new(),
+    });
+    let restart = render(windowing::live_apply::ApplyReport {
+        applied: vec!["hotkeys".to_string()],
+        restart: ["window settings", "sources changed", "KVM port of \"Console\"", "pipeline", "audio"]
+            .map(String::from)
+            .to_vec(),
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-footer-applied.png"), &applied, W2, H2);
+        write_png(&dir.join("settings-footer-restart.png"), &restart, W2, H2);
+    }
+
+    // The filled accent "Restart now" button only exists in the second render.
+    let accent = |data: &[u8]| {
+        let mut n = 0;
+        for y in 200..900u32 {
+            for x in 400..1520u32 {
+                let i = ((y * W2 + x) * 4) as usize;
+                if data[i] < 40 && data[i + 1] > 150 && data[i + 2] > 160 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert!(
+        accent(&restart) > accent(&applied) + 1500,
+        "Restart now button missing: applied={} restart={}",
+        accent(&applied),
+        accent(&restart)
+    );
+}
+
 /// The settings panel on the Sources section: a few sources, one disabled,
 /// one remote, one present, one with a validation problem. Writes
 /// `settings-sources.png` when `OVERLAY_SNAPSHOT_DIR` is set.

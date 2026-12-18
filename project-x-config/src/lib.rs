@@ -203,7 +203,7 @@ pub struct ConfigFile {
 // ============================================================
 
 /// V4L2 hardware control overrides for a capture device.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct V4l2Controls {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brightness: Option<i32>,
@@ -220,7 +220,7 @@ pub struct V4l2Controls {
 // ============================================================
 
 /// Single device entry in the YAML config.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigDevice {
     pub name: String,
     /// Whether this source is active. Disabled sources are dropped from the
@@ -328,7 +328,7 @@ impl ConfigDevice {
 // ============================================================
 
 /// Configuration for the video capture pipeline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PipelineConfig {
     #[serde(default = "default_fps")]
@@ -385,7 +385,7 @@ impl PipelineConfig {
 // ============================================================
 
 /// Audio configuration for capture and playback.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     #[serde(default = "default_audio_enabled")]
@@ -455,7 +455,7 @@ impl AudioConfig {
 // ============================================================
 
 /// Per-device audio settings in the unified config.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceAudioSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,7 +471,7 @@ pub struct DeviceAudioSettings {
 // ============================================================
 
 /// Device monitor polling configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MonitorConfig {
     #[serde(default = "default_poll_interval_ms")]
@@ -493,7 +493,7 @@ impl Default for MonitorConfig {
 // ============================================================
 
 /// Persisted application state.
-#[derive(Debug, Copy, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -505,7 +505,7 @@ pub struct State {
 // ============================================================
 
 /// Configuration for creating a window.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowConfig {
     #[serde(default)]
@@ -626,7 +626,7 @@ impl std::fmt::Display for Edge {
 // ============================================================
 
 /// Configuration for numeric key feed switching.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NumericKeyConfig {
     #[serde(default = "default_bool_true")]
@@ -655,7 +655,7 @@ impl Default for NumericKeyConfig {
 // ============================================================
 
 /// Configuration for keyboard cycling commands.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CyclingConfig {
     #[serde(default = "default_bool_true")]
@@ -684,7 +684,7 @@ impl Default for CyclingConfig {
 // ============================================================
 
 /// Configuration for mouse edge detection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeDetectionConfig {
     #[serde(default = "default_bool_true")]
@@ -717,7 +717,7 @@ impl Default for EdgeDetectionConfig {
 // ============================================================
 
 /// Configuration for the pulse confirmation indicator.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PulseConfig {
     #[serde(default = "default_bool_true")]
@@ -746,7 +746,7 @@ impl Default for PulseConfig {
 // ============================================================
 
 /// Complete input configuration for direct-access navigation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     #[serde(default)]
@@ -895,7 +895,7 @@ pub fn normalize_key_binding(name: &str) -> Option<String> {
 pub const KVM_VALID_BAUD_RATES: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
 
 /// KVM configuration for a single target device.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvmConfig {
     /// Whether KVM input forwarding is enabled for this target.
@@ -993,7 +993,7 @@ pub enum GameStreamCodec {
 /// V4L2 capture card. `device_manager::load_config` enforces that exactly one
 /// of a non-empty `by_id` or a `gamestream` block is present. All fields are
 /// optional — omitted fields fall back to the documented defaults below.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GameStreamConfig {
     /// Hostname or IP address of the GameStream host (required).
@@ -1112,7 +1112,7 @@ pub struct FieldError {
 /// Unified application configuration that aggregates all config sections.
 ///
 /// This is the root config type loaded from `~/.config/project-x/config.yaml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default)]

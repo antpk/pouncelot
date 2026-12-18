@@ -52,8 +52,10 @@ pub struct FeedInfo {
 pub enum FeedStatusEvent {
     /// The device monitor saw capture device `name` present or absent.
     Presence { name: String, present: bool },
-    /// A probe of the network feed at config index `feed` finished.
-    Reachability { feed: usize, reachable: bool },
+    /// A probe of the network feed called `name` finished. Keyed by name,
+    /// not position, so a result that arrives after the feed list changed
+    /// can never land on a different feed.
+    Reachability { name: String, reachable: bool },
 }
 
 /// Last known availability of a feed.
@@ -87,6 +89,9 @@ pub struct FeedTable {
     status_rx: Option<Receiver<FeedStatusEvent>>,
     /// One sender per network feed; dropping them ends the workers.
     probes: Vec<Sender<()>>,
+    /// Where probe workers report; kept so [`FeedTable::reconfigure`] can
+    /// start new ones. `None` for a table that was never built with `new`.
+    status_tx: Option<Sender<FeedStatusEvent>>,
 }
 
 impl FeedTable {
@@ -101,7 +106,7 @@ impl FeedTable {
         let mut probes = Vec::new();
         for (index, feed) in feeds.iter().enumerate() {
             if let FeedKind::Network { host, port, .. } = &feed.kind {
-                if let Some(tx) = spawn_probe_worker(index, host.clone(), *port, status_tx.clone()) {
+                if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
                     probes.push(tx);
                 }
             }
@@ -111,7 +116,44 @@ impl FeedTable {
             feeds,
             status_rx: Some(status_rx),
             probes,
+            status_tx: Some(status_tx),
         }
+    }
+
+    /// Replace the feed list (live source changes; not wired yet).
+    ///
+    /// A feed keeps its last known availability when the new list has a feed
+    /// with the same name and the same target (capture card, or network host
+    /// and port); anything else starts as `Unknown`. The old probe workers
+    /// are stopped (their senders drop) and one new worker is started per
+    /// network feed, so a probe result from an old worker is keyed by name and
+    /// only ever reaches a network feed of that name. Never blocks.
+    pub fn reconfigure(&mut self, feeds: Vec<FeedInfo>) {
+        let status: Vec<Availability> = feeds
+            .iter()
+            .map(|new| {
+                self.feeds
+                    .iter()
+                    .zip(&self.status)
+                    .find(|(old, _)| old.name == new.name && same_target(&old.kind, &new.kind))
+                    .map(|(_, status)| *status)
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut probes = Vec::new();
+        if let Some(status_tx) = &self.status_tx {
+            for (index, feed) in feeds.iter().enumerate() {
+                if let FeedKind::Network { host, port, .. } = &feed.kind {
+                    if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
+                        probes.push(tx);
+                    }
+                }
+            }
+        }
+        // Assigning drops the old senders, which ends the old workers.
+        self.probes = probes;
+        self.feeds = feeds;
+        self.status = status;
     }
 
     pub fn feeds(&self) -> &[FeedInfo] {
@@ -145,6 +187,18 @@ impl FeedTable {
     }
 }
 
+/// Same place a feed points at: a capture card, or a network host and port
+/// (the codec alone does not change what is being probed).
+fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
+    match (a, b) {
+        (FeedKind::Capture, FeedKind::Capture) => true,
+        (FeedKind::Network { host: ha, port: pa, .. }, FeedKind::Network { host: hb, port: pb, .. }) => {
+            ha == hb && pa == pb
+        }
+        _ => false,
+    }
+}
+
 fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: FeedStatusEvent) {
     match event {
         FeedStatusEvent::Presence { name, present } => {
@@ -154,9 +208,9 @@ fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: Fe
                 }
             }
         }
-        FeedStatusEvent::Reachability { feed, reachable } => {
-            if let (Some(info), Some(slot)) = (feeds.get(feed), status.get_mut(feed)) {
-                if matches!(info.kind, FeedKind::Network { .. }) {
+        FeedStatusEvent::Reachability { name, reachable } => {
+            for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
+                if matches!(feed.kind, FeedKind::Network { .. }) && feed.name == name {
                     *slot = Availability::from_up(reachable);
                 }
             }
@@ -168,6 +222,7 @@ fn apply_status_event(feeds: &[FeedInfo], status: &mut [Availability], event: Fe
 /// the returned sender and exits when that sender is dropped.
 fn spawn_probe_worker(
     feed: usize,
+    name: String,
     host: String,
     port: u16,
     results: Sender<FeedStatusEvent>,
@@ -178,7 +233,7 @@ fn spawn_probe_worker(
         .spawn(move || {
             while rx.recv().is_ok() {
                 let reachable = probe_host(&host, port, PROBE_TIMEOUT);
-                let event = FeedStatusEvent::Reachability { feed, reachable };
+                let event = FeedStatusEvent::Reachability { name: name.clone(), reachable };
                 if results.send(event).is_err() {
                     break;
                 }
@@ -866,7 +921,7 @@ mod tests {
         assert_eq!(resolve_pick(ListKind::Apps, &sections, 1), Some(Pick::App("Steam".to_string())));
     }
 
-    // R6-09: presence applies to capture cards by name, reachability to hosts by index.
+    // R6-09: presence applies to capture cards by name, reachability to hosts by name.
     #[test]
     fn status_events_update_the_matching_feed() {
         let feeds = [card("A"), net("B"), card("C")];
@@ -877,10 +932,99 @@ mod tests {
         // The monitor also tracks the (path-less) network entry: ignored.
         apply_status_event(&feeds, &mut status, presence("B", false));
         assert_eq!(status, [Availability::Down, Availability::Unknown, Availability::Up]);
-        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 1, reachable: true });
-        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 0, reachable: true });
-        apply_status_event(&feeds, &mut status, FeedStatusEvent::Reachability { feed: 9, reachable: true });
+        let reach = |name: &str| FeedStatusEvent::Reachability { name: name.to_string(), reachable: true };
+        apply_status_event(&feeds, &mut status, reach("B"));
+        // A card is never reachability-probed, and an unknown name hits nothing.
+        apply_status_event(&feeds, &mut status, reach("A"));
+        apply_status_event(&feeds, &mut status, reach("gone"));
         assert_eq!(status, [Availability::Down, Availability::Up, Availability::Up]);
+    }
+
+    fn table_with_status(feeds: Vec<FeedInfo>) -> FeedTable {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        FeedTable::new(feeds, tx, rx)
+    }
+
+    fn net_at(name: &str, host: &str, port: u16) -> FeedInfo {
+        FeedInfo {
+            name: name.to_string(),
+            kind: FeedKind::Network { host: host.to_string(), port, codec: None },
+        }
+    }
+
+    #[test]
+    fn reconfigure_keeps_availability_by_name_and_resets_new_feeds() {
+        let mut table = table_with_status(vec![card("A"), net_at("B", "127.0.0.1", 9), card("C")]);
+        table.status = vec![Availability::Up, Availability::Down, Availability::Up];
+
+        // Reorder, drop C, add D.
+        table.reconfigure(vec![net_at("B", "127.0.0.1", 9), card("A"), card("D")]);
+
+        assert_eq!(table.feeds().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["B", "A", "D"]);
+        assert_eq!(table.status(), [Availability::Down, Availability::Up, Availability::Unknown]);
+    }
+
+    #[test]
+    fn reconfigure_resets_a_feed_whose_target_changed() {
+        let mut table = table_with_status(vec![net_at("B", "127.0.0.1", 9), card("C")]);
+        table.status = vec![Availability::Up, Availability::Up];
+        // B moves to another host; C is now a network feed of the same name.
+        table.reconfigure(vec![net_at("B", "127.0.0.2", 9), net_at("C", "127.0.0.1", 9)]);
+        assert_eq!(table.status(), [Availability::Unknown, Availability::Unknown]);
+        // A codec change alone keeps what was learned about the host.
+        let mut table = table_with_status(vec![net_at("B", "127.0.0.1", 9)]);
+        table.status = vec![Availability::Up];
+        table.reconfigure(vec![FeedInfo {
+            name: "B".to_string(),
+            kind: FeedKind::Network { host: "127.0.0.1".to_string(), port: 9, codec: Some("HEVC".to_string()) },
+        }]);
+        assert_eq!(table.status(), [Availability::Up]);
+    }
+
+    #[test]
+    fn reconfigure_restarts_one_probe_worker_per_network_feed() {
+        let mut table = table_with_status(vec![net_at("B", "127.0.0.1", 9), net_at("D", "127.0.0.1", 9)]);
+        assert_eq!(table.probes.len(), 2);
+        table.reconfigure(vec![card("A"), net_at("B", "127.0.0.1", 9)]);
+        assert_eq!(table.probes.len(), 1);
+        table.reconfigure(Vec::new());
+        assert_eq!(table.probes.len(), 0);
+        assert!(table.feeds().is_empty() && table.status().is_empty());
+    }
+
+    #[test]
+    fn reconfigure_on_an_unwired_table_just_replaces_the_list() {
+        let mut table = FeedTable::default();
+        table.reconfigure(vec![card("A"), net_at("B", "127.0.0.1", 9)]);
+        assert_eq!(table.feeds().len(), 2);
+        assert!(table.probes.is_empty(), "no status channel, so no probe workers");
+    }
+
+    #[test]
+    fn late_reachability_for_a_gone_name_is_ignored_after_reconfigure() {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let mut table = FeedTable::new(vec![net_at("Old", "127.0.0.1", 9), net_at("Keep", "127.0.0.1", 9)], tx.clone(), rx);
+        table.reconfigure(vec![net_at("Keep", "127.0.0.1", 9), net_at("New", "127.0.0.1", 9)]);
+        // A result from the old workers, by name, after the list changed.
+        let _ = tx.send(FeedStatusEvent::Reachability { name: "Old".to_string(), reachable: true });
+        let _ = tx.send(FeedStatusEvent::Reachability { name: "Keep".to_string(), reachable: true });
+        assert!(table.drain());
+        assert_eq!(table.status(), [Availability::Up, Availability::Unknown]);
+    }
+
+    #[test]
+    fn reconfigured_probe_workers_report_under_the_feed_name() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut table = table_with_status(vec![card("A")]);
+        table.reconfigure(vec![card("A"), net_at("B", "127.0.0.1", port)]);
+        table.request_probes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while table.status()[1] == Availability::Unknown && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            table.drain();
+        }
+        assert_eq!(table.status(), [Availability::Unknown, Availability::Up]);
     }
 
     // R6-09: the active row prefers the live session status.

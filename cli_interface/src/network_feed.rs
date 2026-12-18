@@ -264,11 +264,8 @@ pub fn sync_network_audio(
 /// GameStreamProvider emits NV12 tagged that way — regardless of the device's
 /// configured (V4L2-oriented) defaults. Other devices keep their config.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
-    if device.gamestream.is_some() {
-        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
-    } else {
-        (device.yuv_color_matrix, device.yuv_color_range)
-    }
+    // Shared with the window, which re-derives these tables on a live save.
+    windowing::live_apply::feed_color_override(device)
 }
 
 /// One live GameStream session for a single device, owned by the capture
