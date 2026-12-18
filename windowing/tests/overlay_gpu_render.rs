@@ -325,6 +325,20 @@ fn top_bar_and_lists_reach_pixels() {
     assert_eq!(bright(&bar, 0, 80, W2, 500), 0, "nothing is drawn under the bar with no list open");
     assert!(bright(&feeds_open, 0, 80, 580, 500) > 200, "feeds list is not drawn under the left end");
     assert_eq!(bright(&feeds_open, 700, 80, W2, 500), 0, "feeds list must stay at the left end");
+    // Ticket 11: the "open in new window" button is drawn at the right edge
+    // of eligible source rows. Row 0 (Proxmox, not active, not claimed) has
+    // one at x 518..554; the active row (my-server, row 4) must not.
+    assert!(
+        bright(&feeds_open, 518, 118, 554, 166) > 10,
+        "new-window button is not drawn on the first feed row"
+    );
+    // Row 4 (active my-server, under the Network header) spans y 358..406:
+    // its button zone stays empty.
+    assert_eq!(
+        bright(&feeds_open, 518, 358, 554, 406),
+        0,
+        "the active feed row must not offer a new window"
+    );
     assert!(bright(&apps_open, W2 - 500, 80, W2, 400) > 200, "apps list is not drawn under the right end");
     assert_eq!(bright(&apps_open, 0, 80, 1300, 400), 0, "apps list must stay at the right end");
 }

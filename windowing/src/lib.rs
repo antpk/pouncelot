@@ -25,6 +25,7 @@ pub mod card_modes;
 pub mod remote_editor;
 pub mod sources_list;
 pub mod config_save;
+pub mod new_window;
 pub mod settings_sections;
 pub mod welcome;
 pub mod live_apply;

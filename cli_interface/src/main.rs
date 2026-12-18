@@ -1498,6 +1498,16 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
+/// The `--source <name|number>` value (ticket 11): the source this copy
+/// should open, set by another copy's feeds list. `None` when the flag is
+/// absent or has no value after it.
+fn source_flag(args: &[String]) -> Option<String> {
+    args.iter()
+        .position(|a| a == "--source")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 /// Print a short usage summary and exit. Runs before any device or window
 /// initialization so `--help` never touches hardware or the config file.
 fn handle_help_if_requested(args: &[String]) {
@@ -1511,6 +1521,9 @@ fn handle_help_if_requested(args: &[String]) {
              Options:\n\
              \x20 --list-devices        List detected V4L2 capture devices and exit\n\
              \x20 --generate-config     Write a commented sample config (if none exists) and exit\n\
+             \x20 --source <name|number> Start on this source; feed switches are not\n\
+             \x20                        remembered (used for windows opened from\n\
+             \x20                        another window's feeds list)\n\
              \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
              \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
              \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
@@ -1810,16 +1823,38 @@ fn main() {
         );
     }
 
+    // Names in runtime (enabled) order — the order the feed list and number
+    // keys use; also what `--source` resolves against (ticket 11).
+    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
+
     // Remembered feed: state.yaml sits next to the config file (the settings
     // save worker remaps it with the same path). Clamped to the runtime
     // (enabled) device list; anything out of range falls back to feed 0.
     let state_path = windowing::state_path_for(&config_path);
     let saved_feed = state_path.to_str().and_then(device_manager::load_state);
-    let initial_feed = windowing::initial_feed_index(saved_feed, config.devices.len());
+    // Ticket 11: `--source <name|number>` opens this copy on a source given
+    // by another copy's feeds list. It resolves against the runtime
+    // (enabled) device list by name (exact, then case-insensitive) or by
+    // 1-based number; an unknown value warns and falls back to the
+    // remembered feed.
+    let source = source_flag(&args);
+    let initial_feed = match source.as_deref() {
+        Some(spec) => match windowing::new_window::resolve_source(&device_names, spec) {
+            Some(index) => index,
+            None => {
+                warn!(
+                    "--source {spec:?} did not match any active source; falling back to the remembered feed"
+                );
+                windowing::initial_feed_index(saved_feed, config.devices.len())
+            }
+        },
+        None => windowing::initial_feed_index(saved_feed, config.devices.len()),
+    };
     info!(
-        "Initial feed: {} (saved: {:?}, {} active device(s))",
+        "Initial feed: {} (saved: {:?}, source: {:?}, {} active device(s))",
         initial_feed,
         saved_feed,
+        source,
         config.devices.len()
     );
     if config.devices.is_empty() {
@@ -2039,12 +2074,17 @@ fn main() {
     let mut wm = WindowManager::new_with_toggle_window(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count, Duration::from_secs_f64(toggle_window));
 
     // Wire all device names, matrices, and ranges to WindowManager.
-    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
-    // Start on the remembered feed before the names are wired (the OSD name follows it).
+    // Start on the initial feed before the names are wired (the OSD name follows it).
     wm.set_initial_feed(initial_feed);
-    match state_path.to_str() {
-        Some(p) => wm.set_state_saver(windowing::StateSaver::new(p.to_string())),
-        None => warn!("state path is not valid UTF-8; active feed will not be remembered"),
+    if source.is_some() {
+        // Ticket 11: a copy opened with --source is a secondary window — it
+        // must not overwrite the remembered feed of the copy that spawned it.
+        info!("--source given: feed switches will not be remembered (no StateSaver)");
+    } else {
+        match state_path.to_str() {
+            Some(p) => wm.set_state_saver(windowing::StateSaver::new(p.to_string())),
+            None => warn!("state path is not valid UTF-8; active feed will not be remembered"),
+        }
     }
     wm.set_device_names(device_names.clone());
     // Seed for the in-app settings panel's working copy.
@@ -2500,6 +2540,29 @@ mod tests {
         // Flags that merely contain "help" must not trigger usage output.
         assert!(wants_help(&s("--list-devices")) == false);
         assert!(wants_help(&s("-hacked")) == false);
+    }
+
+    // Ticket 11: `--source <name|number>` parsing for a spawned copy.
+    #[test]
+    fn test_source_flag() {
+        assert_eq!(source_flag(&["project-x".into()]), None);
+        assert_eq!(
+            source_flag(&["project-x".into(), "--source".into(), "Cam Link".into()]).as_deref(),
+            Some("Cam Link")
+        );
+        assert_eq!(
+            source_flag(&["project-x".into(), "--fps".into(), "30".into(), "--source".into(), "2".into()])
+                .as_deref(),
+            Some("2")
+        );
+        // The flag with no value after it: treated as absent (falls back to
+        // the remembered feed) rather than swallowing another flag.
+        assert_eq!(source_flag(&["project-x".into(), "--source".into()]), None);
+        // Empty value is still a value: resolve_source rejects it.
+        assert_eq!(
+            source_flag(&["project-x".into(), "--source".into(), "".into()]).as_deref(),
+            Some("")
+        );
     }
 
     #[test]

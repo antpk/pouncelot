@@ -18,7 +18,10 @@ use winit::{
 };
 
 use crate::app_menu::{AppMenuItem, AppMenuState};
-use crate::feed_menu::{self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListKind, ListMenu, ListSection, MenuKeys, Pick};
+use crate::feed_menu::{
+    self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListClick,
+    ListKind, ListMenu, ListSection, MenuKeys, Pick,
+};
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
@@ -296,6 +299,8 @@ pub struct WindowManager {
     /// KVM forwarding was Active when the panel opened and must be restored
     /// when it closes.
     panel_resume_kvm: bool,
+    /// Ticket 11: replaces actually spawning a new window when set (tests).
+    new_window_spawner: Option<Box<dyn Fn(&str)>>,
 }
 
 impl WindowManager {
@@ -374,6 +379,7 @@ impl WindowManager {
             shortcut_inhibit: ShortcutInhibit::default(),
             app_menu: AppMenuState::default(),
             app_switch_tx: None,
+            new_window_spawner: None,
             feed_table: FeedTable::default(),
             claims_stop_tx: None,
             list_menu: ListMenu::default(),
@@ -1049,6 +1055,10 @@ impl WindowManager {
                 let selected = self.list_menu.selected();
                 self.pick_list_row(selected);
             }
+            ListAction::PickNewWindow => {
+                let selected = self.list_menu.selected();
+                self.pick_new_window_row(selected);
+            }
         }
         true
     }
@@ -1091,7 +1101,45 @@ impl WindowManager {
                 }
             }
             Some(Pick::OpenSettings) => self.open_settings_panel(Section::Sources),
+            Some(Pick::NewWindow(_)) => {}
             None => {}
+        }
+    }
+
+    /// Open the source of row `index` of the open list in a new Project X
+    /// window (ticket 11) and close the list. Rows that do not offer it —
+    /// this copy's active feed, a card another copy holds, apps, the
+    /// add-sources row — do nothing and leave the list open.
+    fn pick_new_window_row(&mut self, index: usize) {
+        let Some(kind) = self.list_menu.open_kind() else {
+            return;
+        };
+        // Act on the rows that are actually on screen.
+        self.refresh_list_sections();
+        if self.list_sections_cache.is_empty() {
+            return;
+        }
+        let pick = feed_menu::resolve_new_window_pick(kind, &self.list_sections_cache, index);
+        let Some(Pick::NewWindow(number)) = pick else {
+            // Not offered on this row (active / claimed / not a source).
+            return;
+        };
+        let name = match self.feed_table.feeds().get(number.wrapping_sub(1)) {
+            Some(feed) => feed.name.clone(),
+            None => {
+                warn!("Feeds list: no feed #{number} to open in a new window");
+                return;
+            }
+        };
+        self.close_list();
+        // The spawn (and the child's reaping) happens on a short-lived
+        // thread: the event loop must not block.
+        match &self.new_window_spawner {
+            Some(spawn) => spawn(&name),
+            None => crate::new_window::spawn_new_window(&name),
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.show_notice(&format!("Opening {name} in a new window"));
         }
     }
 
@@ -3011,7 +3059,7 @@ impl WindowAppHandler {
         // only when one of their inputs changed, so a dirty video frame
         // never re-allocates the rows.
         self.wm.refresh_list_sections();
-        let mut clicked_row: Option<usize> = None;
+        let mut clicked_row: Option<ListClick> = None;
         let mut click_pos: Option<egui::Pos2> = None;
         let mut panel_action = PanelAction::None;
         let panel_was_open = self.wm.modal_open();
@@ -3456,9 +3504,10 @@ impl WindowAppHandler {
         }
     }
 
-    /// Act on what was clicked in the frame just drawn: a list row picks it,
-    /// one of the top bar's hints does what that list's hotkey does.
-    fn handle_list_click(&mut self, clicked_row: Option<usize>, click_pos: Option<egui::Pos2>) {
+    /// Act on what was clicked in the frame just drawn: a list row picks it
+    /// (or opens its source in a new window, ticket 11), one of the top
+    /// bar's hints does what that list's hotkey does.
+    fn handle_list_click(&mut self, clicked_row: Option<ListClick>, click_pos: Option<egui::Pos2>) {
         // The "Settings" hint in the top bar (KVM off only, like F2/F3).
         if let Some(pos) = click_pos {
             if self.wm.bar_hits.settings.is_some_and(|r| r.contains(pos))
@@ -3472,8 +3521,11 @@ impl WindowAppHandler {
                 return;
             }
         }
-        let changed = if let Some(row) = clicked_row {
-            self.wm.pick_list_row(row);
+        let changed = if let Some(click) = clicked_row {
+            match click {
+                ListClick::Row(row) => self.wm.pick_list_row(row),
+                ListClick::NewWindow(row) => self.wm.pick_new_window_row(row),
+            }
             true
         } else if let Some(kind) = click_pos.and_then(|pos| bar_button_at(&self.wm.bar_hits, pos)) {
             let action = feed_menu::route_toggle(
@@ -6581,6 +6633,77 @@ mod tests {
         assert!(wm.apply_list_action(ListAction::Pick));
         assert!(!wm.list_open());
         assert_eq!(wm.active_feed(), before);
+    }
+
+    // Ticket 11: Shift+Enter / the row button opens the selected source in
+    // a new window: the list closes, the spawner runs with the feed's name,
+    // and the overlay shows the transient notice. The active row offers
+    // nothing — attempting it there does nothing and the list stays open.
+    #[test]
+    fn pick_new_window_row_opens_the_feed_in_a_new_window() {
+        use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind};
+        use std::sync::{Arc, Mutex};
+
+        let (mut wm, _sink) = wm_with_fake_sink();
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, rx);
+        let spawned: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let spawned = spawned.clone();
+            wm.new_window_spawner = Some(Box::new(move |name: &str| {
+                spawned.lock().expect("spawner lock").push(name.to_string())
+            }));
+        }
+        wm.overlay = Some(crate::overlay::Overlay::default());
+
+        // The list opens on the active row (A); the second row (B) opens in
+        // a new window.
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::Move(1)));
+        assert!(wm.apply_list_action(ListAction::PickNewWindow));
+        assert!(!wm.list_open());
+        assert_eq!(*spawned.lock().expect("spawner lock"), vec!["B".to_string()]);
+        assert_eq!(
+            wm.overlay.as_ref().and_then(|o| o.notice()),
+            Some("Opening B in a new window")
+        );
+
+        // The active row (A) offers no new window: attempting it there does
+        // nothing — no spawn, and the list stays open.
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.apply_list_action(ListAction::PickNewWindow));
+        assert!(wm.list_open());
+        assert_eq!(spawned.lock().expect("spawner lock").len(), 1);
+    }
+
+    // Ticket 11: a copy started with --source has no StateSaver — its feed
+    // switches are not remembered, so the spawner's remembered feed survives.
+    #[test]
+    fn a_window_without_a_state_saver_forgets_feed_switches() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state = dir.path().join("state.yaml");
+        // With a saver (the normal copy), a switch is remembered.
+        let mut wm = wm_with_devices(3);
+        wm.set_state_saver(crate::state_saver::StateSaver::new(
+            state.to_string_lossy().into_owned(),
+        ));
+        wm.switch_feed(2); // feed number 2 -> device index 1
+        drop(wm);
+        assert_eq!(device_manager::load_state(&state.to_string_lossy()), Some(1));
+        // The --source copy never installs one: switching must not touch
+        // the remembered feed on disk.
+        let mut wm = wm_with_devices(3);
+        wm.switch_feed(3); // feed number 3 -> device index 2
+        drop(wm);
+        assert_eq!(
+            device_manager::load_state(&state.to_string_lossy()),
+            Some(1),
+            "a --source copy must not overwrite the remembered feed"
+        );
     }
 
     // Story 5.5: losing the app list closes the apps list but not the feeds list.

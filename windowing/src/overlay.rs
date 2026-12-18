@@ -70,6 +70,9 @@ impl FeedbackColor {
 /// How long the persistent OSD (feed info bar + status dot) stays visible after last trigger.
 const OSD_TIMEOUT_MS: u64 = 3000;
 
+/// How long a transient centred notice (ticket 11) stays visible.
+const NOTICE_TIMEOUT_MS: u64 = 3000;
+
 /// Fade-out duration at the end of the OSD visibility window.
 const OSD_FADE_MS: u64 = 300;
 
@@ -405,6 +408,10 @@ pub struct Overlay {
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
     /// `None` clears it. The capture thread owns the 3 s transient expiry.
     capture_problem: Option<String>,
+    /// Transient centred notice (ticket 11): text plus when it was shown.
+    /// Drawn while younger than [`NOTICE_TIMEOUT_MS`], e.g. "Opening <name>
+    /// in a new window" after picking a feeds-list row's new-window button.
+    notice: Option<(String, Instant)>,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
@@ -448,6 +455,7 @@ impl Default for Overlay {
             settings_key_hint: "F12".to_string(),
             no_sources: false,
             capture_problem: None,
+            notice: None,
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -697,6 +705,31 @@ impl Overlay {
         self.capture_problem.as_deref()
     }
 
+    /// Show a short centred notice (ticket 11) that disappears after
+    /// [`NOTICE_TIMEOUT_MS`]. A newer notice replaces the current one.
+    pub fn show_notice(&mut self, text: &str) {
+        self.notice = Some((text.to_string(), Instant::now()));
+        self.state_generation += 1;
+    }
+
+    /// Whether the transient notice is still on screen at `now`. Pure in
+    /// `now` so the expiry boundary can be tested without sleeping.
+    fn notice_visible_at(&self, now: Instant) -> bool {
+        self.notice
+            .as_ref()
+            .map(|(_, shown)| now.saturating_duration_since(*shown) < Duration::from_millis(NOTICE_TIMEOUT_MS))
+            .unwrap_or(false)
+    }
+
+    /// The transient notice currently showing, if any (ticket 11).
+    pub fn notice(&self) -> Option<&str> {
+        if self.notice_visible_at(Instant::now()) {
+            self.notice.as_ref().map(|(text, _)| text.as_str())
+        } else {
+            None
+        }
+    }
+
     /// Keep the top bar up while a list is open. Unpinning (pick or Esc)
     /// starts the usual visibility window, so the bar fades out from there.
     pub fn set_bar_pinned(&mut self, pinned: bool) {
@@ -776,6 +809,7 @@ impl Overlay {
             || self.has_kvm_toggle_flash()
             || self.has_telemetry()
             || self.network_animation_live()
+            || self.notice_visible_at(Instant::now())
     }
 
     /// Whether a network-status animation is still running and needs
@@ -841,6 +875,8 @@ impl Overlay {
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
         }
+        // Ticket 11: the transient "Opening … in a new window" notice.
+        self.render_notice(&p, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
@@ -926,6 +962,24 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+    }
+
+    /// Transient centred notice (ticket 11): drawn while younger than
+    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call.
+    fn render_notice(&self, p: &egui::Painter, viewport: Rect) {
+        if !self.notice_visible_at(Instant::now()) {
+            return;
+        }
+        let Some((text, _)) = self.notice.as_ref() else {
+            return;
+        };
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
@@ -1692,6 +1746,38 @@ mod tests {
         assert_eq!(overlay.capture_problem(), None);
         let (_, texts) = rendered_bar(&overlay);
         assert!(!joined(&texts).contains("in use in another"));
+    }
+
+    // Ticket 11: the transient notice is drawn centred, shows until its
+    // timeout, and drives repaints while visible.
+    #[test]
+    fn notice_is_centred_and_expires() {
+        let mut overlay = Overlay::default();
+        overlay.show_notice("Opening Cam Link in a new window");
+        assert_eq!(overlay.notice(), Some("Opening Cam Link in a new window"));
+        assert!(overlay.needs_repaint(), "a visible notice keeps frames coming");
+        let (_, texts) = rendered_bar(&overlay);
+        let drawn = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("Opening Cam Link in a new window"))
+            .expect("notice drawn");
+        let cx = drawn.1.x + drawn.2.x / 2.0;
+        let cy = drawn.1.y + drawn.2.y / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+
+        // Expiry is pure in `now`: past the timeout the notice is gone and
+        // stops forcing repaints (no clear call needed).
+        let shown = Instant::now();
+        overlay.notice.as_mut().expect("notice set").1 = shown;
+        let before_timeout = shown + Duration::from_millis(NOTICE_TIMEOUT_MS - 1);
+        assert!(overlay.notice_visible_at(before_timeout));
+        let after_timeout = shown + Duration::from_millis(NOTICE_TIMEOUT_MS + 1);
+        assert!(!overlay.notice_visible_at(after_timeout));
+        assert!(overlay.notice().is_some(), "still visible right now");
+
+        // A newer notice replaces the current one.
+        overlay.show_notice("Second notice");
+        assert_eq!(overlay.notice(), Some("Second notice"));
     }
 
     #[test]

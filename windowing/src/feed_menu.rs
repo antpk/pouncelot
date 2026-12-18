@@ -445,6 +445,9 @@ pub enum ListAction {
     Move(isize),
     /// Activate the selected row.
     Pick,
+    /// Open the selected row's source in a new Project X window
+    /// (ticket 11): Shift+Enter, or the row's "open in new window" button.
+    PickNewWindow,
 }
 
 /// What asking for list `kind` does, whether by hotkey or by clicking its
@@ -483,6 +486,7 @@ pub fn route_key(
         Some(KeyCode::Escape) => ListAction::Close,
         Some(KeyCode::ArrowUp) => ListAction::Move(-1),
         Some(KeyCode::ArrowDown) => ListAction::Move(1),
+        Some(KeyCode::Enter | KeyCode::NumpadEnter) if mods.shift_key() => ListAction::PickNewWindow,
         Some(KeyCode::Enter | KeyCode::NumpadEnter) => ListAction::Pick,
         _ => ListAction::Swallow,
     }
@@ -592,6 +596,40 @@ pub enum Pick {
     App(String),
     /// Open the settings panel on its Sources section.
     OpenSettings,
+    /// Open this 1-based feed number in a new Project X window
+    /// (ticket 11). The number counts like [`Pick::Feed`].
+    NewWindow(usize),
+}
+
+/// What a click inside an open list means: a row was activated, or the
+/// "open in new window" button at a row's right edge was pressed
+/// (ticket 11). Indices are display-order row indices, headers not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListClick {
+    Row(usize),
+    NewWindow(usize),
+}
+
+/// Whether a row offers "open in a new window" (ticket 11): a source row
+/// (capture or network) that is neither this copy's active feed nor a card
+/// another Project X copy holds.
+pub fn row_allows_new_window(row: &ListRow) -> bool {
+    row.number.is_some() && !row.active && !row.claimed
+}
+
+/// The "open in new window" button rect at a row's right edge, or `None`
+/// when the row does not offer it. Shared by painting and hit testing so
+/// the drawn glyph and the clickable area cannot drift apart.
+pub(crate) fn new_window_button_rect(row: &ListRow, rect: Rect, s: f32) -> Option<Rect> {
+    if !row_allows_new_window(row) {
+        return None;
+    }
+    let size = 36.0 * s;
+    let margin = 6.0 * s;
+    Some(Rect::from_min_size(
+        Pos2::new(rect.right() - size - margin, rect.center().y - size / 2.0),
+        Vec2::splat(size),
+    ))
 }
 
 /// Label of the last row of the feeds list.
@@ -624,6 +662,22 @@ pub fn resolve_pick(kind: ListKind, sections: &[ListSection], index: usize) -> O
             None => None,
         },
         ListKind::Apps => (!row.active).then(|| Pick::App(row.label.clone())),
+    }
+}
+
+/// Resolve row `index` of list `kind` as "open in a new window" (ticket 11).
+/// `None` when the row does not exist or does not offer it: this copy's
+/// active feed, a card another copy holds, an app row, or the add-sources
+/// row. Attempting it there does nothing.
+pub fn resolve_new_window_pick(
+    kind: ListKind,
+    sections: &[ListSection],
+    index: usize,
+) -> Option<Pick> {
+    let row = sections.iter().flat_map(|s| s.rows.iter()).nth(index)?;
+    match kind {
+        ListKind::Feeds if row_allows_new_window(row) => row.number.map(Pick::NewWindow),
+        _ => None,
     }
 }
 
@@ -683,8 +737,9 @@ impl ListMenu {
         self.scroll_to_selected = true;
     }
 
-    /// Draw the open list, if any. Returns the row the user clicked.
-    pub fn render(&mut self, ctx: &egui::Context, sections: &[ListSection]) -> Option<usize> {
+    /// Draw the open list, if any. Returns what the user clicked: a row or
+    /// that row's "open in new window" button (ticket 11).
+    pub fn render(&mut self, ctx: &egui::Context, sections: &[ListSection]) -> Option<ListClick> {
         let kind = self.open?;
         // The list may have shrunk under the selection (new app list).
         self.selected = self.selected.min(row_count(sections).saturating_sub(1));
@@ -705,15 +760,16 @@ fn dot_color(dot: Availability) -> Color32 {
 }
 
 /// Paint list `kind` as a drop-down under its end of the top bar: feeds on
-/// the left, apps on the right. Returns the clicked row (display order,
-/// headers not counted).
+/// the left, apps on the right. Returns what the user clicked (display
+/// order, headers not counted): a row, or that row's "open in new window"
+/// button (ticket 11).
 pub fn render_list(
     ctx: &egui::Context,
     kind: ListKind,
     sections: &[ListSection],
     selected: usize,
     scroll_to_selected: bool,
-) -> Option<usize> {
+) -> Option<ListClick> {
     let viewport = ctx.content_rect();
     let s = overlay::ui_scale(viewport);
     let margin = overlay::OVERLAY_MARGIN;
@@ -794,7 +850,21 @@ pub fn render_list(
                                         ui.scroll_to_rect(rect, None);
                                     }
                                     if response.clicked() {
-                                        clicked = Some(index);
+                                        // The button is part of the row's click
+                                        // rect; a click inside it opens a new
+                                        // window instead of switching feed.
+                                        let on_button = new_window_button_rect(row, rect, s).is_some_and(
+                                            |btn| {
+                                                response
+                                                    .interact_pointer_pos()
+                                                    .is_some_and(|pos| btn.contains(pos))
+                                            },
+                                        );
+                                        clicked = Some(if on_button {
+                                            ListClick::NewWindow(index)
+                                        } else {
+                                            ListClick::Row(index)
+                                        });
                                     }
                                     index += 1;
                                 }
@@ -838,7 +908,31 @@ fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: boo
     }
     x += 2.0 * dot_radius + 14.0 * s;
     let color = if row.active { Color32::WHITE } else { overlay::OVERLAY_TEXT };
-    paint_label(p, &row.label, 24.0 * s, color, x, rect);
+    // Ticket 11: the label stops before the "open in new window" button.
+    let label_rect = match new_window_button_rect(row, rect, s) {
+        Some(btn) => Rect::from_min_max(rect.min, Pos2::new((btn.left() - 8.0 * s).max(x), rect.max.y)),
+        None => rect,
+    };
+    paint_label(p, &row.label, 24.0 * s, color, x, label_rect);
+    if let Some(btn) = new_window_button_rect(row, rect, s) {
+        paint_new_window_glyph(p, btn, color, s);
+    }
+}
+
+/// Paint the "open in new window" glyph (ticket 11): two overlapping
+/// outlined squares — the "⧉" shape — centred in `btn`, in the row's label
+/// colour (an interactive affordance, not dimmed secondary text). Drawn
+/// with the painter rather than as a character: egui's bundled font has no
+/// U+29C9, so the text glyph would fall back to a tofu box.
+fn paint_new_window_glyph(p: &egui::Painter, btn: Rect, color: Color32, s: f32) {
+    let d = 15.0 * s; // square size
+    let stroke = Stroke::new(2.0 * s, color);
+    let off = 3.5 * s; // offset between the two squares
+    let c = btn.center();
+    let first = Rect::from_center_size(Pos2::new(c.x - off / 2.0, c.y - off / 2.0), Vec2::splat(d));
+    let second = Rect::from_center_size(Pos2::new(c.x + off / 2.0, c.y + off / 2.0), Vec2::splat(d));
+    p.rect_stroke(first, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    p.rect_stroke(second, CornerRadius::same(2), stroke, StrokeKind::Inside);
 }
 
 /// One line of text, vertically centred in `row`, starting at `x` and
@@ -1342,8 +1436,8 @@ mod tests {
     }
 
     /// Runs the list headlessly, with `events` delivered on the last pass, and
-    /// returns the clicked row.
-    fn click_at(menu: &mut ListMenu, sections: &[ListSection], pos: Pos2) -> Option<usize> {
+    /// returns what was clicked.
+    fn click_at(menu: &mut ListMenu, sections: &[ListSection], pos: Pos2) -> Option<ListClick> {
         let ctx = egui::Context::default();
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -1381,7 +1475,7 @@ mod tests {
         let mut menu = ListMenu::default();
         menu.open(ListKind::Feeds, &sections);
         let second_row = Pos2::new(120.0, 70.0 + 8.0 + 38.0 + 2.0 + 48.0 + 2.0 + 24.0);
-        assert_eq!(click_at(&mut menu, &sections, second_row), Some(1));
+        assert_eq!(click_at(&mut menu, &sections, second_row), Some(ListClick::Row(1)));
     }
 
     #[test]
@@ -1390,6 +1484,73 @@ mod tests {
         let mut menu = ListMenu::default();
         menu.open(ListKind::Apps, &sections);
         let third_row = Pos2::new(1920.0 - 120.0, 70.0 + 8.0 + 2.0 * 50.0 + 24.0);
-        assert_eq!(click_at(&mut menu, &sections, third_row), Some(2));
+        assert_eq!(click_at(&mut menu, &sections, third_row), Some(ListClick::Row(2)));
+    }
+
+    // ---- Ticket 11: open a source in a new window ----
+
+    #[test]
+    fn shift_enter_picks_the_selected_row_as_a_new_window() {
+        let mods = ModifiersState::new(true, false, false, false);
+        let action = route_key(Some(KeyCode::Enter), mods, &keys(), false, false, Some(ListKind::Feeds));
+        assert_eq!(action, ListAction::PickNewWindow);
+        // Numpad enter with shift too.
+        let action = route_key(Some(KeyCode::NumpadEnter), mods, &keys(), false, false, Some(ListKind::Feeds));
+        assert_eq!(action, ListAction::PickNewWindow);
+        // Bare enter still picks the row.
+        assert_eq!(press(KeyCode::Enter, false, false, Some(ListKind::Feeds)), ListAction::Pick);
+    }
+
+    #[test]
+    fn resolve_new_window_pick_offers_only_eligible_feed_rows() {
+        // A active, B claimed by another copy, C eligible; plus add-sources.
+        let feeds = [card("A"), card("B"), card("C")];
+        let mut sections = feed_sections(&feeds, &[], &[false, true, false], 0, None);
+        sections.push(settings_section());
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 0), None); // active
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 1), None); // claimed
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 2), Some(Pick::NewWindow(3)));
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 3), None); // add-sources
+        assert_eq!(resolve_new_window_pick(ListKind::Feeds, &sections, 9), None); // out of range
+        // The apps list never offers it.
+        let apps = app_sections(&apps(&["Desktop"], "Desktop"));
+        assert_eq!(resolve_new_window_pick(ListKind::Apps, &apps, 0), None);
+    }
+
+    #[test]
+    fn new_window_button_is_absent_on_active_and_claimed_rows() {
+        let feeds = [card("A"), card("B")];
+        let sections = feed_sections(&feeds, &[], &[false, true], 0, None);
+        let rows: Vec<&ListRow> = sections.iter().flat_map(|s| s.rows.iter()).collect();
+        assert!(!row_allows_new_window(rows[0])); // this copy's active feed
+        assert!(!row_allows_new_window(rows[1])); // claimed by another copy
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(524.0, 48.0));
+        assert!(new_window_button_rect(rows[0], rect, 1.0).is_none());
+        assert!(new_window_button_rect(rows[1], rect, 1.0).is_none());
+        // An eligible row gets a button inside its rect.
+        let sections = feed_sections(&feeds, &[], &[], 99, None);
+        let rows: Vec<&ListRow> = sections.iter().flat_map(|s| s.rows.iter()).collect();
+        assert!(row_allows_new_window(rows[0]));
+        let btn = new_window_button_rect(rows[0], rect, 1.0).expect("button on eligible row");
+        assert!(rect.contains(btn.center()));
+        assert!(btn.right() <= rect.right());
+    }
+
+    #[test]
+    fn click_on_the_new_window_button_does_not_switch_feed() {
+        // No active row (index 99), no claims: every row offers the button.
+        let sections = feed_sections(&[card("A"), card("B")], &[], &[], 99, None);
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        // Row geometry at 1080p: list x 12, padding 8 -> rows span x 20..560;
+        // the button sits at the row's right edge (x 518..554 at scale 1).
+        let first_row_y = 70.0 + 8.0 + 38.0 + 2.0 + 24.0;
+        let on_button = Pos2::new(540.0, first_row_y);
+        assert_eq!(click_at(&mut menu, &sections, on_button), Some(ListClick::NewWindow(0)));
+        // The rest of the row still switches the feed.
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        let on_label = Pos2::new(120.0, first_row_y);
+        assert_eq!(click_at(&mut menu, &sections, on_label), Some(ListClick::Row(0)));
     }
 }
