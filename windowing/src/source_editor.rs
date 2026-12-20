@@ -6,7 +6,7 @@
 //! worker thread ([`PickerCache`]) — never on the winit render thread.
 
 use pouncelot_config::{
-    CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES,
+    CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
     TargetResolution, V4l2Controls, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
@@ -334,8 +334,12 @@ pub fn kvm_serial_port(kvm: &KvmConfig) -> Option<&str> {
 pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
     let mut warnings = Vec::new();
     for (i, dev) in devices.iter().enumerate() {
-        if !dev.enabled || dev.gamestream.is_some() {
+        if !dev.enabled {
             continue;
+        }
+        match dev.kind() {
+            SourceKind::Capture => {}
+            SourceKind::GameStream(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
             continue;
@@ -349,8 +353,12 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             continue;
         };
         for other in devices.iter().take(i) {
-            if !other.enabled || other.gamestream.is_some() {
+            if !other.enabled {
                 continue;
+            }
+            match other.kind() {
+                SourceKind::Capture => {}
+                SourceKind::GameStream(_) => continue,
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
                 continue;
@@ -1026,7 +1034,10 @@ pub fn render_kvm_block(
     warning: Option<&str>,
 ) -> bool {
     let mut changed = false;
-    let remote = dev.gamestream.is_some();
+    let remote = match dev.kind() {
+        SourceKind::Capture => false,
+        SourceKind::GameStream(_) => true,
+    };
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
     let kvm_response = ui.checkbox(
@@ -1249,10 +1260,9 @@ fn render_kvm_overview_inner(
             if !kvm.enabled {
                 return None;
             }
-            let port = if dev.gamestream.is_some() {
-                "network".to_string()
-            } else {
-                kvm_serial_port(kvm).unwrap_or("none").to_string()
+            let port = match dev.kind() {
+                SourceKind::GameStream(_) => "network".to_string(),
+                SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()

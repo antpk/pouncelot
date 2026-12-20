@@ -11,7 +11,7 @@
 //! live here so they can be unit-tested.
 
 use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use pouncelot_config::{AppConfig, FieldError};
+use pouncelot_config::{AppConfig, FieldError, SourceKind};
 use winit::keyboard::KeyCode;
 
 use crate::input::{ModifiersState, ParsedKey};
@@ -1514,7 +1514,10 @@ impl SettingsPanel {
             .iter()
             .find(|(i, _)| *i == index)
             .map(|(_, message)| message.clone());
-        let is_remote = self.working.devices[index].gamestream.is_some();
+        let is_remote = match self.working.devices[index].kind() {
+            SourceKind::Capture => false,
+            SourceKind::GameStream(_) => true,
+        };
         let avail_height = ui.available_height();
         let mut changed = false;
         let Self {

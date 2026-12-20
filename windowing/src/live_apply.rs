@@ -25,7 +25,7 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, GameStreamCodec, YuvColorMatrix, YuvColorRange,
+    AppConfig, ConfigDevice, GameStreamCodec, SourceKind, YuvColorMatrix, YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -119,7 +119,11 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             let Some(d) = new.devices.iter().find(|d| d.name == name) else {
                 continue;
             };
-            if d.gamestream.is_none() && d.is_audio_enabled() {
+            let is_capture = match d.kind() {
+                SourceKind::Capture => true,
+                SourceKind::GameStream(_) => false,
+            };
+            if is_capture && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
                 new_audio.push(name);
             }
@@ -144,8 +148,11 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 /// Opening or closing such a worker live is not proven on hardware yet, so
 /// adding or removing one of these still needs a restart.
 fn serial_kvm(d: &ConfigDevice) -> bool {
-    d.gamestream.is_none()
-        && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
+    let is_capture = match d.kind() {
+        SourceKind::Capture => true,
+        SourceKind::GameStream(_) => false,
+    };
+    is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
 
 /// Does the capture thread's view of the source list actually change: a
@@ -262,7 +269,11 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // no audio stream until restart; it plays silence. Record audio
             // as off in the running baseline so the restart reason persists
             // across later saves instead of vanishing after one.
-            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev.gamestream.is_none() && dev.is_audio_enabled() {
+            let dev_is_capture = match dev.kind() {
+                SourceKind::Capture => true,
+                SourceKind::GameStream(_) => false,
+            };
+            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
             }
             let Some(rd) = rd else {
@@ -474,10 +485,17 @@ impl SourceDiff {
 
 /// Same physical/network source under another name?
 fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
-    if let (Some(ga), Some(gb)) = (&a.gamestream, &b.gamestream) {
-        return !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port;
+    match (a.kind(), b.kind()) {
+        // Two GameStream sources: same non-empty host and port.
+        (SourceKind::GameStream(ga), SourceKind::GameStream(gb)) => {
+            !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port
+        }
+        // Two capture sources: same non-empty by-id path.
+        (SourceKind::Capture, SourceKind::Capture) => !a.by_id.is_empty() && a.by_id == b.by_id,
+        // Different kinds are never the same source.
+        (SourceKind::Capture, SourceKind::GameStream(_))
+        | (SourceKind::GameStream(_), SourceKind::Capture) => false,
     }
-    !a.by_id.is_empty() && a.by_id == b.by_id
 }
 
 /// True when `a` and `b` would build the identical capture/network pipeline:
@@ -583,18 +601,17 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
 /// are always decoded to limited-range BT.709, capture cards use the
 /// configured values.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
-    if device.gamestream.is_some() {
-        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
-    } else {
-        (device.yuv_color_matrix, device.yuv_color_range)
+    match device.kind() {
+        SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
+        SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
     }
 }
 
 /// Name and kind of one configured feed, as the overlay's feeds list shows it.
 pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
-    let kind = match &device.gamestream {
-        None => FeedKind::Capture,
-        Some(gs) => FeedKind::Network {
+    let kind = match device.kind() {
+        SourceKind::Capture => FeedKind::Capture,
+        SourceKind::GameStream(gs) => FeedKind::Network {
             host: gs.host.clone(),
             port: gs.port,
             codec: match gs.codec {

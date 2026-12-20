@@ -5,7 +5,7 @@
 //! unit-tested without a window.
 
 use device_manager::{remap_active_feed, rename_audio_key};
-use pouncelot_config::{AppConfig, ConfigDevice};
+use pouncelot_config::{AppConfig, ConfigDevice, SourceKind};
 
 /// A source taken out of the list, kept so the removal can be undone.
 #[derive(Debug, Clone)]
@@ -33,10 +33,9 @@ impl SourceTag {
 }
 
 pub fn tag(device: &ConfigDevice) -> SourceTag {
-    if device.gamestream.is_some() {
-        SourceTag::Remote
-    } else {
-        SourceTag::Card
+    match device.kind() {
+        SourceKind::GameStream(_) => SourceTag::Remote,
+        SourceKind::Capture => SourceTag::Card,
     }
 }
 
