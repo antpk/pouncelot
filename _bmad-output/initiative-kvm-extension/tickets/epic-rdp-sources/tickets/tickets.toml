@@ -20,8 +20,8 @@ id = 2
 type = "story"
 title = "Work on a Windows machine over RDP"
 description = "The user adds a Windows machine in the settings panel, trusts its certificate once, and works on its desktop with keyboard and mouse."
-verify = "The owner logs into the Windows 11 VM, types, clicks and scrolls; the first connection asks to trust the certificate and the second does not; the editor says connecting locks the machine's own screen; a wrong password, Remote Desktop switched off and a changed certificate each show their own message; dropping the connection with a key held releases it, the source reconnects by itself, and input sent while it was down never reaches the new connection. The PR lists every file changed outside the RDP crate, config, editor and registration point."
-covers = ["E11-REQ-03", "E11-REQ-04", "E11-REQ-05", "E11-REQ-06", "E11-REQ-07", "E11-REQ-08", "E11-REQ-09", "E11-REQ-10"]
+verify = "The owner logs into the Windows 11 VM, types, clicks and scrolls; the first connection asks to trust the certificate and the second does not; the editor says connecting locks the machine's own screen; a wrong password, Remote Desktop switched off and a changed certificate each show their own message; the remote pointer is visible; logging in from elsewhere shows a message and does not start a reconnect fight; dropping the connection with a key held releases it, the source reconnects by itself, and input sent while it was down never reaches the new connection. The PR lists every file changed outside the RDP crate, config, editor and registration point."
+covers = ["E11-REQ-03", "E11-REQ-04", "E11-REQ-05", "E11-REQ-06", "E11-REQ-07", "E11-REQ-08", "E11-REQ-09", "E11-REQ-10", "E11-REQ-11", "E11-REQ-12"]
 invariants = ["INV-1", "INV-2", "INV-3", "INV-4"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
 # needs 1: the shared driver interface

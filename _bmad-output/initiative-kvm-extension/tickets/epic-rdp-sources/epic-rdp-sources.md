@@ -41,19 +41,22 @@ The user works on a Windows machine over RDP from Project X, and adding another 
 - **E11-REQ-08 — Reconnect cleanly:** IF an RDP connection drops, THEN Project X shall reconnect automatically and release all keys and buttons first.
 - **E11-REQ-09 — Add and edit:** The settings panel shall add, edit and remove an RDP source without hand-editing YAML.
 - **E11-REQ-10 — Screen lock notice:** WHEN the user edits an RDP source, the panel shall state that connecting locks the machine's own screen.
+- **E11-REQ-11 — Pointer visible:** WHILE an RDP source is shown, the remote pointer shall be visible in the picture.
+- **E11-REQ-12 — Taken over:** IF Windows ends the connection because someone else logged in, THEN Project X shall say so and wait for the user instead of reconnecting.
 
 ## Story Coverage Matrix
 
 | Story | Slice | Requirements Covered | Binding Invariants |
 | --- | --- | --- | --- |
 | **1** | One interface for network sources | E11-REQ-01, 02 | INV-1, INV-2, INV-4, INV-5 |
-| **2** | Work on a Windows machine over RDP | E11-REQ-03, 04, 05, 06, 07, 08, 09, 10 | INV-1, INV-2, INV-3, INV-4 |
+| **2** | Work on a Windows machine over RDP | E11-REQ-03, 04, 05, 06, 07, 08, 09, 10, 11, 12 | INV-1, INV-2, INV-3, INV-4 |
 
 ## Design
 
 - Interface: `open(cfg, ctx)` returns the video provider and a status stream; the input sink follows the epic 9 rules; capabilities are a plain struct (absolute mouse, audio, app list, device claim, auto-reconnect). Shape it from what GameStream, VNC and SPICE really share, and leave out anything only one uses.
-- RDP library: IronRDP (`ironrdp` 0.19.0, `ironrdp-client` 0.3.0). It keeps a full RGBA image, takes scancodes and has `release_all`. Both crates are pre-1.0, so pin exact versions. It needs tokio on the driver's own thread.
+- RDP library: IronRDP (`ironrdp` 0.19.0, `ironrdp-client` 0.3.0). It keeps a full RGBA image and takes scancodes; `release_all` is in the `ironrdp-input` crate (checked in 0.10.0). Both crates are pre-1.0, so pin exact versions. It needs tokio on the driver's own thread.
 - Certificate pinning follows the GameStream host precedent in `gamestream_client`.
+- Windows 11 allows one session at a time. Two windows that both reconnect automatically would keep throwing each other out, hence E11-REQ-12.
 - Connecting over RDP locks the machine's own screen, so a SPICE view of the same VM then shows the lock screen. Say so in the source editor.
 
 ## Done when
