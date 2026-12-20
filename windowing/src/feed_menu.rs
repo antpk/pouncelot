@@ -795,7 +795,7 @@ pub fn render_list(
         .fade_in(false)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(overlay::OVERLAY_PANEL_FILL)
+                .fill(overlay::LIST_PANEL_FILL)
                 .corner_radius(CornerRadius::same((12.0 * s) as u8))
                 .inner_margin(pad)
                 .show(ui, |ui| {

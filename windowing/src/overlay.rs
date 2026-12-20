@@ -89,6 +89,11 @@ const TOGGLE_FADE_OUT_MS: u64 = 70;
 pub(crate) const OVERLAY_MARGIN: f32 = 12.0;
 const OVERLAY_CORNER_RADIUS: f32 = 8.0;
 pub(crate) const OVERLAY_PANEL_FILL: Color32 = Color32::from_black_alpha(170);
+/// Fill of the F2/F3 drop-down lists: nearly opaque, so busy content behind
+/// them (text, windows on the remote desktop) does not bleed through the rows.
+pub(crate) const LIST_PANEL_FILL: Color32 = Color32::from_black_alpha(235);
+/// Fill of the top status bar: darker than the small panels for the same reason.
+const TOP_BAR_FILL: Color32 = Color32::from_black_alpha(215);
 pub(crate) const OVERLAY_TEXT: Color32 = Color32::from_gray(235);
 pub(crate) const OVERLAY_TEXT_DIM: Color32 = Color32::from_gray(170);
 
@@ -1053,7 +1058,7 @@ impl Overlay {
         let s = ui_scale(viewport);
         let height = bar_height(viewport);
         let bar = Rect::from_min_size(viewport.min, Vec2::new(viewport.width(), height));
-        p.rect_filled(bar, 0.0, with_alpha(OVERLAY_PANEL_FILL, fade));
+        p.rect_filled(bar, 0.0, with_alpha(TOP_BAR_FILL, fade));
 
         let mid = bar.center().y;
         let font = FontId::proportional(BAR_TEXT_SIZE * s);
