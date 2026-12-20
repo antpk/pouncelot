@@ -3,8 +3,8 @@ title: 'Password store'
 type: feature
 ticket: 4
 created: '2026-12-20'
-status: ready-for-dev
-baseline_revision: ''
+status: in-progress
+baseline_revision: 'b03206f99f263c713db39cdc715160428effe625'
 route: full
 route_source: pinned
 risk: medium
