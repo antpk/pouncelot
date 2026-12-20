@@ -4,7 +4,6 @@
 //! Each crate re-exports the types it needs rather than defining local copies.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 // ============================================================
 // CaptureFormat
@@ -234,11 +233,20 @@ pub enum SourceKind<'a> {
 }
 
 /// Format unrecognised device keys for error messages, e.g.
-/// `'vnc', 'future_setting'` (BTreeMap order, each key single-quoted).
-/// Used by the missing-source errors so a config written by a newer
-/// Pouncelot tells the user which block confused this version.
-pub fn format_unknown_keys<'a, S: AsRef<str> + 'a>(keys: impl Iterator<Item = &'a S>) -> String {
-    keys.map(|k| format!("'{}'", k.as_ref())).collect::<Vec<_>>().join(", ")
+/// `vnc, future_setting` (file order, each key rendered as YAML text).
+/// The keys are [`serde_yaml_ng::Value`]s, so any YAML key type — string,
+/// number, … — can appear. Used by the missing-source errors so a config
+/// written by a newer Pouncelot tells the user which setting confused
+/// this version.
+pub fn format_unknown_keys<'a>(keys: impl Iterator<Item = &'a serde_yaml_ng::Value>) -> String {
+    keys.map(|k| {
+        // Render the key as YAML text; serde_yaml_ng appends a newline.
+        serde_yaml_ng::to_string(k)
+            .map(|s| s.trim_end().to_string())
+            .unwrap_or_else(|_| "<unrenderable key>".to_string())
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 // ============================================================
@@ -293,8 +301,11 @@ pub struct ConfigDevice {
     /// Captured by `flatten` so a load-save-load cycle writes them back
     /// unchanged; never read at runtime. The missing-source errors name
     /// these keys; otherwise `load_config` warns about them once.
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub unknown: BTreeMap<String, serde_yaml_ng::Value>,
+    /// Keyed by [`serde_yaml_ng::Value`] rather than `String`, so a
+    /// non-string YAML key (e.g. `1: x`) still loads instead of failing
+    /// the whole config.
+    #[serde(flatten, default, skip_serializing_if = "serde_yaml_ng::Mapping::is_empty")]
+    pub unknown: serde_yaml_ng::Mapping,
 }
 
 fn default_true() -> bool {
@@ -327,7 +338,7 @@ impl ConfigDevice {
             controls: None,
             kvm: None,
             gamestream: None,
-            unknown: BTreeMap::new(),
+            unknown: serde_yaml_ng::Mapping::new(),
         }
     }
 
@@ -1314,10 +1325,11 @@ impl AppConfig {
                 } else if device.unknown.is_empty() {
                     "missing feed source — set by_id (V4L2 capture card) or a gamestream block".to_string()
                 } else {
-                    // A source block this version does not know (e.g. `vnc:`)
-                    // explains the missing feed source — name it (E09-REQ-04).
+                    // Settings this version does not know (e.g. a `vnc:`
+                    // block) explain the missing feed source — name them
+                    // (E09-REQ-04).
                     format!(
-                        "missing feed source — unrecognised source block{} {} found; this version of Pouncelot supports by_id (capture card) or gamestream",
+                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card) or gamestream",
                         if device.unknown.len() == 1 { "" } else { "s" },
                         format_unknown_keys(device.unknown.keys()),
                     )
@@ -2130,6 +2142,23 @@ kvm:
     }
 
     #[test]
+    fn non_string_yaml_key_beside_a_known_source_loads_and_round_trips() {
+        // O4: the unknown map is keyed by YAML value, so a non-string key
+        // (here the number 1) beside a known source must not fail the
+        // whole load — and load → save → load must keep the key and value.
+        let yaml = "name: \"Mac\"\nby_id: \"/dev/v4l/by-id/mac\"\n1: x\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(device.name, "Mac");
+        assert_eq!(device.by_id, "/dev/v4l/by-id/mac");
+        assert_eq!(device.unknown.len(), 1, "got: {:?}", device.unknown);
+
+        let serialized = serde_yaml_ng::to_string(&device).unwrap();
+        let reparsed: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, device);
+        assert_eq!(reparsed.unknown, device.unknown);
+    }
+
+    #[test]
     fn device_without_unknown_keys_writes_no_extra_yaml() {
         // A clean device serializes without any trace of the unknown map and
         // round-trips back to an empty map.
@@ -2153,7 +2182,7 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        assert!(err.message.contains("'vnc'"), "must name the block: {}", err.message);
+        assert!(err.message.contains("vnc"), "must name the setting: {}", err.message);
         assert!(err.message.contains("by_id"), "must name what is supported: {}", err.message);
 
         // Several unknown keys are all named.
@@ -2168,7 +2197,7 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        for key in ["'vnc'", "'spice'", "'future_setting'"] {
+        for key in ["vnc", "spice", "future_setting"] {
             assert!(err.message.contains(key), "must name {}: {}", key, err.message);
         }
 

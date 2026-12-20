@@ -143,7 +143,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         }
         if !has_by_id && !has_gamestream {
             // E09-REQ-04: when the device carries keys this version does not
-            // know (e.g. a `vnc:` block), name them — that block is the
+            // know (e.g. a `vnc:` block), name them — such a setting is the
             // likely reason the feed source is missing.
             let message = if device.unknown.is_empty() {
                 format!(
@@ -152,7 +152,7 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
                 )
             } else {
                 format!(
-                    "device '{}': unrecognised source block{} {} — this version of Pouncelot supports by_id (capture card) or gamestream",
+                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card) or gamestream",
                     device.name,
                     if device.unknown.len() == 1 { "" } else { "s" },
                     format_unknown_keys(device.unknown.keys()),
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn load_config_with_only_unknown_source_block_fails_and_names_it() {
         // E09-REQ-04: `vnc: {host: x}` with no by_id or gamestream → load
-        // fails; the error names the device and the unknown block.
+        // fails; the error names the device and the unrecognised setting.
         let dir = tempfile::TempDir::new().expect("tempdir");
         let yaml = "devices:\n  - name: \"Mac\"\n    vnc:\n      host: \"192.168.1.99\"\n";
         let path = write_config(&dir, yaml);
@@ -653,7 +653,8 @@ mod tests {
             ConfigError::ValidationError(errors) => {
                 assert_eq!(errors.len(), 1, "got: {:?}", errors);
                 assert!(errors[0].contains("'Mac'"), "must name the device: {}", errors[0]);
-                assert!(errors[0].contains("'vnc'"), "must name the unknown block: {}", errors[0]);
+                assert!(errors[0].contains("vnc"), "must name the unrecognised setting: {}", errors[0]);
+                assert!(errors[0].contains("unrecognised setting"), "must say what the key is: {}", errors[0]);
                 assert!(errors[0].contains("by_id"), "must name what is supported: {}", errors[0]);
             }
             other => panic!("expected ValidationError, got {:?}", other),

@@ -2,7 +2,7 @@ use crate::config::{ConfigDevice, ConfigFile, YuvColorMatrix, YuvColorRange};
 use crate::device::DeviceMapping;
 use crate::discovery::enumerate_devices;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 
 /// Registry of device mappings loaded from config.
@@ -58,7 +58,7 @@ impl DeviceRegistry {
                     controls: None,
                     gamestream: None,
                     // Registry mappings carry no unrecognised keys.
-                    unknown: BTreeMap::new(),
+                    unknown: serde_yaml_ng::Mapping::new(),
                 })
                 .collect(),
         };
