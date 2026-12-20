@@ -1479,4 +1479,43 @@ mod tests {
             assert!(rec.nothing_sent(), "a GameStream target must never send a CH9329 command");
         }
     }
+
+    // E09-REQ-18: a serial target whose worker failed to start is stored as
+    // unavailable and reads as see-only, so a reconcile sees the mismatch
+    // with the config (which still says serial) and rebuilds the target —
+    // the factory is retried.
+    #[test]
+    fn serial_target_whose_worker_failed_reads_as_see_only_and_is_retried() {
+        let d = serial_dev("F", "/dev/ttyF", 9_600);
+        // A factory whose worker spawn fails: available == false, exactly
+        // what default_worker_factory returns on a spawn error.
+        let failed = |_path: &str, _baud: u32, _idx: usize| {
+            let (tx, _rx) = crossbeam::channel::bounded::<CH9329Message>(1);
+            let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
+            (tx, err_rx, false, None)
+        };
+        let mut m = KvmManager::new_with_factory(&[d.clone()], &failed);
+        assert!(
+            !m.targets[0].enabled,
+            "a failed worker leaves the target unavailable"
+        );
+        assert_eq!(
+            TargetKind::of_state(&m.targets[0]),
+            TargetKind::SeeOnly,
+            "a failed serial target reads as see-only"
+        );
+
+        // Reconcile against the same config: the config still says serial,
+        // the target reads as see-only, so it is not carried over and the
+        // factory is asked again.
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let removed = m.reconcile_with_factory(&[d.clone()], &[d.clone()], Some(0), &factory);
+        assert_eq!(rec.call_count(), 1, "reconcile retries the failed serial target");
+        assert!(m.targets[0].enabled, "the retry produces a working target");
+        assert!(
+            removed.is_empty(),
+            "a dead target never had input access to hand back"
+        );
+    }
 }
