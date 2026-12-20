@@ -34,6 +34,7 @@ The user adds a VNC machine in the settings panel and then watches and controls 
 - **E09-REQ-01 — Full-colour frames:** WHEN a source supplies a 32-bit colour picture, Project X shall draw it without converting it through YUV.
 - **E09-REQ-02 — No idle delay:** WHEN a still source delivers a new picture, the capture loop shall process it without a fixed idle sleep.
 - **E09-REQ-03 — One list of kinds:** The config crate shall expose each source's kind as one enum that call sites match exhaustively.
+- **E09-REQ-18 — KVM knows the kind:** The KVM manager shall store each target's kind instead of inferring it from an empty serial path.
 - **E09-REQ-04 — Unknown source block:** IF a source has no block this version knows, THEN the error shall name the source and the unrecognised block.
 - **E09-REQ-05 — Add and edit:** The settings panel shall add, edit and remove a VNC source without hand-editing YAML.
 - **E09-REQ-06 — Watch:** WHEN the user selects a VNC source, Project X shall show the remote screen and follow its size changes.
@@ -53,7 +54,7 @@ The user adds a VNC machine in the settings panel and then watches and controls 
 
 | Story | Slice | Requirements Covered | Binding Invariants |
 | --- | --- | --- | --- |
-| **1** | Groundwork for full-colour network sources | E09-REQ-01, 02, 03, 04 | INV-1, INV-4, INV-5 |
+| **1** | Groundwork for full-colour network sources | E09-REQ-01, 02, 03, 04, 18 | INV-1, INV-4, INV-5 |
 | **2** | Watch a VNC machine | E09-REQ-05, 06, 07, 08, 09, 10, 14, 15, 16, 17 | INV-1, INV-3, INV-4 |
 | **3** | Control a VNC machine | E09-REQ-11, 12, 13 | INV-1, INV-2, INV-5 |
 

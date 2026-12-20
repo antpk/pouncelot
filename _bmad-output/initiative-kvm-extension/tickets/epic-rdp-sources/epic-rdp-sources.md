@@ -40,13 +40,14 @@ The user works on a Windows machine over RDP from Project X, and adding another 
 - **E11-REQ-07 — Failure reason:** IF Remote Desktop is off, unreachable or refuses login, THEN the overlay shall say which.
 - **E11-REQ-08 — Reconnect cleanly:** IF an RDP connection drops, THEN Project X shall reconnect automatically and release all keys and buttons first.
 - **E11-REQ-09 — Add and edit:** The settings panel shall add, edit and remove an RDP source without hand-editing YAML.
+- **E11-REQ-10 — Screen lock notice:** WHEN the user edits an RDP source, the panel shall state that connecting locks the machine's own screen.
 
 ## Story Coverage Matrix
 
 | Story | Slice | Requirements Covered | Binding Invariants |
 | --- | --- | --- | --- |
 | **1** | One interface for network sources | E11-REQ-01, 02 | INV-1, INV-2, INV-4, INV-5 |
-| **2** | Work on a Windows machine over RDP | E11-REQ-03, 04, 05, 06, 07, 08, 09 | INV-1, INV-2, INV-3, INV-4 |
+| **2** | Work on a Windows machine over RDP | E11-REQ-03, 04, 05, 06, 07, 08, 09, 10 | INV-1, INV-2, INV-3, INV-4 |
 
 ## Design
 
