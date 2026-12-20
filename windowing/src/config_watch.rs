@@ -300,12 +300,15 @@ mod tests {
     #[test]
     fn own_save_fingerprint_is_ignored() {
         let h = harness(Some("devices: []\n"));
-        // The window records its own save's fingerprint (as poll_save_result
-        // does), then the same content lands again: no change may be applied.
-        save_like_app(h.dir.path(), &config_yaml("F5"));
-        let fp = fingerprint(&h.dir.path().join("config.yaml"));
-        *h.known.lock().unwrap() = Some(fp);
-        save_like_app(h.dir.path(), &config_yaml("F5"));
+        // The window saves and records that save's fingerprint (as
+        // poll_save_result does): no change may be applied. Holding the lock
+        // across both steps keeps a slow machine from letting the watcher
+        // compare before the fingerprint is recorded.
+        {
+            let mut known = h.known.lock().unwrap();
+            save_like_app(h.dir.path(), &config_yaml("F5"));
+            *known = Some(fingerprint(&h.dir.path().join("config.yaml")));
+        }
         assert!(
             h.rx.recv_timeout(Duration::from_millis(800)).is_err(),
             "own save must not come back as an external change"
