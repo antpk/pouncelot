@@ -953,6 +953,24 @@ impl LatestFrameSender {
     }
 }
 
+/// Idle sleep to take after a `NoFrameYet` outcome, or `None` to keep
+/// looping without sleeping.
+///
+/// Real V4L2 devices already block ~1s inside dqbuf before reporting no
+/// frame; the short sleep only prevents a busy spin on sources that return
+/// no frame immediately. Providers that wait for data themselves (network
+/// sources, `waits_for_frames`) already pace their own reads — sleeping on
+/// top would only add latency, so they get `None` (E09-REQ-02). A source
+/// that reports no frame immediately — a capture card without signal —
+/// keeps the 100 ms sleep as before (INV-4).
+fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Duration> {
+    if waits_for_frames {
+        None
+    } else {
+        Some(Duration::from_millis(100))
+    }
+}
+
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
 /// them through the crossbeam channel to the main thread.
 ///
@@ -1156,7 +1174,9 @@ fn spawn_capture_thread(
             let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
             let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
             let mut send_count: u64 = 0;   // Increments only on successful channel sends
-            // No drop tracking needed — blocking send() waits for consumer, never drops
+            // No drop tracking needed here — frames are swapped, never blocked
+            // on: a full channel means the newest frame replaces the unread one
+            // (see `LatestFrameSender`), and every swap is counted in `drop_counter`.
             let mut errors: u64 = 0;
             // Ticket 10: a rejected switch shows its capture-problem line
             // briefly (~3 s) while the old feed keeps playing; startup
@@ -1563,8 +1583,8 @@ fn spawn_capture_thread(
                         // skip it (E09-REQ-02). A card without signal keeps the
                         // sleep as before (INV-4).
                         frame_accumulator = Duration::ZERO;
-                        if !claimed.capture.waits_for_frames() {
-                            std::thread::sleep(Duration::from_millis(100));
+                        if let Some(sleep) = idle_sleep_after_no_frame(claimed.capture.waits_for_frames()) {
+                            std::thread::sleep(sleep);
                         }
                         continue;
                     }
@@ -1669,8 +1689,8 @@ fn spawn_capture_thread(
                 capture_count, send_count, errors
             );
             // The main loop only breaks on terminal conditions (shutdown, end of
-            // stream, exhausted error budget, renderer exit) — the thread is
-            // done. A live apply going idle uses `continue 'run` instead.
+            // stream, exhausted error budget) — the thread is done. A live apply
+            // going idle uses `continue 'run` instead.
             return;
         } // 'run
     })
@@ -3062,6 +3082,26 @@ mod tests {
 
         // The swap ended — the channel is empty again.
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The capture loop's idle-sleep decision after a `NoFrameYet` outcome,
+    /// isolated from the loop so both matrix rows are testable:
+    /// - E09-REQ-02: a provider that waits for data itself (`waits_for_frames`
+    ///   true) paces its own reads, so the loop adds no sleep.
+    /// - INV-4: a source that reports no frame immediately (a signal-less
+    ///   capture card) keeps the 100 ms sleep to avoid a busy spin.
+    #[test]
+    fn test_idle_sleep_after_no_frame_skips_for_waiting_providers() {
+        assert_eq!(
+            idle_sleep_after_no_frame(true),
+            None,
+            "a provider that waits for data itself must not add an idle sleep"
+        );
+        assert_eq!(
+            idle_sleep_after_no_frame(false),
+            Some(Duration::from_millis(100)),
+            "a source that reports no frame immediately keeps the 100 ms sleep"
+        );
     }
 
     #[test]
