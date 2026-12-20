@@ -44,13 +44,17 @@ The user adds a VNC machine in the settings panel and then watches and controls 
 - **E09-REQ-11 — Control:** WHILE KVM is on, Project X shall send keys, pointer position, buttons and wheel to the VNC machine.
 - **E09-REQ-12 — Release on reconnect:** WHEN a VNC connection opens, the driver shall release all keys and buttons before sending any other input.
 - **E09-REQ-13 — Refuse while offline:** WHILE a VNC source is disconnected, its input sink shall refuse new presses instead of queuing them.
+- **E09-REQ-14 — Keyring by default:** WHEN the user saves a source password, Project X shall store it in the system keyring by default.
+- **E09-REQ-15 — File by choice:** WHERE the user chooses file storage, Project X shall store passwords in a separate file only that user can read.
+- **E09-REQ-16 — Keyring trouble:** IF the keyring is locked or missing, THEN Project X shall say so and offer file storage, never switching by itself.
+- **E09-REQ-17 — Never in config:** Project X shall never write a source password to `config.yaml`.
 
 ## Story Coverage Matrix
 
 | Story | Slice | Requirements Covered | Binding Invariants |
 | --- | --- | --- | --- |
 | **1** | Groundwork for full-colour network sources | E09-REQ-01, 02, 03, 04 | INV-1, INV-4, INV-5 |
-| **2** | Watch a VNC machine | E09-REQ-05, 06, 07, 08, 09, 10 | INV-1, INV-3, INV-4 |
+| **2** | Watch a VNC machine | E09-REQ-05, 06, 07, 08, 09, 10, 14, 15, 16, 17 | INV-1, INV-3, INV-4 |
 | **3** | Control a VNC machine | E09-REQ-11, 12, 13 | INV-1, INV-2, INV-5 |
 
 ## Design
@@ -64,6 +68,12 @@ Line numbers are from commit d2b00dd; check them before use.
 - Do not put `deny_unknown_fields` on `ConfigDevice`: an older build would then refuse a newer config.
 - `TargetKind::of_state` (`windowing/src/kvm_manager.rs:430`) guesses GameStream from an empty serial path. Store the kind instead.
 - Do not extract a general driver interface here. That is story 11.1, once VNC and SPICE exist.
+
+### Passwords (shared by VNC, SPICE and RDP)
+- Default: the freedesktop Secret Service (`org.freedesktop.secrets`) over D-Bus. KDE's `ksecretd` provides it on both my-workstation and my-desktop (checked 2026-12-20, desktop session). Game Mode was not checked.
+- Option: a global setting switches to a file in the Project X config directory, mode 0600, written the same way as the GameStream client key (`gamestream_client/src/identity.rs`, `KEY_MODE`).
+- `config.yaml` holds only the choice of store, never a password. Key each password by a stable per-source id, so renaming a source keeps it; removing the source removes it.
+- Keyring calls can wait on an unlock prompt, so they run on a worker thread with the overlay saying what it is waiting for.
 
 ### VNC driver
 - New crate `vnc_client` using `vnc-rs` 0.6.1, with a current-thread tokio runtime on the driver's own thread. Frames are limited to 8,294,400 pixels (exactly 3840x2160); a larger screen gets a clear error.
@@ -94,5 +104,6 @@ Line numbers are from commit d2b00dd; check them before use.
 - Decision: 2026-12-20 — groundwork is its own story, as the owner approved, so existing sources can be proven unchanged before a new one is added.
 - Decision: 2026-12-20 — the shared driver interface is extracted after VNC and SPICE work, not before (Helium review).
 - Decision: 2026-12-20 — stories are built straight from this epic and their entries, as in epic 8; no separate story files.
-- Open question: where passwords are stored (owner). Blocks story 2.
+- Decision: 2026-12-20 — passwords go in the system keyring by default, with a separate private file as an option (owner). Applies to VNC, SPICE and RDP.
+- Assumption: when the keyring is unavailable the app asks rather than silently using the file; the owner has not been asked.
 - Parked: keyboard layouts other than US need QEMU's scancode extension or layout-aware mapping; `vnc-rs` has neither.

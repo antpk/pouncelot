@@ -17,16 +17,15 @@ risk = "medium"
 id = 2
 type = "story"
 title = "Watch a VNC machine"
-description = "The user adds a VNC machine in the settings panel and watches its screen, with a clear message when it cannot connect and automatic reconnection. View only."
-verify = "The owner adds the Mac in the panel and sees its screen; a wrong password and an unreachable host each show their own message; dropping and restoring the network reconnects by itself; the log of a failed login contains no password; make native-test passes."
-covers = ["E09-REQ-05", "E09-REQ-06", "E09-REQ-07", "E09-REQ-08", "E09-REQ-09", "E09-REQ-10"]
+description = "The user adds a VNC machine in the settings panel and watches its screen, with a clear message when it cannot connect and automatic reconnection. View only. Its password is kept in the system keyring, or in a private file if the user prefers."
+verify = "The owner adds the Mac in the panel and sees its screen; a wrong password and an unreachable host each show their own message; dropping and restoring the network reconnects by itself; the log of a failed login contains no password; after a restart the password is read back from the keyring, and from a file with mode 0600 when that option is chosen; with the keyring stopped the app says so and offers the file; config.yaml never contains the password; make native-test passes."
+covers = ["E09-REQ-05", "E09-REQ-06", "E09-REQ-07", "E09-REQ-08", "E09-REQ-09", "E09-REQ-10", "E09-REQ-14", "E09-REQ-15", "E09-REQ-16", "E09-REQ-17"]
 invariants = ["INV-1", "INV-3", "INV-4"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
 # needs 1: full-colour frames, no idle sleep and the source kind list
 after = [1]
 hitl = true
 risk = "medium"
-unknown = "Where should passwords for VNC, SPICE and RDP sources be stored: in config.yaml, in a separate private file, or in the system keyring?"
 
 [[entry]]
 id = 3

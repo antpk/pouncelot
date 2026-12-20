@@ -57,7 +57,7 @@ The user picks a VM from a list, or types a SPICE server's address, and watches 
 - New crate `spice_client`. The library needs a GLib main loop, so it gets its own thread. The spike ran it on the main thread, so prove the background thread first.
 - Frames arrive as 32-bit xRGB in a full screen image with change notifications. Red and blue must be swapped for the RGBA path from story 9.1.
 - Input reuses the connection-number and release rules from story 9.3.
-- Config: one `spice:` block with either `host`/`port`/`tls_port` or `incus: { remote, instance }`, never both. Passwords follow the storage decision in epic 9.
+- Config: one `spice:` block with either `host`/`port`/`tls_port` or `incus: { remote, instance }`, never both. Passwords use the store built in story 9.2 (keyring by default, private file as an option).
 - Incus route: `POST /1.0/instances/{name}/console` with type `vga`, then one control websocket held open for the whole session plus one websocket per SPICE channel. Reuse the machine's Incus client files in `~/.config/incus` and pin the server certificate. my-desktop has these files but no `incus` command, so never call it.
 - `force` would throw out another console viewer. Never send it without asking the user.
 

@@ -130,5 +130,5 @@ Changed from v1: the spike moved first, and the big refactor moved after real dr
 
 ## Open questions
 
-- Where do passwords live: `config.yaml` with 0600 permissions, a separate secrets file, or the system keyring? Needed before VNC ships.
+- Settled 2026-12-20: passwords live in the system keyring by default, with a separate private file as an option. Details are in epic 9.
 - Should one machine with two routes (SPICE for boot, RDP for use) be one entry with a switch, or two entries? Start with two.
