@@ -20,14 +20,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Build the container image
+        run: make build
 
+      - name: Install AppImage tools
+        run: bash scripts/install-appimage-tools.sh --local
+
+      # Same script as a local build, so CI bundles the container's libraries too.
       - name: Build AppImage
-        run: |
-          chmod +x scripts/ci-build-appimage.sh
-          bash scripts/ci-build-appimage.sh
+        run: make appimage
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4

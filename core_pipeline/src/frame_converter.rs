@@ -1608,10 +1608,6 @@ mod tests {
             Some(rgb) => {
                 // Output size must be exactly width * height * 3 bytes
                 assert_eq!(rgb.len(), 48, "Output size mismatch");
-                // Verify no corruption: all bytes should be in valid range (0-255)
-                for &b in &rgb {
-                    assert!(b <= 255 && b >= 0, "Byte out of valid RGB range: {b}");
-                }
             }
             None => {
                 // swscale not available — function returned cleanly

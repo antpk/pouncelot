@@ -751,8 +751,13 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o555),
         )
         .expect("chmod read-only");
-        let err = save_config(&path, &cfg).expect_err("read-only dir must fail");
-        assert!(matches!(err, SaveError::Io(_)), "got {:?}", err);
+        // Root ignores directory permissions (the build container runs as
+        // root), so check that the mode is enforced before relying on it.
+        let probe = dir.path().join("probe");
+        if std::fs::write(&probe, "").is_err() {
+            let err = save_config(&path, &cfg).expect_err("read-only dir must fail");
+            assert!(matches!(err, SaveError::Io(_)), "got {:?}", err);
+        }
 
         // Restore permissions so TempDir can clean up, then verify the
         // original file was never touched.
@@ -768,6 +773,27 @@ mod tests {
         );
         assert!(!dir.path().join("config.yaml.orig").exists());
         assert!(!dir.path().join("config.yaml.bak").exists());
+    }
+
+    #[test]
+    fn save_config_failed_write_leaves_original_untouched() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let original =
+            "devices:\n  - name: \"Original\"\n    by_id: \"/dev/v4l/by-id/x\"\n";
+        std::fs::write(&path, original).expect("write config");
+        let cfg = load_config(path.to_str().expect("utf8")).expect("load");
+
+        // A directory in the tmp file's place makes the write fail for any
+        // user, root included.
+        std::fs::create_dir(dir.path().join("config.yaml.tmp")).expect("block tmp");
+        let err = save_config(&path, &cfg).expect_err("blocked tmp must fail");
+        assert!(matches!(err, SaveError::Io(_)), "got {:?}", err);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read original"),
+            original,
+            "the original file must be untouched after a failed save"
+        );
     }
 
     #[test]
