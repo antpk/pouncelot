@@ -72,8 +72,9 @@ Line numbers are from commit d2b00dd; check them before use.
 
 ### Passwords (shared by VNC, SPICE and RDP)
 - Default: the freedesktop Secret Service (`org.freedesktop.secrets`) over D-Bus. KDE's `ksecretd` provides it on both my-workstation and my-desktop (checked 2026-12-20, desktop session). Game Mode was not checked.
-- Option: a global setting switches to a file in the Project X config directory, mode 0600, written the same way as the GameStream client key (`gamestream_client/src/identity.rs`, `KEY_MODE`).
+- Option: a global setting switches to a file in the app's config directory, with its path from the rename's `device_manager/src/app_paths.rs`, mode 0600, written the same way as the GameStream client key (`gamestream_client/src/identity.rs`, `KEY_MODE`).
 - `config.yaml` holds only the choice of store, never a password. Key each password by a stable per-source id, so renaming a source keeps it; removing the source removes it.
+- Store keyring entries under the new app name (`pouncelot`) from the start, so no entry ever has to be moved.
 - Keyring calls can wait on an unlock prompt, so they run on a worker thread with the overlay saying what it is waiting for.
 
 ### VNC driver
@@ -102,9 +103,11 @@ Line numbers are from commit d2b00dd; check them before use.
 
 ## Notes
 
+- Decision: 2026-12-20 — the rename to Pouncelot (_bmad-output/plan-rename-pouncelot.md) lands before any story in epics 9-11. "Project X" here means the app under its new name.
 - Decision: 2026-12-20 — groundwork is its own story, as the owner approved, so existing sources can be proven unchanged before a new one is added.
 - Decision: 2026-12-20 — the shared driver interface is extracted after VNC and SPICE work, not before (Helium review).
 - Decision: 2026-12-20 — stories are built straight from this epic and their entries, as in epic 8; no separate story files.
 - Decision: 2026-12-20 — passwords go in the system keyring by default, with a separate private file as an option (owner). Applies to VNC, SPICE and RDP.
 - Assumption: when the keyring is unavailable the app asks rather than silently using the file; the owner has not been asked.
+- Assumption: the cat names and drawings from the rename plan apply to VNC status messages only beside the plain text, as that plan says.
 - Parked: keyboard layouts other than US need QEMU's scancode extension or layout-aware mapping; `vnc-rs` has neither.

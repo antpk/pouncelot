@@ -9,6 +9,7 @@ verify = "A test AppImage built in the project-x-build container shows a picture
 covers = ["E10-REQ-01"]
 invariants = ["INV-5"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# starts after the rename: _bmad-output/plan-rename-pouncelot.md
 after = []
 hitl = true
 risk = "high"

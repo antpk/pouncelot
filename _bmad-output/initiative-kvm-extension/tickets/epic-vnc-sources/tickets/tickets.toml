@@ -9,6 +9,7 @@ verify = "A test source that supplies RGBA frames renders with the right colours
 covers = ["E09-REQ-01", "E09-REQ-02", "E09-REQ-03", "E09-REQ-04", "E09-REQ-18"]
 invariants = ["INV-1", "INV-4", "INV-5"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# starts after the rename: _bmad-output/plan-rename-pouncelot.md
 after = []
 hitl = true
 risk = "medium"

@@ -62,6 +62,7 @@ covers = ["R14", "R15", "R16"]
 after = [{ epic = 6, needs = "the per-target kvm config schema and KVM manager" }]
 
 # Epics 9-11 (2026-12-20): new connection types. Design: ../proposal-connection-source-plugins.md
+# Start them only after the rename to Pouncelot: _bmad-output/plan-rename-pouncelot.md
 
 [[epic]]
 id = 9

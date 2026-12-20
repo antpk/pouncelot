@@ -82,7 +82,7 @@ The user picks a VM from a list, or types a SPICE server's address, and watches 
 ## Notes
 
 - Decision: 2026-12-20 — SPICE must work with any server, not only Incus (owner).
-- Decision: 2026-12-20 — the packaging spike has no prerequisites and can run beside epic 9, because it can still change the library choice.
+- Decision: 2026-12-20 — the packaging spike needs no other story and can run beside epic 9, because it can still change the library choice. It waits for the rename (_bmad-output/plan-rename-pouncelot.md), which edits the same AppImage script and file names.
 - Decision: 2026-12-20 — stories are built straight from this epic and their entries, as in epic 8; no separate story files.
 - Assumption: the Incus client files on my-desktop are already trusted by the server; not tested.
 - Parked: `.vv` connection files, which Proxmox and others hand out.
