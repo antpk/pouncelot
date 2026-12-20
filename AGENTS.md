@@ -14,7 +14,7 @@ Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wg
 ## Where things are
 
 - Active initiative: `_bmad-output/initiative-kvm-extension/` (tickets and plans under `tickets/`); Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
-- `spike-wgpu/` is throwaway and not a workspace member — never depend on it from production crates.
+- `spike-wgpu/` and `spike-spice/` are throwaway and not workspace members — never depend on them from production crates.
 - To see what the user actually runs, look on my-desktop (`ssh my-desktop`): they launch `/home/user/dev/project-x-0.1.0-x86_64.AppImage`, which reads `/home/user/.config/project-x/config.yaml`. A new build reaches them only as a rebuilt AppImage (`make appimage`) copied there.
 
 ## Running and verifying
