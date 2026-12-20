@@ -1,0 +1,107 @@
+---
+title: 'Groundwork for full-colour network sources'
+type: feature
+ticket: 1
+created: '2026-12-20'
+status: ready-for-dev
+baseline_revision: ''
+route: full
+route_source: pinned
+risk: medium
+review: ''
+review_source: ''
+lenses_ran: []
+review_loop_iteration: 0
+context: [AGENTS.md]
+---
+
+<frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
+
+## Intent
+
+**Traces:** E09-REQ-01, E09-REQ-02, E09-REQ-03, E09-REQ-04, E09-REQ-18, E09-REQ-19, E09-REQ-20, E09-REQ-21, INV-1, INV-4, INV-5
+
+**Problem:** Pouncelot assumes every source is a capture card or GameStream, only accepts YUV pictures from a source, and can throw away the newest picture. VNC, SPICE and RDP need none of that to be true.
+
+**Approach:** Add an explicit source kind, a full-colour frame path, a frame hand-over that always keeps the newest picture, and config handling that keeps settings it does not know. No new source type is added and nothing changes for existing sources.
+
+## Boundaries & Constraints
+
+**Always:**
+- INV-1 — Network, login and decoding work never runs on the winit event-loop thread.
+- INV-4 — Existing capture-card and GameStream configs load and behave as before.
+- INV-5 — No CH9329 configuration is sent and that code path is not changed.
+- Every decision on a source's kind is a `match` on `SourceKind` that names each variant. No `_` arm, `matches!` or `if let`, so a new variant fails to compile at every place that must handle it.
+
+**Never:**
+- A `vnc:`, `spice:` or `rdp:` block, variant or crate (9.5, 9.2, 10.4, 11.2), or a general driver trait (11.1).
+- `deny_unknown_fields` on `ConfigDevice`, or removing it from any type that has it.
+- A frame buffer pool for RGBA.
+
+## I/O & Edge-Case Matrix
+
+| ID | Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----|----------|--------------|---------------------------|----------------|
+| E09-REQ-01 | Full-colour frame | Provider returns RGBA, 4x2 | `CaptureOutcome::Frame` with the same bytes and an empty UV plane | No error |
+| E09-REQ-21 | Wrong buffer size | RGBA length is not width x height x 4, or a side is 0 | Frame is not passed on | `Err` naming size and length |
+| E09-REQ-02 | Still source that waits for data itself | `NoFrameYet`, `waits_for_frames()` true | Loop continues without the 100 ms sleep | No error |
+| INV-4 | Card without signal | `NoFrameYet`, `waits_for_frames()` false | 100 ms sleep as before | No error |
+| E09-REQ-19 | Window busy | Channel full with A, then B sent | Receiver gets B, drop counter +1, window is woken | No error |
+| E09-REQ-04 | Only an unknown block | `vnc: {host: x}`, no `by_id` or `gamestream` | Load fails | Message names the source and `vnc` |
+| E09-REQ-20 | Unknown key beside a known source | `by_id` plus `future_setting: 3` | Loads with a warning; load, save, load keeps the key and value | No error |
+| E09-REQ-18 | Network target without serial port | GameStream, KVM on | Stored kind is GameStream | No error |
+| E09-REQ-18 | Serial target whose worker failed | Serial configured, worker not started | Reads as see-only, so a reconcile retries it | As before |
+
+</frozen-after-approval>
+
+## Code Map
+
+Lines checked at ac7b195.
+
+- `pouncelot-config/src/lib.rs` -- `ConfigDevice` 224, `gamestream` field 264, `with_defaults` 276, `validate_all` source check 1264-1277, tests from 1342.
+- `device_manager/src/config.rs` -- `load_config` source checks 134-160, path warning 163, tests from 430. `device_manager/src/registry.rs:43` builds a `ConfigDevice` literal.
+- `core_pipeline/src/lib.rs` -- `VideoCaptureProvider` 47, `RawNv12Outcome` 79, `CaptureOutcome` 99, `capture_and_split_planes` 655. An empty UV plane already means RGBA downstream; do not change the renderer.
+- `cli_interface/src/main.rs` -- `spawn_capture_thread` 890, frame send 1386-1438, `NoFrameYet` 1441 with its sleep at 1456, channel created 2251, spawned 2365, shutdown flag set 2524 right after `wm.run` returns. Test callers of `spawn_capture_thread`: 2938, 2956, 3010, 3024.
+- Kind decisions in `cli_interface/src/main.rs` -- 501, 666, 824, 1048, 1206, 1253, 1328, 1997, 2071. `network_feed.is_some()` is about a live session, not the kind: leave it. 1301 and 1476 only read `fps`: leave them.
+- Kind decisions in `windowing/src` -- `kvm_manager.rs` 416, 493; `live_apply.rs` 122, 147, 265, 586, 594 and `same_endpoint` near 476; `settings_panel.rs` 1517; `source_editor.rs` 337, 352, 1029, 1252; `sources_list.rs` 36.
+- `windowing/src/kvm_manager.rs` -- `TargetKvmState` 179, `TargetKind` 403, `of_state` 430, `build_target` 492, test 1417.
+- `windowing/src/live_apply.rs:1271` -- `every_device_field_is_classified` must name the new field.
+- `windowing/src/renderer.rs` -- single-texture shader returns alpha unchanged at 36.
+
+## Tasks & Acceptance
+
+**Execution:**
+- [ ] 1. `pouncelot-config/src/lib.rs`, `device_manager/src/config.rs`, `device_manager/src/registry.rs` -- add `SourceKind<'a> { Capture, GameStream(&'a GameStreamConfig) }`, `ConfigDevice::kind()`, and a flattened map of unknown keys that is written back on save; name unknown keys in the missing-source errors (both places) and warn about them otherwise -- E09-REQ-03, 04, 20. Unit tests for the config matrix rows, and one that loads `sample_config.yaml` and finds no unknown keys.
+- [ ] 2. `core_pipeline/src/lib.rs` -- add `next_frame_rgba()` (default: not available) and `waits_for_frames()` (default false) to the trait, use the first in `capture_and_split_planes` before the NV12 path, and expose the second on `VideoCapture` -- E09-REQ-01, 02, 21. Unit tests for the frame matrix rows.
+- [ ] 3. `cli_interface/src/main.rs` -- replace the dropped-newest send with a small sender that swaps an unread frame for the new one, and skip the idle sleep when `waits_for_frames()` -- E09-REQ-02, 19. Unit test for the window-busy row.
+- [ ] 4. `cli_interface/src/main.rs`, `device_manager/src/config.rs` -- turn the listed kind decisions into exhaustive matches -- E09-REQ-03.
+- [ ] 5. `windowing/src/live_apply.rs`, `settings_panel.rs`, `source_editor.rs`, `sources_list.rs` -- the same -- E09-REQ-03.
+- [ ] 6. `windowing/src/kvm_manager.rs` -- store the `TargetKind` in `TargetKvmState` when the target is built, return it from `of_state`, and match on `SourceKind` in `of_device` and `build_target` -- E09-REQ-18.
+- [ ] 7. `windowing/src/renderer.rs` tests -- draw a 2x2 RGBA texture (red, green, blue, white) through the single-texture shader offscreen and read it back; skip when there is no GPU adapter, as `windowing/tests/overlay_gpu_render.rs` does -- E09-REQ-01.
+
+**Acceptance Criteria:**
+- E09-REQ-03: The production code shall contain no `gamestream.is_some()` or `gamestream.is_none()` outside `ConfigDevice::kind()` and the two source validations.
+- INV-4: WHEN an existing config is loaded and saved, the file shall hold the same settings as before this change.
+
+## Implementation Notes
+
+## Plan Change Log
+
+## Review Triage Log
+
+## Design Notes
+
+- **Newest frame.** The sender keeps a clone of the receiver. On `Full` it takes the old frame out and sends again; there is only one producer, so this ends. It must wake the window after every send, also after a swap: the window may have drained the channel between the take and the send. Holding a receiver means `Disconnected` can no longer happen, so the thread ends through the shutdown flag, which is set as soon as the window loop returns. Update the comments that say otherwise.
+- **`waits_for_frames`** means "`NoFrame` is only returned after waiting for data". GameStream stays `false`, so its behaviour does not change.
+- **Alpha** is the producer's job: the trait's documentation says tightly packed RGBA8 with alpha 255. Do not scan frames to check it.
+- **`kind()`** returns `GameStream` when the block is present, else `Capture`. Validation still rejects both and neither.
+
+## Verification
+
+**Commands:**
+- `make native-check` -- expected: no errors
+- `make native-test` -- expected: all tests pass
+- `grep -nE "gamestream\.is_(some|none)" cli_interface/src/*.rs windowing/src/*.rs device_manager/src/*.rs` -- expected: only test code and the source validations
+
+**Manual checks (if no CLI):**
+- The owner checks that a capture card and a GameStream feed still work.
