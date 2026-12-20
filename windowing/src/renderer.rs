@@ -177,6 +177,102 @@ const VERTICES: &[Vertex] = &[
 
 const INDICES: &[u16] = &[0, 1, 2, 0, 2, 3];
 
+/// Build the single-texture (full-colour pass-through) render pipeline:
+/// shader module, bind group layout (filterable D2 texture at binding 0,
+/// filtering sampler at binding 1), pipeline layout and the render
+/// pipeline for `format`.
+///
+/// Shared by production ([`Renderer::create_from_device_queue`]) and the
+/// offscreen GPU test, so the test exercises exactly the pipeline that
+/// ships. The caller creates the sampler, the vertex/index buffers and
+/// the bind group itself.
+fn create_single_texture_pipeline(
+    device: &wgpu::Device,
+    format: TextureFormat,
+) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("renderer-shader"),
+        source: ShaderSource::Wgsl(SHADER_WGSL.into()),
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("renderer-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("renderer-pipeline-layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("renderer-pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x2,
+                    },
+                ],
+            }],
+            compilation_options: PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: PipelineCompilationOptions::default(),
+        }),
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(Face::Back),
+            polygon_mode: PolygonMode::Fill,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    (pipeline, bind_group_layout)
+}
+
 /// wgpu-based renderer for displaying video frames in a winit window.
 pub struct Renderer {
     /// Held so the surface can be recreated after `SurfaceError::Lost`.
@@ -389,32 +485,10 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("renderer-shader"),
-            source: ShaderSource::Wgsl(SHADER_WGSL.into()),
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("renderer-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        // Single-texture (full-colour pass-through) pipeline — built by the
+        // same private function the offscreen GPU test uses, so the test
+        // exercises exactly the pipeline that ships.
+        let (pipeline, bind_group_layout) = create_single_texture_pipeline(&device, format);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("renderer-sampler"),
@@ -437,12 +511,6 @@ impl Renderer {
             ..Default::default()
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("renderer-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("renderer-vertices"),
             contents: bytemuck::cast_slice(VERTICES),
@@ -453,53 +521,6 @@ impl Renderer {
             label: Some("renderer-indices"),
             contents: bytemuck::cast_slice(INDICES),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("renderer-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 8,
-                            shader_location: 1,
-                            format: VertexFormat::Float32x2,
-                        },
-                    ],
-                }],
-                compilation_options: PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: PipelineCompilationOptions::default(),
-            }),
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(Face::Back),
-                polygon_mode: PolygonMode::Fill,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
         });
 
         // --- YUV two-plane shader pipeline ---
@@ -1502,11 +1523,11 @@ mod tests {
     }
 
     // E09-REQ-01: a full-colour frame passes through the single-texture
-    // path byte-for-byte. Draws a 2x2 RGBA texture (red, green, blue, white,
-    // top-left to bottom-right, alpha 255) through a pipeline built exactly
-    // like Renderer::create_from_device_queue's, into a 2x2 offscreen
-    // target, and reads the pixels back. Skips (passes) when no wgpu adapter
-    // is available, as windowing/tests/overlay_gpu_render.rs does.
+    // path byte-for-byte. Draws a 4x2 RGBA texture (the four primaries plus
+    // mid-range texels, top-left to bottom-right, alpha 255) through the
+    // same pipeline builder production uses, into a 4x2 offscreen target,
+    // and reads the pixels back. Skips (passes) when no wgpu adapter is
+    // available, as windowing/tests/overlay_gpu_render.rs does.
     #[test]
     fn test_single_texture_shader_renders_rgba_bytes_unchanged() {
         // Same GPU acquisition as overlay_gpu_render.rs's gpu().
@@ -1522,36 +1543,15 @@ mod tests {
             })
         };
         let Some((device, queue)) = gpu else {
-            eprintln!("no wgpu adapter — skipping single-texture RGBA render test");
+            warn!("no wgpu adapter — skipping single-texture RGBA render test");
             return;
         };
 
-        // Pipeline set-up copied from Renderer::create_from_device_queue.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("test-shader"),
-            source: ShaderSource::Wgsl(SHADER_WGSL.into()),
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("test-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        // The pipeline comes from the same private builder production uses
+        // (create_single_texture_pipeline), so this test cannot drift from
+        // what ships.
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (pipeline, bind_group_layout) = create_single_texture_pipeline(&device, format);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("test-sampler"),
             mag_filter: FilterMode::Linear,
@@ -1560,11 +1560,6 @@ mod tests {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("test-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
         });
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("test-vertices"),
@@ -1576,74 +1571,36 @@ mod tests {
             contents: bytemuck::cast_slice(INDICES),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("test-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 8,
-                            shader_location: 1,
-                            format: VertexFormat::Float32x2,
-                        },
-                    ],
-                }],
-                compilation_options: PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: PipelineCompilationOptions::default(),
-            }),
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(Face::Back),
-                polygon_mode: PolygonMode::Fill,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
-        // The source texture: red, green, blue, white — top-left to
-        // bottom-right, alpha 255 (the producer writes alpha; E09-REQ-01).
-        let pixels: [[u8; 4]; 4] = [
-            [255, 0, 0, 255],
-            [0, 255, 0, 255],
-            [0, 0, 255, 255],
-            [255, 255, 255, 255],
+        // The source texture: the four primaries plus mid-range texels —
+        // top-left to bottom-right, alpha always 255 (the producer writes
+        // alpha; E09-REQ-01). The mid-range values (128, 64, 200) catch
+        // clamping, rounding and channel-order bugs that 0/255-only
+        // texels miss.
+        const WIDTH: u32 = 4;
+        const HEIGHT: u32 = 2;
+        let pixels: [[u8; 4]; 8] = [
+            [255, 0, 0, 255],     // red
+            [0, 255, 0, 255],     // green
+            [0, 0, 255, 255],     // blue
+            [255, 255, 255, 255], // white
+            [128, 64, 200, 255],
+            [64, 128, 200, 255],
+            [200, 128, 64, 255],
+            [128, 200, 64, 255],
         ];
-        // wgpu copy operations need 256-byte rows; pad the 8-byte rows.
-        let row_bytes = aligned_bytes_per_row(2);
+        // wgpu copy operations need 256-byte rows; pad the 16-byte rows.
+        let row_bytes = aligned_bytes_per_row(WIDTH);
         let mut padded: Vec<u8> = Vec::new();
-        for pair in pixels.chunks(2) {
-            for px in pair {
+        for row in pixels.chunks(WIDTH as usize) {
+            for px in row {
                 padded.extend_from_slice(px);
             }
-            padded.resize(padded.len() + (row_bytes as usize - 8), 0);
+            padded.resize(padded.len() + (row_bytes as usize - (WIDTH * 4) as usize), 0);
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test-source-texture"),
-            size: wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1662,9 +1619,9 @@ mod tests {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row_bytes),
-                rows_per_image: Some(2),
+                rows_per_image: Some(HEIGHT),
             },
-            Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
         );
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1682,10 +1639,10 @@ mod tests {
             ],
         });
 
-        // The 2x2 offscreen target and the full-screen quad draw.
+        // The offscreen target and the full-screen quad draw.
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test-target-texture"),
-            size: wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1726,7 +1683,7 @@ mod tests {
         // screenshot path uses.
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test-staging"),
-            size: (row_bytes * 2) as u64,
+            size: (row_bytes * HEIGHT) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -1742,10 +1699,10 @@ mod tests {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
-                    rows_per_image: Some(2),
+                    rows_per_image: Some(HEIGHT),
                 },
             },
-            Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
         );
         queue.submit(std::iter::once(encoder.finish()));
         let slice = staging.slice(..);
@@ -1753,18 +1710,15 @@ mod tests {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let raw = slice.get_mapped_range().to_vec();
         staging.unmap();
-        let data = strip_row_padding(&raw, 2, 2);
+        let data = strip_row_padding(&raw, WIDTH, HEIGHT);
 
         // The quad's V-flip (VERTICES) puts data row 0 at the top of the
-        // screen: red top-left, green top-right, blue bottom-left, white
-        // bottom-right — byte-for-byte, alpha untouched (fs_main returns
-        // textureSample unchanged).
-        assert_eq!(
-            data,
-            vec![
-                255, 0, 0, 255, 0, 255, 0, 255,
-                0, 0, 255, 255, 255, 255, 255, 255,
-            ]
-        );
+        // screen: every texel comes back byte-for-byte, alpha untouched
+        // (fs_main returns textureSample unchanged).
+        let mut expected: Vec<u8> = Vec::new();
+        for px in pixels {
+            expected.extend_from_slice(&px);
+        }
+        assert_eq!(data, expected);
     }
 }
