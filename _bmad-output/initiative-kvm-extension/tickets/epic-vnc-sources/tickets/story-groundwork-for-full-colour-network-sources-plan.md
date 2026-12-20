@@ -3,14 +3,14 @@ title: 'Groundwork for full-colour network sources'
 type: feature
 ticket: 1
 created: '2026-12-20'
-status: in-progress
+status: in-review
 baseline_revision: 'e0af125212cec8ef508f9d370bd93f52170faea7'
 route: full
 route_source: pinned
 risk: medium
-review: ''
-review_source: ''
-lenses_ran: []
+review: quick
+review_source: pinned
+lenses_ran: [quick]
 review_loop_iteration: 0
 context: [AGENTS.md]
 ---
