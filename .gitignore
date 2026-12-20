@@ -21,3 +21,6 @@ render_issue/
 pi-session-*.html
 .bmad-loop/runs/
 .bmad-loop/cache/
+
+# Agent worktrees
+.claude/worktrees/
