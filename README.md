@@ -639,7 +639,6 @@ project-x/
 │
 ├── scripts/                    # Build & CI scripts
 │   ├── build-appimage.sh
-│   ├── ci-build-appimage.sh
 │   └── install-appimage-tools.sh
 │
 ├── tools/                      # AppImage build tools

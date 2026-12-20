@@ -60,3 +60,30 @@ title = "In-App Configuration"
 description = "Add, edit, reorder, disable and remove every source (capture cards, remote PCs) and edit all settings from an overlay panel; first run shows a welcome screen instead of writing a sample config and exiting."
 covers = ["R14", "R15", "R16"]
 after = [{ epic = 6, needs = "the per-target kvm config schema and KVM manager" }]
+
+# Epics 9-11 (2026-12-20): new connection types. Design: ../proposal-connection-source-plugins.md
+# Start them only after the rename to Pouncelot: _bmad-output/plan-rename-pouncelot.md
+
+[[epic]]
+id = 9
+slug = "epic-vnc-sources"
+title = "VNC Sources"
+description = "A VNC machine, the Mac first, is a source the user can add, watch and control like any other."
+covers = ["R17", "R20", "R21"]
+# builds on epic 8 (settings panel, source editors, live apply), already merged
+
+[[epic]]
+id = 10
+slug = "epic-spice-sources"
+title = "SPICE Sources and Incus VMs"
+description = "Any SPICE server is a source, and Incus VMs can be picked from a list and watched from firmware boot."
+covers = ["R18", "R20", "R21"]
+after = [{ epic = 9, needs = "full-colour frames, the source kind list and the per-connection input rules" }]
+
+[[epic]]
+id = 11
+slug = "epic-rdp-sources"
+title = "RDP Sources"
+description = "A Windows machine is a source over Remote Desktop, built on a driver interface drawn from the VNC and SPICE drivers."
+covers = ["R19", "R20", "R21"]
+after = [{ epic = 9, needs = "the working VNC driver" }, { epic = 10, needs = "the working SPICE driver" }]

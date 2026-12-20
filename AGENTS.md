@@ -14,7 +14,7 @@ Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wg
 ## Where things are
 
 - Active initiative: `_bmad-output/initiative-kvm-extension/` (tickets and plans under `tickets/`); Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
-- `spike-wgpu/` is throwaway and not a workspace member — never depend on it from production crates.
+- `spike-wgpu/` and `spike-spice/` are throwaway and not workspace members — never depend on them from production crates.
 - To see what the user actually runs, look on my-desktop (`ssh my-desktop`): they launch `/home/user/dev/project-x-0.1.0-x86_64.AppImage`, which reads `/home/user/.config/project-x/config.yaml`. A new build reaches them only as a rebuilt AppImage (`make appimage`) copied there.
 
 ## Running and verifying
@@ -25,7 +25,7 @@ Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wg
 - Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
 - Run tests single-threaded — windowing state is shared (`make test` does this). Tests that open windows need Xvfb (`DISPLAY=:99`) and `env_logger::init()`; `make test-windowing` runs only the windowing crate.
 - Real-camera tests: `make dev-test ARGS="<test>"` (mounts `/dev/video0`); never mock hardware.
-- Don't treat `make ci-local` or GitHub CI as a gate: `ci-local` ignores test failures (`|| true`) and `ci.yml` is believed broken. Read the test output yourself.
+- GitHub CI runs `make ci-local` (clippy errors and all tests, in the project image) and builds the AppImage. Neither checks formatting or clippy warnings: both have a backlog, so never run `cargo fmt` over whole files as part of other work.
 - AppImage: `make appimage` writes `project-x-*-x86_64.AppImage` at the repo root; remove it with `make clean-appimage`, which also deletes `target/`.
 
 ## Conventions that differ from defaults

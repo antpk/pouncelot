@@ -33,7 +33,7 @@ Both reviewers (Qwen and Gemini Helium) said "approve with concerns". The concer
 - Crates `project-x-config` and `project-x-types` become `pouncelot-config` and `pouncelot-types`, including their folders. The other crates have neutral names and stay as they are.
 - User-visible text: welcome screen, "in use in another … window", "run `… pair <host>`", settings notes, help and usage, and the fallback pairing name `Project-X`.
 - Log lines, wgpu labels, screenshot filenames and tests that check any of this text.
-- Build files: `Makefile`, `scripts/build-appimage.sh`, `scripts/ci-build-appimage.sh`, `.github/workflows/build.yml`, the container image name and cargo cache volumes, `run`, `run.sh`, `run_test.sh`.
+- Build files: `Makefile`, `scripts/build-appimage.sh` (CI uses it too), `.github/workflows/build.yml`, the container image name and cargo cache volumes, `run`, `run.sh`, `run_test.sh`.
 - `scripts/project-x.service` becomes `scripts/pouncelot.service`.
 - `make clean-appimage` also removes old `project-x-*` AppImages.
 
@@ -65,7 +65,7 @@ Paths today are built in several places, and they do not agree:
 
 - Turn the approved drafts into clean SVG files. Keep the photos out of the repo unless the user says otherwise.
 - Make two drawings: the full one, and a face-only one for 16 to 24px.
-- Store them in `assets/`. Both AppImage scripts use those files instead of the inline "X" icon.
+- Store them in `assets/`. The AppImage script uses those files instead of the inline "X" icon.
 - Set the window's app ID to `pouncelot`, matching `pouncelot.desktop`. No app ID is set today, so Wayland desktops cannot match the window to its icon.
 - Update the `.desktop` name and comment, the welcome screen and the README header.
 - Colours so far: teal `#0D9488`, near-black `#111827`, white.

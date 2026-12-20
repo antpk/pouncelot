@@ -32,7 +32,8 @@ description = """In windowing (+ cli_interface for restart):
 - Restart now re-executes `$APPIMAGE` if set, else current_exe, with the same args, then exits cleanly (KVM released, capture stopped). It comes back on the same feed through state.yaml."""
 verify = "Xvfb windowing tests: F12 opens and closes; KVM is paused while open and restored after; typing in a TextEdit sends nothing to the KVM sink and triggers no quit/switch shortcut; Esc on dirty shows the prompt; save runs off-thread. overlay_gpu_render PNG of the open panel reviewed. Restart re-exec tested with a fake exe path."
 covers = ["R1", "R4"]
-after = [{ ticket = 0, needs = "save_config and validate_all (only for the Save/Restart wiring; the panel itself can be built in parallel)" }]
+# needs 0: save_config and validate_all (only for the Save/Restart wiring; the panel itself can be built in parallel)
+after = [0]
 hitl = false
 risk = "medium"
 
@@ -43,7 +44,8 @@ title = "Sources list: reorder, disable, duplicate, remove"
 description = """Sources section of the panel: list in F2 order (= number-key order) with presence dots from FeedTable status, Card/Remote tag, disabled rows dimmed with an enabled toggle. Add source opens the add flow (story 3 for cards; remote stub until story 7). Alt+↑/↓ and up/down buttons reorder; Duplicate creates "Name (copy)"; Remove asks to confirm and can be undone until Save. A rename moves audio.per_device; on save, state.yaml active feed is remapped with remap_active_feed. Editing a selected source shows the editor on the right (stories 3/4/7)."""
 verify = "Unit tests on the list model (reorder, duplicate, remove, undo, disable, rename-migrates-audio-key). Xvfb test: reorder plus save writes devices in the new order and state.yaml points at the same source. PNG dump reviewed."
 covers = ["R1"]
-after = [{ ticket = 1, needs = "the settings panel shell" }]
+# needs 1: the settings panel shell
+after = [1]
 hitl = false
 risk = "low"
 
@@ -54,7 +56,8 @@ title = "Capture card editor and Add flow"
 description = """Add a capture card: the picker lists /dev/v4l/by-id devices from discovery::enumerate_devices + DeviceRegistry::suggest_new_devices (on a worker thread, refreshed on hot-plug via the device monitor), with already-configured ones marked "Already source N". The name defaults to the parsed card name. Editor fields: name, device (picker; a configured but unplugged card keeps its path with a grey dot and a 'not connected' hint), format Auto/NV12/YUYV/MJPEG (Auto = omit preferred_format), resolution presets 1080p/1440p/4K plus custom WxH, fps 30/60/custom, yuv colour range and matrix, V4L2 controls (each a slider plus a 'Device default' checkbox that writes null), audio enabled and input device. Invalid values show inline errors from validate_all."""
 verify = "Unit tests for the field-to-ConfigDevice mapping (Auto omits preferred_format, Device default writes null). Real-camera check with make dev-test: add the /dev/video0 by-id card via the panel, save, restart, it streams. PNG dump reviewed."
 covers = ["R1"]
-after = [{ ticket = 2, needs = "the sources list" }]
+# needs 2: the sources list
+after = [2]
 hitl = false
 risk = "medium"
 
@@ -66,7 +69,8 @@ description = """KVM block in the capture-card editor: enabled toggle, a serial 
 HARD RULE: no SetConfig / SET_PARA_CFG / GetConfig / Reset command is sent from any panel code path; do not modify input_forwarder."""
 verify = "Unit tests: the baud dropdown cannot produce an invalid rate; shared-port warning. grep confirms no panel code references SetConfig, Reset or build_set_config_frame. input_forwarder is unchanged in the diff."
 covers = ["R1", "R3"]
-after = [{ ticket = 3, needs = "the capture card editor" }]
+# needs 3: the capture card editor
+after = [3]
 hitl = false
 risk = "medium"
 
@@ -77,7 +81,8 @@ title = "First-run welcome screen"
 description = """When config.yaml does not exist, do not write SAMPLE_CONFIG and exit. Start the window with an empty in-memory AppConfig and show a welcome screen: a short intro, detected capture cards (by-id, presence dot, tick to add, editable name), "Add a remote PC" (opens the story 7 flow when it exists, host/port fields until then), and a Start button. Start saves config.yaml through save_config and restarts. Also make the app run with zero enabled sources: a "No sources — press F12 to add one" message instead of a capture error. Keep `project-x --generate-config` or similar for writing the commented sample if a CLI user wants it."""
 verify = "Run with PROJECT_X_CONFIG pointing at a missing file under Xvfb: welcome screen shows (PNG dump), Start with one detected card writes a valid config. Run with a config that has every device disabled: no crash, the no-sources message shows. The SAMPLE_CONFIG parse test still passes."
 covers = ["R2"]
-after = [{ ticket = 3, needs = "the capture card picker and save path" }]
+# needs 3: the capture card picker and save path
+after = [3]
 hitl = false
 risk = "medium"
 
@@ -88,7 +93,8 @@ title = "Global sections: Display, Input & hotkeys, Audio, Advanced"
 description = """Display: window size, position, monitor index, decorationless, screenshot folder, cursor_dot, cursor_dot_in_kvm. Input & hotkeys: feed_menu_key (F2), app_menu_key (F3), settings_key (F12), next/prev cycling, a press-a-key capture field (Esc cancels, Backspace clears) with conflict detection across all bindings, numeric mapping, KVM toggle_window, edge detection, pulse. Audio: global enabled, output device, sample rate, channels, capture latency. Advanced: pipeline fps, buffer_count, latency_target_ms, monitor poll_interval_ms, and a row showing the config path. Every field validated by validate_all."""
 verify = "Unit tests: key capture produces parse_key_name-compatible strings; a conflicting binding blocks save. Round-trip test that changing each field survives save and load. PNG dump of each section reviewed."
 covers = ["R1"]
-after = [{ ticket = 1, needs = "the settings panel shell" }]
+# needs 1: the settings panel shell
+after = [1]
 hitl = false
 risk = "low"
 
@@ -99,7 +105,8 @@ title = "Remote PC editor and in-app pairing"
 description = """Add or edit a GameStream source: name, host, port, status pill (Paired / Not paired / Unreachable). Pair runs gamestream_client::pairing on a worker thread, shows the PIN large with "Enter this PIN in Sunshine's web UI on HOST", and has Cancel and a timeout. On success the pinned cert is saved as in the CLI flow; Unpair removes it. Once reachable and paired, the default app dropdown and a reorderable 'apps in F3' checklist are filled from the host's app list; otherwise they are free text. Also resolution, fps, bitrate, codec, and a KVM toggle only. The `project-x pair` CLI keeps working."""
 verify = "Unit tests with gamestream_client test_support fakes: pair success, wrong PIN/timeout, cancel, app list fill, offline falls back to free text. Live pairing check against a Sunshine host (my-server or my-workstation) needs the user to enter the PIN, so it's HITL."
 covers = ["R1"]
-after = [{ ticket = 2, needs = "the sources list" }]
+# needs 2: the sources list
+after = [2]
 hitl = true
 risk = "medium"
 
@@ -110,7 +117,9 @@ title = "Live apply without restart"
 description = """Apply saved changes without a restart where possible: cursor-dot options and hotkeys immediately; adding, removing, reordering or disabling a source by letting FeedTable and device_count grow and shrink at runtime and having the capture thread start or stop pipelines and KVM targets. Anything that can't be applied live (window, pipeline, audio) keeps the 'Restart now' prompt and lists what needs it."""
 verify = "Xvfb tests: add and remove a mock-capture source live, F2 updates, the active feed stays correct, and no frames are dropped on the active feed during the change (telemetry). KVM target releases are flushed before a removed source goes away."
 covers = ["R1", "R4"]
-after = [{ ticket = 2, needs = "the sources list" }, { ticket = 7, needs = "remote sources" }]
+# needs 2: the sources list
+# needs 7: remote sources
+after = [2, 7]
 hitl = false
 risk = "high"
 
@@ -121,7 +130,8 @@ title = "V4L2 mode enumeration for the resolution and fps pickers (optional)"
 description = """Query a card's real modes on a worker thread when it is not streaming (VIDIOC_ENUM_FMT / ENUM_FRAMESIZES / ENUM_FRAMEINTERVALS, or reuse core_pipeline negotiation), and show only supported format, resolution and fps combinations in the capture card editor. For the active card, use the negotiated mode instead of reopening the device."""
 verify = "make dev-test against /dev/video0: the picker shows the modes v4l2-ctl --list-formats-ext reports. The device is never opened while it is streaming."
 covers = ["R1"]
-after = [{ ticket = 3, needs = "the capture card editor" }]
+# needs 3: the capture card editor
+after = [3]
 hitl = false
 risk = "low"
 
@@ -154,7 +164,8 @@ description = """- cli_interface: new flag `--source <name|number>` (exact name,
 - F2 list: each source row gets an "open in new window" affordance: a small "⧉" button at the right edge of the row (click), and Shift+Enter on the selected row. Not offered on this copy's active row or on a row claimed by another copy (ticket 10); attempting it there does nothing. New Pick variant (e.g. Pick::NewWindow(usize)) resolved like Pick::Feed. The list closes after spawning; show a short "Opening <name> in a new window" message."""
 verify = "Unit tests: --source parsing by exact name, case-insensitive name, number, unknown value; a --source copy has no StateSaver; spawn command uses APPIMAGE when set and current_exe otherwise, with the right args (test the command builder, not a real spawn); Pick::NewWindow resolution and Shift+Enter; the button is absent on the active and claimed rows. overlay_gpu_render PNG of the F2 list with the button reviewed. make native-test passes."
 covers = ["R1"]
-after = [{ ticket = 10, needs = "claimed-row status to hide the action" }]
+# needs 10: claimed-row status to hide the action
+after = [10]
 hitl = true
 risk = "low"
 
