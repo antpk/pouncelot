@@ -687,11 +687,19 @@ mod tests {
             config.devices[0].unknown
         );
 
-        // Exactly one warning, naming both unknown keys.
+        // Exactly one warning, naming both unknown keys. The capture is
+        // process-global and `cargo test` runs tests in parallel by
+        // default, so count only this device's warnings instead of
+        // everything captured — under the project's single-threaded runs
+        // this is the same assertion as before.
         let messages = captured_messages().lock().unwrap().clone();
-        assert_eq!(messages.len(), 1, "expected exactly one warning, got: {:?}", messages);
-        assert!(messages[0].contains("future_setting"), "got: {}", messages[0]);
-        assert!(messages[0].contains("vnc"), "got: {}", messages[0]);
+        let mine: Vec<&String> = messages
+            .iter()
+            .filter(|m| m.contains("'Cam'") && m.contains("unrecognised config key"))
+            .collect();
+        assert_eq!(mine.len(), 1, "expected exactly one warning, got: {:?}", messages);
+        assert!(mine[0].contains("future_setting"), "got: {}", mine[0]);
+        assert!(mine[0].contains("vnc"), "got: {}", mine[0]);
 
         // Load → save → load keeps the keys and values.
         let saved = dir.path().join("saved.yaml");
