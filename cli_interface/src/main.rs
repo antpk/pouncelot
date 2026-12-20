@@ -873,12 +873,79 @@ fn publish_switch_rejected(
     }
 }
 
+/// Sends frames to the window, always keeping the newest picture.
+///
+/// The frame channel is bounded (capacity 1 in production): when the
+/// window is busy and has not drained the previous frame, the new frame
+/// replaces the unread one instead of the new one being dropped — the
+/// window must always be able to pick up the most recent picture.
+///
+/// The sender holds a clone of the receiver, so the channel can never
+/// report `Disconnected` while the capture thread lives; the thread ends
+/// through the shared shutdown flag instead (set as soon as the window
+/// loop returns). There is a single producer, so taking the unread frame
+/// out always leaves room for the new one and the swap ends.
+struct LatestFrameSender {
+    tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
+    rx: crossbeam::channel::Receiver<windowing::IncomingFrame>,
+}
+
+impl LatestFrameSender {
+    fn new(
+        tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
+        rx: crossbeam::channel::Receiver<windowing::IncomingFrame>,
+    ) -> Self {
+        Self { tx, rx }
+    }
+
+    /// Send `frame`, replacing an unread frame when the channel is full.
+    ///
+    /// Returns the number of frames dropped to make room. The held
+    /// receiver clone rules out `Disconnected`; the degenerate branches
+    /// below are unreachable in practice and only exist to keep the send
+    /// total — no panics in the capture loop.
+    fn send(&self, frame: windowing::IncomingFrame) -> u64 {
+        let mut dropped = 0;
+        let mut current = frame;
+        loop {
+            match self.tx.try_send(current) {
+                Ok(()) => return dropped,
+                Err(crossbeam::channel::TrySendError::Full(returned)) => {
+                    current = returned;
+                    // Take the unread frame out: the window is busy, and
+                    // the newest picture must win.
+                    match self.rx.try_recv() {
+                        Ok(_unread) => dropped += 1,
+                        // The window drained the channel between the Full
+                        // and the take — the slot is free; retry the send.
+                        Err(crossbeam::channel::TryRecvError::Empty) => continue,
+                        // Unreachable: this sender holds a receiver clone.
+                        Err(crossbeam::channel::TryRecvError::Disconnected) => {
+                            debug!("LatestFrameSender: receiver gone — dropping frame");
+                            return dropped + 1;
+                        }
+                    }
+                }
+                // Unreachable: this sender holds a receiver clone, so the
+                // channel cannot disconnect while send() runs.
+                Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
+                    debug!("LatestFrameSender: sender disconnected — dropping frame");
+                    return dropped + 1;
+                }
+            }
+        }
+    }
+}
+
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
 /// them through the crossbeam channel to the main thread.
 ///
 /// # Arguments
 ///
-/// * `frame_tx` — The sender end of the crossbeam channel.
+/// * `frame_sender` — The latest-frame sender for the crossbeam channel.
+///   Holds a clone of the receiver: a full channel swaps the unread frame
+///   for the new one, and `Disconnected` can never end the capture thread —
+///   it ends through the `shutdown` flag instead.
 /// * `app_config` — Application configuration containing devices and pipeline settings.
 /// * `shutdown` — Shared `AtomicBool` flag. When set to `true`, the thread
 ///   exits the capture loop on its next iteration.
@@ -888,7 +955,7 @@ fn publish_switch_rejected(
 /// A `JoinHandle` for the capture thread. The caller owns the handle and
 /// should join it during shutdown.
 fn spawn_capture_thread(
-    frame_tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
+    frame_sender: LatestFrameSender,
     app_config: device_manager::AppConfig,
     initial_feed: usize,
     shutdown: Arc<AtomicBool>,
@@ -1378,64 +1445,61 @@ fn spawn_capture_thread(
                         // Phase B: Channel send (non-blocking — latest-frame policy)
                         let t_phase_b = std::time::Instant::now();
 
-                        // Send through the bounded channel (capacity 1).
-                        // If the channel is full (renderer hasn't consumed the previous
-                        // frame yet), we drop the frame without blocking. This keeps the
-                        // capture loop running continuously, preventing V4L2 kernel
-                        // ring-buffer buildup and guaranteeing zero latency lag.
-                        match frame_tx.try_send(windowing::IncomingFrame {
+                        // Send through the bounded channel (capacity 1). The
+                        // sender holds a clone of the receiver: when the
+                        // channel is full it swaps the unread frame for this
+                        // one, so the window always ends up with the newest
+                        // picture and the capture loop never blocks. This
+                        // keeps the loop running continuously, preventing
+                        // V4L2 kernel ring-buffer buildup and guaranteeing
+                        // zero latency lag.
+                        let dropped = frame_sender.send(windowing::IncomingFrame {
                             width,
                             height,
                             y_plane,
                             uv_plane,
-                        }) {
-                            Ok(_) => {
-                                send_count += 1;
-
-                                let phase_b_elapsed = t_phase_b.elapsed();
-
-                                // Wake the event loop to process this frame immediately.
-                                if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
-                                    let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
-                                }
-
-                                let total_frame_time = phase_a_elapsed + phase_b_elapsed;
-
-                                // Periodic detailed timing log (every 60 frames)
-                                if capture_count % 60 == 0 {
-                                    debug!(
-                                        "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms) {}x{} Y={}B UV={}B",
-                                        capture_count,
-                                        total_frame_time.as_secs_f64() * 1000.0,
-                                        phase_a_elapsed.as_secs_f64() * 1000.0,
-                                        phase_b_elapsed.as_secs_f64() * 1000.0,
-                                        width, height,
-                                        y_len, uv_len
-                                    );
-                                }
-
-                                if send_count % 60 == 0 {
-                                    debug!("Capture: {} frames sent (latest-frame non-blocking mode)", send_count);
-                                }
+                        });
+                        if dropped > 0 {
+                            drop_counter.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+                            let total_dropped = drop_counter.load(std::sync::atomic::Ordering::Relaxed);
+                            if total_dropped % 60 == 1 {
+                                debug!(
+                                    "CaptureDrop: frame #{} swapped out (channel full, total dropped={})",
+                                    capture_count, total_dropped
+                                );
                             }
-                            Err(crossbeam::channel::TrySendError::Full(_)) => {
-                                drop_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let dropped = drop_counter.load(std::sync::atomic::Ordering::Relaxed);
-                                if dropped % 60 == 1 {
-                                    debug!(
-                                        "CaptureDrop: frame #{} dropped (channel full, total dropped={})",
-                                        capture_count, dropped
-                                    );
-                                }
-                            }
-                            Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
-                                // Channel disconnected — the renderer's event loop has
-                                // exited, which only happens when the app is ending
-                                // (on a normal Ctrl-C this fires before the shutdown
-                                // flag is set). Expected, so not an error.
-                                info!("Frame channel closed — renderer exited, stopping capture");
-                                break;
-                            }
+                        }
+
+                        send_count += 1;
+
+                        let phase_b_elapsed = t_phase_b.elapsed();
+
+                        // Wake the event loop to process this frame
+                        // immediately — also after a swap: the window may
+                        // have drained the channel between the take and the
+                        // re-send, so its earlier wake could have found it
+                        // empty.
+                        if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
+                            let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
+                        }
+
+                        let total_frame_time = phase_a_elapsed + phase_b_elapsed;
+
+                        // Periodic detailed timing log (every 60 frames)
+                        if capture_count % 60 == 0 {
+                            debug!(
+                                "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms) {}x{} Y={}B UV={}B",
+                                capture_count,
+                                total_frame_time.as_secs_f64() * 1000.0,
+                                phase_a_elapsed.as_secs_f64() * 1000.0,
+                                phase_b_elapsed.as_secs_f64() * 1000.0,
+                                width, height,
+                                y_len, uv_len
+                            );
+                        }
+
+                        if send_count % 60 == 0 {
+                            debug!("Capture: {} frames sent (latest-frame non-blocking mode)", send_count);
                         }
                     }
                     Ok(CaptureOutcome::NoFrameYet) => {
@@ -1452,8 +1516,15 @@ fn spawn_capture_thread(
                         // Real V4L2 devices already block ~1s inside dqbuf before
                         // reporting no frame; this short sleep only prevents a busy
                         // spin on sources that return no frame immediately.
+                        // Providers that wait for data themselves (network
+                        // sources, `waits_for_frames`) already pace their own
+                        // reads — sleeping on top would only add latency, so
+                        // skip it (E09-REQ-02). A card without signal keeps the
+                        // sleep as before (INV-4).
                         frame_accumulator = Duration::ZERO;
-                        std::thread::sleep(Duration::from_millis(100));
+                        if !claimed.capture.waits_for_frames() {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
                         continue;
                     }
                     Ok(CaptureOutcome::EndOfStream) if network_feed.is_some() => {
@@ -2245,9 +2316,12 @@ fn main() {
 
     // Create crossbeam channel for frame transfer (bounded: capacity 1).
     // Single-slot backpressure: only the latest frame is kept. If the
-    // renderer can't keep up at 60fps, the capture thread blocks until
-    // the next frame slot is available. This prevents memory buildup
-    // and ensures we always present the most recent frame.
+    // renderer can't keep up at 60fps, the capture thread swaps the unread
+    // frame for the new one instead of blocking (see `LatestFrameSender`).
+    // This prevents memory buildup and ensures we always present the most
+    // recent frame. The capture thread gets a clone of `frame_rx`, so the
+    // channel never disconnects under it — the capture thread ends through
+    // the shutdown flag instead (set as soon as the window loop returns).
     let (frame_tx, frame_rx) = crossbeam::channel::bounded(1);
 
     // Shared shutdown flag — capture thread checks this each iteration.
@@ -2360,10 +2434,11 @@ fn main() {
     // drains and logs them (story 5.1).
     let (status_tx, status_rx) = crossbeam::channel::bounded::<SessionEvent>(64);
 
-    // Spawn capture thread — it will send frames through frame_tx
+    // Spawn capture thread — it will send frames through the latest-frame
+    // sender, which holds a receiver clone so the channel never disconnects.
     // Clone config for the capture thread (devices + pipeline settings)
     let capture_handle = spawn_capture_thread(
-        frame_tx,
+        LatestFrameSender::new(frame_tx, frame_rx.clone()),
         config.clone(),
         initial_feed,
         shutdown.clone(),
@@ -2902,6 +2977,48 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), "frame3");
     }
 
+    /// E09-REQ-19: window busy — the channel is full with A, then B is
+    /// sent. The receiver gets B (the newest picture wins), the drop
+    /// counter goes up by one, and the swap completes — a single producer
+    /// means the send never blocks and never spins.
+    #[test]
+    fn test_latest_frame_sender_replaces_unread_frame() {
+        let (tx, rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(1);
+        let sender = LatestFrameSender::new(tx, rx.clone());
+
+        let frame_a = windowing::IncomingFrame {
+            width: 2,
+            height: 2,
+            y_plane: vec![1; 16],
+            uv_plane: vec![],
+        };
+        let frame_b = windowing::IncomingFrame {
+            width: 2,
+            height: 2,
+            y_plane: vec![2; 16],
+            uv_plane: vec![],
+        };
+
+        // Channel empty: the first send lands, nothing dropped.
+        assert_eq!(sender.send(frame_a.clone()), 0);
+        let got = rx.try_recv().unwrap();
+        assert_eq!((got.width, got.height), (2, 2));
+        assert_eq!(got.y_plane, vec![1; 16]);
+
+        // The window is busy again: fill the channel with A.
+        assert_eq!(sender.send(frame_a.clone()), 0);
+
+        // Send B: the channel is full, so B swaps the unread A out — the
+        // drop counter goes up by one and the receiver gets B.
+        assert_eq!(sender.send(frame_b.clone()), 1);
+        let got = rx.try_recv().unwrap();
+        assert_eq!((got.width, got.height), (2, 2));
+        assert_eq!(got.y_plane, vec![2; 16], "the newest frame must win");
+
+        // The swap ended — the channel is empty again.
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn test_shutdown_flag_stops_capture_thread() {
         // Verify that setting the shutdown flag causes spawn_capture_thread to exit cleanly.
@@ -2912,7 +3029,7 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let drop_counter = Arc::new(AtomicU64::new(0));
 
-        let (frame_tx, _frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
+        let (frame_tx, frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
         let (_feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(1);
         let (_app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(1);
         let (status_tx, status_rx) =
@@ -2935,7 +3052,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config.clone(), 0, shutdown.clone(), drop_counter,
+                LatestFrameSender::new(frame_tx, frame_rx), app_config.clone(), 0, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
@@ -2953,7 +3070,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config.clone(), 0, shutdown.clone(), drop_counter,
+                LatestFrameSender::new(frame_tx, frame_rx), app_config.clone(), 0, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
@@ -3007,7 +3124,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config, initial_feed, shutdown.clone(), drop_counter,
+                LatestFrameSender::new(frame_tx, frame_rx.clone()), app_config, initial_feed, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
             (handle, cmd_tx, frame_rx, shutdown)
@@ -3021,7 +3138,7 @@ mod tests {
             ));
 
             let handle = spawn_capture_thread(
-                frame_tx, app_config, initial_feed, shutdown.clone(), drop_counter,
+                LatestFrameSender::new(frame_tx, frame_rx.clone()), app_config, initial_feed, shutdown.clone(), drop_counter,
                 redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, #[cfg(feature = "telemetry")] telemetry_logger,
             );
             (handle, cmd_tx, frame_rx, shutdown)
