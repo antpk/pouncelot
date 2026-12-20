@@ -81,22 +81,22 @@ cp "target/release/${BINARY_NAME}" AppDir/usr/bin/
 cat > AppDir/${BINARY_NAME}.desktop <<DESKTOP
 [Desktop Entry]
 Name=Pouncelot
-Comment=Video processing application
+Comment=View and control capture cards and remote machines
 Exec=${BINARY_NAME}
 Icon=${BINARY_NAME}
 Type=Application
-Categories=Video;
+Categories=AudioVideo;Video;
 StartupNotify=false
+StartupWMClass=${BINARY_NAME}
 DESKTOP
 
-# Create a simple SVG icon (AC-6: nice-to-have)
-cat > AppDir/usr/share/icons/hicolor/scalable/apps/${BINARY_NAME}.svg <<'SVG'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="32" fill="#1a1a2e"/>
-  <circle cx="128" cy="128" r="72" fill="#e94560"/>
-  <text x="128" y="155" text-anchor="middle" fill="white" font-size="80" font-family="sans-serif" font-weight="bold">X</text>
-</svg>
-SVG
+# Install the real icons: the full mark for scalable apps, the face-only
+# mark for the small fixed sizes where the full mark is unreadable.
+cp assets/pouncelot.svg AppDir/usr/share/icons/hicolor/scalable/apps/${BINARY_NAME}.svg
+for size in 16x16 22x22 24x24; do
+  mkdir -p AppDir/usr/share/icons/hicolor/${size}/apps
+  cp assets/pouncelot-face.svg AppDir/usr/share/icons/hicolor/${size}/apps/${BINARY_NAME}.svg
+done
 
 # ── Step 4: Bundle dependencies with linuxdeploy ────────────────────
 echo "📦 Deploying dependencies with linuxdeploy (inside the build container)..."
@@ -113,6 +113,15 @@ if ! podman run --rm -v "$(pwd)":/app:Z -w /app -e APPIMAGE_EXTRACT_AND_RUN=1 \
   echo "❌ ERROR: linuxdeploy failed — dependency deployment incomplete"
   exit 1
 fi
+
+# ── Step 4b: Pin the AppDir root icon ───────────────────────────────
+# linuxdeploy copies one of the installed icons to the AppDir root (and
+# .DirIcon); with several same-named icons it may pick the face-only one.
+# Force the full mark so the AppImage always shows the right icon. `set -e`
+# stops the build if any of these fails.
+rm -f AppDir/${BINARY_NAME}.svg AppDir/.DirIcon
+cp assets/pouncelot.svg AppDir/${BINARY_NAME}.svg
+ln -s "${BINARY_NAME}.svg" AppDir/.DirIcon
 
 # ── Step 5: Create AppImage ─────────────────────────────────────────
 echo "📦 Creating AppImage..."

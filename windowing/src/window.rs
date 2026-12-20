@@ -4724,8 +4724,14 @@ impl WindowManager {
     }
 
     fn build_window_attrs(&self) -> winit::window::WindowAttributes {
+        // The app ID sets the Wayland `app_id`, and in winit 0.30 the X11
+        // `WM_CLASS` from the same shared field — so importing only the
+        // Wayland trait covers both (importing both makes the call ambiguous).
+        use winit::platform::wayland::WindowAttributesExtWayland;
+        let app_id = device_manager::app_paths::APP_ID;
         let mut attrs = winit::window::WindowAttributes::default()
             .with_title(&self.config.title)
+            .with_name(app_id, app_id)
             .with_decorations(!self.config.decorationless)
             .with_transparent(self.config.transparent)
             .with_resizable(self.config.resizable);

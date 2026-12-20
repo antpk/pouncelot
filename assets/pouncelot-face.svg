@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Pouncelot</title>
+  <!-- face only, for 16 to 24 px -->
+  <defs>
+    <clipPath id="head"><path d="M13 13 L45 31 Q64 26 83 31 L115 13 Q117 42 108 60 Q106 95 64 99 Q22 95 20 60 Q11 42 13 13Z"/></clipPath>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0D9488"/>
+  <g transform="translate(-4.5 3) scale(1.07)">
+    <!-- head, with the white blaze and the inner ears clipped to its outline -->
+    <path d="M13 13 L45 31 Q64 26 83 31 L115 13 Q117 42 108 60 Q106 95 64 99 Q22 95 20 60 Q11 42 13 13Z" fill="#111827"/>
+    <g clip-path="url(#head)">
+      <path d="M67 31 Q61 46 55 61 Q47 70 14 75 V128 H114 V75 Q81 70 74 61 Q71 46 67 31Z" fill="#fff"/>
+      <path d="M20 20 L41 33 Q30 38 24 48 Q19 34 20 20Z M108 20 L87 33 Q98 38 104 48 Q109 34 108 20Z" fill="#334155"/>
+    </g>
+    <!-- eyes -->
+    <ellipse cx="41" cy="55" rx="10.5" ry="9.5" fill="#D6D46A"/>
+    <ellipse cx="88" cy="55" rx="10.5" ry="9.5" fill="#D6D46A"/>
+    <ellipse cx="42" cy="55" rx="5" ry="8" fill="#111827"/>
+    <ellipse cx="87" cy="55" rx="5" ry="8" fill="#111827"/>
+    <circle cx="44.5" cy="51.5" r="2" fill="#fff"/>
+    <circle cx="89.5" cy="51.5" r="2" fill="#fff"/>
+    <!-- nose and mouth -->
+    <path d="M56 71 Q64 68 72 71 Q70 78 64 80 Q58 78 56 71Z" fill="#F29CA3"/>
+    <path d="M64 80 V84 M64 84 Q60 91 51 88 M64 84 Q68 91 77 88" fill="none" stroke="#111827" stroke-width="2.6" stroke-linecap="round"/>
+  </g>
+</svg>

@@ -970,4 +970,20 @@ fn welcome_screen_reaches_pixels() {
         }
     }
     assert!(bright > 300, "welcome text is not drawn ({bright})");
+
+    // The app icon's teal (0D9488) must reach the screen: it sits at the
+    // top-left of the panel, inside the region scanned above.
+    let mut teal = 0;
+    for y in 240..840 {
+        for x in 520..1400 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if (data[i] as i32 - 13).abs() <= 12
+                && (data[i + 1] as i32 - 148).abs() <= 12
+                && (data[i + 2] as i32 - 136).abs() <= 12
+            {
+                teal += 1;
+            }
+        }
+    }
+    assert!(teal > 300, "welcome icon is not drawn ({teal})");
 }
