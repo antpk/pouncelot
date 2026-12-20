@@ -85,7 +85,7 @@ Comment=View and control capture cards and remote machines
 Exec=${BINARY_NAME}
 Icon=${BINARY_NAME}
 Type=Application
-Categories=Video;
+Categories=AudioVideo;Video;
 StartupNotify=false
 StartupWMClass=${BINARY_NAME}
 DESKTOP
