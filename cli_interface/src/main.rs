@@ -49,6 +49,7 @@ use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
+use pouncelot_config::SourceKind;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -315,39 +316,42 @@ fn create_capture_for_feed(
     // Err on a feed switch would keep the OLD feed active even though its
     // session was just stopped below, freezing the last frame; the error
     // path returns an idle capture instead (R3-a/R3-b/R3-c).
-    if let Some(gs) = &device.gamestream {
-        // Story 5.1: the overlay shows the connection state from here on.
-        publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
-        match try_start_gamestream(
-            app_config,
-            feed_index,
-            network_feed,
-            status_tx,
-            app_overrides,
-            proxy,
-            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-        ) {
-            Ok(capture) => {
-                publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
-                return Ok(ClaimedCapture { capture, claim: None });
-            }
-            Err(e) => {
-                // R3-a/R3-b/R3-c: log the actionable error and fall back to
-                // an idle capture — the switch still succeeds, the capture
-                // thread keeps running, and no frames are shown.
-                error!("GameStream feed '{}' setup failed: {}", device.name, e);
-                // Story 5.2: no session, no menu — clear the app list.
-                publish_app_list(proxy, false, Vec::new(), None);
-                publish_network_status(proxy, Some(e.status()));
-                // Story 5.1: tell the caller when retrying is pointless so
-                // it can park the auto-reconnect right away.
-                *not_paired = setup_failure_parks_reconnect(&e);
-                return Ok(ClaimedCapture {
-                    capture: idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger),
-                    claim: None,
-                });
+    match device.kind() {
+        SourceKind::GameStream(gs) => {
+            // Story 5.1: the overlay shows the connection state from here on.
+            publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
+            match try_start_gamestream(
+                app_config,
+                feed_index,
+                network_feed,
+                status_tx,
+                app_overrides,
+                proxy,
+                #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+            ) {
+                Ok(capture) => {
+                    publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
+                    return Ok(ClaimedCapture { capture, claim: None });
+                }
+                Err(e) => {
+                    // R3-a/R3-b/R3-c: log the actionable error and fall back to
+                    // an idle capture — the switch still succeeds, the capture
+                    // thread keeps running, and no frames are shown.
+                    error!("GameStream feed '{}' setup failed: {}", device.name, e);
+                    // Story 5.2: no session, no menu — clear the app list.
+                    publish_app_list(proxy, false, Vec::new(), None);
+                    publish_network_status(proxy, Some(e.status()));
+                    // Story 5.1: tell the caller when retrying is pointless so
+                    // it can park the auto-reconnect right away.
+                    *not_paired = setup_failure_parks_reconnect(&e);
+                    return Ok(ClaimedCapture {
+                        capture: idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger),
+                        claim: None,
+                    });
+                }
             }
         }
+        SourceKind::Capture => {}
     }
 
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
@@ -498,9 +502,15 @@ fn try_start_gamestream(
     let device = app_config.devices.get(device_index).ok_or_else(|| {
         NetworkFeedError::Identity(format!("feed index {} out of range", device_index))
     })?;
-    let gs = device.gamestream.as_ref().ok_or_else(|| {
-        NetworkFeedError::Identity(format!("device '{}' has no gamestream config", device.name))
-    })?;
+    let gs = match device.kind() {
+        SourceKind::GameStream(gs) => gs,
+        SourceKind::Capture => {
+            return Err(NetworkFeedError::Identity(format!(
+                "device '{}' has no gamestream config",
+                device.name
+            )));
+        }
+    };
 
     // Stop the previous session before starting a new one (Session has
     // a single-session guard). Dropping the slot runs NetworkFeed::Drop
@@ -663,8 +673,9 @@ fn reconnect_network_feed(
 ) -> Option<VideoCapture> {
     // Not a network feed (config changed under us?) — nothing to reconnect.
     let device = app_config.devices.get(current_feed)?;
-    if device.gamestream.is_none() {
-        return None;
+    match device.kind() {
+        SourceKind::Capture => return None,
+        SourceKind::GameStream(_) => {}
     }
 
     loop {
@@ -821,16 +832,21 @@ fn switch_capture_for_feed(
             if let Some(device) = app_config.devices.get(idx) {
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
-                    if device.gamestream.is_some() {
-                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                    } else if let Err(e) = audio.set_active_device(device_name) {
-                        warn!("Failed to switch audio to '{}': {}", device_name, e);
-                        // A card added while running has no audio stream
-                        // registered until restart: play silence rather than
-                        // leave the previous feed's audio under this video.
-                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                    } else {
-                        debug!("Audio switched to '{}' (feed {})", device_name, idx);
+                    match device.kind() {
+                        SourceKind::GameStream(_) => {
+                            network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                        }
+                        SourceKind::Capture => {
+                            if let Err(e) = audio.set_active_device(device_name) {
+                                warn!("Failed to switch audio to '{}': {}", device_name, e);
+                                // A card added while running has no audio stream
+                                // registered until restart: play silence rather than
+                                // leave the previous feed's audio under this video.
+                                network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                            } else {
+                                debug!("Audio switched to '{}' (feed {})", device_name, idx);
+                            }
+                        }
                     }
                 }
             }
@@ -1112,16 +1128,21 @@ fn spawn_capture_thread(
             if let Some(device) = app_config.devices.get(current_feed) {
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
-                    if device.gamestream.is_some() {
-                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                    } else if let Err(e) = audio.set_active_device(device_name) {
-                        warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
-                        // A card added while running has no audio stream
-                        // registered until restart: play silence rather than
-                        // leave the previous feed's audio under this video.
-                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                    } else {
-                        info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
+                    match device.kind() {
+                        SourceKind::GameStream(_) => {
+                            network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                        }
+                        SourceKind::Capture => {
+                            if let Err(e) = audio.set_active_device(device_name) {
+                                warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
+                                // A card added while running has no audio stream
+                                // registered until restart: play silence rather than
+                                // leave the previous feed's audio under this video.
+                                network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                            } else {
+                                info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
+                            }
+                        }
                     }
                 }
             }
@@ -1268,9 +1289,15 @@ fn spawn_capture_thread(
                     for (new_feed, seq) in switches {
                         // Re-selecting the current feed is a no-op, except for a
                         // GameStream feed whose session has died: that reconnects.
-                        let reconnect = new_feed == current_feed
-                            && network_feed.is_none()
-                            && app_config.devices.get(new_feed).is_some_and(|d| d.gamestream.is_some());
+                        let feed_is_network = match app_config.devices.get(new_feed) {
+                            Some(d) => match d.kind() {
+                                SourceKind::Capture => false,
+                                SourceKind::GameStream(_) => true,
+                            },
+                            None => false,
+                        };
+                        let reconnect =
+                            new_feed == current_feed && network_feed.is_none() && feed_is_network;
                         if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
                             if let Err(rej) = switch_capture_for_feed(
                                 &app_config,
@@ -1317,7 +1344,14 @@ fn spawn_capture_thread(
                         None => continue,
                     };
                     // R6-06: only GameStream feeds may switch apps.
-                    if app_config.devices.get(current_feed).map_or(true, |d| d.gamestream.is_none()) {
+                    let feed_is_network = match app_config.devices.get(current_feed) {
+                        Some(d) => match d.kind() {
+                            SourceKind::Capture => false,
+                            SourceKind::GameStream(_) => true,
+                        },
+                        None => false,
+                    };
+                    if !feed_is_network {
                         debug!(
                             "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
                             app_title, current_feed
@@ -1388,11 +1422,18 @@ fn spawn_capture_thread(
                 // failed at startup or on a switch, or an app switch failed)
                 // reconnects with backoff instead of staying black. Pending feed
                 // switches go first — reconnect_network_feed bails out on them.
+                let feed_is_network = match app_config.devices.get(current_feed) {
+                    Some(d) => match d.kind() {
+                        SourceKind::Capture => false,
+                        SourceKind::GameStream(_) => true,
+                    },
+                    None => false,
+                };
                 if network_feed.is_none()
                     && !reconnect_parked
                     && feed_switch_rx.is_empty()
                     && !shutdown.load(Ordering::Relaxed)
-                    && app_config.devices.get(current_feed).is_some_and(|d| d.gamestream.is_some())
+                    && feed_is_network
                 {
                     match reconnect_network_feed(
                         &app_config,
@@ -2065,12 +2106,15 @@ fn main() {
             // GameStream network feeds have no local audio path — skip them.
             // Their stream audio is registered at runtime by the capture
             // thread (network_feed::sync_network_audio) once connected.
-            if device.gamestream.is_some() {
-                debug!(
-                    "Skipping audio pre-mapping for GameStream network feed '{}' (stream audio starts when it connects)",
-                    device.name
-                );
-                continue;
+            match device.kind() {
+                SourceKind::GameStream(_) => {
+                    debug!(
+                        "Skipping audio pre-mapping for GameStream network feed '{}' (stream audio starts when it connects)",
+                        device.name
+                    );
+                    continue;
+                }
+                SourceKind::Capture => {}
             }
 
             let is_audio_enabled = config.audio_enabled_for(device);
@@ -2139,8 +2183,9 @@ fn main() {
         for device in &config.devices {
             // GameStream network feeds were skipped in the mapping loop above;
             // their stream audio is registered at runtime by the capture thread.
-            if device.gamestream.is_some() {
-                continue;
+            match device.kind() {
+                SourceKind::GameStream(_) => continue,
+                SourceKind::Capture => {}
             }
             if !config.audio_enabled_for(device) {
                 continue;
