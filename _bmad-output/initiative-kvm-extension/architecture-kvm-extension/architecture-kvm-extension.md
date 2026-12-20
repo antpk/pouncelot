@@ -6,7 +6,7 @@ created: 2026-07-05
 
 # Architecture Spine: KVM Extension (Phase 2)
 
-**Project:** Project X — CH9329 serial HID bridge for keyboard/mouse forwarding  
+**Project:** Pouncelot — CH9329 serial HID bridge for keyboard/mouse forwarding  
 **Date:** 2026-07-05  
 **Author:** Winston (Architecture)  
 **Status:** draft  
@@ -20,7 +20,7 @@ The existing architecture treats video as a unidirectional hot path; KVM adds a 
 
 ## 1. Architecture Overview
 
-Phase 2 adds one new crate — `input_forwarder` — to the existing 6-crate workspace, extending Project X from a "see-only" monitoring tool into a full KVM (Keyboard-Video-Mouse) system. The CH9329 serial HID bridge provides bidirectional input; video continues flowing unidirectionally through the established V4L2 → FFmpeg → wgpu pipeline.
+Phase 2 adds one new crate — `input_forwarder` — to the existing 6-crate workspace, extending Pouncelot from a "see-only" monitoring tool into a full KVM (Keyboard-Video-Mouse) system. The CH9329 serial HID bridge provides bidirectional input; video continues flowing unidirectionally through the established V4L2 → FFmpeg → wgpu pipeline.
 
 The `input_forwarder` crate owns all KVM concerns: serial port I/O, CH9329 protocol framing, keyboard/mouse command encoding, toggle gesture detection, and per-target control state. It communicates with the rest of the system through well-defined interfaces only — no shared mutable state between the video pipeline and KVM.
 
@@ -39,7 +39,7 @@ The following constraints from the MVP architecture are **retained unchanged**. 
 | **IR-05** | Crossbeam bounded channels for frame data flow between pipeline threads | `core_pipeline` | MVP Architecture, AD-Hybrid Threading |
 | **IR-06** | Device paths use `/dev/v4l/by-id/` symlinks (not raw device nodes) | `device_manager`, config | Epic 3.1, delivery matrix FR7 |
 | **IR-07** | Serial port paths use `/dev/serial/by-id/` symlinks (not `/dev/ttyUSB*`) | New: `input_forwarder` | PRD §7.3, research §5 |
-| **IR-08** | All configuration via YAML in `~/.config/project-x/config.yaml`, parsed by `project-x-config` crate | Config subsystem | Epic 5.1, MVP Architecture AD-Configuration |
+| **IR-08** | All configuration via YAML in `~/.config/pouncelot/config.yaml`, parsed by `pouncelot-config` crate | Config subsystem | Epic 5.1, MVP Architecture AD-Configuration |
 | **IR-09** | Windowing via winit + wgpu + egui on a decorationless window (X11 + Wayland) | `windowing` crate | Epic 6, PRD v2 reconciliation |
 | **IR-10** | Single-process architecture — no daemon, no IPC, no UDS sockets | Entire project | PRD v2 reconciliation AD-IPC Pattern |
 
@@ -53,7 +53,7 @@ These constraints are specific to the KVM extension. They exist because two inde
 
 | # | AD | Rule | Binds | Prevents |
 |---|----|------|-------|----------|
-| **AD-01** | New crate: `input_forwarder` at workspace root (alongside existing 6 crates) | A standalone workspace member; depends on `project-x-types` and `project-x-config`. Depends on `windowing` only through a thin trait interface (see AD-05). | Clear ownership of all KVM logic in one crate. Serial port dependency scoped to this crate alone. | Splitting CH9329 protocol across multiple crates, or embedding serial I/O in `device_manager` (wrong concern) or `windowing` (blocks video pipeline). |
+| **AD-01** | New crate: `input_forwarder` at workspace root (alongside existing 6 crates) | A standalone workspace member; depends on `pouncelot-types` and `pouncelot-config`. Depends on `windowing` only through a thin trait interface (see AD-05). | Clear ownership of all KVM logic in one crate. Serial port dependency scoped to this crate alone. | Splitting CH9329 protocol across multiple crates, or embedding serial I/O in `device_manager` (wrong concern) or `windowing` (blocks video pipeline). |
 | **AD-02** | No dependencies from existing crates on `input_forwarder` | One-way dependency: `cli_interface` → `input_forwarder`; all other crates remain unaware of KVM. | Backward compatibility — the MVP continues to build and run without any KVM code present. A user who configures KVM but doesn't have a CH9329 still gets "see-only" behavior with no errors. | Existing crates depending on `input_forwarder` at compile time, causing the KVM crate to be mandatory in all builds. |
 
 ### 3.2 Threading Model
@@ -76,9 +76,9 @@ These constraints are specific to the KVM extension. They exist because two inde
 
 | # | AD | Rule | Binds | Prevents |
 |---|----|------|-------|----------|
-| **AD-09** | Per-target KVM config in `project-x-config` | KVM settings live under each target's YAML entry as a `kvm` block with fields: `enabled`, `serial_port`, `baud_rate`, `toggle_window` (seconds), `default_mode`. Missing `kvm` block or `enabled: false` = see-only mode — CH9329 port is never opened. | Configuration schema alignment between Phase 1 and Phase 2; clear defaults when KVM is absent from a target entry. | Ad-hoc configuration paths, or config that breaks backward compatibility with existing MVP YAML files (missing `kvm` block must not cause a parse error). |
+| **AD-09** | Per-target KVM config in `pouncelot-config` | KVM settings live under each target's YAML entry as a `kvm` block with fields: `enabled`, `serial_port`, `baud_rate`, `toggle_window` (seconds), `default_mode`. Missing `kvm` block or `enabled: false` = see-only mode — CH9329 port is never opened. | Configuration schema alignment between Phase 1 and Phase 2; clear defaults when KVM is absent from a target entry. | Ad-hoc configuration paths, or config that breaks backward compatibility with existing MVP YAML files (missing `kvm` block must not cause a parse error). |
 | **AD-10** | Egui event interception in `windowing` crate | The winit event loop checks `ctx.wants_keyboard_input()`. When egui is **not** consuming keyboard input and KVM is active, `input_forwarder::KvmController` forwards the event. Mouse events are always forwarded to `input_forwarder` when KVM control is enabled (regardless of egui focus). | Input forwarding respects the existing egui interaction model — typing in an overlay text field does not reach the target machine. | Bypassing egui's input filter, causing keystrokes to both render in egui and forward to the target simultaneously. |
-| **AD-11** | Toggle gesture: triple-Ctrl within configurable time window | Detect three separate `Ctrl` key-down events within `toggle_window` seconds (default 1.0s). The toggle only fires when the Project X window has focus. Toggle state (passive ↔ active) is per-target and independent. Rapid repeated toggling is supported — each gesture flips state. | A single Ctrl press during normal typing does not toggle KVM. Clear, intentional control transitions with visual confirmation. | Accidental toggles from holding Ctrl or fast typing near a modifier key; global keyboard hook that fires outside the Project X window. |
+| **AD-11** | Toggle gesture: triple-Ctrl within configurable time window | Detect three separate `Ctrl` key-down events within `toggle_window` seconds (default 1.0s). The toggle only fires when the Pouncelot window has focus. Toggle state (passive ↔ active) is per-target and independent. Rapid repeated toggling is supported — each gesture flips state. | A single Ctrl press during normal typing does not toggle KVM. Clear, intentional control transitions with visual confirmation. | Accidental toggles from holding Ctrl or fast typing near a modifier key; global keyboard hook that fires outside the Pouncelot window. |
 | **AD-12** | Wiring entry point: `cli_interface` binary | `input_forwarder::KvmController` is instantiated in `cli_interface`, initialized with config, and its `mpsc::Sender` is passed to the egui event loop via a callback/closure. The controller must be dropped cleanly before application exit; serial port must be closed. | Centralized lifecycle management — startup, toggle, disconnect, reconnect, and shutdown all flow through `cli_interface`. | Leaking the serial port handle, or creating multiple `KvmController` instances (which would cause "port busy" errors). |
 
 ### 3.5 Latency and Testing
@@ -94,10 +94,10 @@ These constraints are specific to the KVM extension. They exist because two inde
 
 ```
 ┌───────────────────────────────────────────────────────────────────┐
-│                         Project X Workspace                        │
+│                         Pouncelot Workspace                        │
 │                                                                    │
 │  ┌──────────────┐    ┌──────────────┐    ┌───────────────────┐   │
-│  │ project-x-    │    │ project-x-   │    │ core_pipeline     │   │
+│  │ pouncelot-    │    │ pouncelot-   │    │ core_pipeline     │   │
 │  │ types        │◄───┤ config       │    │                   │   │
 │  │              │    │              │    │ V4L2 → FFmpeg     │   │
 │  └──────┬───────┘    └──────┬───────┘    │ → YUV → wgpu      │   │
@@ -139,7 +139,7 @@ These constraints are specific to the KVM extension. They exist because two inde
 Dependency direction:
   cli_interface     → input_forwarder (wiring, controller lifecycle)
   windowing         → input_forwarder (event forwarding to KvmController)
-  input_forwarder   → project-x-types (shared types), project-x-config (KVM config schema)
+  input_forwarder   → pouncelot-types (shared types), pouncelot-config (KVM config schema)
   All other crates → NO dependency on input_forwarder (backward compatible)
 
 Data flow:
@@ -197,7 +197,7 @@ Data flow:
 
 ## 6. Configuration Integration
 
-KVM settings are added as an **optional** sub-block within each target entry in `~/.config/project-x/config.yaml`. The `project-x-config` crate must handle the new schema without breaking existing MVP configurations:
+KVM settings are added as an **optional** sub-block within each target entry in `~/.config/pouncelot/config.yaml`. The `pouncelot-config` crate must handle the new schema without breaking existing MVP configurations:
 
 ```yaml
 targets:
@@ -211,17 +211,17 @@ targets:
       default_mode: "relative"  # "relative" (MVP) or "absolute" (deferred)
 ```
 
-**Serialization rules (`project-x-config`):**
+**Serialization rules (`pouncelot-config`):**
 - `kvm.enabled` defaults to `false` when absent (serde `default`).
 - `kvm.serial_port` is optional (`Option<String>`); required when `enabled: true`.
 - `kvm.baud_rate` defaults to 115200 if omitted.
 - `kvm.toggle_window` defaults to 1.0 seconds if omitted; must be in range (0.1, 10.0).
 - Parsing MUST NOT fail if a target entry has no `kvm` block — existing MVP configs continue to parse without errors.
-- The `KvmConfig` struct lives in `project-x-config`, but the `KvmController` lives in `input_forwarder`. Wiring happens in `cli_interface`.
+- The `KvmConfig` struct lives in `pouncelot-config`, but the `KvmController` lives in `input_forwarder`. Wiring happens in `cli_interface`.
 
 **Config flow:**
 ```
-YAML file ──serde_yaml_ng──► project-x-config::TargetConfig (includes KvmConfig?)
+YAML file ──serde_yaml_ng──► pouncelot-config::TargetConfig (includes KvmConfig?)
                               │
                               ▼
                        cli_interface reads config at startup
