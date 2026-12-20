@@ -236,8 +236,8 @@ Pouncelot does one thing (display a video feed with minimal latency) and does it
 
 ## 8. Appendix: Raw Data References
 
-- Pouncelot benchmark data: `_bmad-output/implementation-artifacts/baseline-performance.md`
-- Pouncelot architecture: `_bmad-output/planning-artifacts/architecture.md`
+- Pouncelot benchmark data: `_bmad-output/initiative-capture-utility/tickets/epic-performance-optimization/evidence/baseline-performance.md`
+- Pouncelot architecture: `_bmad-output/initiative-capture-utility/architecture-capture-utility/architecture-capture-utility.md`
 - PRD latency requirements: `sub-15ms` (hard failure >100ms, evaluation zone 50–100ms)
 - OBS V4L2 source code: `github.com/obsproject/obs-studio/plugins/linux-v4l2/v4l2-input.c`
 - OBS libobs core: `github.com/obsproject/obs-studio/libobs/`
