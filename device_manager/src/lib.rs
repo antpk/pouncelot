@@ -13,6 +13,7 @@ pub mod modes;
 pub mod monitor;
 pub mod pickers;
 pub mod registry;
+pub mod secret_store;
 
 // Re-export public types at crate root for convenience
 pub use config::{

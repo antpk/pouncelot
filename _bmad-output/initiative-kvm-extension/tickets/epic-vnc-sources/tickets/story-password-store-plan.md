@@ -68,13 +68,21 @@ Lines checked at dc8d11a.
 
 **Execution:**
 - [x] 1. `pouncelot-config/src/lib.rs` -- add `id: Option<String>` to `ConfigDevice` (skipped when `None`) with `ensure_id()` that sets a random 128-bit hex id when missing, and `AppConfig.secrets: SecretsConfig { store: SecretStoreKind }` (`keyring` default, `file`), skipped on save while it is the default -- E09-REQ-14, 17. Update every `ConfigDevice` literal the compiler reports and `windowing/src/live_apply.rs` as in the Code Map. Tests for the two config rows.
-- [ ] 2. `device_manager/src/secret_store.rs` (new; register in `lib.rs`), `device_manager/src/app_paths.rs`, `device_manager/Cargo.toml` -- `Password` (redacted `Debug`/`Display`, zeroed on drop), `SecretStore` with `save`, `load`, `remove` for both kinds, and `SecretError` -- E09-REQ-14, 15, 16. Tests for every matrix row; the keyring rows run against a session bus address that does not exist, so no real keyring is touched.
+- [x] 2. `device_manager/src/secret_store.rs` (new; register in `lib.rs`), `device_manager/src/app_paths.rs`, `device_manager/Cargo.toml` -- `Password` (redacted `Debug`/`Display`, zeroed on drop), `SecretStore` with `save`, `load`, `remove` for both kinds, and `SecretError` -- E09-REQ-14, 15, 16. Tests for every matrix row; the keyring rows run against a session bus address that does not exist, so no real keyring is touched.
 
 **Acceptance Criteria:**
 - E09-REQ-16: IF the keyring call fails for any reason, THEN the error shall say whether the keyring is missing, locked or refused, and no file shall be created.
 - INV-1: The module documentation shall state that calls may block and must run off the event-loop thread.
 
 ## Implementation Notes
+
+- 2026-12-20, tasks 1+2 (task 1 in 820b676, task 2 in the commit that carries these notes):
+  - **Library choice (Design Notes):** `keyring` 4.2.0 with its `v1` feature, plus `keyring-core` 1.0 named directly (the labelled entry `Entry::new_with_modifiers` and the `Error` variants) and `secret-service` 5.2 named directly (error downcasting only, `default-features = false`). On Linux the `v1` feature resolves to exactly the zbus Secret Service store the Design Notes ask for -- `zbus-secret-service-keyring-store` 1.0.1 with `crypto-rust`; the apple/windows stores `v1` also names in keyring's manifest are target-gated off there (`cfg(target_os = ...)` in keyring's Cargo.toml), confirmed with `cargo tree -p device_manager`. `secret-service` stays at 5.2, not 6: the downcast to `secret_service::Error` only matches the crate version keyring's store was built against.
+  - **`cargo tree` result (Verification):** `CARGO_TARGET_DIR=target/host cargo tree -p device_manager -i tokio` -> `error: package ID specification "tokio" did not match any packages`, i.e. no tokio runtime is pulled in; the zbus store runs on the async-io/blocking stack only.
+  - **Lock-file repair:** adding the zbus stack made cargo re-resolve `bindgen` 0.73.2 onto `syn` 3.0.10, which no longer type-checked against `prettyplease` 0.2.37 (syn 2): E0277 `the trait bound \`syn::file::File: syn::parse_quote::ParseQuote\` is not satisfied` at bindgen's lib.rs:1017, breaking `make native-check`. `prettyplease` cannot move to 0.3.0 (`wit-bindgen-rust-macro` 0.51.0 requires `^0.2.20`), so the two zbus dependencies that pulled syn 3 were pinned back with `cargo update -p async-recursion --precise 1.1.1` and `cargo update -p async-trait --precise 0.1.89`; bindgen is back on syn 2.0.117 and the whole workspace compiles.
+  - Keyring errors are classified by downcasting the wrapped `secret_service::Error`: `Locked`/`NoResult` -> locked, `Prompt`/`PromptDisconnected` -> refused, `Unavailable` -> unavailable, anything else -> failed; the one-time store-initialisation failure (`NoDefaultStore`) quotes `keyring::Entry::store_status()` as the reason. The no-service tests point `DBUS_SESSION_BUS_ADDRESS` at a nonexistent socket, so no real keyring is touched; the real-keyring round trip is `#[ignore]`d and was not run here (manual check on a desktop session).
+  - The file-mode refusal checks the group/other bits (`mode & 0o077`): a file wider than 0600 is refused with its path and never fixed silently; a narrower owner-only mode is not "wider" and stays usable.
+  - Tests: device_manager 123 passed / 1 ignored; `DISPLAY=:99 make native-test` all 27 suites green (windowing 559, pouncelot-config 41, core_pipeline 193, cli_interface 43, ...); `make native-check` clean.
 
 ## Plan Change Log
 
