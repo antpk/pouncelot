@@ -1,8 +1,10 @@
-# Project X
+# Pouncelot
 
-Low-latency multi-source video capture and display application built in Rust.
+Pouncelot — say "pounce a lot" — is a Linux viewer for capture cards and remote streams, with keyboard and mouse control.
 
 Capture from V4L2 devices (capture cards, webcams), process frames via FFmpeg with zero-copy buffers, and render through WGPU with a target end-to-end latency of 15ms. Switch between feeds instantly using keyboard shortcuts or mouse edge detection.
+
+Pouncelot was called Project X until December 2026.
 
 ## Table of Contents
 
@@ -28,7 +30,7 @@ Capture from V4L2 devices (capture cards, webcams), process frames via FFmpeg wi
 make build
 
 # 2. Run with default configuration
-podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x
+podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
 
 # 3. Build the AppImage distribution
 make dist
@@ -40,7 +42,7 @@ That's it. You're running. See [Configuration](#configuration) to connect your c
 
 ## What It Does
 
-Project X monitors multiple video sources simultaneously with minimal latency. It's designed for scenarios where you need to:
+Pouncelot monitors multiple video sources simultaneously with minimal latency. It's designed for scenarios where you need to:
 
 - **Watch multiple camera feeds** — capture cards, webcams, or any V4L2 device
 - **Switch between sources instantly** — numeric keys (0–9), Tab/Shift+Tab cycling, or mouse hover at screen edges
@@ -61,7 +63,7 @@ Project X monitors multiple video sources simultaneously with minimal latency. I
 
 ## Architecture
 
-Project X is a Rust workspace with five crates. The application runs on a two-thread model:
+Pouncelot is a Rust workspace with five crates. The application runs on a two-thread model:
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
@@ -94,10 +96,10 @@ Project X is a Rust workspace with five crates. The application runs on a two-th
 
 | Crate | Description |
 |---|---|
-| `cli_interface` | Binary entry point (`project-x`). Orchestrates all components, runs the winit event loop. |
+| `cli_interface` | Binary entry point (`pouncelot`). Orchestrates all components, runs the winit event loop. |
 | `core_pipeline` | FFmpeg-based video capture, YUV→RGB conversion, zero-copy buffer pool, frame pipeline. |
 | `device_manager` | V4L2 device discovery, hot-plug monitoring, configuration loading and validation. |
-| `project-x-types` | Shared types, enums, and configuration structures used across all crates. |
+| `pouncelot-types` | Shared types, enums, and configuration structures used across all crates. |
 | `windowing` | WGPU rendering pipeline, decorationless window management, mouse edge detection. |
 
 ### Data Flow
@@ -127,7 +129,7 @@ System-level dependencies are pre-installed in the container image. On the host,
 ### Makefile Targets
 
 ```bash
-make build          # Build the container image (podman build -t project-x-build .)
+make build          # Build the container image (podman build -t pouncelot-build .)
 make check          # Run cargo check inside the container (fast, no test execution)
 make test           # Run all tests inside the container (with Xvfb)
 make dev-test ARGS="test_name"  # Run tests with host device mounts (/dev/video0)
@@ -145,22 +147,22 @@ make clean-appimage # Remove AppImage build artifacts only
 make dist
 ```
 
-This produces `project-x-0.1.0-x86_64.AppImage` in the project root. The build uses `linuxdeploy` and `appimagetool` from the `tools/` directory.
+This produces `pouncelot-0.1.0-x86_64.AppImage` in the project root. The build uses `linuxdeploy` and `appimagetool` from the `tools/` directory.
 
 ### Running as a Systemd Service
 
-For unattended monitoring scenarios, Project X can run as a system service managed by systemd. A ready-to-use unit file is provided at `scripts/project-x.service`.
+For unattended monitoring scenarios, Pouncelot can run as a system service managed by systemd. A ready-to-use unit file is provided at `scripts/pouncelot.service`.
 
 #### Installation Steps
 
 ```bash
 # 1. Copy the binary and config to the installation directory
-sudo mkdir -p /opt/project-x
-cp target/release/project-x /opt/project-x/
-cp sample_config.yaml /opt/project-x/config.yaml
+sudo mkdir -p /opt/pouncelot
+cp target/release/pouncelot /opt/pouncelot/
+cp sample_config.yaml /opt/pouncelot/config.yaml
 
 # 2. Copy the systemd unit file
-sudo cp scripts/project-x.service /etc/systemd/system/project-x@.service
+sudo cp scripts/pouncelot.service /etc/systemd/system/pouncelot@.service
 # Note the @ — this is a template unit for multi-instance support
 
 # 3. Reload systemd to pick up the new unit
@@ -171,18 +173,18 @@ sudo systemctl daemon-reload
 
 ```bash
 # Start as the current user (uses %i = username from the instance name)
-sudo systemctl start project-x-$(whoami).service
+sudo systemctl start pouncelot-$(whoami).service
 
 # Enable auto-start on boot
-sudo systemctl enable project-x-$(whoami).service
+sudo systemctl enable pouncelot-$(whoami).service
 
 # Check status
-sudo systemctl status project-x-$(whoami).service
+sudo systemctl status pouncelot-$(whoami).service
 ```
 
 #### Configuration
 
-The unit file uses these key parameters (edit `/etc/systemd/system/project-x@.service` to change):
+The unit file uses these key parameters (edit `/etc/systemd/system/pouncelot@.service` to change):
 
 | Parameter | Default | Description |
 |---|---|---|
@@ -200,46 +202,54 @@ The unit file uses these key parameters (edit `/etc/systemd/system/project-x@.se
 
 ```bash
 # View live logs
-sudo journalctl -u project-x-$(whoami).service -f
+sudo journalctl -u pouncelot-$(whoami).service -f
 
 # View last 100 lines
-sudo journalctl -u project-x-$(whoami).service -n 100
+sudo journalctl -u pouncelot-$(whoami).service -n 100
 
 # View since a specific time
-sudo journalctl -u project-x-$(whoami).service --since "1 hour ago"
+sudo journalctl -u pouncelot-$(whoami).service --since "1 hour ago"
 ```
 
 #### Alternative Supervisors
 
-If you're not using systemd, Project X works with any process supervisor:
+If you're not using systemd, Pouncelot works with any process supervisor:
 
 **supervisord** (Python-based):
 ```ini
-[program:project-x]
-command=/opt/project-x/project-x
-directory=/opt/project-x
+[program:pouncelot]
+command=/opt/pouncelot/pouncelot
+directory=/opt/pouncelot
 autostart=true
 autorestart=true
 startretries=5
-stderr_logfile=/var/log/project-x/err.log
-stdout_logfile=/var/log/project-x/out.log
+stderr_logfile=/var/log/pouncelot/err.log
+stdout_logfile=/var/log/pouncelot/out.log
 ```
 
 **s6-overlay:**
 ```bash
 # Add a s6-service directory with:
-# s6-svscan → s6-fdholder→ project-x (with appropriate timeouts and restart policies)
+# s6-svscan → s6-fdholder→ pouncelot (with appropriate timeouts and restart policies)
 ```
 
-> **Note:** For multi-instance setups (monitoring different device sets), use the template unit with different instance names: `project-x-user1.service`, `project-x-user2.service`, etc. Each instance uses its own config file under `/opt/project-x/`.
+> **Note:** For multi-instance setups (monitoring different device sets), use the template unit with different instance names: `pouncelot-user1.service`, `pouncelot-user2.service`, etc. Each instance uses its own config file under `/opt/pouncelot/`.
 
 ---
 
 ## Configuration
 
-Configuration is loaded from `~/.config/project-x/config.yaml` at startup. Changes take effect on the next launch — no recompilation needed.
+Configuration is loaded from `~/.config/pouncelot/config.yaml` at startup. Changes take effect on the next launch — no recompilation needed.
 
 All fields have sensible defaults. Only override what you need. Missing fields fall back to defaults automatically.
+
+### Upgrading from Project X
+
+- On first start, if only the old `~/.config/project-x/` folder exists, Pouncelot copies `config.yaml`, `state.yaml`, and `gamestream/` (the Sunshine pairings) into `~/.config/pouncelot/`.
+- The old folder is not changed, so an old Project X AppImage keeps working. Afterwards the two folders are independent — later changes in one do not reach the other.
+- If the copy fails, Pouncelot stops with an error instead of starting without the pairings.
+- The old `PROJECT_X_*` environment variables still work, but the `POUNCELOT_*` names win.
+- Old and new copies can run side by side: they still share the same device-lock folder, so each copy sees which capture card or serial port the other one is using.
 
 ### Configuration Reference
 
@@ -370,17 +380,17 @@ audio:
 
 ### Getting Started with Configuration
 
-Start Project X without a config file and it shows a welcome screen: tick the
+Start Pouncelot without a config file and it shows a welcome screen: tick the
 detected capture cards, add remote PCs, and "Save and start" writes
-`~/.config/project-x/config.yaml` and restarts. Everything can be changed later
+`~/.config/pouncelot/config.yaml` and restarts. Everything can be changed later
 in the settings panel (F12). To edit YAML by hand instead:
 
 ```bash
 # Write the commented sample (never overwrites an existing config)
-project-x --generate-config
+pouncelot --generate-config
 
 # Or: 1. Copy the sample config
-cp sample_config.yaml ~/.config/project-x/config.yaml
+cp sample_config.yaml ~/.config/pouncelot/config.yaml
 
 # 2. Edit it — update device paths, window size, etc.
 #    Only change what you need; everything else uses defaults.
@@ -392,7 +402,7 @@ cp sample_config.yaml ~/.config/project-x/config.yaml
 
 ### Supported Devices
 
-The table below covers all capture devices formally tested with project-x. "Verified" means the device was tested end-to-end (capture → decode → convert → render) and confirmed working at the listed specifications.
+The table below covers all capture devices formally tested with pouncelot. "Verified" means the device was tested end-to-end (capture → decode → convert → render) and confirmed working at the listed specifications.
 
 | Device | Connection | Best Format | 1440p @ 60fps | 1080p @ 60fps | Audio Support |
 |---|---|---|---|---|---|
@@ -428,7 +438,7 @@ All MacroSilicon-based devices may benefit from MJPEG fallback if YUYV negotiati
 
 1. **List V4L2 devices:**
    ```bash
-   project-x --list-devices
+   pouncelot --list-devices
    ```
    This prints all detected V4L2 video nodes with their `/dev/v4l/by-id/` symlink paths, names, and supported formats.
 
@@ -438,7 +448,7 @@ All MacroSilicon-based devices may benefit from MJPEG fallback if YUYV negotiati
    ```
    Use these `by-id` symlinks in your config — they stay consistent across reboots even when raw `/dev/videoN` nodes reorder (common with hot-plugged USB devices).
 
-3. **Configure the device:** Copy its `by_id` path into `~/.config/project-x/config.yaml` under `devices[].by_id` and set `preferred_format` to your choice from the table above.
+3. **Configure the device:** Copy its `by_id` path into `~/.config/pouncelot/config.yaml` under `devices[].by_id` and set `preferred_format` to your choice from the table above.
 
 > **Tip:** If your capture card doesn't appear in the list, verify:
 > - The device is connected and powered (HDMI source is active)
@@ -452,36 +462,36 @@ All MacroSilicon-based devices may benefit from MJPEG fallback if YUYV negotiati
 ### Running the Application
 
 ```bash
-# With default config (~/.config/project-x/config.yaml)
-podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x
+# With default config (~/.config/pouncelot/config.yaml)
+podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
 
 # With a custom config path
-PROJECT_X_CONFIG=/path/to/config.yaml podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x
+POUNCELOT_CONFIG=/path/to/config.yaml podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
 
 # With mock capture mode (no hardware device needed — for testing)
-PROJECT_X_MOCK=1 podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x
+POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
 ```
 
 ### Environment Variables
 
 | Variable | Description | Example |
 |---|---|---|
-| `PROJECT_X_CONFIG` | Path to custom config file | `PROJECT_X_CONFIG=./my-config.yaml` |
-| `PROJECT_X_MOCK` | Enable mock capture (no hardware) | `PROJECT_X_MOCK=1` |
+| `POUNCELOT_CONFIG` | Path to custom config file | `POUNCELOT_CONFIG=./my-config.yaml` |
+| `POUNCELOT_MOCK` | Enable mock capture (no hardware) | `POUNCELOT_MOCK=1` |
 
 ### Benchmark Mode
 
-Run a latency benchmark to measure pipeline throughput. The benchmark runs in either mock mode (`PROJECT_X_MOCK=1`) or real hardware mode, collecting end-to-end latency samples and reporting P50/P95/P99 percentiles.
+Run a latency benchmark to measure pipeline throughput. The benchmark runs in either mock mode (`POUNCELOT_MOCK=1`) or real hardware mode, collecting end-to-end latency samples and reporting P50/P95/P99 percentiles.
 
 ```bash
 # Mock capture (headless — no hardware needed)
-PROJECT_X_MOCK=1 podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x -- --benchmark
+POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot -- --benchmark
 
 # With custom FPS and duration
-PROJECT_X_MOCK=1 podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x -- --benchmark --fps 60 --duration 5.0
+POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot -- --benchmark --fps 60 --duration 5.0
 
 # Real hardware capture (requires /dev/video0 mounted)
-podman run --rm -v $(PWD):/app:Z -v /dev/v4l:/dev/v4l:Z project-x-build cargo run --bin project-x -- --benchmark
+podman run --rm -v $(PWD):/app:Z -v /dev/v4l:/dev/v4l:Z pouncelot-build cargo run --bin pouncelot -- --benchmark
 ```
 
 | Flag | Default | Description |
@@ -583,7 +593,7 @@ make test-windowing
 
 ```bash
 # Build with telemetry enabled
-podman run --rm -v $(PWD):/app:Z project-x-build cargo run --bin project-x --features telemetry
+podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot --features telemetry
 ```
 
 ### AppImage Building
@@ -596,14 +606,14 @@ The AppImage build script (`scripts/build-appimage.sh`) uses:
 make appimage    # or: make dist
 ```
 
-Output: `project-x-0.1.0-x86_64.AppImage`
+Output: `pouncelot-0.1.0-x86_64.AppImage`
 
 ---
 
 ## Project Structure
 
 ```
-project-x/
+project-x-capture/
 ├── Cargo.toml                  # Workspace root
 ├── Cargo.lock
 ├── Dockerfile                  # Container build definition
@@ -627,7 +637,7 @@ project-x/
 │   └── src/
 │       └── lib.rs
 │
-├── project-x-types/            # Shared types
+├── pouncelot-types/            # Shared types
 │   ├── Cargo.toml
 │   └── src/
 │       └── lib.rs
@@ -679,7 +689,7 @@ Ensure a display server is running (X11 or Wayland). The application uses winit 
 
 ### Mock mode not working
 
-Set the environment variable: `PROJECT_X_MOCK=1` before running. This disables hardware capture and generates synthetic frames for testing.
+Set the environment variable: `POUNCELOT_MOCK=1` before running. This disables hardware capture and generates synthetic frames for testing.
 
 ### AppImage build fails
 
