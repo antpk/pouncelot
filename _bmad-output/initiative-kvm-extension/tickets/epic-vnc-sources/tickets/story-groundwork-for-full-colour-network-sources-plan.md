@@ -11,7 +11,7 @@ risk: medium
 review: quick
 review_source: pinned
 lenses_ran: [quick]
-review_loop_iteration: 0
+review_loop_iteration: 1
 context: [AGENTS.md]
 ---
 
@@ -101,11 +101,31 @@ Lines checked at ac7b195.
 
 ## Plan Change Log
 
+- Review 1 (2026-12-20), finding O1: `next_frame_rgba` returned `Ok(None)` both for "no full-colour path" and for "no frame yet", so a full-colour source with no frame fell through to the NV12 and Video paths, and only `next_frame` could report no-frame or end of stream. Amended Design Notes: the method returns an outcome enum shaped like `RawNv12Outcome` (frame, no frame, not available, failed); "no frame" becomes `NoFrameYet`, or `EndOfStream` when `is_end_of_stream()`. Known-bad state avoided: a VNC/SPICE/RDP driver that must also implement `next_frame` and waits twice per cycle. Only the task-2 trait method and its caller change. KEEP: everything else in tasks 1-7, including the RGBA size check, `waits_for_frames`, `LatestFrameSender` and all tests.
+
 ## Review Triage Log
+
+Pass 1 (lenses: quick, run three times: Opus, Qwen, Helium). Helium: no findings. Counts: medium 2, low 7, false 2.
+
+| # | Source | Finding | Verdict | Route | Evidence / action |
+|---|---|---|---|---|---|
+| O1 | Opus | `next_frame_rgba` `Ok(None)` is ambiguous | medium | bad_plan | Design gap, see Plan Change Log; task-2 method re-derived |
+| O2 | Opus | No test that the loop skips or keeps the 100 ms sleep | low | patch | Move the decision into a small function and test both rows |
+| O3 | Opus | Window wake after a swap not tested | low | reject | Needs a live event loop; covered by inspection, as the plan allows |
+| O4 | Opus | Non-string YAML key in a device now fails the load | low | patch | Flattened map keys must be strings; key the map by YAML value instead |
+| O5 | Opus+Qwen | `eprintln!` in `windowing/src/renderer.rs` test | low | patch | AGENTS.md rule; use `log` or return quietly |
+| O6 | Opus | GPU test copies the pipeline set-up and uses only 0/255 | medium | patch | `new_with_device_queue` needs a surface, so share a private pipeline builder between production and the test, and use mid-range values |
+| O7 | Opus | `remote_editor.rs:657` `let … else` on `gamestream` | false | reject | Mutable data access in an editor the caller only opens for GameStream; the caller's kind decision is already an exhaustive match (`settings_panel.rs:1517`) |
+| O8 | Opus | Every unknown key called a "source block" | low | patch | Say "unrecognised setting(s)" |
+| O9 | Opus | Full-colour frames miss telemetry events | false | reject | The NV12 fast path skips them the same way; consistent with existing behaviour |
+| Q1 | Qwen | Exit-condition comment still lists "renderer exit" (`main.rs` ~1671) | low | patch | Update comment |
+| Q2 | Qwen | "blocking send() … never drops" comment (`main.rs` ~1159) | low | patch | Update comment |
+| Q3 | Qwen | `waits_for_frames` doc says GameStream reports no-frame at once | low | patch | It waits 100 ms; say it stays `false` to keep its behaviour unchanged |
 
 ## Design Notes
 
 - **Newest frame.** The sender keeps a clone of the receiver. On `Full` it takes the old frame out and sends again; there is only one producer, so this ends. It must wake the window after every send, also after a swap: the window may have drained the channel between the take and the send. Holding a receiver means `Disconnected` can no longer happen, so the thread ends through the shutdown flag, which is set as soon as the window loop returns. Update the comments that say otherwise.
+- **`next_frame_rgba`** returns `RgbaOutcome { Frame(w, h, bytes), NoFrame, Unavailable, Failed(String) }`, default `Unavailable`, mapped in `capture_and_split_planes` exactly like `RawNv12Outcome`.
 - **`waits_for_frames`** means "`NoFrame` is only returned after waiting for data". GameStream stays `false`, so its behaviour does not change.
 - **Alpha** is the producer's job: the trait's documentation says tightly packed RGBA8 with alpha 255. Do not scan frames to check it.
 - **`kind()`** returns `GameStream` when the block is present, else `Capture`. Validation still rejects both and neither.
