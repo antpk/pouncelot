@@ -142,10 +142,23 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
             )]));
         }
         if !has_by_id && !has_gamestream {
-            return Err(ConfigError::ValidationError(vec![format!(
-                "device '{}': missing feed source — set by_id (V4L2 capture card) or a gamestream block",
-                device.name
-            )]));
+            // E09-REQ-04: when the device carries keys this version does not
+            // know (e.g. a `vnc:` block), name them — that block is the
+            // likely reason the feed source is missing.
+            let message = if device.unknown.is_empty() {
+                format!(
+                    "device '{}': missing feed source — set by_id (V4L2 capture card) or a gamestream block",
+                    device.name
+                )
+            } else {
+                format!(
+                    "device '{}': unrecognised source block{} {} — this version of Pouncelot supports by_id (capture card) or gamestream",
+                    device.name,
+                    if device.unknown.len() == 1 { "" } else { "s" },
+                    format_unknown_keys(device.unknown.keys()),
+                )
+            };
+            return Err(ConfigError::ValidationError(vec![message]));
         }
         if let Some(ref gamestream) = device.gamestream {
             if let Err(errors) = gamestream.validate() {
@@ -155,6 +168,17 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
                     errors.join(", ")
                 )]));
             }
+        }
+        // E09-REQ-20: a known source plus unrecognised keys loads fine —
+        // warn once per device, naming the keys. The keys are kept and
+        // written back on save by `ConfigDevice::unknown`.
+        if !device.unknown.is_empty() {
+            log::warn!(
+                "device '{}': unrecognised config key{} {} ignored by this version of Pouncelot",
+                device.name,
+                if device.unknown.len() == 1 { "" } else { "s" },
+                format_unknown_keys(device.unknown.keys()),
+            );
         }
     }
 
@@ -569,6 +593,128 @@ mod tests {
                 device.gamestream.is_none(),
                 "sample devices are V4L2 capture cards: {}",
                 device.name
+            );
+        }
+    }
+
+    // ============================================================
+    // Story 9.1 groundwork: unknown device keys (E09-REQ-04, E09-REQ-20)
+    // ============================================================
+
+    /// Messages recorded by [`CapturingLogger`] below.
+    static CAPTURED: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+        std::sync::OnceLock::new();
+
+    fn captured_messages() -> &'static std::sync::Mutex<Vec<String>> {
+        CAPTURED.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// Records every log message so a test can assert on warnings. No other
+    /// test in this crate installs a logger, and tests run single-threaded,
+    /// so installing it once is safe.
+    struct CapturingLogger;
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if let Some(messages) = CAPTURED.get() {
+                if let Ok(mut messages) = messages.lock() {
+                    messages.push(format!("{}: {}", record.level(), record.args()));
+                }
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Installs [`CapturingLogger`] as the global logger, once per process.
+    fn install_capturing_logger() {
+        static LOGGER: CapturingLogger = CapturingLogger;
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            // `set_logger` needs no `std` feature of the log crate.
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+    }
+
+    #[test]
+    fn load_config_with_only_unknown_source_block_fails_and_names_it() {
+        // E09-REQ-04: `vnc: {host: x}` with no by_id or gamestream → load
+        // fails; the error names the device and the unknown block.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let yaml = "devices:\n  - name: \"Mac\"\n    vnc:\n      host: \"192.168.1.99\"\n";
+        let path = write_config(&dir, yaml);
+        let err =
+            load_config(&path).expect_err("a device with only an unknown source block must fail");
+        match err {
+            ConfigError::ValidationError(errors) => {
+                assert_eq!(errors.len(), 1, "got: {:?}", errors);
+                assert!(errors[0].contains("'Mac'"), "must name the device: {}", errors[0]);
+                assert!(errors[0].contains("'vnc'"), "must name the unknown block: {}", errors[0]);
+                assert!(errors[0].contains("by_id"), "must name what is supported: {}", errors[0]);
+            }
+            other => panic!("expected ValidationError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn load_config_with_known_source_and_unknown_keys_warns_and_keeps_them() {
+        // E09-REQ-20: by_id plus unknown keys → loads with exactly one
+        // warning naming the keys, and load → save → load keeps key and value.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        // A real file so the path-existence warning does not fire and the
+        // unknown-keys warning stays the only one.
+        let by_id = dir.path().join("fake-by-id");
+        std::fs::write(&by_id, b"").expect("write fake by_id target");
+        let yaml = format!(
+            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    vnc:\n      host: \"10.0.0.1\"\n",
+            by_id.display()
+        );
+        let path = write_config(&dir, &yaml);
+
+        install_capturing_logger();
+        captured_messages().lock().unwrap().clear();
+
+        let config = load_config(&path).expect("known source plus unknown keys must load");
+        assert_eq!(config.devices.len(), 1);
+        assert_eq!(
+            config.devices[0].unknown.len(),
+            2,
+            "got: {:?}",
+            config.devices[0].unknown
+        );
+
+        // Exactly one warning, naming both unknown keys.
+        let messages = captured_messages().lock().unwrap().clone();
+        assert_eq!(messages.len(), 1, "expected exactly one warning, got: {:?}", messages);
+        assert!(messages[0].contains("future_setting"), "got: {}", messages[0]);
+        assert!(messages[0].contains("vnc"), "got: {}", messages[0]);
+
+        // Load → save → load keeps the keys and values.
+        let saved = dir.path().join("saved.yaml");
+        save_config(&saved, &config).expect("save");
+        let reloaded =
+            load_config(saved.to_str().expect("utf8 path")).expect("reload after save");
+        assert_eq!(reloaded.devices[0].unknown, config.devices[0].unknown);
+        let on_disk = std::fs::read_to_string(&saved).expect("read saved file");
+        assert!(on_disk.contains("future_setting: 3"), "got:\n{}", on_disk);
+    }
+
+    #[test]
+    fn load_config_repo_sample_config_has_no_unknown_keys() {
+        // Story 9.1: every device in the shipped sample config uses only
+        // keys this version knows — the unknown map must be empty for all.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample_config.yaml");
+        let config = load_config(path).expect("repo sample_config.yaml must load");
+        assert!(!config.devices.is_empty());
+        for device in &config.devices {
+            assert!(
+                device.unknown.is_empty(),
+                "device '{}' has unrecognised keys: {:?}",
+                device.name,
+                device.unknown
             );
         }
     }

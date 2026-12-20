@@ -4,6 +4,7 @@
 //! Each crate re-exports the types it needs rather than defining local copies.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 // ============================================================
 // CaptureFormat
@@ -216,6 +217,31 @@ pub struct V4l2Controls {
 }
 
 // ============================================================
+// SourceKind
+// ============================================================
+
+/// The kind of feed source a device uses.
+///
+/// Every decision on a source's kind must be an exhaustive `match` on this
+/// enum that names each variant — no `_` arm, no `matches!`, no `if let` —
+/// so a new variant fails to compile everywhere that must handle it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceKind<'a> {
+    /// A local V4L2 capture card addressed by a `/dev/v4l/by-id/` path.
+    Capture,
+    /// A network feed configured by a `gamestream` block.
+    GameStream(&'a GameStreamConfig),
+}
+
+/// Format unrecognised device keys for error messages, e.g.
+/// `'vnc', 'future_setting'` (BTreeMap order, each key single-quoted).
+/// Used by the missing-source errors so a config written by a newer
+/// Pouncelot tells the user which block confused this version.
+pub fn format_unknown_keys<'a, S: AsRef<str> + 'a>(keys: impl Iterator<Item = &'a S>) -> String {
+    keys.map(|k| format!("'{}'", k.as_ref())).collect::<Vec<_>>().join(", ")
+}
+
+// ============================================================
 // ConfigDevice
 // ============================================================
 
@@ -262,6 +288,13 @@ pub struct ConfigDevice {
     /// `gamestream` must be present — enforced in `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gamestream: Option<GameStreamConfig>,
+    /// Keys in this device's YAML block that this version of Pouncelot does
+    /// not recognise (e.g. a `vnc:` block written by a newer version).
+    /// Captured by `flatten` so a load-save-load cycle writes them back
+    /// unchanged; never read at runtime. The missing-source errors name
+    /// these keys; otherwise `load_config` warns about them once.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 fn default_true() -> bool {
@@ -294,6 +327,18 @@ impl ConfigDevice {
             controls: None,
             kvm: None,
             gamestream: None,
+            unknown: BTreeMap::new(),
+        }
+    }
+
+    /// The feed source kind of this device: [`SourceKind::GameStream`] when
+    /// a `gamestream` block is present, else [`SourceKind::Capture`].
+    /// Validation still rejects devices with both or neither, so on a
+    /// validated config the result is well-defined.
+    pub fn kind(&self) -> SourceKind<'_> {
+        match &self.gamestream {
+            Some(gs) => SourceKind::GameStream(gs),
+            None => SourceKind::Capture,
         }
     }
 
@@ -1266,8 +1311,16 @@ impl AppConfig {
             if has_by_id == has_gamestream {
                 let message = if has_by_id {
                     "specify either by_id (V4L2 capture card) or a gamestream block (network feed), not both".to_string()
-                } else {
+                } else if device.unknown.is_empty() {
                     "missing feed source — set by_id (V4L2 capture card) or a gamestream block".to_string()
+                } else {
+                    // A source block this version does not know (e.g. `vnc:`)
+                    // explains the missing feed source — name it (E09-REQ-04).
+                    format!(
+                        "missing feed source — unrecognised source block{} {} found; this version of Pouncelot supports by_id (capture card) or gamestream",
+                        if device.unknown.len() == 1 { "" } else { "s" },
+                        format_unknown_keys(device.unknown.keys()),
+                    )
                 };
                 errors.push(FieldError {
                     path: format!("devices[{}]", i),
@@ -2002,5 +2055,135 @@ gamestream:
         config.input.cycling.next_key = "Ctrl+Enter".to_string();
         let errors = config.validate_all();
         assert!(errors.iter().any(|e| e.path == "input.cycling.next_key"), "got: {errors:?}");
+    }
+
+    // ============================================================
+    // Story 9.1 groundwork: SourceKind and unknown device keys
+    // ============================================================
+
+    #[test]
+    fn kind_is_capture_for_cards_and_gamestream_for_network_feeds() {
+        let card = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        assert_eq!(card.kind(), SourceKind::Capture);
+
+        let mut feed = ConfigDevice::with_defaults("Office PC", "");
+        let gs = GameStreamConfig {
+            host: "192.168.1.50".to_string(),
+            ..GameStreamConfig::default()
+        };
+        feed.gamestream = Some(gs.clone());
+        assert_eq!(feed.kind(), SourceKind::GameStream(&gs));
+    }
+
+    #[test]
+    fn unknown_device_keys_round_trip_and_known_fields_are_unchanged() {
+        // E09-REQ-20: keys this version does not know are captured verbatim
+        // and written back on save; every known field behaves exactly as
+        // before (defaults, Option fields, kvm, gamestream).
+        let yaml = r#"
+name: "Mac"
+by_id: "/dev/v4l/by-id/mac"
+enabled: false
+future_setting: 3
+vnc:
+  host: "192.168.1.99"
+  port: 5900
+controls:
+  brightness: 127
+target_fps: 30
+audio_enabled: true
+kvm:
+  enabled: true
+"#;
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+
+        // Known fields deserialize exactly as before.
+        assert_eq!(device.name, "Mac");
+        assert_eq!(device.by_id, "/dev/v4l/by-id/mac");
+        assert!(!device.enabled);
+        assert_eq!(device.target_fps, Some(30));
+        assert_eq!(device.audio_enabled, Some(true));
+        assert_eq!(device.controls.as_ref().and_then(|c| c.brightness), Some(127));
+        assert!(device.kvm.as_ref().expect("kvm block").enabled);
+        assert!(device.gamestream.is_none());
+        // Fields absent from the YAML keep their previous behaviour.
+        assert_eq!(device.preferred_format, None);
+        assert_eq!(device.video_node, None);
+        assert_eq!(device.brightness_offset, None);
+
+        // The unknown keys are captured verbatim.
+        assert_eq!(device.unknown.len(), 2, "got: {:?}", device.unknown);
+        assert_eq!(
+            device.unknown["future_setting"],
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>("3").unwrap()
+        );
+        assert!(device.unknown["vnc"].is_mapping());
+
+        // Round trip: the unknown keys and values survive to_string and
+        // from_str unchanged, and so does everything else.
+        let serialized = serde_yaml_ng::to_string(&device).unwrap();
+        assert!(serialized.contains("future_setting: 3"), "got:\n{}", serialized);
+        assert!(serialized.contains("vnc:"), "got:\n{}", serialized);
+        let reparsed: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, device);
+        assert_eq!(reparsed.unknown, device.unknown);
+    }
+
+    #[test]
+    fn device_without_unknown_keys_writes_no_extra_yaml() {
+        // A clean device serializes without any trace of the unknown map and
+        // round-trips back to an empty map.
+        let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
+        let yaml = serde_yaml_ng::to_string(&device).unwrap();
+        assert!(yaml.contains("by_id:"), "got:\n{}", yaml);
+        let reparsed: ConfigDevice = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(reparsed, device);
+        assert!(reparsed.unknown.is_empty());
+    }
+
+    #[test]
+    fn validate_all_missing_source_names_unknown_keys() {
+        // E09-REQ-04: only an unknown block → the error names the block.
+        let device: ConfigDevice =
+            serde_yaml_ng::from_str("name: \"Mac\"\nvnc:\n  host: \"192.168.1.99\"\n").unwrap();
+        let mut config = AppConfig::default();
+        config.devices.push(device);
+        let errors = config.validate_all();
+        let err = errors
+            .iter()
+            .find(|e| e.path == "devices[0]")
+            .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
+        assert!(err.message.contains("'vnc'"), "must name the block: {}", err.message);
+        assert!(err.message.contains("by_id"), "must name what is supported: {}", err.message);
+
+        // Several unknown keys are all named.
+        let device: ConfigDevice = serde_yaml_ng::from_str(
+            "name: \"Mac\"\nvnc:\n  host: x\nspice:\n  host: y\nfuture_setting: 3\n",
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.devices.push(device);
+        let errors = config.validate_all();
+        let err = errors
+            .iter()
+            .find(|e| e.path == "devices[0]")
+            .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
+        for key in ["'vnc'", "'spice'", "'future_setting'"] {
+            assert!(err.message.contains(key), "must name {}: {}", key, err.message);
+        }
+
+        // Without unknown keys the message is unchanged.
+        let mut config = AppConfig::default();
+        config.devices.push(test_device("Empty", ""));
+        let errors = config.validate_all();
+        let err = errors
+            .iter()
+            .find(|e| e.path == "devices[0]")
+            .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
+        assert!(
+            err.message.contains("missing feed source"),
+            "got: {}",
+            err.message
+        );
     }
 }

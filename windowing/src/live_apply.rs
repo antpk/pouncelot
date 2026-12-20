@@ -1273,6 +1273,7 @@ mod tests {
             name: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
+            unknown: _,
         } = dev("x", "y");
     }
 

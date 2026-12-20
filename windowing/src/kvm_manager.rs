@@ -945,6 +945,7 @@ mod tests {
             controls: None,
             kvm: None,
             gamestream: None,
+            unknown: Default::default(),
         };
         if kvm_enabled {
             device.kvm = Some(KvmConfig {
