@@ -5,7 +5,7 @@
 //! mapping logic is unit-testable without egui. Device discovery runs on a
 //! worker thread ([`PickerCache`]) — never on the winit render thread.
 
-use project_x_config::{
+use pouncelot_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES,
     TargetResolution, V4l2Controls, YuvColorMatrix, YuvColorRange,
 };
@@ -1079,7 +1079,7 @@ pub fn render_kvm_block(
     }
 
     // Capture card: serial port + baud + mouse mode. These are panel-side
-    // KvmConfig fields only — Project X never writes CH9329 device settings.
+    // KvmConfig fields only — Pouncelot never writes CH9329 device settings.
     let Some(kvm) = dev.kvm.as_mut() else {
         return warn_only(ui, s, warning, changed);
     };
@@ -1209,7 +1209,7 @@ pub fn render_kvm_block(
         });
 
     ui.label(
-        egui::RichText::new("Must match the baud the CH9329 is already set to. Project X never writes device settings.")
+        egui::RichText::new("Must match the baud the CH9329 is already set to. Pouncelot never writes device settings.")
             .size(16.0 * s)
             .color(overlay_text_dim()),
     );
@@ -1300,7 +1300,7 @@ fn render_kvm_overview_inner(
         ui.colored_label(egui::Color32::from_rgb(255, 176, 0), message.as_str());
     }
     ui.label(
-        egui::RichText::new("Edit KVM per source under Sources. Project X never writes CH9329 settings.")
+        egui::RichText::new("Edit KVM per source under Sources. Pouncelot never writes CH9329 settings.")
             .size(15.0 * s)
             .color(overlay_text_dim()),
     );
@@ -1326,7 +1326,7 @@ fn overlay_text_dim() -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_x_config::GameStreamConfig;
+    use pouncelot_config::GameStreamConfig;
 
     fn device(by_id: &str) -> ConfigDevice {
         ConfigDevice::with_defaults("test", by_id)
@@ -1370,7 +1370,7 @@ mod tests {
 
     #[test]
     fn new_capture_source_passes_validation() {
-        let mut cfg = project_x_config::AppConfig::default();
+        let mut cfg = pouncelot_config::AppConfig::default();
         cfg.devices = vec![device("/dev/v4l/by-id/existing")];
         cfg.devices
             .push(new_capture_source(&candidate("/dev/v4l/by-id/new-card", "New card", None), &[]));
@@ -1397,7 +1397,7 @@ mod tests {
 
     #[test]
     fn new_remote_source_passes_validation() {
-        let mut cfg = project_x_config::AppConfig::default();
+        let mut cfg = pouncelot_config::AppConfig::default();
         cfg.devices
             .push(new_remote_source("pc.local", 47989, &[]).expect("host"));
         let errors: Vec<String> = cfg.validate_all().into_iter().map(|e| e.path).collect();

@@ -1193,7 +1193,7 @@ mod tests {
 
     #[test]
     fn run_exits_promptly_when_port_cannot_open_and_sender_dropped() {
-        let (worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let (worker, tx, _errors) = Worker::new("/dev/pouncelot-test-no-such-port");
         let started = std::time::Instant::now();
         let handle = std::thread::spawn(move || worker.run());
         // Let the first open attempt fail and the worker enter its wait.
@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn wait_for_retry_honours_deadline_under_continuous_stream() {
-        let (mut worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let (mut worker, tx, _errors) = Worker::new("/dev/pouncelot-test-no-such-port");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let feeder = std::thread::spawn(move || {
@@ -1687,7 +1687,7 @@ mod tests {
 
     #[test]
     fn wait_for_retry_zero_interval_returns_without_receiving() {
-        let (mut worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let (mut worker, tx, _errors) = Worker::new("/dev/pouncelot-test-no-such-port");
         tx.send(CH9329Message { id: 1, command: Command::ReleaseAll }).unwrap();
         assert!(worker.wait_for_retry(Duration::ZERO));
         // The queued message was not consumed.
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[test]
     fn input_while_disconnected_is_discarded_not_replayed() {
-        let (mut worker, tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let (mut worker, tx, _errors) = Worker::new("/dev/pouncelot-test-no-such-port");
         for id in 0..40u64 {
             tx.send(CH9329Message {
                 id,
@@ -1737,7 +1737,7 @@ mod tests {
     fn undelivered_release_keeps_needs_release_set() {
         // No port open: the release-all cannot be delivered, so the flag
         // must survive for the next (re)open instead of being cleared.
-        let (mut worker, _tx, _errors) = Worker::new("/dev/project-x-test-no-such-port");
+        let (mut worker, _tx, _errors) = Worker::new("/dev/pouncelot-test-no-such-port");
         worker.needs_release = true;
         worker.release_after_reconnect();
         assert!(worker.needs_release, "a failed release must be retried later");

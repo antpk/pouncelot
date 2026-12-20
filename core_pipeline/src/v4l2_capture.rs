@@ -6,7 +6,7 @@
 
 use log::{debug, error, info, warn, trace};
 use ffmpeg_sys_next::{av_frame_unref, AVFrame};
-use project_x_types::PoolBuffer;
+use pouncelot_types::PoolBuffer;
 use std::os::unix::io::RawFd;
 
 use crate::buffer_pool::FramePool;

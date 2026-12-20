@@ -393,7 +393,7 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         let window = el.create_window(
             winit::window::WindowAttributes::default()
-                .with_title("Project X — wgpu Spike")
+                .with_title("Pouncelot — wgpu Spike")
                 .with_inner_size(winit::dpi::LogicalSize::new(WIDTH as f64, HEIGHT as f64))
         ).unwrap();
         let mut s = State::new();
@@ -470,7 +470,7 @@ impl ApplicationHandler for App {
 fn main() {
     env_logger::init();
     println!("╔══════════════════════════════════════════════════╗");
-    println!("║     Project X — wgpu Frame Rendering Spike      ║");
+    println!("║     Pouncelot — wgpu Frame Rendering Spike      ║");
     println!("║     Target: {}x{} @ {}fps                    ║", WIDTH, HEIGHT, TARGET_FPS);
     println!("║     Frame budget: {:.1} ms                      ║", FRAME_BUDGET_MS);
     println!("╚══════════════════════════════════════════════════╝\n");

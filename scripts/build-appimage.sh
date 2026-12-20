@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-appimage.sh — Build a self-contained AppImage for project-x
+# build-appimage.sh — Build a self-contained AppImage for pouncelot
 # The Rust binary is built inside the container (which has all build deps).
 # The AppImage is assembled on the host using linuxdeploy + appimagetool.
 #
@@ -39,7 +39,7 @@ ARCH=$(uname -m)
   exit 1
 }
 
-BINARY_NAME="project-x"
+BINARY_NAME="pouncelot"
 APPIMAGE_NAME="${BINARY_NAME}-${VERSION}-${ARCH}.AppImage"
 
 # ── Locate tools ────────────────────────────────────────────────────
@@ -60,7 +60,7 @@ fi
 
 # ── Step 1: Build release binary inside container ───────────────────
 echo "🔨 Building release binary in container..."
-if ! podman run --rm -v "$(pwd)":/app:Z project-x-build cargo build --release --bin "${BINARY_NAME}"; then
+if ! podman run --rm -v "$(pwd)":/app:Z pouncelot-build cargo build --release --bin "${BINARY_NAME}"; then
   echo "❌ ERROR: cargo build failed"
   exit 1
 fi
@@ -80,7 +80,7 @@ cp "target/release/${BINARY_NAME}" AppDir/usr/bin/
 # Create .desktop file
 cat > AppDir/${BINARY_NAME}.desktop <<DESKTOP
 [Desktop Entry]
-Name=Project X
+Name=Pouncelot
 Comment=Video processing application
 Exec=${BINARY_NAME}
 Icon=${BINARY_NAME}
@@ -105,7 +105,7 @@ echo "📦 Deploying dependencies with linuxdeploy (inside the build container).
 # bundled the host's libraries instead, and that AppImage crashed in ld.so
 # on the target (SteamOS). linuxdeploy is a static binary under tools/.
 if ! podman run --rm -v "$(pwd)":/app:Z -w /app -e APPIMAGE_EXTRACT_AND_RUN=1 \
-  project-x-build tools/linuxdeploy \
+  pouncelot-build tools/linuxdeploy \
   --appdir AppDir \
   --executable AppDir/usr/bin/${BINARY_NAME} \
   --desktop-file AppDir/${BINARY_NAME}.desktop \

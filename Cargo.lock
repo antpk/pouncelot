@@ -424,15 +424,14 @@ dependencies = [
  "core_pipeline",
  "crossbeam",
  "device_manager",
- "dirs",
  "env_logger",
  "ffmpeg-next",
  "gamestream_client",
  "input_forwarder",
  "log",
  "moonlight_sys",
- "project-x-config",
- "project-x-types",
+ "pouncelot-config",
+ "pouncelot-types",
  "serde",
  "serde_json",
  "signal-hook",
@@ -555,8 +554,8 @@ dependencies = [
  "ffmpeg-sys-next",
  "libc",
  "log",
- "project-x-config",
- "project-x-types",
+ "pouncelot-config",
+ "pouncelot-types",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -702,7 +701,7 @@ dependencies = [
  "dirs",
  "libc",
  "log",
- "project-x-config",
+ "pouncelot-config",
  "serde",
  "serde_yaml_ng",
  "tempfile",
@@ -1138,7 +1137,7 @@ dependencies = [
  "log",
  "moonlight_sys",
  "opus",
- "project-x-types",
+ "pouncelot-types",
  "quick-xml",
  "rand",
  "rcgen",
@@ -2751,6 +2750,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pouncelot-config"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_yaml_ng",
+]
+
+[[package]]
+name = "pouncelot-types"
+version = "0.1.0"
+dependencies = [
+ "ffmpeg-next",
+ "log",
+]
+
+[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2804,23 +2820,6 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
-
-[[package]]
-name = "project-x-config"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "serde",
- "serde_yaml_ng",
-]
-
-[[package]]
-name = "project-x-types"
-version = "0.1.0"
-dependencies = [
- "ffmpeg-next",
- "log",
-]
 
 [[package]]
 name = "quick-xml"
@@ -4420,7 +4419,6 @@ dependencies = [
  "crossbeam",
  "crossbeam-channel",
  "device_manager",
- "dirs",
  "egui",
  "egui-wgpu",
  "epaint",
@@ -4431,7 +4429,7 @@ dependencies = [
  "log",
  "notify",
  "png",
- "project-x-config",
+ "pouncelot-config",
  "serde",
  "serde_yaml_ng",
  "tempfile",

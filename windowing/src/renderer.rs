@@ -254,7 +254,7 @@ impl Renderer {
             adapter
                 .request_device(
                     &wgpu::DeviceDescriptor {
-                        label: Some("project-x-renderer"),
+                        label: Some("pouncelot-renderer"),
                         required_features: wgpu::Features::empty(),
                         required_limits: wgpu::Limits::default(),
                         experimental_features: Default::default(),

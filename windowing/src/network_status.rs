@@ -48,7 +48,7 @@ impl NetworkFeedStatus {
             Self::Connecting => "Connecting…".to_string(),
             Self::Streaming => "Streaming".to_string(),
             Self::NotPaired { host } => {
-                format!("Not paired — run project-x pair {}", host)
+                format!("Not paired — run pouncelot pair {}", host)
             }
             Self::HostUnreachable => "Host unreachable".to_string(),
             Self::StreamFailed { reason } => format!("Stream failed: {reason}"),
@@ -84,7 +84,7 @@ mod tests {
         };
         assert_eq!(
             status.display(),
-            "Not paired — run project-x pair 192.168.1.50"
+            "Not paired — run pouncelot pair 192.168.1.50"
         );
     }
 

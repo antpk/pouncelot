@@ -21,12 +21,12 @@ Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wg
 
 - On my-desktop, never run `cargo` or `rustc` directly — its host linker sysroot is broken; use the Makefile's podman targets there.
 - On my-workstation (this workstation) both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release` rather than plain `cargo` — the targets write to `target/host/` so native and container output never mix. Both link the system FFmpeg 9.x (`ffmpeg-next` 9.1); the AUR `ffmpeg7.1` side install is no longer needed.
-- Run `make build` once first; the other targets run in the `project-x-build` image (Arch Linux base, matching SteamOS and its FFmpeg 9.x).
+- Run `make build` once first; the other targets run in the `pouncelot-build` image (Arch Linux base, matching SteamOS and its FFmpeg 9.x).
 - Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
 - Run tests single-threaded — windowing state is shared (`make test` does this). Tests that open windows need Xvfb (`DISPLAY=:99`) and `env_logger::init()`; `make test-windowing` runs only the windowing crate.
 - Real-camera tests: `make dev-test ARGS="<test>"` (mounts `/dev/video0`); never mock hardware.
 - GitHub CI runs `make ci-local` (clippy errors and all tests, in the project image) and builds the AppImage. Neither checks formatting or clippy warnings: both have a backlog, so never run `cargo fmt` over whole files as part of other work.
-- AppImage: `make appimage` writes `project-x-*-x86_64.AppImage` at the repo root; remove it with `make clean-appimage`, which also deletes `target/`.
+- AppImage: `make appimage` writes `pouncelot-*-x86_64.AppImage` at the repo root; remove it with `make clean-appimage`, which also deletes `target/`.
 
 ## Conventions that differ from defaults
 

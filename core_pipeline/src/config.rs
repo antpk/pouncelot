@@ -1,6 +1,6 @@
 //! Pipeline configuration — re-exported from the canonical crate.
 
-pub use project_x_config::{PipelineConfig, YuvColorRange};
+pub use pouncelot_config::{PipelineConfig, YuvColorRange};
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-/// # Windowing Crate — winit + wgpu Windowing Layer for Project X
+/// # Windowing Crate — winit + wgpu Windowing Layer for Pouncelot
 ///
 /// Provides a decorationless window system backed by winit with wgpu GPU rendering.
 
@@ -41,7 +41,7 @@ pub static SIGNAL_PROXY: std::sync::LazyLock<std::sync::Arc<std::sync::Mutex<Opt
     std::sync::LazyLock::new(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
 
 // Re-export all config types from the canonical crate.
-pub use project_x_config::InputConfig;
+pub use pouncelot_config::InputConfig;
 pub use config::{Edge, MonitorInfo, WindowConfig};
 pub use window::{WindowManager, IncomingFrame, WindowCommand};
 pub use input::{InputManager, InputEvent, CycleDirection};

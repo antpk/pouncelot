@@ -24,7 +24,7 @@
 //! [`diff_sources`] and the helpers at the bottom are unwired groundwork for
 //! live source changes; nothing calls them outside tests yet.
 
-use project_x_config::{
+use pouncelot_config::{
     AppConfig, ConfigDevice, GameStreamCodec, YuvColorMatrix, YuvColorRange,
 };
 
@@ -82,12 +82,9 @@ pub struct ApplyReport {
     pub restart: Vec<String>,
 }
 
-/// Env var that disables live source changes when set to exactly "0".
-pub const ENV_LIVE_SOURCES: &str = "PROJECT_X_LIVE_SOURCES";
-
-/// Live source changes are on unless [`ENV_LIVE_SOURCES`] is exactly "0".
+/// Live source changes are on unless `POUNCELOT_LIVE_SOURCES` is exactly "0".
 pub fn live_sources_enabled() -> bool {
-    std::env::var(ENV_LIVE_SOURCES).as_deref() != Ok("0")
+    device_manager::app_paths::ENV_LIVE_SOURCES.get().as_deref() != Some("0")
 }
 
 /// Restart reason used when the runtime source list differs from the saved one.
@@ -719,7 +716,7 @@ pub fn latest_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_x_config::{CaptureFormat, GameStreamConfig, KvmConfig, TargetResolution};
+    use pouncelot_config::{CaptureFormat, GameStreamConfig, KvmConfig, TargetResolution};
 
     fn dev(name: &str, by_id: &str) -> ConfigDevice {
         ConfigDevice::with_defaults(name, by_id)
@@ -839,7 +836,7 @@ mod tests {
         assert!(p.restart_reasons.is_empty());
 
         for edit in [
-            (|w: &mut project_x_config::WindowConfig| w.width = 800) as fn(&mut project_x_config::WindowConfig),
+            (|w: &mut pouncelot_config::WindowConfig| w.width = 800) as fn(&mut pouncelot_config::WindowConfig),
             |w| w.height = 600,
             |w| w.x = 5,
             |w| w.y = 5,
@@ -940,10 +937,10 @@ mod tests {
         for edit in [
             (|d: &mut ConfigDevice| d.by_id = "/dev/v4l/by-id/z".into()) as fn(&mut ConfigDevice),
             |d| d.video_node = Some("/dev/video9".into()),
-            |d| d.preferred_format = Some(project_x_config::CaptureFormat::MJPG),
+            |d| d.preferred_format = Some(pouncelot_config::CaptureFormat::MJPG),
             |d| d.target_fps = Some(30),
             |d| d.target_resolution = Some("1280x720".parse().unwrap()),
-            |d| d.controls = Some(project_x_config::V4l2Controls { brightness: Some(3), ..Default::default() }),
+            |d| d.controls = Some(pouncelot_config::V4l2Controls { brightness: Some(3), ..Default::default() }),
             |d| d.gamestream = Some(GameStreamConfig { host: "h".into(), ..Default::default() }),
         ] {
             let mut new = base();
@@ -983,7 +980,7 @@ mod tests {
     #[test]
     fn state_section_is_a_noop() {
         let mut new = base();
-        new.state = Some(project_x_config::State { active_feed: Some(1) });
+        new.state = Some(pouncelot_config::State { active_feed: Some(1) });
         assert_nothing(&plan(&base(), &new));
     }
 
@@ -1256,18 +1253,18 @@ mod tests {
         // Fails to compile when InputConfig grows; then add the field to
         // `merge_live` (if it is read at use) or leave it restart-only and
         // extend this list.
-        let project_x_config::InputConfig {
+        let pouncelot_config::InputConfig {
             numeric_keys: _, cycling: _, edge_detection: _, pulse_confirmation: _,
             feed_menu_key: _, app_menu_key: _, settings_key: _, cursor_dot: _, cursor_dot_in_kvm: _,
-        } = project_x_config::InputConfig::default();
+        } = pouncelot_config::InputConfig::default();
     }
 
     #[test]
     fn every_window_field_is_classified() {
-        let project_x_config::WindowConfig {
+        let pouncelot_config::WindowConfig {
             title: _, width: _, height: _, x: _, y: _, monitor_index: _, decorationless: _,
             transparent: _, resizable: _, screenshot_directory: _,
-        } = project_x_config::WindowConfig::default();
+        } = pouncelot_config::WindowConfig::default();
     }
 
     #[test]

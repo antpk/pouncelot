@@ -1,8 +1,8 @@
-# Project X — Sample Configuration
+# Pouncelot — Sample Configuration
 #
-# Location: ~/.config/project-x/config.yaml
+# Location: ~/.config/pouncelot/config.yaml
 #
-# This file controls all operational parameters for Project X.
+# This file controls all operational parameters for Pouncelot.
 # Changes take effect on next startup — no recompilation needed.
 #
 # All fields have sensible defaults. Only override what you need.

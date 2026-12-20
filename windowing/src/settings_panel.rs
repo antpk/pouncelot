@@ -11,7 +11,7 @@
 //! live here so they can be unit-tested.
 
 use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use project_x_config::{AppConfig, FieldError};
+use pouncelot_config::{AppConfig, FieldError};
 use winit::keyboard::KeyCode;
 
 use crate::input::{ModifiersState, ParsedKey};
@@ -1920,9 +1920,9 @@ mod tests {
     fn config_abc() -> AppConfig {
         let mut cfg = AppConfig::default();
         cfg.devices = vec![
-            project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
-            project_x_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
-            project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"),
+            pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            pouncelot_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+            pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"),
         ];
         cfg
     }
@@ -2455,7 +2455,7 @@ mod tests {
         use crate::remote_editor::{RemoteEditor, StatusPill};
         let mut panel = opened_abc();
         panel.remote = RemoteEditor::with_backend(std::sync::Arc::new(OfflineBackend));
-        let gs = project_x_config::GameStreamConfig { host: "pc.lan".to_string(), ..Default::default() };
+        let gs = pouncelot_config::GameStreamConfig { host: "pc.lan".to_string(), ..Default::default() };
         panel.remote.sync_for(0, &gs);
         assert_eq!(*panel.remote.status(), StatusPill::Checking);
         panel
@@ -2519,7 +2519,7 @@ mod tests {
     #[test]
     fn undo_works_after_the_last_source_is_removed() {
         let mut cfg = AppConfig::default();
-        cfg.devices = vec![project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a")];
+        cfg.devices = vec![pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a")];
         let mut panel = SettingsPanel::default();
         panel.open(&cfg, Section::Sources);
         panel.apply_sources_action(SourcesAction::ConfirmRemove);

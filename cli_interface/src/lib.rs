@@ -1,4 +1,4 @@
-/// CLI Interface for the Project X video pipeline.
+/// CLI Interface for the Pouncelot video pipeline.
 ///
 /// Provides command-line flags for telemetry and benchmarking.
 
@@ -45,9 +45,9 @@ pub fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() < 2 {
-        println!("Project X — Video Pipeline Telemetry");
-        println!("Usage: project-x telemetry --input <path>");
-        println!("       project-x benchmark --duration <secs> --fps <fps>");
+        println!("Pouncelot — Video Pipeline Telemetry");
+        println!("Usage: pouncelot telemetry --input <path>");
+        println!("       pouncelot benchmark --duration <secs> --fps <fps>");
         return;
     }
 
@@ -88,8 +88,8 @@ pub fn main() {
         }
         _ => {
             println!("Unknown command: {}", args[1]);
-            println!("Usage: project-x telemetry --input <path>");
-            println!("       project-x benchmark --duration <secs> --fps <fps>");
+            println!("Usage: pouncelot telemetry --input <path>");
+            println!("       pouncelot benchmark --duration <secs> --fps <fps>");
         }
     }
 }

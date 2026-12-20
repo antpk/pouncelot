@@ -138,9 +138,9 @@ pub enum PairError {
     #[error(transparent)]
     Identity(#[from] IdentityError),
 
-    /// The host rejected the PIN. Run `project-x pair` again and enter the
+    /// The host rejected the PIN. Run `pouncelot pair` again and enter the
     /// new PIN promptly; generated PINs are only valid for one attempt.
-    #[error("the host rejected the PIN; run `project-x pair` again and enter the new PIN promptly")]
+    #[error("the host rejected the PIN; run `pouncelot pair` again and enter the new PIN promptly")]
     IncorrectPin,
 
     /// The host reported a pairing failure. Check the host's web UI (e.g.

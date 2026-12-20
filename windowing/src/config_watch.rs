@@ -29,7 +29,7 @@ use crossbeam_channel::{select, Receiver, Sender};
 use device_manager::{changed_since, fingerprint, load_config, ConfigFingerprint};
 use log::{debug, info, warn};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use project_x_config::AppConfig;
+use pouncelot_config::AppConfig;
 
 /// After the first matching event, drain further events for this long before
 /// acting once (burst coalescing). This is debounce after a real event —

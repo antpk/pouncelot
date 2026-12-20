@@ -1,6 +1,6 @@
 //! Compositor shortcut inhibition while KVM forwarding is on.
 //!
-//! Holds a `zwp_keyboard_shortcuts_inhibitor_v1` on the Project X surface
+//! Holds a `zwp_keyboard_shortcuts_inhibitor_v1` on the Pouncelot surface
 //! exactly while KVM is Active AND the window is focused, so Meta, Alt+Tab
 //! and friends reach only the KVM target. Wayland only: X11 is deliberately
 //! not grabbed, because winit reports the `NotifyGrab` focus events that

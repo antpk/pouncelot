@@ -1,21 +1,26 @@
 #!/bin/bash
-# Wrapper script for project-x that ensures clean shutdown on kill.
-# When killed, this script waits for the child process to exit,
-# then cleans up any remaining project-x processes.
+# Runs the debug build of pouncelot and stops it when this script is stopped.
+# Only the process started here is ever signalled.
 
-exec ./target/debug/project-x "$@" &
+./target/debug/pouncelot "$@" &
 CHILD_PID=$!
 
-# Set up trap to clean up orphaned processes when we die
 cleanup() {
-    sleep 1
-    # Kill any project-x processes that survived (orphaned children)
-    for pid in $(pgrep -f "project-x" 2>/dev/null); do
-        if [ "$pid" != "$CHILD_PID" ] && [ "$pid" != "$$" ]; then
-            kill -9 "$pid" 2>/dev/null
-        fi
+    trap - EXIT INT TERM
+    [ -n "$CHILD_PID" ] || return
+    kill -TERM "$CHILD_PID" 2>/dev/null
+    # Give it 5 seconds to close its devices, then force it.
+    for _ in $(seq 50); do
+        kill -0 "$CHILD_PID" 2>/dev/null || return
+        sleep 0.1
     done
+    kill -KILL "$CHILD_PID" 2>/dev/null
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-wait $CHILD_PID 2>/dev/null
+wait "$CHILD_PID"
+STATUS=$?
+CHILD_PID=""
+exit "$STATUS"

@@ -1,4 +1,4 @@
-//! Project X — Application Entry Point
+//! Pouncelot — Application Entry Point
 //!
 //! Orchestrates all pipeline components: loads configuration, initializes
 //! the device registry and monitor, creates the WindowManager, and launches
@@ -28,14 +28,14 @@
 //! # Usage
 //!
 //! ```bash
-//! # With default config (~/.config/project-x/config.yaml)
-//! cargo run --bin project-x
+//! # With default config (~/.config/pouncelot/config.yaml)
+//! cargo run --bin pouncelot
 //!
 //! # With a custom config path
-//! PROJECT_X_CONFIG=/path/to/config.yaml cargo run --bin project-x
+//! POUNCELOT_CONFIG=/path/to/config.yaml cargo run --bin pouncelot
 //!
 //! # With mock capture (no hardware device needed)
-//! PROJECT_X_MOCK=1 cargo run --bin project-x
+//! POUNCELOT_MOCK=1 cargo run --bin pouncelot
 //! ```
 
 use core_pipeline::{
@@ -47,9 +47,8 @@ use core_pipeline::{
 #[cfg(feature = "telemetry")]
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
-use device_manager::{ConfigError, DeviceMonitor, DeviceRegistry};
+use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
-use std::env;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,10 +64,19 @@ use network_feed::{IdleProvider, NetworkFeed, NetworkFeedError, ReconnectBackoff
 
 /// Resolve the config file path from environment or default.
 fn resolve_config_path() -> PathBuf {
-    env::var("PROJECT_X_CONFIG")
-        .ok()
+    app_paths::ENV_CONFIG
+        .get()
         .map(PathBuf::from)
         .unwrap_or_else(device_manager::default_config_path)
+}
+
+/// Copy the settings of an old Project X install, or stop: starting without
+/// them would show an empty setup and create a new client identity.
+fn carry_over_settings_or_exit() {
+    if let Err(e) = app_paths::carry_over_settings() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// Ensure the config directory exists.
@@ -95,11 +103,11 @@ fn to_windowing_config(config: &device_manager::WindowConfig) -> windowing::Wind
 
 /// Embed sample config as a const string so it works even when the binary
 /// is run as an AppImage or from any working directory.
-const SAMPLE_CONFIG: &str = r#"# Project X — Sample Configuration
+const SAMPLE_CONFIG: &str = r#"# Pouncelot — Sample Configuration
 #
-# Location: ~/.config/project-x/config.yaml
+# Location: ~/.config/pouncelot/config.yaml
 #
-# This file controls all operational parameters for Project X.
+# This file controls all operational parameters for Pouncelot.
 # Changes take effect on next startup — no recompilation needed.
 #
 # All fields have sensible defaults. Only override what you need.
@@ -200,7 +208,7 @@ fn generate_sample_config(config_path: &Path) -> Result<(), String> {
     // Guard against bare filenames like "config.yaml" with no parent dir.
     let parent = config_path.parent().ok_or_else(|| {
         format!(
-            "Config path has no parent directory: {} (set PROJECT_X_CONFIG to an absolute path)",
+            "Config path has no parent directory: {} (set POUNCELOT_CONFIG to an absolute path)",
             config_path.display()
         )
     })?;
@@ -228,11 +236,11 @@ fn generate_sample_config(config_path: &Path) -> Result<(), String> {
 
 /// Determine whether to use mock capture (for testing without hardware).
 fn use_mock_capture() -> bool {
-    env::var("PROJECT_X_MOCK").is_ok()
+    app_paths::ENV_MOCK.get().is_some()
 }
 
 /// Name and kind of one configured feed, as the overlay's feeds list shows it.
-fn feed_info(device: &project_x_config::ConfigDevice) -> windowing::FeedInfo {
+fn feed_info(device: &pouncelot_config::ConfigDevice) -> windowing::FeedInfo {
     windowing::live_apply::feed_info(device)
 }
 
@@ -264,7 +272,7 @@ struct ClaimedCapture {
 /// the capture and drops it with it (feed switch, Recreate, idle, shutdown).
 /// On `Err` the claim — if one was taken — is already dropped again, and the
 /// error text is the line the overlay shows (Busy: "<name> is in use in
-/// another Project X window", other open failures: "Can't open <name>:
+/// another Pouncelot window", other open failures: "Can't open <name>:
 /// <error>").
 ///
 /// `not_paired` is set to `true` when the GameStream setup failed because
@@ -289,7 +297,7 @@ fn create_capture_for_feed(
     // line; the Busy / open-failure paths below report their own reason.
     publish_capture_problem(proxy, None);
     if use_mock_capture() {
-        info!("Using mock capture (PROJECT_X_MOCK set)");
+        info!("Using mock capture (POUNCELOT_MOCK set)");
         let mut capture = VideoCapture::new_mock(10000);
         #[cfg(feature = "telemetry")]
         capture.set_logger(telemetry_logger);
@@ -362,7 +370,7 @@ fn create_capture_for_feed(
         feed_index, device.name, device_path
     );
 
-    // Ticket 10: one Project X copy at a time per capture card. Only the
+    // Ticket 10: one Pouncelot copy at a time per capture card. Only the
     // stable by-id path is claimed — a video_node fallback may point at a
     // node another copy already holds through its by-id symlink, so a
     // node-keyed claim would protect nothing. An Io error never blocks
@@ -376,10 +384,10 @@ fn create_capture_for_feed(
                 // idle/keep-old-feed behaviour; the holder pid goes to the
                 // log, not the screen.
                 error!(
-                    "Capture '{}' is claimed by another Project X copy (holder pid: {:?})",
+                    "Capture '{}' is claimed by another Pouncelot copy (holder pid: {:?})",
                     device.name, pid
                 );
-                return Err(format!("{} is in use in another Project X window", device.name));
+                return Err(format!("{} is in use in another Pouncelot window", device.name));
             }
             Err(device_manager::claims::ClaimError::Io(e)) => {
                 warn!("Device claim for {} failed ({}); carrying on unclaimed", device_path, e);
@@ -502,15 +510,13 @@ fn try_start_gamestream(
         info!("Stopped previous GameStream session before starting feed '{}'", device.name);
     }
 
-    // Identity + pinned host certificates live under project-x/gamestream
-    // (the same directory `project-x pair` writes to).
-    let identity_dir = dirs::config_dir()
-        .map(|dir| dir.join("project-x").join("gamestream"))
-        .ok_or_else(|| {
-            NetworkFeedError::Identity(
-                "no config directory available — cannot load client identity".to_string(),
-            )
-        })?;
+    // Identity + pinned host certificates live under pouncelot/gamestream
+    // (the same directory `pouncelot pair` writes to).
+    let identity_dir = app_paths::gamestream_dir().ok_or_else(|| {
+        NetworkFeedError::Identity(
+            "no config directory available — cannot load client identity".to_string(),
+        )
+    })?;
 
     // Story 5.2: the user's menu pick for this feed (sticky in memory;
     // never written to config) wins over the configured default app.
@@ -632,7 +638,7 @@ fn publish_capture_problem(
 /// Stops retrying when the user switches to another feed (the pending
 /// switch is left in the channel for the capture loop to handle), when the
 /// app shuts down, or when the host is unpaired — pairing needs
-/// `project-x pair <host>` and no amount of retrying fixes it.
+/// `pouncelot pair <host>` and no amount of retrying fixes it.
 ///
 /// Returns the new capture on success, or `None` when interrupted or
 /// terminal. While waiting, publishes a `Reconnecting` status once per
@@ -714,7 +720,7 @@ fn reconnect_network_feed(
             Err(NetworkFeedError::NotPaired { host }) => {
                 // Terminal: retrying cannot fix a missing pairing.
                 error!(
-                    "Feed {}: host '{}' is not paired — run `project-x pair {}`; not retrying",
+                    "Feed {}: host '{}' is not paired — run `pouncelot pair {}`; not retrying",
                     current_feed, host, host
                 );
                 publish_network_status(proxy, Some(NetworkFeedStatus::NotPaired { host }));
@@ -1595,10 +1601,10 @@ fn source_flag(args: &[String]) -> Option<String> {
 fn handle_help_if_requested(args: &[String]) {
     if wants_help(args) {
         print!(
-            "project-x — GPU-accelerated V4L2 capture pipeline\n\
+            "pouncelot — GPU-accelerated V4L2 capture pipeline\n\
              \n\
              Usage:\n\
-             \x20 project-x [OPTIONS]\n\
+             \x20 pouncelot [OPTIONS]\n\
              \n\
              Options:\n\
              \x20 --list-devices        List detected V4L2 capture devices and exit\n\
@@ -1615,19 +1621,19 @@ fn handle_help_if_requested(args: &[String]) {
              \x20 pair <host[:port]>    Pair with a Sunshine host and exit\n\
              \n\
              Environment:\n\
-             \x20 PROJECT_X_CONFIG      Config file path (default: ~/.config/project-x/config.yaml)\n\
-             \x20 PROJECT_X_MOCK        Use a mock capture source instead of real devices\n"
+             \x20 POUNCELOT_CONFIG      Config file path (default: ~/.config/pouncelot/config.yaml)\n\
+             \x20 POUNCELOT_MOCK        Use a mock capture source instead of real devices\n"
         );
         std::process::exit(0);
     }
 }
 
-/// Runs `project-x pair <host[:port]>`: generates a PIN, drives the
+/// Runs `pouncelot pair <host[:port]>`: generates a PIN, drives the
 /// GameStream pairing state machine against the host, and exits non-zero
 /// on failure. Runs before any config loading or device initialization.
 fn run_pair(args: &[String]) -> i32 {
     let Some(target) = args.first() else {
-        eprintln!("Usage: project-x pair <host[:port]>");
+        eprintln!("Usage: pouncelot pair <host[:port]>");
         return 1;
     };
     let (host, port) = match target.rsplit_once(':') {
@@ -1646,12 +1652,11 @@ fn run_pair(args: &[String]) -> i32 {
     }
 
     // $XDG_CONFIG_HOME (dirs respects it) or ~/.config; the GameStream
-    // identity and pinned host certificates live under project-x/gamestream.
-    let Some(config_dir) = dirs::config_dir() else {
+    // identity and pinned host certificates live under pouncelot/gamestream.
+    let Some(base_dir) = app_paths::gamestream_dir() else {
         eprintln!("Error: could not determine the config directory (set $XDG_CONFIG_HOME)");
         return 1;
     };
-    let base_dir = config_dir.join("project-x").join("gamestream");
 
     let identity = match gamestream_client::ClientIdentity::load_or_create(&base_dir) {
         Ok(identity) => identity,
@@ -1691,7 +1696,7 @@ fn run_pair(args: &[String]) -> i32 {
     // The host shows this name next to the client; avoid spaces, which the
     // state machine rejects (it falls back to its own default).
     let hostname = std::env::var("HOSTNAME").unwrap_or_default();
-    let device_name = if hostname.is_empty() { "Project-X" } else { hostname.as_str() };
+    let device_name = if hostname.is_empty() { "Pouncelot" } else { hostname.as_str() };
 
     match gamestream_client::pair(&client, &identity, host, port, &pin, device_name, |message| {
         println!("{message}");
@@ -1711,7 +1716,7 @@ fn run_pair(args: &[String]) -> i32 {
     }
 }
 
-/// Main entry point for the Project X application.
+/// Main entry point for the Pouncelot application.
 ///
 /// # Flow
 ///
@@ -1731,7 +1736,7 @@ fn run_pair(args: &[String]) -> i32 {
 fn main() {
     // Initialize logging
     env_logger::init();
-    info!("Project X — GPU-Accelerated Frame Pipeline");
+    info!("Pouncelot — GPU-Accelerated Frame Pipeline");
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -1740,6 +1745,7 @@ fn main() {
 
     // Early CLI subcommand: pair (before any config loading or device init)
     if args.get(1).map(String::as_str) == Some("pair") {
+        carry_over_settings_or_exit();
         std::process::exit(run_pair(&args[2..]));
     }
 
@@ -1812,6 +1818,9 @@ fn main() {
     core_pipeline::init_ffmpeg();
     info!("V4L2 device support registered");
 
+    // Before anything creates the config directory or loads the identity.
+    carry_over_settings_or_exit();
+
     // Resolve config path
     let config_path = resolve_config_path();
     info!("Config path: {}", config_path.display());
@@ -1858,7 +1867,7 @@ fn main() {
     let config_snapshot = device_manager::fingerprint(&config_path);
     let loaded = if first_run {
         info!("First run — no config at {}; showing the welcome screen", config_path.display());
-        Ok(project_x_config::AppConfig::default())
+        Ok(pouncelot_config::AppConfig::default())
     } else {
         device_manager::load_config(config_str)
     };
@@ -1869,7 +1878,7 @@ fn main() {
         }
         Err(ConfigError::FileNotFound(path)) => {
             eprintln!("Config file not found: {}", path.display());
-            eprintln!("Create one at ~/.config/project-x/config.yaml");
+            eprintln!("Create one at ~/.config/pouncelot/config.yaml");
             std::process::exit(1);
         }
         Err(ConfigError::IoError(msg)) => {
@@ -1944,9 +1953,9 @@ fn main() {
     }
 
     // Conversion benchmarks cost ~150 CPU conversions and would delay the
-    // first frame, so they only run when PROJECT_X_STARTUP_BENCHMARK=1.
-    if std::env::var("PROJECT_X_STARTUP_BENCHMARK").as_deref() == Ok("1") {
-        info!("PROJECT_X_STARTUP_BENCHMARK=1 set — running startup conversion benchmarks");
+    // first frame, so they only run when POUNCELOT_STARTUP_BENCHMARK=1.
+    if app_paths::ENV_STARTUP_BENCHMARK.get().as_deref() == Some("1") {
+        info!("POUNCELOT_STARTUP_BENCHMARK=1 set — running startup conversion benchmarks");
         run_benchmarks();
     }
 
@@ -2325,11 +2334,11 @@ fn main() {
                         logger.report_to_stdout();
 
                         // File flush (JSONL for post-hoc analysis)
-                        let path = match dirs::config_dir().map(|d| d.join("project-x/telemetry.jsonl")) {
+                        let path = match app_paths::telemetry_path() {
                             Some(p) => p.into_os_string().into_string().unwrap_or_else(
-                                |_| String::from("~/.config/project-x/telemetry.jsonl"),
+                                |_| String::from("~/.config/pouncelot/telemetry.jsonl"),
                             ),
-                            None => String::from("~/.config/project-x/telemetry.jsonl"),
+                            None => String::from("~/.config/pouncelot/telemetry.jsonl"),
                         };
                         if let Err(e) = logger.flush_to_file(&path) {
                             eprintln!("telemetry: file flush failed: {}", e);
@@ -2400,7 +2409,7 @@ fn main() {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0);
-                                format!("/tmp/project-x-screenshot-{}.png", ts)
+                                format!("/tmp/pouncelot-screenshot-{}.png", ts)
                             };
                             info!("stdin: screenshot → {}", path);
                             if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
@@ -2562,7 +2571,7 @@ fn main() {
     //
     // Shutdown relies solely on this process's own threads and handles
     // (joined above, with a bounded wait on the capture thread). Never signal
-    // other PIDs: the old `pgrep -f project-x` cleanup matched unrelated
+    // other PIDs: the old `pgrep -f pouncelot` cleanup matched unrelated
     // processes (editors, cargo, other instances) and killed them.
 
     if run_result.is_err() {
@@ -2590,6 +2599,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     #[test]
     fn test_resolve_config_path_default() {
@@ -2616,9 +2626,9 @@ mod tests {
     #[test]
     fn test_wants_help() {
         let s = |v: &str| vec![v.to_string()];
-        assert!(wants_help(&s("project-x")) == false);
-        assert!(wants_help(&["project-x".into(), "--help".into()]));
-        assert!(wants_help(&["project-x".into(), "-h".into()]));
+        assert!(wants_help(&s("pouncelot")) == false);
+        assert!(wants_help(&["pouncelot".into(), "--help".into()]));
+        assert!(wants_help(&["pouncelot".into(), "-h".into()]));
         // Flags that merely contain "help" must not trigger usage output.
         assert!(wants_help(&s("--list-devices")) == false);
         assert!(wants_help(&s("-hacked")) == false);
@@ -2627,32 +2637,32 @@ mod tests {
     // Ticket 11: `--source <name|number>` parsing for a spawned copy.
     #[test]
     fn test_source_flag() {
-        assert_eq!(source_flag(&["project-x".into()]), None);
+        assert_eq!(source_flag(&["pouncelot".into()]), None);
         assert_eq!(
-            source_flag(&["project-x".into(), "--source".into(), "Cam Link".into()]).as_deref(),
+            source_flag(&["pouncelot".into(), "--source".into(), "Cam Link".into()]).as_deref(),
             Some("Cam Link")
         );
         assert_eq!(
-            source_flag(&["project-x".into(), "--fps".into(), "30".into(), "--source".into(), "2".into()])
+            source_flag(&["pouncelot".into(), "--fps".into(), "30".into(), "--source".into(), "2".into()])
                 .as_deref(),
             Some("2")
         );
         // The flag with no value after it: treated as absent (falls back to
         // the remembered feed) rather than swallowing another flag.
-        assert_eq!(source_flag(&["project-x".into(), "--source".into()]), None);
+        assert_eq!(source_flag(&["pouncelot".into(), "--source".into()]), None);
         // Empty value is still a value: resolve_source rejects it.
         assert_eq!(
-            source_flag(&["project-x".into(), "--source".into(), "".into()]).as_deref(),
+            source_flag(&["pouncelot".into(), "--source".into(), "".into()]).as_deref(),
             Some("")
         );
     }
 
     #[test]
     fn test_resolve_config_path_from_env() {
-        env::set_var("PROJECT_X_CONFIG", "/tmp/test-config.yaml");
+        env::set_var("POUNCELOT_CONFIG", "/tmp/test-config.yaml");
         let path = resolve_config_path();
         assert_eq!(path, PathBuf::from("/tmp/test-config.yaml"));
-        env::remove_var("PROJECT_X_CONFIG");
+        env::remove_var("POUNCELOT_CONFIG");
     }
 
     #[test]
@@ -2859,17 +2869,17 @@ mod tests {
     fn test_create_capture_uses_mock_when_flag_set() {
         // Verify mock capture flag works — we can't call the actual internal
         // function (create_capture_for_feed) from here without complex setup.
-        env::set_var("PROJECT_X_MOCK", "1");
-        assert_eq!(env::var("PROJECT_X_MOCK").ok().as_deref(), Some("1"));
-        env::remove_var("PROJECT_X_MOCK");
+        env::set_var("POUNCELOT_MOCK", "1");
+        assert_eq!(env::var("POUNCELOT_MOCK").ok().as_deref(), Some("1"));
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     #[test]
     fn test_create_capture_no_devices_uses_mock() {
         // Same as above — mock flag is the mechanism, not device count.
-        env::set_var("PROJECT_X_MOCK", "1");
+        env::set_var("POUNCELOT_MOCK", "1");
         assert_eq!(use_mock_capture(), true);
-        env::remove_var("PROJECT_X_MOCK");
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     #[test]
@@ -2895,9 +2905,9 @@ mod tests {
     #[test]
     fn test_shutdown_flag_stops_capture_thread() {
         // Verify that setting the shutdown flag causes spawn_capture_thread to exit cleanly.
-        // Uses mock capture (PROJECT_X_MOCK) to avoid needing real hardware devices.
+        // Uses mock capture (POUNCELOT_MOCK) to avoid needing real hardware devices.
 
-        env::set_var("PROJECT_X_MOCK", "1");
+        env::set_var("POUNCELOT_MOCK", "1");
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let drop_counter = Arc::new(AtomicU64::new(0));
@@ -2953,11 +2963,11 @@ mod tests {
             assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
         }
 
-        env::remove_var("PROJECT_X_MOCK");
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     /// Spawn a capture thread (mock capture) wired to fresh channels.
-    /// The caller must set PROJECT_X_MOCK before calling and reset it after.
+    /// The caller must set POUNCELOT_MOCK before calling and reset it after.
     /// Returns (join handle, command sender, frame receiver, shutdown flag).
     fn spawn_mock_capture_thread(
         devices: Vec<device_manager::ConfigDevice>,
@@ -3022,7 +3032,7 @@ mod tests {
     fn test_capture_thread_idle_until_apply_sources() {
         // A thread started with no sources must idle without frames, then
         // come alive when an ApplySources command supplies a source list.
-        env::set_var("PROJECT_X_MOCK", "1");
+        env::set_var("POUNCELOT_MOCK", "1");
 
         let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(vec![], 0);
 
@@ -3053,14 +3063,14 @@ mod tests {
         let result = handle.join();
         assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
 
-        env::remove_var("PROJECT_X_MOCK");
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     #[test]
     fn test_capture_thread_live_source_list_changes() {
         // Live source-list changes: removing an inactive device keeps frames
         // flowing; emptying the list stops them; shutdown still joins cleanly.
-        env::set_var("PROJECT_X_MOCK", "1");
+        env::set_var("POUNCELOT_MOCK", "1");
 
         let devices = vec![
             device_manager::ConfigDevice::with_defaults("Mock A", "/dev/v4l/by-id/mock-a"),
@@ -3116,7 +3126,7 @@ mod tests {
         let result = handle.join();
         assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
 
-        env::remove_var("PROJECT_X_MOCK");
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     #[test]
@@ -3125,7 +3135,7 @@ mod tests {
         // the old capture is dropped and a fresh one opens from the top of
         // 'run, so frames keep arriving. With mock capture there is no EBUSY,
         // but this proves the continue-'run restart path works.
-        env::set_var("PROJECT_X_MOCK", "1");
+        env::set_var("POUNCELOT_MOCK", "1");
 
         let devices = vec![device_manager::ConfigDevice::with_defaults(
             "Mock",
@@ -3146,7 +3156,7 @@ mod tests {
             "Mock",
             "/dev/v4l/by-id/mock-0",
         );
-        changed.target_resolution = Some(project_x_config::TargetResolution {
+        changed.target_resolution = Some(pouncelot_config::TargetResolution {
             width: 1280,
             height: 720,
         });
@@ -3170,7 +3180,7 @@ mod tests {
         let result = handle.join();
         assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
 
-        env::remove_var("PROJECT_X_MOCK");
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     #[test]
@@ -3178,7 +3188,7 @@ mod tests {
         // An idle thread receiving [Switch(5), ApplySources{1 device,
         // active Some(0)}] in one batch must honour the apply (switch 5 is
         // out of range for the new 1-device list) and start delivering frames.
-        env::set_var("PROJECT_X_MOCK", "1");
+        env::set_var("POUNCELOT_MOCK", "1");
 
         let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(vec![], 0);
 
@@ -3215,7 +3225,7 @@ mod tests {
         let result = handle.join();
         assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
 
-        env::remove_var("PROJECT_X_MOCK");
+        env::remove_var("POUNCELOT_MOCK");
     }
 
     #[test]
@@ -3491,7 +3501,7 @@ fn test_pre_held_claim_makes_startup_busy() {
     // The startup Err path turns this into idle + the overlay problem line;
     // the exact text is the contract with the overlay.
     match result {
-        Err(msg) => assert_eq!(msg, "Claimed card is in use in another Project X window"),
+        Err(msg) => assert_eq!(msg, "Claimed card is in use in another Pouncelot window"),
         Ok(_) => panic!("a claimed source must never open"),
     }
 }
@@ -3552,7 +3562,7 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     drop(held);
 
     let rej = result.unwrap_err();
-    assert_eq!(rej.reason, "Claimed card is in use in another Project X window");
+    assert_eq!(rej.reason, "Claimed card is in use in another Pouncelot window");
     // The rejection carries the seq and epoch of the FAILED switch and the
     // feed the capture is still on, so the window can ignore superseded
     // rejections (review fix).

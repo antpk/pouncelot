@@ -11,13 +11,13 @@ telemetry = ["core_pipeline/telemetry"]
 benchmark = ["core_pipeline/benchmark"]
 
 [[bin]]
-name = "project-x"
+name = "pouncelot"
 path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-project-x-config = { path = "../project-x-config" }
+pouncelot-config = { path = "../pouncelot-config" }
 core_pipeline = { path = "../core_pipeline" }
 device_manager = { path = "../device_manager" }
 windowing = { path = "../windowing" }
@@ -34,8 +34,7 @@ gamestream_client = { path = "../gamestream_client" }
 # separate buffer_pool crate.)
 moonlight_sys = { path = "../moonlight_sys" }
 ffmpeg-next = "9.1"
-project-x-types = { path = "../project-x-types" }
-dirs = "6"
+pouncelot-types = { path = "../pouncelot-types" }
 signal-hook = "0.3"
 
 [dev-dependencies]

@@ -57,7 +57,7 @@ pub enum FeedStatusEvent {
     /// after the feed list changed (or the feed's host was edited) can never
     /// land on a different feed or target.
     Reachability { name: String, host: String, port: u16, reachable: bool },
-    /// Whether a capture feed's device is claimed by another Project X copy
+    /// Whether a capture feed's device is claimed by another Pouncelot copy
     /// (ticket 10). Sent by the claims worker while the feeds list is open;
     /// this copy's active feed is never reported claimed.
     Claim { name: String, claimed: bool },
@@ -91,7 +91,7 @@ impl Availability {
 pub struct FeedTable {
     feeds: Vec<FeedInfo>,
     status: Vec<Availability>,
-    /// Per-feed "claimed by another Project X copy" flag, in feed order
+    /// Per-feed "claimed by another Pouncelot copy" flag, in feed order
     /// (ticket 10). Only capture feeds are ever marked.
     claimed: Vec<bool>,
     status_rx: Option<Receiver<FeedStatusEvent>>,
@@ -445,7 +445,7 @@ pub enum ListAction {
     Move(isize),
     /// Activate the selected row.
     Pick,
-    /// Open the selected row's source in a new Project X window
+    /// Open the selected row's source in a new Pouncelot window
     /// (ticket 11): Shift+Enter, or the row's "open in new window" button.
     PickNewWindow,
 }
@@ -502,7 +502,7 @@ pub struct ListRow {
     pub dot: Option<Availability>,
     /// The active feed / currently streamed app.
     pub active: bool,
-    /// The capture card is held by another Project X copy (ticket 10): the
+    /// The capture card is held by another Pouncelot copy (ticket 10): the
     /// label carries an "in another window" suffix and the dot is grey.
     pub claimed: bool,
 }
@@ -518,7 +518,7 @@ pub struct ListSection {
 /// capture cards and network hosts. Empty groups are left out. `active` is the
 /// 0-based index of the active feed; `live` overrides the active row's dot
 /// with what the running session knows. `claimed` marks the capture feeds
-/// whose device another Project X copy holds (ticket 10); the active feed is
+/// whose device another Pouncelot copy holds (ticket 10); the active feed is
 /// never marked, whatever the slice says.
 pub fn feed_sections(
     feeds: &[FeedInfo],
@@ -596,7 +596,7 @@ pub enum Pick {
     App(String),
     /// Open the settings panel on its Sources section.
     OpenSettings,
-    /// Open this 1-based feed number in a new Project X window
+    /// Open this 1-based feed number in a new Pouncelot window
     /// (ticket 11). The number counts like [`Pick::Feed`].
     NewWindow(usize),
 }
@@ -612,7 +612,7 @@ pub enum ListClick {
 
 /// Whether a row offers "open in a new window" (ticket 11): a source row
 /// (capture or network) that is neither this copy's active feed nor a card
-/// another Project X copy holds.
+/// another Pouncelot copy holds.
 pub fn row_allows_new_window(row: &ListRow) -> bool {
     row.number.is_some() && !row.active && !row.claimed
 }
@@ -894,7 +894,7 @@ fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: boo
     }
     let dot_radius = 7.0 * s;
     if row.claimed {
-        // Claimed by another Project X copy: a grey dot regardless of
+        // Claimed by another Pouncelot copy: a grey dot regardless of
         // presence (ticket 10).
         let center = Pos2::new(x + dot_radius, rect.center().y);
         p.circle_filled(center, dot_radius, Color32::from_gray(120));

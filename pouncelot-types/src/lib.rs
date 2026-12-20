@@ -1,6 +1,6 @@
-//! # project-x-types
+//! # pouncelot-types
 //!
-//! Shared types for the Project X zero-copy video pipeline.
+//! Shared types for the Pouncelot zero-copy video pipeline.
 //!
 //! ## Modules
 //! - `frame` — BufferPool and FrameHandle for zero-copy frame management

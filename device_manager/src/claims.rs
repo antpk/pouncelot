@@ -1,5 +1,5 @@
 //! Exclusive device claims (epic 8 ticket 10): a capture card or KVM serial
-//! port is used by one Project X copy at a time.
+//! port is used by one Pouncelot copy at a time.
 //!
 //! A claim is an exclusive, non-blocking `flock` (`LOCK_EX | LOCK_NB`) on a
 //! lock file under `$XDG_RUNTIME_DIR/project-x/claims/` (fallback
@@ -18,6 +18,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use log::{debug, warn};
+
+use crate::app_paths::claims_dir;
 
 /// Why a claim could not be taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,19 +57,6 @@ impl Drop for DeviceClaim {
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
         debug!("Released device claim for {}", self.path.display());
     }
-}
-
-/// The directory lock files live in: `$XDG_RUNTIME_DIR/project-x/claims`,
-/// falling back to `/tmp/project-x-<uid>/claims` when the runtime dir is
-/// unset or empty (cron, bare TTYs, ...).
-fn claims_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            return Path::new(&dir).join("project-x").join("claims");
-        }
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/project-x-{}", uid)).join("claims")
 }
 
 /// Lock-file name for a device path: the path with '/' replaced by '_'.

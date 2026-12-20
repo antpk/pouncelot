@@ -7,8 +7,8 @@ members = [
     "gamestream_client",
     "input_forwarder",
     "moonlight_sys",
-    "project-x-config",
-    "project-x-types",
+    "pouncelot-config",
+    "pouncelot-types",
     "windowing",
 ]
 

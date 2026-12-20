@@ -2,7 +2,7 @@
 ///
 /// This module measures actual frame capture → conversion → processing latency,
 /// either via the real V4L2/FFmpeg capture pipeline or synthetic frames from
-/// `MockCaptureSource` (for headless testing with `PROJECT_X_MOCK=1`).
+/// `MockCaptureSource` (for headless testing with `POUNCELOT_MOCK=1`).
 
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -143,7 +143,7 @@ pub fn run_real_benchmark(duration_secs: f64, fps: u32, use_mock: bool) -> Resul
             None => {
                 log::warn!(
                     "No real capture device found — falling back to mock mode. \
-                     Set PROJECT_X_MOCK=1 explicitly to suppress this warning."
+                     Set POUNCELOT_MOCK=1 explicitly to suppress this warning."
                 );
                 run_mock_benchmark(total_frames, fps, &mut converter, &mut latencies)?;
             }

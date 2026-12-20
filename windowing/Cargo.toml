@@ -3,7 +3,7 @@ name = "windowing"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "winit-based windowing layer for Project X — decorationless, positionable, monitor-aware windows with wgpu rendering"
+description = "winit-based windowing layer for Pouncelot — decorationless, positionable, monitor-aware windows with wgpu rendering"
 
 [dependencies]
 winit = { version = "0.30", features = ["x11", "wayland"] }
@@ -19,11 +19,10 @@ glib = "0.22"
 device_manager = { path = "../device_manager" }
 crossbeam = "0.8"
 crossbeam-channel = "0.5"
-project-x-config = { path = "../project-x-config" }
+pouncelot-config = { path = "../pouncelot-config" }
 input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
 png = "0.17"
-dirs = "6"
 serde_yaml_ng = "0.10"
 # OS file notifications for the config watcher (ticket 12): inotify on Linux,
 # FSEvents on macOS. Watching the config directory (saves are tmp + rename),

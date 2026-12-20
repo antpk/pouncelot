@@ -466,7 +466,7 @@ mod tests {
             "127.0.0.1",
             server.port,
             "1234",
-            "Project-X",
+            "Pouncelot",
             |line| progress_lines.push(line.to_owned()),
         );
         assert!(matches!(result, Err(PairError::InvalidResponse)), "{result:?}");

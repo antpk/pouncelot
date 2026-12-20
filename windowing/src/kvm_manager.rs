@@ -11,7 +11,7 @@
 use crossbeam::channel::{Receiver, Sender};
 use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
-use project_x_config::ConfigDevice;
+use pouncelot_config::ConfigDevice;
 
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
@@ -95,7 +95,7 @@ fn wait_for_claim(device_path: &str, stop: &Receiver<()>) -> ClaimWait {
             Err(ClaimError::Busy { pid }) => {
                 if !logged_busy {
                     info!(
-                        "KVM serial {} is in use in another Project X window{} — waiting for it to be released",
+                        "KVM serial {} is in use in another Pouncelot window{} — waiting for it to be released",
                         device_path,
                         pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
                     );
@@ -127,7 +127,7 @@ fn wait_for_claim(device_path: &str, stop: &Receiver<()>) -> ClaimWait {
 ///
 /// The worker thread takes the exclusive device claim on `serial_path`
 /// before it opens the port (inside `run`) and holds it for the thread's
-/// life; while another Project X copy holds the claim it waits (5 s between
+/// life; while another Pouncelot copy holds the claim it waits (5 s between
 /// attempts). The stop sender is held by the target and dropped when the
 /// target is removed or the app shuts down, ending the wait at once.
 ///
@@ -925,7 +925,7 @@ impl KvmManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_x_config::KvmConfig;
+    use pouncelot_config::KvmConfig;
 
     fn make_test_device(name: &str, kvm_enabled: bool) -> ConfigDevice {
         let mut device = ConfigDevice {
@@ -933,8 +933,8 @@ mod tests {
             enabled: true,
             by_id: format!("/dev/v4l/by-id/usb-Test_{}_video-if00", name),
             video_node: None,
-            yuv_color_range: project_x_config::YuvColorRange::Full,
-            yuv_color_matrix: project_x_config::YuvColorMatrix::default(),
+            yuv_color_range: pouncelot_config::YuvColorRange::Full,
+            yuv_color_matrix: pouncelot_config::YuvColorMatrix::default(),
             brightness_offset: None,
             contrast: None,
             preferred_format: None,
@@ -1054,7 +1054,7 @@ mod tests {
 
         let mut device = make_test_device("office-pc", true);
         device.by_id = String::new();
-        device.gamestream = Some(project_x_config::GameStreamConfig {
+        device.gamestream = Some(pouncelot_config::GameStreamConfig {
             host: "192.0.2.10".to_string(),
             ..Default::default()
         });
@@ -1370,7 +1370,7 @@ mod tests {
         let factory = rec.factory();
         let mut g = make_test_device("G", false);
         g.by_id.clear();
-        g.gamestream = Some(project_x_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+        g.gamestream = Some(pouncelot_config::GameStreamConfig { host: "h".into(), ..Default::default() });
         g.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
         let mut m = KvmManager::new_with_factory(&[g.clone()], &factory);
         let sink = sink_of(&m, 0);
