@@ -29,8 +29,8 @@ Pouncelot was called Project X until December 2026.
 # 1. Build the container image (one-time)
 make build
 
-# 2. Run with default configuration
-podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
+# 2. Run — starts without a config file (the container cannot see ~/.config on the host)
+podman run --rm -v "$PWD":/app:Z pouncelot-build cargo run --bin pouncelot
 
 # 3. Build the AppImage distribution
 make dist
@@ -63,7 +63,7 @@ Pouncelot monitors multiple video sources simultaneously with minimal latency. I
 
 ## Architecture
 
-Pouncelot is a Rust workspace with five crates. The application runs on a two-thread model:
+Pouncelot is a Rust workspace with nine crates. The application runs on a two-thread model:
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
@@ -99,7 +99,11 @@ Pouncelot is a Rust workspace with five crates. The application runs on a two-th
 | `cli_interface` | Binary entry point (`pouncelot`). Orchestrates all components, runs the winit event loop. |
 | `core_pipeline` | FFmpeg-based video capture, YUV→RGB conversion, zero-copy buffer pool, frame pipeline. |
 | `device_manager` | V4L2 device discovery, hot-plug monitoring, configuration loading and validation. |
-| `pouncelot-types` | Shared types, enums, and configuration structures used across all crates. |
+| `gamestream_client` | Safe Rust GameStream client for Sunshine: persistent identity, mTLS HTTP with certificate pinning, pairing, host API. |
+| `input_forwarder` | CH9329 USB-HID-to-KVM input forwarding — keyboard and mouse to the captured target. |
+| `moonlight_sys` | Raw FFI bindings to the vendored moonlight-common-c library. |
+| `pouncelot-config` | Canonical configuration types shared across all crates. |
+| `pouncelot-types` | Shared types for the zero-copy video pipeline (`BufferPool`, `FrameHandle`). |
 | `windowing` | WGPU rendering pipeline, decorationless window management, mouse edge detection. |
 
 ### Data Flow
@@ -462,14 +466,15 @@ All MacroSilicon-based devices may benefit from MJPEG fallback if YUYV negotiati
 ### Running the Application
 
 ```bash
-# With default config (~/.config/pouncelot/config.yaml)
-podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
+# Starts without a config — the container does not see ~/.config on the host
+podman run --rm -v "$PWD":/app:Z pouncelot-build cargo run --bin pouncelot
 
-# With a custom config path
-POUNCELOT_CONFIG=/path/to/config.yaml podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
+# With a custom config path (the file must live inside the repo folder —
+# the repo is mounted at /app in the container)
+podman run --rm -v "$PWD":/app:Z -e POUNCELOT_CONFIG=/app/my-config.yaml pouncelot-build cargo run --bin pouncelot
 
 # With mock capture mode (no hardware device needed — for testing)
-POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot
+podman run --rm -v "$PWD":/app:Z -e POUNCELOT_MOCK=1 pouncelot-build cargo run --bin pouncelot
 ```
 
 ### Environment Variables
@@ -478,6 +483,8 @@ POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bi
 |---|---|---|
 | `POUNCELOT_CONFIG` | Path to custom config file | `POUNCELOT_CONFIG=./my-config.yaml` |
 | `POUNCELOT_MOCK` | Enable mock capture (no hardware) | `POUNCELOT_MOCK=1` |
+| `POUNCELOT_LIVE_SOURCES` | Set to `0` to disable live source changes (hot-plug rebinds) | `POUNCELOT_LIVE_SOURCES=0` |
+| `POUNCELOT_STARTUP_BENCHMARK` | Set to `1` to run conversion benchmarks at startup | `POUNCELOT_STARTUP_BENCHMARK=1` |
 
 ### Benchmark Mode
 
@@ -485,13 +492,13 @@ Run a latency benchmark to measure pipeline throughput. The benchmark runs in ei
 
 ```bash
 # Mock capture (headless — no hardware needed)
-POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot -- --benchmark
+podman run --rm -v "$PWD":/app:Z -e POUNCELOT_MOCK=1 pouncelot-build cargo run --bin pouncelot -- --benchmark
 
 # With custom FPS and duration
-POUNCELOT_MOCK=1 podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot -- --benchmark --fps 60 --duration 5.0
+podman run --rm -v "$PWD":/app:Z -e POUNCELOT_MOCK=1 pouncelot-build cargo run --bin pouncelot -- --benchmark --fps 60 --duration 5.0
 
 # Real hardware capture (requires /dev/video0 mounted)
-podman run --rm -v $(PWD):/app:Z -v /dev/v4l:/dev/v4l:Z pouncelot-build cargo run --bin pouncelot -- --benchmark
+podman run --rm -v "$PWD":/app:Z -v /dev/v4l:/dev/v4l:Z pouncelot-build cargo run --bin pouncelot -- --benchmark
 ```
 
 | Flag | Default | Description |
@@ -593,7 +600,7 @@ make test-windowing
 
 ```bash
 # Build with telemetry enabled
-podman run --rm -v $(PWD):/app:Z pouncelot-build cargo run --bin pouncelot --features telemetry
+podman run --rm -v "$PWD":/app:Z pouncelot-build cargo run --bin pouncelot --features telemetry
 ```
 
 ### AppImage Building
@@ -637,7 +644,27 @@ project-x-capture/
 │   └── src/
 │       └── lib.rs
 │
-├── pouncelot-types/            # Shared types
+├── gamestream_client/          # GameStream (Sunshine) client
+│   ├── Cargo.toml
+│   └── src/
+│       └── lib.rs
+│
+├── input_forwarder/            # CH9329 KVM input forwarding
+│   ├── Cargo.toml
+│   └── src/
+│       └── lib.rs
+│
+├── moonlight_sys/              # FFI bindings to moonlight-common-c (submodule)
+│   ├── Cargo.toml
+│   ├── build.rs
+│   └── src/
+│
+├── pouncelot-config/           # Canonical config types
+│   ├── Cargo.toml
+│   └── src/
+│       └── lib.rs
+│
+├── pouncelot-types/            # Zero-copy pipeline types
 │   ├── Cargo.toml
 │   └── src/
 │       └── lib.rs
@@ -649,15 +676,16 @@ project-x-capture/
 │
 ├── scripts/                    # Build & CI scripts
 │   ├── build-appimage.sh
-│   └── install-appimage-tools.sh
+│   ├── install-appimage-tools.sh
+│   └── pouncelot.service       # systemd template unit
 │
-├── tools/                      # AppImage build tools
+├── tools/                      # AppImage build tools — downloaded by
+│                               # scripts/install-appimage-tools.sh, not in git
 │   ├── appimagetool
 │   └── linuxdeploy
 │
 ├── _bmad/                      # BMad framework config
-├── _bmad-output/               # Generated artifacts (PRDs, architecture, etc.)
-└── _bmad_venv/                 # Python venv for BMad tools
+└── _bmad-output/               # Generated artifacts (PRDs, architecture, etc.)
 ```
 
 ---

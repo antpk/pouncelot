@@ -1,45 +1,33 @@
 # BMad Output Index — Capture Utility (Pouncelot)
+
 Pouncelot was called Project X until December 2026.
 
-## Quick Navigation
+Planning artifacts for the BMad Method v7 workflow. Each initiative is a
+self-contained folder with its own PRD, architecture, tickets, and plans.
 
-| Artifact | Path | Description |
-|----------|------|-------------|
-| **Project Context** | `project-context.md` | AI agent rules and patterns (always reference this) |
-| **Sprint Plan** | `sprint-plan.md` | Current sprint tracking |
-| **Product Brief** | `product_brief_capture_utility.md` | Original product intent |
-| **Project History** | `project-history.md` | Session transcripts and key decisions |
+## Initiatives
 
-## Planning
+| Initiative | Main file | Purpose |
+|---|---|---|
+| **Capture Utility** (Phase 1) — closed July 2026 | `initiative-capture-utility/initiative-capture-utility.md` | Ultra-wide low-latency capture: V4L2 capture cards in a decorationless, GPU-rendered window with direct-access switching. |
+| **KVM Extension** (Phase 2) — active | `initiative-kvm-extension/initiative-kvm-extension.md` | Forward keyboard and mouse from the Pouncelot window to the captured target through a CH9329 serial HID bridge. |
+| **Remote Stream** (Phase 3) | `initiative-remote-stream/initiative-remote-stream.md` | Make Sunshine/GameStream hosts first-class feeds: pairing, streamed video and audio, and network keyboard/mouse alongside V4L2 feeds. |
 
-See [`planning-artifacts/prds/index.md`](planning-artifacts/prds/index.md) for PRDs, or [`planning-artifacts/design/`](planning-artifacts/design/) for architecture, UX, and epic definitions.
+Each initiative folder also holds its own `tickets/`, plans, research, and
+retrospectives. `initiative-capture-utility/` additionally contains
+`architecture-capture-utility/`, `ux-capture-utility/`, and `project-closure/`.
 
-## Implementation
+## Top-level plans
 
-See [`implementation-artifacts/prds/index.md`](implementation-artifacts/prds/index.md) for retrospectives and close-out docs. Story files are organized by epic under [`implementation-artifacts/stories/`](implementation-artifacts/stories/).
+- `plan-rename-pouncelot.md` — plan for the Project X → Pouncelot rename
+- `plan-device-manager-by-id-links.md` — fix by-id symlink resolution, discovery naming, and monitor deadlocks (built)
+- `plan-v4l2-format-negotiation-fix.md` — fix frame-interval units, format filtering, and negotiation ordering (built)
 
-## Directory Structure
+## Other content
 
-```
-_bmad-output/
-├── index.md                        ← this file
-├── project-context.md              ← agent rules (always reference)
-├── sprint-plan.md                  ← sprint tracking
-├── product_brief_capture_utility.md
-├── project-history.md
-│
-├── planning-artifacts/
-│   ├── prd.md                      ← original v1 (archived)
-│   ├── design/                     ← architecture, UX, epics list
-│   └── prds/                       ← PRD docs + history
-│
-├── implementation-artifacts/
-│   ├── stories/                    ← story files by epic (epic-1 through epic-12)
-│   ├── reviews/                    ← code review findings and prompts
-│   ├── retrospectives/             ← all retrospectives
-│   ├── specs/                      ← feature spec documents
-│   └── prds/                       ← close-out retro + index
-│
-├── test-artifacts/                 ← (empty — test framework planned for Phase 2)
-└── ux-design/                      ← consolidated into planning-artifacts/design/
-```
+- `project-history.md` — session transcripts and key decisions
+- `backlog/` — unfixed bugs and stories, each with a plan
+- `archive/` — superseded artifacts (older PRDs)
+- `branding-pouncelot/` — branding drafts (`cats-draft.html`)
+- `migration-v6-v7/` — BMad Method v6 → v7 artifact migration notes (done)
+- `party-mode/` — party-mode agent memories
