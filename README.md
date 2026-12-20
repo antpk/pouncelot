@@ -2,6 +2,8 @@
 
 # Pouncelot
 
+*Every machine, one window.*
+
 Pouncelot — say "pounce a lot" — is a Linux viewer for capture cards and remote streams, with keyboard and mouse control.
 
 Capture from V4L2 devices (capture cards, webcams), process frames via FFmpeg with zero-copy buffers, and render through WGPU with a target end-to-end latency of 15ms. Switch between feeds instantly using keyboard shortcuts or mouse edge detection.
@@ -302,7 +304,7 @@ devices:
 
 ```yaml
 window:
-  title: ""                    # Window title (empty = no visible title)
+  title: ""                    # Window title (empty = Pouncelot)
   width: 1920                  # Window width in pixels
   height: 1080                 # Window height in pixels
   x: 0                         # X position in screen coordinates

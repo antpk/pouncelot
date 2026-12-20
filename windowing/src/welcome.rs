@@ -26,6 +26,9 @@ const FRAME_H: f32 = 540.0;
 const FRAME_CORNER_RADIUS: u8 = 12;
 const FRAME_FILL: Color32 = Color32::from_black_alpha(240);
 const BACKDROP: Color32 = Color32::from_black_alpha(160);
+/// The tagline under the welcome heading: dimmer than the intro text below
+/// it, so the heading stays the loudest thing on the screen.
+const TAGLINE_COLOR: Color32 = Color32::from_gray(150);
 const DOT_CONNECTED: Color32 = Color32::from_rgb(80, 200, 120);
 const DOT_DISCONNECTED: Color32 = Color32::from_rgb(120, 120, 120);
 const STATUS_ERROR: Color32 = Color32::from_rgb(240, 96, 96);
@@ -362,6 +365,12 @@ impl WelcomeScreen {
             }
             ui.vertical(|ui| {
                 ui.label(RichText::new("Welcome to Pouncelot").heading().size(26.0).strong());
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Every machine, one window.")
+                        .size(16.0)
+                        .color(TAGLINE_COLOR),
+                );
                 ui.add_space(6.0);
                 ui.label(
                     "No configuration file yet. Pick the capture cards and remote PCs you want \

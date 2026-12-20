@@ -1,6 +1,6 @@
 # Plan: rename Project X to Pouncelot
 
-Status: plan ready for review in its pull request. Nothing has been renamed.
+Status: stages 1 to 4 are done (PRs #9 to #12). Stage 5 is in progress.
 Base: start from `main` after PR #7 is merged, and before work starts on the VNC, SPICE or RDP tickets.
 
 ## Decisions
@@ -11,11 +11,12 @@ Made by the user (2026-12-20):
 - The project will be open source. The licence is already GPL-3.0.
 - The mascot is a tuxedo cat, modelled on the user's cat Woodsy. The user approved the drawings on 2026-12-20. The user's other cats, Link (brown tabby) and Emma (tortoiseshell tabby), are drawn as supporting characters. Drafts: `branding-pouncelot/cats-draft.html`.
 
+- The tagline is "Every machine, one window."
+- Playful names sit beside plain labels and never replace them: Pounce (switch source), Round Table (list of sources), Armory (settings). No "Drawbridge": Qwen's review found it misleading.
+
 Proposed, not yet confirmed:
 
-- Tagline: "Every machine, one window."
 - Cats in the app, always beside the plain message: Woodsy (app icon, welcome), Link (connecting, connected), Emma (offline, errors).
-- Playful names sit beside plain labels and never replace them: Pounce (switch machine), Round Table (list of machines), Armory (settings). No "Drawbridge": Qwen's review found it misleading.
 - Use "Pouncelot", never "Sir Pouncelot", which is a Genshin Impact cat.
 
 Both reviewers (Qwen and Gemini Helium) said "approve with concerns". The concerns were Genshin results in searches, the spelling "pouncealot", and the typo "poncelot" (a British insult). Trademark registers have not been checked.

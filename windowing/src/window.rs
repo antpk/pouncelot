@@ -4730,7 +4730,7 @@ impl WindowManager {
         use winit::platform::wayland::WindowAttributesExtWayland;
         let app_id = device_manager::app_paths::APP_ID;
         let mut attrs = winit::window::WindowAttributes::default()
-            .with_title(&self.config.title)
+            .with_title(window_title(&self.config.title))
             .with_name(app_id, app_id)
             .with_decorations(!self.config.decorationless)
             .with_transparent(self.config.transparent)
@@ -4751,6 +4751,17 @@ impl WindowManager {
         }
 
         attrs
+    }
+}
+
+/// The title for the main window. An empty or whitespace-only configured
+/// title means "no title of its own", so the window shows the app's name;
+/// any other configured title is used unchanged.
+fn window_title(configured: &str) -> &str {
+    if configured.trim().is_empty() {
+        device_manager::app_paths::APP_NAME
+    } else {
+        configured
     }
 }
 
@@ -4937,14 +4948,23 @@ mod tests {
 
         active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
         cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
-        overlay_redraw_due, AppConfig, Ch9329Sink, KvmManager, KvmState, SinkError,
-        WindowConfig, WindowManager,
+        overlay_redraw_due, window_title, AppConfig, Ch9329Sink, KvmManager, KvmState,
+        SinkError, WindowConfig, WindowManager,
     };
 
     use crate::config::Edge;
     use std::collections::HashSet;
     use std::time::Duration;
     use winit::event::ElementState;
+
+    #[test]
+    fn window_title_falls_back_to_app_name_when_blank() {
+        // Empty and whitespace-only titles both mean "Pouncelot".
+        assert_eq!(window_title(""), device_manager::app_paths::APP_NAME);
+        assert_eq!(window_title(" \t\n "), device_manager::app_paths::APP_NAME);
+        // A custom title is used unchanged.
+        assert_eq!(window_title("My Capture Wall"), "My Capture Wall");
+    }
 
     #[test]
     fn local_shortcut_fires_only_on_pressed() {

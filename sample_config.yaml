@@ -91,7 +91,7 @@ devices:
 # ============================================================
 # Controls the decorationless window appearance and positioning.
 window:
-  # Window title (empty = no visible title)
+  # Window title (empty = Pouncelot)
   title: ""
 
   # Window size in pixels
