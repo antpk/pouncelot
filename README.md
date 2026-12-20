@@ -1,3 +1,5 @@
+<img src="assets/pouncelot.svg" alt="" width="96" align="right">
+
 # Pouncelot
 
 Pouncelot — say "pounce a lot" — is a Linux viewer for capture cards and remote streams, with keyboard and mouse control.
