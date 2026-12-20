@@ -67,7 +67,7 @@ Lines checked at dc8d11a.
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] 1. `pouncelot-config/src/lib.rs` -- add `id: Option<String>` to `ConfigDevice` (skipped when `None`) with `ensure_id()` that sets a random 128-bit hex id when missing, and `AppConfig.secrets: SecretsConfig { store: SecretStoreKind }` (`keyring` default, `file`), skipped on save while it is the default -- E09-REQ-14, 17. Update every `ConfigDevice` literal the compiler reports and `windowing/src/live_apply.rs` as in the Code Map. Tests for the two config rows.
+- [x] 1. `pouncelot-config/src/lib.rs` -- add `id: Option<String>` to `ConfigDevice` (skipped when `None`) with `ensure_id()` that sets a random 128-bit hex id when missing, and `AppConfig.secrets: SecretsConfig { store: SecretStoreKind }` (`keyring` default, `file`), skipped on save while it is the default -- E09-REQ-14, 17. Update every `ConfigDevice` literal the compiler reports and `windowing/src/live_apply.rs` as in the Code Map. Tests for the two config rows.
 - [ ] 2. `device_manager/src/secret_store.rs` (new; register in `lib.rs`), `device_manager/src/app_paths.rs`, `device_manager/Cargo.toml` -- `Password` (redacted `Debug`/`Display`, zeroed on drop), `SecretStore` with `save`, `load`, `remove` for both kinds, and `SecretError` -- E09-REQ-14, 15, 16. Tests for every matrix row; the keyring rows run against a session bus address that does not exist, so no real keyring is touched.
 
 **Acceptance Criteria:**

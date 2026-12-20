@@ -966,6 +966,7 @@ mod tests {
     fn make_test_device(name: &str, kvm_enabled: bool) -> ConfigDevice {
         let mut device = ConfigDevice {
             name: name.to_string(),
+            id: None,
             enabled: true,
             by_id: format!("/dev/v4l/by-id/usb-Test_{}_video-if00", name),
             video_node: None,

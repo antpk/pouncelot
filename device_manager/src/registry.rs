@@ -42,6 +42,9 @@ impl DeviceRegistry {
                 .cloned()
                 .map(|m| ConfigDevice {
                     name: m.name,
+                    // The registry has no ids of its own; the settings panel
+                    // assigns one when it first saves a password (story 9.2).
+                    id: None,
                     enabled: true,
                     by_id: m.by_id_path,
                     video_node: m.video_node,

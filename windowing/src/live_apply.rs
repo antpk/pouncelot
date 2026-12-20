@@ -505,6 +505,9 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let mut rest = b.clone();
     rest.name = a.name.clone();
+    // The stable password-store id follows the source across renames and is
+    // not a pipeline setting (story 9.4).
+    rest.id = a.id.clone();
     rest.enabled = a.enabled;
     rest.yuv_color_range = a.yuv_color_range;
     rest.yuv_color_matrix = a.yuv_color_matrix;
@@ -733,7 +736,9 @@ pub fn latest_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pouncelot_config::{CaptureFormat, GameStreamConfig, KvmConfig, TargetResolution};
+    use pouncelot_config::{
+        CaptureFormat, GameStreamConfig, KvmConfig, SecretStoreKind, TargetResolution,
+    };
 
     fn dev(name: &str, by_id: &str) -> ConfigDevice {
         ConfigDevice::with_defaults(name, by_id)
@@ -1261,7 +1266,7 @@ mod tests {
     #[test]
     fn every_app_config_section_is_classified() {
         // Fails to compile when a section is added to AppConfig.
-        let AppConfig { devices: _, window: _, input: _, pipeline: _, audio: _, monitor: _, state: _ } =
+        let AppConfig { devices: _, window: _, input: _, pipeline: _, audio: _, monitor: _, secrets: _, state: _ } =
             AppConfig::default();
     }
 
@@ -1287,7 +1292,7 @@ mod tests {
     #[test]
     fn every_device_field_is_classified() {
         let ConfigDevice {
-            name: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
+            name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
             unknown: _,
@@ -1320,6 +1325,11 @@ mod tests {
         assert!(!plan(&base(), &new).restart_reasons.is_empty());
         let mut new = base();
         new.audio.per_device.insert("PC".into(), Default::default());
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        // Story 9.4: the secrets section is restart-only too (the backstop
+        // for unlisted top-level sections).
+        let mut new = base();
+        new.secrets.store = SecretStoreKind::File;
         assert!(!plan(&base(), &new).restart_reasons.is_empty());
     }
 

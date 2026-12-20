@@ -2754,6 +2754,7 @@ name = "pouncelot-config"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "rand",
  "serde",
  "serde_yaml_ng",
 ]
