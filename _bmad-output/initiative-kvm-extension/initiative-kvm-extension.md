@@ -36,6 +36,11 @@ An operator controls the machine they are watching — including boot and login 
 - R14 (2026-12-17): Every source (capture card or remote PC) and every config.yaml setting can be added, edited, reordered, disabled and removed from an in-app settings panel, without editing YAML
 - R15 (2026-12-17): With no config file, Project X starts on a welcome screen that creates config.yaml from detected devices, instead of writing a sample and exiting
 - R16 (2026-12-17): The settings panel never writes CH9329 device configuration (no SET_PARA_CFG, no config sync)
+- R17 (2026-12-20): A VNC server can be added as a source, watched and controlled
+- R18 (2026-12-20): Any SPICE server can be added as a source, watched and controlled; Incus VMs are one way to reach one, and show from firmware boot
+- R19 (2026-12-20): A Windows machine can be added as a source over RDP, watched and controlled
+- R20 (2026-12-20): Connection types are drivers compiled into the app behind one shared interface, not runtime-loaded plugins
+- R21 (2026-12-20): Keys and buttons held when a network source disconnects are released, and input from an old connection never reaches a new one
 
 ## Constraints
 
@@ -54,6 +59,7 @@ An operator controls the machine they are watching — including boot and login 
 - brief — _bmad-output/initiative-kvm-extension/brief-test2-2026-07-04/
 - architecture — _bmad-output/initiative-kvm-extension/architecture-kvm-extension/
 - research — _bmad-output/initiative-kvm-extension/research-ch9329-kvm-integration/
+- connection sources — _bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md
 - readiness — _bmad-output/initiative-kvm-extension/kvm-implementation-readiness-check/, _bmad-output/initiative-kvm-extension/implementation-readiness-report-2026-07-05/
 
 ## Notes

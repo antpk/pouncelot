@@ -1,0 +1,30 @@
+# Epic 11: RDP Sources. Requirements and design: ../epic-rdp-sources.md
+
+[[entry]]
+id = 1
+type = "story"
+title = "One interface for network sources"
+description = "GameStream, VNC and SPICE all plug in through one shared driver interface, and the rest of the app asks what a source can do instead of which kind it is. The user sees no change."
+verify = "A search finds no test for a named source kind outside config, editors and the driver registration point; all existing tests pass; the owner checks one source of each kind still watches, controls and reconnects."
+covers = ["E11-REQ-01", "E11-REQ-02"]
+invariants = ["INV-1", "INV-2", "INV-4", "INV-5"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 9.3: the finished VNC driver
+# needs 10.3: the finished SPICE driver with both routes
+after = ["9.3", "10.3"]
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Work on a Windows machine over RDP"
+description = "The user adds a Windows machine in the settings panel, trusts its certificate once, and works on its desktop with keyboard and mouse."
+verify = "The owner logs into the Windows 11 VM, types, clicks and scrolls; a wrong password, Remote Desktop switched off and a changed certificate each show their own message; dropping the connection with a key held releases it. The PR lists every file changed outside the RDP crate, config, editor and registration point."
+covers = ["E11-REQ-03", "E11-REQ-04", "E11-REQ-05", "E11-REQ-06", "E11-REQ-07", "E11-REQ-08", "E11-REQ-09"]
+invariants = ["INV-1", "INV-2", "INV-3", "INV-4"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 1: the shared driver interface
+after = [1]
+hitl = true
+risk = "medium"

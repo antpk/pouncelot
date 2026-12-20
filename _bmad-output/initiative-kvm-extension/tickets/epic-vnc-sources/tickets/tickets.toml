@@ -1,0 +1,43 @@
+# Epic 9: VNC Sources. Requirements and design: ../epic-vnc-sources.md
+
+[[entry]]
+id = 1
+type = "story"
+title = "Groundwork for full-colour network sources"
+description = "Project X can draw full-colour frames from a source, reacts at once when a still source changes, and knows every source by an explicit kind. Nothing changes for capture cards and GameStream."
+verify = "A test source that supplies RGBA frames renders with the right colours in the overlay_gpu_render PNG; a frame arriving after a still period is sent on without the 100 ms sleep; an unknown block gives an error naming it; sample_config.yaml and existing configs load to the same values as before; make native-test passes. The owner checks a capture card and a GameStream feed still work."
+covers = ["E09-REQ-01", "E09-REQ-02", "E09-REQ-03", "E09-REQ-04"]
+invariants = ["INV-1", "INV-4", "INV-5"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+after = []
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Watch a VNC machine"
+description = "The user adds a VNC machine in the settings panel and watches its screen, with a clear message when it cannot connect and automatic reconnection. View only."
+verify = "The owner adds the Mac in the panel and sees its screen; a wrong password and an unreachable host each show their own message; dropping and restoring the network reconnects by itself; the log of a failed login contains no password; make native-test passes."
+covers = ["E09-REQ-05", "E09-REQ-06", "E09-REQ-07", "E09-REQ-08", "E09-REQ-09", "E09-REQ-10"]
+invariants = ["INV-1", "INV-3", "INV-4"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 1: full-colour frames, no idle sleep and the source kind list
+after = [1]
+hitl = true
+risk = "medium"
+unknown = "Where should passwords for VNC, SPICE and RDP sources be stored: in config.yaml, in a separate private file, or in the system keyring?"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Control a VNC machine"
+description = "With KVM on, the user types, points, clicks and scrolls on the VNC machine, and a dropped connection never leaves a key or button held."
+verify = "Tests: drop the connection with Ctrl held, drop it mid-drag, and switch source with a release still pending; each ends with everything released and no old input delivered after reconnecting. The owner types, drags and scrolls on the Mac, then repeats the Ctrl test by cutting the network."
+covers = ["E09-REQ-11", "E09-REQ-12", "E09-REQ-13"]
+invariants = ["INV-1", "INV-2", "INV-5"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 2: the VNC connection and its reconnect handling
+after = [2]
+hitl = true
+risk = "high"
