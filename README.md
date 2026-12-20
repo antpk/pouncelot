@@ -483,7 +483,7 @@ podman run --rm -v "$PWD":/app:Z -e POUNCELOT_MOCK=1 pouncelot-build cargo run -
 |---|---|---|
 | `POUNCELOT_CONFIG` | Path to custom config file | `POUNCELOT_CONFIG=./my-config.yaml` |
 | `POUNCELOT_MOCK` | Enable mock capture (no hardware) | `POUNCELOT_MOCK=1` |
-| `POUNCELOT_LIVE_SOURCES` | Set to `0` to disable live source changes (hot-plug rebinds) | `POUNCELOT_LIVE_SOURCES=0` |
+| `POUNCELOT_LIVE_SOURCES` | Set to `0` so that source changes saved in the settings panel need a restart | `POUNCELOT_LIVE_SOURCES=0` |
 | `POUNCELOT_STARTUP_BENCHMARK` | Set to `1` to run conversion benchmarks at startup | `POUNCELOT_STARTUP_BENCHMARK=1` |
 
 ### Benchmark Mode
@@ -658,6 +658,7 @@ project-x-capture/
 │   ├── Cargo.toml
 │   ├── build.rs
 │   └── src/
+│       └── lib.rs
 │
 ├── pouncelot-config/           # Canonical config types
 │   ├── Cargo.toml
