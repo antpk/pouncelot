@@ -540,6 +540,16 @@ mod tests {
         );
     }
 
+    /// The folder holds a copy of client.key while the copy is being made.
+    #[test]
+    fn temporary_folder_is_private_and_removed_on_drop() {
+        let base = TempDir::new().unwrap();
+        let temp = TempCopy::create(base.path()).unwrap();
+        assert_eq!(mode(&temp.path), 0o700);
+        drop(temp);
+        assert!(names_in(base.path()).is_empty());
+    }
+
     #[test]
     fn copies_started_together_agree() {
         for _ in 0..20 {
