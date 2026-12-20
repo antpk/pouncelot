@@ -58,6 +58,18 @@ pub trait VideoCaptureProvider {
         RawNv12Outcome::Unavailable
     }
 
+    /// Full-colour path for providers that deliver ready-made RGBA pixels
+    /// (network sources). `Ok(None)` means the provider has no full-colour
+    /// path — callers then fall through to the NV12 fast path and the
+    /// generic Video path. `Err` is a genuine provider failure.
+    ///
+    /// Frames are tightly packed RGBA8: `width * height * 4` bytes, row
+    /// major, no padding, alpha always 255 (opaque). Alpha is the
+    /// producer's job — callers must not scan frames to check it.
+    fn next_frame_rgba(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        Ok(None)
+    }
+
     /// Whether the source is permanently exhausted (end of stream).
     ///
     /// `false` means "no frame right now, but more may come" — e.g. a V4L2
@@ -66,6 +78,19 @@ pub trait VideoCaptureProvider {
     /// sources with a finite frame budget) return `true` once exhausted so
     /// the capture loop can exit cleanly instead of retrying forever.
     fn is_end_of_stream(&self) -> bool {
+        false
+    }
+
+    /// `true` when this provider only reports "no frame" after it has
+    /// waited for data itself (e.g. a network source blocking on its
+    /// socket).
+    ///
+    /// The capture loop skips its idle sleep for such providers — they
+    /// already pace their own reads, and sleeping on top would only add
+    /// latency. Default `false`: capture cards, GameStream and mock
+    /// sources report "no frame" immediately, so the loop keeps its short
+    /// sleep to avoid a busy spin.
+    fn waits_for_frames(&self) -> bool {
         false
     }
 }
@@ -435,6 +460,17 @@ impl VideoCapture {
         self.provider.is_end_of_stream()
     }
 
+    /// Whether the underlying source only reports "no frame" after it has
+    /// waited for data itself.
+    ///
+    /// Delegates to the provider (see [`VideoCaptureProvider::waits_for_frames`]).
+    /// The capture loop skips its idle sleep for such sources — they
+    /// already pace their own reads. `false` for every existing source
+    /// (capture cards, GameStream, mock, ffmpeg).
+    pub fn waits_for_frames(&self) -> bool {
+        self.provider.waits_for_frames()
+    }
+
     pub fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
         #[cfg(feature = "telemetry")]
         let capture_start = std::time::Instant::now();
@@ -644,6 +680,10 @@ pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32
 /// For non-YUYV sources (mock, ffmpeg): falls back to `capture_and_convert_rgb()`
 /// and returns RGBA data in the Y-slot with an empty UV plane.
 ///
+/// For providers with a full-colour path (`next_frame_rgba`): the RGBA
+/// buffer passes through unchanged in the Y-slot with an empty UV plane —
+/// an empty UV plane is what marks the payload as RGBA downstream.
+///
 /// # Returns
 ///
 /// `Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane))` on success,
@@ -653,6 +693,33 @@ pub fn capture_and_convert_rgb(capture: &mut VideoCapture) -> Result<Option<(u32
 /// exhausted (file/mock EOF — stop the capture loop), or
 /// `Err(String)` on a genuine capture error.
 pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<CaptureOutcome, String> {
+    // Full-colour path first: providers that deliver ready-made RGBA pixels
+    // (network sources) bypass the NV12 fast path and the Video path
+    // entirely. The trait default reports "unavailable", so capture-card
+    // and GameStream sources fall straight through to the paths below.
+    match capture.provider.next_frame_rgba() {
+        Ok(Some((width, height, rgba))) => {
+            // The buffer must be exactly width * height * 4 bytes with
+            // both sides non-zero — anything else is a producer bug and
+            // must not be passed on as a frame (E09-REQ-21).
+            let expected = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
+            if width == 0 || height == 0 || rgba.len() != expected {
+                return Err(format!(
+                    "full-colour frame rejected: {}x{} frame needs {} bytes, got {}",
+                    width, height, expected, rgba.len()
+                ));
+            }
+            debug!("full-colour path: RGBA={}B {}x{}", rgba.len(), width, height);
+            // An empty UV plane marks the payload as RGBA downstream; the
+            // bytes go through unchanged.
+            return Ok(CaptureOutcome::Frame(width, height, rgba, Vec::new()));
+        }
+        Ok(None) => { /* no full-colour path — fall through to the NV12/Video paths */ }
+        Err(e) => return Err(e),
+    }
+
     // Try fast path for NV12 V4L2 capture — skips Video frame allocation entirely.
     let t_start = std::time::Instant::now();
     match capture.provider.next_frame_raw_nv12() {
@@ -918,6 +985,121 @@ mod tests {
             mock.next_frame_raw_nv12(),
             RawNv12Outcome::Unavailable
         ));
+    }
+
+    /// A provider that delivers ready-made full-colour (RGBA) frames and
+    /// can be told to wait for data itself — the shape a future network
+    /// source will take (story 9.1 groundwork).
+    struct RgbaProvider {
+        /// Frames still to deliver: (width, height, RGBA bytes).
+        frames: std::collections::VecDeque<(u32, u32, Vec<u8>)>,
+        /// Value returned by `waits_for_frames()`.
+        waits: bool,
+    }
+
+    impl RgbaProvider {
+        fn new(frames: Vec<(u32, u32, Vec<u8>)>) -> Self {
+            Self { frames: frames.into(), waits: false }
+        }
+
+        /// A provider with no frames that waits for data itself.
+        fn waiting() -> Self {
+            Self { frames: std::collections::VecDeque::new(), waits: true }
+        }
+    }
+
+    impl VideoCaptureProvider for RgbaProvider {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+            Ok(None)
+        }
+
+        fn next_frame_rgba(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+            Ok(self.frames.pop_front())
+        }
+
+        fn waits_for_frames(&self) -> bool {
+            self.waits
+        }
+    }
+
+    /// E09-REQ-01: a full-colour frame passes through
+    /// `capture_and_split_planes` unchanged — same bytes in the Y-slot,
+    /// empty UV plane (the marker downstream uses to treat the payload as
+    /// RGBA).
+    #[test]
+    fn test_capture_and_split_planes_full_colour_frame_passes_through() {
+        // 4x2 frame, every byte distinct, so the assertion proves the
+        // buffer went through unchanged rather than being regenerated.
+        let rgba: Vec<u8> = (0..4 * 2 * 4).map(|i| i as u8).collect();
+        let mut capture = VideoCapture::new_with_provider(
+            Box::new(RgbaProvider::new(vec![(4, 2, rgba.clone())])),
+            buffer_pool::FramePool::new(1),
+            30,
+        );
+
+        let outcome = capture_and_split_planes(&mut capture).unwrap();
+        match outcome {
+            CaptureOutcome::Frame(w, h, y, uv) => {
+                assert_eq!((w, h), (4, 2));
+                assert_eq!(y, rgba, "RGBA bytes must pass through unchanged");
+                assert!(uv.is_empty(), "UV plane must stay empty — it marks the payload as RGBA");
+            }
+            other => panic!("expected a Frame, got {:?}", other),
+        }
+    }
+
+    /// E09-REQ-21: an RGBA buffer whose length is not width * height * 4
+    /// is a producer bug — the frame must not be passed on, and the error
+    /// must name both the size and the length.
+    #[test]
+    fn test_capture_and_split_planes_full_colour_wrong_length_is_error() {
+        let mut capture = VideoCapture::new_with_provider(
+            Box::new(RgbaProvider::new(vec![(4, 2, vec![0u8; 4 * 2 * 4 - 1])])),
+            buffer_pool::FramePool::new(1),
+            30,
+        );
+
+        let err = capture_and_split_planes(&mut capture).unwrap_err();
+        assert!(err.contains("4x2"), "error must name the size, got: {}", err);
+        assert!(err.contains("32"), "error must name the expected length, got: {}", err);
+        assert!(err.contains("31"), "error must name the actual length, got: {}", err);
+    }
+
+    /// E09-REQ-21: a zero side is rejected the same way — never passed on
+    /// as a frame.
+    #[test]
+    fn test_capture_and_split_planes_full_colour_zero_side_is_error() {
+        let mut capture = VideoCapture::new_with_provider(
+            Box::new(RgbaProvider::new(vec![(0, 2, vec![0u8; 16])])),
+            buffer_pool::FramePool::new(1),
+            30,
+        );
+
+        let err = capture_and_split_planes(&mut capture).unwrap_err();
+        assert!(err.contains("0x2"), "error must name the size, got: {}", err);
+        assert!(err.contains("16"), "error must name the length, got: {}", err);
+    }
+
+    /// The trait default for `waits_for_frames` is `false` — existing
+    /// sources keep the capture loop's idle sleep (INV-4) — and
+    /// `VideoCapture` exposes whatever the provider reports (E09-REQ-02).
+    #[test]
+    fn test_waits_for_frames_default_false_and_exposed_on_video_capture() {
+        let mock = VideoCapture::new_mock(1);
+        assert!(
+            !mock.waits_for_frames(),
+            "the trait default must be false so existing sources keep the idle sleep"
+        );
+
+        let waiting = VideoCapture::new_with_provider(
+            Box::new(RgbaProvider::waiting()),
+            buffer_pool::FramePool::new(1),
+            30,
+        );
+        assert!(
+            waiting.waits_for_frames(),
+            "a provider override must be visible through VideoCapture"
+        );
     }
 
     /// A provider that never produces frames and is not exhausted — the
