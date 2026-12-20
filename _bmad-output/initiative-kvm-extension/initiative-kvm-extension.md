@@ -12,7 +12,7 @@ risk: low
 
 ## Description
 
-Project X Phase 2 adds KVM: keyboard and mouse input from the Project X window is forwarded to the captured target through a CH9329 serial HID bridge, toggled per target with a gesture.
+Pouncelot Phase 2 adds KVM: keyboard and mouse input from the Pouncelot window is forwarded to the captured target through a CH9329 serial HID bridge, toggled per target with a gesture.
 
 ## Outcome
 
@@ -23,7 +23,7 @@ An operator controls the machine they are watching — including boot and login 
 - R1 (FR1): Forward all standard HID boot keyboard keys and modifiers to the target via CH9329
 - R2 (FR2): Forward mouse input in relative mode (movement, clicks, wheel)
 - R3 (FR3): KVM is enabled or see-only per target, configured under a kvm block
-- R4 (FR4): Without a configured CH9329, Project X runs as a monitor with a non-blocking indicator
+- R4 (FR4): Without a configured CH9329, Pouncelot runs as a monitor with a non-blocking indicator
 - R5 (FR5): Modifier combos work for boot and login screens
 - R6 (FR6): KVM starts passive: connected but not forwarding until enabled
 - R7 (FR7): A configurable triple-Ctrl gesture toggles forwarding, only with window focus
@@ -31,10 +31,10 @@ An operator controls the machine they are watching — including boot and login 
 - R9 (FR9): Per-target KVM state is independent across target switches
 - R10 (NFR1): Keyboard latency <=5ms and mouse <=10ms to the serial port
 - R11 (NFR2): Keyboard and mouse work on BIOS/UEFI, Windows, Linux and macOS targets
-- R12 (NFR3): Serial errors never crash Project X; graceful messages and auto-reconnect
+- R12 (NFR3): Serial errors never crash Pouncelot; graceful messages and auto-reconnect
 - R13 (NFR4): input_forwarder exposes an extensible adapter interface
 - R14 (2026-12-17): Every source (capture card or remote PC) and every config.yaml setting can be added, edited, reordered, disabled and removed from an in-app settings panel, without editing YAML
-- R15 (2026-12-17): With no config file, Project X starts on a welcome screen that creates config.yaml from detected devices, instead of writing a sample and exiting
+- R15 (2026-12-17): With no config file, Pouncelot starts on a welcome screen that creates config.yaml from detected devices, instead of writing a sample and exiting
 - R16 (2026-12-17): The settings panel never writes CH9329 device configuration (no SET_PARA_CFG, no config sync)
 - R17 (2026-12-20): A VNC server can be added as a source, watched and controlled
 - R18 (2026-12-20): Any SPICE server can be added as a source, watched and controlled; Incus VMs are one way to reach one, and show from firmware boot
@@ -51,7 +51,7 @@ An operator controls the machine they are watching — including boot and login 
 
 - Keyboard and mouse forwarding work on BIOS/UEFI, Windows, Linux and macOS targets (NFR2).
 - Keyboard latency <=5ms and mouse <=10ms to the serial port (NFR1).
-- Serial disconnects never crash Project X and reconnect automatically (NFR3).
+- Serial disconnects never crash Pouncelot and reconnect automatically (NFR3).
 
 ## References
 

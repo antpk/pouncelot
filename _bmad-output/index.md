@@ -1,4 +1,5 @@
-# BMad Output Index — Capture Utility (Project X)
+# BMad Output Index — Capture Utility (Pouncelot)
+Pouncelot was called Project X until December 2026.
 
 ## Quick Navigation
 

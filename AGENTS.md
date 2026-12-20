@@ -3,12 +3,12 @@
 
 ## project-x-capture
 
-Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Phase 2 adds KVM keyboard/mouse forwarding through a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`.
+Pouncelot (called Project X until December 2026): Linux capture utility — V4L2 capture cards → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Phase 2 adds KVM keyboard/mouse forwarding through a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`.
 
 ## Policy
 
 - Trust `_bmad-output/` artifacts over `docs/` and `README.md` when they conflict.
-- Never replace the AppImage or edit `~/.config/project-x/` on my-desktop without asking first — that is the user's working install. An explicit request like "copy it to desktop" counts as agreement.
+- Never replace the AppImage or edit `~/.config/project-x/` or `~/.config/pouncelot/` on my-desktop without asking first — that is the user's working install. An explicit request like "copy it to desktop" counts as agreement.
 - Never write CH9329 configuration (SET_PARA_CFG, config sync from YAML) or change that code path without the user's go-ahead — config writes have bricked the device several times and the cause is not pinned down.
 
 ## Where things are
@@ -39,7 +39,8 @@ Project X: Linux capture utility — V4L2 capture cards → FFmpeg decode → wg
 - Address capture devices by `/dev/v4l/by-id/` symlinks, never `/dev/videoN` — node numbers reorder between boots.
 - Negotiate the pixel format before converting; MacroSilicon cards may lack NV12 and need the MJPEG fallback.
 - Keep the winit event-loop hot path non-blocking — no disk I/O, no per-frame allocation outside the buffer pools, cached wgpu bind groups; blocking drops frames.
-- `input_forwarder` returns structured `Result` errors; serial failures must never crash Project X or stall video.
+- `input_forwarder` returns structured `Result` errors; serial failures must never crash Pouncelot or stall video.
 - Config changes need an app restart, and missing fields silently fall back to defaults — check a field's default before relying on it.
+- Folder names, config paths and `POUNCELOT_*` environment names live only in `device_manager/src/app_paths.rs`; use it instead of building paths. The device lock folder there keeps its old `project-x` name on purpose, so old and new copies see each other's locks.
 
 <!-- /bmad:context -->
