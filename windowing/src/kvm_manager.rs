@@ -11,7 +11,7 @@
 use crossbeam::channel::{Receiver, Sender};
 use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
-use pouncelot_config::ConfigDevice;
+use pouncelot_config::{ConfigDevice, SourceKind};
 
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
@@ -193,6 +193,11 @@ pub struct TargetKvmState {
     pub last_mouse_pos: Option<(i32, i32)>,
     /// KVM toggle state (passive ↔ active).
     pub kvm_state: KvmState,
+    /// What this target connects to, decided when the target is built by
+    /// [`KvmManager::build_target`] and returned by [`TargetKind::of_state`].
+    /// Stored, not inferred from the serial path: a GameStream target keeps
+    /// its kind even though its serial path is empty.
+    kind: TargetKind,
     /// Stop sender for the worker thread's device-claim wait (ticket 10).
     /// Dropped with this state — when the target is removed or the manager
     /// shuts down — so a worker waiting for its claim exits at once instead
@@ -240,6 +245,13 @@ impl TargetKvmState {
             );
         }
 
+        // The stored kind is the configured connection; when the worker
+        // failed (`available == false`) `of_state` still reads see-only so a
+        // reconcile retries it.
+        let kind = TargetKind::Serial {
+            port: serial_path.clone(),
+            baud: kvm.baud_rate,
+        };
         Self::new(
             serial_path,
             kvm.baud_rate,
@@ -247,10 +259,16 @@ impl TargetKvmState {
             error_rx,
             available,
             claim_stop_tx,
+            kind,
         )
     }
 
     /// Create a target state that forwards input to `sender`.
+    ///
+    /// `kind` is what the target connects to, decided by the caller: a
+    /// serial target is [`TargetKind::Serial`], a GameStream feed is
+    /// [`TargetKind::GameStream`], and a disabled target is
+    /// [`TargetKind::SeeOnly`].
     fn new(
         serial_path: String,
         baud_rate: u32,
@@ -258,6 +276,7 @@ impl TargetKvmState {
         error_rx: Receiver<WorkerError>,
         enabled: bool,
         claim_stop_tx: Option<Sender<()>>,
+        kind: TargetKind,
     ) -> Self {
         Self {
             serial_path,
@@ -269,6 +288,7 @@ impl TargetKvmState {
             last_mouse_pos: None,
             kvm_state: KvmState::Passive,
             claim_stop_tx,
+            kind,
         }
     }
 
@@ -289,6 +309,7 @@ impl TargetKvmState {
             error_rx,
             false,
             None,
+            TargetKind::SeeOnly,
         )
     }
 
@@ -413,15 +434,17 @@ impl TargetKind {
     /// The kind [`KvmManager::build_target`] produces for `device`.
     fn of_device(device: &ConfigDevice) -> Self {
         let kvm = device.kvm.as_ref();
-        if device.gamestream.is_some() {
-            return if kvm.is_some_and(|k| k.enabled) { Self::GameStream } else { Self::SeeOnly };
-        }
-        match kvm {
-            Some(k) if k.enabled => match k.serial_port.as_deref() {
-                Some(port) if !port.is_empty() => Self::Serial { port: port.to_string(), baud: k.baud_rate },
-                _ => Self::SeeOnly,
+        match device.kind() {
+            SourceKind::Capture => match kvm {
+                Some(k) if k.enabled => match k.serial_port.as_deref() {
+                    Some(port) if !port.is_empty() => Self::Serial { port: port.to_string(), baud: k.baud_rate },
+                    _ => Self::SeeOnly,
+                },
+                Some(_) | None => Self::SeeOnly,
             },
-            _ => Self::SeeOnly,
+            SourceKind::GameStream(_) => {
+                if kvm.is_some_and(|k| k.enabled) { Self::GameStream } else { Self::SeeOnly }
+            }
         }
     }
 
@@ -430,10 +453,8 @@ impl TargetKind {
     fn of_state(target: &TargetKvmState) -> Self {
         if !target.enabled {
             Self::SeeOnly
-        } else if target.serial_path.is_empty() {
-            Self::GameStream
         } else {
-            Self::Serial { port: target.serial_path.clone(), baud: target.baud_rate }
+            target.kind.clone()
         }
     }
 }
@@ -490,62 +511,68 @@ impl KvmManager {
     /// capture card, a GameStream sink for a KVM-enabled network feed,
     /// otherwise a see-only placeholder. Sends nothing to any device.
     fn build_target(device: &ConfigDevice, idx: usize, factory: WorkerFactory) -> TargetKvmState {
-        if device.gamestream.is_some() {
-            // Network feeds forward input over GameStream, never CH9329:
-            // `kvm.serial_port` is ignored for them (see sample_config.yaml).
-            if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
-                warn!(
-                    "Target '{}' is a gamestream feed — ignoring kvm.serial_port",
-                    device.name
-                );
+        match device.kind() {
+            SourceKind::GameStream(_) => {
+                // Network feeds forward input over GameStream, never CH9329:
+                // `kvm.serial_port` is ignored for them (see sample_config.yaml).
+                if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
+                    warn!(
+                        "Target '{}' is a gamestream feed — ignoring kvm.serial_port",
+                        device.name
+                    );
+                }
+                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                    // GameStream input needs no serial worker: the moonlight
+                    // library owns its own network queue, so LiSend* calls are
+                    // process-global and safe from the event-loop thread.
+                    // Until a live session exists every LiSend* returns -2;
+                    // the sink logs at debug level and never panics.
+                    // Resolved (story 3): the session needs no error channel
+                    // here — session lifecycle events flow through the
+                    // capture thread's SessionEvent status channel instead,
+                    // and input is fire-and-forget on a best-effort basis.
+                    let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                    info!(
+                        "Target '{}' KVM: GameStream network input (no serial worker)",
+                        device.name
+                    );
+                    TargetKvmState::new(
+                        String::new(),
+                        0,
+                        Box::new(GameStreamSink::new()),
+                        error_rx,
+                        true,
+                        // GameStream input has no serial port to claim.
+                        None,
+                        TargetKind::GameStream,
+                    )
+                } else {
+                    TargetKvmState::disabled(&device.name)
+                }
             }
-            if device.kvm.as_ref().is_some_and(|k| k.enabled) {
-                // GameStream input needs no serial worker: the moonlight
-                // library owns its own network queue, so LiSend* calls are
-                // process-global and safe from the event-loop thread.
-                // Until a live session exists every LiSend* returns -2;
-                // the sink logs at debug level and never panics.
-                // Resolved (story 3): the session needs no error channel
-                // here — session lifecycle events flow through the
-                // capture thread's SessionEvent status channel instead,
-                // and input is fire-and-forget on a best-effort basis.
-                let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
-                info!(
-                    "Target '{}' KVM: GameStream network input (no serial worker)",
-                    device.name
-                );
-                TargetKvmState::new(
-                    String::new(),
-                    0,
-                    Box::new(GameStreamSink::new()),
-                    error_rx,
-                    true,
-                    // GameStream input has no serial port to claim.
-                    None,
-                )
-            } else {
-                TargetKvmState::disabled(&device.name)
-            }
-        } else if let Some(ref kvm) = device.kvm {
-            if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) {
-                let target = TargetKvmState::new_from_config_with(device, idx, factory);
-                info!(
-                    "Target '{}' KVM: {} — baud={}",
-                    device.name,
-                    target.serial_path,
-                    kvm.baud_rate
-                );
-                target
-            } else {
-                info!(
-                    "Target '{}' KVM: enabled={}, serial_port={:?} — see-only mode",
-                    device.name, kvm.enabled, kvm.serial_port
-                );
-                TargetKvmState::disabled(&device.name)
-            }
-        } else {
-            // No KVM config at all — treat as see-only
-            TargetKvmState::disabled(&device.name)
+            SourceKind::Capture => match device.kvm.as_ref() {
+                Some(kvm) if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) => {
+                    let target = TargetKvmState::new_from_config_with(device, idx, factory);
+                    info!(
+                        "Target '{}' KVM: {} — baud={}",
+                        device.name,
+                        target.serial_path,
+                        kvm.baud_rate
+                    );
+                    target
+                }
+                Some(kvm) => {
+                    info!(
+                        "Target '{}' KVM: enabled={}, serial_port={:?} — see-only mode",
+                        device.name, kvm.enabled, kvm.serial_port
+                    );
+                    TargetKvmState::disabled(&device.name)
+                }
+                None => {
+                    // No KVM config at all — treat as see-only
+                    TargetKvmState::disabled(&device.name)
+                }
+            },
         }
     }
 
@@ -765,7 +792,16 @@ impl KvmManager {
             .enumerate()
             .map(|(idx, sink)| {
                 let (_error_tx, error_rx) = crossbeam::channel::unbounded();
-                TargetKvmState::new(format!("test-sink-{}", idx), 9_600, sink, error_rx, true, None)
+                let path = format!("test-sink-{}", idx);
+                TargetKvmState::new(
+                    path.clone(),
+                    9_600,
+                    sink,
+                    error_rx,
+                    true,
+                    None,
+                    TargetKind::Serial { port: path, baud: 9_600 },
+                )
             })
             .collect();
         Self {
@@ -1416,6 +1452,31 @@ mod tests {
         {
             let target = KvmManager::build_target(d, idx, &factory);
             assert_eq!(TargetKind::of_device(d), TargetKind::of_state(&target), "{}", d.name);
+        }
+    }
+
+    // E09-REQ-18: a network target's kind is stored when it is built, so
+    // `of_state` reports GameStream even though its serial path is empty —
+    // the kind is never inferred from the path.
+    #[test]
+    fn gamestream_targets_report_the_stored_gamestream_kind() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let mut gs_no_serial = make_test_device("GS", false);
+        gs_no_serial.gamestream = Some(Default::default());
+        gs_no_serial.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
+        let mut gs_empty_serial = make_test_device("GSE", false);
+        gs_empty_serial.gamestream = Some(Default::default());
+        gs_empty_serial.kvm = Some(KvmConfig {
+            enabled: true,
+            serial_port: Some(String::new()),
+            ..KvmConfig::default()
+        });
+        for d in [&gs_no_serial, &gs_empty_serial] {
+            let target = KvmManager::build_target(d, 0, &factory);
+            assert_eq!(TargetKind::of_state(&target), TargetKind::GameStream, "{}", d.name);
+            assert_eq!(TargetKind::of_device(d), TargetKind::GameStream, "{}", d.name);
+            assert!(rec.nothing_sent(), "a GameStream target must never send a CH9329 command");
         }
     }
 }
