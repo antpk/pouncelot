@@ -59,15 +59,22 @@ pub trait VideoCaptureProvider {
     }
 
     /// Full-colour path for providers that deliver ready-made RGBA pixels
-    /// (network sources). `Ok(None)` means the provider has no full-colour
-    /// path — callers then fall through to the NV12 fast path and the
-    /// generic Video path. `Err` is a genuine provider failure.
+    /// (network sources).
+    ///
+    /// The default [`RgbaOutcome::Unavailable`] means the provider has no
+    /// full-colour path — callers then fall through to the NV12 fast path
+    /// and the generic Video path. [`RgbaOutcome::NoFrame`] means the
+    /// provider does have a full-colour path but no frame right now —
+    /// callers must not fall through (such a provider implements neither
+    /// of the other paths); they map it to `NoFrameYet`, or `EndOfStream`
+    /// when [`VideoCaptureProvider::is_end_of_stream`] is true.
+    /// [`RgbaOutcome::Failed`] is a genuine provider failure.
     ///
     /// Frames are tightly packed RGBA8: `width * height * 4` bytes, row
     /// major, no padding, alpha always 255 (opaque). Alpha is the
     /// producer's job — callers must not scan frames to check it.
-    fn next_frame_rgba(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-        Ok(None)
+    fn next_frame_rgba(&mut self) -> RgbaOutcome {
+        RgbaOutcome::Unavailable
     }
 
     /// Whether the source is permanently exhausted (end of stream).
@@ -87,9 +94,10 @@ pub trait VideoCaptureProvider {
     ///
     /// The capture loop skips its idle sleep for such providers — they
     /// already pace their own reads, and sleeping on top would only add
-    /// latency. Default `false`: capture cards, GameStream and mock
-    /// sources report "no frame" immediately, so the loop keeps its short
-    /// sleep to avoid a busy spin.
+    /// latency. Default `false`: capture cards and mock sources report
+    /// "no frame" immediately, so the loop keeps its short sleep to avoid
+    /// a busy spin. GameStream waits up to 100 ms for a frame but stays
+    /// `false`, so its idle-sleep behaviour does not change.
     fn waits_for_frames(&self) -> bool {
         false
     }
@@ -111,6 +119,30 @@ pub enum RawNv12Outcome {
     /// generic `next_frame()` Video path.
     Unavailable,
     /// A genuine capture error.
+    Failed(String),
+}
+
+/// Outcome of the full-colour path in [`VideoCaptureProvider::next_frame_rgba`].
+///
+/// Shaped like [`RawNv12Outcome`]: distinguishing "no frame available
+/// yet" ([`RgbaOutcome::NoFrame`]) from "no full-colour path for this
+/// provider" ([`RgbaOutcome::Unavailable`]) and a genuine
+/// [`RgbaOutcome::Failed`] lets the capture loop treat a full-colour
+/// source's wait as a retryable non-error — instead of collapsing both
+/// empty outcomes into one and either falling through to paths the
+/// provider does not implement or spinning on an exhausted source.
+#[derive(Debug)]
+pub enum RgbaOutcome {
+    /// A full-colour frame: width, height, tightly packed RGBA8 bytes.
+    Frame(u32, u32, Vec<u8>),
+    /// No frame available right now — the provider has a full-colour path
+    /// but nothing to deliver. Not an error — retry (check shutdown /
+    /// feed-switch state), or stop if the provider is at end of stream.
+    NoFrame,
+    /// This provider does not deliver ready-made RGBA pixels; fall back to
+    /// the NV12 fast path and the generic Video path.
+    Unavailable,
+    /// A genuine provider failure.
     Failed(String),
 }
 
@@ -698,7 +730,7 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<CaptureOut
     // entirely. The trait default reports "unavailable", so capture-card
     // and GameStream sources fall straight through to the paths below.
     match capture.provider.next_frame_rgba() {
-        Ok(Some((width, height, rgba))) => {
+        RgbaOutcome::Frame(width, height, rgba) => {
             // The buffer must be exactly width * height * 4 bytes with
             // both sides non-zero — anything else is a producer bug and
             // must not be passed on as a frame (E09-REQ-21).
@@ -716,8 +748,22 @@ pub fn capture_and_split_planes(capture: &mut VideoCapture) -> Result<CaptureOut
             // bytes go through unchanged.
             return Ok(CaptureOutcome::Frame(width, height, rgba, Vec::new()));
         }
-        Ok(None) => { /* no full-colour path — fall through to the NV12/Video paths */ }
-        Err(e) => return Err(e),
+        RgbaOutcome::NoFrame => {
+            // The provider has a full-colour path but no frame right now.
+            // Never fall through to the NV12/Video paths — this provider
+            // implements neither. Same mapping as the Video path's empty
+            // buffer: retryable while the source lives, final once it is
+            // exhausted.
+            return if capture.provider.is_end_of_stream() {
+                debug!("full-colour path: source exhausted (end of stream) — stopping");
+                Ok(CaptureOutcome::EndOfStream)
+            } else {
+                debug!("full-colour path: no frame available, will retry");
+                Ok(CaptureOutcome::NoFrameYet)
+            };
+        }
+        RgbaOutcome::Failed(e) => return Err(e),
+        RgbaOutcome::Unavailable => { /* no full-colour path — fall through to the NV12/Video paths */ }
     }
 
     // Try fast path for NV12 V4L2 capture — skips Video frame allocation entirely.
@@ -1013,8 +1059,11 @@ mod tests {
             Ok(None)
         }
 
-        fn next_frame_rgba(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-            Ok(self.frames.pop_front())
+        fn next_frame_rgba(&mut self) -> RgbaOutcome {
+            match self.frames.pop_front() {
+                Some((width, height, bytes)) => RgbaOutcome::Frame(width, height, bytes),
+                None => RgbaOutcome::NoFrame,
+            }
         }
 
         fn waits_for_frames(&self) -> bool {
@@ -1099,6 +1148,73 @@ mod tests {
         assert!(
             waiting.waits_for_frames(),
             "a provider override must be visible through VideoCapture"
+        );
+    }
+
+    /// A full-colour provider that has no frame right now — the shape a
+    /// network source takes while it waits for data. `next_frame` and
+    /// `next_frame_raw_nv12` panic: once `next_frame_rgba` reports
+    /// `NoFrame`, the capture loop must map it directly and never touch
+    /// the NV12 or Video paths, which this provider does not implement.
+    struct NoFrameRgbaProvider {
+        end_of_stream: bool,
+    }
+
+    impl VideoCaptureProvider for NoFrameRgbaProvider {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+            panic!("next_frame must not run when next_frame_rgba reports NoFrame");
+        }
+
+        fn next_frame_raw_nv12(&mut self) -> RawNv12Outcome {
+            panic!("next_frame_raw_nv12 must not run when next_frame_rgba reports NoFrame");
+        }
+
+        fn next_frame_rgba(&mut self) -> RgbaOutcome {
+            RgbaOutcome::NoFrame
+        }
+
+        fn is_end_of_stream(&self) -> bool {
+            self.end_of_stream
+        }
+    }
+
+    /// Regression guard: a full-colour provider with no frame yet must
+    /// surface as `NoFrameYet` — retryable, never `Err`, and never a
+    /// fall-through to the paths this provider does not implement (the
+    /// panicking `next_frame`/`next_frame_raw_nv12` above prove it).
+    #[test]
+    fn test_full_colour_no_frame_is_retryable_without_fallthrough() {
+        let mut capture = VideoCapture::new_with_provider(
+            Box::new(NoFrameRgbaProvider { end_of_stream: false }),
+            buffer_pool::FramePool::new(1),
+            30,
+        );
+
+        let outcome = capture_and_split_planes(&mut capture).unwrap();
+        assert!(
+            matches!(outcome, CaptureOutcome::NoFrameYet),
+            "full-colour no-frame must be NoFrameYet, got {:?}",
+            outcome
+        );
+        assert!(!outcome.is_end_of_stream());
+    }
+
+    /// Regression guard: a full-colour provider at end of stream must
+    /// surface as `EndOfStream` so the capture loop exits cleanly — and
+    /// must not fall through to the Video path to find out.
+    #[test]
+    fn test_full_colour_end_of_stream_stops_without_fallthrough() {
+        let mut capture = VideoCapture::new_with_provider(
+            Box::new(NoFrameRgbaProvider { end_of_stream: true }),
+            buffer_pool::FramePool::new(1),
+            30,
+        );
+
+        let outcome = capture_and_split_planes(&mut capture).unwrap();
+        assert!(
+            outcome.is_end_of_stream(),
+            "full-colour exhausted source must be EndOfStream, got {:?}",
+            outcome
         );
     }
 
