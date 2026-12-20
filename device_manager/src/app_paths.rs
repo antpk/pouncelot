@@ -25,6 +25,11 @@ use log::{debug, info, warn};
 /// Name of the app's folder inside a base config folder.
 pub const APP_DIR: &str = "pouncelot";
 
+/// The window's app ID: the Wayland `app_id` and the X11 `WM_CLASS` of the
+/// main window. It must equal the name of the app's `.desktop` file (without
+/// the `.desktop` suffix), so desktops can match the window to its icon.
+pub const APP_ID: &str = "pouncelot";
+
 /// The folder name used while the app was called Project X.
 const OLD_APP_DIR: &str = "project-x";
 

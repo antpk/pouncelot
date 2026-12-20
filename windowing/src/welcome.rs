@@ -8,10 +8,17 @@
 
 use crate::source_editor::{new_remote_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
+use log::warn;
 use pouncelot_config::{AppConfig, ConfigDevice};
 
 /// Default GameStream/Sunshine port, used until the user edits it.
 const DEFAULT_REMOTE_PORT: u16 = 47989;
+
+/// Display size of the app icon on the welcome screen, in points.
+const ICON_SIZE: f32 = 56.0;
+
+/// The app icon, embedded so the welcome screen needs no files at runtime.
+const ICON_PNG: &[u8] = include_bytes!("../../assets/pouncelot-128.png");
 
 /// Fixed frame size in points (the panel does not rescale with the window).
 const FRAME_W: f32 = 900.0;
@@ -22,6 +29,49 @@ const BACKDROP: Color32 = Color32::from_black_alpha(160);
 const DOT_CONNECTED: Color32 = Color32::from_rgb(80, 200, 120);
 const DOT_DISCONNECTED: Color32 = Color32::from_rgb(120, 120, 120);
 const STATUS_ERROR: Color32 = Color32::from_rgb(240, 96, 96);
+
+/// Decode the embedded icon PNG into a `ColorImage`. The file is straight
+/// (unmultiplied) 8-bit RGBA, so the decoded bytes go in as they are.
+fn decode_icon() -> Result<egui::ColorImage, String> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(ICON_PNG))
+        .read_info()
+        .map_err(|error| format!("png header: {error}"))?;
+    let (width, height) = {
+        let info = reader.info();
+        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+            return Err(format!(
+                "expected 8-bit RGBA, got {:?} at {:?} bits",
+                info.color_type, info.bit_depth
+            ));
+        }
+        info.size()
+    };
+    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    reader
+        .next_frame(&mut pixels)
+        .map_err(|error| format!("png frame: {error}"))?;
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        &pixels,
+    ))
+}
+
+/// Decode the embedded icon once and upload it as an egui texture. On
+/// failure, log one warning and return `None`; the screen then shows its
+/// heading without an icon.
+fn load_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    match decode_icon() {
+        Ok(image) => Some(ctx.load_texture(
+            "pouncelot-welcome-icon",
+            image,
+            egui::TextureOptions::default(),
+        )),
+        Err(message) => {
+            warn!("welcome icon could not be decoded ({message}); drawing the heading without an icon");
+            None
+        }
+    }
+}
 
 /// One capture-card row in the welcome list.
 pub struct WelcomeRow {
@@ -71,6 +121,12 @@ pub struct WelcomeScreen {
     port_buf: u16,
     status: Option<Result<(), String>>,
     saving: bool,
+    /// The app icon, decoded and uploaded on the first frame the screen is
+    /// shown; `None` when decoding failed (logged once, never retried).
+    icon: Option<egui::TextureHandle>,
+    /// True once icon loading has been attempted, so a decode failure is
+    /// not retried on every frame.
+    icon_attempted: bool,
 }
 
 impl Default for WelcomeScreen {
@@ -85,6 +141,8 @@ impl Default for WelcomeScreen {
             port_buf: DEFAULT_REMOTE_PORT,
             status: None,
             saving: false,
+            icon: None,
+            icon_attempted: false,
         }
     }
 }
@@ -293,12 +351,24 @@ impl WelcomeScreen {
     fn render_body(&mut self, ui: &mut egui::Ui) {
         // This screen is fixed-size (no window scale), so scale 1.0.
         crate::settings_sections::apply_form_style(ui, 1.0);
-        ui.label(RichText::new("Welcome to Pouncelot").heading().size(26.0).strong());
-        ui.add_space(6.0);
-        ui.label(
-            "No configuration file yet. Pick the capture cards and remote PCs you want \
-             as sources; you can change everything later with F12.",
-        );
+        if !self.icon_attempted {
+            self.icon_attempted = true;
+            self.icon = load_icon(ui.ctx());
+        }
+        ui.horizontal(|ui| {
+            if let Some(icon) = &self.icon {
+                ui.add(egui::Image::from_texture(icon).fit_to_exact_size(Vec2::splat(ICON_SIZE)));
+                ui.add_space(12.0);
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Welcome to Pouncelot").heading().size(26.0).strong());
+                ui.add_space(6.0);
+                ui.label(
+                    "No configuration file yet. Pick the capture cards and remote PCs you want \
+                     as sources; you can change everything later with F12.",
+                );
+            });
+        });
         ui.add_space(14.0);
 
         // ---- Capture cards -------------------------------------------
@@ -556,6 +626,13 @@ mod tests {
         let config = screen.build_config(&AppConfig::default());
         let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
         assert!(errors.is_empty(), "welcome output must validate: {errors:?}");
+    }
+
+    #[test]
+    fn embedded_icon_decodes_to_128x128() {
+        let image = decode_icon().expect("the embedded icon must decode");
+        assert_eq!(image.size, [128, 128]);
+        assert_eq!(image.pixels.len(), 128 * 128);
     }
 
     #[test]
