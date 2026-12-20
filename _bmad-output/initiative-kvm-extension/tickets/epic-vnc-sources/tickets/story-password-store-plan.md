@@ -3,14 +3,14 @@ title: 'Password store'
 type: feature
 ticket: 4
 created: '2026-12-20'
-status: in-progress
+status: in-review
 baseline_revision: 'b03206f99f263c713db39cdc715160428effe625'
 route: full
 route_source: pinned
 risk: medium
-review: ''
-review_source: ''
-lenses_ran: []
+review: quick
+review_source: pinned
+lenses_ran: [quick]
 review_loop_iteration: 0
 context: [AGENTS.md]
 ---
@@ -83,6 +83,8 @@ Lines checked at dc8d11a.
   - Keyring errors are classified by downcasting the wrapped `secret_service::Error`: `Locked`/`NoResult` -> locked, `Prompt`/`PromptDisconnected` -> refused, `Unavailable` -> unavailable, anything else -> failed; the one-time store-initialisation failure (`NoDefaultStore`) quotes `keyring::Entry::store_status()` as the reason. The no-service tests point `DBUS_SESSION_BUS_ADDRESS` at a nonexistent socket, so no real keyring is touched; the real-keyring round trip is `#[ignore]`d and was not run here (manual check on a desktop session).
   - The file-mode refusal checks the group/other bits (`mode & 0o077`): a file wider than 0600 is refused with its path and never fixed silently; a narrower owner-only mode is not "wider" and stays usable.
   - Tests: device_manager 123 passed / 1 ignored; `DISPLAY=:99 make native-test` all 27 suites green (windowing 559, pouncelot-config 41, core_pipeline 193, cli_interface 43, ...); `make native-check` clean.
+
+- 2026-12-20 (orchestrator): manual check passed on my-workstation: `real_keyring_round_trip` (run with `--ignored`) saved, read and removed an entry in KDE Wallet.
 
 ## Plan Change Log
 
