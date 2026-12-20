@@ -3,8 +3,8 @@ title: 'Groundwork for full-colour network sources'
 type: feature
 ticket: 1
 created: '2026-12-20'
-status: ready-for-dev
-baseline_revision: ''
+status: in-progress
+baseline_revision: 'e0af125212cec8ef508f9d370bd93f52170faea7'
 route: full
 route_source: pinned
 risk: medium
