@@ -3,7 +3,7 @@ name = "input_forwarder"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "CH9329 USB-HID-to-KVM input forwarding crate for Project X"
+description = "CH9329 USB-HID-to-KVM input forwarding crate for Pouncelot"
 
 [dependencies]
 serialport = "4"

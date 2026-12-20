@@ -12,8 +12,8 @@ ci-test = []  # Run hardware-dependent tests (V4L2 device opening). Use for loca
 benchmark = []  # Enable benchmarking via --benchmark CLI flag
 
 [dependencies]
-project-x-config = { path = "../project-x-config" }
-project-x-types = { path = "../project-x-types" }
+pouncelot-config = { path = "../pouncelot-config" }
+pouncelot-types = { path = "../pouncelot-types" }
 ffmpeg-next = "9.1"
 # ffmpeg-sys-next features (avdevice, etc.) are provided transitively by ffmpeg-next;
 # the crate name is still needed here because code uses `ffmpeg_sys_next::` directly.

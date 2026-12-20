@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Stroke};
 use gamestream_client::{ClientIdentity, HostProbe, HostStatus, HttpClient, PairOutcome};
-use project_x_config::{ConfigDevice, GameStreamCodec, GameStreamConfig, TargetResolution};
+use pouncelot_config::{ConfigDevice, GameStreamCodec, GameStreamConfig, TargetResolution};
 
 use crate::overlay::{OVERLAY_TEXT, OVERLAY_TEXT_DIM};
 use crate::source_editor::RESOLUTION_PRESETS;
@@ -58,7 +58,7 @@ pub trait RemoteBackend: std::fmt::Debug + Send + Sync + 'static {
     /// Whether the host already trusts this client's pinned certificate.
     fn already_paired(&self, host: &str, port: u16) -> bool;
     /// Run the pairing exchange; `progress` receives status lines. On
-    /// success the host certificate has been pinned (as in `project-x pair`).
+    /// success the host certificate has been pinned (as in `pouncelot pair`).
     fn pair(
         &self,
         host: &str,
@@ -70,10 +70,10 @@ pub trait RemoteBackend: std::fmt::Debug + Send + Sync + 'static {
     fn unpair(&self, host: &str) -> Result<bool, String>;
 }
 
-/// [`RemoteBackend`] over `gamestream_client`, mirroring `project-x pair`:
+/// [`RemoteBackend`] over `gamestream_client`, mirroring `pouncelot pair`:
 /// the identity and pinned host certificates live in
-/// `<config dir>/project-x/gamestream`, and the host shows `$HOSTNAME` (else
-/// `Project-X`) as the client name.
+/// `<config dir>/pouncelot/gamestream`, and the host shows `$HOSTNAME` (else
+/// `Pouncelot`) as the client name.
 #[derive(Debug, Clone)]
 pub struct GameStreamBackend {
     base_dir: Option<PathBuf>,
@@ -92,9 +92,9 @@ impl GameStreamBackend {
     /// Backend over the same directory and device name as the CLI flow.
     /// Without a config dir every call fails with an explanatory message.
     pub fn from_environment() -> Self {
-        let base_dir = dirs::config_dir().map(|dir| dir.join("project-x").join("gamestream"));
+        let base_dir = device_manager::app_paths::gamestream_dir();
         let hostname = std::env::var("HOSTNAME").unwrap_or_default();
-        let device_name = if hostname.is_empty() { "Project-X".to_string() } else { hostname };
+        let device_name = if hostname.is_empty() { "Pouncelot".to_string() } else { hostname };
         Self { base_dir, device_name }
     }
 

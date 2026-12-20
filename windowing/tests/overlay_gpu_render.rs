@@ -282,7 +282,7 @@ fn top_bar_and_lists_reach_pixels() {
         Availability::Down,
         Availability::Unknown,
     ];
-    // Ticket 10: "Spare card" is held by another Project X copy — the row
+    // Ticket 10: "Spare card" is held by another Pouncelot copy — the row
     // shows the grey dot and the "in another window" suffix.
     let claimed = [false, false, false, true, false];
     let feed_rows = feed_menu::feed_sections(&feeds, &status, &claimed, 4, Some(Availability::Up));
@@ -404,7 +404,7 @@ fn settings_panel_reaches_pixels() {
     overlay.update_osd_info("my-server", 1920, 1080, true);
     overlay.set_bar_pinned(true);
 
-    let mut config = project_x_config::AppConfig::default();
+    let mut config = pouncelot_config::AppConfig::default();
     config.window.screenshot_directory = Some("/home/user/shots".to_string());
     let mut panel = windowing::settings_panel::SettingsPanel::default();
     panel.open(&config, windowing::settings_panel::Section::Display);
@@ -467,8 +467,8 @@ fn settings_footer_states_reach_pixels() {
     overlay.set_bar_pinned(true);
 
     let render = |report: windowing::live_apply::ApplyReport| {
-        let mut config = project_x_config::AppConfig::default();
-        config.devices = vec![project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a")];
+        let mut config = pouncelot_config::AppConfig::default();
+        config.devices = vec![pouncelot_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a")];
         let mut panel = windowing::settings_panel::SettingsPanel::default();
         panel.open(&config, windowing::settings_panel::Section::Display);
         panel.working_mut().input.cursor_dot = false;
@@ -535,14 +535,14 @@ fn settings_sources_section_reaches_pixels() {
     overlay.update_osd_info("Console", 1920, 1080, true);
     overlay.set_bar_pinned(true);
 
-    let mut config = project_x_config::AppConfig::default();
-    let mut console = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    let mut config = pouncelot_config::AppConfig::default();
+    let mut console = pouncelot_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
     console.enabled = true;
-    let mut pc = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
-    pc.gamestream = Some(project_x_config::GameStreamConfig::default());
-    let mut old = project_x_config::ConfigDevice::with_defaults("Old capture card", "/dev/v4l/by-id/usb-cam-b");
+    let mut pc = pouncelot_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    pc.gamestream = Some(pouncelot_config::GameStreamConfig::default());
+    let mut old = pouncelot_config::ConfigDevice::with_defaults("Old capture card", "/dev/v4l/by-id/usb-cam-b");
     old.enabled = false;
-    let laptop = project_x_config::ConfigDevice::with_defaults("Laptop HDMI input with a very long name", "/dev/v4l/by-id/usb-cam-c");
+    let laptop = pouncelot_config::ConfigDevice::with_defaults("Laptop HDMI input with a very long name", "/dev/v4l/by-id/usb-cam-c");
     config.devices = vec![console, pc, old, laptop];
 
     let mut panel = windowing::settings_panel::SettingsPanel::default();
@@ -600,15 +600,15 @@ fn settings_card_editor_reaches_pixels() {
     overlay.update_osd_info("Console", 1920, 1080, true);
     overlay.set_bar_pinned(true);
 
-    let mut config = project_x_config::AppConfig::default();
-    let mut capture = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
-    capture.kvm = Some(project_x_config::KvmConfig {
+    let mut config = pouncelot_config::AppConfig::default();
+    let mut capture = pouncelot_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    capture.kvm = Some(pouncelot_config::KvmConfig {
         enabled: true,
         serial_port: Some("/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0".into()),
         ..Default::default()
     });
-    let mut remote = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
-    remote.gamestream = Some(project_x_config::GameStreamConfig {
+    let mut remote = pouncelot_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    remote.gamestream = Some(pouncelot_config::GameStreamConfig {
         host: "living-room".to_string(),
         ..Default::default()
     });
@@ -735,16 +735,16 @@ fn settings_remote_editor_reaches_pixels() {
     overlay.update_osd_info("Gaming PC", 1920, 1080, true);
     overlay.set_bar_pinned(true);
 
-    let mut config = project_x_config::AppConfig::default();
-    let capture = project_x_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
-    let mut remote = project_x_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
-    remote.gamestream = Some(project_x_config::GameStreamConfig {
+    let mut config = pouncelot_config::AppConfig::default();
+    let capture = pouncelot_config::ConfigDevice::with_defaults("Console", "/dev/v4l/by-id/usb-cam-a");
+    let mut remote = pouncelot_config::ConfigDevice::with_defaults("Gaming PC (Sunshine)", "");
+    remote.gamestream = Some(pouncelot_config::GameStreamConfig {
         host: "living-room".to_string(),
         app: "Steam Big Picture".to_string(),
         apps: vec!["Steam Big Picture".to_string(), "Desktop".to_string()],
         ..Default::default()
     });
-    remote.kvm = Some(project_x_config::KvmConfig { enabled: true, ..Default::default() });
+    remote.kvm = Some(pouncelot_config::KvmConfig { enabled: true, ..Default::default() });
     config.devices = vec![capture, remote];
 
     let dir = std::env::var("OVERLAY_SNAPSHOT_DIR").unwrap_or_else(|_| "/tmp/claude-1000/png".to_string());
@@ -828,7 +828,7 @@ fn settings_remote_editor_reaches_pixels() {
 /// Render the settings panel on `section` and return the pixels; writes
 /// `<name>.png` when `OVERLAY_SNAPSHOT_DIR` is set.
 fn settings_section_snapshot(
-    config: &project_x_config::AppConfig,
+    config: &pouncelot_config::AppConfig,
     section: windowing::settings_panel::Section,
     arm: Option<windowing::settings_sections::Binding>,
     name: &str,
@@ -873,7 +873,7 @@ fn settings_section_snapshot(
 /// Input & hotkeys with one capture field waiting. Writes `settings-input.png`.
 #[test]
 fn settings_input_section_reaches_pixels() {
-    let mut config = project_x_config::AppConfig::default();
+    let mut config = pouncelot_config::AppConfig::default();
     config.input.settings_key = "F2".to_string(); // shows the conflict error
     let Some(data) = settings_section_snapshot(
         &config,
@@ -904,7 +904,7 @@ fn settings_input_section_reaches_pixels() {
 /// Advanced section. Writes `settings-advanced.png`.
 #[test]
 fn settings_advanced_section_reaches_pixels() {
-    let config = project_x_config::AppConfig::default();
+    let config = pouncelot_config::AppConfig::default();
     if settings_section_snapshot(
         &config,
         windowing::settings_panel::Section::Advanced,

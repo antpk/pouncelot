@@ -280,7 +280,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "project-x-pickers-{}-{}-{}",
+            "pouncelot-pickers-{}-{}-{}",
             std::process::id(),
             nanos,
             tag
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn test_list_dir_sorted_missing_dir_is_empty() {
-        let missing = std::env::temp_dir().join("project-x-pickers-does-not-exist-xyz");
+        let missing = std::env::temp_dir().join("pouncelot-pickers-does-not-exist-xyz");
         let result = list_dir_sorted(&missing);
         assert!(result.is_empty());
     }

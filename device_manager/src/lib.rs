@@ -4,6 +4,7 @@
 //! Maps human-readable device names to `/dev/videoX` paths using
 //! `/dev/v4l/by-id/` symlinks for robustness across reboots and cable swaps.
 
+pub mod app_paths;
 pub mod claims;
 pub mod config;
 pub mod device;
@@ -423,7 +424,7 @@ mod tests {
     #[test]
     fn test_default_config_dir() {
         let dir = default_config_dir();
-        assert!(dir.ends_with(".config/project-x"));
+        assert!(dir.ends_with(".config/pouncelot"));
     }
 
     // ============================================================

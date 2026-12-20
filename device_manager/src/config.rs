@@ -1,12 +1,12 @@
 //! Device Manager Configuration Module
 //!
-//! Re-exports all config type definitions from the canonical `project_x_config` crate,
+//! Re-exports all config type definitions from the canonical `pouncelot_config` crate,
 //! and provides YAML loading/parsing utilities unique to device_manager.
 //!
 //! ## Type Ownership
 //!
 //! All config struct/enum types (AppConfig, WindowConfig, PipelineConfig, etc.) are defined
-//! in [`project_x_config`] and re-exported here for backward compatibility. Code using
+//! in [`pouncelot_config`] and re-exported here for backward compatibility. Code using
 //! `device_manager::config::*` continues to work without changes.
 //!
 //! ## Utilities
@@ -18,14 +18,16 @@
 //! - Path resolution and directory management utilities
 
 // Re-export ALL config type definitions from the canonical crate.
-pub use project_x_config::*;
+pub use pouncelot_config::*;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The default path for the device configuration file.
-pub const DEFAULT_CONFIG_PATH: &str = "~/.config/project-x/config.yaml";
+pub use crate::app_paths::{
+    default_config_dir, default_config_path, default_state_path, DEFAULT_CONFIG_PATH,
+    DEFAULT_STATE_PATH,
+};
 
 /// Resolve a path that may start with ~ to the full path.
 pub fn resolve_config_path(path: &str) -> PathBuf {
@@ -38,20 +40,6 @@ pub fn resolve_config_path(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Get the default config directory path.
-pub fn default_config_dir() -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
-        home.join(".config").join("project-x")
-    } else {
-        PathBuf::from("/etc/project-x")
-    }
-}
-
-/// Get the default config file path.
-pub fn default_config_path() -> PathBuf {
-    default_config_dir().join("config.yaml")
-}
-
 /// Ensure the config directory exists.
 pub fn ensure_config_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
     if let Some(dir) = path.parent() {
@@ -61,7 +49,7 @@ pub fn ensure_config_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
 }
 
 // ============================================================
-// Error types (unique to device_manager — not in project_x_config)
+// Error types (unique to device_manager — not in pouncelot_config)
 // ============================================================
 
 /// Errors that can occur during configuration loading and validation.
@@ -99,7 +87,7 @@ impl From<std::io::Error> for ConfigError {
 }
 
 // ============================================================
-// YAML loading (uses project_x_config types)
+// YAML loading (uses pouncelot_config types)
 // ============================================================
 
 /// Load the unified application config from a YAML file.
@@ -192,20 +180,12 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
 pub fn load_default_config() -> Result<AppConfig, ConfigError> {
     let path = default_config_path();
     ensure_config_dir(&path)?;
-    load_config(path.to_str().unwrap_or("~/.config/project-x/config.yaml"))
+    load_config(path.to_str().unwrap_or(DEFAULT_CONFIG_PATH))
 }
 
 // ============================================================
 // State persistence
 // ============================================================
-
-/// Default path for the state file.
-pub const DEFAULT_STATE_PATH: &str = "~/.config/project-x/state.yaml";
-
-/// Get the default state file path.
-pub fn default_state_path() -> PathBuf {
-    default_config_dir().join("state.yaml")
-}
 
 /// Load the last active feed from the state file.
 pub fn load_state(path: &str) -> Option<usize> {

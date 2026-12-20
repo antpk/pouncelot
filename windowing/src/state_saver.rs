@@ -78,7 +78,7 @@ struct SaveRequest {
 /// ```no_run
 /// use windowing::StateSaver;
 ///
-/// let mut saver = StateSaver::new("~/.config/project-x/state.yaml".to_string());
+/// let mut saver = StateSaver::new("~/.config/pouncelot/state.yaml".to_string());
 ///
 /// // On feed switch (from the window thread):
 /// saver.request_save(3);

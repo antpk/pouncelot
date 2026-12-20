@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use log::debug;
-pub use project_x_config::Edge;
+pub use pouncelot_config::Edge;
 
-use project_x_config::{CyclingConfig, NumericKeyConfig, PulseConfig};
+use pouncelot_config::{CyclingConfig, NumericKeyConfig, PulseConfig};
 use winit::keyboard::KeyCode;
 
 /// Local modifier state — winit 0.30.13 in this build doesn't export it
@@ -113,7 +113,7 @@ impl Default for InputConfig {
 pub use crate::config::InputConfig as AppConfig;
 
 impl InputConfig {
-    /// Convert from the app-level InputConfig (YAML-loaded via project_x_config).
+    /// Convert from the app-level InputConfig (YAML-loaded via pouncelot_config).
     /// Maps YAML fields to runtime equivalents:
     /// - `sensitivity` → `edge_width`
     /// - `edges`, `trigger_action` → dropped (runtime computes dynamically)
@@ -462,18 +462,18 @@ mod tests {
     #[test]
     fn test_from_app_conversion() {
         let app_config = AppConfig {
-            numeric_keys: project_x_config::NumericKeyConfig {
+            numeric_keys: pouncelot_config::NumericKeyConfig {
                 enabled: true,
                 mapping: { let mut m = HashMap::new(); m.insert("1".to_string(), 1); m },
             },
-            cycling: project_x_config::CyclingConfig::default(),
-            edge_detection: project_x_config::EdgeDetectionConfig {
+            cycling: pouncelot_config::CyclingConfig::default(),
+            edge_detection: pouncelot_config::EdgeDetectionConfig {
                 enabled: true,
                 sensitivity: 50,
                 edges: vec![Edge::Top],
                 trigger_action: "overlay".to_string(),
             },
-            pulse_confirmation: project_x_config::PulseConfig {
+            pulse_confirmation: pouncelot_config::PulseConfig {
                 enabled: true,
                 duration_ms: 500,
                 color: "red".to_string(),

@@ -19,7 +19,7 @@ Yes to the separation, no to runtime-loaded plugins.
 - Video is already behind a trait: `VideoCaptureProvider` (`core_pipeline/src/lib.rs:48`). V4L2 and GameStream both implement it.
 - Input is already behind a trait: `InputSink` (`windowing/src/input_sink.rs:42`), with relative and absolute mouse. Keys are passed as physical `KeyCode`.
 - Everything else is hard-wired. Roughly 60 places (counted by hand, so approximate) branch on "capture card or GameStream", 17 of them in `cli_interface/src/main.rs`. Five modules are GameStream-only.
-- Config has no kind field. `ConfigDevice` is a capture card if `by_id` is set and a network feed if `gamestream` is present (`project-x-config/src/lib.rs:224`). An unknown block such as `vnc:` is silently ignored, then fails with a misleading "missing feed source" error.
+- Config has no kind field. `ConfigDevice` is a capture card if `by_id` is set and a network feed if `gamestream` is present (`pouncelot-config/src/lib.rs:224`). An unknown block such as `vnc:` is silently ignored, then fails with a misleading "missing feed source" error.
 - The renderer can draw RGBA (an empty `uv_plane` means `y_plane` holds RGBA), but **a source cannot supply it**. `extract_yuv420p` (`core_pipeline/src/lib.rs:489`) rejects every format except NV12, YUYV422 and YUV420P. VNC and SPICE need this fixed first.
 - When a source has no new frame, the capture loop sleeps 100 ms (`cli_interface/src/main.rs:1452`). On a still VNC screen that can add up to 100 ms before a keypress shows.
 - `TargetKind::of_state` treats any enabled target with no serial port as GameStream (`windowing/src/kvm_manager.rs:430`). A VNC target would be misidentified.

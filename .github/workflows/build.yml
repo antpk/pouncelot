@@ -36,21 +36,21 @@ jobs:
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
         with:
-          name: project-x-appimage-${{ matrix.arch }}
-          path: project-x-*-x86_64.AppImage
+          name: pouncelot-appimage-${{ matrix.arch }}
+          path: pouncelot-*-x86_64.AppImage
           retention-days: 30
 
       - name: Generate SHA256 checksum
         run: |
-          sha256sum project-x-*-x86_64.AppImage > project-x-checksums.sha256
+          sha256sum pouncelot-*-x86_64.AppImage > pouncelot-checksums.sha256
           echo "Checksum:"
-          cat project-x-checksums.sha256
+          cat pouncelot-checksums.sha256
 
       - name: Upload checksum file
         uses: actions/upload-artifact@v4
         with:
-          name: project-x-checksums
-          path: project-x-checksums.sha256
+          name: pouncelot-checksums
+          path: pouncelot-checksums.sha256
           retention-days: 30
 
   create-release:
@@ -65,18 +65,18 @@ jobs:
       - name: Download AppImage artifact
         uses: actions/download-artifact@v4
         with:
-          name: project-x-appimage-x86_64
+          name: pouncelot-appimage-x86_64
 
       - name: Download checksums
         uses: actions/download-artifact@v4
         with:
-          name: project-x-checksums
+          name: pouncelot-checksums
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            project-x-*-x86_64.AppImage
-            project-x-checksums.sha256
+            pouncelot-*-x86_64.AppImage
+            pouncelot-checksums.sha256
           generate_release_notes: true
           prerelease: false

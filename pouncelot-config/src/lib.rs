@@ -1,6 +1,6 @@
-//! # Project X Configuration Types
+//! # Pouncelot Configuration Types
 //!
-//! Canonical definitions for all configuration types used across the Project X workspace.
+//! Canonical definitions for all configuration types used across the Pouncelot workspace.
 //! Each crate re-exports the types it needs rather than defining local copies.
 
 use serde::{Deserialize, Serialize};
@@ -527,7 +527,7 @@ pub struct WindowConfig {
     #[serde(default)]
     pub resizable: bool,
     /// Directory for screenshot output. Defaults to `/tmp` if not set.
-    /// Screenshots are saved as `project-x-screenshot-{timestamp}.png` in this directory.
+    /// Screenshots are saved as `pouncelot-screenshot-{timestamp}.png` in this directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot_directory: Option<String>,
 }
@@ -1111,7 +1111,7 @@ pub struct FieldError {
 
 /// Unified application configuration that aggregates all config sections.
 ///
-/// This is the root config type loaded from `~/.config/project-x/config.yaml`.
+/// This is the root config type loaded from `~/.config/pouncelot/config.yaml`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {

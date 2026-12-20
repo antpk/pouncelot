@@ -21,7 +21,7 @@ empty.
 
 ## Native dependencies
 
-Building natively (host, or the `project-x-build` container) requires:
+Building natively (host, or the `pouncelot-build` container) requires:
 
 - `cmake` (3.13+)
 - a C compiler (`clang` is used by bindgen; `gcc` links the result)

@@ -1,8 +1,8 @@
 # Named volumes for persistent caching across container runs.
 # Cargo registry/git caches survive container restarts.
 # target/ stays on the host filesystem (bind-mounted via $(PWD):/app:Z).
-CARGO_REGISTRY_VOL := project-x-cargo-registry
-CARGO_GIT_VOL      := project-x-cargo-git
+CARGO_REGISTRY_VOL := pouncelot-cargo-registry
+CARGO_GIT_VOL      := pouncelot-cargo-git
 
 # Ensure the named volumes exist (idempotent — no error if already present).
 define ensure_volume
@@ -41,7 +41,7 @@ native-release: submodules
 	$(NATIVE_ENV) cargo build --release
 
 build:
-	podman build -t project-x-build .
+	podman build -t pouncelot-build .
 
 ensure-volumes:
 	$(call ensure_volume,$(CARGO_REGISTRY_VOL))
@@ -52,14 +52,14 @@ check: ensure-volumes
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build cargo check --all
+		pouncelot-build cargo check --all
 
 test: ensure-volumes
 	podman run --rm \
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test --all -- --test-threads=1"
+		pouncelot-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test --all -- --test-threads=1"
 
 dev-test: ensure-volumes
 	podman run --rm \
@@ -67,14 +67,14 @@ dev-test: ensure-volumes
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
 		--device /dev/video0 \
-		project-x-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test --all -- --test-threads=1 $(ARGS)"
+		pouncelot-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test --all -- --test-threads=1 $(ARGS)"
 
 test-windowing: ensure-volumes
 	podman run --rm \
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test -p windowing -- --test-threads=1"
+		pouncelot-build bash -c "Xvfb :99 -screen 0 1024x768x24 & sleep 1 && DISPLAY=:99 cargo test -p windowing -- --test-threads=1"
 
 # Pre-PR check; .github/workflows/ci.yml runs this same target. Fails on a
 # clippy error or a failing test. Clippy warnings and `cargo fmt --check` are
@@ -84,18 +84,18 @@ ci-local: ensure-volumes
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build bash -ec "\
+		pouncelot-build bash -ec "\
 			echo '=== Clippy ==='; \
 			cargo clippy --locked --all-targets --all-features; \
 			echo '=== Tests ==='; \
 			xvfb-run -a -s '-screen 0 1024x768x24' cargo test --locked --all -- --test-threads=1"
 
 clean: ensure-volumes
-	podman rmi project-x-build || true
+	podman rmi pouncelot-build || true
 	rm -rf target/ *.AppImage
 
 clean-appimage:
-	rm -rf target/ _appimage/ AppDir/ project-x-*-x86_64.AppImage
+	rm -rf target/ _appimage/ AppDir/ pouncelot-*-x86_64.AppImage project-x-*-x86_64.AppImage
 
 appimage:
 	bash scripts/build-appimage.sh
@@ -103,7 +103,7 @@ appimage:
 dist: appimage  # appimage already ensures container image exists
 
 release: ensure-volumes
-	@if ! podman inspect project-x-build >/dev/null 2>&1; then \
+	@if ! podman inspect pouncelot-build >/dev/null 2>&1; then \
 		echo "Container image not found, building..."; \
 		$(MAKE) build; \
 	fi
@@ -111,15 +111,15 @@ release: ensure-volumes
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build cargo clean --release
+		pouncelot-build cargo clean --release
 	podman run --rm \
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build cargo build --release
+		pouncelot-build cargo build --release
 
 release-noclean: ensure-volumes
-	@if ! podman inspect project-x-build >/dev/null 2>&1; then \
+	@if ! podman inspect pouncelot-build >/dev/null 2>&1; then \
 		echo "Container image not found, building..."; \
 		$(MAKE) build; \
 	fi
@@ -127,4 +127,4 @@ release-noclean: ensure-volumes
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
-		project-x-build cargo build --release
+		pouncelot-build cargo build --release

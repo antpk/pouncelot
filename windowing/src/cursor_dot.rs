@@ -1,6 +1,6 @@
 //! Fading dot drawn at the pointer position while the system cursor is hidden.
 //!
-//! Project X hides the OS cursor 500 ms after the pointer leaves an edge zone
+//! Pouncelot hides the OS cursor 500 ms after the pointer leaves an edge zone
 //! (see `WindowManager::update_cursor_visibility`), which leaves the user with
 //! no pointer feedback while moving across the video picture. When the cursor
 //! is hidden, the window paints a small white dot with a dark outline at the

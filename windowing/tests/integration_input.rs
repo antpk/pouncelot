@@ -51,7 +51,7 @@ fn custom_numeric_key_mapping_routes_correctly() {
     custom_mapping.insert("3".to_string(), 1);
 
     let config = InputConfig {
-        numeric_keys: project_x_config::NumericKeyConfig {
+        numeric_keys: pouncelot_config::NumericKeyConfig {
             enabled: true,
             mapping: custom_mapping,
         },
@@ -79,7 +79,7 @@ fn custom_numeric_key_mapping_routes_correctly() {
 #[test]
 fn disabled_numeric_keys_produce_no_events() {
     let config = InputConfig {
-        numeric_keys: project_x_config::NumericKeyConfig {
+        numeric_keys: pouncelot_config::NumericKeyConfig {
             enabled: false,
             mapping: HashMap::new(),
         },
@@ -137,7 +137,7 @@ fn shift_tab_triggers_cycle_prev() {
 #[test]
 fn disabled_cycling_produces_no_events() {
     let config = InputConfig {
-        cycling: project_x_config::CyclingConfig {
+        cycling: pouncelot_config::CyclingConfig {
             enabled: false,
             next_key: "Tab".to_string(),
             prev_key: "Shift+Tab".to_string(),
@@ -160,7 +160,7 @@ fn disabled_cycling_produces_no_events() {
 #[test]
 fn custom_cycling_keys_work() {
     let config = InputConfig {
-        cycling: project_x_config::CyclingConfig {
+        cycling: pouncelot_config::CyclingConfig {
             enabled: true,
             next_key: "Right".to_string(),
             prev_key: "Left".to_string(),

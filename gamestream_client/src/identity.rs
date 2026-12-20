@@ -3,7 +3,7 @@
 //! stable 16-hex-character unique id, and a per-host pinned-certificate store.
 //!
 //! Layout under the caller-supplied base directory (in production
-//! `$XDG_CONFIG_HOME/project-x/gamestream/`):
+//! `$XDG_CONFIG_HOME/pouncelot/gamestream/`):
 //!
 //! ```text
 //! <base>/uniqueid                16 hex characters

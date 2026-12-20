@@ -11,7 +11,7 @@
 /// - **Frame format**: Wrap `ffmpeg::frame::Video` directly; FFmpeg handles internal buffer reuse
 /// - **Thread safety**: Pool is `Send + Sync` for producer-consumer pattern
 
-use project_x_types::{BufferPool, PoolBuffer};
+use pouncelot_types::{BufferPool, PoolBuffer};
 pub struct FramePool {
     inner: BufferPool,
     /// Frame format hint (width/height/pixel format) — used for logging/monitoring.

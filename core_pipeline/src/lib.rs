@@ -42,7 +42,7 @@ pub mod audio;
 pub use config::PipelineConfig;
 
 use buffer_pool::FramePool;
-use project_x_types::PoolBuffer;
+use pouncelot_types::PoolBuffer;
 
 pub trait VideoCaptureProvider {
     fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error>;

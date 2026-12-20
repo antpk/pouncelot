@@ -81,13 +81,13 @@ pub enum WindowCommand {
     },
     /// Capture-problem line for the overlay (ticket 10), pushed by the
     /// capture thread: why the active source could not start ("… is in use
-    /// in another Project X window", "Can't open …: …"). `Some(text)` shows
+    /// in another Pouncelot window", "Can't open …: …"). `Some(text)` shows
     /// it centred on the video area; `None` clears it.
     SetCaptureProblem(Option<String>),
     /// The config file changed on disk and the watcher loaded it cleanly
     /// (ticket 12), pushed by the config-watch thread: apply it like a
     /// successful own save and tell the user.
-    ConfigChangedOnDisk(Box<project_x_config::AppConfig>, device_manager::ConfigFingerprint),
+    ConfigChangedOnDisk(Box<pouncelot_config::AppConfig>, device_manager::ConfigFingerprint),
     SwitchFeed(usize),
     /// The capture thread rejected a feed switch (Busy / open failure) and
     /// is still streaming `active` (device index, 0-based), pushed by the
@@ -253,7 +253,7 @@ pub struct WindowManager {
     kvm_state: KvmState,
     /// Triple-Ctrl gesture detector for toggling KVM state.
     gesture_detector: CtrlGestureDetector,
-    /// Whether the Project X window currently has focus.
+    /// Whether the Pouncelot window currently has focus.
     /// The toggle gesture only fires when this is true.
     focused: bool,
     /// Compositor shortcut inhibitor, held while KVM is Active and the window
@@ -267,7 +267,7 @@ pub struct WindowManager {
     /// Configured feeds and their presence/reachability (story 5.5).
     feed_table: FeedTable,
     /// Stop sender of the claims worker (ticket 10) that marks capture feeds
-    /// another Project X copy holds while the feeds list is open. Dropping
+    /// another Pouncelot copy holds while the feeds list is open. Dropping
     /// it ends the worker; the window holds it only while the list is open.
     claims_stop_tx: Option<crossbeam::channel::Sender<()>>,
     /// Which drop-down list is open, if any (story 5.5).
@@ -293,12 +293,12 @@ pub struct WindowManager {
     pending_egui_events: Vec<egui::Event>,
     /// Full app config, cloned at startup; seeds the settings panel's
     /// working copy. Nothing on the render path reads it.
-    full_config: project_x_config::AppConfig,
+    full_config: pouncelot_config::AppConfig,
     /// What the process is actually running: `full_config` as loaded, with
     /// each save's live-applied fields merged in but restart-only fields left
     /// at their startup values. Baseline of `live_apply::plan` so restart
     /// reasons stay accurate across several saves.
-    running_config: project_x_config::AppConfig,
+    running_config: pouncelot_config::AppConfig,
     /// The in-app settings panel (epic 8).
     settings_panel: SettingsPanel,
     /// Config file the panel saves to, and its fingerprint as of the last
@@ -416,8 +416,8 @@ impl WindowManager {
             settings_key_hint,
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
-            full_config: project_x_config::AppConfig::default(),
-            running_config: project_x_config::AppConfig::default(),
+            full_config: pouncelot_config::AppConfig::default(),
+            running_config: pouncelot_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
             config_path: None,
             config_snapshot: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -433,7 +433,7 @@ impl WindowManager {
 
     /// Give the window the full app config, used to seed the settings
     /// panel's working copy each time it opens.
-    pub fn set_app_config(&mut self, config: project_x_config::AppConfig) {
+    pub fn set_app_config(&mut self, config: pouncelot_config::AppConfig) {
         // By-id of each running (enabled) source, in feed order, as started.
         self.running_by_ids = config
             .devices
@@ -449,7 +449,7 @@ impl WindowManager {
     /// settings hotkeys (and their top-bar hints), numeric/cycling keys, edge
     /// sensitivity and the cursor dot. Everything is read at use, so this
     /// only replaces state; modifier and debounce state are kept.
-    pub fn apply_input_config(&mut self, input: &project_x_config::InputConfig) {
+    pub fn apply_input_config(&mut self, input: &pouncelot_config::InputConfig) {
         self.menu_keys = MenuKeys::from_names(&input.feed_menu_key, &input.app_menu_key);
         self.settings_key = crate::input::parse_key_name(&input.settings_key);
         if self.settings_key.is_none() {
@@ -468,7 +468,7 @@ impl WindowManager {
     /// runtime (enabled) source list, which must be the list the window was
     /// started with. The next frame picks the active source's values up; the
     /// renderer is also updated now so a paused picture re-renders correctly.
-    pub fn apply_color_settings(&mut self, config: &project_x_config::AppConfig) {
+    pub fn apply_color_settings(&mut self, config: &pouncelot_config::AppConfig) {
         let overrides: Vec<_> = crate::live_apply::runtime_devices(config)
             .into_iter()
             .map(crate::live_apply::feed_color_override)
@@ -490,7 +490,7 @@ impl WindowManager {
     /// Source list changes apply live when [`crate::live_apply::sources_apply_live`]
     /// allows it ([`Self::apply_sources`]); anything else shows up as a restart
     /// reason.
-    pub fn apply_saved_config(&mut self, saved: &project_x_config::AppConfig) -> crate::live_apply::ApplyReport {
+    pub fn apply_saved_config(&mut self, saved: &pouncelot_config::AppConfig) -> crate::live_apply::ApplyReport {
         use crate::live_apply::LiveChange;
         let plan = crate::live_apply::plan(&self.running_config, saved);
         let merged = crate::live_apply::merge_live(&self.running_config, saved);
@@ -515,12 +515,12 @@ impl WindowManager {
                     // Snapshot the runtime lists BEFORE the merged baseline
                     // replaces `self.running_config`; cloning into owned Vecs
                     // keeps the borrows of `self` and `merged` disjoint.
-                    let old_rt: Vec<project_x_config::ConfigDevice> =
+                    let old_rt: Vec<pouncelot_config::ConfigDevice> =
                         crate::live_apply::runtime_devices(&self.running_config)
                             .into_iter()
                             .cloned()
                             .collect();
-                    let new_rt: Vec<project_x_config::ConfigDevice> =
+                    let new_rt: Vec<pouncelot_config::ConfigDevice> =
                         crate::live_apply::runtime_devices(&merged)
                             .into_iter()
                             .cloned()
@@ -549,7 +549,7 @@ impl WindowManager {
     /// the user.
     fn on_config_changed_on_disk(
         &mut self,
-        config: project_x_config::AppConfig,
+        config: pouncelot_config::AppConfig,
         fp: device_manager::ConfigFingerprint,
     ) {
         // First run: the watcher cannot tell the welcome screen's own save
@@ -729,7 +729,7 @@ impl WindowManager {
                     }
                     crate::config_save::SaveOutcome::Conflict => {
                         self.welcome.on_save_result(Err(
-                            "a config.yaml appeared on disk meanwhile; restart Project X to use it".to_string(),
+                            "a config.yaml appeared on disk meanwhile; restart Pouncelot to use it".to_string(),
                         ));
                     }
                     crate::config_save::SaveOutcome::Failed(message) => {
@@ -1109,7 +1109,7 @@ impl WindowManager {
     }
 
     /// Start (or restart) the claims worker for the open feeds list
-    /// (ticket 10): it checks which capture devices another Project X copy
+    /// (ticket 10): it checks which capture devices another Pouncelot copy
     /// holds, immediately and every 2 s while the list stays open, reporting
     /// [`FeedStatusEvent::Claim`] on the table's status channel. Claim paths
     /// come from the running source list (by-id per feed); feeds without one
@@ -1212,7 +1212,7 @@ impl WindowManager {
         }
     }
 
-    /// Open the source of row `index` of the open list in a new Project X
+    /// Open the source of row `index` of the open list in a new Pouncelot
     /// window (ticket 11) and close the list. Rows that do not offer it —
     /// this copy's active feed, a card another copy holds, apps, the
     /// add-sources row — do nothing and leave the list open.
@@ -2491,8 +2491,8 @@ impl WindowManager {
     /// the channel is full ([`Self::retry_pending_capture_apply`]).
     fn apply_sources(
         &mut self,
-        old_rt: &[project_x_config::ConfigDevice],
-        new_rt: &[project_x_config::ConfigDevice],
+        old_rt: &[pouncelot_config::ConfigDevice],
+        new_rt: &[pouncelot_config::ConfigDevice],
     ) {
         // The pending must-deliver flags belong to the OLD target: flush a
         // ReleaseAll while the sink still points at it, exactly as a feed
@@ -3180,7 +3180,7 @@ impl WindowAppHandler {
         let (device, queue) = futures::executor::block_on(async {
             adapter
                 .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("project-x-window"),
+                    label: Some("pouncelot-window"),
                     required_features: wgpu::Features::empty(),
                     required_limits: wgpu::Limits::default(),
                     experimental_features: Default::default(),
@@ -4065,7 +4065,7 @@ impl WindowAppHandler {
                             }
                         })
                         .unwrap_or_else(|| "/tmp".to_string());
-                    let path = format!("{}/project-x-screenshot-{}.png", dir, ts);
+                    let path = format!("{}/pouncelot-screenshot-{}.png", dir, ts);
                     info!("Screenshot triggered (Ctrl+S) → {}", path);
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         let _ = proxy.send_event(WindowCommand::Screenshot(path));
@@ -4241,7 +4241,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 self.wm.input_manager_mut().update_modifiers(crate::input::ModifiersState::from_winit(&winit_mods));
             }
             WindowEvent::Focused(focused) => {
-                // Track whether the Project X window has focus.
+                // Track whether the Pouncelot window has focus.
                 // The triple-Ctrl gesture only fires when this is true.
                 debug!("Window focused: {}", focused);
                 
@@ -6859,7 +6859,7 @@ mod tests {
         wm.kvm_active = false;
         let mut cfg = two_source_config();
         cfg.devices
-            .push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+            .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
         // Seed the two-source baseline, then apply the three-source list:
         // `device_count` only follows `apply_sources`.
         wm.set_app_config(two_source_config());
@@ -7429,7 +7429,7 @@ mod tests {
         let path = dir.path().join("config.yaml");
         let (mut wm, _sink) = wm_with_fake_sink();
         wm.kvm_active = false;
-        let mut base = project_x_config::AppConfig::default();
+        let mut base = pouncelot_config::AppConfig::default();
         base.input.settings_key = "F11".to_string();
         wm.set_app_config(base);
         wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
@@ -7456,11 +7456,11 @@ mod tests {
         assert!(crate::config_save::restart_requested());
     }
 
-    fn two_source_config() -> project_x_config::AppConfig {
-        let mut cfg = project_x_config::AppConfig::default();
+    fn two_source_config() -> pouncelot_config::AppConfig {
+        let mut cfg = pouncelot_config::AppConfig::default();
         cfg.devices = vec![
-            project_x_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
-            project_x_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+            pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            pouncelot_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
         ];
         cfg
     }
@@ -7530,7 +7530,7 @@ mod tests {
     fn config_changed_on_disk_applies_hotkey_live() {
         let (mut wm, _sink) = wm_with_fake_sink();
         wm.kvm_active = false;
-        let mut cfg = project_x_config::AppConfig::default();
+        let mut cfg = pouncelot_config::AppConfig::default();
         cfg.input.settings_key = "F12".to_string();
         wm.set_app_config(cfg.clone());
         wm.running_config = cfg.clone();
@@ -7668,7 +7668,7 @@ mod tests {
         let (mut wm, _sink) = wm_with_fake_sink();
         wm.kvm_active = false;
         let mut cfg = two_source_config();
-        cfg.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        cfg.devices.push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
         wm.set_app_config(cfg);
         wm.set_config_path(path.clone(), None);
         wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
@@ -7730,13 +7730,13 @@ mod tests {
         );
     }
 
-    fn wm_running(cfg: project_x_config::AppConfig) -> WindowManager {
+    fn wm_running(cfg: pouncelot_config::AppConfig) -> WindowManager {
         let mut wm = wm_with_devices(cfg.devices.len());
         wm.set_app_config(cfg);
         wm
     }
 
-    fn saved_with(edit: impl FnOnce(&mut project_x_config::AppConfig)) -> project_x_config::AppConfig {
+    fn saved_with(edit: impl FnOnce(&mut pouncelot_config::AppConfig)) -> pouncelot_config::AppConfig {
         let mut cfg = two_source_config();
         edit(&mut cfg);
         cfg
@@ -7845,7 +7845,7 @@ mod tests {
     #[test]
     fn live_apply_toggle_window_of_the_first_source() {
         let mut running = two_source_config();
-        running.devices[0].kvm = Some(project_x_config::KvmConfig::default());
+        running.devices[0].kvm = Some(pouncelot_config::KvmConfig::default());
         let mut wm = wm_running(running.clone());
         let mut saved = running.clone();
         saved.devices[0].kvm.as_mut().unwrap().toggle_window = 2.5;
@@ -7853,7 +7853,7 @@ mod tests {
         assert_eq!(report.applied, vec!["KVM toggle window".to_string()]);
         assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
         // Source 2 gains a KVM block with its own window.
-        saved.devices[1].kvm = Some(project_x_config::KvmConfig { toggle_window: 9.0, ..Default::default() });
+        saved.devices[1].kvm = Some(pouncelot_config::KvmConfig { toggle_window: 9.0, ..Default::default() });
         let report = wm.apply_saved_config(&saved);
         // Adding a KVM block to source 2 is a port change (restart), not a toggle change.
         assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
@@ -7879,7 +7879,7 @@ mod tests {
     fn live_apply_gamestream_source_colours_stay_forced() {
         let mut cfg = two_source_config();
         cfg.devices[1].by_id.clear();
-        cfg.devices[1].gamestream = Some(project_x_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+        cfg.devices[1].gamestream = Some(pouncelot_config::GameStreamConfig { host: "h".into(), ..Default::default() });
         let mut wm = wm_running(cfg.clone());
         let mut saved = cfg;
         saved.devices[0].yuv_color_matrix = device_manager::YuvColorMatrix::Bt709;
@@ -7914,7 +7914,7 @@ mod tests {
         wm.active_feed = 1;
         let report = wm.apply_saved_config(&saved_with(|c| {
             c.devices.reverse();
-            c.devices.push(project_x_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+            c.devices.push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
         }));
         // The reorder applies live; only the new source's audio needs a
         // restart until the live path opens audio. The colour settings are

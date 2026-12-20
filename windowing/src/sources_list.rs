@@ -5,7 +5,7 @@
 //! unit-tested without a window.
 
 use device_manager::{remap_active_feed, rename_audio_key};
-use project_x_config::{AppConfig, ConfigDevice};
+use pouncelot_config::{AppConfig, ConfigDevice};
 
 /// A source taken out of the list, kept so the removal can be undone.
 #[derive(Debug, Clone)]
@@ -225,7 +225,7 @@ mod tests {
         let mut d = dev("A", "/a");
         assert_eq!(tag(&d), SourceTag::Card);
         d.by_id.clear();
-        d.gamestream = Some(project_x_config::GameStreamConfig::default());
+        d.gamestream = Some(pouncelot_config::GameStreamConfig::default());
         assert_eq!(tag(&d), SourceTag::Remote);
         assert_eq!(SourceTag::Card.label(), "Card");
         assert_eq!(SourceTag::Remote.label(), "Remote");

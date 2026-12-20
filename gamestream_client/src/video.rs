@@ -24,7 +24,7 @@ use ffmpeg_next::codec::{self, decoder, Id};
 use ffmpeg_next::color;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::{Error, Packet};
-use project_x_types::PoolBuffer;
+use pouncelot_types::PoolBuffer;
 
 use crate::session::VideoFrame;
 use core_pipeline::buffer_pool::FramePool;

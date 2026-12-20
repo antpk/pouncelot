@@ -1,11 +1,11 @@
 use ffmpeg_next as ffmpeg;
 use crate::{VideoCaptureProvider, buffer_pool::FramePool};
-use project_x_types::PoolBuffer;
+use pouncelot_types::PoolBuffer;
 
 /// Synthetic YUV420P frame source for benchmarking without hardware.
 ///
 /// Generates deterministic gray-gradient frames with controllable timing,
-/// suitable for end-to-end pipeline latency measurement via `PROJECT_X_MOCK=1`.
+/// suitable for end-to-end pipeline latency measurement via `POUNCELOT_MOCK=1`.
 pub struct MockCaptureSource {
     fps: u32,
     frame_count: u64,

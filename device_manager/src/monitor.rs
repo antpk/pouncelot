@@ -109,7 +109,7 @@ impl DeviceMonitor {
     ///
     /// Converts the YAML config into the runtime `MonitorConfig` type
     /// and creates the monitor with the given registry.
-    pub fn from_config(registry: DeviceRegistry, config: &project_x_config::MonitorConfig) -> Self {
+    pub fn from_config(registry: DeviceRegistry, config: &pouncelot_config::MonitorConfig) -> Self {
         let runtime_config = MonitorConfig {
             poll_interval: Duration::from_millis(config.poll_interval_ms),
             ..MonitorConfig::default()

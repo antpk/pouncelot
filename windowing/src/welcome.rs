@@ -8,7 +8,7 @@
 
 use crate::source_editor::{new_remote_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
-use project_x_config::{AppConfig, ConfigDevice};
+use pouncelot_config::{AppConfig, ConfigDevice};
 
 /// Default GameStream/Sunshine port, used until the user edits it.
 const DEFAULT_REMOTE_PORT: u16 = 47989;
@@ -293,7 +293,7 @@ impl WelcomeScreen {
     fn render_body(&mut self, ui: &mut egui::Ui) {
         // This screen is fixed-size (no window scale), so scale 1.0.
         crate::settings_sections::apply_form_style(ui, 1.0);
-        ui.label(RichText::new("Welcome to Project X").heading().size(26.0).strong());
+        ui.label(RichText::new("Welcome to Pouncelot").heading().size(26.0).strong());
         ui.add_space(6.0);
         ui.label(
             "No configuration file yet. Pick the capture cards and remote PCs you want \

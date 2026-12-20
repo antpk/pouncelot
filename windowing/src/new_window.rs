@@ -1,6 +1,6 @@
 //! Opening a source in a new window (ticket 11).
 //!
-//! A second Project X copy is started by re-running the current program
+//! A second Pouncelot copy is started by re-running the current program
 //! (the AppImage when one is running, else the executable itself) with
 //! `--source <name>`. The new copy opens on that source and does not
 //! write `state.yaml`, so the original window keeps the remembered feed.
@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 
 use log::{error, info};
 
-/// Build the command that opens `source` in a new Project X window.
+/// Build the command that opens `source` in a new Pouncelot window.
 ///
 /// The program is `$APPIMAGE` when it is set and non-empty (running as an
 /// AppImage — relaunching the AppImage keeps the mount and the runtime
@@ -35,7 +35,7 @@ pub fn new_window_command(appimage: Option<OsString>, current_exe: PathBuf, sour
     cmd
 }
 
-/// Spawn a new Project X window opening `source`, and wait for it on a
+/// Spawn a new Pouncelot window opening `source`, and wait for it on a
 /// short-lived named thread so the process is reaped without blocking the
 /// caller (the winit event loop). Errors are logged, never propagated: a
 /// failed second window must not disturb this one.
@@ -131,11 +131,11 @@ mod tests {
     #[test]
     fn command_uses_the_appimage_when_set() {
         let cmd = new_window_command(
-            Some(OsString::from("/opt/project-x.AppImage")),
-            PathBuf::from("/usr/bin/project-x"),
+            Some(OsString::from("/opt/pouncelot.AppImage")),
+            PathBuf::from("/usr/bin/pouncelot"),
             "Cam Link",
         );
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/opt/project-x.AppImage"));
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/opt/pouncelot.AppImage"));
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
             [OsStr::new("--source"), OsStr::new("Cam Link")]
@@ -145,15 +145,15 @@ mod tests {
     #[test]
     fn command_falls_back_to_current_exe() {
         // Not set.
-        let cmd = new_window_command(None, PathBuf::from("/usr/bin/project-x"), "cam");
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/project-x"));
+        let cmd = new_window_command(None, PathBuf::from("/usr/bin/pouncelot"), "cam");
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/pouncelot"));
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
             [OsStr::new("--source"), OsStr::new("cam")]
         );
         // Set but empty: still the current exe.
-        let cmd = new_window_command(Some(OsString::new()), PathBuf::from("/usr/bin/project-x"), "cam");
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/project-x"));
+        let cmd = new_window_command(Some(OsString::new()), PathBuf::from("/usr/bin/pouncelot"), "cam");
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/pouncelot"));
     }
 
     #[test]

@@ -34,7 +34,7 @@ crossbeam = "0.8"
 core_pipeline = { path = "../core_pipeline" }
 # PoolBuffer (the trait's return type) lives here; core_pipeline uses it but
 # does not re-export it.
-project-x-types = { path = "../project-x-types" }
+pouncelot-types = { path = "../pouncelot-types" }
 ffmpeg-next = "9.1"
 # ffmpeg-sys-next features come transitively from ffmpeg-next; the crate is
 # named directly because video.rs calls ffmpeg_sys_next::av_frame_unref.

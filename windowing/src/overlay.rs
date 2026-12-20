@@ -409,7 +409,7 @@ pub struct Overlay {
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
     /// Centred capture-problem line (ticket 10): why the active source could
-    /// not start ("… is in use in another Project X window", "Can't open
+    /// not start ("… is in use in another Pouncelot window", "Can't open
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
     /// `None` clears it. The capture thread owns the 3 s transient expiry.
     capture_problem: Option<String>,
@@ -1730,7 +1730,7 @@ mod tests {
     #[test]
     fn capture_problem_is_centred_and_cleared() {
         let mut overlay = Overlay::default();
-        let problem = "Cam Link is in use in another Project X window".to_string();
+        let problem = "Cam Link is in use in another Pouncelot window".to_string();
         let generation = overlay.state_generation;
         overlay.set_capture_problem(Some(problem.clone()));
         assert!(overlay.state_generation > generation);
@@ -1738,7 +1738,7 @@ mod tests {
         let (_, texts) = rendered_bar(&overlay);
         let drawn = texts
             .iter()
-            .find(|(t, _, _)| t.contains("in use in another Project X window"))
+            .find(|(t, _, _)| t.contains("in use in another Pouncelot window"))
             .expect("problem line drawn");
         let cx = drawn.1.x + drawn.2.x / 2.0;
         let cy = drawn.1.y + drawn.2.y / 2.0;
@@ -2216,7 +2216,7 @@ mod tests {
             (NetworkFeedStatus::Connecting, "Connecting…"),
             (
                 NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
-                "Not paired — run project-x pair 10.0.0.9",
+                "Not paired — run pouncelot pair 10.0.0.9",
             ),
             (NetworkFeedStatus::HostUnreachable, "Host unreachable"),
             (

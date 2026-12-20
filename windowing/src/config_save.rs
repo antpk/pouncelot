@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use device_manager::{changed_since, fingerprint, save_config, save_state, ConfigFingerprint};
 use log::{debug, info, warn};
-use project_x_config::AppConfig;
+use pouncelot_config::AppConfig;
 
 use crate::config_watch::KnownFingerprint;
 use crate::sources_list;
@@ -199,7 +199,7 @@ pub fn restart_if_requested() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_x_config::ConfigDevice;
+    use pouncelot_config::ConfigDevice;
     use std::path::Path;
 
     fn config_two() -> AppConfig {
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn restart_exe_uses_current_exe_on_unix_and_appimage_elsewhere() {
-        let cur = PathBuf::from("/tmp/.mount_pxAbC/usr/bin/project-x");
+        let cur = PathBuf::from("/tmp/.mount_pxAbC/usr/bin/pouncelot");
         let expected = if cfg!(unix) {
             cur.clone()
         } else {

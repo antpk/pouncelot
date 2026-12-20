@@ -12,7 +12,7 @@
 //! does not move and the panel does not close. Esc cancels only the capture.
 
 use egui::{Color32, FontId, RichText, Vec2};
-use project_x_config::{normalize_key_binding, AppConfig, Edge, FieldError, InputConfig};
+use pouncelot_config::{normalize_key_binding, AppConfig, Edge, FieldError, InputConfig};
 use winit::keyboard::KeyCode;
 
 use crate::input::ModifiersState;
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn config_key_table_matches_parse_key_name() {
-        for key in project_x_config::KEY_BINDING_KEYS {
+        for key in pouncelot_config::KEY_BINDING_KEYS {
             assert!(parse_key_name(key).is_some(), "{key} is in the config table but does not parse");
         }
         for name in ["F13", "A", "Hyper+F1", "Ctrl+Shift+F1", "", "Ctrl+"] {

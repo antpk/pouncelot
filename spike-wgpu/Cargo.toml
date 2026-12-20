@@ -2,7 +2,7 @@
 name = "spike-wgpu"
 version = "0.1.0"
 edition = "2021"
-description = "Spike: validate wgpu frame rendering path for GTK4 + Project X"
+description = "Spike: validate wgpu frame rendering path for GTK4 + Pouncelot"
 
 [workspace]
 

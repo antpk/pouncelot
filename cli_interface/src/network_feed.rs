@@ -29,8 +29,8 @@ use log::{debug, info, warn};
 use core_pipeline::VideoCaptureProvider;
 use ffmpeg_next as ffmpeg;
 use gamestream_client::{App, ClientIdentity, HostClient, Session, SessionConfig, SessionEvent};
-use project_x_config::{ConfigDevice, GameStreamCodec, GameStreamConfig, YuvColorMatrix, YuvColorRange};
-use project_x_types::PoolBuffer;
+use pouncelot_config::{ConfigDevice, GameStreamCodec, GameStreamConfig, YuvColorMatrix, YuvColorRange};
+use pouncelot_types::PoolBuffer;
 
 /// Why a network feed could not be started. Each variant maps to an
 /// actionable log line for the operator (R3-a/R3-b/R3-c).
@@ -38,7 +38,7 @@ use project_x_types::PoolBuffer;
 pub enum NetworkFeedError {
     /// Identity files could not be loaded, created, or read.
     Identity(String),
-    /// No pinned certificate for the host — run `project-x pair <host>`.
+    /// No pinned certificate for the host — run `pouncelot pair <host>`.
     NotPaired { host: String },
     /// HTTP failure talking to the host (offline, timeout, TLS, ...).
     Http(String),
@@ -84,7 +84,7 @@ impl fmt::Display for NetworkFeedError {
         match self {
             Self::Identity(e) => write!(f, "client identity error: {e}"),
             Self::NotPaired { host } => {
-                write!(f, "host '{host}' is not paired — run `project-x pair {host}` first")
+                write!(f, "host '{host}' is not paired — run `pouncelot pair {host}` first")
             }
             Self::Http(e) => write!(f, "host communication failed: {e}"),
             Self::AppNotFound { app, available } => {
@@ -566,7 +566,7 @@ impl ReconnectBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_x_config::TargetResolution;
+    use pouncelot_config::TargetResolution;
 
     fn app(id: u32, title: &str) -> App {
         App {
@@ -643,7 +643,7 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(
-            msg.contains("project-x pair"),
+            msg.contains("pouncelot pair"),
             "error must name the fix, got: {msg}"
         );
         assert!(msg.contains("192.0.2.1"), "error must name the host, got: {msg}");

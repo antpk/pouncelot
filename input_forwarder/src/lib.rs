@@ -1,6 +1,6 @@
 //! # input_forwarder
 //!
-//! CH9329 USB-HID-to-KVM input forwarding for Project X.
+//! CH9329 USB-HID-to-KVM input forwarding for Pouncelot.
 //!
 //! ## Modules
 //! - `protocol` — CH9329 serial protocol constants and frame structure definitions
