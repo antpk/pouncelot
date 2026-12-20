@@ -30,6 +30,9 @@ pub const APP_DIR: &str = "pouncelot";
 /// the `.desktop` suffix), so desktops can match the window to its icon.
 pub const APP_ID: &str = "pouncelot";
 
+/// The app's name as people read it. The window title when none is configured.
+pub const APP_NAME: &str = "Pouncelot";
+
 /// The folder name used while the app was called Project X.
 const OLD_APP_DIR: &str = "project-x";
 

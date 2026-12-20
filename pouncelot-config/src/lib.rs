@@ -508,6 +508,7 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowConfig {
+    /// Window title. Empty (the default) means "Pouncelot" — the app's name.
     #[serde(default)]
     pub title: String,
     #[serde(default = "default_window_width")]

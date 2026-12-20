@@ -695,6 +695,25 @@ impl SettingsPanel {
 
     fn render_nav(&mut self, ui: &mut egui::Ui, s: f32) {
         let width = ui.available_width();
+        // Panel title: the playful name with the plain word right below it,
+        // above the section buttons. Not clickable — a label, not a row.
+        let (title_rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0 * s), Sense::hover());
+        ui.painter().text(
+            Pos2::new(title_rect.left() + 16.0 * s, title_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Armory",
+            FontId::proportional(26.0 * s),
+            OVERLAY_TEXT,
+        );
+        let (sub_rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0 * s), Sense::hover());
+        ui.painter().text(
+            Pos2::new(sub_rect.left() + 16.0 * s, sub_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Settings",
+            FontId::proportional(18.0 * s),
+            OVERLAY_TEXT_DIM,
+        );
+        ui.add_space(8.0 * s);
         for section in Section::ALL {
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT * s), Sense::click());
             let selected = section == self.section;

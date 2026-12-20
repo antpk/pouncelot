@@ -752,6 +752,13 @@ const ROW_ACTIVE_FILL: Color32 = Color32::from_rgba_premultiplied(0, 52, 60, 70)
 const ROW_HOVER_FILL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 const ROW_SELECTED_STROKE: Color32 = Color32::from_rgb(0, 210, 220);
 
+/// Height of the "Round Table / Your sources" title row at the top of the
+/// feeds panel, and of the "Enter: pounce" hint row pinned to its bottom.
+/// Both live outside the ScrollArea, so their height comes off the scroll
+/// area's share of the panel (see [`render_list`]).
+const PANEL_TITLE_H: f32 = 32.0;
+const PANEL_HINT_H: f32 = 26.0;
+
 fn dot_color(dot: Availability) -> Color32 {
     match dot {
         Availability::Up => overlay::COLOR_OK,
@@ -782,6 +789,24 @@ pub fn render_list(
     let width = wanted_width.min(viewport.width() - 2.0 * (margin + pad)).max(1.0);
     let max_height = (viewport.max.y - top - margin - 2.0 * pad).max(1.0);
 
+    // The feeds panel carries a title row at the top and a hint row at the
+    // bottom (only when there is at least one source). Both stay outside the
+    // ScrollArea so they remain visible while the list scrolls; subtract
+    // their height — plus the item spacing around them — from the scroll
+    // area so the panel still fits the viewport.
+    let feeds = kind == ListKind::Feeds;
+    let title_h = if feeds { PANEL_TITLE_H * s } else { 0.0 };
+    let hint_h = if feeds && !sections.is_empty() { PANEL_HINT_H * s } else { 0.0 };
+    let spacing = 2.0 * s; // the frame's item_spacing.y
+    let mut list_height = max_height;
+    if title_h > 0.0 {
+        list_height -= title_h + spacing;
+    }
+    if hint_h > 0.0 {
+        list_height -= hint_h + spacing;
+    }
+    let list_height = list_height.max(1.0);
+
     let (id, pivot, x) = match kind {
         ListKind::Feeds => ("feeds-list", egui::Align2::LEFT_TOP, viewport.min.x + margin),
         ListKind::Apps => ("apps-list", egui::Align2::RIGHT_TOP, viewport.max.x - margin),
@@ -801,10 +826,15 @@ pub fn render_list(
                 .show(ui, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0 * s);
+                    if feeds {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, title_h), Sense::hover());
+                        paint_panel_title(ui.painter(), rect, s);
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt(id)
-                        .max_height(max_height)
-                        .min_scrolled_height(max_height)
+                        .max_height(list_height)
+                        .min_scrolled_height(list_height)
                         .show(ui, |ui| {
                             if sections.is_empty() {
                                 let empty = match kind {
@@ -870,9 +900,54 @@ pub fn render_list(
                                 }
                             }
                         });
+                    if hint_h > 0.0 {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, hint_h), Sense::hover());
+                        paint_label(
+                            ui.painter(),
+                            "Enter: pounce (switch source)",
+                            18.0 * s,
+                            overlay::OVERLAY_TEXT_DIM,
+                            rect.left() + 12.0 * s,
+                            rect,
+                        );
+                    }
                 });
         });
     clicked
+}
+
+/// The feeds panel's title row: "Round Table" with the plain word
+/// "Your sources" beside it, both vertically centred in `rect`. Not
+/// clickable, like the hint row — a label, not a row.
+fn paint_panel_title(p: &egui::Painter, rect: Rect, s: f32) {
+    let x = rect.left() + 12.0 * s; // in line with the section headers
+    let title = overlay::layout_truncated(
+        p.ctx(),
+        "Round Table",
+        FontId::proportional(24.0 * s),
+        overlay::OVERLAY_TEXT,
+        (rect.right() - 8.0 - x).max(0.0),
+    );
+    let title_w = title.size().x;
+    p.galley(
+        Pos2::new(x, rect.center().y - title.size().y / 2.0),
+        title,
+        overlay::OVERLAY_TEXT,
+    );
+    let x2 = x + title_w + 10.0 * s;
+    let hint = overlay::layout_truncated(
+        p.ctx(),
+        "Your sources",
+        FontId::proportional(18.0 * s),
+        overlay::OVERLAY_TEXT_DIM,
+        (rect.right() - 8.0 - x2).max(0.0),
+    );
+    p.galley(
+        Pos2::new(x2, rect.center().y - hint.size().y / 2.0),
+        hint,
+        overlay::OVERLAY_TEXT_DIM,
+    );
 }
 
 fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: bool, hovered: bool) {
@@ -1468,13 +1543,17 @@ mod tests {
     }
 
     // R6-07/R6-08: a queued press + release on a row is a click on that row.
-    // Row geometry at 1080p: list top 70, padding 8, header 38, rows 48, gap 2.
+    // Row geometry at 1080p: list top 70, padding 8, title row 32, gap 2,
+    // header 38, rows 48, gap 2.
     #[test]
     fn click_on_a_feed_row_reports_that_row() {
         let sections = feed_sections(&[card("A"), card("B"), net("C")], &[], &[], 0, None);
         let mut menu = ListMenu::default();
         menu.open(ListKind::Feeds, &sections);
-        let second_row = Pos2::new(120.0, 70.0 + 8.0 + 38.0 + 2.0 + 48.0 + 2.0 + 24.0);
+        let second_row = Pos2::new(
+            120.0,
+            70.0 + 8.0 + 32.0 + 2.0 + 38.0 + 2.0 + 48.0 + 2.0 + 24.0,
+        );
         assert_eq!(click_at(&mut menu, &sections, second_row), Some(ListClick::Row(1)));
     }
 
@@ -1485,6 +1564,69 @@ mod tests {
         menu.open(ListKind::Apps, &sections);
         let third_row = Pos2::new(1920.0 - 120.0, 70.0 + 8.0 + 2.0 * 50.0 + 24.0);
         assert_eq!(click_at(&mut menu, &sections, third_row), Some(ListClick::Row(2)));
+    }
+
+    /// Runs `render_list` headlessly and returns every drawn text, joined.
+    /// An Area spends its first frames measuring itself, so run three passes
+    /// like [`click_at`] does and collect from the last one.
+    fn list_texts(kind: ListKind, sections: &[ListSection]) -> String {
+        use egui::epaint::Shape;
+        fn collect(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(t) => out.push(t.galley.text().to_string()),
+                Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for pass in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                time: Some(pass as f64 * 0.1),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                let _ = render_list(ui.ctx(), kind, sections, 0, false);
+            });
+            texts.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+        }
+        texts.join("\n")
+    }
+
+    // The feeds list is the "Round Table": a title row and the pounce hint
+    // frame the sources, and the rows themselves stay clickable.
+    #[test]
+    fn feeds_list_has_round_table_title_and_pounce_hint() {
+        let sections = feed_sections(&[card("A"), card("B")], &[], &[], 0, None);
+        let texts = list_texts(ListKind::Feeds, &sections);
+        assert!(texts.contains("Round Table"), "texts: {texts}");
+        assert!(texts.contains("Your sources"), "texts: {texts}");
+        assert!(texts.contains("Enter: pounce (switch source)"), "texts: {texts}");
+        // The source rows are still drawn, and row 0 is still clickable at
+        // its place (the title row does not change row indices).
+        assert!(texts.contains("A"), "texts: {texts}");
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        let first_row = Pos2::new(120.0, 70.0 + 8.0 + 32.0 + 2.0 + 38.0 + 2.0 + 24.0);
+        assert_eq!(click_at(&mut menu, &sections, first_row), Some(ListClick::Row(0)));
+    }
+
+    // The apps list keeps its plain look: none of the Round Table framing.
+    #[test]
+    fn apps_list_has_no_round_table_or_pounce_text() {
+        let sections = app_sections(&apps(&["Desktop", "Steam"], "Desktop"));
+        let texts = list_texts(ListKind::Apps, &sections);
+        assert!(!texts.contains("Round Table"), "texts: {texts}");
+        assert!(!texts.contains("Your sources"), "texts: {texts}");
+        assert!(!texts.contains("pounce"), "texts: {texts}");
     }
 
     // ---- Ticket 11: open a source in a new window ----
@@ -1542,9 +1684,10 @@ mod tests {
         let sections = feed_sections(&[card("A"), card("B")], &[], &[], 99, None);
         let mut menu = ListMenu::default();
         menu.open(ListKind::Feeds, &sections);
-        // Row geometry at 1080p: list x 12, padding 8 -> rows span x 20..560;
-        // the button sits at the row's right edge (x 518..554 at scale 1).
-        let first_row_y = 70.0 + 8.0 + 38.0 + 2.0 + 24.0;
+        // Row geometry at 1080p: list x 12, padding 8, title row 32, gap 2
+        // -> rows span x 20..560; the button sits at the row's right edge
+        // (x 518..554 at scale 1).
+        let first_row_y = 70.0 + 8.0 + 32.0 + 2.0 + 38.0 + 2.0 + 24.0;
         let on_button = Pos2::new(540.0, first_row_y);
         assert_eq!(click_at(&mut menu, &sections, on_button), Some(ListClick::NewWindow(0)));
         // The rest of the row still switches the feed.
