@@ -10,8 +10,8 @@ route_source: pinned
 risk: medium
 review: ''
 review_source: ''
-lenses_ran: []
-review_loop_iteration: 0
+lenses_ran: [quick]
+review_loop_iteration: 1
 context: [AGENTS.md]
 ---
 
@@ -118,6 +118,30 @@ Two tests go beyond the matrix: `server_drop_ends_the_session_cleanly` (server c
 ## Plan Change Log
 
 ## Review Triage Log
+
+Pass 1 (lens quick, run by Opus, Qwen and Helium). Counts: high 4, medium 7, low 6, deferred 2, rejected 1. Opus confirmed A, C, D, E and G with runtime probes.
+
+| # | Source | Finding | Verdict | Route | Evidence / action |
+|---|---|---|---|---|---|
+| A | all three | No deadline on the RFB handshake and the stop flag is not watched during connect/login: a silent server hangs the thread forever, provider drop does not end it (INV-1) | high | patch | `try_start()` has no timeout anywhere in vnc-rs. `tokio::select!` connect, login and `finish` against a stop watcher (polled ≤100 ms) and a 10 s handshake deadline → `CannotReachHost("no VNC greeting within 10 s")`. Test: silent fake server, provider dropped, socket closed within 1 s; silent server alone ends with that error |
+| B | all three | `client.input(Refresh)` can block forever when the server stops reading | medium | patch | Wrap in a timeout (1 s) and select on stop; on timeout end the session with `Protocol("the server stopped responding")` |
+| C | Opus+Helium | Fixed 100 ms `EVENT_WAIT` caps a responsive server at ~10 fps and delays a deferred dirty frame by up to 100 ms | high | patch | Wait = min(EVENT_WAIT, time until next refresh is due, time until next frame is due when dirty). Test lower bound: a server answering every request at once yields ≥ 20 frames/s |
+| D | Opus+Helium | "`poll_event` returned None" is not end-of-update: an update split across TCP reads gives torn frames (20/22 torn in probe) | high | patch (stopgap) | vnc-rs 0.6.1 has no end-of-update marker. Stopgap: a batch ends only after a 4 ms quiet period with no event. Test: one update split over two writes 40 ms apart never yields a half-drawn frame **only if** the gap is under the quiet period — test with a 2 ms split and assert no torn frame. Real fix (patched/forked vnc-rs emitting end-of-update) parked for the owner |
+| E | Opus | Last picture lost when the server closes: `ClientNotRunning` returns without sending the dirty screen | high | patch | Flush `take_frame` through `send_latest` before ending. Remove the 400 ms close delay in `fake_server.rs` that masked it |
+| F | Helium+Qwen | Initial `SetResolution` emits an all-black frame before any pixels; the QEMU test passes on it | medium | patch | Do not emit until the first pixel rectangle after connect (mid-session resize keeps its cleared frame). QEMU test waits for a frame with a non-black pixel |
+| G | Helium | `last_error()` unreachable once the provider is boxed in `VideoCapture` — story 9.2 cannot read it | medium | patch | `VncError: Clone`; `VncProvider::error_handle() -> VncErrorHandle` (shared `Arc<Mutex<Option<VncError>>>`), readable after the provider is moved; `last_error()` reads the same slot |
+| H | all three | `General(_)` → `LoginRefused` is too broad (unsupported security type, string size limit, channel closed, ARD randomness, unknown auth result) | medium | patch | Map those known strings to `Protocol`; everything else from `General` stays `LoginRefused` (3.8 server refusal reason). Unit-test the mapping |
+| I | all three | `ScreenTooLarge` text says "more than 8,294,400 pixels" but vnc-rs also rejects 0 size and sides over 8192; plan note promised fields | low | patch | Reword: "the remote screen size is not supported (zero, wider or taller than 8192, or more than 8,294,400 pixels)". Fix the plan note |
+| J | Helium+Opus | Mid-session resize past the limit is reported as `Protocol` (vnc-rs flattens it to a string event) | medium | defer | Story 9.2 reconnects on `Protocol`; the reconnect then fails at connect with `ScreenTooLarge` and parks. Acceptable; noted for 9.2 |
+| K | Opus+Helium | Server crash/reset ends with no error (vnc-rs treats read errors as EOF) | low | defer | Intended: end of stream without error means "connection lost", and 9.2 reconnects with backoff. Noted for 9.2 |
+| L | Opus | `newest_frame_wins_while_unread` cannot fail (`wait_for_exact_frame` skips stale frames) | medium | patch | Assert the first frame taken equals the newest picture |
+| M | Helium | Fake server never sends a ZRLE rectangle | medium | patch | Add a ZRLE update test through `VncProvider` (raw-subencoding tile is enough) |
+| N | Helium | Tests use looser bounds than the spec (≤ 32 refresh/s, 2 s drop) | low | patch | Tighten to ≤ 31/s (one jitter slot) and 1 s |
+| O | Qwen | ARD leak test checks `Display` only | low | patch | Also check `Debug` |
+| P | Opus | Password copies are plain `String`s but the doc says "zeroed on drop" | low | patch | vnc-rs takes `String`, so copies are unavoidable; hold ours in `Zeroizing` and correct the doc |
+| Q | Helium+Qwen | Small error-text issues: `{other:?}` Debug in messages, `ConnectError` wording, `set_nodelay` failure as `CannotReachHost`, resize `info!` on same-size, qemu panic range text | low | patch | Use Display; word `ConnectError` as "the server refused or closed the handshake"; `set_nodelay` → `Protocol`; log only on real size change; fix range text |
+| R | Qwen | Plan note on a `syn` pin is inaccurate | low | patch | Lock diff is additive only; correct the note |
+| S | Helium | `drain_batch` on current-thread runtime splits multi-tile updates | false | reject | Same root cause as D; covered there |
 
 ## Design Notes
 
