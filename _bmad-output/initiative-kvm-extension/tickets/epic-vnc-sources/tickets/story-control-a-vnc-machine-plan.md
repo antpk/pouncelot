@@ -89,13 +89,13 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/proposal-connection-s
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] 1. `vnc_client/src/input.rs` (new; add tokio `sync` to `vnc_client/Cargo.toml`) -- `VncInput` messages (Key { keysym, down }, Pointer { x, y, ref_w, ref_h }, Buttons { rfb_mask, pointer: Option<..> }, Wheel { notches }, ReleaseKeys, ReleaseAll); `VncInputSlot` (one mutex: `gen`, `Option<Sender>`, held keysyms, held mask, last pointer); `begin_connection() -> gen` (closes the slot), `go_online(gen) -> Option<Receiver>`, `end(gen)`, `record_held(gen, ..)` / `clear_held(gen, ..)` all no-ops when stale; a `ConnectionGuard` whose `Drop` calls `end(gen)`; `VncInputRegistry` (source key → `Arc<VncInputSlot>`, `slot_for`, `remove`). Unit tests: stale gen ignored, offline closes the sender, guard drop ends -- INV-2, E09-REQ-13.
-- [ ] 2. `windowing/src/vnc_keysym.rs` (new) -- winit `KeyCode` → X11 keysym, US layout: letters (lowercase), digits, punctuation, F1-F24, navigation, editing, keypad, modifiers (0xffe1-0xffec), CapsLock 0xffe5. Unmapped → `None`. Table tests -- E09-REQ-11.
-- [ ] 3. `vnc_client/src/driver.rs` + `lib.rs` -- `VncTarget` gains `input: Option<(Arc<VncInputSlot>, u64)>`. After login: send key-ups for all modifier keysyms (incl. Meta_L/R 0xffe7/8, ISO_Level3_Shift 0xfe03, Mode_switch 0xff7e) and the slot's held set, then PointerEvent mask 0 at the last position or screen centre, then `go_online(gen)`; never go online if a release fails. In `stream_session` add a `select!` arm on the receiver: coalesce adjacent Pointer messages only, scale to `ScreenImage` size, mark a key or button held *before* `client.input` and clear only after the release is sent, Wheel as button 4/5 press+release keeping the mask, ReleaseKeys/ReleaseAll expanded from the held set. On stop: drain releases only (drop presses), release the held set and mask 0, bounded to 250 ms, then end. Fake-server tests (server records type 4/5 messages) for the E09-REQ-11/12 and INV-2 driver rows -- E09-REQ-11, 12, INV-1, INV-2.
+- [x] 1. `vnc_client/src/input.rs` (new; add tokio `sync` to `vnc_client/Cargo.toml`) -- `VncInput` messages (Key { keysym, down }, Pointer { x, y, ref_w, ref_h }, Buttons { rfb_mask, pointer: Option<..> }, Wheel { notches }, ReleaseKeys, ReleaseAll); `VncInputSlot` (one mutex: `gen`, `Option<Sender>`, held keysyms, held mask, last pointer); `begin_connection() -> gen` (closes the slot), `go_online(gen) -> Option<Receiver>`, `end(gen)`, `record_held(gen, ..)` / `clear_held(gen, ..)` all no-ops when stale; a `ConnectionGuard` whose `Drop` calls `end(gen)`; `VncInputRegistry` (source key → `Arc<VncInputSlot>`, `slot_for`, `remove`). Unit tests: stale gen ignored, offline closes the sender, guard drop ends -- INV-2, E09-REQ-13.
+- [x] 2. `windowing/src/vnc_keysym.rs` (new) -- winit `KeyCode` → X11 keysym, US layout: letters (lowercase), digits, punctuation, F1-F24, navigation, editing, keypad, modifiers (0xffe1-0xffec), CapsLock 0xffe5. Unmapped → `None`. Table tests -- E09-REQ-11.
+- [x] 3. `vnc_client/src/driver.rs` + `lib.rs` -- `VncTarget` gains `input: Option<(Arc<VncInputSlot>, u64)>`. After login: send key-ups for all modifier keysyms (incl. Meta_L/R 0xffe7/8, ISO_Level3_Shift 0xfe03, Mode_switch 0xff7e) and the slot's held set, then PointerEvent mask 0 at the last position or screen centre, then `go_online(gen)`; never go online if a release fails. In `stream_session` add a `select!` arm on the receiver: coalesce adjacent Pointer messages only, scale to `ScreenImage` size, mark a key or button held *before* `client.input` and clear only after the release is sent, Wheel as button 4/5 press+release keeping the mask, ReleaseKeys/ReleaseAll expanded from the held set. On stop: drain releases only (drop presses), release the held set and mask 0, bounded to 250 ms, then end. Fake-server tests (server records type 4/5 messages) for the E09-REQ-11/12 and INV-2 driver rows -- E09-REQ-11, 12, INV-1, INV-2.
 - [ ] 4. `windowing/src/vnc_sink.rs` (new; `windowing` gains a `vnc_client` dependency) -- `VncSink` over one `Arc<VncInputSlot>`: per the matrix (offline press `Disconnected`, offline release/toggle `Ok(true)`, offline motion `Ok(false)`, Full on must-deliver calls, moves refused above half-full); `send_mouse_report` diffs the mask against the last accepted one and swaps bits 1/2, maps wheel to notches; `key_up` refused Full records an owed key that `release_keys()` sends as ReleaseKeys; repeat guard reset when the slot's gen changes; `same_channel` = same slot; `queue_load` real numbers; `set_forwarding` always `Ok(true)` (false also sends ReleaseAll best effort); new trait method `press_replaces_state()` (default true) returns false. Unit tests per matrix row through the real methods -- E09-REQ-11, 13, INV-1.
 - [ ] 5. `windowing/src/kvm_manager.rs`, `window.rs`, `source_editor.rs` -- `TargetKind::Vnc { key }` from `of_device`; `KvmManager` keeps the registry (`new` and `reconcile`) and `build_target` builds a `VncSink` on `registry.slot_for(key)`; removed VNC targets drop their registry entry after their release. Window: `forward_kvm_key_press` latches on `Disconnected`; `apply_key_press_supersede` and `toggle_to_active` respect `press_replaces_state()`; on Streaming for an active VNC target clear the latch, `reset_kvm_mouse_state()`, pending flags and `kvm_last_mouse_pos`. Editor: replace the VNC "see-only" block with normal KVM text. Update kind tests; GameStream/card unchanged -- E09-REQ-11, 13, INV-4, INV-5.
 - [ ] 6. `cli_interface/src/main.rs` + `vnc_e2e.rs` -- create the registry, hand it to `KvmManager::new` and the capture thread; `try_start_vnc` calls `begin_connection()` on the source's slot and passes `(slot, gen)` in `VncTarget`; every path that drops the VNC provider (switch, Recreate/Idle, shutdown) relies on the driver's stop releases and guard. End-to-end tests through the capture loop for the ticket's verify cases: drop with Ctrl held, drop mid-drag, switch away and back with a release pending (made deterministic by a full channel) -- each ends with everything released and no old input after reconnecting; plus A→B→A and the stale-driver case -- E09-REQ-12, INV-2.
-- [ ] 7. `vnc_client/tests/qemu.rs` (ignored) -- mid-drag drop against QEMU: button held, drop, reconnect, then a click elsewhere is not a drag (check QEMU's per-client mask handling) -- E09-REQ-12.
+- [x] 7. `vnc_client/tests/qemu.rs` (ignored) -- mid-drag drop against QEMU: button held, drop, reconnect, then a click elsewhere is not a drag (check QEMU's per-client mask handling) -- E09-REQ-12.
 
 **Acceptance Criteria:**
 - E09-REQ-11: WHILE KVM is on and the VNC source is online, keys, pointer moves, left/middle/right clicks and wheel notches shall reach the server as the matrix describes.
@@ -104,6 +104,79 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/proposal-connection-s
 - INV-2: WHEN a connection is replaced, no input accepted for the old connection shall reach the new one, and no source's input shall reach another source.
 
 ## Implementation Notes
+
+Batch 1 (tasks 1, 2, 3, 7), built directly from this plan without re-planning.
+
+### Task 1 — `vnc_client/src/input.rs` (commit b88c2ec)
+
+`VncInput` (Key / Pointer / Buttons / Wheel / ReleaseKeys / ReleaseAll),
+`PointerPos`, `VncInputSlot` (one mutex: `gen`, `Option<Sender>`, held keysyms,
+held mask, last pointer) with `begin_connection` / `go_online` / `end` /
+`record_key_held` / `clear_key_held` / `record_mask` / `record_pointer` /
+`clear_held` / `held_state` / `last_pointer`, `ConnectionGuard` (Drop → `end`)
+and `VncInputRegistry`. Every slot call is a no-op on a stale generation, so a
+dying driver can never touch a newer connection (INV-2, plan P2). Added tokio
+`sync` to `vnc_client/Cargo.toml`; `Cargo.lock` changed only for that. A
+`try_send(gen, msg)` helper was added for the window side to hand a message to
+the live generation without blocking — `Err(Offline)` when `gen` is stale or no
+connection is online, `Err(Full)` when the channel is saturated (task 4's
+`VncSink` will wrap it). Unit tests cover the stale-gen, offline-closes-sender
+and guard-drop rows.
+
+### Task 2 — `windowing/src/vnc_keysym.rs` (commit 0518556)
+
+`keysym_for_key_code(KeyCode) -> Option<u32>` maps a winit `KeyCode` to its X11
+keysym for the US layout: lowercase letters, digits, US punctuation, F1–F24,
+navigation/editing, keypad and the `0xffe1..=0xffec` modifiers plus CapsLock
+(`0xffe5`). Unmapped keys return `None` (matrix row "Unmapped key"). The table
+lives in `windowing` so winit stays out of `vnc_client` (plan P11); no
+`vnc_client` dependency was added. Registered in `windowing/src/lib.rs`. Tests:
+`keysym_table_matches_the_matrix`, `unmapped_keys_return_none`,
+`all_letters_and_digits_map`. Note for batch 2: winit 0.30 spells these
+`Quote`, `ContextMenu`, plain `Meta` ("also called Super") and `SuperLeft` /
+`SuperRight` — there are no `MetaLeft`/`MetaRight`/`Compose`/`AltGraph`
+variants.
+
+### Task 3 — driver input wiring (commit a33767a)
+
+`VncTarget` gains `input: Option<(Arc<VncInputSlot>, u64)>`. The driver clones
+it and, once the handshake succeeds, sends the start-of-connection releases
+every modifier keysym, every key the slot records as held, and a mask-0 pointer
+lift at the last recorded position — then `go_online(gen)`. A stale generation
+stays view-only. `stream_session` grows a `select!` arm that drains the slot and
+is the only task that calls `client.input` (plan P12); every send is bounded by
+a 1 s guard. The matrix is honoured: a key/button is marked held *before* its
+press is sent and cleared only after its release goes out (plan P3); adjacent
+pointer moves coalesce to the newest; the pointer is scaled to the `ScreenImage`
+size; wheel becomes button 4/5 press+release per notch keeping the mask;
+ReleaseKeys/ReleaseAll expand from the held set. The stop path releases the held
+set and mask 0 within 250 ms and drops queued presses on the way out. Every
+existing `VncTarget` construction passes `input: None` for now (batch 2 wires
+`main.rs`). Deviation from the plan text: the start-of-connection pointer lift
+is **skipped when no position was ever recorded** — the remote screen size is
+unknown before the first SetResolution, and sending (0,0) could hit a macOS hot
+corner (plan P10); the last recorded position is used once one exists. Eleven
+driver-side tests in `fake_server.rs` (server records type 4/5 messages): type,
+modifier, pointer scaling + clamp, degenerate pointer ignored, button masks,
+wheel, drop with Ctrl held, drop mid-drag, stale driver after a new go_online,
+presses queued before a drop never reach the next connection, switch-away stop
+releases.
+
+### Task 7 — QEMU mid-drag drop (commit cf3ab10)
+
+Ignored test `qemu_mid_drag_drop_then_click_stays_healthy` in
+`vnc_client/tests/qemu.rs`: boot headless QEMU, start a drag (pointer move +
+left button down), drop the connection mid-drag, reconnect on a new generation,
+then click elsewhere. Helpers boot QEMU, connect with retry (QEMU serves one
+client at a time) and assert session health. **Limitation:** RFB is one-way —
+the server never echoes input back, reports no button state, and a diskless
+guest (SeaBIOS) gives no on-screen response to a click — so the exact releases
+and QEMU's per-client mask reset (why the follow-up click is a fresh press, not
+a drag continuation) cannot be asserted through the protocol here. The
+in-process `fake_server` tests pin those bytes (type 4/5) exactly; this test
+proves the whole sequence is accepted by a real server without a protocol error
+and the session stays healthy. Both ignored QEMU tests pass against QEMU
+11.1.4.
 
 ## Plan Change Log
 
