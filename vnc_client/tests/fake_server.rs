@@ -1080,7 +1080,7 @@ fn vnc_password_refused_is_a_login_refusal() {
         std::thread::sleep(FRAME_POLL);
     }
     let frame = provider.last_error().expect("the refusal must be recorded");
-    match frame {
+    match &frame {
         vnc_client::VncError::LoginRefused { host, reason } => {
             assert_eq!(host, "127.0.0.1");
             assert_eq!(reason, "access denied");
@@ -1133,7 +1133,7 @@ fn apple_login_failure_names_ard() {
         std::thread::sleep(FRAME_POLL);
     }
     let error = provider.last_error().expect("the ARD refusal must be recorded");
-    match error {
+    match &error {
         vnc_client::VncError::ArdLoginFailed { host, reason } => {
             assert_eq!(host, "127.0.0.1");
             assert_eq!(reason, "authentication failed");
@@ -1173,7 +1173,7 @@ fn port_refused_is_cannot_reach_host() {
         std::thread::sleep(FRAME_POLL);
     }
     let error = provider.last_error().expect("the refusal must be recorded");
-    match error {
+    match &error {
         vnc_client::VncError::CannotReachHost { host, port: p, .. } => {
             assert_eq!(host, "127.0.0.1");
             assert_eq!(*p, port);

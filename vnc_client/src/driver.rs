@@ -14,7 +14,7 @@
 //! E09-REQ-06). While the screen is still nothing is sent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
@@ -55,7 +55,11 @@ pub(crate) fn spawn(
     tx: Sender<DriverMessage>,
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
+    error_slot: Arc<Mutex<Option<VncError>>>,
 ) {
+    // Clone for the thread; the original stays here so a failed spawn can
+    // still record the error through the provider (story 9.5 review G).
+    let thread_error_slot = Arc::clone(&error_slot);
     let spawned = std::thread::Builder::new()
         .name("vnc-driver".to_string())
         .spawn({
@@ -79,17 +83,17 @@ pub(crate) fn spawn(
                             // A runtime that will not build is a genuine
                             // failure; report it through the provider like
                             // any other.
-                            send_latest(
-                                &tx,
-                                &rx,
-                                DriverMessage::Failed(VncError::Protocol(format!(
-                                    "could not start the VNC driver runtime: {e}"
-                                ))),
-                            );
+                            let error = VncError::Protocol(format!(
+                                "could not start the VNC driver runtime: {e}"
+                            ));
+                            record_error(&thread_error_slot, &error);
+                            send_latest(&tx, &rx, DriverMessage::Failed(error));
                             return;
                         }
                     };
-                runtime.block_on(run_session(target, tx, rx, stop));
+                runtime.block_on(run_session(
+                    target, tx, rx, stop, thread_error_slot,
+                ));
                 // `runtime` drops here: socket closed, vnc-rs tasks
                 // cancelled.
             }
@@ -97,13 +101,21 @@ pub(crate) fn spawn(
     if let Err(e) = spawned {
         // Thread spawn only fails under resource exhaustion, but a failed
         // spawn must still surface through the provider, never panic.
-        send_latest(
-            &tx,
-            &rx,
-            DriverMessage::Failed(VncError::Protocol(format!(
-                "could not start the VNC driver thread: {e}"
-            ))),
-        );
+        let error = VncError::Protocol(format!(
+            "could not start the VNC driver thread: {e}"
+        ));
+        record_error(&error_slot, &error);
+        send_latest(&tx, &rx, DriverMessage::Failed(error));
+    }
+}
+
+/// Record the session's error in the provider's shared slot (story 9.5
+/// review G) so it stays reachable through `VncProvider::error_handle()`
+/// after the provider has been boxed. Best-effort: a poisoned lock never
+/// panics the driver.
+fn record_error(error_slot: &Mutex<Option<VncError>>, error: &VncError) {
+    if let Ok(mut slot) = error_slot.lock() {
+        *slot = Some(error.clone());
     }
 }
 
@@ -115,6 +127,7 @@ async fn run_session(
     tx: Sender<DriverMessage>,
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
+    error_slot: Arc<Mutex<Option<VncError>>>,
 ) {
     let host = target.host.clone();
     let port = target.port;
@@ -134,6 +147,10 @@ async fn run_session(
         }
         Err(e) => {
             warn!("VNC driver for {host}:{port} failed: {e}");
+            // Record in the shared slot first (story 9.5 review G) so the
+            // error is reachable through the handle even if the provider is
+            // boxed and nobody reads the channel.
+            record_error(&error_slot, &e);
             // Non-blocking: an unread frame is swapped out rather than the
             // failure waiting forever behind a provider that stopped
             // reading. The provider may already be gone; best-effort.

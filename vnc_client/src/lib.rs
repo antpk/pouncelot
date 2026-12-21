@@ -5,8 +5,8 @@
 //! RGBA8 pixels, and hands whole pictures to the existing pipeline through
 //! the full-colour provider path (story 9.1). All network and decoding work
 //! happens on the driver thread (INV-1); this crate's caller side only ever
-//! touches a `bounded(1)` channel, an atomic stop flag and one mutex-free
-//! state field.
+//! touches a `bounded(1)` channel, an atomic stop flag and one shared error
+//! slot (story 9.5 review G).
 //!
 //! View-only: no keyboard or mouse input (story 9.3), no config block or
 //! reconnect (story 9.2 ticket 4). The server draws its own pointer into the
@@ -16,7 +16,7 @@ mod driver;
 mod screen;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
@@ -70,7 +70,10 @@ pub enum VncLogin {
 /// Every variant says what to check. No variant ever carries the password
 /// (INV-3): reasons come from the server's failure strings or from text
 /// this crate writes, never from credentials.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` so the error can live in the shared slot behind
+/// [`VncProvider::error_handle`] (story 9.5 review G).
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum VncError {
     /// The TCP connection could not be made: refused, timed out (5 s) or
     /// no route. Distinct from [`VncError::LoginRefused`] — the server was
@@ -112,6 +115,26 @@ pub enum VncError {
     Protocol(String),
 }
 
+/// A handle to the error that ended a VNC session, decoupled from the
+/// [`VncProvider`] itself (story 9.5 review G).
+///
+/// Story 9.2 boxes the provider in a `VideoCapture` and loses access to
+/// [`VncProvider::last_error`]; a handle taken before that keeps the error
+/// reachable. The handle and the provider read the same shared slot, which
+/// the driver writes as soon as the session fails.
+#[derive(Debug, Clone)]
+pub struct VncErrorHandle {
+    error: Arc<Mutex<Option<VncError>>>,
+}
+
+impl VncErrorHandle {
+    /// The error that ended the session, if there was one. Never contains
+    /// the password (INV-3).
+    pub fn last_error(&self) -> Option<VncError> {
+        self.error.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
 /// A message from the driver thread to the provider.
 ///
 /// `Frame` swaps out an unread frame when the channel is full — the
@@ -145,7 +168,11 @@ pub(crate) enum DriverMessage {
 pub struct VncProvider {
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
-    last_error: Option<VncError>,
+    /// The shared error slot (story 9.5 review G): the driver writes the
+    /// failure here as soon as the session ends with one, so the error stays
+    /// reachable through [`VncProvider::error_handle`] after this provider
+    /// has been moved or boxed in a `VideoCapture`.
+    error: Arc<Mutex<Option<VncError>>>,
     end_of_stream: bool,
 }
 
@@ -156,19 +183,36 @@ impl VncProvider {
     pub fn connect(target: VncTarget) -> Self {
         let (tx, rx) = driver::frame_channel();
         let stop = Arc::new(AtomicBool::new(false));
-        driver::spawn(target, tx.clone(), rx.clone(), Arc::clone(&stop));
+        let error = Arc::new(Mutex::new(None));
+        driver::spawn(
+            target,
+            tx.clone(),
+            rx.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&error),
+        );
         Self {
             rx,
             stop,
-            last_error: None,
+            error,
             end_of_stream: false,
         }
     }
 
     /// The error that ended the session, if there was one. Kept for story
-    /// 9.2 to show; never contains the password (INV-3).
-    pub fn last_error(&self) -> Option<&VncError> {
-        self.last_error.as_ref()
+    /// 9.2 to show; never contains the password (INV-3). Reads the shared
+    /// slot the driver writes (story 9.5 review G).
+    pub fn last_error(&self) -> Option<VncError> {
+        self.error.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// A handle to the driver's last error, readable after this provider has
+    /// been moved or boxed (story 9.5 review G). The handle and
+    /// [`VncProvider::last_error`] read the same shared slot.
+    pub fn error_handle(&self) -> VncErrorHandle {
+        VncErrorHandle {
+            error: Arc::clone(&self.error),
+        }
     }
 }
 
@@ -194,11 +238,18 @@ impl VideoCaptureProvider for VncProvider {
                 height,
                 rgba,
             }) => RgbaOutcome::Frame(width, height, rgba),
-            // The session ended with an error: keep it for story 9.2's
-            // status line; the capture loop sees end-of-stream instead of
-            // a failure string (the plan's provider design).
+            // The session ended with an error. The driver records it in the
+            // shared slot as soon as the session fails (story 9.5 review
+            // G); the message carries the same error as a fallback so the
+            // slot is filled even if that write were ever lost. The provider
+            // flags end-of-stream so the capture loop sees it instead of a
+            // failure string (the plan's provider design).
             Ok(DriverMessage::Failed(error)) => {
-                self.last_error = Some(error);
+                if let Ok(mut slot) = self.error.lock() {
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                }
                 self.end_of_stream = true;
                 RgbaOutcome::NoFrame
             }
