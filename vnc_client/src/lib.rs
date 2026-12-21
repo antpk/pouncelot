@@ -102,9 +102,9 @@ pub enum VncError {
         /// The ARD failure reason.
         reason: String,
     },
-    /// The server's desktop exceeds the library's 8,294,400-pixel limit
-    /// (e.g. 7680x4320).
-    #[error("the VNC server's screen is too large — more than 8,294,400 pixels; shrink the server's desktop resolution")]
+    /// The server's desktop size is not supported: zero, wider or taller
+    /// than 8192, or more than 8,294,400 pixels (e.g. 7680x4320).
+    #[error("the VNC server's screen size is not supported — it is zero, wider or taller than 8192, or more than 8,294,400 pixels; shrink the server's desktop resolution")]
     ScreenTooLarge,
     /// Anything else: a broken connection, undecodable server data, a
     /// missing runtime. The message says what happened.

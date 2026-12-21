@@ -1216,8 +1216,14 @@ fn screen_too_large_is_reported_clearly() {
     );
     let shown = format!("{error}");
     assert!(
-        shown.contains("too large"),
+        shown.contains("not supported"),
         "the message must say what is wrong: {shown}"
+    );
+    // The reworded message must name all three rejection cases (story 9.5
+    // review I): zero, sides over 8192, and the pixel cap.
+    assert!(
+        shown.contains("8192") && shown.contains("8,294,400"),
+        "the message must name the limits: {shown}"
     );
 }
 
