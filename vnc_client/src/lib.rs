@@ -1,0 +1,229 @@
+//! `vnc_client` — the VNC source driver (epic 9, story 9.2, ticket 5).
+//!
+//! One connection per thread: [`VncProvider::connect`] starts a driver
+//! thread that connects to a VNC server, keeps the whole remote screen as
+//! RGBA8 pixels, and hands whole pictures to the existing pipeline through
+//! the full-colour provider path (story 9.1). All network and decoding work
+//! happens on the driver thread (INV-1); this crate's caller side only ever
+//! touches a `bounded(1)` channel, an atomic stop flag and one mutex-free
+//! state field.
+//!
+//! View-only: no keyboard or mouse input (story 9.3), no config block or
+//! reconnect (story 9.2 ticket 4). The server draws its own pointer into the
+//! picture — the cursor pseudo-encoding is never requested (E09-REQ-22).
+
+mod driver;
+mod screen;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use crossbeam::channel::{Receiver, RecvTimeoutError};
+use device_manager::Password;
+// The trait's next_frame signature names ffmpeg::Error; core_pipeline does
+// the same alias (the ffmpeg-next package provides the `ffmpeg` library).
+use ffmpeg_next as ffmpeg;
+use pouncelot_types::PoolBuffer;
+
+/// How long [`VncProvider::next_frame_rgba`] waits for a frame before
+/// reporting "no frame" (the plan's provider design; the same 100 ms the
+/// GameStream provider uses).
+const FRAME_WAIT: Duration = Duration::from_millis(100);
+
+/// What to connect to and how.
+#[derive(Debug)]
+pub struct VncTarget {
+    /// Host name or address of the VNC server.
+    pub host: String,
+    /// TCP port (5900 + display number conventionally).
+    pub port: u16,
+    /// Login method and credentials.
+    pub login: VncLogin,
+}
+
+/// The login method of a [`VncTarget`].
+///
+/// Passwords are held as [`Password`] — redacted in `Debug`/`Display` and
+/// zeroed on drop (INV-3). The password text leaves the type only when the
+/// auth future is built, inside the driver thread.
+#[derive(Debug)]
+pub enum VncLogin {
+    /// No credentials. A server that demands a password ends the session
+    /// with a "login refused" error.
+    None,
+    /// Classic VNC authentication (security type 2) with a password.
+    Password(Password),
+    /// Apple Remote Desktop (security type 30, RFB 003.889) with a user
+    /// name and password, as on macOS screen sharing.
+    Apple {
+        /// The account name presented to the server.
+        user: String,
+        /// The account password.
+        password: Password,
+    },
+}
+
+/// Why a VNC session ended.
+///
+/// Every variant says what to check. No variant ever carries the password
+/// (INV-3): reasons come from the server's failure strings or from text
+/// this crate writes, never from credentials.
+#[derive(Debug, thiserror::Error)]
+pub enum VncError {
+    /// The TCP connection could not be made: refused, timed out (5 s) or
+    /// no route. Distinct from [`VncError::LoginRefused`] — the server was
+    /// never reached, so it could not refuse anything.
+    #[error("cannot reach the VNC server at {host}:{port} — check the address and port, and that the server runs ({reason})")]
+    CannotReachHost {
+        /// The host that could not be reached.
+        host: String,
+        /// The port that could not be reached.
+        port: u16,
+        /// What the OS or the deadline said.
+        reason: String,
+    },
+    /// The server was reached but refused the login: wrong password, no
+    /// password configured where one is required, or a security-type the
+    /// client will not use.
+    #[error("login to the VNC server at {host} was refused — check the credentials ({reason})")]
+    LoginRefused {
+        /// The host that refused.
+        host: String,
+        /// The server's refusal reason, or what this crate knows about it.
+        reason: String,
+    },
+    /// Apple Remote Desktop authentication failed or is not available.
+    #[error("Apple login to the VNC server at {host} failed — check the Apple Remote Desktop credentials ({reason})")]
+    ArdLoginFailed {
+        /// The host that refused.
+        host: String,
+        /// The ARD failure reason.
+        reason: String,
+    },
+    /// The server's desktop exceeds the library's 8,294,400-pixel limit
+    /// (e.g. 7680x4320).
+    #[error("the VNC server's screen is too large — more than 8,294,400 pixels; shrink the server's desktop resolution")]
+    ScreenTooLarge,
+    /// Anything else: a broken connection, undecodable server data, a
+    /// missing runtime. The message says what happened.
+    #[error("VNC protocol error: {0}")]
+    Protocol(String),
+}
+
+/// A message from the driver thread to the provider.
+///
+/// `Frame` swaps out an unread frame when the channel is full — the
+/// provider always ends up with the newest picture. `Failed` is sent once,
+/// when the session ends with an error, and is never swapped away.
+#[derive(Debug)]
+pub(crate) enum DriverMessage {
+    /// A whole picture: width, height, tightly packed RGBA8 bytes.
+    Frame {
+        /// Frame width in pixels.
+        width: u32,
+        /// Frame height in pixels.
+        height: u32,
+        /// `width * height * 4` bytes, row major, alpha 255.
+        rgba: Vec<u8>,
+    },
+    /// The session ended with an error.
+    Failed(VncError),
+}
+
+/// A VNC source for the capture pipeline, fed by one driver thread.
+///
+/// [`VncProvider::connect`] starts the driver at once and returns; connection
+/// and login failures arrive through the provider like any other outcome —
+/// `next_frame_rgba` reports "no frame" with [`VncProvider::is_end_of_stream`]
+/// true, and the error itself stays available through
+/// [`VncProvider::last_error`] for story 9.2's status line.
+///
+/// Dropping the provider sets the stop flag; the driver thread notices
+/// within its 100 ms event wait and ends — well inside INV-1's one second.
+pub struct VncProvider {
+    rx: Receiver<DriverMessage>,
+    stop: Arc<AtomicBool>,
+    last_error: Option<VncError>,
+    end_of_stream: bool,
+}
+
+impl VncProvider {
+    /// Start a VNC session against `target` on its own driver thread and
+    /// return the provider. Returns at once — connecting, logging in and
+    /// the first frame all happen on the driver thread (INV-1).
+    pub fn connect(target: VncTarget) -> Self {
+        let (tx, rx) = driver::frame_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        driver::spawn(target, tx.clone(), rx.clone(), Arc::clone(&stop));
+        Self {
+            rx,
+            stop,
+            last_error: None,
+            end_of_stream: false,
+        }
+    }
+
+    /// The error that ended the session, if there was one. Kept for story
+    /// 9.2 to show; never contains the password (INV-3).
+    pub fn last_error(&self) -> Option<&VncError> {
+        self.last_error.as_ref()
+    }
+}
+
+impl Drop for VncProvider {
+    fn drop(&mut self) {
+        // INV-1: the driver checks this flag within its 100 ms event wait
+        // and ends well inside the one-second bound.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl VideoCaptureProvider for VncProvider {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        // The VNC source has no Video-frame path — the full-colour path
+        // carries everything. Ok(None) keeps the generic loop quiet.
+        Ok(None)
+    }
+
+    fn next_frame_rgba(&mut self) -> RgbaOutcome {
+        match self.rx.recv_timeout(FRAME_WAIT) {
+            Ok(DriverMessage::Frame {
+                width,
+                height,
+                rgba,
+            }) => RgbaOutcome::Frame(width, height, rgba),
+            // The session ended with an error: keep it for story 9.2's
+            // status line; the capture loop sees end-of-stream instead of
+            // a failure string (the plan's provider design).
+            Ok(DriverMessage::Failed(error)) => {
+                self.last_error = Some(error);
+                self.end_of_stream = true;
+                RgbaOutcome::NoFrame
+            }
+            // Still screen: the driver sends nothing while the screen has
+            // not changed, so waiting 100 ms and reporting "no frame" is
+            // the whole story (E09-REQ-06, "Still screen").
+            Err(RecvTimeoutError::Timeout) => RgbaOutcome::NoFrame,
+            // The driver ended and dropped its sender: nothing more will
+            // ever arrive. A `Failed` message sent before that would have
+            // been delivered above instead.
+            Err(RecvTimeoutError::Disconnected) => {
+                self.end_of_stream = true;
+                RgbaOutcome::NoFrame
+            }
+        }
+    }
+
+    fn is_end_of_stream(&self) -> bool {
+        self.end_of_stream
+    }
+
+    fn waits_for_frames(&self) -> bool {
+        // The driver thread paces its own reads (refresh requests at 30/s,
+        // frames at 60/s); the capture loop must not add its idle sleep on
+        // top (plan Code Map).
+        true
+    }
+}

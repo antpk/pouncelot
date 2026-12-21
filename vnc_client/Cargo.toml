@@ -1,0 +1,31 @@
+[package]
+name = "vnc_client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "VNC driver (epic 9, story 9.2 ticket 5): one connection per driver thread, kept screen image, exposed as a VideoCaptureProvider"
+
+[dependencies]
+# vnc-rs 0.6.1 — the package is `vnc-rs`, the library it provides is named
+# `vnc` (code writes `use vnc::...`). Its connector is async and pulls tokio
+# in with the "full" feature; that is unavoidable (plan Design Notes).
+vnc-rs = "0.6.1"
+# The driver thread runs a current-thread tokio runtime. The features below
+# are what this crate uses directly; vnc-rs already enables tokio/full
+# transitively, so nothing new enters the tree.
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+# The bounded(1) frame channel to the provider — the swap-out-the-unread
+# rule from story 9.1's LatestFrameSender (idea copied, not the code).
+crossbeam = "0.8"
+thiserror = "2.0"
+log = "0.4"
+# Password (story 9.4) inside the login types of VncTarget.
+device_manager = { path = "../device_manager" }
+# VideoCaptureProvider trait and RgbaOutcome (story 9.1). core_pipeline must
+# not depend on this crate (it doesn't), so there is no cycle.
+core_pipeline = { path = "../core_pipeline" }
+# PoolBuffer — the trait's next_frame return type; core_pipeline uses it but
+# does not re-export it.
+pouncelot-types = { path = "../pouncelot-types" }
+# ffmpeg::Error only appears in the next_frame signature of the trait.
+ffmpeg-next = "9.1"
