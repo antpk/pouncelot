@@ -74,8 +74,8 @@ Lines checked at dc8d11a, after story 9.1 and 9.4.
 **Execution:**
 - [x] 1. `vnc_client/` (new crate: `Cargo.toml`, `src/lib.rs`, `src/driver.rs`, `src/screen.rs`; root `Cargo.toml` members) -- `VncTarget { host, port, login: None | Password(Password) | Apple { user, password } }`, `VncError` (cannot reach, login refused, Apple login failed, screen too large, protocol), `VncProvider::connect(target) -> VncProvider` that starts the driver thread at once and reports failures through the provider -- E09-REQ-06, 07, INV-1, INV-3.
 - [x] 2. `vnc_client/src/screen.rs` -- the kept screen image: apply raw rectangles and copies, resize, set alpha 255, mark dirty, hand out a copy only when dirty -- E09-REQ-06. Unit tests for the picture rows.
-- [ ] 3. `vnc_client/tests/fake_server.rs` -- an in-process RFB server on a local TCP port (pattern: `vnc-rs`'s own `tests/authentication.rs`) that sends raw rectangles, a copy, a resize and a still period, and offers None, VNC-auth and a refused login; drive every matrix row through `VncProvider` -- all matrix rows except Apple login and pointer, which are checked against real servers.
-- [ ] 4. `vnc_client/tests/qemu.rs`, `#[ignore]` -- start `qemu-system-x86_64 -display none -vnc 127.0.0.1:N` with no disk, connect, and check a first frame of the guest's size arrives; kill QEMU afterwards -- E09-REQ-06 against a real server.
+- [x] 3. `vnc_client/tests/fake_server.rs` -- an in-process RFB server on a local TCP port (pattern: `vnc-rs`'s own `tests/authentication.rs`) that sends raw rectangles, a copy, a resize and a still period, and offers None, VNC-auth and a refused login; drive every matrix row through `VncProvider` -- all matrix rows except Apple login and pointer, which are checked against real servers.
+- [x] 4. `vnc_client/tests/qemu.rs`, `#[ignore]` -- start `qemu-system-x86_64 -display none -vnc 127.0.0.1:N` with no disk, connect, and check a first frame of the guest's size arrives; kill QEMU afterwards -- E09-REQ-06 against a real server.
 
 **Acceptance Criteria:**
 - INV-1: WHEN the provider is dropped, the driver thread shall end within 1 s.
@@ -87,7 +87,33 @@ Lines checked at dc8d11a, after story 9.1 and 9.4.
 
 - Task 2 (commit 364f20f, 2026-12-21): `ScreenImage` in `vnc_client/src/screen.rs` — RGBA8, tightly packed, row-major; every alpha byte is forced to 255 on the way in (servers send 0 in the padding byte, E09-REQ-21). `set_size` clears to opaque black and marks dirty; a same-size re-announcement keeps the pixels and stays clean (vnc-rs documents same-size `DesktopUpdate`s as pixel-preserving). `apply_raw` validates the pixel-buffer length, clips only the right/bottom edge (origins are u16) and ignores out-of-bounds or malformed rectangles instead of panicking. `apply_copy` re-checks that both rectangles lie fully inside the current image and carry the same size (RFB's CopyRect has one width/height; vnc-rs bounds-checks, this is defence in depth), and handles overlapping rectangles with snapshot (memmove) semantics. `take_frame` hands out a copy only while dirty and clears the flag — the picture rows' "still screen sends nothing" behaviour (E09-REQ-06). 12 unit tests cover the picture rows: first picture matches server pixels, partial change leaves the rest of the frame alone, alpha 255, copy-rect moves pixels, overlapping copy uses the pre-copy source, resize replaces the frame, same-size re-announcement keeps pixels, out-of-bounds raw and copy rectangles are ignored, and frames are handed out only when dirty. `make native-check` clean; `CARGO_TARGET_DIR=target/host cargo test -p vnc_client -- --test-threads=1` 12 passed / 0 failed.
 
-- Not started: tasks 3–4 (`tests/fake_server.rs`, `tests/qemu.rs`) — the matrix rows driven through `VncProvider` and the real-server checks remain unverified until then. `make native-test` (full workspace) was not run for this scoped pass; only `make native-check` and the `vnc_client` tests were.
+- Task 3 (commit b41ef4c, 2026-12-21): `vnc_client/tests/fake_server.rs` — a hand-rolled RFB 3.8 server on `127.0.0.1:0` (std threads + `TcpListener`, no tokio needed) that records the handshake (encodings list, update requests, auth response) in a shared guard so tests can assert what the driver asked for. It speaks None, VNC auth (DES challenge), and a refused VNC auth; sends Raw and ZRLE rectangles, CopyRect, DesktopSize and ExtendedDesktopSize; and can drop the connection, announce an oversized screen, or stay silent. 14 tests drive every matrix row through the real `VncProvider` (audit below). One production fix was needed to make any session work: the driver's current-thread tokio runtime lacked the time and IO drivers, so every vnc-rs timer/IO call panicked ("A Tokio 1.x context was found, but timers/IO is disabled") — commit fd90130 adds `.enable_time().enable_io()`. The QEMU test then also passed on the first run once this was in.
+
+- Task 4 (commit 3dc5594, 2026-12-21): `vnc_client/tests/qemu.rs`, `#[ignore]` — finds a free display number in 5990..6100 by trial bind, boots `qemu-system-x86_64 -display none -vnc 127.0.0.1:<display>` with no disk under a kill-on-drop guard, waits for the port, reads the size QEMU announces in ServerInit over a short raw probe (never hardcodes a resolution), then connects the real `VncProvider` and checks the first frame matches the announced size, is `width * height * 4` bytes, has every alpha byte 255, and reports no error. QEMU 11.1.4 quirk found while probing: it sends ServerInit only *after* the client's ClientInit byte (the reverse of the usual RFB order), which is exactly what vnc-rs does, so the driver needed no change. Ran with `-- --ignored`: 1 passed (720x400 "QEMU" framebuffer, SeaBIOS screen, no disk).
+
+### Matrix test audit
+
+Every I/O matrix row mapped to the test that drives it (all in `vnc_client/tests/fake_server.rs` unless noted):
+
+| Matrix row | Test |
+|------------|------|
+| E09-REQ-06 first picture | `first_picture_arrives_without_login` (+ `qemu.rs` against a real server) |
+| E09-REQ-06 partial change | `partial_update_changes_only_that_rectangle` |
+| E09-REQ-06 CopyRect | `copy_rect_moves_pixels` |
+| E09-REQ-06 resize | `resize_announces_new_size`, `extended_resize_announces_new_size` |
+| E09-REQ-06 still screen | `still_screen_sends_nothing_and_paces_refreshes` |
+| E09-REQ-07 no login | `first_picture_arrives_without_login` |
+| E09-REQ-07 password, right | `vnc_password_accepted` |
+| E09-REQ-07 password, wrong | `vnc_password_refused_is_a_login_refusal` |
+| E09-REQ-07 Apple login | `apple_login_failure_names_ard` (fake-server ARD failure mapping; the success path against the owner's Mac stays in story 9.2) |
+| E09-REQ-07 port refused | `port_refused_is_cannot_reach_host` |
+| E09-REQ-06 screen too large | `screen_too_large_is_reported_clearly` |
+| INV-1 drop | `provider_drop_ends_the_driver_within_one_second` |
+| E09-REQ-22 pointer | asserted inside `first_picture_arrives_without_login`: the recorded encoding list must not contain the cursor pseudo-encoding, so the server draws the pointer; actual pointer pixels are checked against a real server in story 9.2 |
+
+Two tests go beyond the matrix: `server_drop_ends_the_session_cleanly` (server closes mid-session → end of stream, no panic) and `newest_frame_wins_while_unread` (the bounded(1) channel's swap-out-the-unread-frame rule from story 9.1).
+
+- Full verification (story 9.5, step 3): `make native-check` clean; `DISPLAY=:99 make native-test` (Xvfb 1920x1080, whole workspace, single-threaded) all pass; `cargo clippy` shows no new errors (the pre-existing warning backlog is untouched). The QEMU `--ignored` test passes on this machine (my-workstation).
 
 ## Plan Change Log
 
