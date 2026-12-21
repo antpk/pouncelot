@@ -1,0 +1,18 @@
+[package]
+name = "spice-probe"
+version = "0.0.0"
+edition = "2021"
+description = "Throwaway: connect to a SPICE server, save the first picture as a PNG (packaging spike, ticket 1)"
+
+# Standalone: not a member of the production workspace or of spike-spice's.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+glib = "0.22"
+png = "0.18"
+spice-client-glib = "0.8"
+
+[profile.release]
+opt-level = 2
+strip = true

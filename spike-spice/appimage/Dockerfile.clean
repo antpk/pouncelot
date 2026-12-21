@@ -1,0 +1,5 @@
+# Throwaway (ticket 1): a CLEAN test container. archlinux:base already ships glib2
+# (pulled in by its own tools), so remove it: nothing SPICE, GLib, GTK or GStreamer
+# related may be left for the AppImage to fall back on.
+FROM docker.io/library/archlinux:base
+RUN pacman -Rdd --noconfirm glib2 icu libxml2 ; ldconfig; ldconfig -p | grep -i -E 'glib|gobject|gio|spice|gtk|gst|soup|xml2|icu|usb|cacard' || echo "clean: none of glib/gtk/spice/gst/soup/xml2/icu/usb present"
