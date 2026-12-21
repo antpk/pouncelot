@@ -24,6 +24,7 @@ pub mod source_editor;
 pub mod card_modes;
 pub mod remote_editor;
 pub mod sources_list;
+pub mod vnc_editor;
 pub mod config_save;
 pub mod config_watch;
 pub mod new_window;

@@ -1,0 +1,1132 @@
+//! VNC editor for the settings panel (story 9.2, task 4): host, port, login
+//! kind, user, and the password section — a masked field that is never
+//! pre-filled from the store, the store choice, and save/remove that run on
+//! a worker thread.
+//!
+//! The password section follows the GameStream editor's pattern
+//! (`remote_editor.rs`): a [`PasswordBackend`] trait of blocking methods, a
+//! production [`StoreBackend`] over `device_manager::SecretStore`, one mpsc
+//! channel that [`VncEditor::poll`] drains with `try_recv` once per frame,
+//! and generation numbers so an abandoned worker's late result is dropped.
+//! Nothing here blocks the winit render thread (INV-1), and no password
+//! ever reaches a log line, an error message or the config file (INV-3):
+//! `Password` redacts itself and no `SecretError` variant carries secret
+//! bytes.
+//!
+//! The stored password is never shown and never typed back into the field:
+//! the field starts empty for every source, a save stores what is typed and
+//! then clears it, and "Remove" deletes the stored password. The field is
+//! deliberately not pre-filled from the store — the store is only asked
+//! what to write and what to delete.
+//!
+//! Removing a source deletes its password too, through [`PasswordJobs`]: a
+//! fire-and-forget worker that lives outside [`VncEditor`] on purpose,
+//! because the source-list edit that removes a source also resets the
+//! editor, and the removal must survive that reset.
+//!
+//! This module never touches the CH9329 / `input_forwarder` code.
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use egui::Color32;
+use pouncelot_config::{ConfigDevice, SecretStoreKind, VncLoginKind};
+
+use crate::overlay::{OVERLAY_TEXT_DIM};
+
+/// The port the add chooser and a fresh [`VncConfig`] start with.
+pub const DEFAULT_VNC_PORT: u16 = 5900;
+
+const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
+const SAVED_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
+const ERROR_COLOR: Color32 = Color32::from_rgb(240, 80, 80);
+
+// ============================================================
+// Backend: the blocking password-store calls behind a trait
+// ============================================================
+
+/// The blocking password-store operations the editor needs (INV-1: the
+/// keyring path is a synchronous D-Bus round trip that may pop an unlock
+/// prompt, and the file path is ordinary disk I/O — neither may run on the
+/// winit event-loop thread). Every method blocks; the editor only calls
+/// them from worker threads. The production implementation is
+/// [`StoreBackend`]; tests inject fakes.
+pub trait PasswordBackend: std::fmt::Debug + Send + Sync + 'static {
+    /// Store `password` under `id` in the `kind` store.
+    fn save(&self, kind: SecretStoreKind, id: &str, password: &device_manager::Password)
+    -> Result<(), device_manager::SecretError>;
+
+    /// Remove the password under `id` from the `kind` store. Removing a
+    /// missing password is not an error.
+    fn remove(&self, kind: SecretStoreKind, id: &str)
+    -> Result<(), device_manager::SecretError>;
+}
+
+/// [`PasswordBackend`] over `device_manager::SecretStore`. The store is
+/// cheap to build (the keyring store connects lazily), so each call builds
+/// one for the kind it was asked about; a kind that cannot be built at all
+/// (no config folder for the file store) surfaces as a [`SecretError`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StoreBackend;
+
+impl PasswordBackend for StoreBackend {
+    fn save(
+        &self,
+        kind: SecretStoreKind,
+        id: &str,
+        password: &device_manager::Password,
+    ) -> Result<(), device_manager::SecretError> {
+        device_manager::SecretStore::new(kind)?.save(id, password)
+    }
+
+    fn remove(
+        &self,
+        kind: SecretStoreKind,
+        id: &str,
+    ) -> Result<(), device_manager::SecretError> {
+        device_manager::SecretStore::new(kind)?.remove(id)
+    }
+}
+
+/// The stores a removal sweeps. The store choice does not move passwords
+/// that are already saved, so a source's password can sit in either store;
+/// removing a source (or pressing Remove) must delete it wherever it is.
+/// Removing a missing password is not an error, so sweeping is always safe.
+fn removal_stores() -> [SecretStoreKind; 2] {
+    [SecretStoreKind::Keyring, SecretStoreKind::File]
+}
+
+// ============================================================
+// Editor state
+// ============================================================
+
+/// What the password section is doing, or its last result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordState {
+    /// Nothing has happened in this session yet. The field is empty and
+    /// nothing is known about the store until the user acts.
+    Idle,
+    /// A save is running on a worker thread (this is the "waiting" text
+    /// while a keyring prompt is open — E09-REQ-14).
+    Saving,
+    /// A remove is running on a worker thread.
+    Removing,
+    /// The last save succeeded; the field was cleared afterwards.
+    Saved,
+    /// The last remove succeeded (a missing password is not an error).
+    Removed,
+    /// The last save or remove failed; carries the reason, which never
+    /// contains the password (INV-3).
+    Failed(String),
+    /// A save failed because the keyring could not be used while the
+    /// keyring store was chosen (E09-REQ-16): the editor shows the reason
+    /// and offers the private file instead. Nothing was saved anywhere —
+    /// the store never falls back on its own.
+    KeyringTrouble(String),
+}
+
+impl PasswordState {
+    /// A save or remove worker is running: the buttons stay disabled and
+    /// the panel keeps repainting so the result shows up.
+    pub fn in_flight(&self) -> bool {
+        matches!(self, Self::Saving | Self::Removing)
+    }
+}
+
+/// Classify a failed save (pure, no GPU): a keyring-family error while the
+/// keyring store was chosen is "keyring trouble" — the editor offers the
+/// private file (E09-REQ-16); anything else is a plain failure. The reason
+/// text comes from the error's own `Display`, which never carries a
+/// password (INV-3).
+fn save_failure_state(kind: SecretStoreKind, err: &device_manager::SecretError) -> PasswordState {
+    use device_manager::SecretError as E;
+    let keyring_trouble = matches!(
+        err,
+        E::KeyringUnavailable { .. } | E::KeyringLocked | E::KeyringRefused | E::KeyringFailed { .. }
+    );
+    if kind == SecretStoreKind::Keyring && keyring_trouble {
+        PasswordState::KeyringTrouble(err.to_string())
+    } else {
+        PasswordState::Failed(err.to_string())
+    }
+}
+
+#[derive(Debug)]
+enum Event {
+    SaveDone {
+        generation: u64,
+        /// The store kind the save was asked about (the choice may have
+        /// moved on screen since; the classification uses the one it ran
+        /// with).
+        kind: SecretStoreKind,
+        result: Result<(), device_manager::SecretError>,
+    },
+    RemoveDone {
+        generation: u64,
+        result: Result<(), device_manager::SecretError>,
+    },
+}
+
+/// The id to store a password under: the source's stable id, assigned on
+/// first use so it outlives renames and the password is found again
+/// (E09-REQ-14). Pure in-memory (a random hex id), safe on any thread.
+fn password_store_id(dev: &mut ConfigDevice) -> String {
+    dev.ensure_id().to_string()
+}
+
+/// Panel-owned UI and worker state of the VNC editor.
+#[derive(Debug)]
+pub struct VncEditor {
+    backend: Arc<dyn PasswordBackend>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    generation: u64,
+    state: PasswordState,
+    /// The password field's buffer. Never pre-filled from the store and
+    /// cleared after a successful save: the stored password is never shown
+    /// again (INV-3).
+    password_text: String,
+    /// The source index this state belongs to.
+    bound: Option<usize>,
+}
+
+impl Default for VncEditor {
+    fn default() -> Self {
+        Self::with_backend(Arc::new(StoreBackend))
+    }
+}
+
+impl VncEditor {
+    pub fn with_backend(backend: Arc<dyn PasswordBackend>) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            backend,
+            tx,
+            rx,
+            generation: 0,
+            state: PasswordState::Idle,
+            password_text: String::new(),
+            bound: None,
+        }
+    }
+
+    /// The source index this state is bound to, if any.
+    pub fn bound(&self) -> Option<usize> {
+        self.bound
+    }
+
+    pub fn state(&self) -> &PasswordState {
+        &self.state
+    }
+
+    /// The password field's buffer (never holds a stored password).
+    pub fn password_text(&self) -> &str {
+        &self.password_text
+    }
+
+    /// A save or remove worker is running: the owner keeps repainting so
+    /// the result shows up without input.
+    pub fn is_busy(&self) -> bool {
+        self.state.in_flight()
+    }
+
+    /// Forget everything: the panel (re)opened, the edits were discarded or
+    /// the source list changed. In-flight workers are abandoned by the
+    /// generation bump; their late results are dropped.
+    pub fn reset(&mut self) {
+        self.generation += 1;
+        self.state = PasswordState::Idle;
+        self.password_text.clear();
+        self.bound = None;
+    }
+
+    /// Bind the editor to source `index` (like `RemoteEditor::sync_for`).
+    /// A newly selected source clears the field and the session status;
+    /// editing host, port or login under the same index keeps them — the
+    /// stored password belongs to the source's id, not its endpoint, and
+    /// the field never holds a stored password anyway.
+    pub fn sync_for(&mut self, index: usize) {
+        if self.bound == Some(index) {
+            return;
+        }
+        self.generation += 1;
+        self.state = PasswordState::Idle;
+        self.password_text.clear();
+        self.bound = Some(index);
+    }
+
+    /// Start saving the typed password under `id` in the `kind` store, on a
+    /// worker thread (INV-1). Ignored while a job is running or the field
+    /// is empty. The field is cleared once the save succeeds — the password
+    /// is never typed back into it.
+    pub fn start_save(&mut self, kind: SecretStoreKind, id: &str) {
+        if self.state.in_flight() || self.password_text.is_empty() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.state = PasswordState::Saving;
+        let password = device_manager::Password::new(&self.password_text);
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let id = id.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("vnc-password-save".to_string())
+            .spawn(move || {
+                let result = backend.save(kind, &id, &password);
+                let _ = tx.send(Event::SaveDone {
+                    generation,
+                    kind,
+                    result,
+                });
+            });
+        if let Err(e) = spawned {
+            log::warn!("vnc password save thread spawn failed: {e}");
+            self.state = PasswordState::Failed("could not start the password worker".to_string());
+        }
+    }
+
+    /// Start removing the stored password of `id` on a worker thread, on a
+    /// worker thread (INV-1). Ignored while a job is running. Both stores
+    /// are swept: the store choice does not move existing passwords, so the
+    /// password can sit in either one.
+    pub fn start_remove(&mut self, id: &str) {
+        if self.state.in_flight() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.state = PasswordState::Removing;
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let id = id.to_string();
+        let spawned = spawn_remove_sweep(&backend, &id, move |result| {
+            let _ = tx.send(Event::RemoveDone { generation, result });
+        });
+        if let Err(e) = spawned {
+            log::warn!("vnc password remove thread spawn failed: {e}");
+            self.state = PasswordState::Failed("could not start the password worker".to_string());
+        }
+    }
+
+    /// The user picked the private file after a keyring failure
+    /// (E09-REQ-16): the trouble message goes away; the save is retried
+    /// when the user presses Save again (nothing is saved by the choice
+    /// itself).
+    pub fn use_private_file(&mut self) {
+        self.generation += 1;
+        self.state = PasswordState::Idle;
+    }
+
+    /// Apply pending worker results. Non-blocking; call once per frame.
+    pub fn poll(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.apply(event);
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::SaveDone { generation, kind, result } => {
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.password_text.clear();
+                        self.state = PasswordState::Saved;
+                    }
+                    Err(e) => self.state = save_failure_state(kind, &e),
+                }
+            }
+            Event::RemoveDone { generation, result } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.state = match result {
+                    Ok(()) => PasswordState::Removed,
+                    // The reason never carries the password (INV-3).
+                    Err(e) => PasswordState::Failed(e.to_string()),
+                };
+            }
+        }
+    }
+}
+
+/// Spawn a worker that sweeps `id` out of every store and reports the
+/// outcome through `report`. The first error wins; a missing password is
+/// not an error, so the sweep reports success when every store took the
+/// removal. Returns the thread handle's error when the worker could not
+/// start.
+fn spawn_remove_sweep(
+    backend: &Arc<dyn PasswordBackend>,
+    id: &str,
+    report: impl FnOnce(Result<(), device_manager::SecretError>) + Send + 'static,
+) -> std::io::Result<()> {
+    let backend = Arc::clone(backend);
+    let id = id.to_string();
+    std::thread::Builder::new()
+        .name("vnc-password-remove".to_string())
+        .spawn(move || {
+            let mut first_error = None;
+            for kind in removal_stores() {
+                if let Err(e) = backend.remove(kind, &id) {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+            report(match first_error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            });
+        })
+        .map(|_| ())
+}
+
+// ============================================================
+// Removal on source removal: a job that outlives editor resets
+// ============================================================
+
+#[derive(Debug)]
+enum JobEvent {
+    SourceRemoveDone {
+        id: String,
+        result: Result<(), device_manager::SecretError>,
+    },
+}
+
+/// Fire-and-forget password removals for removed sources (E09-REQ-05:
+/// removing a source removes its stored password). This lives outside
+/// [`VncEditor`] on purpose: the source-list edit that removes a source
+/// also resets the editor, and the removal must survive that reset. Failures
+/// are logged, never shown — the source is already gone from the list, and
+/// a failed sweep leaves the password in a store nothing reads any more.
+#[derive(Debug)]
+pub struct PasswordJobs {
+    backend: Arc<dyn PasswordBackend>,
+    /// One channel for the life of the panel: every job reports on it, so
+    /// a job started while another runs never loses its receiver.
+    tx: Sender<JobEvent>,
+    rx: Receiver<JobEvent>,
+}
+
+impl Default for PasswordJobs {
+    fn default() -> Self {
+        Self::with_backend(Arc::new(StoreBackend))
+    }
+}
+
+impl PasswordJobs {
+    pub fn with_backend(backend: Arc<dyn PasswordBackend>) -> Self {
+        let (tx, rx) = channel();
+        Self { backend, tx, rx }
+    }
+
+    /// Start removing the stored password of a removed source on a worker
+    /// thread (INV-1). Both stores are swept; a missing password is not an
+    /// error.
+    pub fn start_remove(&mut self, id: &str) {
+        let tx = self.tx.clone();
+        let id_for_report = id.to_string();
+        let spawned = spawn_remove_sweep(&self.backend, id, move |result| {
+            let _ = tx.send(JobEvent::SourceRemoveDone { id: id_for_report, result });
+        });
+        if let Err(e) = spawned {
+            log::warn!("could not start the password-removal worker for source {id}: {e}");
+        }
+    }
+
+    /// Apply pending job results (logging them). Non-blocking; call once
+    /// per frame while the panel renders.
+    pub fn poll(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                JobEvent::SourceRemoveDone { id, result } => match result {
+                    Ok(()) => {
+                        log::debug!("removed the stored password of source {id}");
+                    }
+                    Err(e) => {
+                        // The id is a random hex id, not a secret; the
+                        // error never carries the password (INV-3).
+                        log::warn!(
+                            "could not remove the stored password of source {id}: {e}"
+                        );
+                    }
+                },
+            }
+        }
+    }
+}
+
+// ============================================================
+// Rendering
+// ============================================================
+
+/// The login-kind choices of the editor, in combo-box order.
+fn login_kinds() -> [VncLoginKind; 3] {
+    [VncLoginKind::None, VncLoginKind::Password, VncLoginKind::Apple]
+}
+
+fn login_label(kind: VncLoginKind) -> &'static str {
+    match kind {
+        VncLoginKind::None => "No password",
+        VncLoginKind::Password => "Password",
+        VncLoginKind::Apple => "Apple Screen Sharing",
+    }
+}
+
+fn store_label(kind: SecretStoreKind) -> &'static str {
+    match kind {
+        SecretStoreKind::Keyring => "Keyring (default)",
+        SecretStoreKind::File => "Private file",
+    }
+}
+
+/// The unencrypted-connection warning of the VNC editor (E09-REQ-10).
+/// Pure so a test can assert what the editor warns about.
+fn unencrypted_warning() -> &'static str {
+    "VNC connections are not encrypted. Use this source only on a trusted network, a VPN, or an SSH tunnel."
+}
+
+/// Render the VNC editor for source `index`. Returns true when the user
+/// changed the config (host, port, login, user, the store choice, or a
+/// first-time id assignment). KVM is rendered by the caller
+/// (`source_editor::render_kvm_block`).
+pub fn render_vnc_editor(
+    ui: &mut egui::Ui,
+    s: f32,
+    index: usize,
+    dev: &mut ConfigDevice,
+    store: &mut SecretStoreKind,
+    editor: &mut VncEditor,
+) -> bool {
+    let mut changed = false;
+    editor.sync_for(index);
+    if editor.is_busy() {
+        // Results arrive on a channel; repaint so they show without input.
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+    crate::settings_sections::apply_form_style(ui, s);
+
+    {
+        // Host, port, login kind and user — the config edits. Scoped so the
+        // `dev` borrow ends before the password section needs `dev` again.
+        let Some(vnc) = dev.vnc.as_mut() else {
+            return false;
+        };
+        egui::Grid::new("vnc-editor-host")
+            .num_columns(2)
+            .spacing([12.0 * s, 6.0 * s])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Host").size(20.0 * s));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut vnc.host)
+                            .id(egui::Id::new("vnc-editor-host-field"))
+                            .hint_text("hostname or IP address")
+                            .desired_width(380.0 * s),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label(egui::RichText::new("Port").size(20.0 * s));
+                if ui
+                    .add(egui::DragValue::new(&mut vnc.port).range(6..=65535).speed(1.0))
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label(egui::RichText::new("Login").size(20.0 * s));
+                egui::ComboBox::from_id_salt("vnc-editor-login-combo")
+                    .selected_text(login_label(vnc.login))
+                    .show_ui(ui, |ui| {
+                        for kind in login_kinds() {
+                            if ui
+                                .selectable_value(&mut vnc.login, kind, login_label(kind))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+                if vnc.login == VncLoginKind::Apple {
+                    ui.label(egui::RichText::new("User").size(20.0 * s));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut vnc.user)
+                                .id(egui::Id::new("vnc-editor-user-field"))
+                                .hint_text("macOS account name")
+                                .desired_width(380.0 * s),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+
+    changed |= render_password_section(ui, s, dev, store, editor);
+
+    // The unencrypted-connection warning is always on screen while the
+    // editor is open (E09-REQ-10).
+    ui.add_space(10.0 * s);
+    ui.label(
+        egui::RichText::new(unencrypted_warning())
+            .size(16.0 * s)
+            .color(ACCENT),
+    );
+    changed
+}
+
+/// The password section: the store choice, the masked field (never
+/// pre-filled), Save / Remove and the status line. Returns true when the
+/// config changed (the store choice, or a first-time id assignment).
+fn render_password_section(
+    ui: &mut egui::Ui,
+    s: f32,
+    dev: &mut ConfigDevice,
+    store: &mut SecretStoreKind,
+    editor: &mut VncEditor,
+) -> bool {
+    let mut changed = false;
+    ui.add_space(10.0 * s);
+    ui.label(egui::RichText::new("Password").size(20.0 * s));
+
+    // The store choice is one global setting (E09-REQ-17), shown here
+    // because this is where it matters. Changing it does not move passwords
+    // that are already saved — the note says so.
+    egui::Grid::new("vnc-editor-store")
+        .num_columns(2)
+        .spacing([12.0 * s, 6.0 * s])
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new("Store").size(20.0 * s));
+            egui::ComboBox::from_id_salt("vnc-editor-store-combo")
+                .selected_text(store_label(*store))
+                .show_ui(ui, |ui| {
+                    for kind in [SecretStoreKind::Keyring, SecretStoreKind::File] {
+                        if ui.selectable_value(store, kind, store_label(kind)).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+        });
+    ui.label(
+        egui::RichText::new("Changing the store does not move passwords that are already saved.")
+            .size(15.0 * s)
+            .color(OVERLAY_TEXT_DIM),
+    );
+
+    let busy = editor.is_busy();
+    ui.add_space(6.0 * s);
+    ui.horizontal(|ui| {
+        // The masked field: never pre-filled from the store, cleared after a
+        // successful save. Typing does not mark the config dirty — the
+        // password never goes into config.yaml (INV-3).
+        ui.add(
+            egui::TextEdit::singleline(&mut editor.password_text)
+                .id(egui::Id::new("vnc-editor-password-field"))
+                .password(true)
+                .hint_text("Enter the password")
+                .desired_width(320.0 * s),
+        );
+        let can_save = !busy && !editor.password_text.is_empty();
+        if ui.add_enabled(can_save, egui::Button::new("Save")).clicked() {
+            // The id is assigned on first use so it outlives renames
+            // (E09-REQ-14); assigning it is a config change.
+            let had_id = dev.id.is_some();
+            let id = password_store_id(dev);
+            changed |= !had_id;
+            editor.start_save(*store, &id);
+        }
+        // Without an id nothing can be stored under this source, so there
+        // is nothing to remove.
+        let can_remove = !busy && dev.id.is_some();
+        if ui.add_enabled(can_remove, egui::Button::new("Remove")).clicked() {
+            if let Some(id) = dev.id.as_deref() {
+                editor.start_remove(id);
+            }
+        }
+    });
+
+    ui.add_space(4.0 * s);
+    match editor.state() {
+        PasswordState::Idle => {
+            ui.label(
+                egui::RichText::new(
+                    "The password is stored outside config.yaml and is never shown again.",
+                )
+                .size(16.0 * s)
+                .color(OVERLAY_TEXT_DIM),
+            );
+        }
+        // The waiting text while a keyring prompt is open (E09-REQ-14).
+        PasswordState::Saving => {
+            ui.label(
+                egui::RichText::new("Saving…")
+                    .size(16.0 * s)
+                    .color(OVERLAY_TEXT_DIM),
+            );
+        }
+        PasswordState::Removing => {
+            ui.label(
+                egui::RichText::new("Removing…")
+                    .size(16.0 * s)
+                    .color(OVERLAY_TEXT_DIM),
+            );
+        }
+        PasswordState::Saved => {
+            ui.label(
+                egui::RichText::new("Password saved.")
+                    .size(16.0 * s)
+                    .color(SAVED_COLOR),
+            );
+        }
+        PasswordState::Removed => {
+            ui.label(
+                egui::RichText::new("Password removed.")
+                    .size(16.0 * s)
+                    .color(OVERLAY_TEXT_DIM),
+            );
+        }
+        PasswordState::Failed(reason) => {
+            ui.label(
+                egui::RichText::new(reason.as_str())
+                    .size(16.0 * s)
+                    .color(ERROR_COLOR),
+            );
+        }
+        PasswordState::KeyringTrouble(reason) => {
+            // E09-REQ-16: show the reason and offer the private file.
+            // Nothing was saved anywhere; the save is retried only when the
+            // user presses Save again with the file store chosen.
+            ui.label(
+                egui::RichText::new(reason.as_str())
+                    .size(16.0 * s)
+                    .color(ERROR_COLOR),
+            );
+            if ui
+                .button(egui::RichText::new("Use private file instead").size(17.0 * s))
+                .clicked()
+            {
+                *store = SecretStoreKind::File;
+                editor.use_private_file();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+// ============================================================
+// Tests
+// ============================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use device_manager::{Password, SecretError};
+    use pouncelot_config::VncConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    /// A scriptable backend that records what it was asked to do. `save`
+    /// and `remove` can be told to fail with a chosen error — a factory,
+    /// because `SecretError` is not `Clone`.
+    struct FakeBackend {
+        saves: Mutex<Vec<(SecretStoreKind, String)>>,
+        removes: Mutex<Vec<(SecretStoreKind, String)>>,
+        save_error: Mutex<Option<Arc<dyn Fn() -> SecretError + Send + Sync>>>,
+        remove_error: Mutex<Option<Arc<dyn Fn() -> SecretError + Send + Sync>>>,
+        save_count: AtomicUsize,
+    }
+
+    // Manual: the error factories are not `Debug`.
+    impl std::fmt::Debug for FakeBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FakeBackend")
+                .field("saves", &self.saves)
+                .field("removes", &self.removes)
+                .field("save_count", &self.save_count)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl FakeBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                saves: Mutex::new(Vec::new()),
+                removes: Mutex::new(Vec::new()),
+                save_error: Mutex::new(None),
+                remove_error: Mutex::new(None),
+                save_count: AtomicUsize::new(0),
+            })
+        }
+
+        fn fail_save_with(&self, make: impl Fn() -> SecretError + Send + Sync + 'static) {
+            *self.save_error.lock().expect("save_error") = Some(Arc::new(make));
+        }
+
+        fn fail_remove_with(&self, make: impl Fn() -> SecretError + Send + Sync + 'static) {
+            *self.remove_error.lock().expect("remove_error") = Some(Arc::new(make));
+        }
+
+        fn saved(&self) -> Vec<(SecretStoreKind, String)> {
+            self.saves.lock().expect("saves").clone()
+        }
+
+        fn removed(&self) -> Vec<(SecretStoreKind, String)> {
+            self.removes.lock().expect("removes").clone()
+        }
+    }
+
+    impl PasswordBackend for FakeBackend {
+        fn save(
+            &self,
+            kind: SecretStoreKind,
+            id: &str,
+            _password: &Password,
+        ) -> Result<(), SecretError> {
+            self.save_count.fetch_add(1, Ordering::SeqCst);
+            self.saves
+                .lock()
+                .expect("saves")
+                .push((kind, id.to_string()));
+            let make = self.save_error.lock().expect("save_error").clone();
+            match make {
+                Some(f) => Err(f()),
+                None => Ok(()),
+            }
+        }
+
+        fn remove(&self, kind: SecretStoreKind, id: &str) -> Result<(), SecretError> {
+            self.removes
+                .lock()
+                .expect("removes")
+                .push((kind, id.to_string()));
+            let make = self.remove_error.lock().expect("remove_error").clone();
+            match make {
+                Some(f) => Err(f()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn vnc_device(host: &str) -> ConfigDevice {
+        let mut device = ConfigDevice::with_defaults("Mac", "");
+        device.vnc = Some(VncConfig {
+            host: host.to_string(),
+            ..Default::default()
+        });
+        device
+    }
+
+    fn editor_with(backend: Arc<FakeBackend>) -> VncEditor {
+        VncEditor::with_backend(backend)
+    }
+
+    /// Coerce the concrete fake to the trait object at the call site
+    /// (`Arc::clone` cannot infer the upcast itself).
+    fn jobs_with(backend: Arc<FakeBackend>) -> PasswordJobs {
+        PasswordJobs::with_backend(backend)
+    }
+
+    /// Let the worker threads finish: the channel is drained by `poll`, so
+    /// poll until the state leaves `in_flight` (bounded — a hang fails the
+    /// test instead of spinning forever).
+    fn settle(editor: &mut VncEditor) {
+        for _ in 0..200 {
+            editor.poll();
+            if !editor.is_busy() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("password worker did not finish");
+    }
+
+    // --- the pure classifiers -------------------------------------------
+
+    #[test]
+    fn save_failure_classifies_keyring_trouble() {
+        use SecretError as E;
+        let trouble = |e: E| save_failure_state(SecretStoreKind::Keyring, &e);
+        assert!(matches!(
+            trouble(E::KeyringUnavailable { reason: "no provider".into() }),
+            PasswordState::KeyringTrouble(_)
+        ));
+        assert!(matches!(trouble(E::KeyringLocked), PasswordState::KeyringTrouble(_)));
+        assert!(matches!(trouble(E::KeyringRefused), PasswordState::KeyringTrouble(_)));
+        assert!(matches!(
+            trouble(E::KeyringFailed { reason: "no".into() }),
+            PasswordState::KeyringTrouble(_)
+        ));
+        // The same errors on the file store, and file-store errors on the
+        // file store, are plain failures.
+        assert!(matches!(
+            save_failure_state(SecretStoreKind::File, &E::KeyringLocked),
+            PasswordState::Failed(_)
+        ));
+        assert!(matches!(
+            save_failure_state(
+                SecretStoreKind::File,
+                &E::WriteFile {
+                    path: "/x".into(),
+                    source: std::io::Error::other("io"),
+                }
+            ),
+            PasswordState::Failed(_)
+        ));
+        // The reason text never carries a password (INV-3).
+        let state = trouble(E::KeyringUnavailable { reason: "no provider".into() });
+        let PasswordState::KeyringTrouble(reason) = state else {
+            panic!("expected trouble");
+        };
+        assert!(reason.contains("no provider"));
+    }
+
+    #[test]
+    fn removal_stores_sweep_both_kinds() {
+        assert_eq!(
+            removal_stores(),
+            [SecretStoreKind::Keyring, SecretStoreKind::File]
+        );
+    }
+
+    #[test]
+    fn password_store_id_assigns_once_and_is_stable() {
+        let mut dev = vnc_device("mac.local");
+        assert!(dev.id.is_none());
+        let first = password_store_id(&mut dev);
+        assert_eq!(first.len(), 32, "a 128-bit hex id");
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(password_store_id(&mut dev), first, "stable across calls");
+    }
+
+    // --- the save / remove flows ----------------------------------------
+
+    #[test]
+    fn start_save_stores_under_the_id_and_clears_the_field() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.password_text = "hunter2".to_string();
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        assert_eq!(editor.state(), &PasswordState::Saving);
+        // A second save while busy is ignored.
+        editor.start_save(SecretStoreKind::File, "abc123");
+        settle(&mut editor);
+        assert_eq!(editor.state(), &PasswordState::Saved);
+        assert!(
+            editor.password_text.is_empty(),
+            "the stored password is never typed back into the field"
+        );
+        assert_eq!(backend.saved(), vec![(SecretStoreKind::Keyring, "abc123".to_string())]);
+        assert_eq!(backend.save_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn start_save_refuses_an_empty_field() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        assert_eq!(editor.state(), &PasswordState::Idle);
+        settle(&mut editor);
+        assert!(backend.saved().is_empty());
+    }
+
+    #[test]
+    fn save_failure_keeps_the_field_and_shows_the_reason() {
+        let backend = FakeBackend::new();
+        backend.fail_save_with(|| SecretError::KeyringUnavailable { reason: "no provider".to_string() });
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.password_text = "hunter2".to_string();
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        settle(&mut editor);
+        match editor.state() {
+            PasswordState::KeyringTrouble(reason) => assert!(reason.contains("no provider")),
+            other => panic!("expected keyring trouble, got {other:?}"),
+        }
+        // E09-REQ-16: nothing was saved, and the typed password stays in
+        // the field so the user can retry after picking the file store.
+        assert!(!editor.password_text.is_empty());
+        assert_eq!(backend.saved().len(), 1, "the attempt reached the backend");
+    }
+
+    #[test]
+    fn use_private_file_clears_the_trouble_state() {
+        let backend = FakeBackend::new();
+        backend.fail_save_with(|| SecretError::KeyringLocked);
+        let mut editor = editor_with(backend);
+        editor.sync_for(0);
+        editor.password_text = "hunter2".to_string();
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        settle(&mut editor);
+        assert!(matches!(editor.state(), PasswordState::KeyringTrouble(_)));
+        editor.use_private_file();
+        assert_eq!(editor.state(), &PasswordState::Idle);
+    }
+
+    #[test]
+    fn start_remove_sweeps_both_stores() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.start_remove("abc123");
+        assert_eq!(editor.state(), &PasswordState::Removing);
+        settle(&mut editor);
+        assert_eq!(editor.state(), &PasswordState::Removed);
+        assert_eq!(
+            backend.removed(),
+            vec![
+                (SecretStoreKind::Keyring, "abc123".to_string()),
+                (SecretStoreKind::File, "abc123".to_string()),
+            ],
+            "a removal sweeps both stores: the choice does not move passwords"
+        );
+    }
+
+    #[test]
+    fn remove_failure_is_shown_as_a_plain_failure() {
+        let backend = FakeBackend::new();
+        backend.fail_remove_with(|| SecretError::KeyringLocked);
+        let mut editor = editor_with(backend);
+        editor.sync_for(0);
+        editor.start_remove("abc123");
+        settle(&mut editor);
+        match editor.state() {
+            PasswordState::Failed(reason) => assert!(reason.contains("locked")),
+            other => panic!("expected a plain failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn removing_a_missing_password_is_not_an_error() {
+        // The real stores answer Ok for a missing id; the fake's default
+        // result is Ok, so a sweep with nothing stored reports success.
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(backend);
+        editor.sync_for(0);
+        editor.start_remove("never-stored");
+        settle(&mut editor);
+        assert_eq!(editor.state(), &PasswordState::Removed);
+    }
+
+    // --- binding and resets ----------------------------------------------
+
+    #[test]
+    fn sync_for_resets_on_a_new_index_and_keeps_the_same_one() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(backend);
+        editor.sync_for(0);
+        editor.password_text = "hunter2".to_string();
+        assert_eq!(editor.bound(), Some(0));
+        // Same index: the field survives.
+        editor.sync_for(0);
+        assert_eq!(editor.password_text(), "hunter2");
+        // New index: the field and the status are cleared.
+        editor.sync_for(1);
+        assert_eq!(editor.bound(), Some(1));
+        assert!(editor.password_text().is_empty());
+        assert_eq!(editor.state(), &PasswordState::Idle);
+    }
+
+    #[test]
+    fn reset_forgets_everything_and_drops_late_results() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.password_text = "hunter2".to_string();
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        // Reset while the worker runs: the late result is dropped.
+        editor.reset();
+        // Wait for the abandoned worker to finish (it cannot be
+        // interrupted) before asserting on what it did.
+        for _ in 0..200 {
+            if !backend.saved().is_empty() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(editor.state(), &PasswordState::Idle);
+        assert!(editor.password_text().is_empty());
+        assert_eq!(editor.bound(), None);
+        // The worker still ran, but its late result never reached the state.
+        assert_eq!(backend.saved().len(), 1);
+    }
+
+    // --- the removal-on-source-removal jobs ------------------------------
+
+    #[test]
+    fn jobs_remove_the_password_of_a_removed_source() {
+        let fake = FakeBackend::new();
+        let mut jobs = jobs_with(Arc::clone(&fake));
+        jobs.start_remove("abc123");
+        // Drain until the job reported (poll once is not enough if the
+        // worker has not sent yet).
+        for _ in 0..200 {
+            jobs.poll();
+            if !fake.removed().is_empty() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            fake.removed(),
+            vec![
+                (SecretStoreKind::Keyring, "abc123".to_string()),
+                (SecretStoreKind::File, "abc123".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn jobs_survive_several_removals() {
+        let fake = FakeBackend::new();
+        let mut jobs = jobs_with(Arc::clone(&fake));
+        jobs.start_remove("id-1");
+        jobs.start_remove("id-2");
+        for _ in 0..200 {
+            jobs.poll();
+            if fake.removed().len() >= 4 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let removed = fake.removed();
+        assert_eq!(removed.len(), 4, "both jobs swept both stores");
+        assert!(removed.iter().any(|(_, id)| id == "id-1"));
+        assert!(removed.iter().any(|(_, id)| id == "id-2"));
+    }
+
+    // --- the warning text -------------------------------------------------
+
+    #[test]
+    fn the_unencrypted_warning_names_the_escalations() {
+        // E09-REQ-10: not encrypted; trusted network, VPN or SSH tunnel.
+        let warning = unencrypted_warning();
+        assert!(warning.contains("not encrypted"));
+        assert!(warning.contains("trusted network"));
+        assert!(warning.contains("VPN"));
+        assert!(warning.contains("SSH tunnel"));
+    }
+
+    #[test]
+    fn login_labels_cover_every_kind() {
+        assert_eq!(login_label(VncLoginKind::None), "No password");
+        assert_eq!(login_label(VncLoginKind::Password), "Password");
+        assert_eq!(login_label(VncLoginKind::Apple), "Apple Screen Sharing");
+        assert_eq!(store_label(SecretStoreKind::Keyring), "Keyring (default)");
+        assert_eq!(store_label(SecretStoreKind::File), "Private file");
+    }
+}
