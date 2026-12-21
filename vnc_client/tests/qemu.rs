@@ -106,7 +106,9 @@ fn announced_size(port: u16) -> (u16, u16) {
 }
 
 /// E09-REQ-06 "First picture" against a real server: QEMU's headless VNC
-/// delivers a first frame whose bytes match the guest's announced geometry.
+/// delivers a first frame that matches the guest's announced geometry and
+/// carries real (non-black) pixels, never the all-black clear frame a
+/// SetResolution event used to produce (story 9.5 review row F).
 #[test]
 #[ignore]
 fn qemu_delivers_the_first_frame_at_the_guest_size() {
@@ -154,16 +156,29 @@ fn qemu_delivers_the_first_frame_at_the_guest_size() {
     };
     let mut provider = VncProvider::connect(target);
 
+    // Story 9.5 review row F: wait for a frame that actually carries pixels.
+    // The driver no longer emits the all-black picture a SetResolution event
+    // used to produce, but an all-black frame can still arrive early (the
+    // framebuffer before SeaBIOS draws its "no bootable device" screen), and
+    // this test must never pass on one. Any non-zero R/G/B byte counts.
     let frame_deadline = Instant::now() + Duration::from_secs(30);
     let frame = loop {
         match provider.next_frame_rgba() {
-            RgbaOutcome::Frame(width, height, rgba) => break (width, height, rgba),
+            RgbaOutcome::Frame(width, height, rgba) => {
+                let has_pixels = rgba
+                    .chunks_exact(4)
+                    .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+                if has_pixels {
+                    break (width, height, rgba);
+                }
+                // All black: keep waiting for real content.
+            }
             RgbaOutcome::NoFrame => {}
             other => panic!("unexpected outcome from QEMU: {other:?}"),
         }
         assert!(
             Instant::now() < frame_deadline,
-            "QEMU never delivered a first frame"
+            "QEMU never delivered a frame with real (non-black) pixels"
         );
         std::thread::sleep(Duration::from_millis(50));
     };
