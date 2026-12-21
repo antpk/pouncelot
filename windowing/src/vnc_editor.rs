@@ -689,6 +689,15 @@ pub fn render_vnc_editor(
 /// The password section: the store choice, the masked field (never
 /// pre-filled), Save / Remove and the status line. Returns true when the
 /// config changed (the store choice, or a first-time id assignment).
+/// Story 9.2 review K: whether a source offers password storage at all. A
+/// source that does not use a password (login `none`) cannot store one —
+/// the field and Save are disabled for it. Remove stays available when an
+/// id exists (a password saved earlier under another login should still be
+/// removable), so the caller gates Remove separately.
+fn password_storage_offered(dev: &ConfigDevice) -> bool {
+    !matches!(dev.vnc.as_ref().map(|v| v.login), Some(VncLoginKind::None))
+}
+
 fn render_password_section(
     ui: &mut egui::Ui,
     s: f32,
@@ -728,12 +737,18 @@ fn render_password_section(
     // Story 9.2 review H: an abandoned worker (reset/re-sync forgot the
     // state but it still runs) keeps the buttons disabled too.
     let busy = editor.is_busy() || editor.job_running();
+    // Story 9.2 review K: a source that does not use a password (login
+    // none) cannot store one — the field and Save are disabled. Remove
+    // stays available when an id exists: a password saved earlier under
+    // another login should still be removable.
+    let storage_offered = password_storage_offered(dev);
     ui.add_space(6.0 * s);
     ui.horizontal(|ui| {
         // The masked field: never pre-filled from the store, cleared after a
         // successful save. Typing does not mark the config dirty — the
         // password never goes into config.yaml (INV-3).
-        ui.add(
+        ui.add_enabled(
+            storage_offered,
             // Story 9.2 review I: explicit deref — egui's TextBuffer is
             // implemented for String, not for the Zeroizing wrapper.
             egui::TextEdit::singleline(&mut *editor.password_text)
@@ -742,7 +757,7 @@ fn render_password_section(
                 .hint_text("Enter the password")
                 .desired_width(320.0 * s),
         );
-        let can_save = !busy && !editor.password_text.is_empty();
+        let can_save = !busy && storage_offered && !editor.password_text.is_empty();
         // Story 9.2 review C: the button says it saves NOW — a password
         // saved under a session-assigned id is stored immediately, even if
         // the config edit is later discarded.
@@ -1298,6 +1313,19 @@ mod tests {
         assert!(warning.contains("trusted network"));
         assert!(warning.contains("VPN"));
         assert!(warning.contains("SSH tunnel"));
+    }
+
+    #[test]
+    fn login_none_offers_no_password_storage() {
+        // Story 9.2 review K: the field and Save are disabled for a source
+        // that does not use a password; the other logins offer it.
+        let mut dev = vnc_device("mac.local");
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::None;
+        assert!(!password_storage_offered(&dev));
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::Password;
+        assert!(password_storage_offered(&dev));
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::Apple;
+        assert!(password_storage_offered(&dev));
     }
 
     #[test]
