@@ -43,6 +43,10 @@ pub use registry::DeviceRegistry;
 // Device claims (epic 8 ticket 10): one copy at a time per card / KVM port.
 pub use claims::{claimed_elsewhere, try_claim, ClaimError, DeviceClaim};
 
+// Password store (story 9.4): keyring / private file backends. The
+// SecretStoreKind selector lives in pouncelot-config.
+pub use secret_store::{Password, SecretError, SecretStore};
+
 #[cfg(test)]
 mod tests {
     use super::*;
