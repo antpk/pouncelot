@@ -43,7 +43,7 @@ fn free_display() -> u16 {
             return display;
         }
     }
-    panic!("no free VNC display number in 5990..6100");
+    panic!("no free VNC display number in 90..200 (ports 5990..6100)");
 }
 
 fn read_full(stream: &mut TcpStream, buf: &mut [u8]) {

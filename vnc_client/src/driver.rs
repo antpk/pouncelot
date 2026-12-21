@@ -180,11 +180,12 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, VncError> {
             port,
             reason: e.to_string(),
         })?;
-    stream.set_nodelay(true).map_err(|e| VncError::CannotReachHost {
-        host: host.to_string(),
-        port,
-        reason: e.to_string(),
-    })?;
+    // The host was reached (the connect above succeeded), so a socket
+    // option failure here is not "cannot reach host" — it is a protocol /
+    // local-socket problem (story 9.5 review Q).
+    stream.set_nodelay(true).map_err(|e| VncError::Protocol(format!(
+        "could not set TCP_NODELAY on the VNC connection: {e}"
+    )))?;
     Ok(stream)
 }
 
@@ -343,8 +344,11 @@ fn map_connect_error(err: VncLibraryError, host: &str) -> VncError {
         // At connect time the library only produces InvalidImageData from
         // the screen-size check (7680x4320 exceeds 8,294,400 pixels).
         VncLibraryError::InvalidImageData => VncError::ScreenTooLarge,
+        // Story 9.5 review Q: `ConnectError` is vnc-rs' "unknown reason"
+        // connect failure — it can be a refusal as much as a close, so the
+        // message must not claim only the latter.
         VncLibraryError::ConnectError => VncError::Protocol(
-            "the server closed the connection during the handshake".to_string(),
+            "the server refused or closed the handshake".to_string(),
         ),
         // TCP refused, timed out and no-route surface earlier, in
         // `connect`; an IO error here means the connection broke mid
@@ -352,7 +356,9 @@ fn map_connect_error(err: VncLibraryError, host: &str) -> VncError {
         VncLibraryError::IoError(e) => VncError::Protocol(format!(
             "the connection broke during the handshake: {e}"
         )),
-        other => VncError::Protocol(format!("{other:?}")),
+        // Story 9.5 review Q: the library's `Display` already says what is
+        // wrong; the `Debug` form is noise in a user-facing message.
+        other => VncError::Protocol(other.to_string()),
     }
 }
 
@@ -528,26 +534,37 @@ async fn drain_batch(
 fn apply_event(screen: &mut ScreenImage, event: VncEvent) -> Result<(), VncError> {
     match event {
         VncEvent::SetResolution(resolution) => {
-            screen.set_size(
-                u32::from(resolution.width),
-                u32::from(resolution.height),
-            );
-            info!(
-                "VNC screen is {}x{}",
-                screen.width(),
-                screen.height()
-            );
+            // Story 9.5 review Q: only log when the size really changed —
+            // a same-size re-announcement keeps the pixels and is not a
+            // picture change.
+            let new_w = u32::from(resolution.width);
+            let new_h = u32::from(resolution.height);
+            let changed = screen.width() != new_w || screen.height() != new_h;
+            screen.set_size(new_w, new_h);
+            if changed {
+                info!(
+                    "VNC screen is {}x{}",
+                    screen.width(),
+                    screen.height()
+                );
+            }
         }
         VncEvent::DesktopUpdate(update) => {
             // ExtendedDesktopSize: resize when the announced layout
             // differs. Same-size updates preserve pixels (vnc-rs contract).
             if let Some(layout) = update.layout {
-                screen.set_size(u32::from(layout.width), u32::from(layout.height));
-                info!(
-                    "VNC screen is now {}x{}",
-                    screen.width(),
-                    screen.height()
-                );
+                let new_w = u32::from(layout.width);
+                let new_h = u32::from(layout.height);
+                let changed =
+                    screen.width() != new_w || screen.height() != new_h;
+                screen.set_size(new_w, new_h);
+                if changed {
+                    info!(
+                        "VNC screen is now {}x{}",
+                        screen.width(),
+                        screen.height()
+                    );
+                }
             }
         }
         VncEvent::RawImage(rect, pixels) => {
@@ -583,7 +600,8 @@ fn map_stream_error(err: VncLibraryError) -> VncError {
         VncLibraryError::ClientNotRunning => VncError::Protocol(
             "the VNC connection closed".to_string(),
         ),
-        other => VncError::Protocol(format!("{other:?}")),
+        // Story 9.5 review Q: use the library's `Display`, not `Debug`.
+        other => VncError::Protocol(other.to_string()),
     }
 }
 
