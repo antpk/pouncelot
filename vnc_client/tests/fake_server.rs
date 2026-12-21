@@ -450,7 +450,7 @@ fn run_connection(
                     }
                 }
             }
-            4 | 5 | 6 => {
+            4..=6 => {
                 // Key, pointer or cut-text messages: this driver is
                 // view-only and must never send them. Treat one as a
                 // protocol violation so the test sees it.

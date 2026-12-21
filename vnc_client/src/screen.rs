@@ -312,7 +312,7 @@ mod tests {
         assert_eq!((w, h), (4, 3));
         assert_eq!(data.len(), 4 * 3 * 4);
         for px in data.chunks_exact(4) {
-            assert_eq!(&px[..], &[0, 0, 0, 255]);
+            assert_eq!(px, &[0, 0, 0, 255]);
         }
         // Handing out the frame clears the dirty flag.
         assert!(!screen.is_dirty());
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!((w, h), (32, 24));
         assert_eq!(after.len(), 32 * 24 * 4);
         for px in after.chunks_exact(4) {
-            assert_eq!(&px[..], &[0, 0, 0, 255]);
+            assert_eq!(px, &[0, 0, 0, 255]);
         }
     }
 
