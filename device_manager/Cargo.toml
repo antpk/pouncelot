@@ -11,13 +11,15 @@ log = "0.4"
 libc = "0.2"
 dirs = "6"
 pouncelot-config = { path = "../pouncelot-config" }
-# The Secret Service store for the password store (story 9.4). "v1" is the
-# keyring 4 API; its zbus Secret Service store compiles against the blocking
-# API only, so no tokio runtime is pulled in (checked with
+# The Secret Service store for the password store (story 9.4). Built and
+# held by the store itself (review E): keyring's "v1" feature caches the
+# one-time connection in a process-wide LazyLock, so a keyring that was not
+# running at first use would stay unavailable until restart. The blocking
+# API only: no tokio runtime is pulled in (checked with
 # `cargo tree -p device_manager -i tokio`).
-keyring = { version = "4.2.0", features = ["v1"] }
-# Named directly for the labelled entry (Entry::new_with_modifiers) and the
-# error variants; already in the tree via keyring, same version.
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+# The labelled entry (Entry::new_in_store_with_modifiers) and the error
+# variants; already in the tree via zbus-secret-service-keyring-store.
 keyring-core = "1.0"
 # Named directly only so the error classification can downcast to
 # secret_service::Error; it is already in the tree via keyring, same version.

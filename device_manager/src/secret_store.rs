@@ -28,6 +28,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use log::debug;
 use pouncelot_config::SecretStoreKind;
@@ -166,6 +167,14 @@ pub struct SecretStore {
     /// Set for [`SecretStoreKind::File`]: resolved from
     /// [`app_paths::secrets_path`] by [`SecretStore::new`].
     file_path: Option<PathBuf>,
+    /// The live Secret Service connection for [`SecretStoreKind::Keyring`],
+    /// built on the first keyring operation and kept for later ones
+    /// (review E).
+    keyring: OnceLock<Arc<KeyringStore>>,
+    /// Builds the Secret Service connection on demand. A plain function
+    /// pointer so a test can count attempts without D-Bus (review E);
+    /// [`connect_secret_service`] is the real builder.
+    connect: fn() -> Result<Arc<KeyringStore>, SecretError>,
 }
 
 impl SecretStore {
@@ -174,18 +183,24 @@ impl SecretStore {
     /// The file store resolves its path from [`app_paths::secrets_path`];
     /// `Err(SecretError::NoConfigDir)` when the machine has no config
     /// directory at all. The keyring store connects lazily on the first
-    /// operation, so this never fails for it.
+    /// keyring operation, so this never fails for it; a connection that
+    /// failed is not cached, and a later operation connects again (review
+    /// E).
     pub fn new(kind: SecretStoreKind) -> Result<Self, SecretError> {
         match kind {
             SecretStoreKind::Keyring => Ok(Self {
                 kind,
                 file_path: None,
+                keyring: OnceLock::new(),
+                connect: connect_secret_service,
             }),
             SecretStoreKind::File => {
                 let path = app_paths::secrets_path().ok_or(SecretError::NoConfigDir)?;
                 Ok(Self {
                     kind,
                     file_path: Some(path),
+                    keyring: OnceLock::new(),
+                    connect: connect_secret_service,
                 })
             }
         }
@@ -198,6 +213,20 @@ impl SecretStore {
         Self {
             kind: SecretStoreKind::File,
             file_path: Some(path),
+            keyring: OnceLock::new(),
+            connect: connect_secret_service,
+        }
+    }
+
+    /// A keyring store whose connection comes from `connect` — tests count
+    /// attempts through it without D-Bus (review E).
+    #[cfg(test)]
+    fn with_keyring_connect(connect: fn() -> Result<Arc<KeyringStore>, SecretError>) -> Self {
+        Self {
+            kind: SecretStoreKind::Keyring,
+            file_path: None,
+            keyring: OnceLock::new(),
+            connect,
         }
     }
 
@@ -210,7 +239,7 @@ impl SecretStore {
     /// password of the same id.
     pub fn save(&self, id: &str, password: &Password) -> Result<(), SecretError> {
         match self.kind {
-            SecretStoreKind::Keyring => keyring_save(id, password),
+            SecretStoreKind::Keyring => self.keyring_save(id, password),
             SecretStoreKind::File => {
                 let path = self.file_path()?;
                 file_save(path, id, password)
@@ -222,7 +251,7 @@ impl SecretStore {
     /// is stored for it.
     pub fn load(&self, id: &str) -> Result<Option<Password>, SecretError> {
         match self.kind {
-            SecretStoreKind::Keyring => keyring_load(id),
+            SecretStoreKind::Keyring => self.keyring_load(id),
             SecretStoreKind::File => {
                 let path = self.file_path()?;
                 file_load(path, id)
@@ -234,7 +263,7 @@ impl SecretStore {
     /// has no password is not an error.
     pub fn remove(&self, id: &str) -> Result<(), SecretError> {
         match self.kind {
-            SecretStoreKind::Keyring => keyring_remove(id),
+            SecretStoreKind::Keyring => self.keyring_remove(id),
             SecretStoreKind::File => {
                 let path = self.file_path()?;
                 file_remove(path, id)
@@ -247,49 +276,73 @@ impl SecretStore {
             .as_deref()
             .ok_or(SecretError::NoConfigDir)
     }
+
+    /// The Secret Service connection, connecting on the first keyring
+    /// operation. A connection that failed is not cached: a later operation
+    /// connects again instead of the store staying unavailable until
+    /// restart (review E).
+    fn keyring_connection(&self) -> Result<Arc<KeyringStore>, SecretError> {
+        if let Some(store) = self.keyring.get() {
+            return Ok(Arc::clone(store));
+        }
+        let store = (self.connect)()?;
+        // Cache the success only; failures are retried on the next call.
+        let _ = self.keyring.set(Arc::clone(&store));
+        Ok(store)
+    }
+
+    /// The keyring entry for the source with id `id`, in this store's
+    /// connection. The entry carries a label so a Secret Service UI (e.g.
+    /// KDE Wallet) shows what it is.
+    fn keyring_entry(&self, id: &str) -> Result<keyring_core::Entry, SecretError> {
+        let store: Arc<keyring_core::CredentialStore> = self.keyring_connection()?;
+        let mut modifiers = HashMap::new();
+        modifiers.insert("label", KEYRING_LABEL);
+        keyring_core::Entry::new_in_store_with_modifiers(&store, KEYRING_SERVICE, id, &modifiers)
+            .map_err(classify)
+    }
+
+    fn keyring_save(&self, id: &str, password: &Password) -> Result<(), SecretError> {
+        self.keyring_entry(id)?
+            .set_password(password.expose())
+            .map_err(classify)
+    }
+
+    fn keyring_load(&self, id: &str) -> Result<Option<Password>, SecretError> {
+        match self.keyring_entry(id)?.get_password() {
+            Ok(text) => Ok(Some(Password::new(&text))),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(err) => Err(classify(err)),
+        }
+    }
+
+    fn keyring_remove(&self, id: &str) -> Result<(), SecretError> {
+        match self.keyring_entry(id)?.delete_credential() {
+            Ok(()) => Ok(()),
+            // Removing an id that has no password is not an error.
+            Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(err) => Err(classify(err)),
+        }
+    }
 }
 
 // ============================================================
 // Keyring store
 // ============================================================
 
-/// The keyring entry for the source with id `id`.
-///
-/// The first call initialises the Secret Service store once per process
-/// (keyring caches the result); when that fails there is no keyring at all
-/// and the error says so. The entry carries a label so a Secret Service UI
-/// shows what it is.
-fn keyring_entry(id: &str) -> Result<keyring_core::Entry, SecretError> {
-    // Triggers (and caches) the one-time store initialisation; its failure
-    // comes back as NoDefaultStore, which classify() maps to
-    // KeyringUnavailable.
-    keyring::Entry::new(KEYRING_SERVICE, id).map_err(classify)?;
-    let mut modifiers = HashMap::new();
-    modifiers.insert("label", KEYRING_LABEL);
-    keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, id, &modifiers).map_err(classify)
-}
+/// The Secret Service store, built and held by the [`SecretStore`] itself
+/// (review E). keyring's `v1` feature caches the one-time store connection
+/// in a process-wide `LazyLock`, so a keyring that was not running at first
+/// use would stay "unavailable" until restart; connecting here keeps a
+/// successful connection in the store and lets a later operation connect
+/// again after a failure.
+type KeyringStore = zbus_secret_service_keyring_store::Store;
 
-fn keyring_save(id: &str, password: &Password) -> Result<(), SecretError> {
-    keyring_entry(id)?
-        .set_password(password.expose())
-        .map_err(classify)
-}
-
-fn keyring_load(id: &str) -> Result<Option<Password>, SecretError> {
-    match keyring_entry(id)?.get_password() {
-        Ok(text) => Ok(Some(Password::new(&text))),
-        Err(keyring_core::Error::NoEntry) => Ok(None),
-        Err(err) => Err(classify(err)),
-    }
-}
-
-fn keyring_remove(id: &str) -> Result<(), SecretError> {
-    match keyring_entry(id)?.delete_credential() {
-        Ok(()) => Ok(()),
-        // Removing an id that has no password is not an error.
-        Err(keyring_core::Error::NoEntry) => Ok(()),
-        Err(err) => Err(classify(err)),
-    }
+/// Connect to the Secret Service on the session bus — the real connection
+/// builder. A failure is an error the caller shows; the store never falls
+/// back to a file (E09-REQ-16).
+fn connect_secret_service() -> Result<Arc<KeyringStore>, SecretError> {
+    KeyringStore::new().map_err(classify)
 }
 
 /// Map a keyring error onto a [`SecretError`] that says whether the keyring
@@ -298,15 +351,12 @@ fn keyring_remove(id: &str) -> Result<(), SecretError> {
 /// problem, and the raw data variants are not part of this path.
 fn classify(err: keyring_core::Error) -> SecretError {
     match &err {
-        // The one-time store initialisation failed (or was never possible):
-        // there is no keyring to talk to. The real cause sits in
-        // store_status(); quote it, it is a connection error.
+        // Defensive: entries are always built in the store this module
+        // connected to, so "no default store" cannot arise from the paths
+        // above; if one ever did, it still means there is no keyring to
+        // talk to.
         keyring_core::Error::NoDefaultStore => SecretError::KeyringUnavailable {
-            reason: keyring::Entry::store_status()
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "the keyring store could not be initialised".to_string()),
+            reason: err.to_string(),
         },
         other => classify_source(other),
     }
@@ -331,12 +381,15 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
         // NoResult is what secret-service 5.2 returns when there is no
         // default collection: there is nothing to store in, so the keyring
         // is missing/unusable, not locked (review C). Unavailable: no
-        // provider answered on the bus.
-        Some(secret_service::Error::NoResult) | Some(secret_service::Error::Unavailable) => {
-            SecretError::KeyringUnavailable {
-                reason: source.to_string(),
-            }
-        }
+        // provider answered on the bus. A transport-level zbus error (the
+        // bus or the provider did not answer at all — secret-service maps
+        // only some connection failures to Unavailable, missing e.g.
+        // zbus::Error::Connection) is the same: the keyring is not there.
+        Some(secret_service::Error::NoResult)
+        | Some(secret_service::Error::Unavailable)
+        | Some(secret_service::Error::Zbus(_)) => SecretError::KeyringUnavailable {
+            reason: source.to_string(),
+        },
         // Anything else the store wrapped: the keyring refused the request
         // for a reason we do not know (review J).
         _ => SecretError::KeyringFailed {
@@ -661,6 +714,53 @@ mod tests {
         }
     }
 
+    // Review E: a failed keyring connection is not cached — a later call
+    // connects again instead of the store staying "unavailable" until
+    // restart (keyring's v1 module caches the first result in a
+    // process-wide LazyLock; this store does not). The attempt count comes
+    // through the connect seam, so no D-Bus is involved.
+    #[test]
+    fn keyring_connect_is_retried_after_a_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_connect() -> Result<Arc<KeyringStore>, SecretError> {
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            Err(SecretError::KeyringUnavailable {
+                reason: "no provider (test seam)".to_string(),
+            })
+        }
+
+        ATTEMPTS.store(0, Ordering::SeqCst);
+        let store = SecretStore::with_keyring_connect(counting_connect);
+        assert!(matches!(
+            store.save("id-a", &Password::new("x")),
+            Err(SecretError::KeyringUnavailable { .. })
+        ));
+        assert_eq!(
+            ATTEMPTS.load(Ordering::SeqCst),
+            1,
+            "the first operation connects"
+        );
+        assert!(matches!(
+            store.load("id-a"),
+            Err(SecretError::KeyringUnavailable { .. })
+        ));
+        assert_eq!(
+            ATTEMPTS.load(Ordering::SeqCst),
+            2,
+            "a failed connection must be retried, not cached process-wide"
+        );
+        assert!(matches!(
+            store.remove("id-a"),
+            Err(SecretError::KeyringUnavailable { .. })
+        ));
+        assert_eq!(
+            ATTEMPTS.load(Ordering::SeqCst),
+            3,
+            "every later operation retries too"
+        );
+    }
+
     // INV-3, row 8: Debug and Display of the password type and of every
     // error carry no password text.
     #[test]
@@ -690,6 +790,8 @@ mod tests {
             SecretStore {
                 kind: SecretStoreKind::File,
                 file_path: None,
+                keyring: OnceLock::new(),
+                connect: connect_secret_service,
             }
             .load("id-a")
             .expect_err("no path must fail"),
