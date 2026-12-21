@@ -4680,6 +4680,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "vnc-rs",
+ "zeroize",
 ]
 
 [[package]]

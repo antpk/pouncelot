@@ -45,9 +45,11 @@ pub struct VncTarget {
 
 /// The login method of a [`VncTarget`].
 ///
-/// Passwords are held as [`Password`] — redacted in `Debug`/`Display` and
-/// zeroed on drop (INV-3). The password text leaves the type only when the
-/// auth future is built, inside the driver thread.
+/// Passwords are held as [`Password`]: redacted in `Debug` and `Display`,
+/// not cloneable, and its stored bytes are wiped on drop. The driver
+/// copies the plaintext into `Zeroizing` strings it wipes itself and hands
+/// the VNC library clones; those clones are owned by the library for the
+/// handshake and cannot be wiped from here (INV-3, INV-10).
 #[derive(Debug)]
 pub enum VncLogin {
     /// No credentials. A server that demands a password ends the session

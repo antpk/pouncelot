@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use vnc::{
     PixelFormat, VncConnector, VncEncoding, VncError as VncLibraryError, VncEvent, X11Event,
 };
+use zeroize::Zeroizing;
 
 use crate::screen::ScreenImage;
 use crate::{DriverMessage, VncError, VncLogin, VncTarget};
@@ -212,24 +213,33 @@ async fn login(
             .await
         }
         VncLogin::Password(password) => {
-            // The one place the secret leaves the type: the auth future
-            // resolves to the password string vnc-rs wants, and the string
-            // dies with the future. Never logged, never in an error.
+            // The one place the secret leaves the type. vnc-rs takes the
+            // password as an owned `String` and keeps it for the handshake,
+            // so a copy the library owns is unavoidable. Hold ours in
+            // `Zeroizing` so the copy this crate makes is wiped when the
+            // future is dropped, and hand the library a clone through
+            // `Deref` (story 9.5 review P, INV-3). Never logged, never in an
+            // error.
+            let secret = Zeroizing::new(password.expose().to_string());
             handshake_and_login(stream, &host, None, async move {
-                Ok(password.expose().to_string())
+                Ok((*secret).clone())
             })
             .await
         }
         VncLogin::Apple { user, password } => {
             // ARD carries its own crypto; the auth future is the fallback
             // for servers that drop ARD in favour of legacy VNC auth
-            // (macOS keeps the same password for both).
-            let secret = password.expose().to_string();
+            // (macOS keeps the same password for both). vnc-rs takes owned
+            // `String`s and keeps them, so the copies the library owns are
+            // unavoidable; hold ours in `Zeroizing` so the copy this crate
+            // makes is wiped, and hand the library clones through `Deref`
+            // (story 9.5 review P, INV-3).
+            let secret = Zeroizing::new(password.expose().to_string());
             handshake_and_login(
                 stream,
                 &host,
-                Some((user, secret.clone())),
-                async move { Ok(secret) },
+                Some((user, (*secret).clone())),
+                async move { Ok((*secret).clone()) },
             )
             .await
         }

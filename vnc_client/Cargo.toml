@@ -19,6 +19,10 @@ tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
 crossbeam = "0.8"
 thiserror = "2.0"
 log = "0.4"
+# Zeroizing — wipes the password copies this crate makes before handing the
+# library its own (story 9.5 review P; vnc-rs takes `String`, so a copy is
+# unavoidable, but ours must not linger — INV-3).
+zeroize = "1"
 # Password (story 9.4) inside the login types of VncTarget.
 device_manager = { path = "../device_manager" }
 # VideoCaptureProvider trait and RgbaOutcome (story 9.1). core_pipeline must
