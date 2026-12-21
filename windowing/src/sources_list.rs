@@ -122,10 +122,13 @@ pub fn move_down(devices: &mut [ConfigDevice], index: usize) -> Option<usize> {
 }
 
 /// Insert a copy of `index` right after it, named uniquely. Returns the
-/// copy's index.
+/// copy's index. The copy gets a fresh password-store id when it first
+/// saves one (`ensure_id`): keeping the original's id would make both
+/// sources share one password (review D).
 pub fn duplicate(devices: &mut Vec<ConfigDevice>, index: usize) -> Option<usize> {
     let mut copy = devices.get(index)?.clone();
     copy.name = copy_name(devices, &copy.name);
+    copy.id = None;
     devices.insert(index + 1, copy);
     Some(index + 1)
 }
@@ -253,6 +256,20 @@ mod tests {
         assert_eq!(duplicate(&mut d, 9), None);
         // The copy keeps the settings of the original.
         assert_eq!(d[1].by_id, "/a");
+    }
+
+    // Review D: a duplicated source must not share the original's
+    // password-store id, or both would read and write one password.
+    #[test]
+    fn duplicate_clears_the_password_store_id() {
+        let mut d = abc();
+        d[0].id = Some("shared-id".to_string());
+        assert_eq!(duplicate(&mut d, 0), Some(1));
+        assert_eq!(d[0].id.as_deref(), Some("shared-id"));
+        assert_eq!(
+            d[1].id, None,
+            "the copy must get its own id when it first saves a password"
+        );
     }
 
     #[test]

@@ -1294,7 +1294,10 @@ impl AppConfig {
     ///   `"devices[i].name"`
     /// - across devices: unique non-empty names (case-sensitive) →
     ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
-    ///   two devices → `"devices[i].by_id"` on the duplicate.
+    ///   two devices → `"devices[i].by_id"` on the duplicate; unique
+    ///   non-empty source `id`s — passwords are keyed by the id, so two
+    ///   sources sharing one would share one password → `"devices[i].id"`
+    ///   on the duplicate.
     ///
     /// - hotkeys: each of `input.feed_menu_key`, `app_menu_key`, `settings_key`,
     ///   `cycling.next_key`, `cycling.prev_key` must parse and no two may be
@@ -1419,6 +1422,8 @@ impl AppConfig {
             std::collections::HashMap::new();
         let mut seen_by_ids: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
+        let mut seen_ids: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for (i, device) in self.devices.iter().enumerate() {
             if !device.name.trim().is_empty() {
                 match seen_names.get(device.name.as_str()) {
@@ -1446,6 +1451,21 @@ impl AppConfig {
                     }),
                     None => {
                         seen_by_ids.insert(by_id, i);
+                    }
+                }
+            }
+            // The password is keyed by the source id: two sources with the
+            // same id would read and write one password (review D).
+            if let Some(id) = device.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                match seen_ids.get(id) {
+                    Some(&first) => errors.push(FieldError {
+                        path: format!("devices[{}].id", i),
+                        message: format!(
+                            "duplicate source id '{id}' (first used by devices[{first}]); passwords are stored per id, so each source needs its own"
+                        ),
+                    }),
+                    None => {
+                        seen_ids.insert(id, i);
                     }
                 }
             }
@@ -1967,6 +1987,34 @@ gamestream:
             "duplicate name not reported, got: {:?}",
             errors
         );
+    }
+
+    // Review D: two sources sharing one password-store id would read and
+    // write one password; validate_all must refuse the duplicate.
+    #[test]
+    fn validate_all_reports_duplicate_source_ids() {
+        let mut config = AppConfig::default();
+        let mut a = test_device("A", "/dev/v4l/by-id/a");
+        let mut b = test_device("B", "/dev/v4l/by-id/b");
+        a.id = Some("same-id".to_string());
+        b.id = Some(" same-id ".to_string());
+        config.devices.push(a);
+        config.devices.push(b);
+        let errors = config.validate_all();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "devices[1].id" && e.message.contains("same-id")),
+            "duplicate id not reported, got: {errors:?}"
+        );
+
+        // Distinct ids, and ids that are not set, are fine.
+        let mut config = AppConfig::default();
+        let mut a = test_device("A", "/dev/v4l/by-id/a");
+        a.id = Some("id-a".to_string());
+        config.devices.push(a);
+        config.devices.push(test_device("B", "/dev/v4l/by-id/b"));
+        assert!(config.validate_all().is_empty());
     }
 
     #[test]
