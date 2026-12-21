@@ -736,6 +736,18 @@ impl KvmManager {
                 None => targets.push(Self::build_target(device, idx, factory, &self.registry)),
             }
         }
+        // Story 9.3 review C3: the keys a NEW VNC target will claim. A
+        // removed target's registry entry is only dropped when no target in
+        // the new list reuses the key — a renamed source, or a second feed to
+        // the same host:port, must keep the live slot instead of orphaning it
+        // until restart.
+        let new_vnc_keys: Vec<String> = new
+            .iter()
+            .filter_map(|d| match TargetKind::of_device(d) {
+                TargetKind::Vnc { key } => Some(key),
+                _ => None,
+            })
+            .collect();
         let removed: Vec<RemovedTarget> = pool
             .into_iter()
             .flatten()
@@ -744,9 +756,13 @@ impl KvmManager {
                 // A removed VNC target's registry entry goes with it: the
                 // slot is never handed to a new target. The old sink keeps
                 // its Arc, so the window's pending release-all still
-                // reaches the old connection (plan P1).
+                // reaches the old connection (plan P1). Unless a new target
+                // reuses the key (story 9.3 review C3), in which case the
+                // entry must survive for the renamed / shared target.
                 if let TargetKind::Vnc { key } = &kind {
-                    self.registry.remove(key);
+                    if !new_vnc_keys.iter().any(|k| k == key) {
+                        self.registry.remove(key);
+                    }
                 }
                 RemovedTarget { name, sink: t.sender, kvm_state: t.kvm_state }
             })
@@ -1663,8 +1679,9 @@ mod tests {
         let gen = old_slot.begin_connection();
         let mut rx = old_slot.go_online(gen).expect("online");
 
-        // Reconcile the VNC target away: the entry is dropped.
-        let mut removed = m.reconcile_with_factory(&[], &[d.clone()], None, &factory);
+        // Reconcile the VNC target away. The new list is empty, so nothing
+        // reuses its key and the entry is dropped (story 9.3 review C3).
+        let mut removed = m.reconcile_with_factory(&[d.clone()], &[], None, &factory);
         assert_eq!(removed.len(), 1, "the removed VNC target is handed back for release_all");
         assert!(rec.nothing_sent(), "a VNC target must never open a serial worker");
 
@@ -1680,6 +1697,49 @@ mod tests {
         // removed one is never handed out again.
         let fresh = registry.slot_for(key);
         assert!(!Arc::ptr_eq(&fresh, &old_slot));
+    }
+
+    // Story 9.3 review C3: renaming a VNC source — or adding a second feed to
+    // the same host:port — must NOT drop the registry entry. The new target
+    // reuses the key, so the live slot has to survive for it (and for the
+    // capture thread's next `slot_for`); removing it would orphan the sink
+    // until restart.
+    #[test]
+    fn reconcile_keeps_a_registry_entry_a_new_target_reuses() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let registry = test_registry();
+        let d = vnc_dev("V", "10.0.0.9", 5901, true);
+        let mut m = KvmManager::new_with_factory(&[d.clone()], Arc::clone(&registry), &factory);
+
+        // The target's slot goes online so its sink has somewhere to send.
+        let key = "10.0.0.9:5901";
+        let old_slot = registry.slot_for(key);
+        let gen = old_slot.begin_connection();
+        let mut rx = old_slot.go_online(gen).expect("online");
+
+        // The source is renamed: same host:port (same key), new name. The old
+        // name leaves the list, but the key is still claimed by the new one.
+        let renamed = vnc_dev("V2", "10.0.0.9", 5901, true);
+        let removed = m.reconcile_with_factory(&[d.clone()], &[renamed.clone()], None, &factory);
+        assert_eq!(removed.len(), 1, "the old-name target is handed back for release_all");
+        assert!(rec.nothing_sent(), "a VNC target must never open a serial worker");
+
+        // The registry entry SURVIVES: a later `slot_for` hands back the same
+        // live slot, not a fresh one.
+        let slot = registry.slot_for(key);
+        assert!(
+            Arc::ptr_eq(&slot, &old_slot),
+            "the live slot survives the rename (story 9.3 review C3)"
+        );
+
+        // The renamed target's sink is on the live slot: a press reaches it.
+        let mut sink = m.targets[0].sender.clone_sink();
+        assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
+        match rx.try_recv().expect("the press on the live slot") {
+            vnc_client::input::VncInput::Key { keysym, down: true } => assert_eq!(keysym, 0x61),
+            other => panic!("expected a Key press, got {other:?}"),
+        }
     }
 
     // E09-REQ-18: a serial target whose worker failed to start is stored as
