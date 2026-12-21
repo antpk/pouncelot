@@ -2539,9 +2539,12 @@ fn buttons_send_rfb_masks_at_the_last_pointer_position() {
 
 /// E09-REQ-11 "Wheel": RFB has no wheel message, so the driver presses and
 /// releases button 4 (up) or 5 (down) once per notch, keeping the empty mask
-/// between notches.
+/// between notches. On the wire an RFB pointer event carries the button
+/// MASK, where bit n-1 is button n (story 9.3 review C1): button 4 is
+/// 0x08 and button 5 is 0x10 — the bare numbers 4 and 5 would be the
+/// right and left+right buttons.
 #[test]
-fn wheel_sends_button_4_and_5_presses() {
+fn wheel_sends_rfb_masks_0x08_and_0x10_for_up_and_down() {
     let slot = Arc::new(VncInputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
@@ -2577,14 +2580,15 @@ fn wheel_sends_button_4_and_5_presses() {
 
     let state = server.state();
     let guard = state.lock().expect("state lock");
-    // The move, then one press+release of button 4, then one of button 5.
+    // The move, then one press+release of button 4 (mask 0x08), then one
+    // of button 5 (mask 0x10).
     assert_eq!(
         guard.pointer_events,
         vec![
             (0, 32, 24),
-            (4, 32, 24),
+            (8, 32, 24),
             (0, 32, 24),
-            (5, 32, 24),
+            (16, 32, 24),
             (0, 32, 24),
         ]
     );

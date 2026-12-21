@@ -1214,7 +1214,12 @@ async fn send_input_batch(
                 if notches == 0 {
                     continue;
                 }
-                let button: u8 = if notches > 0 { 4 } else { 5 };
+                // RFB bit n-1 is button n, and vnc-rs writes `bottons`
+                // straight to the wire (story 9.3 review C1): button 4
+                // (up) is mask 0x08 and button 5 (down) is 0x10 — the
+                // bare numbers 4 and 5 are the right and left+right
+                // buttons instead.
+                let button: u8 = if notches > 0 { 0x08 } else { 0x10 };
                 let count = notches.unsigned_abs().min(10);
                 let at = last_pointer.unwrap_or((0, 0));
                 for _ in 0..count {
