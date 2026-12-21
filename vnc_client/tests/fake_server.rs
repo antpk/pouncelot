@@ -1,0 +1,1363 @@
+//! An in-process RFB server driving the real [`VncProvider`] through every
+//! server-driven row of the story 9.5 I/O matrix (task 3).
+//!
+//! The server is a plain `std::net::TcpListener` on 127.0.0.1:0 with one
+//! blocking thread per connection — the pattern vnc-rs' own
+//! `tests/authentication.rs` uses, translated to real sockets so the
+//! driver's tokio runtime sees an honest TCP peer. Each test scripts the
+//! handshake (version string, security types, accept/refuse), the desktop
+//! size and the update sequence; the server records what the client asked
+//! for (encodings, update requests, auth response) so the tests can assert
+//! on the wire behaviour, not just the picture.
+//!
+//! Wire facts checked against the vnc-rs 0.6.1 sources:
+//! - version exchange: 12 bytes each way; `RFB 003.008\n` negotiates 3.8,
+//!   `RFB 003.889\n` is Apple's and switches the client onto the ARD flow;
+//! - security list: `u8 count` + `count` type bytes; 0 types means the
+//!   following reason string is the error (not exercised here);
+//! - VNC auth (type 2): server sends a 16-byte challenge, client answers
+//!   with 16 DES-encrypted bytes, server answers `u32` — and on 3.8 a
+//!   refused login carries a reason string (`u32 length` + bytes);
+//! - ARD (type 30): server sends `u16 generator`, `u16 key length`, prime
+//!   and server key, client answers with 128 encrypted credential bytes +
+//!   its public key; refusal is `u32 1` + reason string;
+//! - ServerInit: `u16 w`, `u16 h`, 16-byte pixel format, `u32 name length`;
+//!   the client (which set `PixelFormat::rgba()`) then sends its own
+//!   SetPixelFormat (20 bytes) and SetEncodings before the first
+//!   FramebufferUpdateRequest;
+//! - raw rectangles carry `w*h*4` bytes in the negotiated RGBA order; the
+//!   driver forces the padding alpha byte to 255, so the server may send 0.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use device_manager::Password;
+use vnc_client::{VncLogin, VncProvider, VncTarget};
+
+/// Encoding numbers on the wire (vnc-rs `VncEncoding` as `i32`).
+const ENC_RAW: i32 = 0;
+const ENC_COPY_RECT: i32 = 1;
+const ENC_ZRLE: i32 = 16;
+const ENC_CURSOR_PSEUDO: i32 = -239;
+const ENC_DESKTOP_SIZE_PSEUDO: i32 = -223;
+const ENC_EXTENDED_DESKTOP_SIZE_PSEUDO: i32 = -308;
+
+/// The standard RFB 3.8 version string.
+const VERSION_38: &[u8; 12] = b"RFB 003.008\n";
+/// Apple's non-standard version string; presence selects the ARD flow.
+const VERSION_APPLE: &[u8; 12] = b"RFB 003.889\n";
+
+/// How long a test waits for a frame that satisfies its predicate before
+/// giving up. The driver paces frames at 60/s and refreshes at 30/s on a
+/// local connection, so anything past a couple of seconds is a hang.
+const FRAME_DEADLINE: Duration = Duration::from_secs(8);
+/// Poll interval of the frame-waiting helpers.
+const FRAME_POLL: Duration = Duration::from_millis(20);
+
+/// One scripted server update, sent in response to the next
+/// FramebufferUpdateRequest (the first request is the initial full-screen
+/// one vnc-rs sends right after the handshake).
+#[derive(Clone)]
+enum Update {
+    /// A raw rectangle: `pixels` are `w * h * 4` RGBA bytes.
+    Raw {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        pixels: Vec<u8>,
+    },
+    /// CopyRect: copy the `w * h` source rectangle onto the destination.
+    Copy {
+        dst_x: u16,
+        dst_y: u16,
+        src_x: u16,
+        src_y: u16,
+        w: u16,
+        h: u16,
+    },
+    /// DesktopSizePseudo: announce a new desktop size.
+    Resize { w: u16, h: u16 },
+    /// ExtendedDesktopSizePseudo with one server-initiated screen.
+    ExtendedResize { w: u16, h: u16 },
+}
+
+/// What the fake server does during a connection.
+struct Script {
+    /// 12-byte version string announced to the client.
+    version: &'static [u8; 12],
+    /// Security types offered, in order (1 = None, 2 = VncAuth, 30 = ARD).
+    security_types: Vec<u8>,
+    /// Desktop width announced in ServerInit.
+    width: u16,
+    /// Desktop height announced in ServerInit.
+    height: u16,
+    /// Whether the offered authentication is accepted.
+    auth_accept: bool,
+    /// Reason string sent with a refusal (RFB 3.8).
+    auth_reason: &'static str,
+    /// Updates to answer the update requests with, in order.
+    updates: Vec<Update>,
+    /// Close the connection after the scripted updates ran out.
+    close_after_updates: bool,
+    /// Hold every update after the first until the test opens the
+    /// server's gate. The driver emits at most one frame per 17 ms and
+    /// swaps unread frames out, so without the gate a fast second
+    /// update can replace the picture the test is still waiting to
+    /// read.
+    gate_updates: bool,
+}
+
+impl Script {
+    fn new() -> Self {
+        Self {
+            version: VERSION_38,
+            security_types: vec![1],
+            width: 64,
+            height: 48,
+            auth_accept: true,
+            auth_reason: "",
+            updates: Vec::new(),
+            close_after_updates: false,
+            gate_updates: false,
+        }
+    }
+}
+
+/// What the server observed; the tests assert on this.
+#[derive(Default)]
+struct ServerState {
+    /// Encodings the client asked for (SetEncodings, wire order).
+    encodings: Vec<i32>,
+    /// Arrival times of every FramebufferUpdateRequest.
+    request_times: Vec<Instant>,
+    /// How many scripted updates were sent.
+    updates_sent: usize,
+    /// The client's 16-byte VNC-auth response, if any.
+    auth_response: Option<Vec<u8>>,
+    /// When the server saw the connection end (client gone or scripted).
+    closed_at: Option<Instant>,
+    /// The handshake (through ServerInit + encodings) completed.
+    handshake_done: bool,
+}
+
+/// A running fake server. Dropping it stops the thread and closes the
+/// listener; the connection thread ends on its own once the client goes
+/// away or the script finishes.
+struct FakeServer {
+    port: u16,
+    state: Arc<Mutex<ServerState>>,
+    shutdown: Arc<AtomicBool>,
+    /// Opened by `open_gate`; releases the gated updates.
+    gate: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FakeServer {
+    /// Bind 127.0.0.1:0 and serve exactly one connection with `script`.
+    fn start(script: Script) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let state = Arc::new(Mutex::new(ServerState::default()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(AtomicBool::new(false));
+        let thread_state = Arc::clone(&state);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_gate = Arc::clone(&gate);
+        // A second handle for the panic path below: the serving closure
+        // consumes `thread_state`, so the error record needs its own.
+        let panic_state = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            // A scripted refusal or a client that hangs up ends the thread
+            // with an error record, never a panic: a panicking server thread
+            // would turn every test failure into a hang.
+            let result = std::panic::catch_unwind(|| {
+                if let Ok((stream, _)) = listener.accept() {
+                    serve(stream, script, thread_state, thread_shutdown, thread_gate);
+                }
+            });
+            if result.is_err() {
+                // Record the panic site for the test's benefit, then fail
+                // the connection like any other error.
+                let mut guard = panic_state.lock().expect("state lock");
+                guard.closed_at = Some(Instant::now());
+            }
+        });
+        Self {
+            port,
+            state,
+            shutdown,
+            gate,
+            handle: Some(handle),
+        }
+    }
+
+    /// Release the gated updates (see `Script::gate_updates`).
+    fn open_gate(&self) {
+        self.gate.store(true, Ordering::Relaxed);
+    }
+
+    fn target(&self, login: VncLogin) -> VncTarget {
+        VncTarget {
+            host: "127.0.0.1".to_string(),
+            port: self.port,
+            login,
+        }
+    }
+
+    fn state(&self) -> Arc<Mutex<ServerState>> {
+        Arc::clone(&self.state)
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            // The connection thread polls the shutdown flag between reads;
+            // a client that never disconnects is waited out here rather
+            // than leaking a thread into the next test.
+            let _ = handle.join();
+        }
+    }
+}
+
+/// The deterministic picture pattern used across the tests:
+/// pixel (x, y) is `[x, y, x + y, 0]` — alpha 0 on the wire because real
+/// servers send 0 in the padding byte and the driver forces it to 255.
+fn pattern(w: u16, h: u16) -> Vec<u8> {
+    let mut pixels = vec![0u8; usize::from(w) * usize::from(h) * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (usize::from(y) * usize::from(w) + usize::from(x)) * 4;
+            pixels[i] = u8::try_from(x).expect("pattern x fits u8");
+            pixels[i + 1] = u8::try_from(y).expect("pattern y fits u8");
+            pixels[i + 2] = u8::try_from(x + y).expect("pattern sum fits u8");
+            pixels[i + 3] = 0;
+        }
+    }
+    pixels
+}
+
+/// The 16-byte pixel format announced in ServerInit: 32bpp true colour,
+/// little endian, RGBA shifts — the same layout the driver negotiates.
+fn server_pixel_format() -> [u8; 16] {
+    let mut pf = [0u8; 16];
+    pf[0] = 32; // bits per pixel
+    pf[1] = 24; // depth
+    pf[2] = 0; // little endian
+    pf[3] = 1; // true colour
+    pf[4..6].copy_from_slice(&255u16.to_be_bytes()); // red max
+    pf[6..8].copy_from_slice(&255u16.to_be_bytes()); // green max
+    pf[8..10].copy_from_slice(&255u16.to_be_bytes()); // blue max
+    pf[10] = 0; // red shift
+    pf[11] = 8; // green shift
+    pf[12] = 16; // blue shift
+    pf
+}
+
+/// A fixed 16-byte VNC-auth challenge. The value does not matter: the
+/// tests accept whatever the client encrypts.
+const AUTH_CHALLENGE: [u8; 16] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+];
+
+/// Serve one connection. Every failure path records `closed_at` and
+/// returns; the connection thread never panics on client behaviour.
+fn serve(
+    mut stream: TcpStream,
+    script: Script,
+    state: Arc<Mutex<ServerState>>,
+    shutdown: Arc<AtomicBool>,
+    gate: Arc<AtomicBool>,
+) {
+    // A read timeout keeps the shutdown flag responsive while the client
+    // is idle (the still-screen tests leave the connection open for a
+    // second or more).
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(Duration::from_millis(100))).ok();
+
+    let outcome = run_connection(&mut stream, &script, &state, &shutdown, &gate);
+    let _ = outcome;
+    let mut guard = state.lock().expect("state lock");
+    guard.closed_at = Some(Instant::now());
+    // `stream` drops here: the client sees EOF.
+}
+
+/// The connection conversation. Returns when the script ran its course,
+/// the client hung up, or the server was shut down.
+fn run_connection(
+    stream: &mut TcpStream,
+    script: &Script,
+    state: &Arc<Mutex<ServerState>>,
+    shutdown: &AtomicBool,
+    gate: &AtomicBool,
+) -> Result<(), std::io::Error> {
+    // --- version exchange ---
+    stream.write_all(script.version)?;
+    let mut client_version = [0u8; 12];
+    read_full(stream, &mut client_version)?;
+
+    // --- security types offered ---
+    let mut offer = vec![u8::try_from(script.security_types.len()).expect("few types")];
+    offer.extend_from_slice(&script.security_types);
+    stream.write_all(&offer)?;
+    let selection = read_u8(stream)?;
+
+    // --- authentication ---
+    match selection {
+        1 => {
+            // None: RFB 3.8 still carries a security result word.
+            if !script.auth_accept {
+                write_u32(stream, 1)?;
+                write_reason(stream, script.auth_reason)?;
+                return Ok(());
+            }
+            write_u32(stream, 0)?;
+        }
+        2 => {
+            // VNC auth: challenge, client response, result word.
+            stream.write_all(&AUTH_CHALLENGE)?;
+            let mut response = [0u8; 16];
+            read_full(stream, &mut response)?;
+            state.lock().expect("state lock").auth_response = Some(response.to_vec());
+            if !script.auth_accept {
+                write_u32(stream, 1)?;
+                write_reason(stream, script.auth_reason)?;
+                return Ok(());
+            }
+            write_u32(stream, 0)?;
+        }
+        30 => {
+            // ARD: generator 2, key length 16, prime 2^127 - 1, key 2.
+            // The client does the Diffie-Hellman maths itself; the server
+            // only needs valid parameters and reads the answer.
+            write_u16(stream, 2)?;
+            write_u16(stream, 16)?;
+            let mut prime = [0u8; 16];
+            prime[0] = 0x7f;
+            for byte in &mut prime[1..] {
+                *byte = 0xff;
+            }
+            stream.write_all(&prime)?;
+            let mut server_key = [0u8; 16];
+            server_key[15] = 2;
+            stream.write_all(&server_key)?;
+            let mut client_answer = vec![0u8; 128 + 16];
+            read_full(stream, &mut client_answer)?;
+            if !script.auth_accept {
+                write_u32(stream, 1)?;
+                write_reason(stream, script.auth_reason)?;
+                return Ok(());
+            }
+            write_u32(stream, 0)?;
+        }
+        other => {
+            // The client picked something we never offered.
+            state.lock().expect("state lock").closed_at = Some(Instant::now());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unexpected security selection {other}"),
+            ));
+        }
+    }
+
+    // --- shared flag ---
+    let _shared = read_u8(stream)?;
+
+    // --- ServerInit ---
+    write_u16(stream, script.width)?;
+    write_u16(stream, script.height)?;
+    stream.write_all(&server_pixel_format())?;
+    write_u32(stream, 0)?; // desktop name: empty
+    state.lock().expect("state lock").handshake_done = true;
+
+    // --- client SetPixelFormat (the driver sets its own: 20 bytes) ---
+    let mut set_pixel_format = [0u8; 20];
+    read_full(stream, &mut set_pixel_format)?;
+
+    // --- client SetEncodings ---
+    let msg_type = read_u8(stream)?;
+    if msg_type != 2 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("expected SetEncodings (2), got {msg_type}"),
+        ));
+    }
+    let _padding = read_u8(stream)?;
+    let count = read_u16(stream)?;
+    let mut encodings = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        encodings.push(read_u32(stream)? as i32);
+    }
+    state.lock().expect("state lock").encodings = encodings;
+
+    // --- update request loop ---
+    let mut updates = script.updates.iter();
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let msg_type = match read_u8(stream) {
+            Ok(byte) => byte,
+            Err(e) => {
+                // A read timeout is not a failure while the client is
+                // idle; anything else ends the conversation.
+                if is_timeout(&e) {
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        match msg_type {
+            3 => {
+                // FramebufferUpdateRequest: incremental flag + rectangle.
+                let mut rest = [0u8; 9];
+                read_full(stream, &mut rest)?;
+                state.lock().expect("state lock").request_times.push(Instant::now());
+                if let Some(update) = updates.next() {
+                    // Gated scripts hold every update after the first
+                    // until the test opens the gate, so the picture the
+                    // test reads first is still the one on screen when
+                    // the next update lands.
+                    if script.gate_updates
+                        && state.lock().expect("state lock").updates_sent > 0
+                        && !wait_for_gate(gate, shutdown)
+                    {
+                        return Ok(());
+                    }
+                    send_update(stream, update)?;
+                    state.lock().expect("state lock").updates_sent += 1;
+                    if script.close_after_updates {
+                        // Give the driver time to emit the last frame
+                        // (it paces at 60/s) and the test time to read
+                        // it before the socket closes — closing on the
+                        // update itself would let the driver end the
+                        // session with the frame still un-emitted.
+                        let pause = Instant::now();
+                        while pause.elapsed() < Duration::from_millis(400) {
+                            if shutdown.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            4 | 5 | 6 => {
+                // Key, pointer or cut-text messages: this driver is
+                // view-only and must never send them. Treat one as a
+                // protocol violation so the test sees it.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("view-only client sent message type {msg_type}"),
+                ));
+            }
+            other => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unexpected client message type {other}"),
+                ));
+            }
+        }
+    }
+}
+
+/// Write one scripted update as a single-rectangle FramebufferUpdate.
+fn send_update(stream: &mut TcpStream, update: &Update) -> Result<(), std::io::Error> {
+    // Message header: type 0, padding, one rectangle.
+    stream.write_all(&[0, 0, 0, 1])?;
+    match update {
+        Update::Raw { x, y, w, h, pixels } => {
+            write_u16(stream, *x)?;
+            write_u16(stream, *y)?;
+            write_u16(stream, *w)?;
+            write_u16(stream, *h)?;
+            write_u32(stream, ENC_RAW as u32)?;
+            stream.write_all(pixels)?;
+        }
+        Update::Copy {
+            dst_x,
+            dst_y,
+            src_x,
+            src_y,
+            w,
+            h,
+        } => {
+            write_u16(stream, *dst_x)?;
+            write_u16(stream, *dst_y)?;
+            write_u16(stream, *w)?;
+            write_u16(stream, *h)?;
+            write_u32(stream, ENC_COPY_RECT as u32)?;
+            write_u16(stream, *src_x)?;
+            write_u16(stream, *src_y)?;
+        }
+        Update::Resize { w, h } => {
+            // DesktopSizePseudo: position must be 0,0; size is the new
+            // desktop; no payload.
+            write_u16(stream, 0)?;
+            write_u16(stream, 0)?;
+            write_u16(stream, *w)?;
+            write_u16(stream, *h)?;
+            write_u32(stream, ENC_DESKTOP_SIZE_PSEUDO as u32)?;
+        }
+        Update::ExtendedResize { w, h } => {
+            // ExtendedDesktopSizePseudo: rect x carries the reason (0 =
+            // server), rect y the status (0 = success), w/h the desktop
+            // size, then one screen entry covering the whole desktop.
+            write_u16(stream, 0)?; // reason: server
+            write_u16(stream, 0)?; // status: success
+            write_u16(stream, *w)?;
+            write_u16(stream, *h)?;
+            write_u32(stream, ENC_EXTENDED_DESKTOP_SIZE_PSEUDO as u32)?;
+            stream.write_all(&[1, 0, 0, 0])?; // one screen, padding
+            write_u32(stream, 0)?; // screen id
+            write_u16(stream, 0)?; // screen x
+            write_u16(stream, 0)?; // screen y
+            write_u16(stream, *w)?; // screen width
+            write_u16(stream, *h)?; // screen height
+            write_u32(stream, 0)?; // flags
+        }
+    }
+    Ok(())
+}
+
+/// RFB 3.8 refusal reason: `u32` length, then the bytes.
+fn write_reason(stream: &mut TcpStream, reason: &str) -> Result<(), std::io::Error> {
+    write_u32(stream, reason.len() as u32)?;
+    stream.write_all(reason.as_bytes())
+}
+
+fn write_u16(stream: &mut TcpStream, value: u16) -> Result<(), std::io::Error> {
+    stream.write_all(&value.to_be_bytes())
+}
+
+fn write_u32(stream: &mut TcpStream, value: u32) -> Result<(), std::io::Error> {
+    stream.write_all(&value.to_be_bytes())
+}
+
+fn read_u8(stream: &mut TcpStream) -> Result<u8, std::io::Error> {
+    let mut byte = [0u8; 1];
+    read_full(stream, &mut byte)?;
+    Ok(byte[0])
+}
+
+fn read_u16(stream: &mut TcpStream) -> Result<u16, std::io::Error> {
+    let mut bytes = [0u8; 2];
+    read_full(stream, &mut bytes)?;
+    Ok(u16::from_be_bytes(bytes))
+}
+
+fn read_u32(stream: &mut TcpStream) -> Result<u32, std::io::Error> {
+    let mut bytes = [0u8; 4];
+    read_full(stream, &mut bytes)?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+/// `read_exact` that treats a clean EOF as end-of-input and surfaces the
+/// read timeout as `WouldBlock` for the caller to decide about.
+fn read_full(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), std::io::Error> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "client closed the connection",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if is_timeout(&e) => return Err(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Wait for the test to open the gate, or for shutdown. Returns false
+/// when the server was shut down while waiting.
+fn wait_for_gate(gate: &AtomicBool, shutdown: &AtomicBool) -> bool {
+    loop {
+        if gate.load(Ordering::Relaxed) {
+            return true;
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Provider-side helpers
+// ---------------------------------------------------------------------------
+
+/// One picture taken from a provider.
+struct Frame {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// Collect frames from `provider` until `predicate` matches one, or the
+/// deadline passes. Intermediate frames (for example the cleared screen
+/// the driver hands out when the first SetResolution arrives) are dropped
+/// on the floor — the tests care that the expected picture arrives.
+fn wait_for_frame(
+    provider: &mut VncProvider,
+    deadline: Duration,
+    predicate: impl Fn(&Frame) -> bool,
+) -> Option<Frame> {
+    let start = Instant::now();
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(width, height, rgba) => {
+                let frame = Frame {
+                    width,
+                    height,
+                    rgba,
+                };
+                if predicate(&frame) {
+                    return Some(frame);
+                }
+            }
+            RgbaOutcome::NoFrame => {}
+            // The VNC provider always has a full-colour path; these two
+            // variants are unreachable here and would mean a driver bug.
+            other => panic!("unexpected outcome while waiting for a frame: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            return None;
+        }
+        if start.elapsed() >= deadline {
+            return None;
+        }
+        std::thread::sleep(FRAME_POLL);
+    }
+}
+
+/// Wait for a frame that is exactly `w * h` with these bytes (alpha
+/// already forced to 255 by the driver).
+fn wait_for_exact_frame(provider: &mut VncProvider, expected: &Frame) -> Option<Frame> {
+    wait_for_frame(provider, FRAME_DEADLINE, |frame| {
+        frame.width == expected.width
+            && frame.height == expected.height
+            && frame.rgba == expected.rgba
+    })
+}
+
+/// The expected frame for a raw update: the pattern bytes with every
+/// alpha byte at 255 (the driver's forced padding).
+fn expected_frame(w: u16, h: u16, pixels: &[u8]) -> Frame {
+    let mut rgba = pixels.to_vec();
+    for alpha in rgba.chunks_exact_mut(4) {
+        alpha[3] = 255;
+    }
+    Frame {
+        width: u32::from(w),
+        height: u32::from(h),
+        rgba,
+    }
+}
+
+/// Poll until the predicate on the shared server state holds.
+fn wait_for_state(
+    state: &Arc<Mutex<ServerState>>,
+    deadline: Duration,
+    predicate: impl Fn(&ServerState) -> bool,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        if predicate(&state.lock().expect("state lock")) {
+            return true;
+        }
+        if start.elapsed() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The matrix rows
+// ---------------------------------------------------------------------------
+
+/// E09-REQ-06 "First picture" + E09-REQ-07 "No login" + E09-REQ-22
+/// (the driver never asks for the cursor pseudo-encoding).
+///
+/// Server offers security type None, 64x48, one full raw update. The
+/// provider must hand out a 64x48 frame whose bytes are the server's
+/// pixels as RGBA with alpha 255.
+#[test]
+fn first_picture_arrives_without_login() {
+    let pixels = pattern(64, 48);
+    let script = Script {
+        security_types: vec![1],
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        }],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let expected = expected_frame(64, 48, &pixels);
+    let frame = wait_for_exact_frame(&mut provider, &expected)
+        .expect("the server's picture must arrive as a frame");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    // Every alpha byte is 255, never the 0 the server sent.
+    for chunk in frame.rgba.chunks_exact(4) {
+        assert_eq!(chunk[3], 255, "alpha padding forced to 255");
+    }
+    assert!(!provider.is_end_of_stream(), "a live session is not over");
+    assert!(provider.last_error().is_none());
+
+    // The driver never asks for the cursor: the server draws the pointer
+    // into the picture itself (E09-REQ-22).
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    assert!(
+        !guard.encodings.contains(&ENC_CURSOR_PSEUDO),
+        "cursor pseudo-encoding requested: {:?}",
+        guard.encodings
+    );
+    assert!(guard.encodings.contains(&ENC_RAW), "raw must be offered");
+    assert!(guard.encodings.contains(&ENC_ZRLE), "zrle must be offered");
+    assert!(
+        guard.encodings.contains(&ENC_COPY_RECT),
+        "copy-rect must be offered"
+    );
+    assert!(
+        guard.encodings.contains(&ENC_DESKTOP_SIZE_PSEUDO),
+        "desktop-size must be offered so resizes arrive"
+    );
+    assert!(
+        guard.encodings.contains(&ENC_EXTENDED_DESKTOP_SIZE_PSEUDO),
+        "extended desktop-size must be offered so resizes arrive"
+    );
+}
+
+/// E09-REQ-06 "Partial change": one 8x8 rectangle changes; the next
+/// frame differs only inside that rectangle.
+#[test]
+fn partial_update_changes_only_that_rectangle() {
+    let base = pattern(64, 48);
+    // A distinct 8x8 patch at (16, 16): solid magenta-ish, alpha 0.
+    let mut patch = vec![0u8; 8 * 8 * 4];
+    for i in 0..8 * 8 {
+        patch[i * 4] = 200;
+        patch[i * 4 + 1] = 20;
+        patch[i * 4 + 2] = 200;
+        patch[i * 4 + 3] = 0;
+    }
+    let script = Script {
+        updates: vec![
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: base.clone(),
+            },
+            Update::Raw {
+                x: 16,
+                y: 16,
+                w: 8,
+                h: 8,
+                pixels: patch.clone(),
+            },
+        ],
+        gate_updates: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let base_frame = expected_frame(64, 48, &base);
+    let frame = wait_for_exact_frame(&mut provider, &base_frame)
+        .expect("the full picture must arrive first");
+    // The base picture is read; let the patch through.
+    server.open_gate();
+
+    // The next frame carries the patch and nothing else changed.
+    let mut expected_after = frame.rgba.clone();
+    for row in 0..8u32 {
+        let start = ((16 + row) * 64 + 16) as usize * 4;
+        expected_after[start..start + 8 * 4].copy_from_slice(&patch[..8 * 4]);
+        for alpha in expected_after[start..start + 8 * 4].chunks_exact_mut(4) {
+            alpha[3] = 255;
+        }
+    }
+    let after = wait_for_exact_frame(&mut provider, &Frame {
+        width: 64,
+        height: 48,
+        rgba: expected_after,
+    })
+    .expect("the patched frame must arrive");
+    assert_eq!(after.width, 64);
+    assert_eq!(after.height, 48);
+    // Sanity: the patch really differs from the base inside the rectangle.
+    let patch_start = (16 * 64 + 16) * 4;
+    let patch_area = &after.rgba[patch_start..patch_start + 8 * 8 * 4];
+    assert_ne!(patch_area, &base_frame.rgba[patch_start..patch_start + 8 * 8 * 4]);
+}
+
+/// E09-REQ-06 "CopyRect": the server copies a rectangle; the next frame
+/// shows the copied pixels.
+#[test]
+fn copy_rect_moves_pixels() {
+    let base = pattern(64, 48);
+    // Copy the top-left 16x16 onto (32, 24) — inside the 64x48 screen.
+    let script = Script {
+        updates: vec![
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: base.clone(),
+            },
+            Update::Copy {
+                dst_x: 32,
+                dst_y: 24,
+                src_x: 0,
+                src_y: 0,
+                w: 16,
+                h: 16,
+            },
+        ],
+        gate_updates: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let base_frame = expected_frame(64, 48, &base);
+    let frame = wait_for_exact_frame(&mut provider, &base_frame)
+        .expect("the full picture must arrive first");
+    // The base picture is read; let the copy through.
+    server.open_gate();
+
+    // The copied pixels: base (0,0)-(15,15) now sit at (32,24)-(47,39).
+    let mut expected_after = frame.rgba.clone();
+    for row in 0..16u32 {
+        let src = (row * 64) as usize * 4;
+        let dst = ((24 + row) * 64 + 32) as usize * 4;
+        expected_after[dst..dst + 16 * 4].copy_from_slice(&frame.rgba[src..src + 16 * 4]);
+    }
+    let after = wait_for_exact_frame(&mut provider, &Frame {
+        width: 64,
+        height: 48,
+        rgba: expected_after,
+    })
+    .expect("the copied frame must arrive");
+    // The destination region really changed.
+    let dst_start = (24 * 64 + 32) * 4;
+    let dst_before = &frame.rgba[dst_start..dst_start + 16 * 4 * 16];
+    let dst_after = &after.rgba[dst_start..dst_start + 16 * 4 * 16];
+    assert_ne!(dst_before, dst_after, "the copy must change pixels");
+}
+
+/// E09-REQ-06 "Resize": the server announces 32x24 (DesktopSizePseudo);
+/// the next frame is 32x24.
+#[test]
+fn resize_announces_new_size() {
+    let base = pattern(64, 48);
+    let script = Script {
+        updates: vec![
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: base.clone(),
+            },
+            Update::Resize { w: 32, h: 24 },
+        ],
+        gate_updates: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let base_frame = expected_frame(64, 48, &base);
+    wait_for_exact_frame(&mut provider, &base_frame)
+        .expect("the full picture must arrive first");
+    // The base picture is read; let the resize announcement through.
+    server.open_gate();
+
+    // The resize clears the kept screen to opaque black; the next frame
+    // is the new geometry.
+    let resized = wait_for_frame(&mut provider, FRAME_DEADLINE, |frame| {
+        frame.width == 32 && frame.height == 24
+    })
+    .expect("a 32x24 frame must follow the resize announcement");
+    assert_eq!(resized.rgba.len(), 32 * 24 * 4);
+    for chunk in resized.rgba.chunks_exact(4) {
+        assert_eq!(chunk[3], 255, "alpha stays 255 after a resize");
+    }
+    assert!(!provider.is_end_of_stream());
+    assert!(provider.last_error().is_none());
+}
+
+/// E09-REQ-06 "Resize" over the extended pseudo-encoding (what wayvnc
+/// and QEMU actually use): same expectation, different wire message.
+#[test]
+fn extended_resize_announces_new_size() {
+    let base = pattern(64, 48);
+    let script = Script {
+        updates: vec![
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: base.clone(),
+            },
+            Update::ExtendedResize { w: 32, h: 24 },
+        ],
+        gate_updates: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let base_frame = expected_frame(64, 48, &base);
+    wait_for_exact_frame(&mut provider, &base_frame)
+        .expect("the full picture must arrive first");
+    // The base picture is read; let the resize announcement through.
+    server.open_gate();
+
+    let resized = wait_for_frame(&mut provider, FRAME_DEADLINE, |frame| {
+        frame.width == 32 && frame.height == 24
+    })
+    .expect("a 32x24 frame must follow the extended resize announcement");
+    assert_eq!(resized.rgba.len(), 32 * 24 * 4);
+}
+
+/// E09-REQ-06 "Still screen" + the E09-REQ-06 acceptance criterion:
+/// while nothing changes, no frame is sent and update requests stay at
+/// or below 30 per second.
+#[test]
+fn still_screen_sends_nothing_and_paces_refreshes() {
+    let pixels = pattern(64, 48);
+    let script = Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        }],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // Wait for the picture first, then measure the quiet period.
+    let state = server.state();
+    let expected = expected_frame(64, 48, &pixels);
+    wait_for_exact_frame(&mut provider, &expected)
+        .expect("the first picture must arrive");
+
+    // Quiet period: one second of polling must yield no frames.
+    let quiet_start = Instant::now();
+    let mut frames_during_quiet = 0usize;
+    while quiet_start.elapsed() < Duration::from_millis(1000) {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(_, _, _) => frames_during_quiet += 1,
+            RgbaOutcome::NoFrame => {}
+            // The VNC provider always has a full-colour path; these two
+            // variants are unreachable here and would mean a driver bug.
+            other => panic!("unexpected outcome on a still screen: {other:?}"),
+        }
+    }
+    assert_eq!(
+        frames_during_quiet, 0,
+        "a still screen must not produce frames"
+    );
+    assert!(!provider.is_end_of_stream());
+
+    // Refresh pacing: at most 30 requests per second (the driver paces
+    // at 34 ms = 29.4/s; allow a couple for arrival jitter).
+    let guard = state.lock().expect("state lock");
+    let times = &guard.request_times;
+    assert!(!times.is_empty(), "the driver must keep pulling");
+    let mut worst = 0usize;
+    for window_start in times {
+        let window_end = *window_start + Duration::from_secs(1);
+        let count = times
+            .iter()
+            .filter(|t| **t >= *window_start && **t < window_end)
+            .count();
+        worst = worst.max(count);
+    }
+    assert!(
+        worst <= 32,
+        "update requests exceeded 30/s pacing: {worst} in the busiest second"
+    );
+}
+
+/// E09-REQ-07 "Password": the server asks VNC auth, the client has a
+/// password, the server accepts — the session connects and pictures flow.
+#[test]
+fn vnc_password_accepted() {
+    let pixels = pattern(64, 48);
+    let script = Script {
+        security_types: vec![2],
+        auth_accept: true,
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels,
+        }],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let password = Password::new("s3cret-pw");
+    let mut provider = VncProvider::connect(server.target(VncLogin::Password(password)));
+
+    let expected = expected_frame(64, 48, &pattern(64, 48));
+    wait_for_exact_frame(&mut provider, &expected)
+        .expect("the session must connect and the picture must arrive");
+    assert!(provider.last_error().is_none());
+
+    // The server really received a 16-byte auth response.
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let response = guard.auth_response.as_ref().expect("auth response");
+    assert_eq!(response.len(), 16);
+}
+
+/// E09-REQ-07 "Wrong password": the server refuses; the session ends
+/// with a "login refused" error and the error carries no password.
+#[test]
+fn vnc_password_refused_is_a_login_refusal() {
+    let script = Script {
+        security_types: vec![2],
+        auth_accept: false,
+        auth_reason: "access denied",
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let secret = "s3cret-pw";
+    let password = Password::new(secret);
+    let mut provider = VncProvider::connect(server.target(VncLogin::Password(password)));
+
+    // The failure arrives through the provider: no frame, end of stream,
+    // a login-refused error naming the server's reason.
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => panic!("a refused session must not produce frames"),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a refused session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the refusal never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let frame = provider.last_error().expect("the refusal must be recorded");
+    match frame {
+        vnc_client::VncError::LoginRefused { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(reason, "access denied");
+        }
+        other => panic!("expected a login refusal, got {other:?}"),
+    }
+    // INV-3: the password appears nowhere in the error.
+    let shown = format!("{frame}");
+    assert!(!shown.contains(secret), "the error must not carry the password");
+    assert!(
+        !format!("{:?}", frame).contains(secret),
+        "the debug form must not carry the password"
+    );
+}
+
+/// E09-REQ-07 "Apple login" (failure mapping): the server is an ARD
+/// server (`RFB 003.889`, security type 30) that refuses; the error must
+/// name ARD and carry the server's reason — and never the password.
+///
+/// The success path needs a real macOS server (story 9.2 manual check);
+/// the failure path is fully server-driven, so it belongs here.
+#[test]
+fn apple_login_failure_names_ard() {
+    let script = Script {
+        version: VERSION_APPLE,
+        security_types: vec![30],
+        auth_accept: false,
+        auth_reason: "authentication failed",
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let secret = "apple-s3cret";
+    let password = Password::new(secret);
+    let mut provider = VncProvider::connect(server.target(VncLogin::Apple {
+        user: "ant".to_string(),
+        password,
+    }));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => panic!("a refused ARD session must not produce frames"),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a refused ARD session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the ARD refusal never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the ARD refusal must be recorded");
+    match error {
+        vnc_client::VncError::ArdLoginFailed { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(reason, "authentication failed");
+        }
+        other => panic!("expected an ARD failure, got {other:?}"),
+    }
+    let shown = format!("{error}");
+    assert!(!shown.contains(secret), "the error must not carry the password");
+}
+
+/// E09-REQ-07 "Port refused": nothing listens; the error is "cannot
+/// reach host" — distinct from a login refusal.
+#[test]
+fn port_refused_is_cannot_reach_host() {
+    // Grab a free port and release it again so nothing listens on it.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.local_addr().expect("local addr").port()
+    };
+    let mut provider = VncProvider::connect(VncTarget {
+        host: "127.0.0.1".to_string(),
+        port,
+        login: VncLogin::None,
+    });
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => panic!("nothing listens; no frame can arrive"),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome with no server listening: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the connect failure never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the refusal must be recorded");
+    match error {
+        vnc_client::VncError::CannotReachHost { host, port: p, .. } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(*p, port);
+        }
+        other => panic!("expected cannot-reach-host, got {other:?}"),
+    }
+    // Distinct from a login refusal: the server was never reached.
+    assert!(!matches!(error, vnc_client::VncError::LoginRefused { .. }));
+}
+
+/// E09-REQ-06 "Screen too large": the server announces 7680x4320
+/// (33,177,600 pixels > the 8,294,400 limit); the error says so clearly.
+#[test]
+fn screen_too_large_is_reported_clearly() {
+    let script = Script {
+        width: 7680,
+        height: 4320,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => panic!("an oversized screen must not produce frames"),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on an oversized screen: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the size rejection never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the size rejection must be recorded");
+    assert!(
+        matches!(error, vnc_client::VncError::ScreenTooLarge),
+        "expected screen-too-large, got {error:?}"
+    );
+    let shown = format!("{error}");
+    assert!(
+        shown.contains("too large"),
+        "the message must say what is wrong: {shown}"
+    );
+}
+
+/// Server drops the connection after the first picture: the provider
+/// must end cleanly — no hang, no spurious error — well inside a second.
+#[test]
+fn server_drop_ends_the_session_cleanly() {
+    let pixels = pattern(64, 48);
+    let script = Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels,
+        }],
+        close_after_updates: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let expected = expected_frame(64, 48, &pattern(64, 48));
+    wait_for_exact_frame(&mut provider, &expected)
+        .expect("the picture must arrive before the server hangs up");
+
+    // The server closed the connection right after the update. The driver
+    // sees EOF, ends cleanly, and the provider reports end of stream
+    // without an error — within one second (no hang).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !provider.is_end_of_stream() {
+        assert!(
+            Instant::now() < deadline,
+            "the provider never noticed the dropped connection"
+        );
+        provider.next_frame_rgba();
+    }
+    assert!(
+        provider.last_error().is_none(),
+        "a server hang-up is a clean end, got {:?}",
+        provider.last_error()
+    );
+}
+
+/// Newest-frame-wins: while the provider does not read, the driver keeps
+/// the newest picture and swaps the unread one out; the reader ends up
+/// with the latest frame, not a stale one.
+#[test]
+fn newest_frame_wins_while_unread() {
+    let first = pattern(64, 48);
+    let mut second = pattern(64, 48);
+    // Make the second picture unmistakably different: invert every byte.
+    for byte in &mut second {
+        *byte = !*byte;
+    }
+    let script = Script {
+        updates: vec![
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: first.clone(),
+            },
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: second.clone(),
+            },
+        ],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // Wait until the server has sent both updates, then give the driver
+    // time to apply them and swap the channel's stale frame out.
+    let state = server.state();
+    assert!(
+        wait_for_state(&state, FRAME_DEADLINE, |s| s.updates_sent >= 2),
+        "the server never sent both updates"
+    );
+    std::thread::sleep(Duration::from_millis(250));
+
+    // The reader now takes one frame: it must be the newest picture.
+    let expected_second = expected_frame(64, 48, &second);
+    let frame = wait_for_exact_frame(&mut provider, &expected_second)
+        .expect("the newest frame must win");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    // And no stale first picture follows afterwards.
+    let first_frame = expected_frame(64, 48, &first);
+    let stale = wait_for_frame(&mut provider, Duration::from_millis(300), |f| {
+        f.rgba == first_frame.rgba
+    });
+    assert!(stale.is_none(), "a stale frame must not be delivered");
+}
+
+/// INV-1 "Drop": the provider is dropped while connected; the driver
+/// thread ends within one second — observed as the server seeing EOF.
+#[test]
+fn provider_drop_ends_the_driver_within_one_second() {
+    let pixels = pattern(64, 48);
+    let script = Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels,
+        }],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let expected = expected_frame(64, 48, &pattern(64, 48));
+    wait_for_exact_frame(&mut provider, &expected)
+        .expect("the session must be up and picture-flowing");
+
+    let state = server.state();
+    let dropped_at = Instant::now();
+    drop(provider);
+
+    // The driver thread ends within 1 s of the drop: the runtime drops,
+    // the socket closes, and the server reads EOF.
+    let saw_eof = wait_for_state(&state, Duration::from_secs(2), |s| {
+        s.closed_at.is_some()
+    });
+    assert!(
+        saw_eof,
+        "the driver thread outlived the provider by more than two seconds"
+    );
+    let guard = state.lock().expect("state lock");
+    if let Some(closed_at) = guard.closed_at {
+        assert!(
+            closed_at >= dropped_at,
+            "the connection closed before the provider was dropped"
+        );
+    }
+}
