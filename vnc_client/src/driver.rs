@@ -675,6 +675,10 @@ mod tests {
 /// paced per R2). Ends when the connection ends, the provider is dropped
 /// (`stop`), or a server error arrives; failures go out as
 /// [`DriverMessage::Failed`].
+// Eight arguments is the honest shape: the VNC connection, the frame channel
+// (tx/rx), the stop flag, the frame pacing and the input session (slot,
+// generation, receiver). Precedent: overlay.rs.
+#[allow(clippy::too_many_arguments)]
 async fn stream_session(
     client: vnc::VncClient,
     tx: Sender<DriverMessage>,
@@ -1076,7 +1080,7 @@ fn coalesce_input(batch: Vec<VncInput>) -> Vec<VncInput> {
             // pointer: a following pointer supersedes it.
             let superseded = batch
                 .get(index + 1)
-                .map_or(false, |next| matches!(next, VncInput::Pointer { .. }));
+                .is_some_and(|next| matches!(next, VncInput::Pointer { .. }));
             if !superseded {
                 out.push(message.clone());
             }
