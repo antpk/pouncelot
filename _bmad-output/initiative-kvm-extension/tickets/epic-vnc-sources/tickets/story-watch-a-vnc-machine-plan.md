@@ -3,8 +3,8 @@ title: 'Watch a VNC machine'
 type: feature
 ticket: 2
 created: '2026-12-21'
-status: ready-for-dev
-baseline_revision: ''
+status: in-progress
+baseline_revision: '438ad1067e60e949088f9863799b10421730dea1'
 route: full
 route_source: pinned
 risk: medium
@@ -64,7 +64,7 @@ Lines checked at e743c37; they move as tasks land, so grep.
 
 - `pouncelot-config/src/lib.rs` -- `GameStreamConfig` (pattern for `VncConfig`), `ConfigDevice` 224 (`gamestream` field), `SourceKind` + `kind()`, `validate_all` source check (~1310), `SecretsConfig`.
 - `device_manager/src/config.rs` -- `load_config` source checks (~134-190).
-- `vnc_client` (story 9.5) -- `VncTarget`, `VncProvider::connect`, `last_error()`; `device_manager::{Password, SecretStore}` (story 9.4).
+- `vnc_client` (story 9.5) -- `VncTarget`, `VncProvider::connect`, `error_handle()` (a cloneable `VncErrorHandle` that still reads the driver's error after the provider is moved into `VideoCapture`; `last_error()` reads the same slot); `device_manager::{Password, SecretStore}` (story 9.4).
 - `cli_interface/src/main.rs` -- `create_capture_for_feed` 283, `try_start_gamestream` 493, `reconnect_network_feed` 661 (GameStream only today), `setup_failure_parks_reconnect` 253, `switch_capture_for_feed` 782, capture loop `EndOfStream if network_feed.is_some()` arm (~1600), auto-reconnect gate (~1426). `network_feed` holds the GameStream session; a VNC source needs its own small state (the provider owns the connection).
 - `cli_interface/src/network_feed.rs` -- `ReconnectBackoff` 538, `IdleProvider` 515.
 - `windowing/src/network_status.rs` -- `NetworkFeedStatus` 18 and `display()`.
@@ -90,6 +90,8 @@ Lines checked at e743c37; they move as tasks land, so grep.
 ## Implementation Notes
 
 ## Plan Change Log
+
+- C1 (2026-12-21, before build, from the story 9.5 review): read the driver's error through `VncProvider::error_handle()`, taken before the provider is boxed into `VideoCapture` (`last_error()` is unreachable after that). Two driver facts to handle: end of stream with no error means the connection was lost (server closed, crashed or the network dropped) and is retried with backoff like `CannotReachHost`/`Protocol`; a mid-session resize past the size limit arrives as `Protocol`, and the reconnect then fails with `ScreenTooLarge`, which parks. Only `LoginRefused`, `ArdLoginFailed` and `ScreenTooLarge` park.
 
 ## Review Triage Log
 
