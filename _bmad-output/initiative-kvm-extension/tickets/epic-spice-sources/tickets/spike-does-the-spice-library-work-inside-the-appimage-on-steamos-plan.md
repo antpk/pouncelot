@@ -24,9 +24,13 @@ no CH9329 code involved, so INV-5 holds).
 - **Leaving out USB, smartcard and folder sharing: yes, by building spice-gtk ourselves** with meson options
   off. Removing their libraries from a stock build is not possible, because `libspice-client-glib` links them
   directly (the loader fails at start).
-- **SteamOS step is still to do** (needs the owner's go-ahead; my-desktop was off and untouched, no ssh).
-  Until then the claim "runs on SteamOS" is the clean-container result plus one named host dependency (libdrm,
-  see risks).
+- **SteamOS step: GO (2026-12-21, owner approved).** `spice-probe-minimal-x86_64.AppImage` ran on my-desktop
+  (SteamOS 3.10.3, glibc 2.44) against `qemu-system-x86_64 -spice port=5930,disable-ticketing=on -vga qxl` on
+  my-workstation and wrote a real 720x400 picture (SeaBIOS/iPXE text, `results/steamos-minimal.png`), exit 0. It
+  passed both plain and with the isolation variables set (`GIO_MODULE_DIR` empty, `GST_PLUGIN_*` at `/nonexistent`,
+  `GST_REGISTRY_1_0` in /tmp). libdrm came from the host as expected. The connection went through an ssh tunnel
+  (my-workstation's ufw blocks port 5930); that changes nothing for the library test. Test files removed afterwards;
+  the user's install and config were not touched.
 
 Recommendation: adopt the minimal custom build. It costs one extra Dockerfile stage but shrinks the added
 size by 43% and removes about a dozen LGPL/GPL-licensed or security-relevant libraries (USB, smartcard, PC/SC,
@@ -126,6 +130,8 @@ version, out of the process. Without them it still worked in the clean container
 plugins was not tried.
 
 ## Licence note
+
+**Owner decision (2026-12-21):** shipping the LGPL licence text plus a notice naming spice-gtk 0.43, its source URL and build options is enough; the source archive does not have to travel with the AppImage. Keep the Dockerfile stage in the repo as the build instructions.
 
 - spice-gtk (`libspice-client-glib`) is **LGPL-2.1-or-later**; its bundled `spice-common` is also LGPL-2.1+; the
   keycode tables come from keycodemapdb (BSD/GPL-2, generated tables only). Shared linking inside an AppImage keeps the
