@@ -41,6 +41,13 @@ pub struct VncTarget {
     pub port: u16,
     /// Login method and credentials.
     pub login: VncLogin,
+    /// Cap on the driver's refresh requests and frames per second, in
+    /// frames per second (story 9.2 review R2): the driver paces both at
+    /// `1 / max_fps` so the pull matches the rate Pouncelot displays at —
+    /// callers pass `app_config.pipeline.fps` (default 60). The driver
+    /// clamps the value into 1..=120 itself, so an out-of-range field can
+    /// never divide by zero or run the pull loose.
+    pub max_fps: u32,
 }
 
 /// The login method of a [`VncTarget`].
@@ -274,9 +281,9 @@ impl VideoCaptureProvider for VncProvider {
     }
 
     fn waits_for_frames(&self) -> bool {
-        // The driver thread paces its own reads (refresh requests at 30/s,
-        // frames at 60/s); the capture loop must not add its idle sleep on
-        // top (plan Code Map).
+        // The driver thread paces its own reads (refresh requests and
+        // frames at the target's `max_fps`; story 9.2 review R2); the
+        // capture loop must not add its idle sleep on top (plan Code Map).
         true
     }
 }

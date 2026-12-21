@@ -12,16 +12,18 @@
 //! so an update split across TCP reads is never shown half-drawn, however
 //! long the gap (story 9.5 review D). If the screen is dirty, no update is
 //! in progress and at least one pixel rectangle has arrived since connect
-//! (story 9.5 review F), hand out exactly one frame (at most 60 per second).
-//! Update requests follow the updates (story 9.2 review R): one request
-//! stays outstanding — vnc-rs' own connect-time full-screen one first — and
-//! the next `X11Event::Refresh` goes out when the update ends, never sooner
-//! than 34 ms after the previous request (at most 30 per second,
-//! E09-REQ-06) and never skipped: an end that arrives early waits out the
-//! remainder. While a request is outstanding and nothing has arrived for
-//! 1 s, it is re-sent (keepalive), so a dropped request or a server that
-//! ignores requests on a still screen cannot stall the pull. While the
-//! screen is still nothing is sent.
+//! (story 9.5 review F), hand out exactly one frame (at most `max_fps` per
+//! second). Update requests follow the updates (story 9.2 review R, paced
+//! per story 9.2 review R2): one request stays outstanding — vnc-rs' own
+//! connect-time full-screen one first — and the next `X11Event::Refresh`
+//! goes out when the update ends, never sooner than `1 / max_fps` after the
+//! previous request and never skipped: an end that arrives early waits out
+//! the remainder. `max_fps` comes from the target (callers pass
+//! `app_config.pipeline.fps`, the rate Pouncelot displays at) and is
+//! clamped into 1..=120 here. While a request is outstanding and nothing
+//! has arrived for 1 s, it is re-sent (keepalive), so a dropped request or
+//! a server that ignores requests on a still screen cannot stall the pull.
+//! While the screen is still nothing is sent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,11 +46,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// re-checks the stop flag. INV-1 needs the thread to end within 1 s of the
 /// provider being dropped; this bounds the blind window at 100 ms.
 const EVENT_WAIT: Duration = Duration::from_millis(100);
-/// Refresh requests are paced to at most 30 per second (E09-REQ-06);
-/// 34 ms gives 29.4/s, safely under the cap. The next request goes out when
-/// the previous update ends, but never sooner than this after the previous
-/// request (story 9.2 review R).
-const REFRESH_INTERVAL: Duration = Duration::from_millis(34);
+/// The rate range [`clamp_max_fps`] accepts (story 9.2 review R2): the
+/// pipeline config validates `pipeline.fps` into 1..=120, and the driver
+/// clamps into the same range itself so a bad value can never divide by
+/// zero (0) or pace the pull to a crawl (an oversized value).
+const MAX_FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=120;
 /// Keepalive for the outstanding update request (story 9.2 review R):
 /// while a request is outstanding and no answer to it has arrived since it
 /// went out, it is re-sent this long after the last send — a dropped request or
@@ -56,10 +58,23 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(34);
 /// must not stall the pull. Long enough that a slow-but-alive server (the
 /// 2011 Mac answers in ~600 ms) is never double-booked with a re-send.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-/// Frames are sent at most 60 per second (plan Design Notes); 17 ms gives
-/// 58.8/s. A frame withheld by this cap stays dirty and goes out with the
-/// next batch — nothing is lost, only paced.
-const FRAME_INTERVAL: Duration = Duration::from_millis(17);
+
+/// Clamp a configured frame rate into the driver's supported range
+/// (story 9.2 review R2), so the interval below can never divide by zero.
+fn clamp_max_fps(max_fps: u32) -> u32 {
+    max_fps.clamp(*MAX_FPS_RANGE.start(), *MAX_FPS_RANGE.end())
+}
+
+/// The per-session pacing interval (story 9.2 review R2): one second over
+/// the clamped `max_fps`. It is both the minimum gap between refresh
+/// requests and the minimum gap between frames — the pull is paced at the
+/// rate Pouncelot displays at (the caller passes
+/// `app_config.pipeline.fps`), replacing story 9.2 review R's fixed 30/s.
+/// A frame or request withheld by the cap stays pending and goes out with
+/// the next batch — nothing is lost, only paced.
+fn session_interval(max_fps: u32) -> Duration {
+    Duration::from_secs(1) / clamp_max_fps(max_fps)
+}
 /// RFB handshake deadline (story 9.5 review A): vnc-rs' `try_start()` has no
 /// timeout of its own, so a server that accepts the TCP connection but never
 /// sends its greeting would hang the driver thread forever. After this long
@@ -167,14 +182,15 @@ async fn stop_watcher(stop: &AtomicBool) {
 /// next one is due; while one is outstanding and nothing has arrived since
 /// it went out, the keepalive re-send; and — while the screen is dirty —
 /// the time until the next frame is due. Waking at the soonest deadline
-/// keeps a responsive server above the 60/s frame cap instead of the fixed
-/// 100 ms poll.
+/// keeps a responsive server at the configured `max_fps` pace instead of
+/// the fixed 100 ms poll.
 fn next_event_wait(
     last_request: Instant,
     last_frame: Instant,
     request_outstanding: bool,
     quiet_since_send: bool,
     dirty: bool,
+    interval: Duration,
 ) -> Duration {
     let mut wait = EVENT_WAIT;
     if request_outstanding {
@@ -187,12 +203,12 @@ fn next_event_wait(
                 wait = wait.min(until);
             }
         }
-    } else if let Some(until) = REFRESH_INTERVAL.checked_sub(last_request.elapsed()) {
+    } else if let Some(until) = interval.checked_sub(last_request.elapsed()) {
         // The next request is due this long after the previous one.
         wait = wait.min(until);
     }
     if dirty {
-        if let Some(until) = FRAME_INTERVAL.checked_sub(last_frame.elapsed()) {
+        if let Some(until) = interval.checked_sub(last_frame.elapsed()) {
             wait = wait.min(until);
         }
     }
@@ -211,6 +227,9 @@ async fn run_session(
 ) {
     let host = target.host.clone();
     let port = target.port;
+    // The pacing cap (story 9.2 review R2) is read before `login` moves the
+    // target: the driver paces its requests and frames at this rate.
+    let max_fps = target.max_fps;
     // Clones for the failure path: the session moves the originals into
     // `stream_session`, and a session that failed before (or inside) it must
     // still report through the channel.
@@ -255,7 +274,7 @@ async fn run_session(
         }
     };
 
-    match stream_session(client, tx, rx, stop).await {
+    match stream_session(client, tx, rx, stop, max_fps).await {
         Ok(()) => {
             debug!("VNC driver for {host}:{port} ended cleanly");
         }
@@ -536,18 +555,52 @@ mod tests {
             other => panic!("expected a login refusal, got {other:?}"),
         }
     }
+
+    /// Story 9.2 review R2: a configured rate outside the driver's range
+    /// is clamped, never used as-is — 0 can never divide by zero and an
+    /// oversized value cannot pace the pull to a crawl.
+    #[test]
+    fn max_fps_is_clamped_into_the_supported_range() {
+        assert_eq!(clamp_max_fps(0), 1);
+        assert_eq!(clamp_max_fps(500), 120);
+        // In-range values pass through untouched.
+        assert_eq!(clamp_max_fps(1), 1);
+        assert_eq!(clamp_max_fps(60), 60);
+        assert_eq!(clamp_max_fps(120), 120);
+    }
+
+    /// Story 9.2 review R2: the pacing interval is one second over the
+    /// clamped rate, for both the request gap and the frame gap.
+    #[test]
+    fn session_interval_is_one_second_over_the_clamped_rate() {
+        assert_eq!(
+            session_interval(60),
+            Duration::from_secs(1) / 60,
+            "60 fps paces at ~16.7 ms"
+        );
+        assert_eq!(
+            session_interval(20),
+            Duration::from_secs(1) / 20,
+            "20 fps paces at 50 ms"
+        );
+        // The clamp keeps the interval finite and sane at the edges.
+        assert_eq!(session_interval(0), Duration::from_secs(1));
+        assert_eq!(session_interval(500), Duration::from_secs(1) / 120);
+    }
 }
 
 /// The event loop: batch events, keep the screen, hand out frames, and keep
 /// exactly one update request outstanding — the next one follows the end of
-/// the previous update, paced (story 9.2 review R). Ends when the connection
-/// ends, the provider is dropped (`stop`), or a server error arrives;
-/// failures go out as [`DriverMessage::Failed`].
+/// the previous update, paced at `max_fps` per second (story 9.2 review R,
+/// paced per R2). Ends when the connection ends, the provider is dropped
+/// (`stop`), or a server error arrives; failures go out as
+/// [`DriverMessage::Failed`].
 async fn stream_session(
     client: vnc::VncClient,
     tx: Sender<DriverMessage>,
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
+    max_fps: u32,
 ) -> Result<(), VncError> {
     let mut screen = ScreenImage::new();
     // Story 9.5 review F: do not emit a frame until the first pixel
@@ -566,9 +619,10 @@ async fn stream_session(
     // sent by the time the session starts — treat it as outstanding.
     let mut request_outstanding = true;
     // When the last request went out (the connect-time one counts as sent
-    // now); the next request is never sooner than REFRESH_INTERVAL after
-    // it, so an update that ends early waits out the remainder instead of
-    // sending loose or skipping the slot.
+    // now); the next request is never sooner than `interval` (1 s over the
+    // clamped `max_fps`, story 9.2 review R2) after it, so an update that
+    // ends early waits out the remainder instead of sending loose or
+    // skipping the slot.
     let mut last_request = Instant::now();
     // Story 9.2 review R: the outstanding request has had no answer at
     // all since it went out — no pixel rectangle and no update end. The
@@ -578,8 +632,13 @@ async fn stream_session(
     // cannot suppress the keepalive of a request the server never
     // answers.
     let mut quiet_since_send = true;
+    // Story 9.2 review R2: one pacing interval for the whole session —
+    // 1 s over the clamped `max_fps` — used for both the minimum gap
+    // between refresh requests and the minimum gap between frames, so the
+    // pull runs at the rate Pouncelot displays at instead of a fixed 30/s.
+    let interval = session_interval(max_fps);
     let mut last_frame = Instant::now()
-        .checked_sub(FRAME_INTERVAL)
+        .checked_sub(interval)
         .unwrap_or_else(Instant::now);
 
     loop {
@@ -589,11 +648,12 @@ async fn stream_session(
         }
         // Hand out one frame per batch, only when something changed, at
         // least one pixel rectangle has arrived (story 9.5 review F), at
-        // most 60/s. A frame withheld by the cap stays dirty.
+        // most `max_fps`/s (story 9.2 review R2). A frame withheld by the
+        // cap stays dirty.
         if screen.is_dirty()
             && pixels_seen
             && !mid_update
-            && last_frame.elapsed() >= FRAME_INTERVAL
+            && last_frame.elapsed() >= interval
         {
             if let Some((width, height, rgba)) = screen.take_frame() {
                 send_latest(
@@ -608,18 +668,19 @@ async fn stream_session(
                 last_frame = Instant::now();
             }
         }
-        // Ask for the next update (story 9.2 review R): one request stays
-        // outstanding — the next one goes out when the previous update
-        // ended, never sooner than REFRESH_INTERVAL after the previous
-        // request (E09-REQ-06), waiting out the remainder rather than
-        // skipping the slot. While the request is outstanding and no
-        // answer to it has arrived since it went out, it is re-sent after
-        // KEEPALIVE_INTERVAL: a dropped request or a server that ignores
-        // incremental requests on a still screen must not stall the pull.
+        // Ask for the next update (story 9.2 review R, paced per R2): one
+        // request stays outstanding — the next one goes out when the
+        // previous update ended, never sooner than `interval` (1 s over the
+        // clamped `max_fps`, E09-REQ-06) after the previous request,
+        // waiting out the remainder rather than skipping the slot. While
+        // the request is outstanding and no answer to it has arrived since
+        // it went out, it is re-sent after KEEPALIVE_INTERVAL: a dropped
+        // request or a server that ignores incremental requests on a still
+        // screen must not stall the pull.
         let request_due = if request_outstanding {
             quiet_since_send && last_request.elapsed() >= KEEPALIVE_INTERVAL
         } else {
-            last_request.elapsed() >= REFRESH_INTERVAL
+            last_request.elapsed() >= interval
         };
         if request_due {
             // Story 9.5 review B: a server that stops reading would make
@@ -670,6 +731,7 @@ async fn stream_session(
             request_outstanding,
             quiet_since_send,
             screen.is_dirty() && !mid_update,
+            interval,
         );
         let received = tokio::select! {
             event = client.recv_event() => event,
@@ -702,7 +764,7 @@ async fn stream_session(
                         mid_update = false;
                         // Story 9.2 review R: the update the outstanding
                         // request asked for is complete. The next request
-                        // is due now — at least REFRESH_INTERVAL after the
+                        // is due now — at least `interval` after the
                         // previous one, checked at the top of the loop.
                         quiet_since_send = false;
                         request_outstanding = false;
@@ -726,9 +788,9 @@ async fn stream_session(
 }
 
 /// Flush the last dirty picture before the session ends (story 9.5 review
-/// E): when the server closes, the screen may still hold a picture the 60/s
-/// frame cap withheld. `send_latest` is a no-op if the provider is already
-/// gone, so this is safe on every end path.
+/// E): when the server closes, the screen may still hold a picture the
+/// `max_fps` frame cap withheld. `send_latest` is a no-op if the provider
+/// is already gone, so this is safe on every end path.
 fn flush_last_frame(
     screen: &mut ScreenImage,
     incomplete: bool,

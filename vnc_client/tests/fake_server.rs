@@ -236,11 +236,23 @@ impl FakeServer {
         self.gate.store(true, Ordering::Relaxed);
     }
 
+    /// The default target for the functional tests: the app's default
+    /// display rate (`pipeline.fps` defaults to 60, story 9.2 review R2).
+    /// Tests that assert a specific request or frame rate pin an explicit
+    /// cap with [`FakeServer::target_with_max_fps`].
     fn target(&self, login: VncLogin) -> VncTarget {
+        self.target_with_max_fps(login, 60)
+    }
+
+    /// A target paced at an explicit `max_fps` (story 9.2 review R2): the
+    /// driver paces its refresh requests and frames at `1 / max_fps`,
+    /// clamped into 1..=120 inside the driver.
+    fn target_with_max_fps(&self, login: VncLogin, max_fps: u32) -> VncTarget {
         VncTarget {
             host: "127.0.0.1".to_string(),
             port: self.port,
             login,
+            max_fps,
         }
     }
 
@@ -849,6 +861,22 @@ fn wait_for_state(
     }
 }
 
+/// The largest number of timestamps falling in any sliding one-second
+/// window — the pacing bound the rate tests assert on (story 9.2 reviews
+/// R and R2).
+fn worst_one_second_window(times: &[Instant]) -> usize {
+    let mut worst = 0usize;
+    for window_start in times {
+        let window_end = *window_start + Duration::from_secs(1);
+        let count = times
+            .iter()
+            .filter(|t| **t >= *window_start && **t < window_end)
+            .count();
+        worst = worst.max(count);
+    }
+    worst
+}
+
 // ---------------------------------------------------------------------------
 // The matrix rows
 // ---------------------------------------------------------------------------
@@ -1138,7 +1166,10 @@ fn still_screen_sends_nothing_and_paces_refreshes() {
         ..Script::new()
     };
     let server = FakeServer::start(script);
-    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+    // An explicit max_fps = 30 (story 9.2 review R2): this test's pacing
+    // bound below is written for the 30/s rate.
+    let mut provider =
+        VncProvider::connect(server.target_with_max_fps(VncLogin::None, 30));
 
     // Wait for the picture first, then measure the quiet period.
     let state = server.state();
@@ -1164,22 +1195,14 @@ fn still_screen_sends_nothing_and_paces_refreshes() {
     );
     assert!(!provider.is_end_of_stream());
 
-    // Refresh pacing: at most 30 requests per second (the driver paces
-    // at 34 ms = 29.4/s). The bound is 31 — one jitter slot above the
-    // 29.4/s the driver actually sends — so a pacing regression that let
-    // the requests run loose still fails (story 9.5 review N).
+    // Refresh pacing at the test's explicit max_fps = 30 (story 9.2
+    // review R2): the driver paces at 1/30 s = 33.3 ms = 30/s. The bound
+    // is 31 — one jitter slot above — so a pacing regression that let the
+    // requests run loose still fails (story 9.5 review N).
     let guard = state.lock().expect("state lock");
     let times = &guard.request_times;
     assert!(!times.is_empty(), "the driver must keep pulling");
-    let mut worst = 0usize;
-    for window_start in times {
-        let window_end = *window_start + Duration::from_secs(1);
-        let count = times
-            .iter()
-            .filter(|t| **t >= *window_start && **t < window_end)
-            .count();
-        worst = worst.max(count);
-    }
+    let worst = worst_one_second_window(times);
     assert!(
         worst <= 31,
         "update requests exceeded 30/s pacing: {worst} in the busiest second"
@@ -1332,6 +1355,8 @@ fn port_refused_is_cannot_reach_host() {
         host: "127.0.0.1".to_string(),
         port,
         login: VncLogin::None,
+        // Never used: nothing listens, so the session never starts.
+        max_fps: 60,
     });
 
     let deadline = Instant::now() + FRAME_DEADLINE;
@@ -1651,8 +1676,9 @@ fn silent_server_alone_times_out_the_handshake() {
 #[test]
 fn responsive_server_yields_at_least_twenty_frames_per_second() {
     let pixels = pattern(64, 48);
-    // Enough updates to outlast the one-second counting window at the
-    // driver's 34 ms refresh pace (45 * 34 ms = 1.5 s).
+    // An explicit max_fps = 30 (story 9.2 review R2): enough updates to
+    // outlast the one-second counting window at the driver's 33.3 ms
+    // refresh pace (45 * 33.3 ms = 1.5 s).
     let updates: Vec<Update> = (0..45)
         .map(|_| Update::Raw {
             x: 0,
@@ -1667,7 +1693,8 @@ fn responsive_server_yields_at_least_twenty_frames_per_second() {
         ..Script::new()
     };
     let server = FakeServer::start(script);
-    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+    let mut provider =
+        VncProvider::connect(server.target_with_max_fps(VncLogin::None, 30));
 
     let start = Instant::now();
     let mut frames = 0usize;
@@ -1897,15 +1924,16 @@ fn slow_server_sees_one_request_per_update() {
     );
 }
 
-/// Story 9.2 review R + E09-REQ-06: a server that answers every request at
-/// once must still see at most 30 requests per second. The end-driven
-/// schedule paces the next request at least REFRESH_INTERVAL after the
-/// previous one, waiting out the remainder instead of sending loose.
+/// Story 9.2 review R + E09-REQ-06, paced per review R2: a server that
+/// answers every request at once must still see at most the configured
+/// rate — here an explicit max_fps = 30 — per second. The end-driven
+/// schedule paces the next request at least 1/max_fps after the previous
+/// one, waiting out the remainder instead of sending loose.
 #[test]
 fn instant_server_stays_under_thirty_requests_per_second() {
     let pixels = pattern(64, 48);
-    // Enough updates to outlast the counting window at the 34 ms pace
-    // (60 * 34 ms ≈ 2 s).
+    // Enough updates to outlast the counting window at the 33.3 ms pace
+    // (60 * 33.3 ms ≈ 2 s).
     let updates: Vec<Update> = (0..60)
         .map(|_| Update::Raw {
             x: 0,
@@ -1920,7 +1948,8 @@ fn instant_server_stays_under_thirty_requests_per_second() {
         ..Script::new()
     };
     let server = FakeServer::start(script);
-    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+    let mut provider =
+        VncProvider::connect(server.target_with_max_fps(VncLogin::None, 30));
 
     // Let the pull run for a good second and a half, reading frames so
     // the session is exercised the way the pipeline uses it.
@@ -1943,22 +1972,139 @@ fn instant_server_stays_under_thirty_requests_per_second() {
         "the driver must keep pulling against an instant server: only {} requests in 1.5 s",
         times.len()
     );
-    // Sliding 1 s windows: at the 34 ms pace the busiest window holds 30;
-    // 31 leaves one jitter slot above, the same bound the still-screen
+    // Sliding 1 s windows: at the 33.3 ms pace the busiest window holds
+    // 30; 31 leaves one jitter slot above, the same bound the still-screen
     // test uses, so a pacing regression that let the requests run loose
     // still fails.
-    let mut worst = 0usize;
-    for window_start in times {
-        let window_end = *window_start + Duration::from_secs(1);
-        let count = times
-            .iter()
-            .filter(|t| **t >= *window_start && **t < window_end)
-            .count();
-        worst = worst.max(count);
-    }
+    let worst = worst_one_second_window(times);
     assert!(
         worst <= 31,
         "update requests exceeded 30/s pacing: {worst} in the busiest second"
+    );
+}
+
+/// Story 9.2 review R2: with an explicit `max_fps = 20`, an instantly
+/// answered server sees at most 20 refresh requests and 20 frames per
+/// second — the pull is paced at the configured display rate, not at a
+/// fixed 30/s. Both bounds are one jitter slot above the cap.
+#[test]
+fn max_fps_20_caps_requests_and_frames_at_the_configured_rate() {
+    let pixels = pattern(64, 48);
+    // Enough updates to outlast the counting window at the 50 ms pace
+    // (45 * 50 ms = 2.25 s).
+    let updates: Vec<Update> = (0..45)
+        .map(|_| Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        })
+        .collect();
+    let script = Script {
+        updates,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider =
+        VncProvider::connect(server.target_with_max_fps(VncLogin::None, 20));
+
+    // Let the pull run for a second and a half, recording when frames
+    // arrive so the frame cap is checked the way the pipeline sees it.
+    let mut frame_times: Vec<Instant> = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => frame_times.push(Instant::now()),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome while pacing requests: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+    }
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let requests = guard.request_times.len();
+    // The pull keeps flowing at the configured rate (20/s ≈ 30 in 1.5 s);
+    // the loose lower bound only guards against a stalled pull.
+    assert!(
+        requests >= 15,
+        "the driver must keep pulling at max_fps = 20: only {requests} requests in 1.5 s"
+    );
+    let worst_requests = worst_one_second_window(&guard.request_times);
+    assert!(
+        worst_requests <= 21,
+        "refresh requests exceeded the max_fps = 20 cap: {worst_requests} in the busiest second"
+    );
+    let worst_frames = worst_one_second_window(&frame_times);
+    assert!(
+        worst_frames <= 21,
+        "frames exceeded the max_fps = 20 cap: {worst_frames} in the busiest second"
+    );
+    assert!(
+        frame_times.len() >= 10,
+        "frames must flow at the configured rate: only {} in 1.5 s",
+        frame_times.len()
+    );
+}
+
+/// Story 9.2 review R2: with the app's default display rate
+/// (`max_fps = 60`), an instantly answered server sees clearly more than
+/// 30 requests in a second and a half — the pull is no longer capped at
+/// the old fixed 30/s — while the busiest sliding second still stays at
+/// or under the configured cap.
+#[test]
+fn max_fps_60_keeps_the_pull_flowing_above_thirty_per_second() {
+    let pixels = pattern(64, 48);
+    // Enough updates to outlast the counting window at the 16.7 ms pace
+    // (120 * 16.7 ms ≈ 2 s).
+    let updates: Vec<Update> = (0..120)
+        .map(|_| Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        })
+        .collect();
+    let script = Script {
+        updates,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider =
+        VncProvider::connect(server.target_with_max_fps(VncLogin::None, 60));
+
+    // Let the pull run for a second and a half, reading frames so the
+    // session is exercised the way the pipeline uses it.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) | RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome while pacing requests: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+    }
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let times = &guard.request_times;
+    // At the 60/s pace the busiest 1.5 s holds ~90 requests; the old
+    // fixed 30/s cap would only reach ~45, so this lower bound clearly
+    // separates the two — with slack for a loaded machine.
+    assert!(
+        times.len() >= 60,
+        "the driver must pull above the old 30/s cap at max_fps = 60: only {} requests in 1.5 s",
+        times.len()
+    );
+    let worst = worst_one_second_window(times);
+    assert!(
+        worst <= 61,
+        "update requests exceeded the max_fps = 60 cap: {worst} in the busiest second"
     );
 }
 

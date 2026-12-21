@@ -153,6 +153,9 @@ fn qemu_delivers_the_first_frame_at_the_guest_size() {
         host: "127.0.0.1".to_string(),
         port,
         login: VncLogin::None,
+        // The app's default display rate (story 9.2 review R2); this test
+        // only checks that a frame arrives.
+        max_fps: 60,
     };
     let mut provider = VncProvider::connect(target);
 

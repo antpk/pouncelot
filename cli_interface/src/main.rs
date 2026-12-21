@@ -726,6 +726,9 @@ fn try_start_vnc(
         host: vnc.host.clone(),
         port: vnc.port,
         login,
+        // Story 9.2 review R2: pace the driver's refresh requests and
+        // frames at the rate Pouncelot displays at, not a fixed 30/s.
+        max_fps: app_config.pipeline.fps,
     };
     let provider = VncProvider::connect(target);
     // Plan Change Log C1: take the error handle BEFORE boxing — from
