@@ -352,6 +352,15 @@ fn create_capture_for_feed(
             }
         }
         SourceKind::Capture => {}
+        // VNC driver arrives in a later step of story 9.2: fail with an
+        // actionable message instead of opening a V4L2 device for a feed
+        // with no by_id. The caller shows the error and keeps the old feed.
+        SourceKind::Vnc(vnc) => {
+            return Err(format!(
+                "VNC source '{}' ({}:{}) is not supported yet — VNC capture arrives in a later step",
+                device.name, vnc.host, vnc.port
+            ));
+        }
     }
 
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
@@ -507,6 +516,12 @@ fn try_start_gamestream(
         SourceKind::Capture => {
             return Err(NetworkFeedError::Identity(format!(
                 "device '{}' has no gamestream config",
+                device.name
+            )));
+        }
+        SourceKind::Vnc(_) => {
+            return Err(NetworkFeedError::Identity(format!(
+                "device '{}' is a VNC feed — VNC capture arrives in a later step",
                 device.name
             )));
         }
@@ -676,6 +691,10 @@ fn reconnect_network_feed(
     match device.kind() {
         SourceKind::Capture => return None,
         SourceKind::GameStream(_) => {}
+        // VNC has no session to reconnect yet — its driver and reconnect
+        // logic (with LoginRefused handling) arrive in a later step of
+        // story 9.2.
+        SourceKind::Vnc(_) => return None,
     }
 
     loop {
@@ -833,7 +852,9 @@ fn switch_capture_for_feed(
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
                     match device.kind() {
-                        SourceKind::GameStream(_) => {
+                        // GameStream and VNC network feeds have no local
+                        // audio path — play silence under the video.
+                        SourceKind::GameStream(_) | SourceKind::Vnc(_) => {
                             network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                         }
                         SourceKind::Capture => {
@@ -1147,7 +1168,9 @@ fn spawn_capture_thread(
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
                     match device.kind() {
-                        SourceKind::GameStream(_) => {
+                        // GameStream and VNC network feeds have no local
+                        // audio path — play silence under the video.
+                        SourceKind::GameStream(_) | SourceKind::Vnc(_) => {
                             network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                         }
                         SourceKind::Capture => {
@@ -1313,6 +1336,8 @@ fn spawn_capture_thread(
                             Some(d) => match d.kind() {
                                 SourceKind::Capture => false,
                                 SourceKind::GameStream(_) => true,
+                                // VNC has no session to auto-reconnect yet.
+                                SourceKind::Vnc(_) => false,
                             },
                             None => false,
                         };
@@ -1368,6 +1393,8 @@ fn spawn_capture_thread(
                         Some(d) => match d.kind() {
                             SourceKind::Capture => false,
                             SourceKind::GameStream(_) => true,
+                            // VNC feeds have no app list to switch in.
+                            SourceKind::Vnc(_) => false,
                         },
                         None => false,
                     };
@@ -1446,6 +1473,8 @@ fn spawn_capture_thread(
                     Some(d) => match d.kind() {
                         SourceKind::Capture => false,
                         SourceKind::GameStream(_) => true,
+                        // VNC has no session to auto-reconnect yet.
+                        SourceKind::Vnc(_) => false,
                     },
                     None => false,
                 };
@@ -2123,13 +2152,14 @@ fn main() {
         };
 
         for device in &config.devices {
-            // GameStream network feeds have no local audio path — skip them.
-            // Their stream audio is registered at runtime by the capture
-            // thread (network_feed::sync_network_audio) once connected.
+            // Network feeds (GameStream and VNC) have no local audio path —
+            // skip them. GameStream stream audio is registered at runtime by
+            // the capture thread (network_feed::sync_network_audio) once
+            // connected; VNC audio arrives with its driver.
             match device.kind() {
-                SourceKind::GameStream(_) => {
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => {
                     debug!(
-                        "Skipping audio pre-mapping for GameStream network feed '{}' (stream audio starts when it connects)",
+                        "Skipping audio pre-mapping for network feed '{}' (stream audio starts when it connects)",
                         device.name
                     );
                     continue;
@@ -2201,10 +2231,11 @@ fn main() {
         // device-level setting, then the per-device map), so a device skipped
         // there is skipped here too.
         for device in &config.devices {
-            // GameStream network feeds were skipped in the mapping loop above;
-            // their stream audio is registered at runtime by the capture thread.
+            // Network feeds (GameStream and VNC) were skipped in the mapping
+            // loop above; their stream audio is registered at runtime by the
+            // capture thread.
             match device.kind() {
-                SourceKind::GameStream(_) => continue,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
                 SourceKind::Capture => {}
             }
             if !config.audio_enabled_for(device) {

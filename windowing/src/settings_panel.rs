@@ -90,6 +90,20 @@ pub enum ConfirmChoice {
     KeepEditing,
 }
 
+/// Which source editor the Sources section renders for a device — decided
+/// by an exhaustive match on [`SourceKind`] so a new source kind cannot
+/// silently fall into the wrong editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceEditorKind {
+    /// Local capture card.
+    Card,
+    /// GameStream network feed.
+    Remote,
+    /// VNC feed — its editor arrives in a later step of story 9.2; until
+    /// then a placeholder is shown.
+    VncPlaceholder,
+}
+
 /// Settings panel state.
 #[derive(Debug, Default)]
 pub struct SettingsPanel {
@@ -1514,9 +1528,14 @@ impl SettingsPanel {
             .iter()
             .find(|(i, _)| *i == index)
             .map(|(_, message)| message.clone());
-        let is_remote = match self.working.devices[index].kind() {
-            SourceKind::Capture => false,
-            SourceKind::GameStream(_) => true,
+        // Which editor this source gets: the card editor, the GameStream
+        // remote editor, or — until story 9.2 wires the VNC editor — a
+        // placeholder. Exhaustive on SourceKind so a new source kind cannot
+        // silently fall into the wrong editor.
+        let editor_kind = match self.working.devices[index].kind() {
+            SourceKind::Capture => SourceEditorKind::Card,
+            SourceKind::GameStream(_) => SourceEditorKind::Remote,
+            SourceKind::Vnc(_) => SourceEditorKind::VncPlaceholder,
         };
         let avail_height = ui.available_height();
         let mut changed = false;
@@ -1537,12 +1556,25 @@ impl SettingsPanel {
             .auto_shrink([false, false])
             .max_height(avail_height)
             .show(ui, |ui| {
-                if is_remote {
-                    changed |= crate::remote_editor::render_remote_editor(ui, s, index, dev, remote);
-                } else {
-                    changed |= crate::source_editor::render_capture_editor(
-                        ui, s, dev, picker, mode_state, editor_ui,
-                    );
+                match editor_kind {
+                    SourceEditorKind::Card => {
+                        changed |= crate::source_editor::render_capture_editor(
+                            ui, s, dev, picker, mode_state, editor_ui,
+                        );
+                    }
+                    SourceEditorKind::Remote => {
+                        changed |=
+                            crate::remote_editor::render_remote_editor(ui, s, index, dev, remote);
+                    }
+                    SourceEditorKind::VncPlaceholder => {
+                        ui.label(
+                            egui::RichText::new(
+                                "VNC source — editing arrives in a later step of this story",
+                            )
+                            .size(17.0 * s)
+                            .color(OVERLAY_TEXT_DIM),
+                        );
+                    }
                 }
                 changed |= crate::source_editor::render_kvm_block(
                     ui,

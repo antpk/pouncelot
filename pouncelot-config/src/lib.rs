@@ -230,6 +230,8 @@ pub enum SourceKind<'a> {
     Capture,
     /// A network feed configured by a `gamestream` block.
     GameStream(&'a GameStreamConfig),
+    /// A network feed configured by a `vnc` block (story 9.2).
+    Vnc(&'a VncConfig),
 }
 
 /// Format unrecognised device keys for error messages, e.g.
@@ -299,12 +301,18 @@ pub struct ConfigDevice {
     /// KVM configuration for this target device (optional — missing block means see-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kvm: Option<KvmConfig>,
-    /// GameStream network feed config (optional). Exactly one of `by_id` or
-    /// `gamestream` must be present — enforced in `device_manager::load_config`.
+    /// GameStream network feed config (optional). Exactly one of `by_id`,
+    /// `gamestream` or `vnc` must be present — enforced in
+    /// `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gamestream: Option<GameStreamConfig>,
+    /// VNC network feed config (optional, story 9.2). Exactly one of
+    /// `by_id`, `gamestream` or `vnc` must be present — enforced in
+    /// `device_manager::load_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc: Option<VncConfig>,
     /// Keys in this device's YAML block that this version of Pouncelot does
-    /// not recognise (e.g. a `vnc:` block written by a newer version).
+    /// not recognise (e.g. a block written by a newer version).
     /// Captured by `flatten` so a load-save-load cycle writes them back
     /// unchanged; never read at runtime. The missing-source errors name
     /// these keys; otherwise `load_config` warns about them once.
@@ -354,6 +362,7 @@ impl ConfigDevice {
             controls: None,
             kvm: None,
             gamestream: None,
+            vnc: None,
             unknown: serde_yaml_ng::Mapping::new(),
         }
     }
@@ -368,13 +377,19 @@ impl ConfigDevice {
     }
 
     /// The feed source kind of this device: [`SourceKind::GameStream`] when
-    /// a `gamestream` block is present, else [`SourceKind::Capture`].
-    /// Validation still rejects devices with both or neither, so on a
-    /// validated config the result is well-defined.
+    /// a `gamestream` block is present, [`SourceKind::Vnc`] when a `vnc`
+    /// block is present, else [`SourceKind::Capture`]. Validation still
+    /// rejects devices with more than one source or none, so on a validated
+    /// config the result is well-defined.
     pub fn kind(&self) -> SourceKind<'_> {
-        match &self.gamestream {
-            Some(gs) => SourceKind::GameStream(gs),
-            None => SourceKind::Capture,
+        match (&self.gamestream, &self.vnc) {
+            (Some(gs), None) => SourceKind::GameStream(gs),
+            (None, Some(vnc)) => SourceKind::Vnc(vnc),
+            // Validation rejects both-or-none before the runtime sees a
+            // config; these arms keep the function total. GameStream wins
+            // over Vnc, so a config holding both keeps its pre-VNC kind.
+            (Some(gs), Some(_)) => SourceKind::GameStream(gs),
+            (None, None) => SourceKind::Capture,
         }
     }
 
@@ -1172,6 +1187,87 @@ impl GameStreamConfig {
 }
 
 // ============================================================
+// VncConfig — VNC network feed devices (story 9.2)
+// ============================================================
+
+/// The kind of login a VNC host asks for (story 9.2).
+///
+/// Only the *kind* lives in the config — a VNC password never does
+/// (INV-3); it is read from the secret store at connect time (story 9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VncLoginKind {
+    /// No credentials — for hosts without authentication.
+    #[default]
+    None,
+    /// Classic VNC password authentication.
+    Password,
+    /// Apple Remote Desktop (macOS screen sharing) authentication.
+    Apple,
+}
+
+/// VNC network feed configuration for a device (story 9.2).
+///
+/// A device with a `vnc` block is a network feed rather than a local V4L2
+/// capture card. `device_manager::load_config` enforces that exactly one of
+/// a non-empty `by_id`, a `gamestream` block or a `vnc` block is present.
+/// The block holds no password (INV-3) — the credential lives in the secret
+/// store, keyed by the source id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VncConfig {
+    /// Hostname or IP address of the VNC host (required).
+    #[serde(default)]
+    pub host: String,
+    /// TCP port of the VNC server.
+    #[serde(default = "default_vnc_port")]
+    pub port: u16,
+    /// Which login the host asks for.
+    #[serde(default)]
+    pub login: VncLoginKind,
+    /// User name for an Apple Remote Desktop login; ignored otherwise.
+    #[serde(default)]
+    pub user: String,
+}
+
+fn default_vnc_port() -> u16 {
+    5900
+}
+
+impl Default for VncConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: default_vnc_port(),
+            login: VncLoginKind::default(),
+            user: String::new(),
+        }
+    }
+}
+
+impl VncConfig {
+    /// Validate the VNC configuration values. Returns all validation
+    /// failures at once: the host must not be empty, and an Apple Remote
+    /// Desktop login requires a user name.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        if self.host.trim().is_empty() {
+            errors.push("host must not be empty".to_string());
+        }
+        if self.login == VncLoginKind::Apple && self.user.trim().is_empty() {
+            errors.push("user must not be empty for an apple login".to_string());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+// ============================================================
 // FieldError
 // ============================================================
 
@@ -1289,9 +1385,10 @@ impl AppConfig {
     /// - [`AudioConfig::validate`] → path `"audio"`
     /// - per device `i`: [`KvmConfig::validate`] (if present) →
     ///   `"devices[i].kvm"`; [`GameStreamConfig::validate`] (if present) →
-    ///   `"devices[i].gamestream"`; exactly one of a non-empty `by_id` or a
-    ///   `gamestream` block → `"devices[i]"`; non-empty name →
-    ///   `"devices[i].name"`
+    ///   `"devices[i].gamestream"`; [`VncConfig::validate`] (if present) →
+    ///   `"devices[i].vnc"`; exactly one of a non-empty `by_id`, a
+    ///   `gamestream` block or a `vnc` block → `"devices[i]"`; non-empty
+    ///   name → `"devices[i].name"`
     /// - across devices: unique non-empty names (case-sensitive) →
     ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
     ///   two devices → `"devices[i].by_id"` on the duplicate; unique
@@ -1359,6 +1456,14 @@ impl AppConfig {
                     }));
                 }
             }
+            if let Some(ref vnc) = device.vnc {
+                if let Err(messages) = vnc.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].vnc", i),
+                        message,
+                    }));
+                }
+            }
 
             if let Some(res) = device.target_resolution {
                 if res.width == 0 || res.height == 0 {
@@ -1386,19 +1491,22 @@ impl AppConfig {
                 }
             }
 
+            // Exactly one of by_id / gamestream / vnc (E09-REQ-05).
             let has_by_id = !device.by_id.trim().is_empty();
             let has_gamestream = device.gamestream.is_some();
-            if has_by_id == has_gamestream {
-                let message = if has_by_id {
-                    "specify either by_id (V4L2 capture card) or a gamestream block (network feed), not both".to_string()
+            let has_vnc = device.vnc.is_some();
+            let source_count =
+                usize::from(has_by_id) + usize::from(has_gamestream) + usize::from(has_vnc);
+            if source_count != 1 {
+                let message = if source_count > 1 {
+                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed) or vnc — not more than one".to_string()
                 } else if device.unknown.is_empty() {
-                    "missing feed source — set by_id (V4L2 capture card) or a gamestream block".to_string()
+                    "missing feed source — set by_id (V4L2 capture card), a gamestream block or a vnc block".to_string()
                 } else {
-                    // Settings this version does not know (e.g. a `vnc:`
-                    // block) explain the missing feed source — name them
-                    // (E09-REQ-04).
+                    // Settings this version does not know explain the
+                    // missing feed source — name them (E09-REQ-04).
                     format!(
-                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card) or gamestream",
+                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream or vnc",
                         if device.unknown.len() == 1 { "" } else { "s" },
                         format_unknown_keys(device.unknown.keys()),
                     )
@@ -2205,13 +2313,15 @@ gamestream:
     fn unknown_device_keys_round_trip_and_known_fields_are_unchanged() {
         // E09-REQ-20: keys this version does not know are captured verbatim
         // and written back on save; every known field behaves exactly as
-        // before (defaults, Option fields, kvm, gamestream).
+        // before (defaults, Option fields, kvm, gamestream, vnc).
+        // (`vnc:` was the unknown-key example before story 9.2 made it a
+        // known source — `spice:` takes its place.)
         let yaml = r#"
 name: "Mac"
 by_id: "/dev/v4l/by-id/mac"
 enabled: false
 future_setting: 3
-vnc:
+spice:
   host: "192.168.1.99"
   port: 5900
 controls:
@@ -2232,6 +2342,7 @@ kvm:
         assert_eq!(device.controls.as_ref().and_then(|c| c.brightness), Some(127));
         assert!(device.kvm.as_ref().expect("kvm block").enabled);
         assert!(device.gamestream.is_none());
+        assert!(device.vnc.is_none());
         // Fields absent from the YAML keep their previous behaviour.
         assert_eq!(device.preferred_format, None);
         assert_eq!(device.video_node, None);
@@ -2243,13 +2354,13 @@ kvm:
             device.unknown["future_setting"],
             serde_yaml_ng::from_str::<serde_yaml_ng::Value>("3").unwrap()
         );
-        assert!(device.unknown["vnc"].is_mapping());
+        assert!(device.unknown["spice"].is_mapping());
 
         // Round trip: the unknown keys and values survive to_string and
         // from_str unchanged, and so does everything else.
         let serialized = serde_yaml_ng::to_string(&device).unwrap();
         assert!(serialized.contains("future_setting: 3"), "got:\n{}", serialized);
-        assert!(serialized.contains("vnc:"), "got:\n{}", serialized);
+        assert!(serialized.contains("spice:"), "got:\n{}", serialized);
         let reparsed: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
         assert_eq!(reparsed, device);
         assert_eq!(reparsed.unknown, device.unknown);
@@ -2287,8 +2398,10 @@ kvm:
     #[test]
     fn validate_all_missing_source_names_unknown_keys() {
         // E09-REQ-04: only an unknown block → the error names the block.
+        // (`spice:` stands in for the pre-9.2 `vnc:` example, which is a
+        // known source now.)
         let device: ConfigDevice =
-            serde_yaml_ng::from_str("name: \"Mac\"\nvnc:\n  host: \"192.168.1.99\"\n").unwrap();
+            serde_yaml_ng::from_str("name: \"Mac\"\nspice:\n  host: \"192.168.1.99\"\n").unwrap();
         let mut config = AppConfig::default();
         config.devices.push(device);
         let errors = config.validate_all();
@@ -2296,12 +2409,12 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        assert!(err.message.contains("vnc"), "must name the setting: {}", err.message);
+        assert!(err.message.contains("spice"), "must name the setting: {}", err.message);
         assert!(err.message.contains("by_id"), "must name what is supported: {}", err.message);
 
         // Several unknown keys are all named.
         let device: ConfigDevice = serde_yaml_ng::from_str(
-            "name: \"Mac\"\nvnc:\n  host: x\nspice:\n  host: y\nfuture_setting: 3\n",
+            "name: \"Mac\"\nspice:\n  host: x\nrdp:\n  host: y\nfuture_setting: 3\n",
         )
         .unwrap();
         let mut config = AppConfig::default();
@@ -2311,7 +2424,7 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        for key in ["vnc", "spice", "future_setting"] {
+        for key in ["spice", "rdp", "future_setting"] {
             assert!(err.message.contains(key), "must name {}: {}", key, err.message);
         }
 
@@ -2328,6 +2441,134 @@ kvm:
             "got: {}",
             err.message
         );
+    }
+
+    // ============================================================
+    // Story 9.2: VNC source config (E09-REQ-05)
+    // ============================================================
+
+    #[test]
+    fn vnc_config_defaults_and_yaml_round_trip() {
+        // Defaults: port 5900, no login, no user.
+        let vnc = VncConfig::default();
+        assert_eq!(vnc.port, 5900);
+        assert_eq!(vnc.login, VncLoginKind::None);
+        assert!(vnc.user.is_empty());
+        assert!(vnc.host.is_empty());
+
+        // A full block parses.
+        let yaml = "host: \"192.168.1.99\"\nport: 5901\nlogin: password\nuser: \"deck\"\n";
+        let vnc: VncConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(vnc.host, "192.168.1.99");
+        assert_eq!(vnc.port, 5901);
+        assert_eq!(vnc.login, VncLoginKind::Password);
+        assert_eq!(vnc.user, "deck");
+
+        // Round trip through YAML.
+        let serialized = serde_yaml_ng::to_string(&vnc).unwrap();
+        let reparsed: VncConfig = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, vnc);
+
+        // Unknown keys inside the block fail the parse — a password key
+        // must not sneak into config.yaml (INV-3).
+        let result: Result<VncConfig, _> = serde_yaml_ng::from_str("host: h\npassword: secret\n");
+        assert!(result.is_err(), "the block must not accept a password key");
+    }
+
+    #[test]
+    fn vnc_login_kind_parses_the_three_yaml_names() {
+        let none: VncLoginKind = serde_yaml_ng::from_str("none").unwrap();
+        assert_eq!(none, VncLoginKind::None);
+        let password: VncLoginKind = serde_yaml_ng::from_str("password").unwrap();
+        assert_eq!(password, VncLoginKind::Password);
+        let apple: VncLoginKind = serde_yaml_ng::from_str("apple").unwrap();
+        assert_eq!(apple, VncLoginKind::Apple);
+    }
+
+    #[test]
+    fn vnc_config_validate_requires_host_and_apple_user() {
+        // Empty host → error.
+        let mut vnc = VncConfig::default();
+        let errors = vnc.validate().unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("host")), "got: {:?}", errors);
+
+        // Host set → ok.
+        vnc.host = "192.168.1.99".to_string();
+        assert!(vnc.validate().is_ok());
+
+        // Apple login requires a user name.
+        let mut apple = vnc.clone();
+        apple.login = VncLoginKind::Apple;
+        let errors = apple.validate().unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("user")), "got: {:?}", errors);
+
+        // With a user the apple login passes; a password login needs none.
+        let mut apple = vnc.clone();
+        apple.login = VncLoginKind::Apple;
+        apple.user = "deck".to_string();
+        assert!(apple.validate().is_ok());
+        let mut pw = vnc;
+        pw.login = VncLoginKind::Password;
+        assert!(pw.validate().is_ok());
+    }
+
+    #[test]
+    fn kind_is_vnc_for_vnc_devices() {
+        let mut feed = ConfigDevice::with_defaults("Mac", "");
+        let vnc = VncConfig {
+            host: "192.168.1.99".to_string(),
+            ..VncConfig::default()
+        };
+        feed.vnc = Some(vnc.clone());
+        assert_eq!(feed.kind(), SourceKind::Vnc(&vnc));
+    }
+
+    #[test]
+    fn validate_all_reports_vnc_source_errors() {
+        // Empty host in a vnc block → devices[i].vnc error, but the block
+        // still counts as the (present) feed source.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Mac", "");
+        device.vnc = Some(VncConfig::default()); // host empty
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].vnc"),
+            "got: {:?}",
+            errors
+        );
+        assert!(
+            !errors.iter().any(|e| e.path == "devices[0]"),
+            "a vnc block is a source, got: {:?}",
+            errors
+        );
+
+        // vnc: plus by_id → devices[0] error naming the sources.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Mac", "/dev/v4l/by-id/mac");
+        let mut vnc = VncConfig::default();
+        vnc.host = "192.168.1.99".to_string();
+        device.vnc = Some(vnc);
+        config.devices.push(device);
+        let errors = config.validate_all();
+        let err = errors
+            .iter()
+            .find(|e| e.path == "devices[0]")
+            .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
+        assert!(err.message.contains("vnc"), "got: {}", err.message);
+        assert!(err.message.contains("by_id"), "got: {}", err.message);
+
+        // A valid vnc device alone → no errors at all.
+        let mut config = AppConfig::default();
+        let mut device = test_device("Mac", "");
+        device.vnc = Some({
+            let mut vnc = VncConfig::default();
+            vnc.host = "192.168.1.99".to_string();
+            vnc
+        });
+        config.devices.push(device);
+        let errors = config.validate_all();
+        assert!(errors.is_empty(), "got: {:?}", errors);
     }
 
     // ---- Story 9.4: stable source ids and the secrets section ----

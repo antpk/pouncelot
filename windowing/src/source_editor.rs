@@ -339,7 +339,9 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
         }
         match dev.kind() {
             SourceKind::Capture => {}
-            SourceKind::GameStream(_) => continue,
+            // Network feeds never use a serial port: GameStream input goes
+            // over the stream, VNC is see-only.
+            SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
             continue;
@@ -358,7 +360,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             }
             match other.kind() {
                 SourceKind::Capture => {}
-                SourceKind::GameStream(_) => continue,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
                 continue;
@@ -1023,6 +1025,19 @@ pub fn render_capture_editor(
     changed
 }
 
+/// What the KVM forwarding block shows under its checkbox, decided by an
+/// exhaustive match on [`SourceKind`] so a new source kind cannot silently
+/// fall into the wrong KVM UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KvmBlockKind {
+    /// Capture card: serial port, baud and mouse mode.
+    Serial,
+    /// GameStream feed: input goes over the stream.
+    Stream,
+    /// VNC feed: see-only until input forwarding lands (story 9.3).
+    VncSeeOnly,
+}
+
 /// Render the KVM forwarding block for one source. Returns true when the
 /// user changed anything. `warning` (shared serial port) shows in amber and
 /// never blocks saving.
@@ -1034,9 +1049,10 @@ pub fn render_kvm_block(
     warning: Option<&str>,
 ) -> bool {
     let mut changed = false;
-    let remote = match dev.kind() {
-        SourceKind::Capture => false,
-        SourceKind::GameStream(_) => true,
+    let kvm_kind = match dev.kind() {
+        SourceKind::Capture => KvmBlockKind::Serial,
+        SourceKind::GameStream(_) => KvmBlockKind::Stream,
+        SourceKind::Vnc(_) => KvmBlockKind::VncSeeOnly,
     };
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
@@ -1058,7 +1074,18 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     }
 
-    if remote {
+    if kvm_kind == KvmBlockKind::VncSeeOnly {
+        // VNC is see-only until input forwarding lands: no serial port,
+        // no stream input, and no toggle gesture to time.
+        ui.label(
+            egui::RichText::new("VNC is see-only — input forwarding arrives in a later step")
+                .size(15.0 * s)
+                .color(overlay_text_dim()),
+        );
+        return warn_only(ui, s, warning, changed);
+    }
+
+    if kvm_kind == KvmBlockKind::Stream {
         ui.label(
             egui::RichText::new("Input goes over the stream; no serial port needed")
                 .size(15.0 * s)
@@ -1263,6 +1290,8 @@ fn render_kvm_overview_inner(
             let port = match dev.kind() {
                 SourceKind::GameStream(_) => "network".to_string(),
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
+                // VNC is see-only — no input path to name.
+                SourceKind::Vnc(_) => "see-only".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()

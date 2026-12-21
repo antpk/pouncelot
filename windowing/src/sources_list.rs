@@ -21,6 +21,8 @@ pub enum SourceTag {
     Card,
     /// Network GameStream host (`gamestream`).
     Remote,
+    /// Network VNC host (`vnc`).
+    Vnc,
 }
 
 impl SourceTag {
@@ -28,6 +30,7 @@ impl SourceTag {
         match self {
             SourceTag::Card => "Card",
             SourceTag::Remote => "Remote",
+            SourceTag::Vnc => "VNC",
         }
     }
 }
@@ -36,6 +39,7 @@ pub fn tag(device: &ConfigDevice) -> SourceTag {
     match device.kind() {
         SourceKind::GameStream(_) => SourceTag::Remote,
         SourceKind::Capture => SourceTag::Card,
+        SourceKind::Vnc(_) => SourceTag::Vnc,
     }
 }
 

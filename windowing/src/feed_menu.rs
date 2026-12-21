@@ -38,6 +38,12 @@ pub enum FeedKind {
         /// Codec pinned in the feed config; `None` when the host negotiates.
         codec: Option<String>,
     },
+    /// VNC host.
+    Vnc {
+        host: String,
+        /// The host's VNC TCP port (5900 unless configured).
+        port: u16,
+    },
 }
 
 /// One configured feed, in config order. Passed to the window at startup.
@@ -113,8 +119,16 @@ impl FeedTable {
     ) -> Self {
         let mut probes = Vec::new();
         for (index, feed) in feeds.iter().enumerate() {
-            if let FeedKind::Network { host, port, .. } = &feed.kind {
-                if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
+            // Network feeds — GameStream and VNC alike — get a reachability
+            // probe worker; capture cards are watched by the device monitor.
+            let target = match &feed.kind {
+                FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } => {
+                    Some((host, *port))
+                }
+                FeedKind::Capture => None,
+            };
+            if let Some((host, port)) = target {
+                if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
                     probes.push(tx);
                 }
             }
@@ -161,8 +175,14 @@ impl FeedTable {
         let mut probes = Vec::new();
         if let Some(status_tx) = &self.status_tx {
             for (index, feed) in feeds.iter().enumerate() {
-                if let FeedKind::Network { host, port, .. } = &feed.kind {
-                    if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
+                let target = match &feed.kind {
+                    FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } => {
+                        Some((host, *port))
+                    }
+                    FeedKind::Capture => None,
+                };
+                if let Some((host, port)) = target {
+                    if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
                         probes.push(tx);
                     }
                 }
@@ -225,6 +245,9 @@ fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
         (FeedKind::Network { host: ha, port: pa, .. }, FeedKind::Network { host: hb, port: pb, .. }) => {
             ha == hb && pa == pb
         }
+        (FeedKind::Vnc { host: ha, port: pa }, FeedKind::Vnc { host: hb, port: pb }) => {
+            ha == hb && pa == pb
+        }
         _ => false,
     }
 }
@@ -247,7 +270,8 @@ fn apply_status_event(
             for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
                 let same_target = matches!(
                     &feed.kind,
-                    FeedKind::Network { host: h, port: p, .. } if *h == host && *p == port
+                    FeedKind::Network { host: h, port: p, .. } | FeedKind::Vnc { host: h, port: p }
+                        if *h == host && *p == port
                 );
                 if same_target && feed.name == name {
                     *slot = Availability::from_up(reachable);
@@ -552,7 +576,9 @@ pub fn feed_sections(
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
-            FeedKind::Network { .. } => network.push(row),
+            // VNC feeds are network feeds too; they share the network
+            // section until their own UI arrives.
+            FeedKind::Network { .. } | FeedKind::Vnc { .. } => network.push(row),
         }
     }
     let mut sections = Vec::new();

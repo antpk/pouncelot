@@ -60,6 +60,7 @@ impl DeviceRegistry {
                     audio_input_device: None,
                     controls: None,
                     gamestream: None,
+                    vnc: None,
                     // Registry mappings carry no unrecognised keys.
                     unknown: serde_yaml_ng::Mapping::new(),
                 })

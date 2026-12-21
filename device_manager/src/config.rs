@@ -129,30 +129,34 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     }
 
     // Validate feed source per device (fatal — a device with no usable source
-    // is unusable): exactly one of a non-empty `by_id` (V4L2 capture card) or
-    // a `gamestream` block (network feed) must be present.
+    // is unusable): exactly one of a non-empty `by_id` (V4L2 capture card),
+    // a `gamestream` block (network feed) or a `vnc` block (VNC feed) must be
+    // present (E09-REQ-05).
     for device in &config.devices {
         let has_by_id = !device.by_id.trim().is_empty();
         let has_gamestream = device.gamestream.is_some();
+        let has_vnc = device.vnc.is_some();
+        let source_count =
+            usize::from(has_by_id) + usize::from(has_gamestream) + usize::from(has_vnc);
 
-        if has_by_id && has_gamestream {
+        if source_count > 1 {
             return Err(ConfigError::ValidationError(vec![format!(
-                "device '{}': specify either by_id (V4L2 capture card) or a gamestream block (network feed), not both",
+                "device '{}': specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed) or vnc — not more than one",
                 device.name
             )]));
         }
-        if !has_by_id && !has_gamestream {
+        if source_count == 0 {
             // E09-REQ-04: when the device carries keys this version does not
-            // know (e.g. a `vnc:` block), name them — such a setting is the
-            // likely reason the feed source is missing.
+            // know, name them — such a setting is the likely reason the feed
+            // source is missing.
             let message = if device.unknown.is_empty() {
                 format!(
-                    "device '{}': missing feed source — set by_id (V4L2 capture card) or a gamestream block",
+                    "device '{}': missing feed source — set by_id (V4L2 capture card), a gamestream block or a vnc block",
                     device.name
                 )
             } else {
                 format!(
-                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card) or gamestream",
+                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card), gamestream or vnc",
                     device.name,
                     if device.unknown.len() == 1 { "" } else { "s" },
                     format_unknown_keys(device.unknown.keys()),
@@ -164,6 +168,15 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
             if let Err(errors) = gamestream.validate() {
                 return Err(ConfigError::ValidationError(vec![format!(
                     "device '{}': invalid gamestream config: {}",
+                    device.name,
+                    errors.join(", ")
+                )]));
+            }
+        }
+        if let Some(ref vnc) = device.vnc {
+            if let Err(errors) = vnc.validate() {
+                return Err(ConfigError::ValidationError(vec![format!(
+                    "device '{}': invalid vnc config: {}",
                     device.name,
                     errors.join(", ")
                 )]));
@@ -182,12 +195,12 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         }
     }
 
-    // Optional: warn if device paths don't exist (skip gamestream devices —
-    // they are network feeds and have no local V4L2 path)
+    // Optional: warn if device paths don't exist (skip network feeds —
+    // gamestream and vnc devices have no local V4L2 path)
     for device in &config.devices {
         match device.kind() {
             SourceKind::Capture => {}
-            SourceKind::GameStream(_) => continue,
+            SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
         }
         if !std::path::PathBuf::from(&device.by_id).exists() {
             log::warn!(
@@ -642,10 +655,12 @@ mod tests {
 
     #[test]
     fn load_config_with_only_unknown_source_block_fails_and_names_it() {
-        // E09-REQ-04: `vnc: {host: x}` with no by_id or gamestream → load
-        // fails; the error names the device and the unrecognised setting.
+        // E09-REQ-04: `spice: {host: x}` with no by_id, gamestream or vnc →
+        // load fails; the error names the device and the unrecognised
+        // setting. (`spice:` stands in for the pre-9.2 `vnc:` example,
+        // which is a known source now.)
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let yaml = "devices:\n  - name: \"Mac\"\n    vnc:\n      host: \"192.168.1.99\"\n";
+        let yaml = "devices:\n  - name: \"Mac\"\n    spice:\n      host: \"192.168.1.99\"\n";
         let path = write_config(&dir, yaml);
         let err =
             load_config(&path).expect_err("a device with only an unknown source block must fail");
@@ -653,9 +668,53 @@ mod tests {
             ConfigError::ValidationError(errors) => {
                 assert_eq!(errors.len(), 1, "got: {:?}", errors);
                 assert!(errors[0].contains("'Mac'"), "must name the device: {}", errors[0]);
-                assert!(errors[0].contains("vnc"), "must name the unrecognised setting: {}", errors[0]);
+                assert!(errors[0].contains("spice"), "must name the unrecognised setting: {}", errors[0]);
                 assert!(errors[0].contains("unrecognised setting"), "must say what the key is: {}", errors[0]);
                 assert!(errors[0].contains("by_id"), "must name what is supported: {}", errors[0]);
+            }
+            other => panic!("expected ValidationError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn load_config_accepts_vnc_source_and_rejects_conflicts() {
+        // E09-REQ-05: a device with a valid `vnc:` block and no by_id or
+        // gamestream loads as a VNC feed.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let yaml = "devices:\n  - name: \"Mac\"\n    vnc:\n      host: \"192.168.1.99\"\n      port: 5901\n      login: apple\n      user: \"deck\"\n";
+        let path = write_config(&dir, yaml);
+        let config = load_config(&path).expect("a valid vnc device must load");
+        let vnc = config.devices[0].vnc.as_ref().expect("vnc block");
+        assert_eq!(vnc.host, "192.168.1.99");
+        assert_eq!(vnc.port, 5901);
+        assert_eq!(vnc.login, VncLoginKind::Apple);
+        assert_eq!(vnc.user, "deck");
+        assert_eq!(config.devices[0].kind(), SourceKind::Vnc(vnc));
+
+        // vnc: plus by_id → fatal, naming the device and both sources.
+        let yaml =
+            "devices:\n  - name: \"Mac\"\n    by_id: \"/dev/v4l/by-id/mac\"\n    vnc:\n      host: \"192.168.1.99\"\n";
+        let path = write_config(&dir, yaml);
+        let err = load_config(&path).expect_err("vnc plus by_id must fail");
+        match err {
+            ConfigError::ValidationError(errors) => {
+                assert_eq!(errors.len(), 1, "got: {:?}", errors);
+                assert!(errors[0].contains("'Mac'"), "got: {}", errors[0]);
+                assert!(errors[0].contains("vnc"), "got: {}", errors[0]);
+                assert!(errors[0].contains("by_id"), "got: {}", errors[0]);
+            }
+            other => panic!("expected ValidationError, got {:?}", other),
+        }
+
+        // Empty host in the vnc block → fatal, naming the device and the
+        // invalid block.
+        let yaml = "devices:\n  - name: \"Mac\"\n    vnc:\n      host: \"\"\n";
+        let path = write_config(&dir, yaml);
+        let err = load_config(&path).expect_err("an empty vnc host must fail");
+        match err {
+            ConfigError::ValidationError(errors) => {
+                assert!(errors[0].contains("'Mac'"), "got: {}", errors[0]);
+                assert!(errors[0].contains("invalid vnc config"), "got: {}", errors[0]);
             }
             other => panic!("expected ValidationError, got {:?}", other),
         }
@@ -670,8 +729,10 @@ mod tests {
         // unknown-keys warning stays the only one.
         let by_id = dir.path().join("fake-by-id");
         std::fs::write(&by_id, b"").expect("write fake by_id target");
+        // (`spice:` stands in for the pre-9.2 `vnc:` example, which is a
+        // known source now.)
         let yaml = format!(
-            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    vnc:\n      host: \"10.0.0.1\"\n",
+            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    spice:\n      host: \"10.0.0.1\"\n",
             by_id.display()
         );
         let path = write_config(&dir, &yaml);
@@ -700,7 +761,7 @@ mod tests {
             .collect();
         assert_eq!(mine.len(), 1, "expected exactly one warning, got: {:?}", messages);
         assert!(mine[0].contains("future_setting"), "got: {}", mine[0]);
-        assert!(mine[0].contains("vnc"), "got: {}", mine[0]);
+        assert!(mine[0].contains("spice"), "got: {}", mine[0]);
 
         // Load → save → load keeps the keys and values.
         let saved = dir.path().join("saved.yaml");

@@ -121,7 +121,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             };
             let is_capture = match d.kind() {
                 SourceKind::Capture => true,
-                SourceKind::GameStream(_) => false,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
             };
             if is_capture && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
@@ -150,7 +150,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 fn serial_kvm(d: &ConfigDevice) -> bool {
     let is_capture = match d.kind() {
         SourceKind::Capture => true,
-        SourceKind::GameStream(_) => false,
+        SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
     };
     is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
@@ -271,7 +271,7 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // across later saves instead of vanishing after one.
             let dev_is_capture = match dev.kind() {
                 SourceKind::Capture => true,
-                SourceKind::GameStream(_) => false,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
             };
             if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
@@ -469,7 +469,7 @@ pub struct SourceDiff {
     /// Names only in `old` (and not a rename).
     pub removed: Vec<String>,
     /// `(old name, new name)` pairs recognised as the same source: same
-    /// non-empty `by_id`, or same GameStream host and port.
+    /// non-empty `by_id`, or same GameStream/VNC host and port.
     pub renamed: Vec<(String, String)>,
     /// Surviving sources (kept or renamed) appear in a different order.
     pub reordered: bool,
@@ -498,9 +498,17 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
         }
         // Two capture sources: same non-empty by-id path.
         (SourceKind::Capture, SourceKind::Capture) => !a.by_id.is_empty() && a.by_id == b.by_id,
+        // Two VNC sources: same non-empty host and port.
+        (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
+            !va.host.is_empty() && va.host == vb.host && va.port == vb.port
+        }
         // Different kinds are never the same source.
         (SourceKind::Capture, SourceKind::GameStream(_))
-        | (SourceKind::GameStream(_), SourceKind::Capture) => false,
+        | (SourceKind::GameStream(_), SourceKind::Capture)
+        | (SourceKind::Capture, SourceKind::Vnc(_))
+        | (SourceKind::Vnc(_), SourceKind::Capture)
+        | (SourceKind::GameStream(_), SourceKind::Vnc(_))
+        | (SourceKind::Vnc(_), SourceKind::GameStream(_)) => false,
     }
 }
 
@@ -607,12 +615,14 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
 }
 
 /// Matrix and range the renderer should use for `device`: GameStream feeds
-/// are always decoded to limited-range BT.709, capture cards use the
-/// configured values.
+/// are always decoded to limited-range BT.709, VNC feeds arrive as RGB and
+/// bypass the YUV path (the neutral network default keeps the match
+/// exhaustive), capture cards use the configured values.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
     match device.kind() {
         SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
         SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
+        SourceKind::Vnc(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
     }
 }
 
@@ -629,6 +639,10 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
                 GameStreamCodec::Hevc => Some("HEVC".to_string()),
                 GameStreamCodec::Av1 => Some("AV1".to_string()),
             },
+        },
+        SourceKind::Vnc(vnc) => FeedKind::Vnc {
+            host: vnc.host.clone(),
+            port: vnc.port,
         },
     };
     FeedInfo { name: device.name.clone(), kind }
@@ -1324,7 +1338,7 @@ mod tests {
             name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
-            unknown: _,
+            vnc: _, unknown: _,
         } = dev("x", "y");
     }
 

@@ -445,6 +445,9 @@ impl TargetKind {
             SourceKind::GameStream(_) => {
                 if kvm.is_some_and(|k| k.enabled) { Self::GameStream } else { Self::SeeOnly }
             }
+            // VNC targets are see-only until input forwarding lands: never
+            // a serial target and never a GameStream sink.
+            SourceKind::Vnc(_) => Self::SeeOnly,
         }
     }
 
@@ -508,10 +511,28 @@ impl KvmManager {
     }
 
     /// Build the target for one device: a serial worker for a KVM-enabled
-    /// capture card, a GameStream sink for a KVM-enabled network feed,
-    /// otherwise a see-only placeholder. Sends nothing to any device.
+    /// capture card, a GameStream sink for a KVM-enabled network feed, a
+    /// see-only placeholder for a VNC feed. Sends nothing to any device.
     fn build_target(device: &ConfigDevice, idx: usize, factory: WorkerFactory) -> TargetKvmState {
         match device.kind() {
+            // VNC targets are see-only until input forwarding lands: `kvm`
+            // config never opens a serial worker or a GameStream sink for a
+            // VNC feed.
+            SourceKind::Vnc(_) => {
+                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                    warn!(
+                        "Target '{}' is a VNC feed — KVM stays see-only; input forwarding is not wired up yet",
+                        device.name
+                    );
+                }
+                if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
+                    warn!(
+                        "Target '{}' is a VNC feed — ignoring kvm.serial_port",
+                        device.name
+                    );
+                }
+                TargetKvmState::disabled(&device.name)
+            }
             SourceKind::GameStream(_) => {
                 // Network feeds forward input over GameStream, never CH9329:
                 // `kvm.serial_port` is ignored for them (see sample_config.yaml).
@@ -982,6 +1003,7 @@ mod tests {
             controls: None,
             kvm: None,
             gamestream: None,
+            vnc: None,
             unknown: Default::default(),
         };
         if kvm_enabled {
