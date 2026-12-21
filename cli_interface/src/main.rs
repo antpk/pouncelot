@@ -58,6 +58,10 @@ use std::time::Duration;
 use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 
 mod network_feed;
+mod vnc_feed;
+
+use vnc_client::{VncErrorHandle, VncProvider, VncTarget};
+use vnc_feed::{missing_password_action, session_end_action, store_failed_action, VncFeedAction};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use gamestream_client::{GameStreamProvider, SessionEvent};
@@ -276,18 +280,25 @@ struct ClaimedCapture {
 /// another Pouncelot window", other open failures: "Can't open <name>:
 /// <error>").
 ///
-/// `not_paired` is set to `true` when the GameStream setup failed because
-/// the host is not paired — the caller should then park the automatic
-/// reconnect (see [`setup_failure_parks_reconnect`]).
+/// `park_reconnect` is set to `true` when the setup failed in a way that
+/// retrying cannot fix — GameStream: the host is not paired (see
+/// [`setup_failure_parks_reconnect`]); VNC: no password is saved for the
+/// source. The caller should then park the automatic reconnect.
+///
+/// `vnc_error` is the VNC error-handle slot (story 9.2): [`try_start_vnc`
+/// stores the handle of the provider it starts there, and the capture loop
+/// reads it back when a VNC session ends — the handle outlives the boxed
+/// provider (plan Change Log C1).
 #[allow(unused_mut)]
 fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
     network_feed: &mut Option<NetworkFeed>,
+    vnc_error: &mut Option<VncErrorHandle>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     app_overrides: &std::collections::HashMap<String, String>,
-    not_paired: &mut bool,
+    park_reconnect: &mut bool,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<ClaimedCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
@@ -343,7 +354,7 @@ fn create_capture_for_feed(
                     publish_network_status(proxy, Some(e.status()));
                     // Story 5.1: tell the caller when retrying is pointless so
                     // it can park the auto-reconnect right away.
-                    *not_paired = setup_failure_parks_reconnect(&e);
+                    *park_reconnect = setup_failure_parks_reconnect(&e);
                     return Ok(ClaimedCapture {
                         capture: idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger),
                         claim: None,
@@ -352,14 +363,53 @@ fn create_capture_for_feed(
             }
         }
         SourceKind::Capture => {}
-        // VNC driver arrives in a later step of story 9.2: fail with an
-        // actionable message instead of opening a V4L2 device for a feed
-        // with no by_id. The caller shows the error and keeps the old feed.
-        SourceKind::Vnc(vnc) => {
-            return Err(format!(
-                "VNC source '{}' ({}:{}) is not supported yet — VNC capture arrives in a later step",
-                device.name, vnc.host, vnc.port
-            ));
+        // Story 9.2: VNC is a network feed like GameStream — the driver
+        // connects on its own thread and a failure is asynchronous, so
+        // this never returns Err either (an Err on a feed switch would
+        // keep the OLD feed active even though its session was just
+        // stopped below, freezing the last frame). Setup-time failures
+        // are credential problems only; publish the status and fall back
+        // to an idle capture, exactly like the GameStream branch.
+        SourceKind::Vnc(_) => {
+            // Stop a live GameStream session from the previous feed first
+            // (same as the mock and V4L2 paths): switching away must drop
+            // the session, not leave it running (R3-d).
+            stop_session_if_any(network_feed);
+            publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
+            match try_start_vnc(
+                app_config,
+                feed_index,
+                vnc_error,
+                proxy,
+                #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+            ) {
+                Ok(capture) => {
+                    publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
+                    return Ok(ClaimedCapture { capture, claim: None });
+                }
+                Err(action) => {
+                    // R3-a/R3-b/R3-c pattern: log the actionable reason
+                    // and fall back to an idle capture — the switch still
+                    // succeeds, the capture thread keeps running, and no
+                    // frames are shown.
+                    error!("VNC feed '{}' could not start: {}", device.name, action.status().display());
+                    // VNC has no app menu — clear any list a previous
+                    // feed published (story 5.2).
+                    publish_app_list(proxy, false, Vec::new(), None);
+                    publish_network_status(proxy, Some(action.status().clone()));
+                    // A missing password parks the auto-reconnect right
+                    // away — retrying cannot fix a credential that was
+                    // never saved; a broken store retries instead.
+                    *park_reconnect = action.parks();
+                    return Ok(ClaimedCapture {
+                        capture: idle_capture(
+                            app_config.pipeline.fps,
+                            #[cfg(feature = "telemetry")] telemetry_logger,
+                        ),
+                        claim: None,
+                    });
+                }
+            }
         }
     }
 
@@ -520,8 +570,10 @@ fn try_start_gamestream(
             )));
         }
         SourceKind::Vnc(_) => {
+            // Defensive: the capture loop only routes GameStream feeds
+            // here (VNC starts through try_start_vnc).
             return Err(NetworkFeedError::Identity(format!(
-                "device '{}' is a VNC feed — VNC capture arrives in a later step",
+                "device '{}' is a VNC feed — not a GameStream feed",
                 device.name
             )));
         }
@@ -581,6 +633,81 @@ fn try_start_gamestream(
     *network_feed = Some(feed);
     publish_app_list(proxy, true, menu_apps, Some(current_title.clone()));
     info!("Feed '{}': GameStream network feed active — app '{}'", device.name, current_title);
+    Ok(capture)
+}
+
+/// Start a VNC feed for `device_index` (story 9.2): load the source's
+/// password from the secret store ON THIS THREAD (the keyring is an
+/// external call — never on the winit event loop), build the target and
+/// hand the provider to a fresh [`VideoCapture`].
+///
+/// The connection itself is asynchronous — the driver reports failures
+/// later through `CaptureOutcome::EndOfStream`, decided by
+/// [`session_end_action`]. The only setup-time failures are credentials:
+/// a missing password parks ([`missing_password_action`]), a
+/// secret-store failure retries ([`store_failed_action`]).
+///
+/// Plan Change Log C1: the [`VncErrorHandle`] MUST be taken BEFORE the
+/// provider is boxed into the capture — afterwards the provider belongs
+/// to the capture, and the handle is the only way to read why a session
+/// ended. The password never enters a log line or a status (INV-3).
+#[allow(unused_mut)]
+fn try_start_vnc(
+    app_config: &device_manager::AppConfig,
+    device_index: usize,
+    vnc_error: &mut Option<VncErrorHandle>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Result<VideoCapture, VncFeedAction> {
+    let device = app_config.devices.get(device_index).ok_or_else(|| {
+        VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: "feed index out of range".to_string(),
+        })
+    })?;
+    let vnc = match device.kind() {
+        SourceKind::Vnc(vnc) => vnc,
+        // Defensive: the caller matched the kind before calling.
+        _ => {
+            return Err(VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                reason: format!("device '{}' has no VNC config", device.name),
+            }));
+        }
+    };
+
+    // The password lives in the secret store, keyed by the source's
+    // stable id (story 9.4). A device without an id cannot have one
+    // stored; a `none` login never touches the store at all
+    // (vnc_feed::login_outcome).
+    let stored = match device.id.as_deref() {
+        Some(id) => device_manager::SecretStore::new(app_config.secrets.store)
+            .and_then(|store| store.load(id)),
+        None => Ok(None),
+    };
+    let login = match vnc_feed::login_outcome(vnc.login, &vnc.user, stored) {
+        vnc_feed::VncLoginOutcome::Ready(login) => login,
+        vnc_feed::VncLoginOutcome::MissingPassword => return Err(missing_password_action()),
+        vnc_feed::VncLoginOutcome::StoreFailed => return Err(store_failed_action()),
+    };
+
+    let target = VncTarget {
+        host: vnc.host.clone(),
+        port: vnc.port,
+        login,
+    };
+    let provider = VncProvider::connect(target);
+    // Plan Change Log C1: take the error handle BEFORE boxing — from
+    // here on the provider belongs to the capture, and this handle is
+    // the only way to read why a session ended.
+    *vnc_error = Some(provider.error_handle());
+
+    let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
+    let mut capture =
+        VideoCapture::new_with_provider(Box::new(provider), pool, app_config.pipeline.fps);
+    #[cfg(feature = "telemetry")]
+    capture.set_logger(telemetry_logger);
+    // VNC has no app menu — clear any list a previous feed published.
+    publish_app_list(proxy, false, Vec::new(), None);
+    info!("Feed '{}': VNC network feed active — {}:{}", device.name, vnc.host, vnc.port);
     Ok(capture)
 }
 
@@ -691,9 +818,8 @@ fn reconnect_network_feed(
     match device.kind() {
         SourceKind::Capture => return None,
         SourceKind::GameStream(_) => {}
-        // VNC has no session to reconnect yet — its driver and reconnect
-        // logic (with LoginRefused handling) arrive in a later step of
-        // story 9.2.
+        // Defensive: VNC feeds reconnect through reconnect_vnc_feed —
+        // the capture loop routes by kind.
         SourceKind::Vnc(_) => return None,
     }
 
@@ -779,6 +905,92 @@ fn reconnect_network_feed(
     }
 }
 
+/// Automatically reconnect the active VNC feed with the same exponential
+/// backoff as GameStream (story 9.2): wait out `backoff.next_delay()` in
+/// ≤1s steps — publishing the `Reconnecting` countdown — then start a
+/// fresh provider through [`try_start_vnc`].
+///
+/// The driver connects asynchronously, so a new provider is a success
+/// even if it fails right after; a session that dies before its first
+/// frame comes back as `EndOfStream` and is decided by
+/// [`session_end_action`]. The backoff counter is NOT reset here — the
+/// capture loop resets it once the first frame proves the session works.
+///
+/// Stops retrying when the user switches to another feed (the pending
+/// switch is left in the channel for the capture loop to handle), when
+/// the app shuts down, or when a retry turns up a parking failure (the
+/// password was deleted mid-loop). Returns the new capture, or `None`
+/// when interrupted or terminal.
+fn reconnect_vnc_feed(
+    app_config: &device_manager::AppConfig,
+    current_feed: usize,
+    vnc_error: &mut Option<VncErrorHandle>,
+    shutdown: &AtomicBool,
+    feed_switch_rx: &crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    backoff: &mut ReconnectBackoff,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Option<VideoCapture> {
+    loop {
+        // Wait out the current backoff delay in ≤1s steps so shutdown and
+        // feed switches are honored quickly, publishing the countdown once
+        // per elapsed second (same shape as reconnect_network_feed).
+        let delay = backoff.next_delay();
+        let attempt = backoff.attempt();
+        let mut remaining = delay;
+        while !remaining.is_zero() {
+            if shutdown.load(Ordering::Relaxed) {
+                info!("Feed {}: VNC reconnect aborted — shutdown requested", current_feed);
+                return None;
+            }
+            if !feed_switch_rx.is_empty() {
+                info!("Feed {}: VNC reconnect aborted — command pending", current_feed);
+                return None;
+            }
+            publish_network_status(
+                proxy,
+                Some(NetworkFeedStatus::Reconnecting {
+                    attempt,
+                    retry_in_secs: remaining.as_secs().max(1),
+                }),
+            );
+            let step = remaining.min(Duration::from_secs(1));
+            std::thread::sleep(step);
+            remaining -= step;
+        }
+
+        match try_start_vnc(
+            app_config,
+            current_feed,
+            vnc_error,
+            proxy,
+            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+        ) {
+            Ok(new_capture) => {
+                // A provider is up; the backoff resets once its first
+                // frame arrives (the capture loop's Frame arm).
+                publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
+                info!("Feed {}: VNC reconnect succeeded", current_feed);
+                return Some(new_capture);
+            }
+            Err(action) => {
+                warn!(
+                    "Feed {}: VNC reconnect attempt {} failed: {}",
+                    current_feed, attempt, action.status().display()
+                );
+                publish_network_status(proxy, Some(action.status().clone()));
+                if action.parks() {
+                    // Terminal for now (the password was deleted mid-loop):
+                    // retrying cannot fix it; re-selecting the feed tries
+                    // again.
+                    return None;
+                }
+                // Transient: loop into the next backoff step.
+            }
+        }
+    }
+}
+
 /// (Re)start the capture for feed `idx` — the exact steps a feed switch
 /// takes: create the capture for the feed, reset the reconnect state and
 /// pacing, and switch the audio. `capture`, `current_feed` and the
@@ -812,6 +1024,7 @@ fn switch_capture_for_feed(
     claimed: &mut ClaimedCapture,
     current_feed: &mut usize,
     network_feed: &mut Option<NetworkFeed>,
+    vnc_error: &mut Option<VncErrorHandle>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     app_overrides: &std::collections::HashMap<String, String>,
@@ -825,8 +1038,8 @@ fn switch_capture_for_feed(
     info!("Feed switch requested: {} → {}", *current_feed, idx);
     #[cfg(feature = "telemetry")]
     let telemetry_clone = telemetry_logger.clone();
-    let mut not_paired = false;
-    match create_capture_for_feed(app_config, idx, network_feed, status_tx, proxy, app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
+    let mut park_reconnect = false;
+    match create_capture_for_feed(app_config, idx, network_feed, vnc_error, status_tx, proxy, app_overrides, &mut park_reconnect, #[cfg(feature = "telemetry")] telemetry_clone) {
         Ok(ClaimedCapture { capture: new_capture, claim: new_claim }) => {
             // Ticket 10: replace the capture FIRST, then the claim — the old
             // card's claim is released only once the old capture (and its
@@ -834,9 +1047,10 @@ fn switch_capture_for_feed(
             claimed.capture = new_capture;
             claimed.claim = new_claim;
             *current_feed = idx;
-            // An unpaired host parks the auto-reconnect right
-            // away — retrying cannot fix a missing pairing.
-            *reconnect_parked = use_mock_capture() || not_paired;
+            // A setup failure that retrying cannot fix (unpaired host,
+            // VNC source without a saved password) parks the
+            // auto-reconnect right away.
+            *reconnect_parked = use_mock_capture() || park_reconnect;
             reconnect_backoff.reset();
             // Reset pacing accumulator on feed switch — debt from old feed's
             // frame timing would corrupt pacing for the new feed's fps target.
@@ -1045,6 +1259,11 @@ fn spawn_capture_thread(
         // never /cancel — R3-d). Owned by this thread so provider setup and
         // session lifecycle never touch the winit event-loop thread.
         let mut network_feed: Option<NetworkFeed> = None;
+        // VNC error-handle slot (story 9.2): try_start_vnc stores the
+        // handle of the provider it starts; when a VNC session ends the
+        // handle outlives the boxed provider, so the loop can still read
+        // why it died (plan Change Log C1). Owned by this thread.
+        let mut vnc_error: Option<VncErrorHandle> = None;
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
         // to config (R6-07).
@@ -1118,13 +1337,13 @@ fn spawn_capture_thread(
             let mut reconnect_backoff = ReconnectBackoff::default();
             #[cfg(feature = "telemetry")]
             let telemetry_clone = telemetry_logger.clone();
-            let mut not_paired = false;
+            let mut park_reconnect = false;
             // Ticket 10: the device claim lives next to the capture in a
             // ClaimedCapture and is dropped with it — the capture (and its
             // V4L2 fd) closes first, then the claim — on a feed switch, on
             // Recreate (`continue 'run` drops both at the end of the
             // iteration, before the reopen) and on idle/shutdown.
-            let mut claimed = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &status_tx, &redraw_proxy_holder, &app_overrides, &mut not_paired, #[cfg(feature = "telemetry")] telemetry_clone) {
+            let mut claimed = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &mut vnc_error, &status_tx, &redraw_proxy_holder, &app_overrides, &mut park_reconnect, #[cfg(feature = "telemetry")] telemetry_clone) {
                 Ok(pair) => pair,
                 Err(e) => {
                     error!("Failed to create capture: {}", e);
@@ -1153,8 +1372,9 @@ fn spawn_capture_thread(
             // the feed, so re-selecting it or picking an app tries again.
             // Mock capture never opens a session, so it must not auto-reconnect.
             // An unpaired host at startup parks immediately too: retrying cannot
-            // fix a missing pairing (story 5.1).
-            let mut reconnect_parked = use_mock_capture() || not_paired;
+            // fix a missing pairing (story 5.1); same for a VNC source whose
+            // password was never saved (story 9.2).
+            let mut reconnect_parked = use_mock_capture() || park_reconnect;
 
             // Share the telemetry logger with this capture for cross-thread correlation (FR14)
             #[cfg(feature = "telemetry")]
@@ -1300,6 +1520,7 @@ fn spawn_capture_thread(
                                 // backoff/pacing/error locals and restarts audio.
                                 current_feed = i;
                                 network_feed = None;
+                                vnc_error = None;
                                 // Tear down the old session's stream audio now,
                                 // before the startup path registers the new
                                 // feed's placeholder under the same name.
@@ -1312,6 +1533,7 @@ fn spawn_capture_thread(
                                 // Empty list: drop the running capture and its
                                 // session; the idle state takes over.
                                 network_feed = None;
+                                vnc_error = None;
                                 publish_network_status(&redraw_proxy_holder, None);
                                 publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
                                 #[cfg(feature = "audio")]
@@ -1330,17 +1552,22 @@ fn spawn_capture_thread(
                     // ApplySources) run against the new list. Only the switch
                     // actually attempted reports its seq on a rejection.
                     for (new_feed, seq) in switches {
-                        // Re-selecting the current feed is a no-op, except for a
-                        // GameStream feed whose session has died: that reconnects.
+                        // Re-selecting the current feed is a no-op, except for
+                        // a network feed whose session has died (GameStream
+                        // or VNC): that reconnects — and un-parks a feed a
+                        // refused login or a missing password parked.
                         let feed_is_network = match app_config.devices.get(new_feed) {
                             Some(d) => match d.kind() {
                                 SourceKind::Capture => false,
-                                SourceKind::GameStream(_) => true,
-                                // VNC has no session to auto-reconnect yet.
-                                SourceKind::Vnc(_) => false,
+                                SourceKind::GameStream(_) | SourceKind::Vnc(_) => true,
                             },
                             None => false,
                         };
+                        // For VNC the session dies asynchronously, so there
+                        // is no cheap liveness flag here: re-selecting the
+                        // current VNC feed always (re)starts it — which also
+                        // un-parks a feed a refused login or a missing
+                        // password parked.
                         let reconnect =
                             new_feed == current_feed && network_feed.is_none() && feed_is_network;
                         if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
@@ -1352,6 +1579,7 @@ fn spawn_capture_thread(
                                 &mut claimed,
                                 &mut current_feed,
                                 &mut network_feed,
+                                &mut vnc_error,
                                 &status_tx,
                                 &redraw_proxy_holder,
                                 &app_overrides,
@@ -1472,31 +1700,50 @@ fn spawn_capture_thread(
                 let feed_is_network = match app_config.devices.get(current_feed) {
                     Some(d) => match d.kind() {
                         SourceKind::Capture => false,
-                        SourceKind::GameStream(_) => true,
-                        // VNC has no session to auto-reconnect yet.
-                        SourceKind::Vnc(_) => false,
+                        SourceKind::GameStream(_) | SourceKind::Vnc(_) => true,
                     },
                     None => false,
                 };
+                let feed_is_vnc = matches!(
+                    app_config.devices.get(current_feed).map(|d| d.kind()),
+                    Some(SourceKind::Vnc(_))
+                );
                 if network_feed.is_none()
                     && !reconnect_parked
                     && feed_switch_rx.is_empty()
                     && !shutdown.load(Ordering::Relaxed)
                     && feed_is_network
                 {
-                    match reconnect_network_feed(
-                        &app_config,
-                        current_feed,
-                        &mut network_feed,
-                        &status_tx,
-                        &mut app_overrides,
-                        &shutdown,
-                        &feed_switch_rx,
-                        &app_switch_rx,
-                        &redraw_proxy_holder,
-                        &mut reconnect_backoff,
-                        #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                    ) {
+                    // GameStream and VNC reconnect through their own
+                    // helpers (story 9.2): the same backoff, the same
+                    // Reconnecting countdown, different start paths.
+                    let result = if feed_is_vnc {
+                        reconnect_vnc_feed(
+                            &app_config,
+                            current_feed,
+                            &mut vnc_error,
+                            &shutdown,
+                            &feed_switch_rx,
+                            &redraw_proxy_holder,
+                            &mut reconnect_backoff,
+                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                        )
+                    } else {
+                        reconnect_network_feed(
+                            &app_config,
+                            current_feed,
+                            &mut network_feed,
+                            &status_tx,
+                            &mut app_overrides,
+                            &shutdown,
+                            &feed_switch_rx,
+                            &app_switch_rx,
+                            &redraw_proxy_holder,
+                            &mut reconnect_backoff,
+                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                        )
+                    };
+                    match result {
                         Some(new_capture) => {
                             claimed.capture = new_capture;
                             frame_accumulator = Duration::ZERO;
@@ -1525,6 +1772,20 @@ fn spawn_capture_thread(
                         // lifetime and the >10 check below killed the thread after
                         // 11 cumulative (not consecutive) errors.
                         errors = 0;
+
+                        // Story 9.2: a frame from the VNC feed proves the
+                        // session actually works — reset the reconnect
+                        // backoff so the next failure starts from the
+                        // shortest delay again. (The reconnect helpers do
+                        // NOT reset on provider creation: a provider that
+                        // dies before its first frame must keep the
+                        // backoff growing.)
+                        if matches!(
+                            app_config.devices.get(current_feed).map(|d| d.kind()),
+                            Some(SourceKind::Vnc(_))
+                        ) {
+                            reconnect_backoff.reset();
+                        }
 
                         let phase_a_elapsed = t_phase_a.elapsed();
 
@@ -1648,6 +1909,61 @@ fn spawn_capture_thread(
                             &shutdown,
                             &feed_switch_rx,
                             &app_switch_rx,
+                            &redraw_proxy_holder,
+                            &mut reconnect_backoff,
+                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                        ) {
+                            claimed.capture = new_capture;
+                            frame_accumulator = Duration::ZERO;
+                            errors = 0;
+                            info!("Capture reinitialized for feed {} after reconnect", current_feed);
+                        } else {
+                            reconnect_parked = true;
+                        }
+                        continue;
+                    }
+                    Ok(CaptureOutcome::EndOfStream)
+                        if matches!(
+                            app_config.devices.get(current_feed).map(|d| d.kind()),
+                            Some(SourceKind::Vnc(_))
+                        ) =>
+                    {
+                        // The VNC session ended (host reboot, network
+                        // drop, the server closed). Read the driver's
+                        // error through the handle taken before the
+                        // provider was boxed (plan Change Log C1) and
+                        // decide: login failures and an unsupported
+                        // screen size park, everything else retries with
+                        // the same backoff as GameStream (story 9.2).
+                        let err = vnc_error.take().and_then(|h| h.last_error());
+                        let action = session_end_action(err.as_ref());
+                        warn!(
+                            "Feed {}: VNC session ended ({}) — {}",
+                            current_feed,
+                            err.map(|e| e.to_string())
+                                .unwrap_or_else(|| "connection lost".to_string()),
+                            if action.parks() {
+                                "not retrying"
+                            } else {
+                                "reconnecting"
+                            }
+                        );
+                        claimed.capture = idle_capture(
+                            app_config.pipeline.fps,
+                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
+                        );
+                        frame_accumulator = Duration::ZERO;
+                        publish_network_status(&redraw_proxy_holder, Some(action.status().clone()));
+                        if action.parks() {
+                            reconnect_parked = true;
+                            continue;
+                        }
+                        if let Some(new_capture) = reconnect_vnc_feed(
+                            &app_config,
+                            current_feed,
+                            &mut vnc_error,
+                            &shutdown,
+                            &feed_switch_rx,
                             &redraw_proxy_holder,
                             &mut reconnect_backoff,
                             #[cfg(feature = "telemetry")] telemetry_logger.clone(),
@@ -3716,16 +4032,18 @@ fn test_pre_held_claim_makes_startup_busy() {
     let proxy = Arc::new(Mutex::new(None));
     let (status_tx, _status_rx) = crossbeam::channel::unbounded();
     let mut network_feed = None;
+    let mut vnc_error = None;
     let app_overrides = std::collections::HashMap::new();
-    let mut not_paired = false;
+    let mut park_reconnect = false;
     let result = create_capture_for_feed(
         &config,
         0,
         &mut network_feed,
+        &mut vnc_error,
         &status_tx,
         &proxy,
         &app_overrides,
-        &mut not_paired,
+        &mut park_reconnect,
         #[cfg(feature = "telemetry")]
         Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
     );
@@ -3761,6 +4079,7 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     };
     let mut current_feed = 0;
     let mut network_feed = None;
+    let mut vnc_error = None;
     let proxy = Arc::new(Mutex::new(None));
     let (status_tx, _status_rx) = crossbeam::channel::unbounded();
     let app_overrides = std::collections::HashMap::new();
@@ -3780,6 +4099,7 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
         &mut claimed,
         &mut current_feed,
         &mut network_feed,
+        &mut vnc_error,
         &status_tx,
         &proxy,
         &app_overrides,

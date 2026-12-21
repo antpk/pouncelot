@@ -668,6 +668,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "vnc_client",
  "windowing",
  "winit",
 ]
