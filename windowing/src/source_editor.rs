@@ -7,7 +7,7 @@
 
 use pouncelot_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
-    TargetResolution, V4l2Controls, YuvColorMatrix, YuvColorRange,
+    TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -411,6 +411,25 @@ pub fn new_remote_source(host: &str, port: u16, existing: &[String]) -> Option<C
     let name = device_manager::default_source_name(host, existing);
     let mut device = ConfigDevice::with_defaults(&name, "");
     device.gamestream = Some(GameStreamConfig {
+        host: host.to_string(),
+        port,
+        ..Default::default()
+    });
+    Some(device)
+}
+
+/// Build a new VNC source (story 9.2, task 4): trims the host, refuses an
+/// empty one, and mirrors [`new_remote_source`] — a non-viable entry would
+/// fail config validation and block every other save. The login kind and
+/// password start at their defaults; the user sets them in the editor.
+pub fn new_vnc_source(host: &str, port: u16, existing: &[String]) -> Option<ConfigDevice> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(host, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.vnc = Some(VncConfig {
         host: host.to_string(),
         port,
         ..Default::default()
@@ -1418,6 +1437,27 @@ mod tests {
             !errors.iter().any(|p| p.starts_with("devices[1]")),
             "new source must validate: {errors:?}"
         );
+    }
+
+    #[test]
+    fn new_vnc_source_defaults_and_rejects_empty_host() {
+        // The host gate mirrors the Remote PC editor: an empty host fails
+        // config validation and blocks every other save (REQ-03).
+        assert!(new_vnc_source("", 5900, &[]).is_none());
+        assert!(new_vnc_source("   ", 5900, &[]).is_none());
+        let dev = new_vnc_source("  mac.local  ", 5901, &["mac.local".to_string()])
+            .expect("host");
+        // The host is trimmed; the name gets a " (2)" suffix because a
+        // source with that exact name already exists.
+        let vnc = dev.vnc.as_ref().expect("vnc config");
+        assert_eq!(vnc.host, "mac.local");
+        assert_eq!(vnc.port, 5901);
+        assert_eq!(dev.name, "mac.local (2)");
+        // Login starts at the defaults: no password, no user, keyring store.
+        assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
+        assert!(vnc.user.is_empty());
+        // KVM is off on a fresh VNC source (REQ-13).
+        assert!(!dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
     }
 
     #[test]
