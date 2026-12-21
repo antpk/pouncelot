@@ -10,8 +10,8 @@ route_source: pinned
 risk: medium
 review: ''
 review_source: ''
-lenses_ran: []
-review_loop_iteration: 0
+lenses_ran: [quick]
+review_loop_iteration: 1
 context: [AGENTS.md]
 ---
 
@@ -114,6 +114,25 @@ Lines checked at e743c37; they move as tasks land, so grep.
 - C1 (2026-12-21, before build, from the story 9.5 review): read the driver's error through `VncProvider::error_handle()`, taken before the provider is boxed into `VideoCapture` (`last_error()` is unreachable after that). Two driver facts to handle: end of stream with no error means the connection was lost (server closed, crashed or the network dropped) and is retried with backoff like `CannotReachHost`/`Protocol`; a mid-session resize past the size limit arrives as `Protocol`, and the reconnect then fails with `ScreenTooLarge`, which parks. Only `LoginRefused`, `ArdLoginFailed` and `ScreenTooLarge` park.
 
 ## Review Triage Log
+
+Pass 1 (lens quick, run by Opus, Qwen and Helium) over 438ad10..3994d0b, including d335cbd. Counts: high 3, medium 6, low 4, deferred 2. All three confirmed d335cbd's `mid_update` cannot stick (vnc-rs emits `FramebufferUpdateEnd` after every FramebufferUpdate, including empty, LastRect and resize-only ones).
+
+| # | Source | Finding | Verdict | Route | Evidence / action |
+|---|---|---|---|---|---|
+| A | all three | The auto-reconnect gate uses `network_feed.is_none()` as "session dead", which is always true for VNC: every loop pass tears down the live provider and reconnects; no VNC picture ever shows. The switch gate and the Retarget arm have the same flaw (re-selecting a live feed reconnects it; Retarget un-parks a refused login) | high | patch | Add a capture-thread `vnc_session_live` flag: true on every `try_start_vnc` success, false on VNC end of stream, on failed start, on Recreate/Idle and on switching away; clear `vnc_error` on the same paths. Gate VNC reconnect, the switch-gate "dead session" test and the Retarget un-park on it. Put the decisions in pure helpers in `vnc_feed.rs` (`should_auto_reconnect`, `reselect_restarts`) with unit tests covering live / dead / parked for both kinds |
+| B | Helium+Opus | Removing a source deletes its password at once; Undo or Discard bring the source back with no password | high | patch | Queue removed ids on the panel; start `PasswordJobs` removal only when the config save succeeds; drop the id from the queue on Undo and Discard. Tests for queue on remove, cleared on undo, cleared on discard, flushed on save |
+| C | Helium | A password saved in the editor survives Discard: a new source's freshly assigned id leaves an orphan password | medium | patch | Track ids assigned in this editing session (`ensure_id` created them) that got a password; on Discard or close-without-save remove those passwords (queue through the same worker). An existing source's overwritten password stays (the button says it saves now: label it "Save password now") |
+| D | Helium+Opus | `Streaming` is published as soon as the driver thread starts, before connect or login | high | patch | Keep `Connecting` / `Reconnecting` until the first VNC frame; publish `Streaming` in the Frame arm beside the backoff reset (once per session) |
+| E | Opus+Helium | The store choice is restart-only, but the editor writes to the working-copy store: after "Use private file instead" the running feed still reads the keyring until restart; on Discard the password sits in the other store | medium | patch | `try_start_vnc` loads from the configured store and, if it has nothing (or fails), from the other store. Unit-test the fallback order with a fake backend |
+| F | Helium+Qwen | The store is read even for `none` logins | low | patch | Skip the load when `vnc.login` is `none` |
+| G | Opus | Keyring load can block the capture thread behind an unlock prompt (switching and shutdown wait; the window stays responsive) | medium | defer | Needs a cancellable loader on its own thread; noted for 9.3 hardening. Same exposure as story 8.7 pairing |
+| H | Opus | Abandoned save (reset/sync bumps the generation) frees the Save button while the old worker still runs: two saves can race, older one winning | medium | patch | Per-editor `Arc<AtomicBool>` "job running" that reset/sync do not clear; Save disabled while set. Test: start a slow save (fake backend), reset, Save stays blocked |
+| I | Opus+Qwen | `VncEditor` derives `Debug` over the typed password; `clear()` does not zero it | low | patch | Manual redacting `Debug`; hold it in `Zeroizing<String>` |
+| J | Helium | VNC port widgets clamp to 6..=65535 (copied from GameStream); config accepts port 0 | low | patch | UI range 1..=65535; `VncConfig::validate` rejects 0, with a test |
+| K | Helium | Password section active for `none` login | low | patch | Disable the field and Save for `none`; keep Remove when an id exists |
+| L | Helium | Changing `secrets.store` reports "other settings" as the restart reason | low | patch | Add a "password store" reason in `restart_reasons`, with a test |
+| M | Qwen | A rejected out-of-range switch during reconnect leaves the feed parked | low | defer | Same shape as the GameStream path (pre-existing); re-selecting the feed recovers |
+| N | Helium | The e2e test bypasses the capture loop and builds config in memory | medium | patch | Covered for the loop by A's helper tests; also parse the e2e config from YAML through `device_manager`'s loader |
 
 ## Design Notes
 
