@@ -1,0 +1,112 @@
+---
+title: 'Watch a VNC machine'
+type: feature
+ticket: 2
+created: '2026-12-21'
+status: ready-for-dev
+baseline_revision: ''
+route: full
+route_source: pinned
+risk: medium
+review: ''
+review_source: ''
+lenses_ran: []
+review_loop_iteration: 0
+context: [AGENTS.md]
+---
+
+<frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
+
+## Intent
+
+**Traces:** E09-REQ-05, E09-REQ-06, E09-REQ-08, E09-REQ-09, E09-REQ-10, E09-REQ-14, E09-REQ-15, E09-REQ-16, INV-1, INV-3, INV-4
+
+**Problem:** The VNC driver (story 9.5) and the password store (story 9.4) exist, but a VNC machine cannot be added, selected or watched in Pouncelot.
+
+**Approach:** Add a `vnc:` source block and `SourceKind::Vnc`, open the driver when a VNC source is selected, show its status and reconnect it with the GameStream backoff, and add a VNC tab to "Add source" plus a VNC editor with the password field, store choice and warnings. View only: input is story 9.3.
+
+## Boundaries & Constraints
+
+**Always:**
+- INV-1 — keyring and network calls never run on the event-loop thread; the editor saves and removes passwords on a worker thread and shows what it is waiting for.
+- INV-3 — no password in `config.yaml`, logs, errors or the overlay.
+- INV-4 — capture cards and GameStream behave as before.
+- Every kind decision stays an exhaustive `match` on `SourceKind` (story 9.1 rule).
+- Keyring trouble is shown with an offer to switch to the private file; the app never switches by itself (E09-REQ-16).
+
+**Never:**
+- Keyboard or mouse input to VNC; a VNC KVM target is see-only (story 9.3).
+- Encrypted VNC, clipboard, sound (epic non-goals).
+- A general driver trait (story 11.1).
+
+## I/O & Edge-Case Matrix
+
+| ID | Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----|----------|--------------|---------------------------|----------------|
+| E09-REQ-05 | Add VNC source | "Add source" → VNC tab, host `mac.local`, port 5900 | New source with a `vnc:` block appears in the list and in `config.yaml` | Empty host refused |
+| E09-REQ-05 | Edit and remove | Change port; remove source | `config.yaml` follows; removing deletes its stored password | Removal of a missing password is not an error |
+| E09-REQ-06 | Select VNC source | VNC source selected, server reachable | Remote screen shown; status "Connecting…" then cleared/"Streaming" | — |
+| E09-REQ-08 | Unreachable | Nothing on the port | Overlay "Host unreachable", other sources still switch and show | Retries with backoff |
+| E09-REQ-08 | Login refused | Wrong password | Overlay names a refused login; no retry loop until the user re-selects or edits | Parked like GameStream "not paired" |
+| E09-REQ-09 | Drop | Server goes away while shown | "Reconnecting in Ns (attempt n)", reconnects by itself, backoff resets after success | — |
+| E09-REQ-10 | Editor warning | VNC editor open | Text says the connection is not encrypted; use only on a trusted network, VPN or SSH tunnel | — |
+| E09-REQ-14 | Save password, keyring | Password typed, Save | Stored in keyring under the source id; `config.yaml` has no password | Waiting text while the keyring prompt is open |
+| E09-REQ-15 | File store chosen | Store set to "Private file", Save | Password in the 0600 secrets file; `secrets: {store: file}` in config | — |
+| E09-REQ-16 | Keyring missing | Keyring unavailable on Save | Editor shows the reason and a "Use private file instead" button; nothing saved until the user picks | — |
+| INV-4 | Old config | Config with only cards and GameStream | Loads and behaves as before | — |
+| E09-REQ-05 | Bad config | `vnc:` with empty host, or `vnc:` plus `by_id` | Validation error naming the source | — |
+
+</frozen-after-approval>
+
+## Code Map
+
+Lines checked at e743c37; they move as tasks land, so grep.
+
+- `pouncelot-config/src/lib.rs` -- `GameStreamConfig` (pattern for `VncConfig`), `ConfigDevice` 224 (`gamestream` field), `SourceKind` + `kind()`, `validate_all` source check (~1310), `SecretsConfig`.
+- `device_manager/src/config.rs` -- `load_config` source checks (~134-190).
+- `vnc_client` (story 9.5) -- `VncTarget`, `VncProvider::connect`, `last_error()`; `device_manager::{Password, SecretStore}` (story 9.4).
+- `cli_interface/src/main.rs` -- `create_capture_for_feed` 283, `try_start_gamestream` 493, `reconnect_network_feed` 661 (GameStream only today), `setup_failure_parks_reconnect` 253, `switch_capture_for_feed` 782, capture loop `EndOfStream if network_feed.is_some()` arm (~1600), auto-reconnect gate (~1426). `network_feed` holds the GameStream session; a VNC source needs its own small state (the provider owns the connection).
+- `cli_interface/src/network_feed.rs` -- `ReconnectBackoff` 538, `IdleProvider` 515.
+- `windowing/src/network_status.rs` -- `NetworkFeedStatus` 18 and `display()`.
+- `windowing/src/settings_panel.rs` -- `render_add_chooser` 1563 (tabs "Capture card", "Remote PC"), add action ~1190, `render_source_detail` ~1517.
+- `windowing/src/source_editor.rs` -- `new_remote_source` 404 (pattern for `new_vnc_source`).
+- `windowing/src/remote_editor.rs` -- GameStream editor: the pattern for a worker-thread job with a busy state (`RemoteEditor`, `is_busy`).
+- `windowing/src/sources_list.rs` -- `remove` 137, `tag` ~36.
+- `windowing/src/live_apply.rs`, `feed_menu.rs` (`FeedKind` 30), `kvm_manager.rs` -- the compiler lists every match to extend.
+
+## Tasks & Acceptance
+
+**Execution:**
+- [ ] 1. `pouncelot-config/src/lib.rs`, `device_manager/src/config.rs` -- `VncConfig { host, port (default 5900), login: none | password | apple, user }`, `ConfigDevice.vnc`, `SourceKind::Vnc(&VncConfig)`, validation (exactly one of `by_id`, `gamestream`, `vnc`; host not empty; `user` required for apple) -- E09-REQ-05. Then extend every `match` the compiler reports, keeping behaviour for existing kinds: VNC behaves like a network source with no audio and a see-only KVM target; `same_endpoint` compares host and port; `FeedKind` gets a VNC entry. Tests for the config rows.
+- [ ] 2. `windowing/src/network_status.rs` -- add `LoginRefused` (overlay text says the VNC login was refused and to check the password) -- E09-REQ-08. Test its text.
+- [ ] 3. `cli_interface/src/main.rs` (+ a new `cli_interface/src/vnc_feed.rs`) -- open `VncProvider` when a VNC source is selected (password loaded from `SecretStore` on the capture thread), publish statuses, reconnect with `ReconnectBackoff` when the provider reaches end of stream, park on login refused, reset backoff after the first frame -- E09-REQ-06, 08, 09. Tests for the decision helpers (which error parks, which retries).
+- [ ] 4. `windowing/src/settings_panel.rs`, `source_editor.rs`, new `windowing/src/vnc_editor.rs`, `sources_list.rs` -- VNC tab in "Add source"; VNC editor with host, port, login kind, user, password field (masked, never pre-filled), store choice, unencrypted warning, keyring trouble message with the file option; save/remove passwords on a worker thread; `ensure_id()` before the first save; removing a source removes its password -- E09-REQ-05, 10, 14, 15, 16. Tests for the editor logic without a GPU (state and save decisions).
+- [ ] 5. `vnc_client/tests` or `cli_interface` -- an end-to-end test that a config with a `vnc:` source pointed at the fake server from story 9.5 produces frames through the capture path -- E09-REQ-06.
+
+**Acceptance Criteria:**
+- INV-3: WHEN any VNC error is logged or shown, the text shall not contain the password.
+- E09-REQ-08: WHILE a VNC source is unreachable, switching to another source shall work at once.
+
+## Implementation Notes
+
+## Plan Change Log
+
+## Review Triage Log
+
+## Design Notes
+
+- **Ordering:** task 1 makes the build fail at every place a kind is matched; fix each so the build passes before task 2.
+- **Parking:** login refused, Apple login failed and screen too large park the reconnect (retrying cannot help); unreachable and protocol errors retry with backoff. Re-selecting the source or saving its editor un-parks, as for GameStream.
+- **Password lookup:** missing password with login `password` or `apple` → status "Login refused"-style message saying no password is saved, parked.
+- **Store choice:** one global setting (`AppConfig.secrets.store`), shown in the VNC editor because that is where it matters; changing it does not move existing passwords (say so in the editor).
+- **Owner's Mac:** the first real target; checked by the owner after this story (needs their Screen Sharing login).
+
+## Verification
+
+**Commands:**
+- `make native-check` -- expected: no errors
+- `make native-test` -- expected: all pass (`DISPLAY=:99` with Xvfb)
+- `CARGO_TARGET_DIR=target/host cargo clippy --all --all-targets` -- expected: no errors
+
+**Manual checks (if no CLI):**
+- Owner: add the Mac in the panel, see its screen, wrong password and unreachable messages, reconnect after a network drop, password read back after restart.
