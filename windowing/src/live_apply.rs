@@ -94,6 +94,10 @@ pub const REASON_WINDOW: &str = "window settings";
 pub const REASON_PIPELINE: &str = "pipeline";
 pub const REASON_AUDIO: &str = "audio";
 pub const REASON_MONITOR: &str = "device monitor interval";
+/// Story 9.2 review L: the feeds read the password store at connect time —
+/// a store switch needs a restart, and it gets its own reason so it is not
+/// hidden behind the generic backstop when another reason is present.
+pub const REASON_PASSWORD_STORE: &str = "password store";
 
 /// The sources the runtime actually uses: enabled ones, in order.
 pub fn runtime_devices(config: &AppConfig) -> Vec<&ConfigDevice> {
@@ -428,6 +432,12 @@ fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
     }
     if merged.monitor != new.monitor {
         add_reason(&mut reasons, REASON_MONITOR.to_string());
+    }
+    // Story 9.2 review L: the password store is restart-only (the feeds load
+    // their passwords at connect time); it gets its own reason instead of
+    // the generic backstop.
+    if merged.secrets != new.secrets {
+        add_reason(&mut reasons, REASON_PASSWORD_STORE.to_string());
     }
     // Backstop for sections not named above (`input` is fully merged, device
     // lists were handled per source): any leftover difference needs a restart.
@@ -1369,11 +1379,31 @@ mod tests {
         let mut new = base();
         new.audio.per_device.insert("PC".into(), Default::default());
         assert!(!plan(&base(), &new).restart_reasons.is_empty());
-        // Story 9.4: the secrets section is restart-only too (the backstop
-        // for unlisted top-level sections).
+        // Story 9.4: the secrets section is restart-only too. Story 9.2
+        // review L gave it its own reason instead of the generic backstop.
         let mut new = base();
         new.secrets.store = SecretStoreKind::File;
-        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        assert_eq!(
+            plan(&base(), &new).restart_reasons,
+            vec![REASON_PASSWORD_STORE.to_string()]
+        );
+    }
+
+    #[test]
+    fn password_store_reason_lists_alongside_others() {
+        // Story 9.2 review L: the backstop only fires when no reason is
+        // listed yet, so a secrets change alongside another one used to be
+        // invisible — now both are listed.
+        let mut new = base();
+        new.secrets.store = SecretStoreKind::File;
+        new.window.width = 800;
+        let p = plan(&base(), &new);
+        assert!(
+            p.restart_reasons.contains(&REASON_PASSWORD_STORE.to_string()),
+            "got: {:?}",
+            p.restart_reasons
+        );
+        assert!(p.restart_reasons.contains(&REASON_WINDOW.to_string()));
     }
 
     // ---- Stage B1: diff_sources ----
