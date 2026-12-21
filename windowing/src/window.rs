@@ -2450,7 +2450,17 @@ impl WindowManager {
                 .kvm_manager
                 .as_ref()
                 .is_some_and(|manager| manager.active_target_is_vnc());
-            if active_is_vnc {
+            // Story 9.3 review C8: a SetNetworkStatus carries no source, so
+            // a Streaming queued while VNC feed A was active can land after
+            // the user switched to feed B — while B is still connecting. Only
+            // clear the latch when the ACTIVE VNC sink already has a live
+            // input channel (queue_load answers Some); an offline sink means
+            // the Streaming is stale and B's owed releases must survive.
+            let active_sink_online = self
+                .get_kvm_sink()
+                .and_then(|sink| sink.queue_load())
+                .is_some();
+            if active_is_vnc && active_sink_online {
                 self.kvm_target_unavailable = false;
                 self.pending_release_all = false;
                 self.pending_key_release = false;
@@ -6941,9 +6951,18 @@ mod tests {
         gs_device.vnc = None;
         gs_device.gamestream = Some(pouncelot_config::GameStreamConfig::default());
 
-        // VNC: Streaming clears the latch and the mouse state.
-        let mut manager = KvmManager::new(&[vnc_device], Arc::new(VncInputRegistry::new()));
+        // VNC: Streaming clears the latch and the mouse state — but only
+        // when the active VNC sink is online (story 9.3 review C8).
+        let key = vnc_device
+            .vnc_source_key()
+            .expect("the VNC device has a source key");
+        let registry = Arc::new(VncInputRegistry::new());
+        let mut manager = KvmManager::new(&[vnc_device], Arc::clone(&registry));
         manager.switch_target(0).expect("the only target is valid");
+        // Bring the VNC slot online so the C8 gate sees a live channel.
+        let slot = registry.slot_for(&key);
+        let gen = slot.begin_connection();
+        slot.go_online(gen).expect("the slot goes online");
         let mut wm = WindowManager::new(
             WindowConfig::default(),
             AppConfig::default(),
@@ -6980,6 +6999,73 @@ mod tests {
         assert!(
             wm.kvm_target_unavailable,
             "the GameStream reconnect path owns its own state"
+        );
+    }
+
+    #[test]
+    fn streaming_keeps_the_latch_when_the_active_vnc_sink_is_offline() {
+        // Story 9.3 review C8: a SetNetworkStatus carries no source, so a
+        // Streaming queued while VNC feed A was active can land after the
+        // user switched to feed B — while B is still connecting. The active
+        // VNC sink has no live input channel yet (queue_load answers None),
+        // so that Streaming is stale and B's owed releases must survive.
+        let vnc_device = pouncelot_config::ConfigDevice {
+            name: "V".to_string(),
+            id: None,
+            enabled: true,
+            by_id: String::new(),
+            video_node: None,
+            yuv_color_range: device_manager::YuvColorRange::default(),
+            yuv_color_matrix: Default::default(),
+            brightness_offset: None,
+            contrast: None,
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+            audio_enabled: None,
+            audio_input_device: None,
+            controls: None,
+            kvm: Some(pouncelot_config::KvmConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            gamestream: None,
+            vnc: Some(pouncelot_config::VncConfig {
+                host: "h".to_string(),
+                port: 5900,
+                ..Default::default()
+            }),
+            unknown: Default::default(),
+        };
+
+        let mut manager = KvmManager::new(&[vnc_device], Arc::new(VncInputRegistry::new()));
+        manager.switch_target(0).expect("the only target is valid");
+        // The slot stays offline — no begin_connection/go_online — so the
+        // VNC source is still connecting and its sink has no live channel.
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_manager(manager);
+        wm.kvm_target_unavailable = true;
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.kvm_last_mouse_pos = Some((10, 20));
+        wm.set_network_status(Some(super::NetworkFeedStatus::Streaming));
+        assert!(
+            wm.kvm_target_unavailable,
+            "a stale Streaming must not clear the latch while the VNC sink is offline"
+        );
+        assert!(wm.pending_release_all, "the owed ReleaseAll survives");
+        assert!(wm.pending_key_release, "the owed key release survives");
+        assert_eq!(
+            wm.kvm_last_mouse_pos,
+            Some((10, 20)),
+            "the per-connection mouse state survives"
         );
     }
 
