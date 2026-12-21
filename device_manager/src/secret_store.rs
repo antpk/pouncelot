@@ -541,15 +541,39 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
+    /// Puts an environment variable back when dropped, even if a test
+    /// assertion fails in between (review H).
+    struct EnvVarGuard {
+        key: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     /// Point DBUS_SESSION_BUS_ADDRESS at a socket that does not exist, so
-    /// the keyring store cannot reach a Secret Service. Returns nothing;
-    /// the variable stays set for the rest of the (single-threaded) test
-    /// run, which is fine: no other test in this crate uses D-Bus.
-    fn no_keyring_service() {
-        std::env::set_var(
+    /// the keyring store cannot reach a Secret Service. The returned guard
+    /// puts the old value back when the test ends, even after a failed
+    /// assertion (review H); hold it for the whole test.
+    fn no_keyring_service() -> EnvVarGuard {
+        EnvVarGuard::set(
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/nonexistent-pouncelot-secret-store-test",
-        );
+        )
     }
 
     // E09-REQ-15, row 1: save then read, file store.
@@ -682,13 +706,14 @@ mod tests {
     // error; no file is written; the error never names the password.
     #[test]
     fn keyring_without_service_is_an_error_and_writes_no_file() {
-        no_keyring_service();
+        // The guards restore the variables when the test ends, even after
+        // a failed assertion (review H).
+        let _dbus = no_keyring_service();
 
         // Point XDG_CONFIG_HOME at a scratch dir so the test can prove the
         // keyring path never falls back to a file there.
         let xdg = TempDir::new().unwrap();
-        let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", xdg.path());
 
         let token = secret_token("nokeyring");
         let store = SecretStore::new(SecretStoreKind::Keyring).expect("new must not fail");
@@ -726,11 +751,6 @@ mod tests {
             secrets.display()
         );
         assert!(!secrets.exists(), "no fallback file at {}", secrets.display());
-
-        match old_xdg {
-            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
     }
 
     // Review E: a failed keyring connection is not cached — a later call
@@ -816,7 +836,7 @@ mod tests {
             .expect_err("no path must fail"),
             // KeyringUnavailable: no Secret Service.
             {
-                no_keyring_service();
+                let _dbus = no_keyring_service();
                 SecretStore::new(SecretStoreKind::Keyring)
                     .unwrap()
                     .save("id-a", &password)
