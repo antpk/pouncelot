@@ -999,6 +999,19 @@ mod tests {
         server.inputs().iter().any(|i| i == input)
     }
 
+    /// Does the server's input log contain this message at or after index
+    /// `from`?
+    ///
+    /// Every connection starts by releasing each modifier — CTRL_L
+    /// included — so the log usually already holds a release that a
+    /// drop, switch or reconnect is expected to produce. An assertion
+    /// about such an action must count only inputs recorded after it:
+    /// snapshot `server.inputs().len()` immediately before the action
+    /// and pass it here (story 9.3 review C13).
+    fn saw_since(server: &FakeServer, from: usize, input: &ServerInput) -> bool {
+        server.inputs().iter().skip(from).any(|i| i == input)
+    }
+
     /// E09-REQ-12 "Drop with Ctrl held": keys the user holds when the
     /// capture dies must reach the server as releases — the driver's
     /// stop-path releases go out before the connection closes.
@@ -1027,10 +1040,17 @@ mod tests {
         });
 
         // The capture dies with both keys still held: the stop path must
-        // release them before the connection closes.
+        // release them before the connection closes. The connection's
+        // start releases already put a CTRL_L release in the log, so
+        // count only inputs recorded after the drop (review C13).
+        let before_drop = server.inputs().len();
         drop(capture);
-        wait_until("the server to see the Ctrl release", || {
-            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: false })
+        wait_until("the server to see the stop-path Ctrl release", || {
+            saw_since(
+                &server,
+                before_drop,
+                &ServerInput::Key { keysym: CTRL_L, down: false },
+            )
         });
         wait_until("the server to see the `a` release", || {
             saw(&server, &ServerInput::Key { keysym: KEY_A, down: false })
@@ -1082,10 +1102,17 @@ mod tests {
         });
 
         // The capture dies mid-drag: the button must be lifted at the
-        // last position.
+        // last position. Count only inputs recorded after the drop: the
+        // watermark keeps the assertion about the lift under test, not
+        // about entries the log already held (review C13).
+        let before_drop = server.inputs().len();
         drop(capture);
         wait_until("the server to see the button lift", || {
-            saw(&server, &ServerInput::Pointer { mask: 0, x: 40, y: 30 })
+            saw_since(
+                &server,
+                before_drop,
+                &ServerInput::Pointer { mask: 0, x: 40, y: 30 },
+            )
         });
 
         drop(server);
@@ -1123,14 +1150,28 @@ mod tests {
                 VncInput::Pointer { x: 10, y: 10, ref_w: 64, ref_h: 48 },
             );
         }
-        let _release_pending =
-            slot.try_send(gen, VncInput::ReleaseAll).is_err();
+        // The fill races the driver's drain (the channel holds 64), so
+        // whether this send is refused — the release never arrives
+        // through the channel — or delivered is a genuine race the test
+        // cannot force. The outcome is therefore not asserted; the
+        // invariant asserted below must hold whichever way it lands:
+        // the stop path releases the held set no matter what the channel
+        // held, and the new connection replays nothing (story 9.3 review
+        // C13).
+        let _ = slot.try_send(gen, VncInput::ReleaseAll);
 
         // Switch away: the old driver's stop path releases the held set
-        // no matter what the channel held.
+        // no matter what the channel held. The connection's start
+        // releases already put a CTRL_L release in the log, so count
+        // only inputs recorded after the drop (review C13).
+        let before_drop = server.inputs().len();
         drop(capture);
-        wait_until("the server to see the Ctrl release", || {
-            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: false })
+        wait_until("the server to see the stop-path Ctrl release", || {
+            saw_since(
+                &server,
+                before_drop,
+                &ServerInput::Key { keysym: CTRL_L, down: false },
+            )
         });
 
         // Switch back: a fresh connection, a fresh generation.
@@ -1185,9 +1226,16 @@ mod tests {
         });
 
         // Switch to B: A's stop path releases Ctrl; B starts clean.
+        // A's first connection already released CTRL_L at start, so
+        // count only inputs recorded after the drop (review C13).
+        let before_drop = server_a.inputs().len();
         drop(capture);
-        wait_until("server A to see the Ctrl release", || {
-            saw(&server_a, &ServerInput::Key { keysym: CTRL_L, down: false })
+        wait_until("server A to see the stop-path Ctrl release", || {
+            saw_since(
+                &server_a,
+                before_drop,
+                &ServerInput::Key { keysym: CTRL_L, down: false },
+            )
         });
         let mut capture = harness.start(1);
         wait_for_capture_frame(&mut capture.capture);
@@ -1258,19 +1306,30 @@ mod tests {
         // A new connection starts while the old capture is still alive
         // (the capture loop builds the new capture before dropping the
         // old one): the new generation takes over, and the new driver
-        // releases the held state at start.
+        // releases the held state at start. The first connection's start
+        // releases already put a CTRL_L release in the log, so count
+        // only inputs recorded after the takeover begins (review C13).
+        let before_takeover = server.inputs().len();
         let mut capture_b = harness.start(0);
         wait_for_capture_frame(&mut capture_b.capture);
         let gen_b = slot.current_gen();
         assert_eq!(gen_b, 2, "the new connection takes generation 2");
         wait_until("the server to see the Ctrl release from the new connection", || {
-            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: false })
+            saw_since(
+                &server,
+                before_takeover,
+                &ServerInput::Key { keysym: CTRL_L, down: false },
+            )
         });
 
         // The old capture drops now: its driver's stop path runs on a
         // stale generation and its guard's `end` must be ignored — the
         // new connection's slot stays open.
         drop(capture_a);
+        // Nothing signals the old driver's wind-down finishing — the
+        // provider's drop does not join its thread and a stale driver
+        // emits nothing — so wait a bounded beat for its guard to run
+        // before checking the new connection still works.
         std::thread::sleep(Duration::from_millis(300));
 
         // Input on the new generation still flows.

@@ -2674,7 +2674,8 @@ fn release_keys_keeps_a_drag_mask_for_the_stop_path() {
 /// key's release, and only then any new input.
 #[test]
 fn drop_with_ctrl_held_releases_modifiers_and_held_key_first() {
-    const CONTROL_L: u32 = 0xffe4;
+    // 0xffe3 is Control_L; 0xffe4 is Control_R (review C13).
+    const CONTROL_L: u32 = 0xffe3;
     let slot = Arc::new(VncInputSlot::new());
     let gen1 = slot.begin_connection();
     let server_a = FakeServer::start(Script {
@@ -3020,7 +3021,8 @@ fn presses_queued_before_a_drop_never_reach_the_next_connection() {
 /// and a mask-0 pointer lift before closing, within the stop bound.
 #[test]
 fn switch_away_stop_releases_the_held_set() {
-    const CONTROL_L: u32 = 0xffe4;
+    // 0xffe3 is Control_L; 0xffe4 is Control_R (review C13).
+    const CONTROL_L: u32 = 0xffe3;
     let slot = Arc::new(VncInputSlot::new());
     let gen1 = slot.begin_connection();
     let server = FakeServer::start(Script {
