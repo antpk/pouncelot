@@ -3,7 +3,7 @@ title: 'Watch a VNC machine'
 type: feature
 ticket: 2
 created: '2026-12-21'
-status: in-progress
+status: built
 baseline_revision: '438ad1067e60e949088f9863799b10421730dea1'
 route: full
 route_source: pinned
@@ -125,6 +125,8 @@ Lines checked at e743c37; they move as tasks land, so grep.
   - O (e173371): the connector's SetEncodings list now orders CopyRect, Zrle, Raw last — RFC 6143 §7.5.2 treats the list as a preference order and Raw is always implicitly allowed, so servers that honour the order (e.g. Mac Screen Sharing) stop sending uncompressed Raw, which capped the stream at 1-2 fps; the desktop-size pseudo encodings are kept and CursorPseudo still stays out. The wrong "Raw first" comment is fixed. The fake-server test asserts Zrle comes before Raw in the received list.
   - P (e04c8c4): a successful password save now un-parks the feed the window is showing instead of waiting for an app restart. The editor queues the source id on SaveDone (`saved_ids`, drained by `take_saved_ids`; reset drops the queue), the panel collects it during render, and the window matches the saved source against the current feed — `live_apply::saved_source_is_current`, by id when both lists know it and by name when the runtime list has not seen the fresh id yet — and sends a new `CaptureCommand::RetrySource { id }` to the capture thread. The capture loop attaches the id when the runtime list has not seen it, clears the park and resets the reconnect backoff, so the usual reconnect path restarts the feed; a live session is not interrupted. GameStream feeds never signal (`vnc_feed::password_saved_restarts`). Tests: pure helpers (`password_saved_restarts`, `saved_source_is_current`, `latest_apply` keeps retry signals in order), editor queue tests (successful save queues, failed save queues nothing, reset drops), and two capture-loop tests in `vnc_e2e` against an auth-capable fake server: a missing-password park restarts after the save signal, and a refused-login park retries after a new password is saved.
 
+
+**Owner retest after O (2026-12-21):** still 1-2 fps, colours correct. A throwaway probe from my-workstation (vnc-rs direct, release build) measured the Mac itself: each update decodes in 12-18 ms (a full 1080p screen in ~43 ms), but the server waits ~520-600 ms before answering an incremental request and ~375 ms for a full one, with either pixel format (rgba or native bgra) and either request pacing. Updates top out at 1.5-2.4/s. The Mac is a Macmini5,1 (2011, i5-2415M, Intel HD 3000) running macOS 15.8.3 through OpenCore Legacy Patcher, so its screen capture is the limit, not Pouncelot. O stays (correct per RFC 6143); the speed check moves to a faster VNC server.
 ## Plan Change Log
 
 - C3 (2026-12-21, owner): supersedes C2. The torn-frame stopgap is gone; the driver now waits for vnc-rs's end-of-update event (PR #26 via `[patch.crates-io]`, see story 9.5 O2). The Mac check still looks for half-drawn pictures on a busy screen, now as a confirmation.
