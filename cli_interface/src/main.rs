@@ -49,7 +49,7 @@ use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
-use pouncelot_config::SourceKind;
+use pouncelot_config::{SourceKind, VncLoginKind};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -701,12 +701,13 @@ fn try_start_vnc(
 
     // The password lives in the secret store, keyed by the source's
     // stable id (story 9.4). A device without an id cannot have one
-    // stored; a `none` login never touches the store at all
-    // (vnc_feed::login_outcome).
+    // stored; a `none` login never touches the store at all (story 9.2
+    // review F — vnc_feed::login_outcome would ignore it anyway).
     let stored = match device.id.as_deref() {
-        Some(id) => device_manager::SecretStore::new(app_config.secrets.store)
-            .and_then(|store| store.load(id)),
-        None => Ok(None),
+        Some(id) if vnc.login != VncLoginKind::None => {
+            device_manager::SecretStore::new(app_config.secrets.store).and_then(|store| store.load(id))
+        }
+        _ => Ok(None),
     };
     let login = match vnc_feed::login_outcome(vnc.login, &vnc.user, stored) {
         vnc_feed::VncLoginOutcome::Ready(login) => login,
