@@ -393,6 +393,22 @@ impl ConfigDevice {
         }
     }
 
+    /// The stable key of this source in the VNC input registry (story
+    /// 9.3): the device's stable id when it has one, otherwise
+    /// `host:port` from the `vnc` block. Both sides of a VNC source —
+    /// the window's `KvmManager` and the capture thread — compute the
+    /// key through this function so they land on the same registry
+    /// slot. `None` when the device is not a VNC feed (no id and no
+    /// `vnc` block to fall back on).
+    pub fn vnc_source_key(&self) -> Option<String> {
+        if let Some(id) = self.id.as_deref().filter(|s| !s.is_empty()) {
+            return Some(id.to_string());
+        }
+        self.vnc
+            .as_ref()
+            .map(|v| format!("{}:{}", v.host, v.port))
+    }
+
     pub fn to_target_spec(&self) -> TargetSpec {
         let res = self.target_resolution.unwrap_or(TargetResolution {
             width: 1920,

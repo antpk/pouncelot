@@ -30,6 +30,8 @@ mod tests {
 
     use core_pipeline::CaptureOutcome;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use vnc_client::input::{VncInput, VncInputRegistry};
+    use vnc_client::VncErrorHandle;
 
     /// The standard RFB 3.8 version string.
     const VERSION: &[u8; 12] = b"RFB 003.008\n";
@@ -66,8 +68,18 @@ mod tests {
     // The fake server
     // ------------------------------------------------------------------
 
+    /// An input message the driver sent to the server (story 9.3): the
+    /// wire fact behind "everything was released".
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ServerInput {
+        /// A KeyEvent: the X11 keysym and the down flag (RFB bit 0).
+        Key { keysym: u32, down: bool },
+        /// A PointerEvent: the RFB button mask and position.
+        Pointer { mask: u8, x: u16, y: u16 },
+    }
+
     /// State every connection of a [`FakeServer`] shares: the auth
-    /// script and the test-observation counters.
+    /// script, the test-observation counters and the recorded input.
     struct ServerShared {
         auth: Auth,
         shutdown: AtomicBool,
@@ -75,6 +87,8 @@ mod tests {
         connections: AtomicUsize,
         /// Connections refused at VNC auth.
         refusals: AtomicUsize,
+        /// Every input message the driver sent, in order (story 9.3).
+        inputs: Mutex<Vec<ServerInput>>,
     }
 
     /// A running minimal RFB server. Dropping it stops the thread and
@@ -103,11 +117,16 @@ mod tests {
         fn start_inner(width: u16, height: u16, pixels: Vec<u8>, auth: Auth) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
             let port = listener.local_addr().expect("local addr").port();
+            // Shared by every connection thread (story 9.3): each needs
+            // the picture, and a thread must not borrow the accept loop's
+            // environment.
+            let pixels = Arc::new(pixels);
             let shared = Arc::new(ServerShared {
                 auth,
                 shutdown: AtomicBool::new(false),
                 connections: AtomicUsize::new(0),
                 refusals: AtomicUsize::new(0),
+                inputs: Mutex::new(Vec::new()),
             });
             // Non-blocking accepts: the shutdown flag ends the loop even
             // while the thread waits for the next connection.
@@ -123,7 +142,17 @@ mod tests {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            serve_connection(stream, width, height, &pixels, &thread_shared)
+                            // One thread per connection (story 9.3): a
+                            // real VNC server serves several clients at
+                            // once, and the stale-driver test needs a
+                            // second connection while the first is still
+                            // open. Each thread ends on the client's
+                            // hang-up, on EOF, or on the shutdown flag.
+                            let shared = Arc::clone(&thread_shared);
+                            let pixels = Arc::clone(&pixels);
+                            std::thread::spawn(move || {
+                                serve_connection(stream, width, height, pixels.as_slice(), &shared);
+                            });
                         }
                         Err(e) if is_timeout(&e) => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -147,6 +176,17 @@ mod tests {
         /// Connections refused at VNC auth.
         fn refusals(&self) -> usize {
             self.shared.refusals.load(Ordering::Relaxed)
+        }
+
+        /// Every input message the driver has sent so far, in order
+        /// (story 9.3). A poisoned lock only means a test panicked
+        /// earlier; the recorded messages are still readable.
+        fn inputs(&self) -> Vec<ServerInput> {
+            self.shared
+                .inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
     }
 
@@ -314,26 +354,62 @@ mod tests {
                     return;
                 }
             };
-            if msg_type != 3 {
+            match msg_type {
+                3 => {
+                    // FramebufferUpdateRequest: incremental flag +
+                    // rectangle. Answer with the full picture, raw: message
+                    // header (type 0, padding, one rectangle), the
+                    // rectangle, then the pixels.
+                    if read_full(&mut stream, &mut [0u8; 9]).is_err() {
+                        return;
+                    }
+                    let mut update = Vec::with_capacity(16 + pixels.len());
+                    update.extend_from_slice(&[0, 0, 0, 1]);
+                    update.extend_from_slice(&0u16.to_be_bytes()); // x
+                    update.extend_from_slice(&0u16.to_be_bytes()); // y
+                    update.extend_from_slice(&width.to_be_bytes());
+                    update.extend_from_slice(&height.to_be_bytes());
+                    update.extend_from_slice(&ENC_RAW.to_be_bytes());
+                    update.extend_from_slice(pixels);
+                    if stream.write_all(&update).is_err() {
+                        return;
+                    }
+                }
+                // Story 9.3: the driver's input messages. Record and keep
+                // the conversation going — a server does not hang up on
+                // input.
+                4 => {
+                    // KeyEvent: down-flag u8 + 2 padding bytes + key u32.
+                    let mut body = [0u8; 7];
+                    if read_full(&mut stream, &mut body).is_err() {
+                        return;
+                    }
+                    let down = body[0] == 1;
+                    let keysym =
+                        u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
+                    shared
+                        .inputs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(ServerInput::Key { keysym, down });
+                }
+                5 => {
+                    // PointerEvent: button-mask u8 + x u16 + y u16.
+                    let mut body = [0u8; 5];
+                    if read_full(&mut stream, &mut body).is_err() {
+                        return;
+                    }
+                    let mask = body[0];
+                    let x = u16::from_be_bytes([body[1], body[2]]);
+                    let y = u16::from_be_bytes([body[3], body[4]]);
+                    shared
+                        .inputs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(ServerInput::Pointer { mask, x, y });
+                }
                 // EOF (0) or anything else ends the conversation.
-                return;
-            }
-            // FramebufferUpdateRequest: incremental flag + rectangle.
-            if read_full(&mut stream, &mut [0u8; 9]).is_err() {
-                return;
-            }
-            // Answer with the full picture, raw: message header (type 0,
-            // padding, one rectangle), the rectangle, then the pixels.
-            let mut update = Vec::with_capacity(16 + pixels.len());
-            update.extend_from_slice(&[0, 0, 0, 1]);
-            update.extend_from_slice(&0u16.to_be_bytes()); // x
-            update.extend_from_slice(&0u16.to_be_bytes()); // y
-            update.extend_from_slice(&width.to_be_bytes());
-            update.extend_from_slice(&height.to_be_bytes());
-            update.extend_from_slice(&ENC_RAW.to_be_bytes());
-            update.extend_from_slice(pixels);
-            if stream.write_all(&update).is_err() {
-                return;
+                _ => return,
             }
         }
     }
@@ -432,6 +508,7 @@ mod tests {
         // installing a live VNC provider must set it, or the gates read
         // the feed as dead.
         let mut vnc_session_live = false;
+        let vnc_registry = VncInputRegistry::new();
         let crate::ClaimedCapture {
             mut capture,
             claim,
@@ -439,6 +516,7 @@ mod tests {
             &config,
             0,
             &mut network_feed,
+            &vnc_registry,
             &mut vnc_error,
             &status_tx,
             &proxy,
@@ -545,6 +623,7 @@ mod tests {
         crossbeam::channel::Sender<windowing::live_apply::CaptureCommand>,
         crossbeam::channel::Receiver<windowing::IncomingFrame>,
         Arc<AtomicBool>,
+        Arc<VncInputRegistry>,
     ) {
         let _ = env_logger::Builder::from_default_env().try_init();
         // The mock switch must be off: these tests drive the real VNC
@@ -577,6 +656,10 @@ mod tests {
             ));
         #[cfg(feature = "telemetry")]
         let telemetry_logger = Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new()));
+        // The input registry main.rs shares between the capture thread
+        // and the window's KvmManager (story 9.3): the test inspects it
+        // to see what the driver claimed and released.
+        let vnc_registry = Arc::new(VncInputRegistry::new());
         let handle = crate::spawn_capture_thread(
             crate::LatestFrameSender::new(frame_tx, frame_rx.clone()),
             app_config,
@@ -588,12 +671,13 @@ mod tests {
             app_switch_rx,
             status_tx,
             status_rx,
+            Arc::clone(&vnc_registry),
             #[cfg(feature = "audio")]
             audio_pipeline,
             #[cfg(feature = "telemetry")]
             telemetry_logger,
         );
-        (handle, cmd_tx, frame_rx, shutdown)
+        (handle, cmd_tx, frame_rx, shutdown, vnc_registry)
     }
 
     /// The server's picture as the capture loop delivers it: RGBA with
@@ -654,7 +738,8 @@ mod tests {
             login: pouncelot_config::VncLoginKind::Password,
             user: String::new(),
         });
-        let (handle, cmd_tx, frame_rx, shutdown) = spawn_vnc_capture_thread(vec![device]);
+        let (handle, cmd_tx, frame_rx, shutdown, _registry) =
+            spawn_vnc_capture_thread(vec![device]);
 
         // 3. The park: wait long enough that the start attempt definitely
         //    happened, then assert the server saw no connection and no
@@ -736,7 +821,8 @@ mod tests {
             login: pouncelot_config::VncLoginKind::Password,
             user: String::new(),
         });
-        let (handle, cmd_tx, frame_rx, shutdown) = spawn_vnc_capture_thread(vec![device]);
+        let (handle, cmd_tx, frame_rx, shutdown, _registry) =
+            spawn_vnc_capture_thread(vec![device]);
 
         // 3. The refusal: the server saw exactly one connection and
         //    refused it. Wait for the refusal, then give the capture
@@ -776,6 +862,425 @@ mod tests {
         // 6. Teardown.
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
+        drop(server);
+    }
+
+    // ------------------------------------------------------------------
+    // Story 9.3: VNC input through the capture loop (E09-REQ-11/12/13,
+    // INV-2). Every test here drives the real capture path —
+    // `create_capture_for_feed` → driver → fake server — and asserts on
+    // the input messages the server saw.
+    // ------------------------------------------------------------------
+
+    /// The X11 keysym of left Ctrl — the modifier the "drop with Ctrl
+    /// held" case hangs on, and one of the modifiers the driver releases
+    /// at every connection start and stop.
+    const CTRL_L: u32 = 0xffe3;
+    /// The X11 keysym of the `a` key — an ordinary key the tests inject.
+    const KEY_A: u32 = 0x61;
+
+    /// Wait until `what` holds or [`FRAME_DEADLINE`] passes.
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + FRAME_DEADLINE;
+        while !cond() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(FRAME_POLL);
+        }
+    }
+
+    /// Poll the capture until the server's picture arrives — the same
+    /// call the capture loop makes. The first frame proves the driver is
+    /// connected and its input channel is live.
+    fn wait_for_capture_frame(capture: &mut core_pipeline::VideoCapture) {
+        let deadline = Instant::now() + FRAME_DEADLINE;
+        loop {
+            match core_pipeline::capture_and_split_planes(capture) {
+                Ok(CaptureOutcome::Frame(..)) => return,
+                Ok(CaptureOutcome::NoFrameYet) => {}
+                Ok(CaptureOutcome::EndOfStream) => {
+                    panic!("the fake server is still up — the session must not end");
+                }
+                Err(e) => panic!("capture failed: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake server's picture never arrived through the capture path"
+            );
+            std::thread::sleep(FRAME_POLL);
+        }
+    }
+
+    /// The capture-path harness for the input tests: a config loaded from
+    /// YAML with one `none`-login VNC device per fake server, the input
+    /// registry main.rs shares between the window and the capture thread,
+    /// and the mutable pieces [`crate::create_capture_for_feed`] needs.
+    /// [`VncHarness::start`] goes through the real capture path; dropping
+    /// the returned capture ends its session exactly like a feed switch
+    /// does.
+    struct VncHarness {
+        /// The temp config file must outlive the loaded config.
+        _config_file: tempfile::NamedTempFile,
+        config: device_manager::AppConfig,
+        registry: Arc<VncInputRegistry>,
+        status_tx: crossbeam::channel::Sender<gamestream_client::SessionEvent>,
+        /// The receiver stays alive so the capture thread's session
+        /// events never hit a closed channel.
+        _status_rx: crossbeam::channel::Receiver<gamestream_client::SessionEvent>,
+        network_feed: Option<crate::network_feed::NetworkFeed>,
+        vnc_error: Option<VncErrorHandle>,
+        vnc_session_live: bool,
+    }
+
+    impl VncHarness {
+        /// One config device per `(name, port)` pair, on 127.0.0.1 with a
+        /// `none` login — the fake servers. No device carries an id, so a
+        /// source's registry key is its `host:port`.
+        fn new(servers: &[(String, u16)]) -> Self {
+            let devices_yaml: Vec<String> = servers
+                .iter()
+                .map(|(name, port)| {
+                    format!(
+                        "  - name: {name}\n    vnc:\n      host: 127.0.0.1\n      port: {port}\n      login: none"
+                    )
+                })
+                .collect();
+            let yaml = format!("devices:\n{}\n", devices_yaml.join("\n"));
+            let config_file = tempfile::NamedTempFile::new().expect("temp config file");
+            std::fs::write(config_file.path(), &yaml).expect("write temp config");
+            let config = device_manager::load_config(
+                config_file.path().to_str().expect("temp config path is utf-8"),
+            )
+            .expect("the YAML config must load and validate");
+            let (status_tx, status_rx) = crossbeam::channel::unbounded();
+            Self {
+                _config_file: config_file,
+                config,
+                registry: Arc::new(VncInputRegistry::new()),
+                status_tx,
+                _status_rx: status_rx,
+                network_feed: None,
+                vnc_error: None,
+                vnc_session_live: false,
+            }
+        }
+
+        /// Start feed `feed_index` through the real capture path.
+        fn start(&mut self, feed_index: usize) -> crate::ClaimedCapture {
+            let app_overrides = HashMap::new();
+            let mut park_reconnect = false;
+            crate::create_capture_for_feed(
+                &self.config,
+                feed_index,
+                &mut self.network_feed,
+                &self.registry,
+                &mut self.vnc_error,
+                &self.status_tx,
+                &Arc::new(Mutex::new(None)),
+                &app_overrides,
+                &mut park_reconnect,
+                &mut self.vnc_session_live,
+                #[cfg(feature = "telemetry")]
+                Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
+            )
+            .expect("a live VNC source must start")
+        }
+
+        /// The registry key of the device on `port` (no ids: `host:port`).
+        fn key(port: u16) -> String {
+            format!("127.0.0.1:{port}")
+        }
+    }
+
+    /// Does the server's input log contain this message?
+    fn saw(server: &FakeServer, input: &ServerInput) -> bool {
+        server.inputs().iter().any(|i| i == input)
+    }
+
+    /// E09-REQ-12 "Drop with Ctrl held": keys the user holds when the
+    /// capture dies must reach the server as releases — the driver's
+    /// stop-path releases go out before the connection closes.
+    #[test]
+    fn vnc_input_drop_with_ctrl_held_releases_it() {
+        let pixels = pattern(64, 48);
+        let server = FakeServer::start(64, 48, pixels);
+        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let mut capture = harness.start(0);
+        wait_for_capture_frame(&mut capture.capture);
+
+        let slot = harness.registry.slot_for(&VncHarness::key(server.port));
+        let gen = slot.current_gen();
+        assert_eq!(gen, 1, "the first connection takes generation 1");
+
+        // The user holds Ctrl and presses `a` with it.
+        slot.try_send(gen, VncInput::Key { keysym: CTRL_L, down: true })
+            .expect("the source is online");
+        wait_until("the server to see the Ctrl press", || {
+            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: true })
+        });
+        slot.try_send(gen, VncInput::Key { keysym: KEY_A, down: true })
+            .expect("the source is online");
+        wait_until("the server to see the `a` press", || {
+            saw(&server, &ServerInput::Key { keysym: KEY_A, down: true })
+        });
+
+        // The capture dies with both keys still held: the stop path must
+        // release them before the connection closes.
+        drop(capture);
+        wait_until("the server to see the Ctrl release", || {
+            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: false })
+        });
+        wait_until("the server to see the `a` release", || {
+            saw(&server, &ServerInput::Key { keysym: KEY_A, down: false })
+        });
+
+        drop(server);
+    }
+
+    /// E09-REQ-12 "Drop mid-drag": a left-button drag in progress when
+    /// the capture dies must be lifted — the stop path sends a mask-0
+    /// pointer event at the last position, not at (0, 0).
+    #[test]
+    fn vnc_input_drop_mid_drag_lifts_the_button() {
+        let pixels = pattern(64, 48);
+        let server = FakeServer::start(64, 48, pixels);
+        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let mut capture = harness.start(0);
+        wait_for_capture_frame(&mut capture.capture);
+
+        let slot = harness.registry.slot_for(&VncHarness::key(server.port));
+        let gen = slot.current_gen();
+
+        // Move first so the drag has a position to lift at.
+        slot.try_send(
+            gen,
+            VncInput::Pointer { x: 32, y: 24, ref_w: 64, ref_h: 48 },
+        )
+        .expect("the source is online");
+        wait_until("the server to see the move", || {
+            saw(&server, &ServerInput::Pointer { mask: 0, x: 32, y: 24 })
+        });
+        // Press the left button: a drag starts.
+        slot.try_send(gen, VncInput::Buttons { rfb_mask: 1, pointer: None })
+            .expect("the source is online");
+        wait_until("the server to see the button press", || {
+            server
+                .inputs()
+                .iter()
+                .any(|i| matches!(i, ServerInput::Pointer { mask: 1, .. }))
+        });
+        // Drag: the move carries the mask so the button stays down.
+        slot.try_send(
+            gen,
+            VncInput::Pointer { x: 40, y: 30, ref_w: 64, ref_h: 48 },
+        )
+        .expect("the source is online");
+        wait_until("the server to see the drag move", || {
+            saw(&server, &ServerInput::Pointer { mask: 1, x: 40, y: 30 })
+        });
+
+        // The capture dies mid-drag: the button must be lifted at the
+        // last position.
+        drop(capture);
+        wait_until("the server to see the button lift", || {
+            saw(&server, &ServerInput::Pointer { mask: 0, x: 40, y: 30 })
+        });
+
+        drop(server);
+    }
+
+    /// E09-REQ-12 "Switch away and back": with the input channel
+    /// saturated — the release cannot be delivered and the window keeps it
+    /// pending — a switch away and back must still end with everything
+    /// released and no stale input on the new connection. The fill races
+    /// the driver's drain, so the `Full` refusal is best-effort; the
+    /// final assertions hold whichever way the race lands (a drained
+    /// release simply arrived early).
+    #[test]
+    fn vnc_input_switch_away_and_back_releases_everything() {
+        let pixels = pattern(64, 48);
+        let server = FakeServer::start(64, 48, pixels);
+        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let mut capture = harness.start(0);
+        wait_for_capture_frame(&mut capture.capture);
+
+        let slot = harness.registry.slot_for(&VncHarness::key(server.port));
+        let gen = slot.current_gen();
+
+        // The user holds Ctrl.
+        slot.try_send(gen, VncInput::Key { keysym: CTRL_L, down: true })
+            .expect("the source is online");
+        wait_until("the server to see the Ctrl press", || {
+            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: true })
+        });
+
+        // Saturate the channel so the release-all is likely refused.
+        for _ in 0..64 {
+            let _ = slot.try_send(
+                gen,
+                VncInput::Pointer { x: 10, y: 10, ref_w: 64, ref_h: 48 },
+            );
+        }
+        let _release_pending =
+            slot.try_send(gen, VncInput::ReleaseAll).is_err();
+
+        // Switch away: the old driver's stop path releases the held set
+        // no matter what the channel held.
+        drop(capture);
+        wait_until("the server to see the Ctrl release", || {
+            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: false })
+        });
+
+        // Switch back: a fresh connection, a fresh generation.
+        let mut capture = harness.start(0);
+        wait_for_capture_frame(&mut capture.capture);
+        let gen2 = slot.current_gen();
+        assert_eq!(gen2, 2, "the reconnect takes generation 2");
+
+        // The new connection's first messages are the releases, before
+        // any user input: an `a` press now must arrive on its own, with
+        // no replay of the old session's input.
+        slot.try_send(gen2, VncInput::Key { keysym: KEY_A, down: true })
+            .expect("the new connection is online");
+        wait_until("the server to see the `a` press on the new connection", || {
+            saw(&server, &ServerInput::Key { keysym: KEY_A, down: true })
+        });
+        // And nothing stale followed: no second `a` press, no drag.
+        let inputs = server.inputs();
+        let a_presses = inputs
+            .iter()
+            .filter(|i| **i == ServerInput::Key { keysym: KEY_A, down: true })
+            .count();
+        assert_eq!(a_presses, 1, "the new connection replayed stale input");
+
+        drop(capture);
+        drop(server);
+    }
+
+    /// INV-2 "A→B→A": two sources, each with its own slot. Input on one
+    /// never reaches the other, and returning to a source starts it clean
+    /// (the held state was released on the way out).
+    #[test]
+    fn vnc_input_a_b_a_keeps_each_source_clean() {
+        let pixels_a = pattern(64, 48);
+        let pixels_b = pattern(64, 48);
+        let server_a = FakeServer::start(64, 48, pixels_a);
+        let server_b = FakeServer::start(64, 48, pixels_b);
+        let mut harness = VncHarness::new(&[
+            ("A".to_string(), server_a.port),
+            ("B".to_string(), server_b.port),
+        ]);
+
+        // Feed 0 (A): hold Ctrl.
+        let mut capture = harness.start(0);
+        wait_for_capture_frame(&mut capture.capture);
+        let slot_a = harness.registry.slot_for(&VncHarness::key(server_a.port));
+        let gen_a = slot_a.current_gen();
+        slot_a.try_send(gen_a, VncInput::Key { keysym: CTRL_L, down: true })
+            .expect("source A is online");
+        wait_until("server A to see the Ctrl press", || {
+            saw(&server_a, &ServerInput::Key { keysym: CTRL_L, down: true })
+        });
+
+        // Switch to B: A's stop path releases Ctrl; B starts clean.
+        drop(capture);
+        wait_until("server A to see the Ctrl release", || {
+            saw(&server_a, &ServerInput::Key { keysym: CTRL_L, down: false })
+        });
+        let mut capture = harness.start(1);
+        wait_for_capture_frame(&mut capture.capture);
+        let slot_b = harness.registry.slot_for(&VncHarness::key(server_b.port));
+        let gen_b = slot_b.current_gen();
+        slot_b.try_send(gen_b, VncInput::Key { keysym: KEY_A, down: true })
+            .expect("source B is online");
+        wait_until("server B to see the `a` press", || {
+            saw(&server_b, &ServerInput::Key { keysym: KEY_A, down: true })
+        });
+        // A never saw B's input.
+        assert!(
+            !saw(&server_a, &ServerInput::Key { keysym: KEY_A, down: true }),
+            "input leaked from source B to source A"
+        );
+
+        // Switch back to A: its connection is new, its held state was
+        // released on the way out, and B's input never touched it.
+        drop(capture);
+        let mut capture = harness.start(0);
+        wait_for_capture_frame(&mut capture.capture);
+        let gen_a2 = slot_a.current_gen();
+        assert_eq!(gen_a2, 2, "returning to A takes generation 2");
+        slot_a.try_send(gen_a2, VncInput::Key { keysym: KEY_A, down: true })
+            .expect("source A is online again");
+        wait_until("server A to see the `a` press", || {
+            saw(&server_a, &ServerInput::Key { keysym: KEY_A, down: true })
+        });
+        // B never saw A's return input: exactly the one `a` press the
+        // test injected on B, no more.
+        assert_eq!(
+            server_b
+                .inputs()
+                .iter()
+                .filter(|i| **i == ServerInput::Key { keysym: KEY_A, down: true })
+                .count(),
+            1,
+            "source B replayed input from source A"
+        );
+
+        drop(capture);
+        drop(server_a);
+        drop(server_b);
+    }
+
+    /// INV-2 "stale driver": a new connection for a source while the old
+    /// driver is still winding down. The new connection releases the held
+    /// state at start, and the old driver's end-of-session guard must not
+    /// close the new connection's slot — input keeps flowing on it.
+    #[test]
+    fn vnc_input_stale_driver_cannot_close_the_new_connection() {
+        let pixels = pattern(64, 48);
+        let server = FakeServer::start(64, 48, pixels);
+        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let mut capture_a = harness.start(0);
+        wait_for_capture_frame(&mut capture_a.capture);
+
+        let slot = harness.registry.slot_for(&VncHarness::key(server.port));
+        let gen_a = slot.current_gen();
+
+        // The user holds Ctrl on the first connection.
+        slot.try_send(gen_a, VncInput::Key { keysym: CTRL_L, down: true })
+            .expect("the source is online");
+        wait_until("the server to see the Ctrl press", || {
+            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: true })
+        });
+
+        // A new connection starts while the old capture is still alive
+        // (the capture loop builds the new capture before dropping the
+        // old one): the new generation takes over, and the new driver
+        // releases the held state at start.
+        let mut capture_b = harness.start(0);
+        wait_for_capture_frame(&mut capture_b.capture);
+        let gen_b = slot.current_gen();
+        assert_eq!(gen_b, 2, "the new connection takes generation 2");
+        wait_until("the server to see the Ctrl release from the new connection", || {
+            saw(&server, &ServerInput::Key { keysym: CTRL_L, down: false })
+        });
+
+        // The old capture drops now: its driver's stop path runs on a
+        // stale generation and its guard's `end` must be ignored — the
+        // new connection's slot stays open.
+        drop(capture_a);
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Input on the new generation still flows.
+        slot.try_send(gen_b, VncInput::Key { keysym: KEY_A, down: true })
+            .expect("the new connection must still be online after the stale driver ended");
+        wait_until("the server to see the `a` press", || {
+            saw(&server, &ServerInput::Key { keysym: KEY_A, down: true })
+        });
+
+        drop(capture_b);
         drop(server);
     }
 }
