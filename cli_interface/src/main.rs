@@ -399,11 +399,12 @@ fn create_capture_for_feed(
                 #[cfg(feature = "telemetry")] telemetry_logger.clone(),
             ) {
                 Ok(capture) => {
-                    publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
                     // Story 9.2 review A: a live VNC provider is installed —
                     // the reconnect/switch/retarget gates must read "live".
-                    // (The provider connects asynchronously; the status stays
-                    // Connecting until the first frame — story 9.2 review D.)
+                    // Story 9.2 review D: NO Streaming status here — the
+                    // provider connects asynchronously; the status stays
+                    // Connecting until the first frame arrives (the capture
+                    // loop's Frame arm publishes Streaming once).
                     *vnc_session_live = true;
                     return Ok(ClaimedCapture { capture, claim: None });
                 }
@@ -992,8 +993,9 @@ fn reconnect_vnc_feed(
         ) {
             Ok(new_capture) => {
                 // A provider is up; the backoff resets once its first
-                // frame arrives (the capture loop's Frame arm).
-                publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
+                // frame arrives (the capture loop's Frame arm). Story 9.2
+                // review D: no Streaming status here either — the status
+                // stays Reconnecting until the first frame.
                 info!("Feed {}: VNC reconnect succeeded", current_feed);
                 return Some(new_capture);
             }
@@ -1302,6 +1304,16 @@ fn spawn_capture_thread(
         // success, false on VNC end of stream, failed start, Recreate/Idle
         // and switching away; cleared with vnc_error on the same paths.
         let mut vnc_session_live = false;
+        // Story 9.2 review D: whether the CURRENT VNC session already
+        // published its Streaming status. The status stays Connecting /
+        // Reconnecting until the first frame arrives; the Frame arm then
+        // publishes Streaming exactly once per session (and the backoff
+        // reset runs on every frame, as before). Reset false whenever a
+        // session (re)starts or dies, so the next session publishes again.
+        // (Uninitialized on purpose: every path that can reach the Frame
+        // arm installs a capture first — startup Ok / switch success — and
+        // both reset the flag there.)
+        let mut vnc_streaming_published: bool;
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
         // to config (R6-07).
@@ -1382,7 +1394,12 @@ fn spawn_capture_thread(
             // Recreate (`continue 'run` drops both at the end of the
             // iteration, before the reopen) and on idle/shutdown.
             let mut claimed = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &mut vnc_error, &status_tx, &redraw_proxy_holder, &app_overrides, &mut park_reconnect, &mut vnc_session_live, #[cfg(feature = "telemetry")] telemetry_clone) {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    // Story 9.2 review D: a fresh session has not published
+                    // Streaming yet — the first frame will.
+                    vnc_streaming_published = false;
+                    pair
+                }
                 Err(e) => {
                     error!("Failed to create capture: {}", e);
                     // Ticket 10: report why (Busy / "Can't open …" / a config
@@ -1672,6 +1689,12 @@ fn spawn_capture_thread(
                                 // it persist over the running feed.
                                 publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
                                 problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                            } else {
+                                // Story 9.2 review D: the new session has not
+                                // published Streaming yet — the first frame
+                                // will. A rejected switch keeps the old
+                                // capture (and its flag) untouched.
+                                vnc_streaming_published = false;
                             }
                         }
                     }
@@ -1828,9 +1851,12 @@ fn spawn_capture_thread(
                             frame_accumulator = Duration::ZERO;
                             errors = 0;
                             // Story 9.2 review A: a successful VNC reconnect
-                            // installs a live session again.
+                            // installs a live session again. Story 9.2 review
+                            // D: the new session publishes Streaming on its
+                            // first frame.
                             if feed_is_vnc {
                                 vnc_session_live = true;
+                                vnc_streaming_published = false;
                             }
                             info!("Capture reinitialized for feed {} after reconnect", current_feed);
                         }
@@ -1863,12 +1889,21 @@ fn spawn_capture_thread(
                         // shortest delay again. (The reconnect helpers do
                         // NOT reset on provider creation: a provider that
                         // dies before its first frame must keep the
-                        // backoff growing.)
+                        // backoff growing.) Story 9.2 review D: the first
+                        // frame also publishes Streaming (once per session)
+                        // — the status stays Connecting / Reconnecting until
+                        // a real frame proves the session works.
                         if matches!(
                             app_config.devices.get(current_feed).map(|d| d.kind()),
                             Some(SourceKind::Vnc(_))
                         ) {
                             reconnect_backoff.reset();
+                            if vnc_feed::take_first_frame_publish(&mut vnc_streaming_published) {
+                                publish_network_status(
+                                    &redraw_proxy_holder,
+                                    Some(NetworkFeedStatus::Streaming),
+                                );
+                            }
                         }
 
                         let phase_a_elapsed = t_phase_a.elapsed();
@@ -2039,8 +2074,10 @@ fn spawn_capture_thread(
                         frame_accumulator = Duration::ZERO;
                         // Story 9.2 review A: the session is dead — the gates
                         // must read "dead" from here on (the reconnect below
-                        // re-arms it on success).
+                        // re-arms it on success). Story 9.2 review D: the next
+                        // session publishes Streaming on its first frame.
                         vnc_session_live = false;
+                        vnc_streaming_published = false;
                         publish_network_status(&redraw_proxy_holder, Some(action.status().clone()));
                         if action.parks() {
                             reconnect_parked = true;
@@ -2060,8 +2097,11 @@ fn spawn_capture_thread(
                             frame_accumulator = Duration::ZERO;
                             errors = 0;
                             // Story 9.2 review A: the reconnect installed a
-                            // live session again.
+                            // live session again. Story 9.2 review D: the
+                            // new session publishes Streaming on its first
+                            // frame.
                             vnc_session_live = true;
+                            vnc_streaming_published = false;
                             info!("Capture reinitialized for feed {} after reconnect", current_feed);
                         } else {
                             reconnect_parked = true;

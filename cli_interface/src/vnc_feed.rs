@@ -216,6 +216,21 @@ pub fn reselect_restarts(
     !session_is_live(is_vnc, network_feed_live, vnc_session_live)
 }
 
+/// Story 9.2 review D: the VNC status gate for the capture loop's Frame
+/// arm. Returns true exactly once per session — the first frame — so the
+/// Streaming status is published once the session actually produced a
+/// picture, and never again until the flag is reset for the next session
+/// (session start / session end reset it). Until then the status stays
+/// Connecting (initial start) or Reconnecting (reconnect backoff).
+pub fn take_first_frame_publish(published: &mut bool) -> bool {
+    if *published {
+        false
+    } else {
+        *published = true;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +483,18 @@ mod tests {
         // one restarts, which also un-parks a refused login.
         assert!(!reselect_restarts(true, false, true));
         assert!(reselect_restarts(true, false, false));
+    }
+
+    #[test]
+    fn first_frame_publishes_streaming_once_per_session() {
+        // Story 9.2 review D: the first frame publishes Streaming; later
+        // frames of the same session publish nothing; a reset (next
+        // session) publishes again on its first frame.
+        let mut published = false;
+        assert!(take_first_frame_publish(&mut published), "first frame publishes");
+        assert!(!take_first_frame_publish(&mut published), "second frame does not");
+        assert!(!take_first_frame_publish(&mut published), "and no later frame either");
+        published = false; // session ended / new session started
+        assert!(take_first_frame_publish(&mut published), "new session publishes again");
     }
 }
