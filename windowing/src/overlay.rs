@@ -243,9 +243,10 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         NetworkFeedStatus::Connecting => Color32::from_rgb(120, 180, 255),
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
         NetworkFeedStatus::NotPaired { .. } => Color32::from_rgb(255, 140, 60),
-        NetworkFeedStatus::HostUnreachable | NetworkFeedStatus::StreamFailed { .. } => {
-            Color32::from_rgb(255, 90, 90)
-        }
+        // Hard failures that need the user to act: red like the others.
+        NetworkFeedStatus::HostUnreachable
+        | NetworkFeedStatus::StreamFailed { .. }
+        | NetworkFeedStatus::LoginRefused => Color32::from_rgb(255, 90, 90),
     }
 }
 
