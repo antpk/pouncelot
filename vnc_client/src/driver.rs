@@ -7,11 +7,13 @@
 //!
 //! Frame batching (vnc-rs emits one event per rectangle and has no
 //! end-of-update marker): block for the first event of a batch, then drain
-//! with `poll_event` while it keeps returning `Some`; when it returns
-//! `None` the batch is done — if the screen is dirty, hand out exactly one
-//! frame (at most 60 per second), then ask the server for the next
-//! incremental update with `X11Event::Refresh` (at most 30 per second,
-//! E09-REQ-06). While the screen is still nothing is sent.
+//! until a quiet period (`BATCH_QUIET`) with no event ends the batch — an
+//! update split across TCP reads whose gap is under the period is applied as
+//! one picture (story 9.5 review D, stopgap). If the screen is dirty and at
+//! least one pixel rectangle has arrived since connect (story 9.5 review F),
+//! hand out exactly one frame (at most 60 per second), then ask the server
+//! for the next incremental update with `X11Event::Refresh` (at most 30 per
+//! second, E09-REQ-06). While the screen is still nothing is sent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +43,21 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(34);
 /// 58.8/s. A frame withheld by this cap stays dirty and goes out with the
 /// next batch — nothing is lost, only paced.
 const FRAME_INTERVAL: Duration = Duration::from_millis(17);
+/// RFB handshake deadline (story 9.5 review A): vnc-rs' `try_start()` has no
+/// timeout of its own, so a server that accepts the TCP connection but never
+/// sends its greeting would hang the driver thread forever. After this long
+/// without a completed handshake the session ends "cannot reach host".
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A `Refresh` request must be answered within this long (story 9.5 review
+/// B): if the server stops reading, `client.input(Refresh)` would otherwise
+/// block forever and the thread would never notice the provider was dropped.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Quiet period that ends a batch (story 9.5 review D, stopgap): vnc-rs 0.6.1
+/// has no end-of-update marker, so "`poll_event` returned None" only means no
+/// event is pending *right now* — an update split across TCP reads can land
+/// with a short gap. A batch ends only after this long with no event, so a
+/// split whose gap is under the period is applied as one picture.
+const BATCH_QUIET: Duration = Duration::from_millis(4);
 
 /// Create the driver↔provider channel: capacity 1, the latest frame wins.
 pub(crate) fn frame_channel() -> (Sender<DriverMessage>, Receiver<DriverMessage>) {
@@ -120,6 +137,37 @@ fn record_error(error_slot: &Mutex<Option<VncError>>, error: &VncError) {
     }
 }
 
+/// Resolve when the provider is dropped (story 9.5 review A). Polled at most
+/// every 100 ms so the connect/handshake phase can watch the stop flag
+/// without a wakeup channel: a silent server must not be able to hang the
+/// driver thread past a provider drop (INV-1).
+async fn stop_watcher(stop: &AtomicBool) {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// How long the event loop blocks for the next batch's first event (story
+/// 9.5 review C): the plain event wait, capped by the time until the next
+/// refresh is due and — while the screen is dirty — the time until the next
+/// frame is due. Waking at the soonest deadline keeps a responsive server
+/// above the 60/s frame cap instead of the fixed 100 ms poll.
+fn next_event_wait(last_refresh: Instant, last_frame: Instant, dirty: bool) -> Duration {
+    let mut wait = EVENT_WAIT;
+    if let Some(until) = REFRESH_INTERVAL.checked_sub(last_refresh.elapsed()) {
+        wait = wait.min(until);
+    }
+    if dirty {
+        if let Some(until) = FRAME_INTERVAL.checked_sub(last_frame.elapsed()) {
+            wait = wait.min(until);
+        }
+    }
+    wait
+}
+
 /// Connect, log in, then run the event loop until the connection ends, the
 /// provider is dropped, or the server goes away. Every failure ends the
 /// session with [`DriverMessage::Failed`] on the channel.
@@ -132,20 +180,36 @@ async fn run_session(
 ) {
     let host = target.host.clone();
     let port = target.port;
-    // Clones for the failure path: the session block below moves the
-    // originals into `stream_session`, and a session that failed before
-    // (or inside) it must still report through the channel.
+    // Clones for the failure path: the session moves the originals into
+    // `stream_session`, and a session that failed before (or inside) it must
+    // still report through the channel.
     let tx_for_fail = tx.clone();
     let rx_for_fail = rx.clone();
-    let session = async {
+
+    // Story 9.5 review A: the connect and the RFB handshake watch the stop
+    // flag and run under a deadline. vnc-rs' `try_start()` has no timeout of
+    // its own, so without this a server that accepts the TCP connection but
+    // never sends its greeting hangs the thread forever, and a provider drop
+    // mid-handshake would not end it (INV-1).
+    let handshake = async {
         let stream = connect(&host, port).await?;
-        let client = login(target, stream).await?;
-        stream_session(client, tx, rx, stop).await
+        login(target, stream).await
     };
-    match session.await {
-        Ok(()) => {
-            debug!("VNC driver for {host}:{port} ended cleanly");
+    let handshake_result = tokio::select! {
+        result = handshake => result,
+        _ = stop_watcher(&stop) => {
+            debug!("VNC driver stopping during the handshake: provider dropped");
+            return;
         }
+        _ = tokio::time::sleep(HANDSHAKE_TIMEOUT) => Err(VncError::CannotReachHost {
+            host: host.clone(),
+            port,
+            reason: format!("no VNC greeting within {} s", HANDSHAKE_TIMEOUT.as_secs()),
+        }),
+    };
+
+    let client = match handshake_result {
+        Ok(client) => client,
         Err(e) => {
             warn!("VNC driver for {host}:{port} failed: {e}");
             // Record in the shared slot first (story 9.5 review G) so the
@@ -155,6 +219,18 @@ async fn run_session(
             // Non-blocking: an unread frame is swapped out rather than the
             // failure waiting forever behind a provider that stopped
             // reading. The provider may already be gone; best-effort.
+            send_latest(&tx_for_fail, &rx_for_fail, DriverMessage::Failed(e));
+            return;
+        }
+    };
+
+    match stream_session(client, tx, rx, stop).await {
+        Ok(()) => {
+            debug!("VNC driver for {host}:{port} ended cleanly");
+        }
+        Err(e) => {
+            warn!("VNC driver for {host}:{port} failed: {e}");
+            record_error(&error_slot, &e);
             send_latest(&tx_for_fail, &rx_for_fail, DriverMessage::Failed(e));
         }
     }
@@ -433,6 +509,13 @@ async fn stream_session(
     stop: Arc<AtomicBool>,
 ) -> Result<(), VncError> {
     let mut screen = ScreenImage::new();
+    // Story 9.5 review F: do not emit a frame until the first pixel
+    // rectangle (a `RawImage` or `Copy`) arrives after connect. The initial
+    // `SetResolution` clears the screen to opaque black and marks it dirty;
+    // handing that out would show the provider a picture that is not yet a
+    // picture. A mid-session resize keeps its cleared frame because
+    // `pixels_seen` is already true by then.
+    let mut pixels_seen = false;
     let mut last_refresh = Instant::now()
         .checked_sub(REFRESH_INTERVAL)
         .unwrap_or_else(Instant::now);
@@ -440,31 +523,15 @@ async fn stream_session(
         .checked_sub(FRAME_INTERVAL)
         .unwrap_or_else(Instant::now);
 
-    // The first event of a batch blocks (with a deadline so the stop flag
-    // stays live); the rest of the batch is drained non-blocking.
-    let first = tokio::time::timeout(EVENT_WAIT, client.recv_event()).await;
-    match first {
-        Ok(Ok(event)) => {
-            apply_event(&mut screen, event)?;
-            drain_batch(&client, &mut screen, &stop).await?;
-        }
-        // Connection closed before any event: clean end, or the failure
-        // was already reported through the channel.
-        Ok(Err(VncLibraryError::ClientNotRunning)) => return Ok(()),
-        Ok(Err(e)) => return Err(map_stream_error(e)),
-        // No event within the wait window: still screen — or the provider
-        // was dropped while waiting. Fall through to the pacing check.
-        Err(_) => {}
-    }
-
     loop {
         if stop.load(Ordering::Relaxed) {
             debug!("VNC driver stopping: provider dropped");
             return Ok(());
         }
         // Hand out one frame per batch, only when something changed, at
+        // least one pixel rectangle has arrived (story 9.5 review F), at
         // most 60/s. A frame withheld by the cap stays dirty.
-        if screen.is_dirty() && last_frame.elapsed() >= FRAME_INTERVAL {
+        if screen.is_dirty() && pixels_seen && last_frame.elapsed() >= FRAME_INTERVAL {
             if let Some((width, height, rgba)) = screen.take_frame() {
                 send_latest(
                     &tx,
@@ -482,47 +549,131 @@ async fn stream_session(
         // Paced, never skipped: a skipped request would stall the pull —
         // the server only sends what was asked for.
         if last_refresh.elapsed() >= REFRESH_INTERVAL {
-            match client.input(X11Event::Refresh).await {
+            // Story 9.5 review B: a server that stops reading would make
+            // `input(Refresh)` block forever on the channel's backpressure
+            // (vnc-rs reserves a permit before sending). Cap the wait and
+            // watch the stop flag so the thread still ends on a provider
+            // drop.
+            let sent = tokio::select! {
+                result = client.input(X11Event::Refresh) => result,
+                _ = stop_watcher(&stop) => {
+                    debug!("VNC driver stopping while the server was not reading: provider dropped");
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(REFRESH_TIMEOUT) => {
+                    return Err(VncError::Protocol(
+                        "the server stopped responding".to_string(),
+                    ));
+                }
+            };
+            match sent {
                 Ok(()) => last_refresh = Instant::now(),
-                // The connection is already gone — the same clean end as
-                // the closed channel below.
-                Err(VncLibraryError::ClientNotRunning) => return Ok(()),
-                Err(e) => return Err(map_stream_error(e)),
+                // The connection is already gone — flush the last picture
+                // (story 9.5 review E) and end cleanly.
+                Err(VncLibraryError::ClientNotRunning) => {
+                    flush_last_frame(&mut screen, &tx, &rx);
+                    return Ok(());
+                }
+                Err(e) => {
+                    flush_last_frame(&mut screen, &tx, &rx);
+                    return Err(map_stream_error(e));
+                }
             }
         }
-        // Wait for the first event of the next batch.
-        match tokio::time::timeout(EVENT_WAIT, client.recv_event()).await {
-            Ok(Ok(event)) => {
-                apply_event(&mut screen, event)?;
-                drain_batch(&client, &mut screen, &stop).await?;
+        // Wait for the first event of the next batch. Story 9.5 review C:
+        // the wait is the plain event wait capped by the next refresh and
+        // frame deadlines, so a responsive server is not held to the 100 ms
+        // poll and a deferred dirty frame is not delayed past its deadline.
+        let wait = next_event_wait(last_refresh, last_frame, screen.is_dirty());
+        let received = tokio::select! {
+            event = client.recv_event() => event,
+            _ = stop_watcher(&stop) => {
+                debug!("VNC driver stopping while waiting for an event: provider dropped");
+                return Ok(());
             }
-            Ok(Err(VncLibraryError::ClientNotRunning)) => return Ok(()),
-            Ok(Err(e)) => return Err(map_stream_error(e)),
-            Err(_) => {}
+            _ = tokio::time::sleep(wait) => {
+                // No event within the wait window: still screen. Loop.
+                continue;
+            }
+        };
+        match received {
+            Ok(event) => {
+                // Story 9.5 review F: a pixel rectangle means the picture
+                // is real; from here on frames may be emitted.
+                if matches!(event, VncEvent::RawImage(..) | VncEvent::Copy(..)) {
+                    pixels_seen = true;
+                }
+                apply_event(&mut screen, event)?;
+                drain_batch(&client, &mut screen, &stop, &mut pixels_seen).await?;
+            }
+            // Connection closed: flush the last picture (story 9.5 review
+            // E) and end cleanly.
+            Err(VncLibraryError::ClientNotRunning) => {
+                flush_last_frame(&mut screen, &tx, &rx);
+                return Ok(());
+            }
+            Err(e) => {
+                flush_last_frame(&mut screen, &tx, &rx);
+                return Err(map_stream_error(e));
+            }
         }
     }
 }
 
-/// Drain the rest of a batch: `poll_event` returns `Some` while events are
-/// pending and `None` at the end of a batch. vnc-rs has no end-of-update
-/// marker, so `None` is the marker.
+/// Flush the last dirty picture before the session ends (story 9.5 review
+/// E): when the server closes, the screen may still hold a picture the 60/s
+/// frame cap withheld. `send_latest` is a no-op if the provider is already
+/// gone, so this is safe on every end path.
+fn flush_last_frame(
+    screen: &mut ScreenImage,
+    tx: &Sender<DriverMessage>,
+    rx: &Receiver<DriverMessage>,
+) {
+    if let Some((width, height, rgba)) = screen.take_frame() {
+        send_latest(
+            tx,
+            rx,
+            DriverMessage::Frame {
+                width,
+                height,
+                rgba,
+            },
+        );
+    }
+}
+
+/// Drain the rest of a batch. Story 9.5 review D (stopgap): vnc-rs 0.6.1
+/// has no end-of-update marker, so `poll_event` returning `None` is not
+/// proof the update is complete — an update split across TCP reads would be
+/// handed out half-drawn. Instead the batch ends only after a quiet period
+/// (`BATCH_QUIET`) with no event: wait up to that long for the next event,
+/// and if one arrives apply it and keep draining. The real fix (a patched or
+/// forked vnc-rs emitting end-of-update) is parked for the owner.
 async fn drain_batch(
     client: &vnc::VncClient,
     screen: &mut ScreenImage,
     stop: &AtomicBool,
+    pixels_seen: &mut bool,
 ) -> Result<(), VncError> {
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match client.poll_event().await {
-            Ok(Some(event)) => apply_event(screen, event)?,
-            // End of the batch.
-            Ok(None) => return Ok(()),
+        match tokio::time::timeout(BATCH_QUIET, client.recv_event()).await {
+            Ok(Ok(event)) => {
+                // Story 9.5 review F: a pixel rectangle means the picture
+                // is real.
+                if matches!(event, VncEvent::RawImage(..) | VncEvent::Copy(..)) {
+                    *pixels_seen = true;
+                }
+                apply_event(screen, event)?;
+            }
             // The connection closed mid-batch: clean end (a decode error
             // would have arrived as a `VncEvent::Error` first).
-            Err(VncLibraryError::ClientNotRunning) => return Ok(()),
-            Err(e) => return Err(map_stream_error(e)),
+            Ok(Err(VncLibraryError::ClientNotRunning)) => return Ok(()),
+            Ok(Err(e)) => return Err(map_stream_error(e)),
+            // Quiet period elapsed with no event: the batch is done.
+            Err(_) => return Ok(()),
         }
     }
 }
