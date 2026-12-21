@@ -276,11 +276,12 @@ mod tests {
     /// Story 9.2 task 5: a config with a `vnc:` source pointed at the
     /// fake server produces frames through the real capture path.
     ///
-    /// The config is built in memory rather than parsed from YAML: the
-    /// YAML side is covered by the pouncelot-config tests, and what this
-    /// test proves is the wiring story 9.2 adds — a `vnc:` source goes
-    /// through `create_capture_for_feed` (the same call the capture
-    /// thread makes), the provider starts through the secret-store login
+    /// The config is written as YAML and parsed through device_manager's
+    /// loader (story 9.2 review N), so the test also covers the
+    /// parse-and-validate path the app takes at startup. What it proves
+    /// is the wiring story 9.2 adds — a `vnc:` source goes through
+    /// `create_capture_for_feed` (the same call the capture thread
+    /// makes), the provider starts through the secret-store login
     /// decision, and `capture_and_split_planes` hands out the server's
     /// picture as an RGBA frame.
     #[test]
@@ -289,19 +290,22 @@ mod tests {
         let pixels = pattern(64, 48);
         let server = FakeServer::start(64, 48, pixels.clone());
 
-        // 2. A config with one `vnc:` source. The device keeps no `id`:
-        //    a `none` login never touches the secret store, so the test
+        // 2. A config with one `vnc:` source, parsed from YAML through
+        //    device_manager's loader. The device carries no `id`: a
+        //    `none` login never touches the secret store, so the test
         //    needs no keyring — and the login decision is still the real
         //    one (`vnc_feed::login_outcome`).
-        let mut config = device_manager::AppConfig::default();
-        let mut device = device_manager::ConfigDevice::with_defaults("Fake VNC", "");
-        device.vnc = Some(pouncelot_config::VncConfig {
-            host: "127.0.0.1".to_string(),
-            port: server.port,
-            login: pouncelot_config::VncLoginKind::None,
-            user: String::new(),
-        });
-        config.devices.push(device);
+        let yaml = format!(
+            "devices:\n  - name: Fake VNC\n    vnc:\n      host: 127.0.0.1\n      port: {}\n      login: none\n",
+            server.port
+        );
+        let config_file = tempfile::NamedTempFile::new().expect("temp config file");
+        std::fs::write(config_file.path(), &yaml).expect("write temp config");
+        let config = device_manager::load_config(
+            config_file.path().to_str().expect("temp config path is utf-8"),
+        )
+        .expect("the YAML config must load and validate");
+        assert_eq!(config.devices.len(), 1, "the YAML holds exactly one device");
 
         // 3. Through the capture path the app itself uses. A None proxy
         //    is the poison-free "no window" case: publishing is a no-op.
