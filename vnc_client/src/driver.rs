@@ -338,12 +338,16 @@ where
     let mut connector = VncConnector::new(stream)
         .set_pixel_format(PixelFormat::rgba())
         .allow_shared(true)
-        // Raw first (RFC 6143 requires it first in the list), then the
-        // encodings the plan allows. No CursorPseudo: the server draws the
-        // pointer into the picture (E09-REQ-22).
-        .add_encoding(VncEncoding::Raw)
-        .add_encoding(VncEncoding::Zrle)
+        // RFC 6143 §7.5.2: the list is a preference order, and Raw is
+        // always implicitly allowed even when absent, so Raw goes last —
+        // a server that honours the order picks a compressed encoding.
+        // (Story 9.2 review O: listing Raw first made Mac Screen Sharing
+        // send uncompressed pixels, capping the stream at 1-2 fps.)
+        // No CursorPseudo: the server draws the pointer into the picture
+        // (E09-REQ-22).
         .add_encoding(VncEncoding::CopyRect)
+        .add_encoding(VncEncoding::Zrle)
+        .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo)
         .add_encoding(VncEncoding::ExtendedDesktopSizePseudo)
         // vnc-rs PR #26: emit `FramebufferUpdateEnd` after each update so a

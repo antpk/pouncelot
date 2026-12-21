@@ -872,6 +872,16 @@ fn first_picture_arrives_without_login() {
     );
     assert!(guard.encodings.contains(&ENC_RAW), "raw must be offered");
     assert!(guard.encodings.contains(&ENC_ZRLE), "zrle must be offered");
+    // Story 9.2 review O: the list is a preference order (RFC 6143
+    // §7.5.2), so Zrle must be offered before Raw — otherwise servers
+    // that honour the order send uncompressed pixels.
+    let zrle_at = guard.encodings.iter().position(|&e| e == ENC_ZRLE);
+    let raw_at = guard.encodings.iter().position(|&e| e == ENC_RAW);
+    assert!(
+        zrle_at.map_or(false, |z| raw_at.map_or(false, |r| z < r)),
+        "zrle must come before raw in the preference order: {:?}",
+        guard.encodings
+    );
     assert!(
         guard.encodings.contains(&ENC_COPY_RECT),
         "copy-rect must be offered"
