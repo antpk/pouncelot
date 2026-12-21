@@ -59,6 +59,8 @@ use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 
 mod network_feed;
 mod vnc_feed;
+#[cfg(test)]
+mod vnc_e2e;
 
 use vnc_client::{VncErrorHandle, VncProvider, VncTarget};
 use vnc_feed::{missing_password_action, session_end_action, store_failed_action, VncFeedAction};
