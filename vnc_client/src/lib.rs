@@ -13,6 +13,7 @@
 //! picture — the cursor pseudo-encoding is never requested (E09-REQ-22).
 
 mod driver;
+pub mod input;
 mod screen;
 
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -17,8 +17,9 @@ description = "VNC driver (epic 9, story 9.2 ticket 5): one connection per drive
 vnc-rs = "=0.6.0"
 # The driver thread runs a current-thread tokio runtime. The features below
 # are what this crate uses directly; vnc-rs already enables tokio/full
-# transitively, so nothing new enters the tree.
-tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+# transitively, so nothing new enters the tree. "sync" is the bounded input
+# channel of the story 9.3 input slot (vnc_client::input).
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync"] }
 # The bounded(1) frame channel to the provider — the swap-out-the-unread
 # rule from story 9.1's LatestFrameSender (idea copied, not the code).
 crossbeam = "0.8"
