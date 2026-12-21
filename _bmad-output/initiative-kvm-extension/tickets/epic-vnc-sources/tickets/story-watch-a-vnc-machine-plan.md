@@ -97,6 +97,8 @@ Lines checked at e743c37; they move as tasks land, so grep.
 
 ## Plan Change Log
 
+- C2 (2026-12-21, owner): keep the 4 ms torn-frame stopgap from story 9.5. During the owner check on the Mac, watch for half-drawn pictures on a busy screen; patch vnc-rs (end-of-update marker) only if tearing shows.
+
 - C1 (2026-12-21, before build, from the story 9.5 review): read the driver's error through `VncProvider::error_handle()`, taken before the provider is boxed into `VideoCapture` (`last_error()` is unreachable after that). Two driver facts to handle: end of stream with no error means the connection was lost (server closed, crashed or the network dropped) and is retried with backoff like `CannotReachHost`/`Protocol`; a mid-session resize past the size limit arrives as `Protocol`, and the reconnect then fails with `ScreenTooLarge`, which parks. Only `LoginRefused`, `ArdLoginFailed` and `ScreenTooLarge` park.
 
 ## Review Triage Log
