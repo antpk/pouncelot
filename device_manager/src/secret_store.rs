@@ -47,6 +47,10 @@ const KEYRING_LABEL: &str = "Pouncelot source password";
 /// Permissions of the file store: owner read/write only.
 const FILE_MODE: u32 = 0o600;
 
+/// Permissions of the config folder the file store creates on a fresh
+/// install or a custom `$XDG_CONFIG_HOME`: owner only (review A).
+const DIR_MODE: u32 = 0o700;
+
 /// A password held in memory.
 ///
 /// Redacted in [`fmt::Debug`] and [`fmt::Display`] (INV-3) and zeroed on
@@ -406,6 +410,15 @@ fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), Sec
     let tmp = PathBuf::from(tmp_name);
 
     let result = (|| {
+        // The config folder may not exist yet (fresh install, custom
+        // `$XDG_CONFIG_HOME`): create it, owner-only, before the first save
+        // (review A).
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(DIR_MODE))?;
+            }
+        }
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -473,6 +486,30 @@ mod tests {
         let reopened = file_store(dir.path());
         let loaded = reopened.load("id-a").expect("load failed");
         assert_eq!(loaded.map(|p| p.expose().to_string()), Some(token));
+    }
+
+    // Review A: the config folder may not exist yet (fresh install, custom
+    // `$XDG_CONFIG_HOME`); the first save creates it, owner-only.
+    #[test]
+    fn file_store_creates_a_missing_parent_folder() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("config").join(app_paths::APP_DIR);
+        let store = SecretStore::with_file_path(nested.join("secrets.yaml"));
+        store
+            .save("id-a", &Password::new("s3cret"))
+            .expect("first save must create the missing folder");
+
+        let meta = fs::metadata(&nested).expect("folder created");
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            DIR_MODE,
+            "the config folder is owner-only"
+        );
+        // And the password round-trips through the new folder.
+        assert_eq!(
+            store.load("id-a").unwrap().map(|p| p.expose().to_string()),
+            Some("s3cret".to_string())
+        );
     }
 
     // E09-REQ-15, row 2: file permissions; whole replacement through a
@@ -599,8 +636,16 @@ mod tests {
         ));
 
         // No file anywhere: the keyring store never falls back to the file
-        // store (E09-REQ-16).
-        assert!(!xdg.path().join("pouncelot").join("secrets.yaml").exists());
+        // store (E09-REQ-16). The path comes from `app_paths` under the
+        // `XDG_CONFIG_HOME` this test sets (review K).
+        let secrets =
+            app_paths::secrets_path().expect("config dir under the test XDG_CONFIG_HOME");
+        assert!(
+            secrets.starts_with(xdg.path()),
+            "the path must follow XDG_CONFIG_HOME: {}",
+            secrets.display()
+        );
+        assert!(!secrets.exists(), "no fallback file at {}", secrets.display());
 
         match old_xdg {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
