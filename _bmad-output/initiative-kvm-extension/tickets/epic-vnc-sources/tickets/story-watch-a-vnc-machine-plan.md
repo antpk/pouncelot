@@ -3,13 +3,13 @@ title: 'Watch a VNC machine'
 type: feature
 ticket: 2
 created: '2026-12-21'
-status: in-progress
+status: built
 baseline_revision: '438ad1067e60e949088f9863799b10421730dea1'
 route: full
 route_source: pinned
 risk: medium
-review: ''
-review_source: ''
+review: quick
+review_source: pinned
 lenses_ran: [quick]
 review_loop_iteration: 1
 context: [AGENTS.md]
