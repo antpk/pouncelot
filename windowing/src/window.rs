@@ -902,6 +902,56 @@ impl WindowManager {
         true
     }
 
+    /// Story 9.2 review P: relay the VNC password-save results to the
+    /// capture thread. A save that succeeded queues its source id (the
+    /// panel drains the editor's worker results during `render`); when
+    /// the saved source is the one the current feed shows, the capture
+    /// thread must un-park that feed and retry it — a password save
+    /// changes nothing in the runtime source list (the id is not
+    /// pipeline-relevant), so no apply would ever reach it and a feed
+    /// parked on the missing password would stay parked until the app
+    /// restarts. Returns true when at least one signal was sent (the
+    /// caller marks the frame dirty).
+    fn poll_vnc_password_saved(&mut self) -> bool {
+        let ids = self.settings_panel.take_vnc_password_saved();
+        if ids.is_empty() {
+            return false;
+        }
+        // The runtime list's view of the current feed, owned: sending the
+        // signal below needs &mut self, which a borrow into running_config
+        // would block. (ids may be unset: the runtime list learns them
+        // only through a saved config.)
+        let current = crate::live_apply::runtime_devices(&self.running_config)
+            .get(self.active_feed)
+            .map(|d| (*d).clone());
+        let mut sent = false;
+        for id in ids {
+            // The saved source in the panel's working copy (it owns the id).
+            let matches = self
+                .settings_panel
+                .working()
+                .devices
+                .iter()
+                .find(|d| d.id.as_deref() == Some(id.as_str()))
+                .is_some_and(|saved| {
+                    crate::live_apply::saved_source_is_current(saved, current.as_ref())
+                });
+            if matches {
+                info!(
+                    "VNC password saved for the source feed {} shows — asking the capture thread to retry",
+                    self.active_feed + 1
+                );
+                self.send_capture_command(crate::live_apply::CaptureCommand::RetrySource { id });
+                sent = true;
+            } else {
+                debug!(
+                    "VNC password saved for a source the current feed does not show — no retry signal"
+                );
+            }
+        }
+        sent
+    }
+
     /// "Restart now": shut down the way quit does; the process re-launches
     /// itself once everything has stopped (see `config_save::restart_if_requested`).
     fn restart_now(&mut self) {
@@ -2723,9 +2773,10 @@ impl WindowManager {
             match tx.try_send(cmd) {
                 Ok(()) => {}
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    // Only ApplySources is kept pending; a full Switch is
-                    // dropped, as before.
-                    debug!("Capture channel full — Switch dropped");
+                    // Only ApplySources is kept pending; a full Switch or
+                    // RetrySource is dropped, as before (the next password
+                    // save signals again).
+                    debug!("Capture channel full — Switch/RetrySource dropped");
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     warn!("Capture channel DISCONNECTED — command dropped");
@@ -4551,6 +4602,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         self.wm.apply_feed_status_updates();
         // Result of the settings panel's save worker, if one is running.
         if self.wm.poll_save_result() {
+            self.frame_dirty = true;
+        }
+        // Story 9.2 review P: VNC password saves relayed to the capture
+        // thread (un-park + retry a feed parked on the missing password).
+        if self.wm.poll_vnc_password_saved() {
             self.frame_dirty = true;
         }
         // First-run welcome screen: picker refresh and its save worker.

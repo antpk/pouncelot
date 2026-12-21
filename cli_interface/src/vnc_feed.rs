@@ -249,6 +249,30 @@ pub fn reselect_restarts(
     !session_is_live(is_vnc, network_feed_live, vnc_session_live)
 }
 
+/// Whether a successful password save (story 9.2 review P) must restart
+/// the current feed.
+///
+/// Only VNC feeds carry a saved password — GameStream behaviour is
+/// unchanged. The feed restarts when its source owns the saved id: the
+/// id equal to the device's, or unset — the id was only just assigned by
+/// this very save (the first password save assigns it) and the capture
+/// thread's list has not seen it yet; the caller attaches the id from
+/// the signal so the password lookup finds it. The window only signals
+/// when the saved source is the source the current feed shows
+/// ([`windowing::live_apply::saved_source_is_current`]), so an unset id
+/// here is that same source.
+pub fn password_saved_restarts(is_vnc: bool, device_id: Option<&str>, saved_id: &str) -> bool {
+    if !is_vnc {
+        return false;
+    }
+    match device_id {
+        // The feed's source is the one the password was saved under.
+        Some(id) => id == saved_id,
+        // The id arrived with the signal itself (see above).
+        None => true,
+    }
+}
+
 /// Story 9.2 review D: the VNC status gate for the capture loop's Frame
 /// arm. Returns true exactly once per session — the first frame — so the
 /// Streaming status is published once the session actually produced a
@@ -516,6 +540,28 @@ mod tests {
         // one restarts, which also un-parks a refused login.
         assert!(!reselect_restarts(true, false, true));
         assert!(reselect_restarts(true, false, false));
+    }
+
+    // ---- story 9.2 review P: the password-save retry ----
+
+    #[test]
+    fn password_save_never_touches_gamestream() {
+        // GameStream feeds carry no saved password: the signal changes
+        // nothing, whatever the ids say.
+        assert!(!password_saved_restarts(false, Some("src-1"), "src-1"));
+        assert!(!password_saved_restarts(false, None, "src-1"));
+    }
+
+    #[test]
+    fn password_save_restarts_the_feed_whose_source_owns_the_id() {
+        // The feed's source is the saved one.
+        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
+        // A different source's password was saved: leave this feed alone.
+        assert!(!password_saved_restarts(true, Some("src-2"), "src-1"));
+        // The id was only just assigned by this very save: the capture
+        // thread's list has not seen it yet — restart (the caller
+        // attaches the id from the signal).
+        assert!(password_saved_restarts(true, None, "src-1"));
     }
 
     #[test]

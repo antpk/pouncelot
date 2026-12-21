@@ -177,6 +177,13 @@ pub struct SettingsPanel {
     /// normal overwrite: its id is in the baseline config, so it is
     /// never tracked.
     session_password_ids: Vec<String>,
+    /// Story 9.2 review P: ids of VNC sources whose password save just
+    /// succeeded, queued by [`SettingsPanel::render`] (which polls the
+    /// editor's worker results) for the owner to relay to the capture
+    /// thread — a feed parked on a missing password must retry its source
+    /// once the password exists. The owner drains it with
+    /// [`SettingsPanel::take_vnc_password_saved`].
+    vnc_saved_ids: Vec<String>,
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
@@ -685,6 +692,15 @@ impl SettingsPanel {
         PanelAction::None
     }
 
+    /// Story 9.2 review P: drain the ids of VNC sources whose password
+    /// save just succeeded. The owner (the window) relays each id to the
+    /// capture thread so a feed parked on a missing password retries its
+    /// source. The queue is filled by [`SettingsPanel::render`], which
+    /// polls the editor's worker results; empty in the common case.
+    pub fn take_vnc_password_saved(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.vnc_saved_ids)
+    }
+
     /// Draw the panel (when open) and return what the user clicked.
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
@@ -695,6 +711,9 @@ impl SettingsPanel {
         // Apply pending VNC password results and removed-source password
         // jobs off the render path (INV-1: the workers never block here).
         self.vnc.poll();
+        // Story 9.2 review P: a save that just succeeded queues its source
+        // id for the owner to relay to the capture thread (un-park + retry).
+        self.vnc_saved_ids.extend(self.vnc.take_saved_ids());
         self.secret_jobs.poll();
         if !self.open {
             return PanelAction::None;

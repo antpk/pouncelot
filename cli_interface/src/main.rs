@@ -1356,7 +1356,10 @@ fn spawn_capture_thread(
                     // loop requires a command that chose an index.
                     let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
                     if !cmds.is_empty() {
-                        let (switches, apply) = windowing::live_apply::latest_apply(cmds);
+                        // Story 9.2 review P: a password-save retry signal
+                        // while idle has no feed to restart (the window
+                        // only signals a feed it is showing) — dropped.
+                        let (switches, apply, _retries) = windowing::live_apply::latest_apply(cmds);
                         let mut chosen: Option<usize> = None;
                         if let Some((epoch, devices, active)) = apply {
                             current_epoch = epoch;
@@ -1528,7 +1531,7 @@ fn spawn_capture_thread(
                 // the existing switch logic against the (possibly new) list.
                 let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
                 if !cmds.is_empty() {
-                    let (mut switches, mut apply) = windowing::live_apply::latest_apply(cmds);
+                    let (mut switches, mut apply, retries) = windowing::live_apply::latest_apply(cmds);
                     if let Some((epoch, devices, _active)) = &apply {
                         // A switch sent after the apply targets the NEW list.
                         // The Recreate arm below `continue 'run`s (skipping the
@@ -1704,6 +1707,63 @@ fn spawn_capture_thread(
                                 // capture (and its flag) untouched.
                                 vnc_streaming_published = false;
                             }
+                        }
+                    }
+                    // Story 9.2 review P: a VNC password was just saved for
+                    // the source a feed shows — the window matched the saved
+                    // source against the feed it is showing. A password save
+                    // changes nothing in the runtime source list (the id is
+                    // not pipeline-relevant), so no apply ever reached the
+                    // capture thread; a feed parked on the missing password
+                    // would stay parked until the app restarts. Un-park the
+                    // current feed when its source owns the saved id and let
+                    // the auto-reconnect gate below restart it through the
+                    // usual reconnect path.
+                    for id in retries {
+                        let Some(device) = app_config.devices.get(current_feed) else {
+                            continue;
+                        };
+                        let feed_is_vnc = matches!(device.kind(), SourceKind::Vnc(_));
+                        let device_id = device.id.as_deref();
+                        if !vnc_feed::password_saved_restarts(feed_is_vnc, device_id, &id) {
+                            continue;
+                        }
+                        // The id was only just assigned by this very save (the
+                        // first password save assigns it) and the runtime list
+                        // has not seen it: attach it — the password is stored
+                        // under it and try_start_vnc keys on the device id.
+                        if device_id.is_none() {
+                            if let Some(device) = app_config.devices.get_mut(current_feed) {
+                                device.id = Some(id);
+                            }
+                        }
+                        // Un-park and let the auto-reconnect gate below
+                        // restart the feed through the usual reconnect path
+                        // — the reset backoff makes the retry immediate. A
+                        // live session is NOT interrupted (the new password
+                        // takes effect on its next start); the gate only
+                        // restarts dead or parked feeds.
+                        //
+                        // The stale error handle is dropped unconditionally:
+                        // the next provider start overwrites it anyway, and
+                        // clearing it also covers the race where this signal
+                        // overtakes the parked session's own EndOfStream —
+                        // the error then classifies as a plain connection
+                        // loss, which retries instead of parking (so the
+                        // signal is never lost to that race).
+                        let live = vnc_feed::session_is_live(
+                            feed_is_vnc,
+                            network_feed.is_some(),
+                            vnc_session_live,
+                        );
+                        vnc_error = None;
+                        reconnect_parked = false;
+                        reconnect_backoff.reset();
+                        if !live {
+                            info!(
+                                "VNC password saved for feed {} — un-parking and retrying",
+                                current_feed
+                            );
                         }
                     }
                 }

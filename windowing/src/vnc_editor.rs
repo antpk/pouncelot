@@ -162,6 +162,10 @@ enum Event {
         /// moved on screen since; the classification uses the one it ran
         /// with).
         kind: SecretStoreKind,
+        /// Story 9.2 review P: the password-store id the save stored under
+        /// — carried back so a successful save can signal the capture
+        /// thread to retry the source it belongs to.
+        id: String,
         result: Result<(), device_manager::SecretError>,
     },
     RemoveDone {
@@ -199,6 +203,13 @@ pub struct VncEditor {
     /// Remove) disabled while it is set, so an abandoned worker — a keyring
     /// prompt still up, say — cannot be double-submitted.
     job_running: Arc<AtomicBool>,
+    /// Story 9.2 review P: ids of sources whose password save just
+    /// succeeded, queued for the owner (the window) to relay to the capture
+    /// thread — a parked feed must retry its source once the password it
+    /// was missing exists. Drained by [`VncEditor::take_saved_ids`];
+    /// [`VncEditor::reset`] drops the queue (an abandoned save must not
+    /// signal a retry).
+    saved_ids: Vec<String>,
 }
 
 /// Story 9.2 review I: the typed password never reaches a Debug output —
@@ -234,6 +245,7 @@ impl VncEditor {
             password_text: Zeroizing::new(String::new()),
             bound: None,
             job_running: Arc::new(AtomicBool::new(false)),
+            saved_ids: Vec::new(),
         }
     }
 
@@ -264,6 +276,14 @@ impl VncEditor {
         self.state.in_flight()
     }
 
+    /// Story 9.2 review P: drain the ids of sources whose password save
+    /// just succeeded. The owner relays each to the capture thread so a
+    /// feed parked on a missing password retries its source. Empty in the
+    /// common case; the queue is only ever appended by `poll`.
+    pub fn take_saved_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.saved_ids)
+    }
+
     /// Forget everything: the panel (re)opened, the edits were discarded or
     /// the source list changed. In-flight workers are abandoned by the
     /// generation bump; their late results are dropped.
@@ -274,6 +294,9 @@ impl VncEditor {
         // zeroized as it drops (a plain clear() would leave them in place).
         self.password_text = Zeroizing::new(String::new());
         self.bound = None;
+        // Story 9.2 review P: an abandoned session must not signal a retry
+        // (a discard removes the passwords it saved, review C).
+        self.saved_ids.clear();
     }
 
     /// Bind the editor to source `index` (like `RemoteEditor::sync_for`).
@@ -320,6 +343,7 @@ impl VncEditor {
                 let _ = tx.send(Event::SaveDone {
                     generation,
                     kind,
+                    id,
                     result,
                 });
             });
@@ -378,7 +402,7 @@ impl VncEditor {
 
     fn apply(&mut self, event: Event) {
         match event {
-            Event::SaveDone { generation, kind, result } => {
+            Event::SaveDone { generation, kind, id, result } => {
                 if generation != self.generation {
                     return;
                 }
@@ -388,6 +412,10 @@ impl VncEditor {
                         // password's bytes are zeroized as the old one drops.
                         self.password_text = Zeroizing::new(String::new());
                         self.state = PasswordState::Saved;
+                        // Story 9.2 review P: the password now exists under
+                        // `id` — queue the signal that un-parks a feed whose
+                        // source was waiting for exactly this.
+                        self.saved_ids.push(id);
                     }
                     Err(e) => self.state = save_failure_state(kind, &e),
                 }
@@ -1125,6 +1153,52 @@ mod tests {
         );
         assert_eq!(backend.saved(), vec![(SecretStoreKind::Keyring, "abc123".to_string())]);
         assert_eq!(backend.save_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// Story 9.2 review P: a successful save queues the source id for the
+    /// window to relay to the capture thread (a feed parked on the missing
+    /// password retries its source); draining is destructive.
+    #[test]
+    fn successful_save_queues_the_id_for_the_owner() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.password_text = Zeroizing::new("hunter2".to_string());
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        settle(&mut editor);
+        assert_eq!(editor.state(), &PasswordState::Saved);
+        assert_eq!(editor.take_saved_ids(), vec!["abc123".to_string()]);
+        // The queue is drained: a second take is empty.
+        assert!(editor.take_saved_ids().is_empty());
+    }
+
+    /// Story 9.2 review P: a failed save queues nothing — retrying cannot
+    /// fix a password that was never stored.
+    #[test]
+    fn failed_save_queues_nothing() {
+        let backend = FakeBackend::new();
+        backend.fail_save_with(|| SecretError::KeyringUnavailable { reason: "no provider".to_string() });
+        let mut editor = editor_with(backend);
+        editor.sync_for(0);
+        editor.password_text = Zeroizing::new("hunter2".to_string());
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        settle(&mut editor);
+        assert!(editor.take_saved_ids().is_empty());
+    }
+
+    /// Story 9.2 review P: a reset drops the queue — an abandoned session
+    /// must not signal a retry (a discard removes the passwords it saved,
+    /// review C).
+    #[test]
+    fn reset_drops_queued_saved_ids() {
+        let backend = FakeBackend::new();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.password_text = Zeroizing::new("hunter2".to_string());
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        settle(&mut editor);
+        editor.reset();
+        assert!(editor.take_saved_ids().is_empty());
     }
 
     #[test]

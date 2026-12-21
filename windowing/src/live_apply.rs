@@ -658,6 +658,35 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
     FeedInfo { name: device.name.clone(), kind }
 }
 
+/// Story 9.2 review P: is the source the panel just saved a password for
+/// (`saved`, from the working copy — a save always assigns the source an
+/// id, so it always carries the id the password was stored under) the
+/// source the current feed shows (`current`, from the runtime list)?
+///
+/// The runtime list learns a source's id only through a saved config
+/// (an id-only change never triggers an apply — the id is not
+/// pipeline-relevant), so the common case is `current.id == None`: the
+/// id was only just assigned by this very save, and the two are matched
+/// by name. A rename made in the panel without saving the config breaks
+/// the name match: no signal is sent and the feed stays parked until the
+/// config is saved — deliberate, because attaching a wrong id would
+/// connect the feed with another source's password.
+pub fn saved_source_is_current(saved: &ConfigDevice, current: Option<&ConfigDevice>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    match (saved.id.as_deref(), current.id.as_deref()) {
+        // Both lists know the id: the same id is the same source.
+        (Some(saved_id), Some(current_id)) => saved_id == current_id,
+        // The runtime list has not seen the id yet (the first password
+        // save assigns it): match by name.
+        (Some(_), None) => saved.name == current.name,
+        // A save always assigns an id; a source without one was never
+        // saved a password, so there is nothing to signal.
+        (None, _) => false,
+    }
+}
+
 // ============================================================
 // Stage B2 — capture-thread protocol
 // ============================================================
@@ -676,6 +705,15 @@ pub enum CaptureCommand {
     /// order) and make `active` the active feed (None only when empty).
     /// Idempotent; the newest epoch wins.
     ApplySources { epoch: u64, devices: Vec<ConfigDevice>, active: Option<usize> },
+    /// Story 9.2 review P: a VNC password was just saved under this store
+    /// id. A password save changes nothing in the runtime list (the id is
+    /// not pipeline-relevant), so no apply would ever reach the capture
+    /// thread — a feed parked on the missing password would stay parked
+    /// until the app restarts. This command carries the id so the capture
+    /// thread can un-park and retry the feed whose source owns it. It is
+    /// independent of the switch/apply ordering: every one is kept, in
+    /// order.
+    RetrySource { id: String },
 }
 
 /// What the capture thread does with its running pipeline after an
@@ -731,14 +769,24 @@ pub fn plan_capture_apply(
 /// old list) and replaces an earlier apply whose epoch is lower or equal
 /// (newest epoch wins; equal epoch: the later command wins). Switches after
 /// the kept apply are returned in order.
+///
+/// Story 9.2 review P: [`CaptureCommand::RetrySource`] commands are neither
+/// switches nor applies — they are kept in order, independent of the
+/// switch/apply folding, and returned as the third element.
 pub fn latest_apply(
     cmds: Vec<CaptureCommand>,
-) -> (Vec<(usize, u64)>, Option<(u64, Vec<ConfigDevice>, Option<usize>)>) {
+) -> (
+    Vec<(usize, u64)>,
+    Option<(u64, Vec<ConfigDevice>, Option<usize>)>,
+    Vec<String>,
+) {
     let mut best: Option<(u64, usize, Vec<ConfigDevice>, Option<usize>)> = None; // (epoch, position, devices, active)
     let mut switches: Vec<(usize, usize, u64)> = Vec::new(); // (position, index, seq)
+    let mut retries: Vec<String> = Vec::new();
     for (pos, cmd) in cmds.into_iter().enumerate() {
         match cmd {
             CaptureCommand::Switch { feed, seq } => switches.push((pos, feed, seq)),
+            CaptureCommand::RetrySource { id } => retries.push(id),
             CaptureCommand::ApplySources { epoch, devices, active } => {
                 let keeps = match &best {
                     Some((best_epoch, ..)) => epoch >= *best_epoch,
@@ -751,7 +799,11 @@ pub fn latest_apply(
         }
     }
     match best {
-        None => (switches.into_iter().map(|(_, i, s)| (i, s)).collect(), None),
+        None => (
+            switches.into_iter().map(|(_, i, s)| (i, s)).collect(),
+            None,
+            retries,
+        ),
         Some((epoch, pos, devices, active)) => (
             switches
                 .into_iter()
@@ -759,6 +811,7 @@ pub fn latest_apply(
                 .map(|(_, i, s)| (i, s))
                 .collect(),
             Some((epoch, devices, active)),
+            retries,
         ),
     }
 }
@@ -1682,9 +1735,10 @@ mod tests {
             apply(1, d.clone(), Some(0)),
             CaptureCommand::Switch { feed: 2, seq: 11 },
         ];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert_eq!(switches, vec![(2, 11)]);
         assert_eq!(kept, Some((1, d, Some(0))));
+        assert!(retries.is_empty());
     }
 
     #[test]
@@ -1692,9 +1746,10 @@ mod tests {
         let d1 = vec![dev("PC", "a")];
         let d2 = vec![dev("PC", "a"), dev("Console", "b")];
         let cmds = vec![apply(2, d2.clone(), Some(1)), apply(1, d1, Some(0))];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert_eq!(kept, Some((2, d2, Some(1))));
+        assert!(retries.is_empty());
     }
 
     #[test]
@@ -1705,9 +1760,10 @@ mod tests {
             CaptureCommand::Switch { feed: 3, seq: 5 },
             apply(1, d.clone(), Some(0)),
         ];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert_eq!(kept, Some((1, d, Some(0))));
+        assert!(retries.is_empty());
     }
 
     #[test]
@@ -1717,8 +1773,82 @@ mod tests {
             CaptureCommand::Switch { feed: 2, seq: 2 },
             CaptureCommand::Switch { feed: 1, seq: 3 },
         ];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert_eq!(switches, vec![(0, 1), (2, 2), (1, 3)]);
         assert_eq!(kept, None);
+        assert!(retries.is_empty());
+    }
+
+    /// Story 9.2 review P: retry signals survive the batch in order, and
+    /// are neither dropped by an apply nor folded.
+    #[test]
+    fn latest_apply_keeps_retry_signals_in_order() {
+        let d = vec![dev("PC", "a")];
+        let cmds = vec![
+            CaptureCommand::RetrySource { id: "one".into() },
+            apply(1, d, Some(0)),
+            CaptureCommand::RetrySource { id: "two".into() },
+            CaptureCommand::RetrySource { id: "three".into() },
+        ];
+        let (switches, kept, retries) = latest_apply(cmds);
+        assert!(switches.is_empty());
+        assert!(kept.is_some());
+        assert_eq!(retries, vec!["one", "two", "three"]);
+    }
+
+    /// Story 9.2 review P: a retry signal alone (no apply, no switch) is
+    /// kept — the common case is a batch with just the password-save
+    /// signal.
+    #[test]
+    fn latest_apply_retry_signal_without_apply() {
+        let cmds = vec![CaptureCommand::RetrySource { id: "abc".into() }];
+        let (switches, kept, retries) = latest_apply(cmds);
+        assert!(switches.is_empty());
+        assert_eq!(kept, None);
+        assert_eq!(retries, vec!["abc"]);
+    }
+
+    // ---- story 9.2 review P: the password-save retry signal ----
+
+    #[test]
+    fn saved_source_match_needs_a_current_feed() {
+        let saved = dev("Mac", "");
+        assert!(!saved_source_is_current(&saved, None));
+    }
+
+    #[test]
+    fn saved_source_matches_by_id_when_both_lists_know_it() {
+        let mut saved = dev("Mac", "");
+        saved.id = Some("src-1".into());
+        let mut current = dev("Mac", "");
+        current.id = Some("src-1".into());
+        assert!(saved_source_is_current(&saved, Some(&current)));
+        // A different id is a different source — even with the same name.
+        let mut other = dev("Mac", "");
+        other.id = Some("src-2".into());
+        assert!(!saved_source_is_current(&saved, Some(&other)));
+    }
+
+    #[test]
+    fn saved_source_with_a_fresh_id_matches_the_runtime_list_by_name() {
+        // The common case: the first password save assigns the id, the
+        // runtime list has not seen it yet — matched by name.
+        let mut saved = dev("Mac", "");
+        saved.id = Some("src-1".into());
+        let current = dev("Mac", "");
+        assert!(saved_source_is_current(&saved, Some(&current)));
+        // A name that differs (renamed in the panel, config not saved)
+        // matches nothing: no signal, the feed stays parked.
+        let renamed = dev("iMac", "");
+        assert!(!saved_source_is_current(&saved, Some(&renamed)));
+    }
+
+    #[test]
+    fn saved_source_without_an_id_never_signals() {
+        // A save always assigns an id; a source without one was never
+        // saved a password.
+        let saved = dev("Mac", "");
+        let current = dev("Mac", "");
+        assert!(!saved_source_is_current(&saved, Some(&current)));
     }
 }
