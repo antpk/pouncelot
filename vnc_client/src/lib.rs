@@ -38,6 +38,13 @@ use pouncelot_types::PoolBuffer;
 /// GameStream provider uses).
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 
+/// Story 9.3 review C12: how long [`VncProvider::drop`] waits for the driver
+/// thread to end after setting the stop flag. The driver notices the flag
+/// within its 100 ms event wait and signals as its last act, so 300 ms is
+/// generous; past it the thread is left detached rather than blocking the
+/// app.
+const DRIVER_JOIN_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// What to connect to and how.
 #[derive(Debug)]
 pub struct VncTarget {
@@ -198,6 +205,10 @@ pub struct VncProvider {
     /// has been moved or boxed in a `VideoCapture`.
     error: Arc<Mutex<Option<VncError>>>,
     end_of_stream: bool,
+    /// The driver thread's handle and its done-signal (story 9.3 review
+    /// C12), so [`Drop`] can bound the wait for the thread to end instead
+    /// of leaving it running after the provider is gone.
+    driver: Option<(std::thread::JoinHandle<()>, Receiver<()>)>,
 }
 
 impl VncProvider {
@@ -208,7 +219,7 @@ impl VncProvider {
         let (tx, rx) = driver::frame_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
-        driver::spawn(
+        let driver = driver::spawn(
             target,
             tx.clone(),
             rx.clone(),
@@ -220,6 +231,7 @@ impl VncProvider {
             stop,
             error,
             end_of_stream: false,
+            driver,
         }
     }
 
@@ -245,6 +257,25 @@ impl Drop for VncProvider {
         // INV-1: the driver checks this flag within its 100 ms event wait
         // and ends well inside the one-second bound.
         self.stop.store(true, Ordering::Relaxed);
+        // Story 9.3 review C12: give the driver thread a bounded chance to
+        // finish. It signals on `done` as its last act — after the session
+        // runtime (and the TCP socket) is already gone — so 300 ms is
+        // generous over its 100 ms event wait. If it is wedged on something
+        // that ignores the stop flag, never block the app on it: leave the
+        // thread detached and move on.
+        if let Some((handle, done)) = self.driver.take() {
+            match done.recv_timeout(DRIVER_JOIN_TIMEOUT) {
+                // The driver signalled it is done, or it ended without
+                // signalling. Either way it is no longer running, so reap
+                // it; the join returns at once.
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                    let _ = handle.join();
+                }
+                // The driver did not end within the bound. Never block the
+                // app on a wedged thread.
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }
 

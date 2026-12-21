@@ -2745,6 +2745,67 @@ fn drop_with_ctrl_held_releases_modifiers_and_held_key_first() {
     assert_eq!(guard.key_events, expected);
 }
 
+/// Story 9.3 review C9: the server vanishes while an ordinary key and the
+/// left button are down. Nothing can be released on the dead connection, so
+/// the held record must survive for the next one, which releases both.
+#[test]
+fn server_cut_while_held_is_released_by_the_next_connection() {
+    const KEY_A: u32 = 0x61;
+    let script = || Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    };
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+    let server_a = FakeServer::start(script());
+    let mut provider_a =
+        VncProvider::connect(input_target(&server_a, Arc::clone(&slot), gen1));
+    wait_online(&mut provider_a);
+    send_and_wait(
+        &slot,
+        gen1,
+        &server_a.state(),
+        &[
+            VncInput::Key { keysym: KEY_A, down: true },
+            VncInput::Pointer { x: 32, y: 24, ref_w: 64, ref_h: 48 },
+            VncInput::Buttons { rfb_mask: 1, pointer: None },
+        ],
+        fresh_start_releases().len() + 1,
+        2,
+    );
+
+    // Cut the connection from the server's side and let the driver end.
+    drop(server_a);
+    let start = Instant::now();
+    // A zero reference size makes this a no-op probe for "still online".
+    let probe = VncInput::Pointer { x: 0, y: 0, ref_w: 0, ref_h: 0 };
+    while slot.try_send(gen1, probe.clone()).is_ok() {
+        assert!(start.elapsed() < FRAME_DEADLINE, "the cut session never ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(provider_a);
+
+    let gen2 = slot.begin_connection();
+    let server_b = FakeServer::start(script());
+    let mut provider_b =
+        VncProvider::connect(input_target(&server_b, Arc::clone(&slot), gen2));
+    wait_online(&mut provider_b);
+    let state = server_b.state();
+    assert!(
+        wait_for_state(&state, FRAME_DEADLINE, |s| {
+            s.key_events.contains(&(KEY_A, false))
+                && s.pointer_events.contains(&(0, 32, 24))
+        }),
+        "the next connection must release the key and button held at the cut"
+    );
+}
+
 /// E09-REQ-12 "Drop mid-drag": the left button is down when the connection
 /// drops; the next connection lifts it with a mask-0 pointer event at the last
 /// recorded position.
@@ -3001,35 +3062,31 @@ fn switch_away_stop_releases_the_held_set() {
         2,
     );
 
-    // Switch away: drop the provider. The driver's stop path must release the
-    // held key and lift the button before it closes.
+    // Switch away: stopping the driver must release the held key and lift the
+    // button before it closes. Count only events after this point: the start
+    // releases already hold the same entries (review C13).
+    let state = server.state();
+    let (keys_before, pointers_before) = {
+        let s = state.lock().expect("state lock");
+        (s.key_events.len(), s.pointer_events.len())
+    };
     drop(provider);
 
-    let state = server.state();
     let released = wait_for_state(&state, Duration::from_secs(2), |s| {
-        s.key_events.contains(&(CONTROL_L, false)) && s.pointer_events.contains(&(0, 32, 24))
+        s.key_events[keys_before..].contains(&(CONTROL_L, false))
+            && s.pointer_events[pointers_before..].contains(&(0, 32, 24))
     });
     assert!(
         released,
         "the stopped driver must release the held Ctrl and lift the button before closing"
     );
 
-    // The stop path also clears the held set so the next connection starts
-    // clean. It runs right after the releases land, so poll briefly for it.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut cleared = false;
-    while Instant::now() < deadline {
-        if slot
-            .held_state(gen1)
-            .is_some_and(|(keys, mask)| keys.is_empty() && mask == 0)
-        {
-            cleared = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        cleared,
-        "the stop path must clear the held set so the next connection starts clean"
+    // The stop path keeps the held record: its releases are only queued, so
+    // on a dying link they may never arrive. The next connection's start
+    // releases send them again (a repeated release is harmless).
+    assert_eq!(
+        slot.held_state(gen1),
+        Some((vec![CONTROL_L], 1)),
+        "the stop path must keep the held record for the next connection"
     );
 }

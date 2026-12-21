@@ -135,16 +135,27 @@ pub(crate) fn frame_channel() -> (Sender<DriverMessage>, Receiver<DriverMessage>
 /// tokio runtime, runs the session on it, and drops the runtime when the
 /// session ends — dropping it closes the TCP socket and cancels the
 /// vnc-rs tasks with it.
+///
+/// Returns the thread's [`JoinHandle`](std::thread::JoinHandle) together
+/// with a one-shot channel the driver signals on just before it ends, so
+/// [`VncProvider`](crate::VncProvider) can bound its wait on drop (story
+/// 9.3 review C12) instead of joining the thread blind. `None` when the
+/// thread could not be spawned at all — the failure is already recorded in
+/// `error_slot` and pushed through `tx`/`rx` like any other.
 pub(crate) fn spawn(
     target: VncTarget,
     tx: Sender<DriverMessage>,
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
     error_slot: Arc<Mutex<Option<VncError>>>,
-) {
+) -> Option<(std::thread::JoinHandle<()>, Receiver<()>)> {
     // Clone for the thread; the original stays here so a failed spawn can
     // still record the error through the provider (story 9.5 review G).
     let thread_error_slot = Arc::clone(&error_slot);
+    // Story 9.3 review C12: the driver signals on this channel as its last
+    // act, so the provider knows the session runtime (and with it the TCP
+    // socket) is already gone before it gives up waiting.
+    let (done_tx, done_rx) = bounded::<()>(1);
     let spawned = std::thread::Builder::new()
         .name("vnc-driver".to_string())
         .spawn({
@@ -173,24 +184,34 @@ pub(crate) fn spawn(
                             ));
                             record_error(&thread_error_slot, &error);
                             send_latest(&tx, &rx, DriverMessage::Failed(error));
+                            let _ = done_tx.send(());
                             return;
                         }
                     };
                 runtime.block_on(run_session(
                     target, tx, rx, stop, thread_error_slot,
                 ));
-                // `runtime` drops here: socket closed, vnc-rs tasks
-                // cancelled.
+                // Drop the runtime now rather than at the end of the
+                // closure: that is what closes the TCP socket and cancels
+                // the vnc-rs tasks. Only then is the provider told the
+                // thread is done, so its bounded join (story 9.3 review
+                // C12) never outlives the socket.
+                drop(runtime);
+                let _ = done_tx.send(());
             }
         });
-    if let Err(e) = spawned {
-        // Thread spawn only fails under resource exhaustion, but a failed
-        // spawn must still surface through the provider, never panic.
-        let error = VncError::Protocol(format!(
-            "could not start the VNC driver thread: {e}"
-        ));
-        record_error(&error_slot, &error);
-        send_latest(&tx, &rx, DriverMessage::Failed(error));
+    match spawned {
+        Ok(handle) => Some((handle, done_rx)),
+        Err(e) => {
+            // Thread spawn only fails under resource exhaustion, but a failed
+            // spawn must still surface through the provider, never panic.
+            let error = VncError::Protocol(format!(
+                "could not start the VNC driver thread: {e}"
+            ));
+            record_error(&error_slot, &error);
+            send_latest(&tx, &rx, DriverMessage::Failed(error));
+            None
+        }
     }
 }
 
@@ -1259,17 +1280,15 @@ async fn send_input_batch(
                     if stale {
                         continue;
                     }
-                    // Mark held only AFTER the send went out (story 9.3
-                    // review C4): `client.input` returns once the event is
-                    // queued, not once the server applied it, and a
-                    // `Stopped` send may not have been queued at all —
-                    // recording it would have the stop path release a key
-                    // that was never pressed.
-                    if send_key(client, keysym, true, stop).await? == InputSend::Stopped {
-                        break;
-                    }
+                    // Mark held BEFORE the send (plan P3): a send that
+                    // stops or fails may still have reached the server.
+                    // Releasing a key that was never pressed is harmless;
+                    // forgetting one that was leaves it stuck.
                     if let Some(slot) = slot {
                         slot.record_key_held(gen, keysym);
+                    }
+                    if send_key(client, keysym, true, stop).await? == InputSend::Stopped {
+                        break;
                     }
                 } else {
                     // A release still goes out on a stopping or stale
@@ -1524,7 +1543,10 @@ async fn release_on_stop(
             )
             .await?;
         }
-        slot.clear_held(gen);
+        // The held record is NOT cleared here: `client.input` only queues,
+        // and on the error paths (C9) the connection is usually dead, so
+        // these releases may never arrive. The next connection's start
+        // releases send them again; a repeated release is harmless.
         // Let vnc-rs' network task write the queued releases to the socket
         // before the driver's runtime drops and cancels it (see
         // [`STOP_FLUSH_GRACE`]). Inside the timeout so the grace counts

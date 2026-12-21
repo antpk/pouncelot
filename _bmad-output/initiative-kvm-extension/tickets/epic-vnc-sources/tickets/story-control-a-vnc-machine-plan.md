@@ -282,6 +282,16 @@ cause of that failure; what remains is QEMU boot/handshake timing under load
 40 s because QEMU serves one client at a time). No code change was made for
 the flake; if it recurs, capture the failing test's panic message.
 
+### Review fixes (C1-C16)
+
+- Committed by Qwen: C1 (c75f6cf), C2 (850f326), C4/C5/C6/C9/C10/C11/C16 (1fea25a), C3 (00c7201), C7 (fa0fd39), C8 (ef064cc, 7a6a8bb). The run was stopped when its context filled up; C12 was finished by the orchestrator.
+- C12: `VncProvider::drop` waits up to 300 ms for the driver thread, then leaves it detached.
+- Corrections to 1fea25a, found while finishing C12:
+  - `release_on_stop` no longer clears the held record. `client.input` only queues, so on a dying link the releases may never arrive; the next connection's start releases repeat them. Tests: `switch_away_stop_releases_the_held_set`, `drop_with_ctrl_held_releases_modifiers_and_held_key_first`, `server_cut_while_held_is_released_by_the_next_connection`.
+  - A key is recorded as held before its press is sent again (plan P3); 1fea25a had moved it after the send.
+- C13 still open: the `vnc_e2e.rs` stop-path assertions and the misnamed `CONTROL_L` constant.
+- C15 (INV-4 note): a CH9329 key press that returns `Disconnected` now latches the target as unavailable, as the mouse paths already did.
+
 ## Plan Change Log
 
 ## Review Triage Log
