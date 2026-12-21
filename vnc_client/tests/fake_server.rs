@@ -650,7 +650,9 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
     // Match vnc-rs's own ZRLE test helper byte-for-byte: a streaming
     // `flate2::Compress` in zlib mode flushed with `FlushCompress::Sync`.
     let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
-    let mut output = Vec::with_capacity(1024);
+    // `compress_vec` writes only into spare capacity, so leave room for
+    // incompressible input (deflate adds at most a few bytes per 16 KiB).
+    let mut output = Vec::with_capacity(data.len() + data.len() / 8 + 1024);
     compressor
         .compress_vec(data, &mut output, flate2::FlushCompress::Sync)
         .expect("zlib compress");
@@ -1736,47 +1738,50 @@ fn split_raw_update_never_yields_a_torn_frame() {
 
 #[test]
 fn zrle_rectangle_is_decoded_to_the_expected_picture() {
-    // Story 9.5 review row M: the fake server never sent a ZRLE rectangle,
-    // so the ZRLE decode path through `VncProvider` was untested. This drives
-    // one ZRLE update (raw-subencoding tile) end to end and checks the whole
-    // delivered picture.
-    //
-    // The tile is a single colour on purpose. vnc-rs 0.6.1's `ZlibReader`
-    // drops decompressed data once the compressed stream is large enough to
-    // hit its `BufError` path (measured: a 16x16 pattern tile, 469 bytes
-    // compressed, decodes; a 24x24 tile, 1024 bytes, already mismatches from
-    // the second pixel). A single-colour 64x48 tile compresses to ~75 bytes,
-    // comfortably under that limit, and vnc-rs must not be patched or vendored
-    // (triage row D). The full-frame check below still catches a partial or
-    // corrupt decode, because any undecoded pixel would differ.
-    let color = [0x12u8, 0x34, 0x56];
-    let mut pixels = vec![0u8; 64 * 48 * 4];
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk[0] = color[0];
-        chunk[1] = color[1];
-        chunk[2] = color[2];
+    // Story 9.5 review row M: one ZRLE update through `VncProvider`, checked
+    // pixel for pixel. The rectangle is 130x70, so it spans six tiles with
+    // partial ones on the right and bottom edges, and the pixels are a busy
+    // pattern that compresses to well over 1 KiB, as a real desktop would.
+    let (w, h) = (130u16, 70u16);
+    let mut pixels = vec![0u8; w as usize * h as usize * 4];
+    for (i, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+        let v = (i as u32).wrapping_mul(2_654_435_761);
+        chunk[0] = v as u8;
+        chunk[1] = (v >> 8) as u8;
+        chunk[2] = (v >> 16) as u8;
         chunk[3] = 0;
     }
-    // Raw-subencoding ZRLE tile: control byte 0x00, then 3 bytes per pixel.
-    let mut tile = vec![0x00u8];
-    for chunk in pixels.chunks_exact(4) {
-        tile.extend_from_slice(&chunk[..3]);
+    // ZRLE: tiles of 64x64 left to right, top to bottom; each is a raw
+    // subencoding tile, control byte 0x00 then 3 bytes per pixel.
+    let mut stream = Vec::new();
+    for ty in (0..h).step_by(64) {
+        for tx in (0..w).step_by(64) {
+            stream.push(0x00u8);
+            for y in ty..(ty + 64).min(h) {
+                for x in tx..(tx + 64).min(w) {
+                    let at = (y as usize * w as usize + x as usize) * 4;
+                    stream.extend_from_slice(&pixels[at..at + 3]);
+                }
+            }
+        }
     }
-    let data = zlib_compress(&tile);
+    let data = zlib_compress(&stream);
     assert!(
-        data.len() < 1024,
-        "the tile must stay under the vnc-rs ZlibReader limit, got {} bytes",
+        data.len() > 4096,
+        "the test must exercise a large zlib stream, got {} bytes",
         data.len()
     );
 
     let script = Script {
-        updates: vec![Update::Zrle { x: 0, y: 0, w: 64, h: 48, data }],
+        width: w,
+        height: h,
+        updates: vec![Update::Zrle { x: 0, y: 0, w, h, data }],
         ..Script::new()
     };
     let server = FakeServer::start(script);
     let mut provider = VncProvider::connect(server.target(VncLogin::None));
 
-    let expected = expected_frame(64, 48, &pixels);
+    let expected = expected_frame(w, h, &pixels);
     let frame = wait_for_exact_frame(&mut provider, &expected).unwrap_or_else(|| {
         panic!(
             "the ZRLE rectangle must decode to the expected picture (eos={}, err={:?})",
@@ -1784,19 +1789,5 @@ fn zrle_rectangle_is_decoded_to_the_expected_picture() {
             provider.last_error()
         )
     });
-    assert_eq!(frame.width, 64);
-    assert_eq!(frame.height, 48);
-    // Every pixel must carry the tile colour with alpha forced to 255.
-    assert!(
-        frame.rgba.iter().enumerate().all(|(i, &b)| {
-            let expected = match i % 4 {
-                0 => color[0],
-                1 => color[1],
-                2 => color[2],
-                _ => 255,
-            };
-            b == expected
-        }),
-        "a decoded pixel does not match the ZRLE tile colour"
-    );
+    assert_eq!((frame.width, frame.height), (w as u32, h as u32));
 }
