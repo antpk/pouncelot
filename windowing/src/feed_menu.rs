@@ -576,8 +576,9 @@ pub fn feed_sections(
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
-            // VNC feeds are network feeds too; they share the network
-            // section until their own UI arrives.
+            // VNC and GameStream feeds are both network feeds; they share
+            // the neutral "Network" section (story 9.2, task 4: the header
+            // used to say "Network (Sunshine)", which mislabelled VNC).
             FeedKind::Network { .. } | FeedKind::Vnc { .. } => network.push(row),
         }
     }
@@ -586,7 +587,7 @@ pub fn feed_sections(
         sections.push(ListSection { header: Some("Capture cards"), rows: capture });
     }
     if !network.is_empty() {
-        sections.push(ListSection { header: Some("Network (Sunshine)"), rows: network });
+        sections.push(ListSection { header: Some("Network"), rows: network });
     }
     sections
 }
@@ -1060,6 +1061,13 @@ mod tests {
         }
     }
 
+    fn vnc(name: &str) -> FeedInfo {
+        FeedInfo {
+            name: name.to_string(),
+            kind: FeedKind::Vnc { host: "127.0.0.1".to_string(), port: 5900 },
+        }
+    }
+
     fn summary(sections: &[ListSection]) -> Vec<(Option<&str>, Vec<(Option<usize>, &str)>)> {
         sections
             .iter()
@@ -1095,7 +1103,7 @@ mod tests {
             summary(&sections),
             vec![
                 (Some("Capture cards"), vec![(Some(1), "A"), (Some(3), "C")]),
-                (Some("Network (Sunshine)"), vec![(Some(2), "B"), (Some(4), "D")]),
+                (Some("Network"), vec![(Some(2), "B"), (Some(4), "D")]),
             ]
         );
     }
@@ -1106,8 +1114,26 @@ mod tests {
         let sections = feed_sections(&[card("A")], &[], &[], 0, None);
         assert_eq!(summary(&sections), vec![(Some("Capture cards"), vec![(Some(1), "A")])]);
         let sections = feed_sections(&[net("B")], &[], &[], 0, None);
-        assert_eq!(summary(&sections), vec![(Some("Network (Sunshine)"), vec![(Some(1), "B")])]);
+        assert_eq!(summary(&sections), vec![(Some("Network"), vec![(Some(1), "B")])]);
         assert!(feed_sections(&[], &[], &[], 0, None).is_empty());
+    }
+
+    // Story 9.2, task 4: VNC feeds sit under the neutral "Network" header,
+    // not under a "Network (Sunshine)" one.
+    #[test]
+    fn vnc_feeds_share_the_neutral_network_header() {
+        let feeds = [card("A"), vnc("Mac"), net("B")];
+        let sections = feed_sections(&feeds, &[], &[], 0, None);
+        assert_eq!(
+            summary(&sections),
+            vec![
+                (Some("Capture cards"), vec![(Some(1), "A")]),
+                (Some("Network"), vec![(Some(2), "Mac"), (Some(3), "B")]),
+            ]
+        );
+        // A VNC-only setup still gets the neutral header.
+        let sections = feed_sections(&[vnc("Mac")], &[], &[], 0, None);
+        assert_eq!(summary(&sections), vec![(Some("Network"), vec![(Some(1), "Mac")])]);
     }
 
     // R6-02: exactly the active feed's row is marked, wherever grouping put it.
