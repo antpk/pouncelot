@@ -309,6 +309,9 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             *dev = nd.clone();
             continue;
         }
+        // The password-store id is a config identifier, not a runtime
+        // value: it follows the source, as the live path does (review F).
+        dev.id = nd.id.clone();
         dev.yuv_color_range = nd.yuv_color_range;
         dev.yuv_color_matrix = nd.yuv_color_matrix;
         if first_running.as_deref() != Some(dev.name.as_str()) {
@@ -406,6 +409,9 @@ fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
         rest.kvm = m.kvm.clone();
         rest.audio_enabled = m.audio_enabled;
         rest.audio_input_device = m.audio_input_device.clone();
+        // The password-store id identifies the source, like the name does;
+        // it is not a capture setting (review F).
+        rest.id = m.id.clone();
         if rest != **m {
             add_reason(&mut reasons, format!("capture settings of \"{}\"", m.name));
         }
@@ -766,6 +772,29 @@ mod tests {
         assert!(p.live.contains(&LiveChange::Sources), "{p:?}");
         assert!(p.restart_reasons.is_empty(), "{p:?}");
         assert_eq!(merge_live_with(&base(), &new, true).devices[1].name, "Xbox");
+    }
+
+    // Review F: the password-store id is a config identifier, not a
+    // capture setting. A change of only `id` must not ask for a restart,
+    // on either path.
+    #[test]
+    fn id_only_change_needs_no_restart() {
+        let mut new = base();
+        new.devices[0].id = Some("stable-id".into());
+        new.devices[1].id = Some("other-id".into());
+
+        // Non-live path: `id` is copied into the merged baseline and
+        // excluded from the capture-settings catch-all.
+        let p = plan_with(&base(), &new, false);
+        assert_nothing(&p);
+        assert_eq!(
+            merge_live_with(&base(), &new, false).devices[0].id.as_deref(),
+            Some("stable-id")
+        );
+
+        // Live path: the source list applies as-is.
+        let p = plan_with(&base(), &new, true);
+        assert_nothing(&p);
     }
 
     #[test]
