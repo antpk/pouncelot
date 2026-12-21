@@ -3,8 +3,8 @@ title: 'VNC driver, view only'
 type: feature
 ticket: 5
 created: '2026-12-21'
-status: ready-for-dev
-baseline_revision: ''
+status: in-progress
+baseline_revision: '77169055db7816401e3f321bba514a8d3a3d74a4'
 route: full
 route_source: pinned
 risk: medium
