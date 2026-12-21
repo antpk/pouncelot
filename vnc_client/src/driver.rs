@@ -1230,13 +1230,17 @@ async fn send_input_batch(
             }
             VncInput::ReleaseKeys => {
                 // Release every key the slot records as held, then clear the
-                // record (the window sent this after a refused release).
+                // held keys (the window sent this after a refused release).
+                // The button mask stays: a `ReleaseKeys` says nothing about
+                // buttons, and forgetting a drag here would leave the stop
+                // path (and the next connection's start releases) unable to
+                // lift the button (story 9.3 review C2).
                 if let Some(slot) = slot {
                     let (keys, _) = slot.held_state(gen).unwrap_or_default();
                     for keysym in keys {
                         send_key(client, keysym, false, stop).await?;
                     }
-                    slot.clear_held(gen);
+                    slot.clear_held_keys(gen);
                 }
             }
             VncInput::ReleaseAll => {

@@ -2594,6 +2594,81 @@ fn wheel_sends_rfb_masks_0x08_and_0x10_for_up_and_down() {
     );
 }
 
+/// Story 9.3 review C2: a `ReleaseKeys` (the window's retry after a refused
+/// release) releases the held keys but says nothing about buttons — a drag
+/// in progress keeps its mask, so the stop path still lifts the button when
+/// the connection ends. Before the fix the arm called `clear_held`, which
+/// zeroed the mask and the lift never went out.
+#[test]
+fn release_keys_keeps_a_drag_mask_for_the_stop_path() {
+    const CONTROL_R: u32 = 0xffe4;
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider =
+        VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    // Move, press the left button, hold a key: a drag in progress.
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[
+            VncInput::Pointer {
+                x: 32,
+                y: 24,
+                ref_w: 64,
+                ref_h: 48,
+            },
+            VncInput::Buttons {
+                rfb_mask: 1,
+                pointer: None,
+            },
+            VncInput::Key {
+                keysym: CONTROL_R,
+                down: true,
+            },
+        ],
+        fresh_start_releases().len() + 1,
+        2,
+    );
+
+    // The window's retry: release the held keys, keep the drag.
+    slot.try_send(gen, VncInput::ReleaseKeys).expect("the source is online");
+    // The key release lands on the server — 13 start releases plus the
+    // press plus this release.
+    wait_for_state(&server.state(), FRAME_DEADLINE, |s| {
+        s.key_events.len() >= fresh_start_releases().len() + 2
+    });
+    // ...and the drag mask survives (the server having seen the release
+    // proves the send completed, so the record was updated after it).
+    assert_eq!(
+        slot.held_state(gen).map(|(_, mask)| mask),
+        Some(1),
+        "ReleaseKeys must keep a drag in progress (story 9.3 review C2)"
+    );
+
+    // Switch away: the stop path still lifts the drag at the last position.
+    drop(provider);
+    let lifted = wait_for_state(&server.state(), FRAME_DEADLINE, |s| {
+        s.pointer_events.len() >= 3 && s.pointer_events[2] == (0, 32, 24)
+    });
+    assert!(
+        lifted,
+        "the stop path must lift the drag a ReleaseKeys kept (story 9.3 review C2)"
+    );
+}
+
 /// E09-REQ-12 "Drop with Ctrl held": Ctrl is held when the connection drops;
 /// the next connection's FIRST messages are the modifier releases and the held
 /// key's release, and only then any new input.

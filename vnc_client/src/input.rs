@@ -282,6 +282,18 @@ impl VncInputSlot {
         }
     }
 
+    /// Clear only the held keys, leaving the button mask intact (story 9.3
+    /// review C2). Used when a `ReleaseKeys` command released the keys but a
+    /// button is still down: the mask must survive so a later stop path (or
+    /// the next connection's start releases) still lifts the button. No-op
+    /// when `gen` is stale.
+    pub fn clear_held_keys(&self, gen: u64) {
+        let mut state = lock(&self.state);
+        if state.gen == gen {
+            state.held_keys.clear();
+        }
+    }
+
     /// Snapshot of what may be held: the held keysyms and the button mask.
     /// `None` when `gen` is stale. The driver uses this for the
     /// start-of-connection releases and its stop-path releases.
@@ -456,6 +468,37 @@ mod tests {
         assert_eq!(held.0, vec![0x62]);
         assert_eq!(held.1, 4);
         assert_eq!(slot.last_pointer(gen2), Some((3, 4)));
+    }
+
+    /// Story 9.3 review C2: `clear_held_keys` clears the held keys and
+    /// leaves the button mask intact, so a `ReleaseKeys` (which says nothing
+    /// about buttons) never forgets a drag in progress. `clear_held` still
+    /// clears both.
+    #[test]
+    fn clear_held_keys_keeps_the_button_mask() {
+        let slot = VncInputSlot::new();
+        let gen = slot.begin_connection();
+        slot.record_key_held(gen, 0xffe3);
+        slot.record_mask(gen, 1);
+
+        slot.clear_held_keys(gen);
+        let (keys, mask) = slot.held_state(gen).expect("live gen reads");
+        assert!(keys.is_empty(), "the keys are released");
+        assert_eq!(mask, 1, "the drag mask survives a ReleaseKeys");
+
+        // A stale generation changes nothing.
+        let newer = slot.begin_connection();
+        slot.record_key_held(newer, 0x61);
+        slot.record_mask(newer, 2);
+        slot.clear_held_keys(gen);
+        let (keys, mask) = slot.held_state(newer).expect("live gen reads");
+        assert_eq!(keys, vec![0x61]);
+        assert_eq!(mask, 2);
+
+        // clear_held still clears keys and mask together.
+        slot.clear_held(newer);
+        let (keys, mask) = slot.held_state(newer).expect("live gen reads");
+        assert!(keys.is_empty() && mask == 0);
     }
 
     #[test]
