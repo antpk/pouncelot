@@ -167,6 +167,55 @@ pub fn login_outcome(
     }
 }
 
+/// Which liveness signal describes the current feed's session (story 9.2
+/// review A).
+///
+/// A GameStream session IS the `network_feed` slot, so `network_feed.is_some()`
+/// is its liveness. A VNC provider lives inside the capture instead, so the
+/// slot stays `None` while the session runs — the capture thread tracks the
+/// `vnc_session_live` flag for it. Reading the slot for VNC always says
+/// "dead": that is the release bug where the reconnect gate tore a live VNC
+/// session down on every loop pass and no picture ever showed.
+pub fn session_is_live(is_vnc: bool, network_feed_live: bool, vnc_session_live: bool) -> bool {
+    if is_vnc {
+        vnc_session_live
+    } else {
+        network_feed_live
+    }
+}
+
+/// The auto-reconnect gate (story 9.2 review A): reconnect only when the
+/// feed's session is dead AND nothing has parked the retry. `parked` is the
+/// capture thread's `reconnect_parked` flag; the feed-switch/shutdown
+/// checks stay at the call site (they need the live channels).
+///
+/// GameStream behaviour is unchanged: `is_vnc = false` makes this exactly
+/// the old `network_feed.is_none() && !reconnect_parked`.
+pub fn should_auto_reconnect(
+    is_vnc: bool,
+    network_feed_live: bool,
+    vnc_session_live: bool,
+    parked: bool,
+) -> bool {
+    !session_is_live(is_vnc, network_feed_live, vnc_session_live) && !parked
+}
+
+/// Whether re-selecting the current feed must (re)start it (story 9.2
+/// review A). A live session is left alone; a dead one restarts — which
+/// also un-parks a feed a refused login or a missing password parked (the
+/// switch path resets the park on success).
+///
+/// GameStream behaviour is unchanged: the slot being empty WAS the dead
+/// test. VNC now uses the thread's `vnc_session_live` flag instead of the
+/// always-`None` slot, so re-selecting a LIVE feed no longer restarts it.
+pub fn reselect_restarts(
+    is_vnc: bool,
+    network_feed_live: bool,
+    vnc_session_live: bool,
+) -> bool {
+    !session_is_live(is_vnc, network_feed_live, vnc_session_live)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +409,64 @@ mod tests {
             let text = status.display();
             assert!(!text.contains("hunter2"), "status leaked a secret: {text}");
         }
+    }
+
+    // ---- Story 9.2 review A: session-liveness gates (live/dead/parked,
+    // both feed kinds). GameStream must behave exactly as the old
+    // `network_feed.is_none()` gate; VNC must use the thread's flag.
+
+    #[test]
+    fn session_is_live_reads_the_right_signal_per_kind() {
+        // GameStream: the session slot IS the liveness; the VNC flag is
+        // irrelevant and must not leak in.
+        assert!(session_is_live(false, true, false));
+        assert!(session_is_live(false, true, true));
+        assert!(!session_is_live(false, false, true));
+        // VNC: the thread's flag is the liveness. The slot stays None for
+        // a live VNC session — reading it would wrongly say "dead".
+        assert!(session_is_live(true, false, true));
+        assert!(!session_is_live(true, false, false));
+        assert!(!session_is_live(true, true, false));
+    }
+
+    #[test]
+    fn auto_reconnect_gamestream_unchanged_live_dead_parked() {
+        // Live session (slot Some): no reconnect — the old gate's
+        // `network_feed.is_some()` short-circuit, byte for byte.
+        assert!(!should_auto_reconnect(false, true, false, false));
+        assert!(!should_auto_reconnect(false, true, true, false));
+        // Dead session (slot None), not parked: reconnect.
+        assert!(should_auto_reconnect(false, false, false, false));
+        // Parked: no reconnect until the user re-selects or switches.
+        assert!(!should_auto_reconnect(false, false, false, true));
+        assert!(!should_auto_reconnect(false, true, false, true));
+    }
+
+    #[test]
+    fn auto_reconnect_vnc_uses_the_live_flag_not_the_slot() {
+        // THE release fix: a live VNC session keeps the slot None. The old
+        // gate read that as "dead" and tore the provider down every loop
+        // pass; the flag must win.
+        assert!(!should_auto_reconnect(true, false, true, false));
+        // Dead session, not parked: reconnect.
+        assert!(should_auto_reconnect(true, false, false, false));
+        // Parked (refused login / missing password): no reconnect.
+        assert!(!should_auto_reconnect(true, false, false, true));
+        assert!(!should_auto_reconnect(true, true, true, true));
+    }
+
+    #[test]
+    fn reselect_restarts_only_a_dead_session() {
+        // GameStream: re-selecting a live session is a no-op (the old
+        // `network_feed.is_none()` test), a dead one restarts.
+        assert!(!reselect_restarts(false, true, false));
+        assert!(!reselect_restarts(false, true, true));
+        assert!(reselect_restarts(false, false, false));
+        assert!(reselect_restarts(false, false, true));
+        // VNC: a LIVE session is left alone even though the slot is None
+        // (the fix — re-selecting it used to restart the feed); a dead
+        // one restarts, which also un-parks a refused login.
+        assert!(!reselect_restarts(true, false, true));
+        assert!(reselect_restarts(true, false, false));
     }
 }

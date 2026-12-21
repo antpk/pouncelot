@@ -311,6 +311,10 @@ mod tests {
         let mut vnc_error = None;
         let app_overrides = HashMap::new();
         let mut park_reconnect = false;
+        // Story 9.2 review A: the capture thread's VNC liveness flag —
+        // installing a live VNC provider must set it, or the gates read
+        // the feed as dead.
+        let mut vnc_session_live = false;
         let crate::ClaimedCapture {
             mut capture,
             claim,
@@ -323,12 +327,17 @@ mod tests {
             &proxy,
             &app_overrides,
             &mut park_reconnect,
+            &mut vnc_session_live,
             #[cfg(feature = "telemetry")]
             Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
         )
         .expect("a live VNC source must start");
         assert!(claim.is_none(), "a network feed never takes a device claim");
         assert!(!park_reconnect, "a live source must not park the reconnect");
+        assert!(
+            vnc_session_live,
+            "a live VNC provider must set the session-liveness flag"
+        );
         assert!(
             network_feed.is_none(),
             "the VNC feed must not start a GameStream session"
