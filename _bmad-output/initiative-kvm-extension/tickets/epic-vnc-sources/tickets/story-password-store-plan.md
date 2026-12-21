@@ -11,7 +11,7 @@ risk: medium
 review: quick
 review_source: pinned
 lenses_ran: [quick]
-review_loop_iteration: 0
+review_loop_iteration: 1
 context: [AGENTS.md]
 ---
 
@@ -89,6 +89,23 @@ Lines checked at dc8d11a.
 ## Plan Change Log
 
 ## Review Triage Log
+
+Pass 1 (lens quick, run by Opus, Qwen and Helium). Counts: medium 4, low 7, false 1.
+
+| # | Source | Finding | Verdict | Route | Evidence / action |
+|---|---|---|---|---|---|
+| A | Helium+Opus | File store fails when the config folder does not exist yet | medium | patch | `write_file_map` never creates the parent; `identity.rs` does. Create it (mode 0700) before writing |
+| B | Helium | `Corrupt` error may carry the password from a bad file | false | reject | Tried serde_yaml_ng 0.10: invalid-type errors name only the type and position (`invalid type: sequence, expected a string at line 1 column 4`) |
+| C | Helium | `NoResult` reported as "locked" | low | patch | secret-service 5.2 returns it when there is no default collection: report as missing/unavailable |
+| D | Opus | Duplicating a source copies its `id`, so two sources share one password | medium | patch | `sources_list.rs:126` clones the device; clear `id` on the copy, and `validate_all` rejects two sources with the same id |
+| E | Opus | A failed first keyring connection is cached by keyring v1 for the whole process | medium | patch | `keyring` 4.2 `v1.rs` keeps the store result in a `LazyLock`; build the zbus store ourselves and retry the connection on a later call after a failure |
+| F | Opus | An id-only change asks for a restart when sources do not apply live | medium | patch | `restart_reasons` catch-all and `merge_live_with` ignore `id`; treat `id` like name; add a test |
+| G | Opus | Plain `String` copies of the password are not zeroed | low | patch | Use `Zeroizing` for the file map, file text and keyring result |
+| H | Opus | Tests change env vars without restoring them on failure | low | patch | Restore through a guard that runs on drop |
+| I | Opus | Locked/refused mapping has no test | low | patch | Unit-test `classify_source` with constructed errors |
+| J | Qwen | Other keyring failures name none of missing/locked/refused | low | patch | Make `KeyringFailed`'s message say the keyring refused the request and include the library's reason; that covers "refused" for the remaining cases |
+| K | Qwen | Test builds the config path from the literal "pouncelot" | low | patch | Use `app_paths` |
+| L | Qwen | `secret_store` types not re-exported at the crate root | low | patch | Follow the crate's re-export convention |
 
 ## Design Notes
 
