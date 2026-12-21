@@ -26,6 +26,7 @@
 //!
 //! This module never touches the CH9329 / `input_forwarder` code.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -191,6 +192,13 @@ pub struct VncEditor {
     password_text: Zeroizing<String>,
     /// The source index this state belongs to.
     bound: Option<usize>,
+    /// Story 9.2 review H: a save/remove worker is running — even when the
+    /// editor's own state was abandoned by a reset or a re-sync (source
+    /// list changed, edits discarded). `reset`/`sync_for` do NOT clear it;
+    /// the worker clears it when it finishes, and the UI keeps Save (and
+    /// Remove) disabled while it is set, so an abandoned worker — a keyring
+    /// prompt still up, say — cannot be double-submitted.
+    job_running: Arc<AtomicBool>,
 }
 
 /// Story 9.2 review I: the typed password never reaches a Debug output —
@@ -202,6 +210,7 @@ impl std::fmt::Debug for VncEditor {
             .field("generation", &self.generation)
             .field("state", &self.state)
             .field("bound", &self.bound)
+            .field("job_running", &self.job_running())
             .field("password_text", &"<redacted>")
             .finish()
     }
@@ -224,12 +233,20 @@ impl VncEditor {
             state: PasswordState::Idle,
             password_text: Zeroizing::new(String::new()),
             bound: None,
+            job_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// The source index this state is bound to, if any.
     pub fn bound(&self) -> Option<usize> {
         self.bound
+    }
+
+    /// Story 9.2 review H: a save/remove worker is running — including an
+    /// abandoned one (a `reset` or re-sync forgot the state, but the worker
+    /// still runs). The UI keeps Save/Remove disabled while this is set.
+    pub fn job_running(&self) -> bool {
+        self.job_running.load(Ordering::SeqCst)
     }
 
     pub fn state(&self) -> &PasswordState {
@@ -287,6 +304,10 @@ impl VncEditor {
         self.generation += 1;
         let generation = self.generation;
         self.state = PasswordState::Saving;
+        // Story 9.2 review H: the flag outlives a reset — the worker clears
+        // it when it finishes, not the editor when it forgets.
+        self.job_running.store(true, Ordering::SeqCst);
+        let job_running = Arc::clone(&self.job_running);
         let password = device_manager::Password::new(&self.password_text);
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
@@ -295,6 +316,7 @@ impl VncEditor {
             .name("vnc-password-save".to_string())
             .spawn(move || {
                 let result = backend.save(kind, &id, &password);
+                job_running.store(false, Ordering::SeqCst);
                 let _ = tx.send(Event::SaveDone {
                     generation,
                     kind,
@@ -302,6 +324,8 @@ impl VncEditor {
                 });
             });
         if let Err(e) = spawned {
+            // No worker started; the flag must not stay set.
+            self.job_running.store(false, Ordering::SeqCst);
             log::warn!("vnc password save thread spawn failed: {e}");
             self.state = PasswordState::Failed("could not start the password worker".to_string());
         }
@@ -318,13 +342,19 @@ impl VncEditor {
         self.generation += 1;
         let generation = self.generation;
         self.state = PasswordState::Removing;
+        // Story 9.2 review H: the flag outlives a reset (see start_save).
+        self.job_running.store(true, Ordering::SeqCst);
+        let job_running = Arc::clone(&self.job_running);
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let id = id.to_string();
         let spawned = spawn_remove_sweep(&backend, &id, move |result| {
+            job_running.store(false, Ordering::SeqCst);
             let _ = tx.send(Event::RemoveDone { generation, result });
         });
         if let Err(e) = spawned {
+            // No worker started; the flag must not stay set.
+            self.job_running.store(false, Ordering::SeqCst);
             log::warn!("vnc password remove thread spawn failed: {e}");
             self.state = PasswordState::Failed("could not start the password worker".to_string());
         }
@@ -695,7 +725,9 @@ fn render_password_section(
             .color(OVERLAY_TEXT_DIM),
     );
 
-    let busy = editor.is_busy();
+    // Story 9.2 review H: an abandoned worker (reset/re-sync forgot the
+    // state but it still runs) keeps the buttons disabled too.
+    let busy = editor.is_busy() || editor.job_running();
     ui.add_space(6.0 * s);
     ui.horizontal(|ui| {
         // The masked field: never pre-filled from the store, cleared after a
@@ -822,6 +854,10 @@ mod tests {
         save_error: Mutex<Option<Arc<dyn Fn() -> SecretError + Send + Sync>>>,
         remove_error: Mutex<Option<Arc<dyn Fn() -> SecretError + Send + Sync>>>,
         save_count: AtomicUsize,
+        /// Story 9.2 review H test hook: hold the next save until the
+        /// sender returned by [`hold_save`](FakeBackend::hold_save) is
+        /// dropped or fired.
+        save_gate: Mutex<Option<Receiver<()>>>,
     }
 
     // Manual: the error factories are not `Debug`.
@@ -843,7 +879,17 @@ mod tests {
                 save_error: Mutex::new(None),
                 remove_error: Mutex::new(None),
                 save_count: AtomicUsize::new(0),
+                save_gate: Mutex::new(None),
             })
+        }
+
+        /// Story 9.2 review H: hold the next save until the returned
+        /// sender is dropped or fired — the abandoned-worker test needs a
+        /// save that outlives a `reset`.
+        fn hold_save(&self) -> Sender<()> {
+            let (tx, rx) = channel();
+            *self.save_gate.lock().expect("save_gate") = Some(rx);
+            tx
         }
 
         fn fail_save_with(&self, make: impl Fn() -> SecretError + Send + Sync + 'static) {
@@ -870,6 +916,10 @@ mod tests {
             id: &str,
             _password: &Password,
         ) -> Result<(), SecretError> {
+            // Story 9.2 review H: optionally held (abandoned-worker test).
+            if let Some(gate) = self.save_gate.lock().expect("save_gate").take() {
+                let _ = gate.recv();
+            }
             self.save_count.fetch_add(1, Ordering::SeqCst);
             self.saves
                 .lock()
@@ -974,6 +1024,44 @@ mod tests {
             removal_stores(),
             [SecretStoreKind::Keyring, SecretStoreKind::File]
         );
+    }
+
+    #[test]
+    fn abandoned_save_keeps_save_blocked_until_the_worker_finishes() {
+        // Story 9.2 review H: reset() forgets the in-flight state, but the
+        // worker (a keyring prompt still up, say) keeps running — the flag
+        // outlives the reset, so the UI keeps Save disabled until it
+        // finishes.
+        let backend = FakeBackend::new();
+        let gate = backend.hold_save();
+        let mut editor = editor_with(Arc::clone(&backend));
+        editor.sync_for(0);
+        editor.password_text = Zeroizing::new("hunter2".to_string());
+        editor.start_save(SecretStoreKind::Keyring, "abc123");
+        assert!(editor.job_running(), "the flag is set while the save runs");
+        // The edit is discarded / the source list changed: the UI state is
+        // abandoned, but the worker still runs.
+        editor.reset();
+        assert_eq!(editor.state(), &PasswordState::Idle);
+        assert!(!editor.is_busy(), "the abandoned state reports idle");
+        assert!(editor.job_running(), "the flag survives the reset");
+        editor.sync_for(0);
+        assert!(editor.job_running(), "sync_for does not clear it either");
+        // The save finishes: the flag clears (the late event is dropped by
+        // the generation bump, but the worker clears the flag regardless).
+        drop(gate);
+        for _ in 0..200 {
+            editor.poll();
+            if !editor.job_running() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            !editor.job_running(),
+            "the flag clears when the abandoned worker finishes"
+        );
+        assert_eq!(backend.saved().len(), 1, "the held save did run");
     }
 
     #[test]
