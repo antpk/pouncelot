@@ -729,6 +729,9 @@ fn try_start_vnc(
         // Story 9.2 review R2: pace the driver's refresh requests and
         // frames at the rate Pouncelot displays at, not a fixed 30/s.
         max_fps: app_config.pipeline.fps,
+        // Story 9.3 task 3: the slot and generation are wired in batch 2;
+        // for now the feed stays view-only.
+        input: None,
     };
     let provider = VncProvider::connect(target);
     // Plan Change Log C1: take the error handle BEFORE boxing — from

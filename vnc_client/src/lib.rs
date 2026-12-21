@@ -8,9 +8,12 @@
 //! touches a `bounded(1)` channel, an atomic stop flag and one shared error
 //! slot (story 9.5 review G).
 //!
-//! View-only: no keyboard or mouse input (story 9.3), no config block or
-//! reconnect (story 9.2 ticket 4). The server draws its own pointer into the
-//! picture — the cursor pseudo-encoding is never requested (E09-REQ-22).
+//! Input (story 9.3): the window side sends keys, pointer moves, buttons
+//! and wheel through one [`input::VncInputSlot`] per source; the driver
+//! drains that slot from its event loop and is the only task that calls
+//! `client.input` (plan P12). There is still no config block or reconnect
+//! (story 9.2 ticket 4). The server draws its own pointer into the picture —
+//! the cursor pseudo-encoding is never requested (E09-REQ-22).
 
 mod driver;
 pub mod input;
@@ -23,6 +26,8 @@ use std::time::Duration;
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{Receiver, RecvTimeoutError};
 use device_manager::Password;
+
+use crate::input::VncInputSlot;
 // The trait's next_frame signature names ffmpeg::Error; core_pipeline does
 // the same alias (the ffmpeg-next package provides the `ffmpeg` library).
 use ffmpeg_next as ffmpeg;
@@ -49,6 +54,15 @@ pub struct VncTarget {
     /// clamps the value into 1..=120 itself, so an out-of-range field can
     /// never divide by zero or run the pull loose.
     pub max_fps: u32,
+    /// The input slot and generation this driver claims when it connects
+    /// (story 9.3 task 3). `None` keeps the source view-only — the driver
+    /// sends no input and never touches a slot. `Some((slot, gen))` makes
+    /// the driver release everything the previous connection may have left
+    /// down, bring `gen` online, and drain the window's input from the
+    /// event loop (plan P12). The capture side calls
+    /// [`VncInputSlot::begin_connection`] before building the target, so
+    /// `gen` is the generation this connection must go online under.
+    pub input: Option<(Arc<VncInputSlot>, u64)>,
 }
 
 /// The login method of a [`VncTarget`].

@@ -108,6 +108,22 @@ pub struct PointerPos {
     pub ref_h: u16,
 }
 
+/// Why a window-side [`VncInputSlot::try_send`] was refused.
+///
+/// Task 4's `VncSink` maps these onto the matrix's outcomes: `Offline` is
+/// the `Disconnected` a press gets while the source is connecting, parked
+/// or stopped, and `Full` is the `SinkError::Full` a must-deliver call
+/// retries on. A pointer move refused `Full` is simply dropped so releases
+/// keep room (matrix row "Mouse flood").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VncInputSendError {
+    /// No live connection owns this generation: still connecting, parked,
+    /// stopped, or a stale generation.
+    Offline,
+    /// The live channel is saturated.
+    Full,
+}
+
 /// What one connection may have left down on the remote server.
 #[derive(Debug, Default)]
 struct SlotState {
@@ -268,6 +284,28 @@ impl VncInputSlot {
             return None;
         }
         state.last_pointer
+    }
+
+    /// Send one message to the live driver without ever blocking (INV-1).
+    /// The generation check and the send happen under the one slot mutex,
+    /// so a sender swap cannot race them (plan P3). `Err(Offline)` when
+    /// `gen` is stale or no connection is online; `Err(Full)` when the live
+    /// channel is saturated. This is the one path the window side uses to
+    /// reach the driver; task 4's `VncSink` wraps it.
+    pub fn try_send(&self, gen: u64, msg: VncInput) -> Result<(), VncInputSendError> {
+        let state = lock(&self.state);
+        if state.gen != gen {
+            return Err(VncInputSendError::Offline);
+        }
+        match &state.sender {
+            None => Err(VncInputSendError::Offline),
+            Some(tx) => tx.try_send(msg).map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => VncInputSendError::Full,
+                // The sender closed between the check and the send: the
+                // connection went away, which is offline to the window.
+                mpsc::error::TrySendError::Closed(_) => VncInputSendError::Offline,
+            }),
+        }
     }
 }
 

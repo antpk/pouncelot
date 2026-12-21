@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use device_manager::Password;
+use vnc_client::input::{VncInput, VncInputSlot};
 use vnc_client::{VncLogin, VncProvider, VncTarget};
 
 /// Encoding numbers on the wire (vnc-rs `VncEncoding` as `i32`).
@@ -178,6 +179,13 @@ struct ServerState {
     /// Lets a test drop the provider at a known point — e.g. mid-handshake
     /// against a silent server — without racing the accept.
     accepted: bool,
+    /// Client key events received, in wire order, as (keysym, down).
+    /// Story 9.3 task 3: the driver is no longer view-only, so the fake
+    /// server records them instead of treating them as a violation.
+    key_events: Vec<(u32, bool)>,
+    /// Client pointer events received, in wire order, as (mask, x, y).
+    /// Story 9.3 task 3.
+    pointer_events: Vec<(u8, u16, u16)>,
 }
 
 /// A running fake server. Dropping it stops the thread and closes the
@@ -253,6 +261,9 @@ impl FakeServer {
             port: self.port,
             login,
             max_fps,
+            // Story 9.3 task 3: the input wiring tests build their own
+            // target with a slot; the shared helper stays view-only.
+            input: None,
         }
     }
 
@@ -528,10 +539,37 @@ fn run_connection(
                     }
                 }
             }
-            4..=6 => {
-                // Key, pointer or cut-text messages: this driver is
-                // view-only and must never send them. Treat one as a
-                // protocol violation so the test sees it.
+            4 => {
+                // KeyEvent (story 9.3 task 3): down u8, two pad bytes,
+                // key u32 big-endian. Record it for the input tests; the
+                // driver is no longer view-only.
+                let mut body = [0u8; 7];
+                read_full(stream, &mut body)?;
+                let down = body[0] != 0;
+                let keysym = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
+                state
+                    .lock()
+                    .expect("state lock")
+                    .key_events
+                    .push((keysym, down));
+            }
+            5 => {
+                // PointerEvent (story 9.3 task 3): mask u8, x u16
+                // big-endian, y u16 big-endian.
+                let mut body = [0u8; 5];
+                read_full(stream, &mut body)?;
+                let mask = body[0];
+                let x = u16::from_be_bytes([body[1], body[2]]);
+                let y = u16::from_be_bytes([body[3], body[4]]);
+                state
+                    .lock()
+                    .expect("state lock")
+                    .pointer_events
+                    .push((mask, x, y));
+            }
+            6 => {
+                // Cut text: the driver never sends it, so it stays a
+                // protocol violation.
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("view-only client sent message type {msg_type}"),
@@ -1357,6 +1395,7 @@ fn port_refused_is_cannot_reach_host() {
         login: VncLogin::None,
         // Never used: nothing listens, so the session never starts.
         max_fps: 60,
+        input: None,
     });
 
     let deadline = Instant::now() + FRAME_DEADLINE;
@@ -2164,4 +2203,754 @@ fn silent_server_gets_a_re_request_after_the_keepalive() {
     // The session is still healthy: no error, not at end of stream.
     assert!(!provider.is_end_of_stream());
     assert!(provider.last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Story 9.3 task 3: the driver-side input matrix.
+//
+// These tests wire a `VncInputSlot` into the target, bring the driver online,
+// then send window input through the slot and assert on the KeyEvent (type 4)
+// and PointerEvent (type 5) messages the fake server recorded. Every
+// connection begins with the start-of-connection releases (the modifier set,
+// plus the slot's held keys and, when a position was recorded, a mask-0
+// pointer lift), so the helpers below fold those known releases into the
+// expected sequence instead of treating them as noise.
+// ---------------------------------------------------------------------------
+
+/// The modifier keysyms every connection releases first — a copy of the
+/// driver's `START_RELEASE_MODIFIERS` so the tests can account for the
+/// start-of-connection releases without reaching into the crate.
+const START_RELEASE_MODIFIERS: [u32; 13] = [
+    0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe5, 0xffe7, 0xffe8, 0xffe9, 0xffea, 0xffeb, 0xffec,
+    0xfe03, 0xff7e,
+];
+
+/// The key events of a fresh connection's start-of-connection releases: every
+/// modifier released, in order. A slot with nothing held and no recorded
+/// position adds no ordinary keys and no pointer event.
+fn fresh_start_releases() -> Vec<(u32, bool)> {
+    START_RELEASE_MODIFIERS.iter().map(|&k| (k, false)).collect()
+}
+
+/// A target wired to `slot` at generation `gen` (story 9.3 task 3), paced at
+/// the default rate. The shared `target` helpers stay view-only.
+fn input_target(server: &FakeServer, slot: Arc<VncInputSlot>, gen: u64) -> VncTarget {
+    VncTarget {
+        host: "127.0.0.1".to_string(),
+        port: server.port,
+        login: VncLogin::None,
+        max_fps: 60,
+        input: Some((slot, gen)),
+    }
+}
+
+/// Wait until the driver has logged in, sent its start-of-connection releases
+/// and gone online. The first frame is the observable signal: the driver only
+/// emits one after `go_online`.
+fn wait_online(provider: &mut VncProvider) {
+    wait_for_frame(provider, FRAME_DEADLINE, |_| true)
+        .expect("the session must come up (first frame) before an input test sends anything");
+}
+
+/// Send `msgs` to the live generation, then wait until the server has recorded
+/// at least `key_floor` key events and `pointer_floor` pointer events. The
+/// floors let each test wait past the start-of-connection releases plus the
+/// input it just sent.
+fn send_and_wait(
+    slot: &Arc<VncInputSlot>,
+    gen: u64,
+    state: &Arc<Mutex<ServerState>>,
+    msgs: &[VncInput],
+    key_floor: usize,
+    pointer_floor: usize,
+) {
+    for msg in msgs {
+        slot.try_send(gen, msg.clone())
+            .expect("the live generation accepts window input");
+    }
+    let arrived = wait_for_state(state, FRAME_DEADLINE, |s| {
+        s.key_events.len() >= key_floor && s.pointer_events.len() >= pointer_floor
+    });
+    assert!(
+        arrived,
+        "the server never recorded the input the window sent (key {} / {})",
+        key_floor,
+        pointer_floor
+    );
+}
+
+/// E09-REQ-11 "Type": a key press and release reach the server as a KeyEvent
+/// down then up, after the start-of-connection releases.
+#[test]
+fn type_press_and_release_reach_the_server() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[
+            VncInput::Key {
+                keysym: 0x61,
+                down: true,
+            },
+            VncInput::Key {
+                keysym: 0x61,
+                down: false,
+            },
+        ],
+        fresh_start_releases().len() + 2,
+        0,
+    );
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let mut expected = fresh_start_releases();
+    expected.push((0x61, true));
+    expected.push((0x61, false));
+    assert_eq!(guard.key_events, expected);
+}
+
+/// E09-REQ-11 "Modifier": Shift down, the key, Shift up — in that order, so
+/// the server applies the shift to the key it wraps.
+#[test]
+fn modifier_wraps_the_key() {
+    const SHIFT_L: u32 = 0xffe1;
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[
+            VncInput::Key {
+                keysym: SHIFT_L,
+                down: true,
+            },
+            VncInput::Key {
+                keysym: 0x61,
+                down: true,
+            },
+            VncInput::Key {
+                keysym: 0x61,
+                down: false,
+            },
+            VncInput::Key {
+                keysym: SHIFT_L,
+                down: false,
+            },
+        ],
+        fresh_start_releases().len() + 4,
+        0,
+    );
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let mut expected = fresh_start_releases();
+    expected.push((SHIFT_L, true));
+    expected.push((0x61, true));
+    expected.push((0x61, false));
+    expected.push((SHIFT_L, false));
+    assert_eq!(guard.key_events, expected);
+}
+
+/// E09-REQ-11 "Pointer": an absolute move is scaled to the remote screen and
+/// sent with the current (empty) button mask. The 64x48 desktop scales a
+/// half-window position to (32, 24), and a position at the window edge clamps
+/// to the remote edge instead of wrapping. The two moves go in separate sends:
+/// adjacent pointer messages in one batch coalesce to the newest, which would
+/// hide the first.
+#[test]
+fn pointer_move_is_scaled_to_the_remote_screen() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    // Half of a 128x96 window onto a 64x48 screen -> (32, 24).
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[VncInput::Pointer {
+            x: 64,
+            y: 48,
+            ref_w: 128,
+            ref_h: 96,
+        }],
+        fresh_start_releases().len(),
+        1,
+    );
+    // Past the window edge -> clamped to the remote edge (63, 47).
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[VncInput::Pointer {
+            x: 200,
+            y: 200,
+            ref_w: 128,
+            ref_h: 96,
+        }],
+        fresh_start_releases().len(),
+        2,
+    );
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    // A fresh slot records no start pointer event, so only the two valid moves
+    // are on the wire, each with the empty mask.
+    assert_eq!(guard.pointer_events, vec![(0, 32, 24), (0, 63, 47)]);
+}
+
+/// E09-REQ-11 "Pointer" (degenerate): a move whose reference size is zero is
+/// ignored — no pointer event reaches the server and the session stays healthy.
+#[test]
+fn degenerate_pointer_reference_size_is_ignored() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    slot.try_send(gen, VncInput::Pointer {
+        x: 10,
+        y: 10,
+        ref_w: 0,
+        ref_h: 96,
+    })
+    .expect("the live generation accepts window input");
+    // Give a (wrong) delivery a chance to arrive before asserting its absence.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    assert!(
+        guard.pointer_events.is_empty(),
+        "a zero reference size must ignore the move, got {:?}",
+        guard.pointer_events
+    );
+    assert!(!provider.is_end_of_stream());
+    assert!(provider.last_error().is_none());
+}
+
+/// E09-REQ-11 "Buttons": a button report carries its RFB mask at the last
+/// pointer position. Left is mask 1, right mask 4, middle mask 2 (the window
+/// swaps the HID bits; the driver passes the RFB mask through).
+#[test]
+fn buttons_send_rfb_masks_at_the_last_pointer_position() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[
+            // Establish the last pointer position first.
+            VncInput::Pointer {
+                x: 32,
+                y: 24,
+                ref_w: 64,
+                ref_h: 48,
+            },
+            VncInput::Buttons {
+                rfb_mask: 1,
+                pointer: None,
+            },
+            VncInput::Buttons {
+                rfb_mask: 4,
+                pointer: None,
+            },
+            VncInput::Buttons {
+                rfb_mask: 2,
+                pointer: None,
+            },
+        ],
+        fresh_start_releases().len(),
+        4,
+    );
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    // The move, then each button at (32, 24) with its own mask.
+    assert_eq!(
+        guard.pointer_events,
+        vec![(0, 32, 24), (1, 32, 24), (4, 32, 24), (2, 32, 24)]
+    );
+}
+
+/// E09-REQ-11 "Wheel": RFB has no wheel message, so the driver presses and
+/// releases button 4 (up) or 5 (down) once per notch, keeping the empty mask
+/// between notches.
+#[test]
+fn wheel_sends_button_4_and_5_presses() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
+    wait_online(&mut provider);
+
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[
+            VncInput::Pointer {
+                x: 32,
+                y: 24,
+                ref_w: 64,
+                ref_h: 48,
+            },
+            VncInput::Wheel { notches: 1 },
+            VncInput::Wheel { notches: -1 },
+        ],
+        fresh_start_releases().len(),
+        5,
+    );
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    // The move, then one press+release of button 4, then one of button 5.
+    assert_eq!(
+        guard.pointer_events,
+        vec![
+            (0, 32, 24),
+            (4, 32, 24),
+            (0, 32, 24),
+            (5, 32, 24),
+            (0, 32, 24),
+        ]
+    );
+}
+
+/// E09-REQ-12 "Drop with Ctrl held": Ctrl is held when the connection drops;
+/// the next connection's FIRST messages are the modifier releases and the held
+/// key's release, and only then any new input.
+#[test]
+fn drop_with_ctrl_held_releases_modifiers_and_held_key_first() {
+    const CONTROL_L: u32 = 0xffe4;
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+    let server_a = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_a =
+        VncProvider::connect(input_target(&server_a, Arc::clone(&slot), gen1));
+    wait_online(&mut provider_a);
+
+    // Hold Ctrl down on the first connection; the slot records it as held.
+    send_and_wait(
+        &slot,
+        gen1,
+        &server_a.state(),
+        &[VncInput::Key {
+            keysym: CONTROL_L,
+            down: true,
+        }],
+        fresh_start_releases().len() + 1,
+        0,
+    );
+
+    // The connection drops and a new generation takes over.
+    drop(provider_a);
+    let gen2 = slot.begin_connection();
+    let server_b = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_b =
+        VncProvider::connect(input_target(&server_b, Arc::clone(&slot), gen2));
+    wait_online(&mut provider_b);
+
+    // The new connection's releases are already on the wire; send one new
+    // press afterwards and assert it lands only after every release.
+    let mut expected = fresh_start_releases();
+    // The held Ctrl is released a second time as part of the held set.
+    expected.push((CONTROL_L, false));
+
+    send_and_wait(
+        &slot,
+        gen2,
+        &server_b.state(),
+        &[VncInput::Key {
+            keysym: 0x61,
+            down: true,
+        }],
+        expected.len() + 1,
+        0,
+    );
+
+    let state = server_b.state();
+    let guard = state.lock().expect("state lock");
+    expected.push((0x61, true));
+    assert_eq!(guard.key_events, expected);
+}
+
+/// E09-REQ-12 "Drop mid-drag": the left button is down when the connection
+/// drops; the next connection lifts it with a mask-0 pointer event at the last
+/// recorded position.
+#[test]
+fn drop_mid_drag_lifts_the_button_at_the_last_position() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+    let server_a = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_a =
+        VncProvider::connect(input_target(&server_a, Arc::clone(&slot), gen1));
+    wait_online(&mut provider_a);
+
+    // Move, then press the left button: the slot records the position and a
+    // non-zero mask.
+    send_and_wait(
+        &slot,
+        gen1,
+        &server_a.state(),
+        &[
+            VncInput::Pointer {
+                x: 32,
+                y: 24,
+                ref_w: 64,
+                ref_h: 48,
+            },
+            VncInput::Buttons {
+                rfb_mask: 1,
+                pointer: None,
+            },
+        ],
+        fresh_start_releases().len(),
+        2,
+    );
+
+    drop(provider_a);
+    let gen2 = slot.begin_connection();
+    let server_b = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_b =
+        VncProvider::connect(input_target(&server_b, Arc::clone(&slot), gen2));
+    wait_online(&mut provider_b);
+
+    // The new connection lifts the button at the last position (32, 24) with
+    // mask 0, on top of the modifier releases.
+    let lifted = wait_for_state(&server_b.state(), FRAME_DEADLINE, |s| {
+        s.pointer_events.contains(&(0, 32, 24))
+    });
+    assert!(
+        lifted,
+        "the new connection must lift the dragged button at its last position"
+    );
+
+    let state = server_b.state();
+    let guard = state.lock().expect("state lock");
+    // A fresh drag lift: exactly one pointer event, mask 0 at (32, 24).
+    assert_eq!(guard.pointer_events, vec![(0, 32, 24)]);
+    // Only the modifier releases went out as keys — nothing was held.
+    assert_eq!(guard.key_events, fresh_start_releases());
+}
+
+/// INV-2 "Stale driver": a newer connection goes online, then the old driver
+/// ends. The new connection stays online and keeps taking input; the old
+/// driver's generation is stale, so its slot calls cannot end the new one.
+#[test]
+fn stale_driver_after_new_go_online_stays_view_only() {
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+    let server_a = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_a =
+        VncProvider::connect(input_target(&server_a, Arc::clone(&slot), gen1));
+    wait_online(&mut provider_a);
+
+    // A newer generation supersedes the first; it goes online on its own
+    // connection.
+    let gen2 = slot.begin_connection();
+    let server_b = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_b =
+        VncProvider::connect(input_target(&server_b, Arc::clone(&slot), gen2));
+    wait_online(&mut provider_b);
+
+    // The old driver ends now (its generation is already stale).
+    drop(provider_a);
+    // Give the old driver a moment to run its (no-op) end path.
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The new connection is still online and still takes input.
+    assert!(
+        slot.held_state(gen2).is_some(),
+        "the stale driver's end must not close the new generation"
+    );
+    send_and_wait(
+        &slot,
+        gen2,
+        &server_b.state(),
+        &[VncInput::Key {
+            keysym: 0x61,
+            down: true,
+        }],
+        fresh_start_releases().len() + 1,
+        0,
+    );
+    let state = server_b.state();
+    let guard = state.lock().expect("state lock");
+    assert!(guard.key_events.contains(&(0x61, true)));
+}
+
+/// INV-2 "Old input after reconnect": presses sent on a connection that then
+/// drops never reach the next connection. The new channel is fresh, so anything
+/// still queued on the old generation is discarded rather than delivered.
+#[test]
+fn presses_queued_before_a_drop_never_reach_the_next_connection() {
+    // Distinctive, non-modifier keysyms: none of them is part of the
+    // start-of-connection releases, so any of them on the new connection would
+    // be a leak.
+    let burst_keys = [0x100u32, 0x101, 0x102, 0x103, 0x104];
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+    let server_a = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_a =
+        VncProvider::connect(input_target(&server_a, Arc::clone(&slot), gen1));
+    wait_online(&mut provider_a);
+
+    // Queue a burst of presses on the first connection, then drop it before
+    // the driver can necessarily drain them.
+    let burst: Vec<VncInput> = burst_keys
+        .iter()
+        .map(|&k| VncInput::Key {
+            keysym: k,
+            down: true,
+        })
+        .collect();
+    for msg in &burst {
+        let _ = slot.try_send(gen1, msg.clone());
+    }
+    drop(provider_a);
+
+    let gen2 = slot.begin_connection();
+    let server_b = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider_b =
+        VncProvider::connect(input_target(&server_b, Arc::clone(&slot), gen2));
+    wait_online(&mut provider_b);
+    // Let any (incorrect) delivery have a chance to arrive before asserting.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let state = server_b.state();
+    let guard = state.lock().expect("state lock");
+    for &k in &burst_keys {
+        assert!(
+            !guard.key_events.iter().any(|&(keysym, down)| keysym == k && down),
+            "a press queued on the dropped connection leaked to the new one: {k:#x}"
+        );
+    }
+    // The new connection only sent its own start-of-connection releases.
+    assert_eq!(guard.key_events, fresh_start_releases());
+}
+
+/// E09-REQ-12 "Switch away": a source with Ctrl and the left button held is
+/// stopped (the provider is dropped). Its driver sends the held key's release
+/// and a mask-0 pointer lift before closing, within the stop bound.
+#[test]
+fn switch_away_stop_releases_the_held_set() {
+    const CONTROL_L: u32 = 0xffe4;
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    let mut provider =
+        VncProvider::connect(input_target(&server, Arc::clone(&slot), gen1));
+    wait_online(&mut provider);
+
+    // Hold Ctrl and the left button, with a recorded pointer position.
+    send_and_wait(
+        &slot,
+        gen1,
+        &server.state(),
+        &[
+            VncInput::Pointer {
+                x: 32,
+                y: 24,
+                ref_w: 64,
+                ref_h: 48,
+            },
+            VncInput::Buttons {
+                rfb_mask: 1,
+                pointer: None,
+            },
+            VncInput::Key {
+                keysym: CONTROL_L,
+                down: true,
+            },
+        ],
+        fresh_start_releases().len() + 1,
+        2,
+    );
+
+    // Switch away: drop the provider. The driver's stop path must release the
+    // held key and lift the button before it closes.
+    drop(provider);
+
+    let state = server.state();
+    let released = wait_for_state(&state, Duration::from_secs(2), |s| {
+        s.key_events.contains(&(CONTROL_L, false)) && s.pointer_events.contains(&(0, 32, 24))
+    });
+    assert!(
+        released,
+        "the stopped driver must release the held Ctrl and lift the button before closing"
+    );
+
+    // The stop path also clears the held set so the next connection starts
+    // clean. It runs right after the releases land, so poll briefly for it.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        if slot
+            .held_state(gen1)
+            .is_some_and(|(keys, mask)| keys.is_empty() && mask == 0)
+        {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        cleared,
+        "the stop path must clear the held set so the next connection starts clean"
+    );
 }

@@ -32,11 +32,14 @@ use std::time::{Duration, Instant};
 use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
 use log::{debug, info, warn};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use vnc::{
-    PixelFormat, VncConnector, VncEncoding, VncError as VncLibraryError, VncEvent, X11Event,
+    ClientKeyEvent, ClientMouseEvent, PixelFormat, VncConnector, VncEncoding,
+    VncError as VncLibraryError, VncEvent, X11Event,
 };
 use zeroize::Zeroizing;
 
+use crate::input::{ConnectionGuard, VncInput, VncInputSlot};
 use crate::screen::ScreenImage;
 use crate::{DriverMessage, VncError, VncLogin, VncTarget};
 
@@ -84,6 +87,34 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// B): if the server stops reading, `client.input(Refresh)` would otherwise
 /// block forever and the thread would never notice the provider was dropped.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
+/// The modifier keysyms released at the start of every input connection
+/// (story 9.3 task 3, E09-REQ-12). A previous session may have left any of
+/// them down — a stuck modifier makes every later key come out shifted —
+/// and RFB has no way to ask the server what is held, so the driver releases
+/// the whole set on every connection. `Meta_L`/`Meta_R` are included even
+/// though Linux never emits them (the keysym table maps the legacy `Meta`
+/// onto `Super_L`); releasing a key that was never down is a no-op.
+const START_RELEASE_MODIFIERS: [u32; 13] = [
+    0xffe1, // Shift_L
+    0xffe2, // Shift_R
+    0xffe3, // Control_L
+    0xffe4, // Control_R
+    0xffe5, // Caps_Lock
+    0xffe7, // Meta_L
+    0xffe8, // Meta_R
+    0xffe9, // Alt_L
+    0xffea, // Alt_R
+    0xffeb, // Super_L
+    0xffec, // Super_R
+    0xfe03, // ISO_Level3_Shift (AltGr)
+    0xff7e, // Mode_switch
+];
+/// The whole stop-path release sequence — release the held set and mask 0,
+/// then end — must finish within this long (story 9.3 task 3, plan task 3:
+/// "bounded to 250 ms"). A server that stops reading mid-release must not
+/// hold the driver thread past the bound; the remaining releases are dropped
+/// and the slot is ended regardless.
+const STOP_RELEASE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Create the driver↔provider channel: capacity 1, the latest frame wins.
 pub(crate) fn frame_channel() -> (Sender<DriverMessage>, Receiver<DriverMessage>) {
@@ -230,6 +261,10 @@ async fn run_session(
     // The pacing cap (story 9.2 review R2) is read before `login` moves the
     // target: the driver paces its requests and frames at this rate.
     let max_fps = target.max_fps;
+    // The input slot and generation (story 9.3 task 3) are read before
+    // `login` moves the target. The `Arc` is shared with the window side, so
+    // the clone is a refcount bump, not a copy of any state.
+    let input = target.input.clone();
     // Clones for the failure path: the session moves the originals into
     // `stream_session`, and a session that failed before (or inside) it must
     // still report through the channel.
@@ -274,7 +309,49 @@ async fn run_session(
         }
     };
 
-    match stream_session(client, tx, rx, stop, max_fps).await {
+    // Story 9.3 task 3: the start-of-connection releases and going online.
+    // `None` keeps the source view-only. `Some((slot, gen))` releases
+    // everything the previous connection may have left down — the modifier
+    // set plus the slot's held keys — then a mask-0 pointer event, and only
+    // then brings `gen` online. The releases go out before the input channel
+    // exists, so they are necessarily the first messages on the new
+    // connection (the matrix's "Drop with Ctrl held" row). A release that
+    // fails ends the session without going online (plan task 3): a server
+    // with a stuck key is not a source the window should type into.
+    let (slot, gen, input_rx, _guard) = match input {
+        Some((slot, gen)) => {
+            if let Err(e) = send_start_releases(&client, &slot, gen, &stop).await {
+                warn!("VNC driver for {host}:{port} failed to release stuck input: {e}");
+                record_error(&error_slot, &e);
+                send_latest(&tx_for_fail, &rx_for_fail, DriverMessage::Failed(e));
+                return;
+            }
+            match slot.go_online(gen) {
+                Some(rx) => {
+                    // The guard ends the slot for this generation when the
+                    // session ends, however it ends (plan P2). It is held
+                    // until after `stream_session` so the stop-path releases
+                    // run first.
+                    let guard = ConnectionGuard::new(Arc::clone(&slot), gen);
+                    (Some(slot), gen, Some(rx), Some(guard))
+                }
+                None => {
+                    // Stale generation: a newer `begin_connection` ran, so a
+                    // newer connection owns this source. Stay view-only —
+                    // every slot call this driver makes is a no-op, and no
+                    // press from the old window ever reaches the new
+                    // connection (INV-2).
+                    debug!(
+                        "VNC driver for {host}:{port}: input generation {gen} is stale; staying view-only"
+                    );
+                    (None, gen, None, None)
+                }
+            }
+        }
+        None => (None, 0, None, None),
+    };
+
+    match stream_session(client, tx, rx, stop, max_fps, slot, gen, input_rx).await {
         Ok(()) => {
             debug!("VNC driver for {host}:{port} ended cleanly");
         }
@@ -284,9 +361,12 @@ async fn run_session(
             send_latest(&tx_for_fail, &rx_for_fail, DriverMessage::Failed(e));
         }
     }
-    // Every channel handle drops here: the provider's receiver then reports
-    // disconnect once the queue is empty, even if a `Failed` message could
-    // not be delivered.
+    // `_guard` drops here — after `stream_session`, so the stop-path releases
+    // have gone out: the slot is ended for this generation and the source is
+    // closed to the window side (plan P2).
+    // Every channel handle drops here too: the provider's receiver then
+    // reports disconnect once the queue is empty, even if a `Failed` message
+    // could not be delivered.
 }
 
 /// TCP connect with the 5 s deadline. Refused, timed out and no-route all
@@ -601,6 +681,9 @@ async fn stream_session(
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
     max_fps: u32,
+    slot: Option<Arc<VncInputSlot>>,
+    gen: u64,
+    mut input_rx: Option<mpsc::Receiver<VncInput>>,
 ) -> Result<(), VncError> {
     let mut screen = ScreenImage::new();
     // Story 9.5 review F: do not emit a frame until the first pixel
@@ -640,10 +723,17 @@ async fn stream_session(
     let mut last_frame = Instant::now()
         .checked_sub(interval)
         .unwrap_or_else(Instant::now);
+    // Story 9.3 task 3: the most recent pointer position the window sent in
+    // remote-screen coordinates, so a button event can carry the position it
+    // belongs to (matrix row "Buttons") and the slot's record stays fresh.
+    let mut last_pointer: Option<(u16, u16)> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             debug!("VNC driver stopping: provider dropped");
+            // Story 9.3 task 3: release everything this connection may have
+            // left down before ending (the "Switch away" row), bounded.
+            release_on_stop(&client, slot.as_deref(), gen, &stop).await;
             return Ok(());
         }
         // Hand out one frame per batch, only when something changed, at
@@ -733,10 +823,23 @@ async fn stream_session(
             screen.is_dirty() && !mid_update,
             interval,
         );
+        // Story 9.3 task 3 (plan P12): input is sent only from this task —
+        // the one that also receives events — because vnc-rs' `recv_event`
+        // holds the client mutex across its await. The receiver arm wakes the
+        // loop when the window has something to send; with no channel the arm
+        // never fires and the session stays view-only.
         let received = tokio::select! {
-            event = client.recv_event() => event,
+            event = client.recv_event() => SelectOutcome::Event(event),
+            input = async {
+                match input_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    // No channel: never fire, keep the session view-only.
+                    None => std::future::pending().await,
+                }
+            } => SelectOutcome::Input(input),
             _ = stop_watcher(&stop) => {
                 debug!("VNC driver stopping while waiting for an event: provider dropped");
+                release_on_stop(&client, slot.as_deref(), gen, &stop).await;
                 return Ok(());
             }
             _ = tokio::time::sleep(wait) => {
@@ -745,46 +848,410 @@ async fn stream_session(
             }
         };
         match received {
-            Ok(event) => {
-                match update_progress(&event) {
-                    UpdateProgress::Rectangle { pixels } => {
-                        mid_update = true;
-                        // Story 9.5 review F: a pixel rectangle means the
-                        // picture is real; from here on frames may be
-                        // emitted.
-                        if pixels {
-                            pixels_seen = true;
-                            // Story 9.2 review R: the outstanding request
-                            // is being answered — the keepalive's silence
-                            // is over.
+            SelectOutcome::Input(input) => {
+                match input {
+                    Some(first) => {
+                        // A burst of window messages may already be queued
+                        // (fast pointer moves, a paste of keys). Drain what is
+                        // buffered now so adjacent pointer moves coalesce to
+                        // the newest (plan task 3: "coalesce adjacent Pointer
+                        // messages only"); keys, buttons and wheel are each
+                        // sent in order. Anything still queued is picked up on
+                        // a later wake-up.
+                        let mut batch = vec![first];
+                        while let Some(rx) = input_rx.as_mut() {
+                            match rx.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(_) => break,
+                            }
+                        }
+                        send_input_batch(
+                            &client,
+                            slot.as_deref(),
+                            gen,
+                            &screen,
+                            &mut last_pointer,
+                            &stop,
+                            batch,
+                        )
+                        .await?;
+                    }
+                    // The channel closed (the slot was ended or superseded):
+                    // stop polling it and carry on view-only. A `None` here is
+                    // not a failure — the window simply went away.
+                    None => {
+                        input_rx = None;
+                    }
+                }
+                continue;
+            }
+            SelectOutcome::Event(received) => match received {
+                Ok(event) => {
+                    match update_progress(&event) {
+                        UpdateProgress::Rectangle { pixels } => {
+                            mid_update = true;
+                            // Story 9.5 review F: a pixel rectangle means the
+                            // picture is real; from here on frames may be
+                            // emitted.
+                            if pixels {
+                                pixels_seen = true;
+                                // Story 9.2 review R: the outstanding request
+                                // is being answered — the keepalive's silence
+                                // is over.
+                                quiet_since_send = false;
+                            }
+                        }
+                        UpdateProgress::End => {
+                            mid_update = false;
+                            // Story 9.2 review R: the update the outstanding
+                            // request asked for is complete. The next request
+                            // is due now — at least `interval` after the
+                            // previous one, checked at the top of the loop.
                             quiet_since_send = false;
+                            request_outstanding = false;
+                        }
+                        UpdateProgress::Other => {}
+                    }
+                    apply_event(&mut screen, event)?;
+                }
+                // Connection closed: flush the last complete picture (story
+                // 9.5 review E) and end cleanly.
+                Err(VncLibraryError::ClientNotRunning) => {
+                    flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
+                    return Ok(());
+                }
+                Err(e) => {
+                    flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
+                    return Err(map_stream_error(e));
+                }
+            },
+        }
+    }
+}
+
+/// What woke the event loop: a server event, or a message from the window
+/// side's input channel (story 9.3 task 3). Keeping both in one `select!`
+/// means input is only ever sent from the task that also receives events
+/// (plan P12), and a wake-up is never misread as the other kind.
+enum SelectOutcome {
+    /// One server event from `client.recv_event()`.
+    Event(Result<VncEvent, VncLibraryError>),
+    /// One message from the window's input channel, or `None` when that
+    /// channel has closed (the slot was ended or superseded).
+    Input(Option<VncInput>),
+}
+
+/// How long one input send may wait for the server to read it before the
+/// driver gives up (story 9.3 task 3). vnc-rs reserves a permit before
+/// sending, so a server that stops reading would otherwise block the driver
+/// thread forever; this mirrors [`REFRESH_TIMEOUT`]'s guard for the input
+/// path.
+const INPUT_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Send one input event, bounded by [`INPUT_SEND_TIMEOUT`] and watched for
+/// the provider being dropped. A stop while the send is in flight is not a
+/// failure — the session is ending anyway — so it resolves `Ok(())`.
+async fn send_input_event(
+    client: &vnc::VncClient,
+    event: X11Event,
+    stop: &AtomicBool,
+) -> Result<(), VncError> {
+    tokio::select! {
+        result = client.input(event) => result.map_err(map_stream_error),
+        _ = stop_watcher(stop) => Ok(()),
+        _ = tokio::time::sleep(INPUT_SEND_TIMEOUT) => Err(VncError::Protocol(
+            "the server stopped reading input".to_string(),
+        )),
+    }
+}
+
+/// Send one key press (`down`) or release (`!down`) as an X11 keysym.
+async fn send_key(
+    client: &vnc::VncClient,
+    keysym: u32,
+    down: bool,
+    stop: &AtomicBool,
+) -> Result<(), VncError> {
+    send_input_event(
+        client,
+        X11Event::KeyEvent(ClientKeyEvent { keycode: keysym, down }),
+        stop,
+    )
+    .await
+}
+
+/// Send one pointer event: a move to (`x`, `y`) with button state `mask`
+/// (RFB bit order: left 1, middle 2, right 4).
+async fn send_pointer(
+    client: &vnc::VncClient,
+    x: u16,
+    y: u16,
+    mask: u8,
+    stop: &AtomicBool,
+) -> Result<(), VncError> {
+    send_input_event(
+        client,
+        X11Event::PointerEvent(ClientMouseEvent {
+            position_x: x,
+            position_y: y,
+            // vnc-rs' field really is spelled `bottons`.
+            bottons: mask,
+        }),
+        stop,
+    )
+    .await
+}
+
+/// The start-of-connection releases (story 9.3 task 3, E09-REQ-12): every
+/// modifier keysym, every keysym the slot records as possibly held, and a
+/// mask-0 pointer event at the last recorded position. These go out before
+/// the input channel exists, so they are necessarily the first messages on
+/// the new connection (the matrix's "Drop with Ctrl held" row). A send that
+/// fails is an error — the caller then ends the session without going
+/// online, because a server with a stuck key is not a source the window
+/// should type into.
+///
+/// The mask-0 pointer event is skipped when no position was ever recorded:
+/// the remote screen size is not known yet at this point (it arrives with
+/// the first `SetResolution`), and placing the pointer at an unknown
+/// position risks the (0,0) hot corner plan P10 warns about. With no
+/// recorded position there is also no recorded drag, so no button is left
+/// down to lift.
+async fn send_start_releases(
+    client: &vnc::VncClient,
+    slot: &VncInputSlot,
+    gen: u64,
+    stop: &AtomicBool,
+) -> Result<(), VncError> {
+    // A stale generation means a newer connection owns this source: send
+    // nothing. `go_online` will keep this driver view-only.
+    let held = match slot.held_state(gen) {
+        Some(held) => held,
+        None => return Ok(()),
+    };
+
+    // Modifiers first — a stuck Shift or Ctrl wraps every key that follows.
+    for &keysym in START_RELEASE_MODIFIERS.iter() {
+        send_key(client, keysym, false, stop).await?;
+    }
+    // Then whatever ordinary keys the slot says may still be down.
+    for &keysym in held.0.iter() {
+        send_key(client, keysym, false, stop).await?;
+    }
+    // Then lift every button with a mask-0 pointer event, at the last
+    // position the slot recorded (plan P10: never (0,0) by default).
+    if let Some((x, y)) = slot.last_pointer(gen) {
+        send_pointer(client, x, y, 0, stop).await?;
+    }
+
+    // Everything the previous connection may have left down has now been
+    // released: clear the record so the slot starts clean.
+    slot.clear_held(gen);
+    Ok(())
+}
+
+/// Scale a window-relative pointer position to the remote screen (matrix
+/// row "Pointer"): `x * remote_w / ref_w`, clamped into the remote bounds so
+/// a position at or past the window edge lands on the remote edge instead of
+/// wrapping. Both reference and remote dimensions are non-zero here (the
+/// caller refuses degenerate sizes).
+fn scale_pointer(x: u16, y: u16, ref_w: u16, ref_h: u16, remote_w: u32, remote_h: u32) -> (u16, u16) {
+    let rx = u32::from(x) * remote_w / u32::from(ref_w);
+    let ry = u32::from(y) * remote_h / u32::from(ref_h);
+    let rx = rx.min(remote_w.saturating_sub(1)) as u16;
+    let ry = ry.min(remote_h.saturating_sub(1)) as u16;
+    (rx, ry)
+}
+
+/// Collapse a batch of window input messages: adjacent pointer moves reduce
+/// to the newest (plan task 3: "coalesce adjacent Pointer messages ONLY"),
+/// because a burst of moves only ever matters at its final position. Keys,
+/// buttons, wheel bursts and release commands are each kept, in order —
+/// every one of them carries state the server must see.
+fn coalesce_input(batch: Vec<VncInput>) -> Vec<VncInput> {
+    let mut out = Vec::with_capacity(batch.len());
+    for (index, message) in batch.iter().enumerate() {
+        if matches!(message, VncInput::Pointer { .. }) {
+            // Keep this pointer only when the next message is not another
+            // pointer: a following pointer supersedes it.
+            let superseded = batch
+                .get(index + 1)
+                .map_or(false, |next| matches!(next, VncInput::Pointer { .. }));
+            if !superseded {
+                out.push(message.clone());
+            }
+        } else {
+            out.push(message.clone());
+        }
+    }
+    out
+}
+
+/// Send one batch of window input messages (story 9.3 task 3). Adjacent
+/// pointer moves are coalesced first; everything else is sent in order. The
+/// slot's held record follows the I/O matrix: a key is marked held *before*
+/// its press is sent and cleared only after its release goes out (plan P3);
+/// the button mask and last pointer are recorded as they are sent. Every
+/// send is bounded; a failure ends the session.
+async fn send_input_batch(
+    client: &vnc::VncClient,
+    slot: Option<&VncInputSlot>,
+    gen: u64,
+    screen: &ScreenImage,
+    last_pointer: &mut Option<(u16, u16)>,
+    stop: &AtomicBool,
+    batch: Vec<VncInput>,
+) -> Result<(), VncError> {
+    // The button mask currently down, kept in step with the slot so a pointer
+    // move during a drag carries it instead of silently lifting the button.
+    let mut mask = slot.and_then(|s| s.held_state(gen)).map_or(0, |(_, m)| m);
+
+    for message in coalesce_input(batch) {
+        match message {
+            VncInput::Key { keysym, down } => {
+                if down {
+                    // Mark held BEFORE the send: `client.input` returns once
+                    // the event is queued, not once the server applied it.
+                    if let Some(slot) = slot {
+                        slot.record_key_held(gen, keysym);
+                    }
+                    send_key(client, keysym, true, stop).await?;
+                } else {
+                    send_key(client, keysym, false, stop).await?;
+                    if let Some(slot) = slot {
+                        slot.clear_key_held(gen, keysym);
+                    }
+                }
+            }
+            VncInput::Pointer { x, y, ref_w, ref_h } => {
+                // A degenerate reference size means "ignore" (matrix row
+                // "Pointer"); so does a screen size not known yet.
+                if ref_w == 0 || ref_h == 0 || screen.width() == 0 || screen.height() == 0 {
+                    continue;
+                }
+                let (rx, ry) = scale_pointer(
+                    x,
+                    y,
+                    ref_w,
+                    ref_h,
+                    screen.width(),
+                    screen.height(),
+                );
+                *last_pointer = Some((rx, ry));
+                if let Some(slot) = slot {
+                    slot.record_pointer(gen, rx, ry);
+                }
+                // Carry the mask currently down so a move during a drag does
+                // not lift the button.
+                send_pointer(client, rx, ry, mask, stop).await?;
+            }
+            VncInput::Buttons { rfb_mask, pointer } => {
+                // The move that carried the position, if the channel was full
+                // when the buttons changed (plan P8): send it with the mask.
+                if let Some(pos) = pointer {
+                    if pos.ref_w != 0 && pos.ref_h != 0 && screen.width() > 0 && screen.height() > 0 {
+                        let (rx, ry) = scale_pointer(
+                            pos.x,
+                            pos.y,
+                            pos.ref_w,
+                            pos.ref_h,
+                            screen.width(),
+                            screen.height(),
+                        );
+                        *last_pointer = Some((rx, ry));
+                        if let Some(slot) = slot {
+                            slot.record_pointer(gen, rx, ry);
                         }
                     }
-                    UpdateProgress::End => {
-                        mid_update = false;
-                        // Story 9.2 review R: the update the outstanding
-                        // request asked for is complete. The next request
-                        // is due now — at least `interval` after the
-                        // previous one, checked at the top of the loop.
-                        quiet_since_send = false;
-                        request_outstanding = false;
-                    }
-                    UpdateProgress::Other => {}
                 }
-                apply_event(&mut screen, event)?;
+                let at = last_pointer.unwrap_or((0, 0));
+                mask = rfb_mask;
+                if let Some(slot) = slot {
+                    slot.record_mask(gen, rfb_mask);
+                }
+                send_pointer(client, at.0, at.1, rfb_mask, stop).await?;
             }
-            // Connection closed: flush the last complete picture (story
-            // 9.5 review E) and end cleanly.
-            Err(VncLibraryError::ClientNotRunning) => {
-                flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
-                return Ok(());
+            VncInput::Wheel { notches } => {
+                // RFB has no wheel message: press and release button 4 (up) or
+                // 5 (down) per notch, keeping the current mask. The window
+                // maps `max(1, |wheel| / 4)`; clamp to 1..=10 here too.
+                if notches == 0 {
+                    continue;
+                }
+                let button: u8 = if notches > 0 { 4 } else { 5 };
+                let count = notches.unsigned_abs().min(10);
+                let at = last_pointer.unwrap_or((0, 0));
+                for _ in 0..count {
+                    let down_mask = mask | button;
+                    send_pointer(client, at.0, at.1, down_mask, stop).await?;
+                    send_pointer(client, at.0, at.1, mask, stop).await?;
+                }
             }
-            Err(e) => {
-                flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
-                return Err(map_stream_error(e));
+            VncInput::ReleaseKeys => {
+                // Release every key the slot records as held, then clear the
+                // record (the window sent this after a refused release).
+                if let Some(slot) = slot {
+                    let (keys, _) = slot.held_state(gen).unwrap_or_default();
+                    for keysym in keys {
+                        send_key(client, keysym, false, stop).await?;
+                    }
+                    slot.clear_held(gen);
+                }
+            }
+            VncInput::ReleaseAll => {
+                // Everything: modifiers, held keys and the button mask.
+                for &keysym in START_RELEASE_MODIFIERS.iter() {
+                    send_key(client, keysym, false, stop).await?;
+                }
+                if let Some(slot) = slot {
+                    let (keys, _) = slot.held_state(gen).unwrap_or_default();
+                    for keysym in keys {
+                        send_key(client, keysym, false, stop).await?;
+                    }
+                    slot.clear_held(gen);
+                }
+                mask = 0;
+                let at = last_pointer.unwrap_or((0, 0));
+                send_pointer(client, at.0, at.1, 0, stop).await?;
             }
         }
     }
+    Ok(())
+}
+
+/// The stop-path releases (story 9.3 task 3, the "Switch away" row): release
+/// the held set and the button mask, bounded to [`STOP_RELEASE_TIMEOUT`]. A
+/// server that stops reading mid-release must not hold the driver thread
+/// past the bound; the remaining releases are dropped and the slot is ended
+/// regardless (the caller's `ConnectionGuard` does that). Releases only —
+/// queued presses are never sent on the way out.
+async fn release_on_stop(
+    client: &vnc::VncClient,
+    slot: Option<&VncInputSlot>,
+    gen: u64,
+    stop: &AtomicBool,
+) {
+    // The whole sequence is bounded; a timeout or a failed send ends it
+    // early without failing the session (the provider is already gone).
+    let _ = tokio::time::timeout(STOP_RELEASE_TIMEOUT, async {
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        let (keys, mask) = slot.held_state(gen).unwrap_or_default();
+        for &keysym in START_RELEASE_MODIFIERS.iter() {
+            send_key(client, keysym, false, stop).await?;
+        }
+        for keysym in keys {
+            send_key(client, keysym, false, stop).await?;
+        }
+        if mask != 0 {
+            let at = slot.last_pointer(gen).unwrap_or((0, 0));
+            send_pointer(client, at.0, at.1, 0, stop).await?;
+        }
+        slot.clear_held(gen);
+        Ok::<(), VncError>(())
+    })
+    .await;
 }
 
 /// Flush the last dirty picture before the session ends (story 9.5 review
