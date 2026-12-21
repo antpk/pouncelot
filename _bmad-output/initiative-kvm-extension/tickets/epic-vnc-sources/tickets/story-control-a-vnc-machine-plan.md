@@ -3,7 +3,7 @@ title: 'Control a VNC machine'
 type: feature
 ticket: 3
 created: '2026-12-21'
-status: in-progress
+status: built
 baseline_revision: '6c4d63e7c2288fb44697824ff53a8511fe204c15'
 route: full
 route_source: pinned
@@ -289,7 +289,8 @@ the flake; if it recurs, capture the failing test's panic message.
 - Corrections to 1fea25a, found while finishing C12:
   - `release_on_stop` no longer clears the held record. `client.input` only queues, so on a dying link the releases may never arrive; the next connection's start releases repeat them. Tests: `switch_away_stop_releases_the_held_set`, `drop_with_ctrl_held_releases_modifiers_and_held_key_first`, `server_cut_while_held_is_released_by_the_next_connection`.
   - A key is recorded as held before its press is sent again (plan P3); 1fea25a had moved it after the send.
-- C13 still open: the `vnc_e2e.rs` stop-path assertions and the misnamed `CONTROL_L` constant.
+- C13: 94884fe; the stop-path tests count only events after the action under test. The stale-driver test's fixed sleep is gone, since the drop now waits for the driver (C12).
+- QEMU test failure explained: QEMU announces 640x480 at first and 720x400 about 30 ms later (4 of 4 boots measured), and the first-picture test could read the size in between. It now waits for the size to settle; 18 of 18 runs pass. Test-only fault.
 - C15 (INV-4 note): a CH9329 key press that returns `Disconnected` now latches the target as unavailable, as the mouse paths already did.
 
 ## Plan Change Log
