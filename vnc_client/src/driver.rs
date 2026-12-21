@@ -65,7 +65,15 @@ pub(crate) fn spawn(
             let rx = rx.clone();
             move || {
                 let runtime =
-                    match tokio::runtime::Builder::new_current_thread().build() {
+                    match tokio::runtime::Builder::new_current_thread()
+                        // The session paces itself with `tokio::time::timeout`
+                        // (connect deadline, event waits) and vnc-rs reads
+                        // and writes the socket through tokio; without the
+                        // timer and IO drivers those calls panic instead of
+                        // firing.
+                        .enable_time()
+                        .enable_io()
+                        .build() {
                         Ok(runtime) => runtime,
                         Err(e) => {
                             // A runtime that will not build is a genuine
