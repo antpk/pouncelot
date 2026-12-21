@@ -146,6 +146,11 @@ struct SlotState {
     /// position the user never chose (plan P10: (0,0) can hit a macOS hot
     /// corner).
     last_pointer: Option<(u16, u16)>,
+    /// How many messages are queued in the live channel (plan P8: the sink
+    /// refuses pointer moves above half capacity so releases keep room).
+    /// Incremented by every accepted [`VncInputSlot::try_send`], decremented
+    /// by [`VncInputSlot::note_received`] when the driver drains a batch.
+    queued: usize,
 }
 
 /// The one object the window side and the capture side share for a VNC
@@ -184,6 +189,7 @@ impl VncInputSlot {
         let mut state = lock(&self.state);
         state.gen = state.gen.wrapping_add(1);
         state.sender = None;
+        state.queued = 0;
         state.gen
     }
 
@@ -199,6 +205,7 @@ impl VncInputSlot {
         }
         let (tx, rx) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
         state.sender = Some(tx);
+        state.queued = 0;
         Some(rx)
     }
 
@@ -210,6 +217,7 @@ impl VncInputSlot {
         let mut state = lock(&self.state);
         if state.gen == gen {
             state.sender = None;
+            state.queued = 0;
         }
     }
 
@@ -293,11 +301,11 @@ impl VncInputSlot {
     /// channel is saturated. This is the one path the window side uses to
     /// reach the driver; task 4's `VncSink` wraps it.
     pub fn try_send(&self, gen: u64, msg: VncInput) -> Result<(), VncInputSendError> {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         if state.gen != gen {
             return Err(VncInputSendError::Offline);
         }
-        match &state.sender {
+        let result = match &state.sender {
             None => Err(VncInputSendError::Offline),
             Some(tx) => tx.try_send(msg).map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => VncInputSendError::Full,
@@ -305,7 +313,35 @@ impl VncInputSlot {
                 // connection went away, which is offline to the window.
                 mpsc::error::TrySendError::Closed(_) => VncInputSendError::Offline,
             }),
+        };
+        if result.is_ok() {
+            state.queued += 1;
         }
+        result
+    }
+
+    /// Note that the driver of generation `gen` drained `count` messages
+    /// off its input channel (plan P8: keeps [`VncInputSlot::queue_load`]
+    /// honest so the sink's half-full move refusal tracks reality). No-op
+    /// when `gen` is stale — a dying driver must not touch a newer
+    /// connection's count.
+    pub fn note_received(&self, gen: u64, count: usize) {
+        let mut state = lock(&self.state);
+        if state.gen == gen {
+            state.queued = state.queued.saturating_sub(count);
+        }
+    }
+
+    /// How full the live input channel is: `(queued, capacity)`, for the
+    /// sink's half-full pointer-move refusal (plan P8). `None` when `gen`
+    /// is stale — the caller treats that as "no live connection", the same
+    /// answer an offline slot gives everywhere else.
+    pub fn queue_load(&self, gen: u64) -> Option<(usize, usize)> {
+        let state = lock(&self.state);
+        if state.gen != gen {
+            return None;
+        }
+        Some((state.queued, INPUT_CHANNEL_CAPACITY))
     }
 }
 
@@ -517,6 +553,59 @@ mod tests {
             Some((100, 200)),
             "the pointer is not a held state"
         );
+    }
+
+    // Plan P8: queue_load is the real channel fill the sink's half-full
+    // move refusal reads; it counts accepted sends and the driver's
+    // drains, and never answers for a stale generation.
+    #[test]
+    fn queue_load_counts_sends_and_drains() {
+        let slot = VncInputSlot::new();
+        let gen = slot.begin_connection();
+        let mut rx = slot.go_online(gen).expect("online");
+        assert_eq!(slot.queue_load(gen), Some((0, 64)), "a fresh channel is empty");
+
+        slot.try_send(gen, VncInput::Key { keysym: 0x61, down: true }).expect("first send");
+        assert_eq!(slot.queue_load(gen), Some((1, 64)));
+        slot.try_send(gen, VncInput::Key { keysym: 0x62, down: true }).expect("second send");
+        assert_eq!(slot.queue_load(gen), Some((2, 64)));
+
+        // The driver drains both, then the window sends again.
+        assert_eq!(rx.try_recv().expect("first"), VncInput::Key { keysym: 0x61, down: true });
+        assert_eq!(rx.try_recv().expect("second"), VncInput::Key { keysym: 0x62, down: true });
+        slot.note_received(gen, 2);
+        assert_eq!(slot.queue_load(gen), Some((0, 64)), "drains bring the count back");
+
+        // note_received can never underflow below zero.
+        slot.note_received(gen, 5);
+        assert_eq!(slot.queue_load(gen), Some((0, 64)));
+
+        // A stale generation is refused like every other stale call.
+        let gen2 = slot.begin_connection();
+        assert_eq!(slot.queue_load(gen), None, "stale queue_load is refused");
+        assert_eq!(slot.queue_load(gen2), Some((0, 64)));
+    }
+
+    #[test]
+    fn queue_load_survives_nothing_across_connections() {
+        let slot = VncInputSlot::new();
+        let gen1 = slot.begin_connection();
+        let rx1 = slot.go_online(gen1).expect("online");
+        slot.try_send(gen1, VncInput::Key { keysym: 0x61, down: true }).expect("send");
+        assert_eq!(slot.queue_load(gen1), Some((1, 64)));
+
+        // A reconnect closes the old channel: its queued messages are gone,
+        // so the count resets instead of leaking into the new connection.
+        let gen2 = slot.begin_connection();
+        let rx2 = slot.go_online(gen2).expect("online again");
+        assert_eq!(slot.queue_load(gen2), Some((0, 64)));
+
+        // end() resets it too: after the connection drops nothing is queued.
+        slot.try_send(gen2, VncInput::Key { keysym: 0x62, down: true }).expect("send");
+        slot.end(gen2);
+        assert_eq!(slot.queue_load(gen2), Some((0, 64)));
+        drop(rx1);
+        drop(rx2);
     }
 
     #[test]

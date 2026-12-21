@@ -72,6 +72,19 @@ pub trait InputSink: Send {
     /// `None` means unknown: the caller must not gate on it.
     fn queue_load(&self) -> Option<(usize, usize)>;
 
+    /// Whether an accepted key press replaces the pending-release state
+    /// (the CH9329 and GameStream rule: the worker releases everything on
+    /// the next press, so a pending release is stale once a press lands).
+    ///
+    /// `false` for sinks whose backend keeps per-key state across presses
+    /// (the VNC sink: the server holds each key down until *its* release,
+    /// so an accepted press must not cancel an owed release — story 9.3,
+    /// matrix row *Full channel*). The window consults this in
+    /// `forward_kvm_key_press`.
+    fn press_replaces_state(&self) -> bool {
+        true
+    }
+
     /// Another handle to the same transport. Used to keep a ReleaseAll pending
     /// for an old target after a feed switch.
     fn clone_sink(&self) -> Box<dyn InputSink>;

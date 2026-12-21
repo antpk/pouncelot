@@ -5153,6 +5153,8 @@ dependencies = [
  "serde",
  "serde_yaml_ng",
  "tempfile",
+ "tokio",
+ "vnc_client",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

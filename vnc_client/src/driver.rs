@@ -869,6 +869,12 @@ async fn stream_session(
                                 Err(_) => break,
                             }
                         }
+                        // The batch left the channel: keep the slot's queue
+                        // count honest so the sink's half-full move refusal
+                        // (plan P8) tracks what is actually queued.
+                        if let Some(slot) = slot.as_deref() {
+                            slot.note_received(gen, batch.len());
+                        }
                         send_input_batch(
                             &client,
                             slot.as_deref(),
