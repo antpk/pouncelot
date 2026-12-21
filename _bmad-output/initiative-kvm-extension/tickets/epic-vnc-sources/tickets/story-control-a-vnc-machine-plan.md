@@ -92,9 +92,9 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/proposal-connection-s
 - [x] 1. `vnc_client/src/input.rs` (new; add tokio `sync` to `vnc_client/Cargo.toml`) -- `VncInput` messages (Key { keysym, down }, Pointer { x, y, ref_w, ref_h }, Buttons { rfb_mask, pointer: Option<..> }, Wheel { notches }, ReleaseKeys, ReleaseAll); `VncInputSlot` (one mutex: `gen`, `Option<Sender>`, held keysyms, held mask, last pointer); `begin_connection() -> gen` (closes the slot), `go_online(gen) -> Option<Receiver>`, `end(gen)`, `record_held(gen, ..)` / `clear_held(gen, ..)` all no-ops when stale; a `ConnectionGuard` whose `Drop` calls `end(gen)`; `VncInputRegistry` (source key → `Arc<VncInputSlot>`, `slot_for`, `remove`). Unit tests: stale gen ignored, offline closes the sender, guard drop ends -- INV-2, E09-REQ-13.
 - [x] 2. `windowing/src/vnc_keysym.rs` (new) -- winit `KeyCode` → X11 keysym, US layout: letters (lowercase), digits, punctuation, F1-F24, navigation, editing, keypad, modifiers (0xffe1-0xffec), CapsLock 0xffe5. Unmapped → `None`. Table tests -- E09-REQ-11.
 - [x] 3. `vnc_client/src/driver.rs` + `lib.rs` -- `VncTarget` gains `input: Option<(Arc<VncInputSlot>, u64)>`. After login: send key-ups for all modifier keysyms (incl. Meta_L/R 0xffe7/8, ISO_Level3_Shift 0xfe03, Mode_switch 0xff7e) and the slot's held set, then PointerEvent mask 0 at the last position or screen centre, then `go_online(gen)`; never go online if a release fails. In `stream_session` add a `select!` arm on the receiver: coalesce adjacent Pointer messages only, scale to `ScreenImage` size, mark a key or button held *before* `client.input` and clear only after the release is sent, Wheel as button 4/5 press+release keeping the mask, ReleaseKeys/ReleaseAll expanded from the held set. On stop: drain releases only (drop presses), release the held set and mask 0, bounded to 250 ms, then end. Fake-server tests (server records type 4/5 messages) for the E09-REQ-11/12 and INV-2 driver rows -- E09-REQ-11, 12, INV-1, INV-2.
-- [ ] 4. `windowing/src/vnc_sink.rs` (new; `windowing` gains a `vnc_client` dependency) -- `VncSink` over one `Arc<VncInputSlot>`: per the matrix (offline press `Disconnected`, offline release/toggle `Ok(true)`, offline motion `Ok(false)`, Full on must-deliver calls, moves refused above half-full); `send_mouse_report` diffs the mask against the last accepted one and swaps bits 1/2, maps wheel to notches; `key_up` refused Full records an owed key that `release_keys()` sends as ReleaseKeys; repeat guard reset when the slot's gen changes; `same_channel` = same slot; `queue_load` real numbers; `set_forwarding` always `Ok(true)` (false also sends ReleaseAll best effort); new trait method `press_replaces_state()` (default true) returns false. Unit tests per matrix row through the real methods -- E09-REQ-11, 13, INV-1.
-- [ ] 5. `windowing/src/kvm_manager.rs`, `window.rs`, `source_editor.rs` -- `TargetKind::Vnc { key }` from `of_device`; `KvmManager` keeps the registry (`new` and `reconcile`) and `build_target` builds a `VncSink` on `registry.slot_for(key)`; removed VNC targets drop their registry entry after their release. Window: `forward_kvm_key_press` latches on `Disconnected`; `apply_key_press_supersede` and `toggle_to_active` respect `press_replaces_state()`; on Streaming for an active VNC target clear the latch, `reset_kvm_mouse_state()`, pending flags and `kvm_last_mouse_pos`. Editor: replace the VNC "see-only" block with normal KVM text. Update kind tests; GameStream/card unchanged -- E09-REQ-11, 13, INV-4, INV-5.
-- [ ] 6. `cli_interface/src/main.rs` + `vnc_e2e.rs` -- create the registry, hand it to `KvmManager::new` and the capture thread; `try_start_vnc` calls `begin_connection()` on the source's slot and passes `(slot, gen)` in `VncTarget`; every path that drops the VNC provider (switch, Recreate/Idle, shutdown) relies on the driver's stop releases and guard. End-to-end tests through the capture loop for the ticket's verify cases: drop with Ctrl held, drop mid-drag, switch away and back with a release pending (made deterministic by a full channel) -- each ends with everything released and no old input after reconnecting; plus A→B→A and the stale-driver case -- E09-REQ-12, INV-2.
+- [x] 4. `windowing/src/vnc_sink.rs` (new; `windowing` gains a `vnc_client` dependency) -- `VncSink` over one `Arc<VncInputSlot>`: per the matrix (offline press `Disconnected`, offline release/toggle `Ok(true)`, offline motion `Ok(false)`, Full on must-deliver calls, moves refused above half-full); `send_mouse_report` diffs the mask against the last accepted one and swaps bits 1/2, maps wheel to notches; `key_up` refused Full records an owed key that `release_keys()` sends as ReleaseKeys; repeat guard reset when the slot's gen changes; `same_channel` = same slot; `queue_load` real numbers; `set_forwarding` always `Ok(true)` (false also sends ReleaseAll best effort); new trait method `press_replaces_state()` (default true) returns false. Unit tests per matrix row through the real methods -- E09-REQ-11, 13, INV-1.
+- [x] 5. `windowing/src/kvm_manager.rs`, `window.rs`, `source_editor.rs` -- `TargetKind::Vnc { key }` from `of_device`; `KvmManager` keeps the registry (`new` and `reconcile`) and `build_target` builds a `VncSink` on `registry.slot_for(key)`; removed VNC targets drop their registry entry after their release. Window: `forward_kvm_key_press` latches on `Disconnected`; `apply_key_press_supersede` and `toggle_to_active` respect `press_replaces_state()`; on Streaming for an active VNC target clear the latch, `reset_kvm_mouse_state()`, pending flags and `kvm_last_mouse_pos`. Editor: replace the VNC "see-only" block with normal KVM text. Update kind tests; GameStream/card unchanged -- E09-REQ-11, 13, INV-4, INV-5.
+- [x] 6. `cli_interface/src/main.rs` + `vnc_e2e.rs` -- create the registry, hand it to `KvmManager::new` and the capture thread; `try_start_vnc` calls `begin_connection()` on the source's slot and passes `(slot, gen)` in `VncTarget`; every path that drops the VNC provider (switch, Recreate/Idle, shutdown) relies on the driver's stop releases and guard. End-to-end tests through the capture loop for the ticket's verify cases: drop with Ctrl held, drop mid-drag, switch away and back with a release pending (made deterministic by a full channel) -- each ends with everything released and no old input after reconnecting; plus A→B→A and the stale-driver case -- E09-REQ-12, INV-2.
 - [x] 7. `vnc_client/tests/qemu.rs` (ignored) -- mid-drag drop against QEMU: button held, drop, reconnect, then a click elsewhere is not a drag (check QEMU's per-client mask handling) -- E09-REQ-12.
 
 **Acceptance Criteria:**
@@ -177,6 +177,110 @@ in-process `fake_server` tests pin those bytes (type 4/5) exactly; this test
 proves the whole sequence is accepted by a real server without a protocol error
 and the session stays healthy. Both ignored QEMU tests pass against QEMU
 11.1.4.
+
+Batch 2 (tasks 4, 5, 6), built directly from this plan without re-planning. The new end-to-end tests exposed and pinned down two real bugs in the batch-1 driver stop path; the fix is a separate commit (`1ab800a`).
+
+### Task 4 — `windowing/src/vnc_sink.rs` (commit 0a7c986)
+
+`VncSink` implements `InputSink` over one `Arc<VncInputSlot>`, per the matrix:
+offline press → `Err(Disconnected)` (the window latches), offline release /
+`release_keys` / `release_all` / `set_forwarding` → `Ok(true)`, offline motion →
+`Ok(false)`; a saturated channel refuses must-deliver calls with `Err(Full)`
+while a refused press is dropped (never retried). `send_mouse_report` diffs the
+HID mask against the last accepted one and swaps bit 1 (right) / bit 2 (middle)
+to RFB order (right = 4, middle = 2), carrying the latest absolute position;
+wheel becomes `max(1, |wheel|/4)` notches capped at 10, sent as button 4/5
+press+release bursts keeping the mask. Motion above a half-full channel is
+refused but remembered, so it rides the next `Buttons` message (plan P8). A
+`key_up` refused `Full` records an owed key that `release_keys()` sends as
+`ReleaseKeys`. `same_channel` = same slot (plan P1); `queue_load` reports the
+slot's real numbers — `vnc_client` grew a queued counter (`note_received`,
+`queue_load`) and the driver notes each drained batch; `set_forwarding` always
+returns `Ok(true)` (false also sends `ReleaseAll` best effort). New trait hook
+`InputSink::press_replaces_state()` (default `true`; `VncSink` returns `false` —
+plan P5): an accepted VNC press does not cancel an owed release. Unit tests run
+per matrix row through the real methods.
+
+### Task 5 — kvm_manager / window / source_editor (commit c381c17)
+
+`kvm_manager`: `TargetKind::Vnc { key }` — a KVM-enabled VNC feed builds a
+`VncSink` on `registry.slot_for(key)` where the key is
+`ConfigDevice::vnc_source_key()` (device id, else `host:port`); see-only
+otherwise. No serial worker is opened and `kvm.serial_port` is ignored for VNC.
+`KvmManager::new` takes the shared `Arc<VncInputRegistry>`; `reconcile` drops a
+removed VNC target's registry entry so a removed slot is never handed to a new
+target — the old sink keeps its `Arc`, so the window's pending release-all still
+reaches the old connection (plan P1). New `active_target_is_vnc()`.
+`window.rs`: `forward_kvm_key_press` latches `kvm_target_unavailable` on
+`SinkError::Disconnected` (E09-REQ-13); an accepted press supersedes pending
+releases only when the sink's `press_replaces_state()` is true (CH9329 rule — a
+VNC press does not replace state, so a pending VNC release survives). A
+`Streaming` status for an active VNC target clears the latch, the pending
+release flags and `reset_kvm_mouse_state()` (including `kvm_last_mouse_pos`);
+GameStream is untouched (plan P7). `source_editor.rs`: the VNC "see-only" text
+is gone (plan P14). The fake `RecordingSink` can script `press_replaces_state`
+for the window tests.
+
+Deviation from the task-4 text: the sink no longer holds the generation the
+driver took — it reads `VncInputSlot::current_gen()` on every operation and
+resets its per-connection state (owed keys settle, mask diff restarts all-up)
+when a newer connection replaced the old one. The sink outlives every driver
+(the capture thread replaces the driver on each reconnect while the sink stays
+installed), which is what makes reconcile and reconnect correct; the matrix's
+*Auto-repeat* row (guard resets on each new connection) needs the live
+generation anyway. `VncInputSlot::current_gen()` was added to `vnc_client` for
+this and landed in the task-5 commit.
+
+### Task 6 — wiring + end-to-end tests (commits aa7c44b, 1ab800a)
+
+`main.rs` creates one `VncInputRegistry`, shared with the capture thread and
+the window's `KvmManager`. Every VNC start (`create_capture_for_feed`,
+`reconnect_vnc_feed`, `switch_capture_for_feed`) claims the source's slot via
+`begin_connection()` and hands `(slot, gen)` to the driver in
+`VncTarget.input`; a source with no registry key stays view-only (defensive
+only — the key is total for VNC devices). `pouncelot-config` grew
+`ConfigDevice::vnc_source_key()` so both sides compute the same key.
+`vnc_e2e`: the fake server records Key/Pointer events (type 4/5) and serves one
+connection per thread; five tests pin the matrix's drop/switch rows through the
+real capture path: drop with Ctrl held (gen 1 releases it), drop mid-drag (the
+mask-0 lift at the last position), switch away and back with a release pending
+(the channel filled to capacity so the release is queued, then the drop; gen 2
+sees exactly one new press), A→B→A (each source clean, no leak), and the
+stale-driver case (the old capture stays alive while a second source starts;
+its drop never closes the new connection, and the new generation's sends still
+land). E09-REQ-12/13, INV-2.
+
+**Stop-path bugs found by these tests (fix commit 1ab800a).** The first runs of
+the two drop tests failed: the server never saw the releases. Two causes, both
+in the batch-1 driver:
+
+1. `send_input_event` resolves `Ok(())` through its stop-watcher branch — but
+   `release_on_stop` runs precisely *after* the provider's drop set the flag,
+   so every stop-path release raced the watcher (some went out, some were
+   skipped). The stop path now sends through `send_stop_input`, which watches
+   only the send timeout.
+2. `client.input()` returns once vnc-rs has the message *queued*, not once its
+   network task wrote it to the socket. The driver's runtime drops as soon as
+   the session returns, cancelling that task — the queued releases died with
+   it. A `STOP_FLUSH_GRACE` (50 ms, generous for small buffer copies; still
+   far inside INV-1's one second) lets the task flush first.
+
+The batch-1 fake-server tests (`drop_with_ctrl_held`, `drop_mid_drag`,
+`switch_away_stop_releases`) assert the same delivery but passed under their
+timing; the new e2e tests — which go through the full capture path — lost the
+race consistently. After the fix, all of them pass (8/8 repeat runs of the
+three batch-1 stop tests).
+
+**QEMU flake report (batch 1 note).** The brief reported one failed run in
+eight of the ignored QEMU tests. After the stop-path fix was applied I ran
+`cargo test -p vnc_client --test qemu -- --ignored --test-threads=1` ten
+times: 20/20 test passes, no reproduction. The fix removes a real race on the
+stop path, but the QEMU test only asserts session health (RFB is one-way, so
+release bytes are not observable there), so the old race was not an obvious
+cause of that failure; what remains is QEMU boot/handshake timing under load
+(`boot_qemu` waits up to 30 s for the port, `connect_with_input` retries up to
+40 s because QEMU serves one client at a time). No code change was made for
+the flake; if it recurs, capture the failing test's panic message.
 
 ## Plan Change Log
 
