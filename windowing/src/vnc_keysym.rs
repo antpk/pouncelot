@@ -3,9 +3,10 @@
 //!
 //! VNC's `KeyEvent` carries an X11 keysym, not a scancode or a winit key
 //! code, so the window side has to translate before it can queue a press.
-//! The mapping is by **physical position on a US keyboard** (plan Boundaries:
-//! "keys map by physical position to US-layout keysyms") — layout-aware
-//! typing and scancode extensions are deliberately out of scope.
+//! A printing key sends the character the user's own layout produced
+//! ([`keysym_for_press`]), so Shift+2 on a UK keyboard is `"`. The table, by
+//! **physical position on a US keyboard**, covers every other key and is the
+//! fallback when the window has no character (dead keys).
 //!
 //! This module is the keysym table review P11 moved *out* of `vnc_client`:
 //! putting it here keeps `winit` out of the capture crate, and it depends on
@@ -19,9 +20,11 @@
 //!
 //! # Notes
 //!
-//! - Letters map to their **lowercase** keysym (`KeyA` → `0x61`): the server
-//!   applies Shift itself from the Shift keysym the window sends alongside,
-//!   so the table never bakes in a shifted glyph.
+//! - [`keysym_for_key_code`] gives the **unshifted** keysym (`KeyA` → `0x61`).
+//!   With Shift held, [`keysym_with_shift`] gives the shifted one (`0x41`,
+//!   `Digit1` → `!`). RFC 6143 §7.5.4 wants that glyph sent alongside the
+//!   Shift press, and macOS types the keysym it is sent: Shift plus a plain
+//!   `1` typed `1`.
 //! - `SuperLeft`/`SuperRight` are the Windows/Super keys on Linux; winit
 //!   reports them under those names. The legacy plain `Meta` variant ("also
 //!   called Super" in winit's own docs) maps to `Super_L` for safety, though
@@ -39,7 +42,7 @@ use winit::keyboard::KeyCode;
 /// not map it.
 pub fn keysym_for_key_code(code: KeyCode) -> Option<u32> {
     match code {
-        // ---- Letters (lowercase; Shift is applied by the server) ----
+        // ---- Letters (lowercase; see `keysym_with_shift`) ----
         KeyCode::KeyA => Some(0x61),
         KeyCode::KeyB => Some(0x62),
         KeyCode::KeyC => Some(0x63),
@@ -184,15 +187,123 @@ pub fn keysym_for_key_code(code: KeyCode) -> Option<u32> {
     }
 }
 
+/// The keysym to send for `code` when Shift is or is not held, on a US
+/// layout. Keys without a shifted glyph (function, navigation, keypad and
+/// modifier keys, Space) keep their plain keysym.
+pub fn keysym_with_shift(code: KeyCode, shift: bool) -> Option<u32> {
+    let plain = keysym_for_key_code(code)?;
+    if !shift {
+        return Some(plain);
+    }
+    // Latin-1 keysyms equal their character code.
+    let shifted = match plain {
+        0x61..=0x7a => plain - 0x20, // a-z
+        0x31 => 0x21,                // 1 !
+        0x32 => 0x40,                // 2 @
+        0x33 => 0x23,                // 3 #
+        0x34 => 0x24,                // 4 $
+        0x35 => 0x25,                // 5 %
+        0x36 => 0x5e,                // 6 ^
+        0x37 => 0x26,                // 7 &
+        0x38 => 0x2a,                // 8 *
+        0x39 => 0x28,                // 9 (
+        0x30 => 0x29,                // 0 )
+        0x27 => 0x22,                // ' "
+        0x2c => 0x3c,                // , <
+        0x2d => 0x5f,                // - _
+        0x2e => 0x3e,                // . >
+        0x2f => 0x3f,                // / ?
+        0x3b => 0x3a,                // ; :
+        0x3d => 0x2b,                // = +
+        0x5b => 0x7b,                // [ {
+        0x5c => 0x7c,                // \ |
+        0x5d => 0x7d,                // ] }
+        0x60 => 0x7e,                // ` ~
+        0x3c => 0x3e,                // < > (the extra ISO key)
+        other => other,
+    };
+    Some(shifted)
+}
+
+/// The keysym for a key press: the character the local layout produced for a
+/// printing key, else the US table. `text` is that character with Shift
+/// applied; `shortcut` is whether Ctrl, Alt or Super is held.
+pub fn keysym_for_press(
+    code: KeyCode,
+    text: Option<char>,
+    shift: bool,
+    shortcut: bool,
+) -> Option<u32> {
+    let table = keysym_with_shift(code, shift);
+    // Function, navigation, keypad and modifier keys are named by the table;
+    // only keys it treats as printing (or does not know) use the character.
+    if table.is_some_and(|keysym| keysym > 0xff) {
+        return table;
+    }
+    match text {
+        // On a non-Latin layout a shortcut still means the Latin key.
+        Some(ch) if shortcut && !ch.is_ascii() && table.is_some() => table,
+        Some(ch) if !ch.is_control() => {
+            let point = u32::from(ch);
+            // X11: Latin-1 keysyms equal the code point; the rest of Unicode
+            // is offset by 0x0100_0000.
+            Some(if point <= 0xff { point } else { 0x0100_0000 + point })
+        }
+        _ => table,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local layout's character wins for printing keys (UK examples).
+    #[test]
+    fn the_local_layout_picks_the_glyph() {
+        use KeyCode::*;
+        assert_eq!(keysym_for_press(Digit2, Some('"'), true, false), Some(0x22));
+        assert_eq!(keysym_for_press(Digit3, Some('£'), true, false), Some(0xa3));
+        assert_eq!(keysym_for_press(Quote, Some('@'), true, false), Some(0x40));
+        assert_eq!(keysym_for_press(Backslash, Some('#'), false, false), Some(0x23));
+        assert_eq!(keysym_for_press(KeyA, Some('A'), true, false), Some(0x41));
+        assert_eq!(keysym_for_press(Digit4, Some('€'), false, false), Some(0x0100_20ac));
+        // No character: the US table, with Shift.
+        assert_eq!(keysym_for_press(Digit1, None, true, false), Some(0x21));
+        assert_eq!(keysym_for_press(Space, None, false, false), Some(0x20));
+        // Keys the table names are not replaced by a character.
+        assert_eq!(keysym_for_press(Numpad1, Some('1'), false, false), Some(0xffb1));
+        assert_eq!(keysym_for_press(Enter, Some('\r'), false, false), Some(0xff0d));
+        // Shortcuts on a non-Latin layout keep the Latin key.
+        assert_eq!(keysym_for_press(KeyC, Some('с'), false, true), Some(0x63));
+        assert_eq!(keysym_for_press(KeyC, Some('c'), false, true), Some(0x63));
+    }
+
+    /// Shift selects the US shifted glyph for every printing key and leaves
+    /// the rest alone.
+    #[test]
+    fn shift_selects_the_shifted_glyph() {
+        use KeyCode::*;
+        for (code, glyph) in [
+            (Digit1, '!'), (Digit2, '@'), (Digit3, '#'), (Digit4, '$'), (Digit5, '%'),
+            (Digit6, '^'), (Digit7, '&'), (Digit8, '*'), (Digit9, '('), (Digit0, ')'),
+            (KeyA, 'A'), (KeyZ, 'Z'), (Quote, '"'), (Comma, '<'), (Minus, '_'),
+            (Period, '>'), (Slash, '?'), (Semicolon, ':'), (Equal, '+'),
+            (BracketLeft, '{'), (Backslash, '|'), (BracketRight, '}'), (Backquote, '~'),
+        ] {
+            assert_eq!(keysym_with_shift(code, true), Some(u32::from(glyph)), "{code:?}");
+            assert_eq!(keysym_with_shift(code, false), keysym_for_key_code(code));
+        }
+        for code in [Space, Enter, Tab, F4, ArrowLeft, Numpad1, ShiftLeft, ControlLeft] {
+            assert_eq!(keysym_with_shift(code, true), keysym_for_key_code(code), "{code:?}");
+        }
+        assert_eq!(keysym_with_shift(Fn, true), None);
+    }
 
     /// E09-REQ-11 table test: every mapped key produces the keysym the
     /// matrix names, across each category.
     #[test]
     fn keysym_table_matches_the_matrix() {
-        // Letters are lowercase (Shift is applied by the server).
+        // Letters are lowercase without Shift.
         assert_eq!(keysym_for_key_code(KeyCode::KeyA), Some(0x61));
         assert_eq!(keysym_for_key_code(KeyCode::KeyZ), Some(0x7a));
         // Digits.

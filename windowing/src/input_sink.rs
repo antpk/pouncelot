@@ -46,6 +46,17 @@ pub trait InputSink: Send {
     /// report a refused press as `Ok(false)` instead of an error: a dropped
     /// press is never retried, so callers only need to know if it was accepted.
     fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError>;
+    /// [`InputSink::key_down`] with the character the user's layout produced,
+    /// for backends that send characters (VNC). Position-based backends
+    /// (CH9329, GameStream) ignore it.
+    fn key_down_with_text(
+        &mut self,
+        key_code: KeyCode,
+        modifiers: u8,
+        _text: Option<char>,
+    ) -> Result<bool, SinkError> {
+        self.key_down(key_code, modifiers)
+    }
     /// Release `key_code`.
     fn key_up(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError>;
     /// Release the held keys without naming them — used to retry a key

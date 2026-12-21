@@ -39,7 +39,11 @@ use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 use crate::input_sink::{InputSink, SinkError};
-use crate::vnc_keysym::keysym_for_key_code;
+use crate::vnc_keysym::keysym_for_press;
+
+/// The left and right Shift bits of the HID modifier byte; the other bits
+/// are Ctrl, Alt and Super.
+const HID_SHIFT_MASK: u8 = 0x22;
 
 /// The HID button bits a VNC source can express (RFB has three buttons).
 fn button_bit(button: MouseButton) -> Option<u8> {
@@ -87,8 +91,10 @@ pub struct VncSink {
     /// Keys whose press was accepted and whose release is not confirmed
     /// yet: a `key_up` refused `Full` leaves the key here so the window's
     /// `release_keys` retry releases it (matrix row *Full channel*), and a
-    /// later accepted press must not cancel that debt.
-    owed_keys: Vec<u32>,
+    /// later accepted press must not cancel that debt. Each key carries the
+    /// keysym its press sent: Shift may change before the key comes up, and
+    /// the release must name the keysym the server holds.
+    owed_keys: Vec<(KeyCode, u32)>,
     /// The HID-order button mask of the last accepted report, for the diff
     /// that decides whether a `Buttons` message is due.
     last_mask: u8,
@@ -157,14 +163,27 @@ impl InputSink for VncSink {
     /// Press: unmapped key → nothing sent (`Ok(false)`); offline →
     /// `Err(Disconnected)` so the window latches (E09-REQ-13); refused
     /// `Full` → dropped (`Ok(false)`, a press is never retried).
-    fn key_down(&mut self, key_code: KeyCode, _modifiers: u8) -> Result<bool, SinkError> {
-        let Some(keysym) = keysym_for_key_code(key_code) else {
+    fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError> {
+        self.key_down_with_text(key_code, modifiers, None)
+    }
+
+    /// The press itself, see [`VncSink::key_down`]. `text` is the character
+    /// the local layout produced, which is what VNC servers type.
+    fn key_down_with_text(
+        &mut self,
+        key_code: KeyCode,
+        modifiers: u8,
+        text: Option<char>,
+    ) -> Result<bool, SinkError> {
+        let shift = modifiers & HID_SHIFT_MASK != 0;
+        let shortcut = modifiers & !HID_SHIFT_MASK != 0;
+        let Some(keysym) = keysym_for_press(key_code, text, shift, shortcut) else {
             debug!("VNC input: unmapped key {:?} — nothing sent", key_code);
             return Ok(false);
         };
         // Reset the guard when a newer connection replaced the old one.
         self.current_gen();
-        if self.owed_keys.contains(&keysym) {
+        if self.owed_keys.iter().any(|(code, _)| *code == key_code) {
             // Auto-repeat (matrix row *Auto-repeat*): the key is already
             // down on the server — one KeyEvent down per press. The window
             // filters OS repeats, so this is the belt-and-braces guard; it
@@ -176,7 +195,7 @@ impl InputSink for VncSink {
             Ok(()) => {
                 // The driver marks the key held before it sends; remember
                 // that this press went out so `key_up` knows to release it.
-                self.owed_keys.push(keysym);
+                self.owed_keys.push((key_code, keysym));
                 Ok(true)
             }
             Err(SinkError::Full) => {
@@ -194,18 +213,15 @@ impl InputSink for VncSink {
     /// everything anyway); refused `Full` → `Err(Full)` and the key stays
     /// owed so the window's `release_keys` retry releases it.
     fn key_up(&mut self, key_code: KeyCode, _modifiers: u8) -> Result<bool, SinkError> {
-        let Some(keysym) = keysym_for_key_code(key_code) else {
-            return Ok(true);
-        };
         // Reset the guard when a newer connection replaced the old one.
         self.current_gen();
-        if !self.owed_keys.contains(&keysym) {
-            // Never pressed (or already released): nothing to release.
+        let Some(&(_, keysym)) = self.owed_keys.iter().find(|(code, _)| *code == key_code) else {
+            // Unmapped, never pressed or already released: nothing to do.
             return Ok(true);
-        }
+        };
         match self.send(VncInput::Key { keysym, down: false }) {
             Ok(()) => {
-                self.owed_keys.retain(|k| *k != keysym);
+                self.owed_keys.retain(|(code, _)| *code != key_code);
                 Ok(true)
             }
             Err(SinkError::Full) => {
@@ -215,7 +231,7 @@ impl InputSink for VncSink {
             Err(SinkError::Disconnected) => {
                 // Offline release: the driver's next start-of-connection
                 // releases cover this key, so the debt is settled here.
-                self.owed_keys.retain(|k| *k != keysym);
+                self.owed_keys.retain(|(code, _)| *code != key_code);
                 Ok(true)
             }
         }
@@ -487,6 +503,33 @@ mod tests {
         // Releasing again: nothing owed, nothing sent.
         assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Shift+1 sends `!`, and the release names `!` even when Shift came up
+    /// first: releasing `1` would leave the server holding `!`.
+    #[test]
+    fn shifted_key_releases_the_keysym_it_pressed() {
+        let (mut sink, mut rx) = live_sink();
+        assert_eq!(sink.key_down(KeyCode::ShiftLeft, 0x02), Ok(true));
+        assert_eq!(sink.key_down(KeyCode::Digit1, 0x02), Ok(true));
+        assert_eq!(sink.key_up(KeyCode::ShiftLeft, 0), Ok(true));
+        assert_eq!(sink.key_up(KeyCode::Digit1, 0), Ok(true));
+        // UK Shift+3.
+        assert_eq!(sink.key_down_with_text(KeyCode::Digit3, 0x02, Some('£')), Ok(true));
+        assert_eq!(sink.key_up(KeyCode::Digit3, 0), Ok(true));
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let key = |keysym, down| VncInput::Key { keysym, down };
+        assert_eq!(
+            got,
+            vec![
+                key(0xffe1, true),
+                key(0x21, true),
+                key(0xffe1, false),
+                key(0x21, false),
+                key(0xa3, true),
+                key(0xa3, false),
+            ]
+        );
     }
 
     #[test]

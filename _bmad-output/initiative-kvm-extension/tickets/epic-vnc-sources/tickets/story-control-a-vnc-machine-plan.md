@@ -38,7 +38,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/proposal-connection-s
 - GameStream and capture-card KVM behave exactly as before (epic INV-4).
 
 **Never:**
-- Layout-aware typing or scancode extensions: keys map by physical position to US-layout keysyms.
+- Scancode extensions. (Changed by C1 in the Change Log: printing keys send the local layout's character; the US table is the fallback.)
 - Clipboard, horizontal scroll, cursor shape, or a VNC "view only" toggle.
 - The keyring-blocks-the-capture-thread hardening deferred from story 9.2 (row G) — its own follow-up.
 - A general driver trait (story 11.1).
@@ -48,7 +48,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/proposal-connection-s
 | ID | Scenario | Input / State | Expected Output / Behavior | Error Handling |
 |----|----------|--------------|---------------------------|----------------|
 | E09-REQ-11 | Type | KVM on, online; press and release `KeyA` | Server receives KeyEvent(0x61, down) then (0x61, up) | — |
-| E09-REQ-11 | Modifier | Shift down, `KeyA`, Shift up | Shift_L down, 0x61 down/up, Shift_L up (the server applies the shift) | — |
+| E09-REQ-11 | Modifier | Shift down, `KeyA`, Shift up | Shift_L down, 0x41 down/up, Shift_L up (the shifted character, RFC 6143 §7.5.4); a release names the keysym its press sent | — |
 | E09-REQ-11 | Auto-repeat | `key_down(KeyA)` twice without `key_up` | One KeyEvent down on the wire; the guard resets on each new connection | — |
 | E09-REQ-11 | Unmapped key | A `KeyCode` with no keysym | Nothing sent; `Ok(false)` | — |
 | E09-REQ-11 | Pointer | `mouse_move_absolute(x, y, w, h)`, remote screen 1920x1080 | PointerEvent at x·1920/w, y·1080/h clamped to the screen, current mask; `w` or `h` 0 → ignored | — |
@@ -294,6 +294,8 @@ the flake; if it recurs, capture the failing test's panic message.
 - C15 (INV-4 note): a CH9329 key press that returns `Disconnected` now latches the target as unavailable, as the mouse paths already did.
 
 ## Plan Change Log
+
+- **C1 (2026-12-21, owner test on the Mac):** Shift+number typed the number. The plan wrongly said the server applies Shift; macOS types the keysym it is sent. Printing keys now send the character the user's own layout produced (my-desktop is set to a UK layout), with the US table, Shift applied, as the fallback.
 
 ## Review Triage Log
 

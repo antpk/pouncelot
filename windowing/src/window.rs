@@ -2293,8 +2293,9 @@ impl WindowManager {
     }
 
     /// Forward a key press to the target. The caller has already checked that
-    /// KVM is Active and the window is focused.
-    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode) {
+    /// KVM is Active and the window is focused. `text` is the character the
+    /// user's keyboard layout produced, if the key prints one.
+    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode, text: Option<char>) {
         // Ordering fix: a pending ReleaseAll/ReleaseKeys refers to
         // the PREVIOUS key state. Flush it to the target BEFORE
         // the new press goes out, so the target sees
@@ -2307,7 +2308,7 @@ impl WindowManager {
         // the target unavailable: the sink contract says that error means
         // the worker died or the connection is gone. Full and the bare
         // `false` do not latch.
-        let press_accepted = match self.get_kvm_sink_mut().map(|sink| sink.key_down(code, mod_byte)) {
+        let press_accepted = match self.get_kvm_sink_mut().map(|sink| sink.key_down_with_text(code, mod_byte, text)) {
             Some(Ok(true)) => true,
             Some(Err(SinkError::Disconnected)) => {
                 warn!("KVM: channel DISCONNECTED — target unavailable");
@@ -4216,7 +4217,14 @@ impl WindowAppHandler {
             let focused = self.wm.is_focused();
             if kvm_active && focused {
                 if event.state == winit::event::ElementState::Pressed {
-                    self.wm.forward_kvm_key_press(code);
+                    let text = match &event.logical_key {
+                        winit::keyboard::Key::Character(s) => {
+                            let mut chars = s.chars();
+                            chars.next().filter(|_| chars.next().is_none())
+                        }
+                        _ => None,
+                    };
+                    self.wm.forward_kvm_key_press(code, text);
                 } else {
                     self.wm.forward_kvm_key_release(code);
                 }
@@ -6778,7 +6786,7 @@ mod tests {
     #[test]
     fn sink_receives_key_down_and_up() {
         let (mut wm, fake) = wm_with_fake_sink();
-        wm.forward_kvm_key_press(KeyCode::KeyA);
+        wm.forward_kvm_key_press(KeyCode::KeyA, None);
         wm.forward_kvm_key_release(KeyCode::KeyA);
         assert_eq!(
             fake.take(),
@@ -6811,7 +6819,7 @@ mod tests {
         let (mut wm, fake) = wm_with_fake_sink();
         wm.pending_release_all = true;
         wm.pending_key_release = true;
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert_eq!(
             fake.take(),
             vec![Call::ReleaseAll, Call::ReleaseKeys, Call::KeyDown(KeyCode::KeyB, 0)]
@@ -6823,7 +6831,7 @@ mod tests {
         let (mut wm, fake) = wm_with_fake_sink();
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full);
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert_eq!(fake.take(), vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]);
         assert!(!wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 1, "the mouse-button release survives as a resend");
@@ -6835,7 +6843,7 @@ mod tests {
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full); // the flush
         fake.fail_next(SinkError::Full); // the press
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert!(wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 0);
     }
@@ -6848,12 +6856,12 @@ mod tests {
         // just busy.
         let (mut wm, fake) = wm_with_fake_sink();
         fake.fail_next(SinkError::Disconnected);
-        wm.forward_kvm_key_press(KeyCode::KeyA);
+        wm.forward_kvm_key_press(KeyCode::KeyA, None);
         assert!(wm.kvm_target_unavailable);
 
         let (mut wm, fake) = wm_with_fake_sink();
         fake.fail_next(SinkError::Full);
-        wm.forward_kvm_key_press(KeyCode::KeyA);
+        wm.forward_kvm_key_press(KeyCode::KeyA, None);
         assert!(!wm.kvm_target_unavailable);
     }
 
@@ -6867,7 +6875,7 @@ mod tests {
         fake.set_press_replaces_state(false);
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full); // the pre-press flush of the release
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert!(
             wm.pending_release_all,
             "the pending release survives an accepted VNC press"
