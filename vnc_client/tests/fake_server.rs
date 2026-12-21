@@ -1142,6 +1142,11 @@ fn apple_login_failure_names_ard() {
     }
     let shown = format!("{error}");
     assert!(!shown.contains(secret), "the error must not carry the password");
+    // Story 9.5 review O: the Debug form must not carry the password either.
+    assert!(
+        !format!("{error:?}").contains(secret),
+        "the debug form must not carry the password"
+    );
 }
 
 /// E09-REQ-07 "Port refused": nothing listens; the error is "cannot
