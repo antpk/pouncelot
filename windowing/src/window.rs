@@ -1473,9 +1473,15 @@ impl WindowManager {
         // Pending must-deliver releases belong to the PREVIOUS Active
         // session: toggle_to_passive already sent (or latched for retry) a
         // ReleaseAll for it. Carrying them into the new session could
-        // release keys the user is holding right after re-activating.
-        self.pending_release_all = false;
-        self.pending_key_release = false;
+        // release keys the user is holding right after re-activating — but
+        // only for a sink whose presses replace state (CH9329). A VNC press
+        // does not replace state (RFB KeyEvents accumulate; the server holds
+        // the key until released), so a release that was refused there is
+        // still owed and must survive the toggle (story 9.3 review C7).
+        if self.get_kvm_sink().map_or(true, |sink| sink.press_replaces_state()) {
+            self.pending_release_all = false;
+            self.pending_key_release = false;
+        }
         self.clear_pending_button_queue();
         self.pre_click_motion = (0, 0);
         self.pending_wheel = 0;
@@ -6861,6 +6867,41 @@ mod tests {
             fake.take(),
             vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]
         );
+    }
+
+    #[test]
+    fn toggle_to_active_keeps_pending_releases_for_a_vnc_sink() {
+        // Story 9.3 review C7: toggle_to_active used to clear the pending
+        // release flags unconditionally. For a VNC sink — whose presses do
+        // not replace state — a release that was refused is still owed, so
+        // the flags must survive re-activation; clearing them would leave the
+        // key held on the remote.
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.set_press_replaces_state(false);
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.toggle_to_active();
+        assert!(
+            wm.pending_release_all,
+            "the pending ReleaseAll survives re-activation for a VNC sink"
+        );
+        assert!(
+            wm.pending_key_release,
+            "the pending ReleaseKeys survives re-activation for a VNC sink"
+        );
+    }
+
+    #[test]
+    fn toggle_to_active_clears_pending_releases_for_a_ch9329_sink() {
+        // The CH9329 rule is unchanged: a press replaces state, so pending
+        // releases from the previous Active session are stale and cleared.
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.set_press_replaces_state(true);
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.toggle_to_active();
+        assert!(!wm.pending_release_all);
+        assert!(!wm.pending_key_release);
     }
 
     #[test]
