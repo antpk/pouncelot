@@ -12,9 +12,16 @@
 //! so an update split across TCP reads is never shown half-drawn, however
 //! long the gap (story 9.5 review D). If the screen is dirty, no update is
 //! in progress and at least one pixel rectangle has arrived since connect
-//! (story 9.5 review F), hand out exactly one frame (at most 60 per second), then ask the server
-//! for the next incremental update with `X11Event::Refresh` (at most 30 per
-//! second, E09-REQ-06). While the screen is still nothing is sent.
+//! (story 9.5 review F), hand out exactly one frame (at most 60 per second).
+//! Update requests follow the updates (story 9.2 review R): one request
+//! stays outstanding — vnc-rs' own connect-time full-screen one first — and
+//! the next `X11Event::Refresh` goes out when the update ends, never sooner
+//! than 34 ms after the previous request (at most 30 per second,
+//! E09-REQ-06) and never skipped: an end that arrives early waits out the
+//! remainder. While a request is outstanding and nothing has arrived for
+//! 1 s, it is re-sent (keepalive), so a dropped request or a server that
+//! ignores requests on a still screen cannot stall the pull. While the
+//! screen is still nothing is sent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,8 +45,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// provider being dropped; this bounds the blind window at 100 ms.
 const EVENT_WAIT: Duration = Duration::from_millis(100);
 /// Refresh requests are paced to at most 30 per second (E09-REQ-06);
-/// 34 ms gives 29.4/s, safely under the cap.
+/// 34 ms gives 29.4/s, safely under the cap. The next request goes out when
+/// the previous update ends, but never sooner than this after the previous
+/// request (story 9.2 review R).
 const REFRESH_INTERVAL: Duration = Duration::from_millis(34);
+/// Keepalive for the outstanding update request (story 9.2 review R):
+/// while a request is outstanding and no answer to it has arrived since it
+/// went out, it is re-sent this long after the last send — a dropped request or
+/// a server that does not answer incremental requests on a still screen
+/// must not stall the pull. Long enough that a slow-but-alive server (the
+/// 2011 Mac answers in ~600 ms) is never double-booked with a re-send.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Frames are sent at most 60 per second (plan Design Notes); 17 ms gives
 /// 58.8/s. A frame withheld by this cap stays dirty and goes out with the
 /// next batch — nothing is lost, only paced.
@@ -146,13 +162,33 @@ async fn stop_watcher(stop: &AtomicBool) {
 }
 
 /// How long the event loop blocks for the next batch's first event (story
-/// 9.5 review C): the plain event wait, capped by the time until the next
-/// refresh is due and — while the screen is dirty — the time until the next
-/// frame is due. Waking at the soonest deadline keeps a responsive server
-/// above the 60/s frame cap instead of the fixed 100 ms poll.
-fn next_event_wait(last_refresh: Instant, last_frame: Instant, dirty: bool) -> Duration {
+/// 9.5 review C): the plain event wait, capped by the soonest deadline that
+/// needs a wakeup — while no request is outstanding, the time until the
+/// next one is due; while one is outstanding and nothing has arrived since
+/// it went out, the keepalive re-send; and — while the screen is dirty —
+/// the time until the next frame is due. Waking at the soonest deadline
+/// keeps a responsive server above the 60/s frame cap instead of the fixed
+/// 100 ms poll.
+fn next_event_wait(
+    last_request: Instant,
+    last_frame: Instant,
+    request_outstanding: bool,
+    quiet_since_send: bool,
+    dirty: bool,
+) -> Duration {
     let mut wait = EVENT_WAIT;
-    if let Some(until) = REFRESH_INTERVAL.checked_sub(last_refresh.elapsed()) {
+    if request_outstanding {
+        // Keepalive (story 9.2 review R): while the outstanding request
+        // has had no answer at all since it went out, wake up for its
+        // re-send deadline. Once an answer starts arriving the flag
+        // clears and this cap drops away.
+        if quiet_since_send {
+            if let Some(until) = KEEPALIVE_INTERVAL.checked_sub(last_request.elapsed()) {
+                wait = wait.min(until);
+            }
+        }
+    } else if let Some(until) = REFRESH_INTERVAL.checked_sub(last_request.elapsed()) {
+        // The next request is due this long after the previous one.
         wait = wait.min(until);
     }
     if dirty {
@@ -502,10 +538,11 @@ mod tests {
     }
 }
 
-/// The event loop: batch events, keep the screen, hand out frames, pace the
-/// refresh requests. Ends when the connection ends, the provider is dropped
-/// (`stop`), or a server error arrives; failures go out as
-/// [`DriverMessage::Failed`].
+/// The event loop: batch events, keep the screen, hand out frames, and keep
+/// exactly one update request outstanding — the next one follows the end of
+/// the previous update, paced (story 9.2 review R). Ends when the connection
+/// ends, the provider is dropped (`stop`), or a server error arrives;
+/// failures go out as [`DriverMessage::Failed`].
 async fn stream_session(
     client: vnc::VncClient,
     tx: Sender<DriverMessage>,
@@ -524,9 +561,23 @@ async fn stream_session(
     // `FramebufferUpdateEnd`: no frame is handed out in between, so a
     // picture is never half-drawn (story 9.5 review D).
     let mut mid_update = false;
-    let mut last_refresh = Instant::now()
-        .checked_sub(REFRESH_INTERVAL)
-        .unwrap_or_else(Instant::now);
+    // Story 9.2 review R: one update request outstanding at a time. The
+    // first request is vnc-rs' own connect-time full-screen one, already
+    // sent by the time the session starts — treat it as outstanding.
+    let mut request_outstanding = true;
+    // When the last request went out (the connect-time one counts as sent
+    // now); the next request is never sooner than REFRESH_INTERVAL after
+    // it, so an update that ends early waits out the remainder instead of
+    // sending loose or skipping the slot.
+    let mut last_request = Instant::now();
+    // Story 9.2 review R: the outstanding request has had no answer at
+    // all since it went out — no pixel rectangle and no update end. The
+    // keepalive re-sends only while this holds, so a slow update still in
+    // progress is never stacked on a second request, and handshake events
+    // (SetResolution and the like, which do not answer an update request)
+    // cannot suppress the keepalive of a request the server never
+    // answers.
+    let mut quiet_since_send = true;
     let mut last_frame = Instant::now()
         .checked_sub(FRAME_INTERVAL)
         .unwrap_or_else(Instant::now);
@@ -557,10 +608,20 @@ async fn stream_session(
                 last_frame = Instant::now();
             }
         }
-        // Ask for the next incremental update, at most 30/s (E09-REQ-06).
-        // Paced, never skipped: a skipped request would stall the pull —
-        // the server only sends what was asked for.
-        if last_refresh.elapsed() >= REFRESH_INTERVAL {
+        // Ask for the next update (story 9.2 review R): one request stays
+        // outstanding — the next one goes out when the previous update
+        // ended, never sooner than REFRESH_INTERVAL after the previous
+        // request (E09-REQ-06), waiting out the remainder rather than
+        // skipping the slot. While the request is outstanding and no
+        // answer to it has arrived since it went out, it is re-sent after
+        // KEEPALIVE_INTERVAL: a dropped request or a server that ignores
+        // incremental requests on a still screen must not stall the pull.
+        let request_due = if request_outstanding {
+            quiet_since_send && last_request.elapsed() >= KEEPALIVE_INTERVAL
+        } else {
+            last_request.elapsed() >= REFRESH_INTERVAL
+        };
+        if request_due {
             // Story 9.5 review B: a server that stops reading would make
             // `input(Refresh)` block forever on the channel's backpressure
             // (vnc-rs reserves a permit before sending). Cap the wait and
@@ -579,7 +640,13 @@ async fn stream_session(
                 }
             };
             match sent {
-                Ok(()) => last_refresh = Instant::now(),
+                Ok(()) => {
+                    last_request = Instant::now();
+                    request_outstanding = true;
+                    // This request has had no answer yet; the keepalive
+                    // watches it (story 9.2 review R).
+                    quiet_since_send = true;
+                }
                 // The connection is already gone — flush the last picture
                 // (story 9.5 review E) and end cleanly.
                 Err(VncLibraryError::ClientNotRunning) => {
@@ -593,10 +660,17 @@ async fn stream_session(
             }
         }
         // Wait for the first event of the next batch. Story 9.5 review C:
-        // the wait is the plain event wait capped by the next refresh and
-        // frame deadlines, so a responsive server is not held to the 100 ms
+        // the wait is the plain event wait capped by the next request's
+        // deadline (the keepalive re-send while one is outstanding) and the
+        // frame deadline, so a responsive server is not held to the 100 ms
         // poll and a deferred dirty frame is not delayed past its deadline.
-        let wait = next_event_wait(last_refresh, last_frame, screen.is_dirty() && !mid_update);
+        let wait = next_event_wait(
+            last_request,
+            last_frame,
+            request_outstanding,
+            quiet_since_send,
+            screen.is_dirty() && !mid_update,
+        );
         let received = tokio::select! {
             event = client.recv_event() => event,
             _ = stop_watcher(&stop) => {
@@ -618,9 +692,21 @@ async fn stream_session(
                         // emitted.
                         if pixels {
                             pixels_seen = true;
+                            // Story 9.2 review R: the outstanding request
+                            // is being answered — the keepalive's silence
+                            // is over.
+                            quiet_since_send = false;
                         }
                     }
-                    UpdateProgress::End => mid_update = false,
+                    UpdateProgress::End => {
+                        mid_update = false;
+                        // Story 9.2 review R: the update the outstanding
+                        // request asked for is complete. The next request
+                        // is due now — at least REFRESH_INTERVAL after the
+                        // previous one, checked at the top of the loop.
+                        quiet_since_send = false;
+                        request_outstanding = false;
+                    }
                     UpdateProgress::Other => {}
                 }
                 apply_event(&mut screen, event)?;

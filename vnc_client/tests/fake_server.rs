@@ -134,6 +134,11 @@ struct Script {
     /// (story 9.5 review A): the driver must time the handshake out
     /// rather than hang, and a provider drop must still end it.
     silent: bool,
+    /// Pause this long before answering each update request (story 9.2
+    /// review R): a slow server like the 2011 Mac, which takes ~600 ms to
+    /// answer. The driver must keep one request outstanding instead of
+    /// flooding the server while it waits.
+    reply_delay: Duration,
 }
 
 impl Script {
@@ -149,6 +154,7 @@ impl Script {
             close_after_updates: false,
             gate_updates: false,
             silent: false,
+            reply_delay: Duration::ZERO,
         }
     }
 }
@@ -488,6 +494,13 @@ fn run_connection(
                     {
                         return Ok(());
                     }
+                    // A slow server (story 9.2 review R): answer this
+                    // request only after the scripted reply delay.
+                    if !script.reply_delay.is_zero()
+                        && !wait_reply_delay(script.reply_delay, shutdown)
+                    {
+                        return Ok(());
+                    }
                     send_update(stream, update)?;
                     state.lock().expect("state lock").updates_sent += 1;
                     if script.close_after_updates {
@@ -723,6 +736,20 @@ fn wait_for_gate(gate: &AtomicBool, shutdown: &AtomicBool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Sleep out a scripted reply delay in small slices so the shutdown flag
+/// stays responsive (story 9.2 review R). Returns false when the server
+/// was shut down while waiting.
+fn wait_reply_delay(delay: Duration, shutdown: &AtomicBool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < delay {
+        if shutdown.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 fn is_timeout(e: &std::io::Error) -> bool {
@@ -1801,4 +1828,194 @@ fn zrle_rectangle_is_decoded_to_the_expected_picture() {
         )
     });
     assert_eq!((frame.width, frame.height), (w as u32, h as u32));
+}
+
+/// Story 9.2 review R: with a server that answers each request only after
+/// ~100 ms (the slow-Mac case, scaled down), the driver keeps exactly one
+/// request outstanding — a request follows each update's end, never a flood
+/// on its own timer. Under the old free-running 34 ms timer this server
+/// would have seen ~35 requests for the 10 updates; the end-driven driver
+/// sends 11 at most.
+#[test]
+fn slow_server_sees_one_request_per_update() {
+    let pixels = pattern(64, 48);
+    const UPDATES: usize = 10;
+    let updates: Vec<Update> = (0..UPDATES)
+        .map(|_| Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        })
+        .collect();
+    let script = Script {
+        updates,
+        reply_delay: Duration::from_millis(100),
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // The first picture must arrive — the session is really live.
+    let state = server.state();
+    let expected = expected_frame(64, 48, &pixels);
+    wait_for_exact_frame(&mut provider, &expected)
+        .expect("the first picture must arrive from the slow server");
+
+    // Let every scripted update run its course (10 * ~134 ms at the
+    // driver's pace; the generous deadline keeps this off the timing
+    // edge).
+    let all_answered = wait_for_state(
+        &state,
+        Duration::from_secs(8),
+        |s| s.updates_sent >= UPDATES,
+    );
+    assert!(
+        all_answered,
+        "the slow server must answer all {UPDATES} updates"
+    );
+    // Give the driver a moment to send the request after the last update
+    // ended — far less than the 1 s keepalive, so no re-send can land in
+    // the window below.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let guard = state.lock().expect("state lock");
+    let requests = guard.request_times.len();
+    let answered = guard.updates_sent;
+    // One request outstanding: every update was pulled by one request,
+    // plus at most the one scheduled after the last update ended. A
+    // free-running timer would have pushed dozens of requests through
+    // this server.
+    assert!(
+        requests >= answered,
+        "every update needs a request: {requests} requests for {answered} updates"
+    );
+    assert!(
+        requests <= answered + 1,
+        "the driver must keep one request outstanding, not flood: {requests} requests for {answered} updates"
+    );
+}
+
+/// Story 9.2 review R + E09-REQ-06: a server that answers every request at
+/// once must still see at most 30 requests per second. The end-driven
+/// schedule paces the next request at least REFRESH_INTERVAL after the
+/// previous one, waiting out the remainder instead of sending loose.
+#[test]
+fn instant_server_stays_under_thirty_requests_per_second() {
+    let pixels = pattern(64, 48);
+    // Enough updates to outlast the counting window at the 34 ms pace
+    // (60 * 34 ms ≈ 2 s).
+    let updates: Vec<Update> = (0..60)
+        .map(|_| Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        })
+        .collect();
+    let script = Script {
+        updates,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // Let the pull run for a good second and a half, reading frames so
+    // the session is exercised the way the pipeline uses it.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) | RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome while pacing requests: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+    }
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let times = &guard.request_times;
+    assert!(
+        times.len() >= 25,
+        "the driver must keep pulling against an instant server: only {} requests in 1.5 s",
+        times.len()
+    );
+    // Sliding 1 s windows: at the 34 ms pace the busiest window holds 30;
+    // 31 leaves one jitter slot above, the same bound the still-screen
+    // test uses, so a pacing regression that let the requests run loose
+    // still fails.
+    let mut worst = 0usize;
+    for window_start in times {
+        let window_end = *window_start + Duration::from_secs(1);
+        let count = times
+            .iter()
+            .filter(|t| **t >= *window_start && **t < window_end)
+            .count();
+        worst = worst.max(count);
+    }
+    assert!(
+        worst <= 31,
+        "update requests exceeded 30/s pacing: {worst} in the busiest second"
+    );
+}
+
+/// Story 9.2 review R: a server that never answers an incremental request
+/// — the still-screen case, or a request lost on the wire — must not stall
+/// the pull. The driver re-sends the outstanding request after the 1 s
+/// keepalive, but never before it.
+#[test]
+fn silent_server_gets_a_re_request_after_the_keepalive() {
+    // No scripted updates: the handshake completes and the server stays
+    // silent about every request afterwards.
+    let script = Script::new();
+    let server = FakeServer::start(script);
+    let provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let state = server.state();
+    // The first request is vnc-rs' connect-time one; the keepalive must
+    // bring a second about a second later. The generous deadline only
+    // guards against a hang — the assertions below carry the timing.
+    let re_requested = wait_for_state(
+        &state,
+        Duration::from_secs(6),
+        |s| s.request_times.len() >= 2,
+    );
+    assert!(
+        re_requested,
+        "the driver must re-request after the keepalive, but the silent server saw no second request"
+    );
+    // One more keepalive must follow on the next second: the re-send
+    // itself was not answered either.
+    let third = wait_for_state(&state, Duration::from_secs(3), |s| {
+        s.request_times.len() >= 3
+    });
+    assert!(
+        third,
+        "an unanswered re-request must be re-sent again after the next keepalive"
+    );
+
+    let guard = state.lock().expect("state lock");
+    let times = &guard.request_times;
+    // `duration_since` saturates at zero, so a reversed ordering would
+    // fail the lower-bound assertion below rather than panic here.
+    let first_gap = times[1].duration_since(times[0]);
+    // Never before the keepalive interval (minus a slack for clock
+    // granularity), and not much later than it plus the driver's event-wait
+    // granularity: the re-request lands at ~1 s, not loose and not early.
+    assert!(
+        first_gap >= Duration::from_millis(900),
+        "the re-request came too early — the keepalive must wait out its interval: {} ms",
+        first_gap.as_millis()
+    );
+    assert!(
+        first_gap <= Duration::from_millis(2000),
+        "the re-request came too late — a silent server must not stall the pull: {} ms",
+        first_gap.as_millis()
+    );
+    // The session is still healthy: no error, not at end of stream.
+    assert!(!provider.is_end_of_stream());
+    assert!(provider.last_error().is_none());
 }
