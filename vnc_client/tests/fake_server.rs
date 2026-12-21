@@ -1650,9 +1650,9 @@ fn responsive_server_yields_at_least_twenty_frames_per_second() {
     );
 }
 
-/// Story 9.5 review D (stopgap): one update split over two TCP writes must
-/// not be handed out half-drawn. The two rectangles land 2 ms apart — under
-/// the 4 ms batch-quiet period — so the driver applies both before emitting.
+/// Story 9.5 review D: one update split over two TCP writes must not be
+/// handed out half-drawn. The two rectangles land 40 ms apart; the driver
+/// waits for vnc-rs's `FramebufferUpdateEnd` (PR #26) before emitting.
 /// A torn frame would show the left half green and the right half still red.
 #[test]
 fn split_raw_update_never_yields_a_torn_frame() {
@@ -1679,9 +1679,10 @@ fn split_raw_update_never_yields_a_torn_frame() {
                 h: 48,
                 pixels: red.clone(),
             },
-            // One FramebufferUpdate message, two rects, two writes 2 ms apart.
+            // One FramebufferUpdate message, two rects, two writes 40 ms apart —
+            // far longer than any quiet-period guess could cover.
             Update::SplitRaw {
-                gap: Duration::from_millis(2),
+                gap: Duration::from_millis(40),
                 first: (0, 0, 32, 48, left_green),
                 second: (32, 0, 32, 48, right_blue),
             },

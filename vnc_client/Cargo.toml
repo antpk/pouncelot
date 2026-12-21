@@ -9,7 +9,12 @@ description = "VNC driver (epic 9, story 9.2 ticket 5): one connection per drive
 # vnc-rs 0.6.1 — the package is `vnc-rs`, the library it provides is named
 # `vnc` (code writes `use vnc::...`). Its connector is async and pulls tokio
 # in with the "full" feature; that is unavoidable (plan Design Notes).
-vnc-rs = "0.6.1"
+# Pinned to the version the root `[patch.crates-io]` entry carries (vnc-rs
+# PR #26, end-of-update event; its base is the crates.io 0.6.1 code but its
+# manifest says 0.6.0). Without the patch, crates.io 0.6.0 lacks
+# `notify_update_end` and the build fails loudly rather than tearing.
+# TODO: require the release that contains PR #26 and drop the patch.
+vnc-rs = "=0.6.0"
 # The driver thread runs a current-thread tokio runtime. The features below
 # are what this crate uses directly; vnc-rs already enables tokio/full
 # transitively, so nothing new enters the tree.

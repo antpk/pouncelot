@@ -5,13 +5,14 @@
 //! thread. The provider side only ever touches a `bounded(1)` crossbeam
 //! channel and an atomic stop flag.
 //!
-//! Frame batching (vnc-rs emits one event per rectangle and has no
-//! end-of-update marker): block for the first event of a batch, then drain
-//! until a quiet period (`BATCH_QUIET`) with no event ends the batch — an
-//! update split across TCP reads whose gap is under the period is applied as
-//! one picture (story 9.5 review D, stopgap). If the screen is dirty and at
-//! least one pixel rectangle has arrived since connect (story 9.5 review F),
-//! hand out exactly one frame (at most 60 per second), then ask the server
+//! Frame batching: vnc-rs emits one event per rectangle; with
+//! `notify_update_end(true)` (vnc-rs PR #26, pulled in through the root
+//! `[patch.crates-io]`) it also emits `FramebufferUpdateEnd` after the last
+//! rectangle of every update. A picture is handed out only between updates,
+//! so an update split across TCP reads is never shown half-drawn, however
+//! long the gap (story 9.5 review D). If the screen is dirty, no update is
+//! in progress and at least one pixel rectangle has arrived since connect
+//! (story 9.5 review F), hand out exactly one frame (at most 60 per second), then ask the server
 //! for the next incremental update with `X11Event::Refresh` (at most 30 per
 //! second, E09-REQ-06). While the screen is still nothing is sent.
 
@@ -52,12 +53,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// B): if the server stops reading, `client.input(Refresh)` would otherwise
 /// block forever and the thread would never notice the provider was dropped.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
-/// Quiet period that ends a batch (story 9.5 review D, stopgap): vnc-rs 0.6.1
-/// has no end-of-update marker, so "`poll_event` returned None" only means no
-/// event is pending *right now* — an update split across TCP reads can land
-/// with a short gap. A batch ends only after this long with no event, so a
-/// split whose gap is under the period is applied as one picture.
-const BATCH_QUIET: Duration = Duration::from_millis(4);
 
 /// Create the driver↔provider channel: capacity 1, the latest frame wins.
 pub(crate) fn frame_channel() -> (Sender<DriverMessage>, Receiver<DriverMessage>) {
@@ -350,7 +345,12 @@ where
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::DesktopSizePseudo)
-        .add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
+        .add_encoding(VncEncoding::ExtendedDesktopSizePseudo)
+        // vnc-rs PR #26: emit `FramebufferUpdateEnd` after each update so a
+        // picture is never handed out half-drawn (story 9.5 review D).
+        // TODO: drop the root `[patch.crates-io]` entry once PR #26 is
+        // merged and released, and require that release here.
+        .notify_update_end(true);
     if let Some((user, password)) = ard {
         connector = connector.set_ard_credentials(user, password);
     }
@@ -516,6 +516,10 @@ async fn stream_session(
     // picture. A mid-session resize keeps its cleared frame because
     // `pixels_seen` is already true by then.
     let mut pixels_seen = false;
+    // True from the first rectangle of an update until its
+    // `FramebufferUpdateEnd`: no frame is handed out in between, so a
+    // picture is never half-drawn (story 9.5 review D).
+    let mut mid_update = false;
     let mut last_refresh = Instant::now()
         .checked_sub(REFRESH_INTERVAL)
         .unwrap_or_else(Instant::now);
@@ -531,7 +535,11 @@ async fn stream_session(
         // Hand out one frame per batch, only when something changed, at
         // least one pixel rectangle has arrived (story 9.5 review F), at
         // most 60/s. A frame withheld by the cap stays dirty.
-        if screen.is_dirty() && pixels_seen && last_frame.elapsed() >= FRAME_INTERVAL {
+        if screen.is_dirty()
+            && pixels_seen
+            && !mid_update
+            && last_frame.elapsed() >= FRAME_INTERVAL
+        {
             if let Some((width, height, rgba)) = screen.take_frame() {
                 send_latest(
                     &tx,
@@ -571,11 +579,11 @@ async fn stream_session(
                 // The connection is already gone — flush the last picture
                 // (story 9.5 review E) and end cleanly.
                 Err(VncLibraryError::ClientNotRunning) => {
-                    flush_last_frame(&mut screen, &tx, &rx);
+                    flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
                     return Ok(());
                 }
                 Err(e) => {
-                    flush_last_frame(&mut screen, &tx, &rx);
+                    flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
                     return Err(map_stream_error(e));
                 }
             }
@@ -584,7 +592,7 @@ async fn stream_session(
         // the wait is the plain event wait capped by the next refresh and
         // frame deadlines, so a responsive server is not held to the 100 ms
         // poll and a deferred dirty frame is not delayed past its deadline.
-        let wait = next_event_wait(last_refresh, last_frame, screen.is_dirty());
+        let wait = next_event_wait(last_refresh, last_frame, screen.is_dirty() && !mid_update);
         let received = tokio::select! {
             event = client.recv_event() => event,
             _ = stop_watcher(&stop) => {
@@ -598,22 +606,29 @@ async fn stream_session(
         };
         match received {
             Ok(event) => {
-                // Story 9.5 review F: a pixel rectangle means the picture
-                // is real; from here on frames may be emitted.
-                if matches!(event, VncEvent::RawImage(..) | VncEvent::Copy(..)) {
-                    pixels_seen = true;
+                match update_progress(&event) {
+                    UpdateProgress::Rectangle { pixels } => {
+                        mid_update = true;
+                        // Story 9.5 review F: a pixel rectangle means the
+                        // picture is real; from here on frames may be
+                        // emitted.
+                        if pixels {
+                            pixels_seen = true;
+                        }
+                    }
+                    UpdateProgress::End => mid_update = false,
+                    UpdateProgress::Other => {}
                 }
                 apply_event(&mut screen, event)?;
-                drain_batch(&client, &mut screen, &stop, &mut pixels_seen).await?;
             }
-            // Connection closed: flush the last picture (story 9.5 review
-            // E) and end cleanly.
+            // Connection closed: flush the last complete picture (story
+            // 9.5 review E) and end cleanly.
             Err(VncLibraryError::ClientNotRunning) => {
-                flush_last_frame(&mut screen, &tx, &rx);
+                flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
                 return Ok(());
             }
             Err(e) => {
-                flush_last_frame(&mut screen, &tx, &rx);
+                flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
                 return Err(map_stream_error(e));
             }
         }
@@ -626,9 +641,16 @@ async fn stream_session(
 /// gone, so this is safe on every end path.
 fn flush_last_frame(
     screen: &mut ScreenImage,
+    incomplete: bool,
     tx: &Sender<DriverMessage>,
     rx: &Receiver<DriverMessage>,
 ) {
+    // A picture cut off mid-update is half-drawn, and one with no pixel
+    // rectangle yet is only the cleared screen: keep what the provider
+    // already has instead (story 9.5 review D and F).
+    if incomplete {
+        return;
+    }
     if let Some((width, height, rgba)) = screen.take_frame() {
         send_latest(
             tx,
@@ -642,39 +664,28 @@ fn flush_last_frame(
     }
 }
 
-/// Drain the rest of a batch. Story 9.5 review D (stopgap): vnc-rs 0.6.1
-/// has no end-of-update marker, so `poll_event` returning `None` is not
-/// proof the update is complete — an update split across TCP reads would be
-/// handed out half-drawn. Instead the batch ends only after a quiet period
-/// (`BATCH_QUIET`) with no event: wait up to that long for the next event,
-/// and if one arrives apply it and keep draining. The real fix (a patched or
-/// forked vnc-rs emitting end-of-update) is parked for the owner.
-async fn drain_batch(
-    client: &vnc::VncClient,
-    screen: &mut ScreenImage,
-    stop: &AtomicBool,
-    pixels_seen: &mut bool,
-) -> Result<(), VncError> {
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
+/// Where an event sits in the server's framebuffer updates.
+enum UpdateProgress {
+    /// Part of an update; `pixels` when it changes pixels (raw or copy).
+    Rectangle { pixels: bool },
+    /// The last rectangle of the update has been delivered.
+    End,
+    /// Not part of an update's rectangles (the connect-time resolution,
+    /// bell, clipboard text, errors).
+    Other,
+}
+
+fn update_progress(event: &VncEvent) -> UpdateProgress {
+    match event {
+        VncEvent::RawImage(..) | VncEvent::Copy(..) => UpdateProgress::Rectangle { pixels: true },
+        // A mid-session resize arrives as a pseudo-rectangle inside an
+        // update; the connect-time `SetResolution` is followed by the first
+        // update, so treating it the same only holds back a black screen.
+        VncEvent::SetResolution(_) | VncEvent::DesktopUpdate(_) => {
+            UpdateProgress::Rectangle { pixels: false }
         }
-        match tokio::time::timeout(BATCH_QUIET, client.recv_event()).await {
-            Ok(Ok(event)) => {
-                // Story 9.5 review F: a pixel rectangle means the picture
-                // is real.
-                if matches!(event, VncEvent::RawImage(..) | VncEvent::Copy(..)) {
-                    *pixels_seen = true;
-                }
-                apply_event(screen, event)?;
-            }
-            // The connection closed mid-batch: clean end (a decode error
-            // would have arrived as a `VncEvent::Error` first).
-            Ok(Err(VncLibraryError::ClientNotRunning)) => return Ok(()),
-            Ok(Err(e)) => return Err(map_stream_error(e)),
-            // Quiet period elapsed with no event: the batch is done.
-            Err(_) => return Ok(()),
-        }
+        VncEvent::FramebufferUpdateEnd => UpdateProgress::End,
+        _ => UpdateProgress::Other,
     }
 }
 
@@ -736,7 +747,8 @@ fn apply_event(screen: &mut ScreenImage, event: VncEvent) -> Result<(), VncError
         | VncEvent::Text(_)
         | VncEvent::SetPixelFormat(_)
         | VncEvent::SetCursor(_, _)
-        | VncEvent::JpegImage(_, _) => {}
+        | VncEvent::JpegImage(_, _)
+        | VncEvent::FramebufferUpdateEnd => {}
         // The event enum is non_exhaustive; future variants are ignored.
         _ => {}
     }

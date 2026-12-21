@@ -138,6 +138,8 @@ Two tests go beyond the matrix: `server_drop_ends_the_session_cleanly` (server c
 
 ## Plan Change Log
 
+- O2 (2026-12-21, owner, after build): triage row D's 4 ms quiet-period stopgap is replaced by vnc-rs PR #26 (https://github.com/HsuJv/vnc-rs/pull/26, `notify_update_end(true)` → `VncEvent::FramebufferUpdateEnd`), pulled in through the root `[patch.crates-io]` at mishushakov/vnc-rs rev e769a4ae. Its base is byte-identical to the crates.io 0.6.1 sources (only `example/` and `fuzz/` differ); its manifest says 0.6.0, so `vnc_client` requires `=0.6.0` and the patch pins `version = "=0.6.0"` (a looser requirement resolves to crates.io 0.6.1 and silently skips the patch). The driver hands out a picture only between updates; on close it flushes only a complete picture. The split-update test now uses a 40 ms gap. Lock file: only the vnc-rs entry changed (re-resolution tried to move bindgen to syn 3, reverted). Container `make check` fetches the git source fine. **TODO:** when PR #26 is merged and released, require that release and remove the patch entry.
+
 ## Review Triage Log
 
 Pass 1 (lens quick, run by Opus, Qwen and Helium). Counts: high 4, medium 7, low 6, deferred 2, rejected 1. Opus confirmed A, C, D, E and G with runtime probes.
