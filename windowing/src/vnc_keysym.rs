@@ -1,0 +1,322 @@
+//! Maps a winit [`KeyCode`] to the X11 keysym it stands for on a **US
+//! layout**, for the VNC input path (story 9.3, task 2).
+//!
+//! VNC's `KeyEvent` carries an X11 keysym, not a scancode or a winit key
+//! code, so the window side has to translate before it can queue a press.
+//! The mapping is by **physical position on a US keyboard** (plan Boundaries:
+//! "keys map by physical position to US-layout keysyms") — layout-aware
+//! typing and scancode extensions are deliberately out of scope.
+//!
+//! This module is the keysym table review P11 moved *out* of `vnc_client`:
+//! putting it here keeps `winit` out of the capture crate, and it depends on
+//! nothing but `winit::keyboard::KeyCode` — no `vnc_client` dependency. The
+//! returned `u32` is the raw keysym the driver sends in a
+//! `vnc_client::input::VncInput::Key`.
+//!
+//! Keys with no US keysym (or none this story maps) return `None`; the
+//! caller treats that as "nothing sent" (matrix row *Unmapped key*,
+//! E09-REQ-11).
+//!
+//! # Notes
+//!
+//! - Letters map to their **lowercase** keysym (`KeyA` → `0x61`): the server
+//!   applies Shift itself from the Shift keysym the window sends alongside,
+//!   so the table never bakes in a shifted glyph.
+//! - `SuperLeft`/`SuperRight` are the Windows/Super keys on Linux; winit
+//!   reports them under those names. The legacy plain `Meta` variant ("also
+//!   called Super" in winit's own docs) maps to `Super_L` for safety, though
+//!   Linux never emits it.
+//! - Function keys stop at F24 (the plan's range); F25..=F35 exist in winit
+//!   but are left unmapped.
+//! - `Compose`/`AltGraph` have no `KeyCode` variant in winit 0.30, so this
+//!   table cannot produce `Multi_key`/`ISO_Level3_Shift`; the driver's
+//!   start-of-connection release list (task 3) names those keysyms directly
+//!   as constants instead.
+
+use winit::keyboard::KeyCode;
+
+/// The X11 keysym for `code` on a US layout, or `None` when this table does
+/// not map it.
+pub fn keysym_for_key_code(code: KeyCode) -> Option<u32> {
+    match code {
+        // ---- Letters (lowercase; Shift is applied by the server) ----
+        KeyCode::KeyA => Some(0x61),
+        KeyCode::KeyB => Some(0x62),
+        KeyCode::KeyC => Some(0x63),
+        KeyCode::KeyD => Some(0x64),
+        KeyCode::KeyE => Some(0x65),
+        KeyCode::KeyF => Some(0x66),
+        KeyCode::KeyG => Some(0x67),
+        KeyCode::KeyH => Some(0x68),
+        KeyCode::KeyI => Some(0x69),
+        KeyCode::KeyJ => Some(0x6a),
+        KeyCode::KeyK => Some(0x6b),
+        KeyCode::KeyL => Some(0x6c),
+        KeyCode::KeyM => Some(0x6d),
+        KeyCode::KeyN => Some(0x6e),
+        KeyCode::KeyO => Some(0x6f),
+        KeyCode::KeyP => Some(0x70),
+        KeyCode::KeyQ => Some(0x71),
+        KeyCode::KeyR => Some(0x72),
+        KeyCode::KeyS => Some(0x73),
+        KeyCode::KeyT => Some(0x74),
+        KeyCode::KeyU => Some(0x75),
+        KeyCode::KeyV => Some(0x76),
+        KeyCode::KeyW => Some(0x77),
+        KeyCode::KeyX => Some(0x78),
+        KeyCode::KeyY => Some(0x79),
+        KeyCode::KeyZ => Some(0x7a),
+
+        // ---- Digits (top row) ----
+        KeyCode::Digit0 => Some(0x30),
+        KeyCode::Digit1 => Some(0x31),
+        KeyCode::Digit2 => Some(0x32),
+        KeyCode::Digit3 => Some(0x33),
+        KeyCode::Digit4 => Some(0x34),
+        KeyCode::Digit5 => Some(0x35),
+        KeyCode::Digit6 => Some(0x36),
+        KeyCode::Digit7 => Some(0x37),
+        KeyCode::Digit8 => Some(0x38),
+        KeyCode::Digit9 => Some(0x39),
+
+        // ---- US punctuation and space ----
+        KeyCode::Space => Some(0x20),
+        KeyCode::Quote => Some(0x27), // '
+        KeyCode::Comma => Some(0x2c),
+        KeyCode::Minus => Some(0x2d),
+        KeyCode::Period => Some(0x2e),
+        KeyCode::Slash => Some(0x2f),
+        KeyCode::Semicolon => Some(0x3b),
+        KeyCode::Equal => Some(0x3d),
+        KeyCode::BracketLeft => Some(0x5b), // [
+        KeyCode::Backslash => Some(0x5c),
+        KeyCode::BracketRight => Some(0x5d), // ]
+        KeyCode::Backquote => Some(0x60),    // `
+        // The `<`/`>` key left of Left Shift on ISO layouts; on a US ANSI
+        // keyboard it is not present, but mapping it is harmless.
+        KeyCode::IntlBackslash => Some(0x3c),
+
+        // ---- Function keys F1..F24 (0xffbe..=0xffd5) ----
+        KeyCode::F1 => Some(0xffbe),
+        KeyCode::F2 => Some(0xffbf),
+        KeyCode::F3 => Some(0xffc0),
+        KeyCode::F4 => Some(0xffc1),
+        KeyCode::F5 => Some(0xffc2),
+        KeyCode::F6 => Some(0xffc3),
+        KeyCode::F7 => Some(0xffc4),
+        KeyCode::F8 => Some(0xffc5),
+        KeyCode::F9 => Some(0xffc6),
+        KeyCode::F10 => Some(0xffc7),
+        KeyCode::F11 => Some(0xffc8),
+        KeyCode::F12 => Some(0xffc9),
+        KeyCode::F13 => Some(0xffca),
+        KeyCode::F14 => Some(0xffcb),
+        KeyCode::F15 => Some(0xffcc),
+        KeyCode::F16 => Some(0xffcd),
+        KeyCode::F17 => Some(0xffce),
+        KeyCode::F18 => Some(0xffcf),
+        KeyCode::F19 => Some(0xffd0),
+        KeyCode::F20 => Some(0xffd1),
+        KeyCode::F21 => Some(0xffd2),
+        KeyCode::F22 => Some(0xffd3),
+        KeyCode::F23 => Some(0xffd4),
+        KeyCode::F24 => Some(0xffd5),
+
+        // ---- Navigation and editing ----
+        KeyCode::Escape => Some(0xff1b),
+        KeyCode::Tab => Some(0xff09),
+        KeyCode::Enter => Some(0xff0d), // Return
+        KeyCode::Backspace => Some(0xff08),
+        KeyCode::Insert => Some(0xff63),
+        KeyCode::Delete => Some(0xffff),
+        KeyCode::Home => Some(0xff50),
+        KeyCode::End => Some(0xff57),
+        KeyCode::PageUp => Some(0xff55),   // Prior
+        KeyCode::PageDown => Some(0xff56), // Next
+        KeyCode::ArrowLeft => Some(0xff51),
+        KeyCode::ArrowUp => Some(0xff52),
+        KeyCode::ArrowRight => Some(0xff53),
+        KeyCode::ArrowDown => Some(0xff54),
+        KeyCode::PrintScreen => Some(0xff61), // Print
+        KeyCode::ScrollLock => Some(0xff14),
+        KeyCode::Pause => Some(0xff13),
+        KeyCode::ContextMenu => Some(0xff67), // Menu
+
+        // ---- Keypad (the numeric keypad, when present) ----
+        KeyCode::Numpad0 => Some(0xffb0),
+        KeyCode::Numpad1 => Some(0xffb1),
+        KeyCode::Numpad2 => Some(0xffb2),
+        KeyCode::Numpad3 => Some(0xffb3),
+        KeyCode::Numpad4 => Some(0xffb4),
+        KeyCode::Numpad5 => Some(0xffb5),
+        KeyCode::Numpad6 => Some(0xffb6),
+        KeyCode::Numpad7 => Some(0xffb7),
+        KeyCode::Numpad8 => Some(0xffb8),
+        KeyCode::Numpad9 => Some(0xffb9),
+        KeyCode::NumpadMultiply => Some(0xffaa), // the `*` key on PC keyboards
+        KeyCode::NumpadAdd => Some(0xffab),
+        KeyCode::NumpadSubtract => Some(0xffad),
+        KeyCode::NumpadDecimal => Some(0xffae),
+        KeyCode::NumpadDivide => Some(0xffaf),
+        KeyCode::NumpadComma => Some(0xffac), // KP_Separator
+        KeyCode::NumpadEnter => Some(0xff8d),
+        KeyCode::NumpadEqual => Some(0xffbd),
+
+        // ---- Modifier keys (0xffe1..=0xffec) ----
+        KeyCode::ShiftLeft => Some(0xffe1),
+        KeyCode::ShiftRight => Some(0xffe2),
+        KeyCode::ControlLeft => Some(0xffe3),
+        KeyCode::ControlRight => Some(0xffe4),
+        KeyCode::CapsLock => Some(0xffe5),
+        KeyCode::AltLeft => Some(0xffe9),
+        KeyCode::AltRight => Some(0xffea),
+        KeyCode::SuperLeft => Some(0xffeb),
+        KeyCode::SuperRight => Some(0xffec),
+        KeyCode::NumLock => Some(0xff7f),
+        // Legacy plain `Meta` ("also called Super" in winit); Linux never
+        // emits it, but map it to Super for cross-platform safety.
+        KeyCode::Meta => Some(0xffeb),
+
+        // Everything else — Hyper, Fn, media/consumer keys, the Sun
+        // `NumpadStar`, F25..=F35, layout-specific keys — has no US keysym in
+        // this table and maps to `None` (matrix row *Unmapped key*).
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// E09-REQ-11 table test: every mapped key produces the keysym the
+    /// matrix names, across each category.
+    #[test]
+    fn keysym_table_matches_the_matrix() {
+        // Letters are lowercase (Shift is applied by the server).
+        assert_eq!(keysym_for_key_code(KeyCode::KeyA), Some(0x61));
+        assert_eq!(keysym_for_key_code(KeyCode::KeyZ), Some(0x7a));
+        // Digits.
+        assert_eq!(keysym_for_key_code(KeyCode::Digit0), Some(0x30));
+        assert_eq!(keysym_for_key_code(KeyCode::Digit9), Some(0x39));
+        // A sample of punctuation and space.
+        assert_eq!(keysym_for_key_code(KeyCode::Space), Some(0x20));
+        assert_eq!(keysym_for_key_code(KeyCode::Quote), Some(0x27));
+        assert_eq!(keysym_for_key_code(KeyCode::Semicolon), Some(0x3b));
+        assert_eq!(keysym_for_key_code(KeyCode::Slash), Some(0x2f));
+        assert_eq!(keysym_for_key_code(KeyCode::Backquote), Some(0x60));
+        assert_eq!(keysym_for_key_code(KeyCode::BracketLeft), Some(0x5b));
+        // Function keys: first, a middle, and the last the plan names.
+        assert_eq!(keysym_for_key_code(KeyCode::F1), Some(0xffbe));
+        assert_eq!(keysym_for_key_code(KeyCode::F12), Some(0xffc9));
+        assert_eq!(keysym_for_key_code(KeyCode::F24), Some(0xffd5));
+        // Navigation and editing.
+        assert_eq!(keysym_for_key_code(KeyCode::Escape), Some(0xff1b));
+        assert_eq!(keysym_for_key_code(KeyCode::Enter), Some(0xff0d));
+        assert_eq!(keysym_for_key_code(KeyCode::Backspace), Some(0xff08));
+        assert_eq!(keysym_for_key_code(KeyCode::ArrowUp), Some(0xff52));
+        assert_eq!(keysym_for_key_code(KeyCode::PageDown), Some(0xff56));
+        assert_eq!(keysym_for_key_code(KeyCode::Delete), Some(0xffff));
+        assert_eq!(keysym_for_key_code(KeyCode::ContextMenu), Some(0xff67));
+        // Keypad.
+        assert_eq!(keysym_for_key_code(KeyCode::Numpad5), Some(0xffb5));
+        assert_eq!(keysym_for_key_code(KeyCode::NumpadEnter), Some(0xff8d));
+        assert_eq!(keysym_for_key_code(KeyCode::NumpadDivide), Some(0xffaf));
+        assert_eq!(keysym_for_key_code(KeyCode::NumpadMultiply), Some(0xffaa));
+        // Modifiers in the 0xffe1..=0xffec range.
+        assert_eq!(keysym_for_key_code(KeyCode::ShiftLeft), Some(0xffe1));
+        assert_eq!(keysym_for_key_code(KeyCode::ShiftRight), Some(0xffe2));
+        assert_eq!(keysym_for_key_code(KeyCode::ControlLeft), Some(0xffe3));
+        assert_eq!(keysym_for_key_code(KeyCode::ControlRight), Some(0xffe4));
+        assert_eq!(keysym_for_key_code(KeyCode::CapsLock), Some(0xffe5));
+        assert_eq!(keysym_for_key_code(KeyCode::AltLeft), Some(0xffe9));
+        assert_eq!(keysym_for_key_code(KeyCode::AltRight), Some(0xffea));
+        assert_eq!(keysym_for_key_code(KeyCode::SuperLeft), Some(0xffeb));
+        assert_eq!(keysym_for_key_code(KeyCode::SuperRight), Some(0xffec));
+        // The legacy plain Meta maps to Super.
+        assert_eq!(keysym_for_key_code(KeyCode::Meta), Some(0xffeb));
+    }
+
+    /// Keys with no US keysym in this table map to `None` (matrix row
+    /// *Unmapped key*, E09-REQ-11): the caller sends nothing.
+    #[test]
+    fn unmapped_keys_return_none() {
+        assert_eq!(keysym_for_key_code(KeyCode::Hyper), None);
+        assert_eq!(keysym_for_key_code(KeyCode::Fn), None);
+        assert_eq!(keysym_for_key_code(KeyCode::F25), None);
+        assert_eq!(keysym_for_key_code(KeyCode::AudioVolumeUp), None);
+        assert_eq!(keysym_for_key_code(KeyCode::Power), None);
+        assert_eq!(keysym_for_key_code(KeyCode::Eject), None);
+        assert_eq!(keysym_for_key_code(KeyCode::NumpadStar), None);
+    }
+
+    /// Every letter and digit maps, and letters are exactly the lowercase
+    /// ASCII range — guards against a typo in the big table.
+    #[test]
+    fn all_letters_and_digits_map() {
+        for offset in 0..26u32 {
+            let code = letter_code(offset);
+            assert_eq!(
+                keysym_for_key_code(code),
+                Some(0x61 + offset),
+                "letter at offset {offset} maps to its lowercase keysym"
+            );
+        }
+        for offset in 0..10u32 {
+            let code = digit_code(offset);
+            assert_eq!(
+                keysym_for_key_code(code),
+                Some(0x30 + offset),
+                "digit at offset {offset} maps to its keysym"
+            );
+        }
+    }
+
+    // winit's KeyCode is not a numbered enum, so the two range tests above
+    // build the per-offset variants by name. These helpers keep that noise out
+    // of the test body.
+    fn letter_code(offset: u32) -> KeyCode {
+        match offset {
+            0 => KeyCode::KeyA,
+            1 => KeyCode::KeyB,
+            2 => KeyCode::KeyC,
+            3 => KeyCode::KeyD,
+            4 => KeyCode::KeyE,
+            5 => KeyCode::KeyF,
+            6 => KeyCode::KeyG,
+            7 => KeyCode::KeyH,
+            8 => KeyCode::KeyI,
+            9 => KeyCode::KeyJ,
+            10 => KeyCode::KeyK,
+            11 => KeyCode::KeyL,
+            12 => KeyCode::KeyM,
+            13 => KeyCode::KeyN,
+            14 => KeyCode::KeyO,
+            15 => KeyCode::KeyP,
+            16 => KeyCode::KeyQ,
+            17 => KeyCode::KeyR,
+            18 => KeyCode::KeyS,
+            19 => KeyCode::KeyT,
+            20 => KeyCode::KeyU,
+            21 => KeyCode::KeyV,
+            22 => KeyCode::KeyW,
+            23 => KeyCode::KeyX,
+            24 => KeyCode::KeyY,
+            _ => KeyCode::KeyZ,
+        }
+    }
+
+    fn digit_code(offset: u32) -> KeyCode {
+        match offset {
+            0 => KeyCode::Digit0,
+            1 => KeyCode::Digit1,
+            2 => KeyCode::Digit2,
+            3 => KeyCode::Digit3,
+            4 => KeyCode::Digit4,
+            5 => KeyCode::Digit5,
+            6 => KeyCode::Digit6,
+            7 => KeyCode::Digit7,
+            8 => KeyCode::Digit8,
+            _ => KeyCode::Digit9,
+        }
+    }
+}
