@@ -310,7 +310,13 @@ impl SecretStore {
 
     fn keyring_load(&self, id: &str) -> Result<Option<Password>, SecretError> {
         match self.keyring_entry(id)?.get_password() {
-            Ok(text) => Ok(Some(Password::new(&text))),
+            Ok(text) => {
+                // The keyring hands the password over as a plain String;
+                // hold it in a Zeroizing so it is wiped when dropped
+                // (review G).
+                let text = Zeroizing::new(text);
+                Ok(Some(Password::new(&text)))
+            }
             Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(err) => Err(classify(err)),
         }
@@ -404,8 +410,9 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
 
 /// The `id -> password` map of the file store. An absent file is an empty
 /// map; a file whose mode is wider than 0600 is refused (never fixed
-/// silently), as is one that cannot be parsed.
-fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>, SecretError> {
+/// silently), as is one that cannot be parsed. Passwords are held in
+/// `Zeroizing` strings, wiped when the map drops (review G).
+fn read_file_map(path: &Path) -> Result<BTreeMap<String, Zeroizing<String>>, SecretError> {
     match fs::metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => {
@@ -427,10 +434,12 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>, SecretError> {
             }
         }
     }
-    let text = fs::read_to_string(path).map_err(|source| SecretError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let text = Zeroizing::new(
+        fs::read_to_string(path).map_err(|source| SecretError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?,
+    );
     if text.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -442,7 +451,10 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>, SecretError> {
 
 fn file_save(path: &Path, id: &str, password: &Password) -> Result<(), SecretError> {
     let mut map = read_file_map(path)?;
-    map.insert(id.to_string(), password.expose().to_string());
+    map.insert(
+        id.to_string(),
+        Zeroizing::new(password.expose().to_string()),
+    );
     write_file_map(path, &map)
 }
 
@@ -462,10 +474,17 @@ fn file_remove(path: &Path, id: &str) -> Result<(), SecretError> {
 /// Write the whole map through a sibling temp file and rename it over
 /// `path`, so readers see the old file or the new one and never a torn
 /// write. Same pattern as the GameStream identity file.
-fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), SecretError> {
-    let contents = serde_yaml_ng::to_string(map).map_err(|e| SecretError::Serialise {
-        reason: e.to_string(),
-    })?;
+fn write_file_map(
+    path: &Path,
+    map: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<(), SecretError> {
+    // The serialised text holds every password in the file: zeroize it
+    // when it drops (review G).
+    let contents = Zeroizing::new(
+        serde_yaml_ng::to_string(map).map_err(|e| SecretError::Serialise {
+            reason: e.to_string(),
+        })?,
+    );
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(format!(".{:016x}.tmp", rand::rng().next_u64()));
     let tmp = PathBuf::from(tmp_name);

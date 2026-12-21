@@ -24,7 +24,9 @@ keyring-core = "1.0"
 # Named directly only so the error classification can downcast to
 # secret_service::Error; it is already in the tree via keyring, same version.
 secret-service = { version = "5.2", default-features = false }
-zeroize = "1.9"
+# "serde" so the file store can read and write its map directly into
+# Zeroizing strings (review G).
+zeroize = { version = "1.9", features = ["serde"] }
 thiserror = "2.0"
 rand = "0.9"
 
