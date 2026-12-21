@@ -3,13 +3,13 @@ title: 'VNC driver, view only'
 type: feature
 ticket: 5
 created: '2026-12-21'
-status: in-progress
+status: built
 baseline_revision: '77169055db7816401e3f321bba514a8d3a3d74a4'
 route: full
 route_source: pinned
 risk: medium
-review: ''
-review_source: ''
+review: quick
+review_source: pinned
 lenses_ran: [quick]
 review_loop_iteration: 1
 context: [AGENTS.md]
