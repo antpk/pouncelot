@@ -229,10 +229,23 @@ pub(crate) mod fake {
         MouseReport { buttons: u8, dx: i8, dy: i8, wheel: i8 },
     }
 
-    #[derive(Default)]
     struct State {
         calls: Vec<Call>,
         errors: VecDeque<SinkError>,
+        /// The `InputSink::press_replaces_state` hook: true (the default,
+        /// the CH9329 rule) means an accepted press supersedes pending
+        /// releases; false (VNC) means a pending release survives a press.
+        press_replaces: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                calls: Vec::new(),
+                errors: VecDeque::new(),
+                press_replaces: true,
+            }
+        }
     }
 
     /// Records every call. Clones share one log, so a test keeps a clone and
@@ -255,6 +268,13 @@ pub(crate) mod fake {
         /// Make the next call (after any already scripted) fail with `err`.
         pub(crate) fn fail_next(&self, err: SinkError) {
             self.state.lock().expect("recording sink lock").errors.push_back(err);
+        }
+
+        /// Script whether accepted presses replace the target's keyboard
+        /// state (the `InputSink::press_replaces_state` hook). Default:
+        /// true — the CH9329 rule. Story 9.3 tests use false for VNC.
+        pub(crate) fn set_press_replaces_state(&self, replaces: bool) {
+            self.state.lock().expect("recording sink lock").press_replaces = replaces;
         }
 
         /// Return the calls recorded since the last `take`.
@@ -299,6 +319,9 @@ pub(crate) mod fake {
         }
         fn queue_load(&self) -> Option<(usize, usize)> {
             None
+        }
+        fn press_replaces_state(&self) -> bool {
+            self.state.lock().expect("recording sink lock").press_replaces
         }
         fn clone_sink(&self) -> Box<dyn InputSink> {
             Box::new(self.clone())

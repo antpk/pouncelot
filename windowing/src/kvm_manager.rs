@@ -12,10 +12,13 @@ use crossbeam::channel::{Receiver, Sender};
 use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
 use pouncelot_config::{ConfigDevice, SourceKind};
+use std::sync::Arc;
+use vnc_client::input::VncInputRegistry;
 
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
 use crate::kvm_gesture::KvmState;
+use crate::vnc_sink::VncSink;
 
 /// Creates the command/error channels for one target's CH9329 connection and
 /// starts the worker thread. Returns the channels plus whether the worker was
@@ -426,6 +429,10 @@ enum TargetKind {
     SeeOnly,
     /// GameStream network input.
     GameStream,
+    /// VNC network input (story 9.3): the sink queues into the registry
+    /// slot keyed by `key` (the source's stable id, else `host:port`).
+    /// Two targets with the same key share one slot.
+    Vnc { key: String },
     /// CH9329 over this serial port at this baud rate.
     Serial { port: String, baud: u32 },
 }
@@ -445,9 +452,17 @@ impl TargetKind {
             SourceKind::GameStream(_) => {
                 if kvm.is_some_and(|k| k.enabled) { Self::GameStream } else { Self::SeeOnly }
             }
-            // VNC targets are see-only until input forwarding lands: never
-            // a serial target and never a GameStream sink.
-            SourceKind::Vnc(_) => Self::SeeOnly,
+            // VNC targets forward input over the VNC input slot (story
+            // 9.3) when KVM is enabled; see-only otherwise. The key is
+            // total for VNC devices — the `vnc` block is what makes the
+            // kind Vnc, so `host:port` is the fallback.
+            SourceKind::Vnc(_) => {
+                if kvm.is_some_and(|k| k.enabled) {
+                    Self::Vnc { key: device.vnc_source_key().unwrap_or_default() }
+                } else {
+                    Self::SeeOnly
+                }
+            }
         }
     }
 
@@ -472,6 +487,11 @@ pub struct KvmManager {
     targets: Vec<TargetKvmState>,
     /// Currently active target feed index.
     active_feed: Option<usize>,
+    /// The source-key → slot map shared with the capture thread (story
+    /// 9.3 task 6): VNC sinks are built on registry slots, and reconcile
+    /// drops the entries of removed VNC targets so a removed slot is
+    /// never handed to a new target.
+    registry: Arc<VncInputRegistry>,
 }
 
 impl KvmManager {
@@ -486,16 +506,20 @@ impl KvmManager {
     /// dongle must already be configured out-of-band; `kvm.baud_rate` in the
     /// YAML must match the baud rate the chip is already set to and is only
     /// used to open the serial port.
-    pub fn new(devices: &[ConfigDevice]) -> Self {
-        Self::new_with_factory(devices, &default_worker_factory)
+    pub fn new(devices: &[ConfigDevice], registry: Arc<VncInputRegistry>) -> Self {
+        Self::new_with_factory(devices, registry, &default_worker_factory)
     }
 
     /// Internal constructor allowing tests to inject a worker factory.
-    fn new_with_factory(devices: &[ConfigDevice], factory: WorkerFactory) -> Self {
+    fn new_with_factory(
+        devices: &[ConfigDevice],
+        registry: Arc<VncInputRegistry>,
+        factory: WorkerFactory,
+    ) -> Self {
         let mut targets = Vec::with_capacity(devices.len());
 
         for (idx, device) in devices.iter().enumerate() {
-            targets.push(Self::build_target(device, idx, factory));
+            targets.push(Self::build_target(device, idx, factory, &registry));
         }
 
         info!(
@@ -507,31 +531,53 @@ impl KvmManager {
         Self {
             targets,
             active_feed: None,
+            registry,
         }
     }
 
     /// Build the target for one device: a serial worker for a KVM-enabled
     /// capture card, a GameStream sink for a KVM-enabled network feed, a
-    /// see-only placeholder for a VNC feed. Sends nothing to any device.
-    fn build_target(device: &ConfigDevice, idx: usize, factory: WorkerFactory) -> TargetKvmState {
+    /// VNC sink on the registry's slot for a KVM-enabled VNC feed, a
+    /// see-only placeholder otherwise. Sends nothing to any device.
+    fn build_target(
+        device: &ConfigDevice,
+        idx: usize,
+        factory: WorkerFactory,
+        registry: &VncInputRegistry,
+    ) -> TargetKvmState {
         match device.kind() {
-            // VNC targets are see-only until input forwarding lands: `kvm`
-            // config never opens a serial worker or a GameStream sink for a
-            // VNC feed.
+            // VNC targets forward input over the VNC input slot (story
+            // 9.3): the sink queues into the slot's current connection,
+            // which the capture thread replaces on every reconnect. No
+            // serial worker is opened and `kvm.serial_port` is ignored.
             SourceKind::Vnc(_) => {
-                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
-                    warn!(
-                        "Target '{}' is a VNC feed — KVM stays see-only; input forwarding is not wired up yet",
-                        device.name
-                    );
-                }
                 if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
                     warn!(
                         "Target '{}' is a VNC feed — ignoring kvm.serial_port",
                         device.name
                     );
                 }
-                TargetKvmState::disabled(&device.name)
+                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                    let key = device.vnc_source_key().unwrap_or_default();
+                    let slot = registry.slot_for(&key);
+                    info!(
+                        "Target '{}' KVM: VNC network input (source key '{}')",
+                        device.name, key
+                    );
+                    let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+                    TargetKvmState::new(
+                        String::new(),
+                        0,
+                        Box::new(VncSink::new(slot)),
+                        error_rx,
+                        true,
+                        // VNC input has no serial port to claim.
+                        None,
+                        TargetKind::Vnc { key },
+                    )
+                } else {
+                    TargetKvmState::disabled(&device.name)
+                }
             }
             SourceKind::GameStream(_) => {
                 // Network feeds forward input over GameStream, never CH9329:
@@ -687,14 +733,23 @@ impl KvmManager {
                     kept.mouse_buttons = 0;
                     targets.push(kept);
                 }
-                None => targets.push(Self::build_target(device, idx, factory)),
+                None => targets.push(Self::build_target(device, idx, factory, &self.registry)),
             }
         }
         let removed: Vec<RemovedTarget> = pool
             .into_iter()
             .flatten()
             .filter(|(_, _, t)| t.enabled)
-            .map(|(name, _, t)| RemovedTarget { name, sink: t.sender, kvm_state: t.kvm_state })
+            .map(|(name, kind, t)| {
+                // A removed VNC target's registry entry goes with it: the
+                // slot is never handed to a new target. The old sink keeps
+                // its Arc, so the window's pending release-all still
+                // reaches the old connection (plan P1).
+                if let TargetKind::Vnc { key } = &kind {
+                    self.registry.remove(key);
+                }
+                RemovedTarget { name, sink: t.sender, kvm_state: t.kvm_state }
+            })
             .collect();
 
         info!(
@@ -828,7 +883,17 @@ impl KvmManager {
         Self {
             targets,
             active_feed: Some(0),
+            registry: Arc::new(VncInputRegistry::new()),
         }
+    }
+
+    /// Whether the currently active target is a VNC feed (story 9.3):
+    /// the window clears its input latch when a VNC feed reports
+    /// Streaming (E09-REQ-13); GameStream is unaffected (plan P7).
+    pub fn active_target_is_vnc(&self) -> bool {
+        self.active_feed
+            .and_then(|idx| self.targets.get(idx))
+            .is_some_and(|t| matches!(t.kind, TargetKind::Vnc { .. }))
     }
 
     /// Drop every target (and with it each worker's command sender), then wait
@@ -984,6 +1049,19 @@ mod tests {
     use super::*;
     use pouncelot_config::KvmConfig;
 
+    /// A fresh input registry per test: slots never leak between tests.
+    fn test_registry() -> Arc<VncInputRegistry> {
+        Arc::new(VncInputRegistry::new())
+    }
+
+    /// A VNC-feed test device with the given kvm block.
+    fn vnc_dev(name: &str, host: &str, port: u16, kvm_enabled: bool) -> ConfigDevice {
+        let mut device = make_test_device(name, kvm_enabled);
+        device.by_id.clear();
+        device.vnc = Some(pouncelot_config::VncConfig { host: host.to_string(), port, ..Default::default() });
+        device
+    }
+
     fn make_test_device(name: &str, kvm_enabled: bool) -> ConfigDevice {
         let mut device = ConfigDevice {
             name: name.to_string(),
@@ -1033,7 +1111,7 @@ mod tests {
 
     #[test]
     fn test_kvm_manager_with_no_devices() {
-        let manager = KvmManager::new(&[]);
+        let manager = KvmManager::new(&[], test_registry());
         assert_eq!(manager.target_count(), 0);
         assert_eq!(manager.active_feed(), None);
         assert!(manager.active_sender().is_none());
@@ -1042,7 +1120,7 @@ mod tests {
     #[test]
     fn test_kvm_manager_with_disabled_device() {
         let devices = vec![make_test_device("device1", false)];
-        let manager = KvmManager::new(&devices);
+        let manager = KvmManager::new(&devices, test_registry());
         assert_eq!(manager.target_count(), 1);
         // The enabled device should have its worker spawned (blocking for port open)
         // In test env, serial port won't exist — so the worker will fail to connect.
@@ -1077,7 +1155,7 @@ mod tests {
         device.kvm.as_mut().unwrap().serial_port =
             Some("/dev/ttyUSB-no-such-device".to_string());
 
-        let manager = KvmManager::new_with_factory(&[device], &factory);
+        let manager = KvmManager::new_with_factory(&[device], test_registry(), &factory);
 
         assert_eq!(manager.target_count(), 1);
         assert!(manager.active_sender().is_none()); // no feed active yet
@@ -1121,7 +1199,7 @@ mod tests {
         device.kvm.as_mut().unwrap().serial_port =
             Some("/dev/ttyUSB-no-such-device".to_string());
 
-        let manager = KvmManager::new_with_factory(&[device], &factory);
+        let manager = KvmManager::new_with_factory(&[device], test_registry(), &factory);
 
         assert_eq!(manager.target_count(), 1);
         assert_eq!(spawned.load(Ordering::SeqCst), 0);
@@ -1268,7 +1346,7 @@ mod tests {
         let rec = Recorder::new();
         let factory = rec.factory();
         let (a, b) = (serial_dev("A", "/dev/ttyA", 9_600), serial_dev("B", "/dev/ttyB", 115_200));
-        let mut m = KvmManager::new_with_factory(&[a.clone(), b.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone(), b.clone()], test_registry(), &factory);
         assert_eq!(rec.call_count(), 2);
         let (sink_a, sink_b) = (sink_of(&m, 0), sink_of(&m, 1));
 
@@ -1289,7 +1367,7 @@ mod tests {
         let a = serial_dev("A", "/dev/ttyA", 9_600);
         let c = serial_dev("C", "/dev/ttyC", 9_600);
         let see_only = make_test_device("S", false);
-        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], test_registry(), &factory);
         let sink_a = sink_of(&m, 0);
 
         let removed = m.reconcile_with_factory(&[a.clone()], &[a, see_only, c], Some(0), &factory);
@@ -1309,7 +1387,7 @@ mod tests {
         let rec = Recorder::new();
         let factory = rec.factory();
         let (a, b) = (serial_dev("A", "/dev/ttyA", 9_600), serial_dev("B", "/dev/ttyB", 9_600));
-        let mut m = KvmManager::new_with_factory(&[a.clone(), b.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone(), b.clone()], test_registry(), &factory);
         m.targets[1].kvm_state = KvmState::Active;
         let sink_b = sink_of(&m, 1);
 
@@ -1332,7 +1410,7 @@ mod tests {
         let rec = Recorder::new();
         let factory = rec.factory();
         let (a, s) = (serial_dev("A", "/dev/ttyA", 9_600), make_test_device("S", false));
-        let mut m = KvmManager::new_with_factory(&[a.clone(), s.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone(), s.clone()], test_registry(), &factory);
         let removed = m.reconcile_with_factory(&[a.clone(), s], &[a], None, &factory);
         assert!(removed.is_empty());
         assert_eq!(m.target_count(), 1);
@@ -1346,7 +1424,7 @@ mod tests {
         let a = serial_dev("A", "/dev/ttyA", 9_600);
         let mut renamed = a.clone();
         renamed.name = "A2".into();
-        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], test_registry(), &factory);
         let sink_a = sink_of(&m, 0);
 
         let removed = m.reconcile_with_factory(&[a], &[renamed], Some(0), &factory);
@@ -1363,7 +1441,7 @@ mod tests {
         let a = serial_dev("A", "/dev/ttyShared", 9_600);
         let mut b = a.clone();
         b.name = "B".into();
-        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], test_registry(), &factory);
         let sink_a = sink_of(&m, 0);
         // B appears on the same port while A stays: A keeps its channel, B gets its own.
         let removed = m.reconcile_with_factory(&[a.clone()], &[b, a], Some(1), &factory);
@@ -1380,7 +1458,7 @@ mod tests {
         let a = serial_dev("A", "/dev/ttyA", 9_600);
         let mut moved = a.clone();
         moved.kvm.as_mut().unwrap().serial_port = Some("/dev/ttyNew".into());
-        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], test_registry(), &factory);
         let sink_a = sink_of(&m, 0);
 
         let removed = m.reconcile_with_factory(&[a.clone()], &[moved.clone()], Some(0), &factory);
@@ -1401,7 +1479,7 @@ mod tests {
         let rec = Recorder::new();
         let factory = rec.factory();
         let a = serial_dev("A", "/dev/ttyA", 9_600);
-        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], test_registry(), &factory);
         m.targets[0].mouse_buttons = 0x03;
         m.targets[0].last_mouse_pos = Some((4, 5));
         m.targets[0].kvm_state = KvmState::Active;
@@ -1416,7 +1494,7 @@ mod tests {
         let rec = Recorder::new();
         let factory = rec.factory();
         let a = serial_dev("A", "/dev/ttyA", 9_600);
-        let mut m = KvmManager::new_with_factory(&[a.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone()], test_registry(), &factory);
         m.reconcile_with_factory(&[a.clone()], &[a.clone()], Some(7), &factory);
         assert_eq!(m.active_feed(), None);
         m.reconcile_with_factory(&[a.clone()], &[], Some(0), &factory);
@@ -1432,7 +1510,7 @@ mod tests {
         g.by_id.clear();
         g.gamestream = Some(pouncelot_config::GameStreamConfig { host: "h".into(), ..Default::default() });
         g.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
-        let mut m = KvmManager::new_with_factory(&[g.clone()], &factory);
+        let mut m = KvmManager::new_with_factory(&[g.clone()], test_registry(), &factory);
         let sink = sink_of(&m, 0);
         let removed = m.reconcile_with_factory(&[g.clone()], &[make_test_device("X", false), g], Some(1), &factory);
         assert!(removed.is_empty());
@@ -1445,7 +1523,7 @@ mod tests {
         let rec = Recorder::new();
         let factory = rec.factory();
         let (a, b) = (serial_dev("A", "/dev/ttyA", 9_600), serial_dev("B", "/dev/ttyB", 9_600));
-        let mut m = KvmManager::new_with_factory(&[a.clone(), b], &factory);
+        let mut m = KvmManager::new_with_factory(&[a.clone(), b], test_registry(), &factory);
         // The caller's `old` lost an entry: the unnamed orphan is returned, not leaked.
         let removed = m.reconcile_with_factory(&[a.clone()], &[a], Some(0), &factory);
         assert_eq!(removed.len(), 1);
@@ -1463,17 +1541,23 @@ mod tests {
         let mut gs = make_test_device("G", false);
         gs.gamestream = Some(Default::default());
         gs.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
+        // Story 9.3: a VNC feed with KVM is the Vnc kind; without KVM it
+        // stays see-only.
+        let vnc_on = vnc_dev("V", "10.0.0.9", 5901, true);
+        let vnc_off = vnc_dev("V0", "10.0.0.9", 5900, false);
         for (idx, d) in [
             serial_dev("S", "/dev/ttyS", 19_200),
             disabled_kvm,
             empty_port,
             make_test_device("N", false),
             gs,
+            vnc_on,
+            vnc_off,
         ]
         .iter()
         .enumerate()
         {
-            let target = KvmManager::build_target(d, idx, &factory);
+            let target = KvmManager::build_target(d, idx, &factory, &VncInputRegistry::new());
             assert_eq!(TargetKind::of_device(d), TargetKind::of_state(&target), "{}", d.name);
         }
     }
@@ -1496,11 +1580,106 @@ mod tests {
             ..KvmConfig::default()
         });
         for d in [&gs_no_serial, &gs_empty_serial] {
-            let target = KvmManager::build_target(d, 0, &factory);
+            let target = KvmManager::build_target(d, 0, &factory, &VncInputRegistry::new());
             assert_eq!(TargetKind::of_state(&target), TargetKind::GameStream, "{}", d.name);
             assert_eq!(TargetKind::of_device(d), TargetKind::GameStream, "{}", d.name);
             assert!(rec.nothing_sent(), "a GameStream target must never send a CH9329 command");
         }
+    }
+
+    // Story 9.3 task 5: a VNC feed with KVM enabled gets the Vnc kind and a
+    // VncSink on the registry slot; no CH9329 worker is opened and
+    // `kvm.serial_port` is ignored.
+    #[test]
+    fn vnc_targets_get_a_vnc_kind_and_a_sink() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let mut d = vnc_dev("V", "10.0.0.9", 5901, true);
+        d.kvm.as_mut().unwrap().serial_port = Some("/dev/ttyUSBZ".to_string());
+        let registry = test_registry();
+        let m = KvmManager::new_with_factory(&[d.clone()], Arc::clone(&registry), &factory);
+
+        assert_eq!(
+            TargetKind::of_device(&d),
+            TargetKind::Vnc { key: "10.0.0.9:5901".to_string() }
+        );
+        assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::Vnc { key: "10.0.0.9:5901".to_string() });
+        assert!(m.targets[0].enabled);
+        assert!(
+            m.targets[0].sender.as_any().downcast_ref::<VncSink>().is_some(),
+            "the target carries a VncSink"
+        );
+        assert!(rec.nothing_sent(), "a VNC target must never open a serial worker");
+
+        // The slot exists in the registry and the sink is on it: a press
+        // reaches the slot after the connection is taken online.
+        let slot = registry.slot_for("10.0.0.9:5901");
+        let gen = slot.begin_connection();
+        let mut rx = slot.go_online(gen).expect("online");
+        let mut sink = m.targets[0].sender.clone_sink();
+        assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
+        match rx.try_recv().expect("the press") {
+            vnc_client::input::VncInput::Key { keysym, down: true } => assert_eq!(keysym, 0x61),
+            other => panic!("expected a Key press, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vnc_targets_without_kvm_are_see_only() {
+        let d = vnc_dev("V", "10.0.0.9", 5901, false);
+        assert_eq!(TargetKind::of_device(&d), TargetKind::SeeOnly);
+        let registry = test_registry();
+        let m = KvmManager::new_with_factory(&[d], Arc::clone(&registry), &|_p, _b, _i| {
+            panic!("a VNC target must never open a serial worker");
+        });
+        assert!(!m.targets[0].enabled);
+        assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::SeeOnly);
+    }
+
+    #[test]
+    fn vnc_targets_with_the_same_key_share_a_slot() {
+        // Two feeds to the same host:port with no ids share one registry
+        // slot (the key is `host:port`); the second `slot_for` hands back
+        // the same Arc.
+        let registry = test_registry();
+        let a = registry.slot_for("10.0.0.9:5901");
+        let b = registry.slot_for("10.0.0.9:5901");
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = registry.slot_for("10.0.0.9:5902");
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn reconcile_removes_a_vnc_targets_registry_entry() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let registry = test_registry();
+        let d = vnc_dev("V", "10.0.0.9", 5901, true);
+        let mut m = KvmManager::new_with_factory(&[d.clone()], Arc::clone(&registry), &factory);
+
+        // The target's slot goes online so its sink has somewhere to send.
+        let key = "10.0.0.9:5901";
+        let old_slot = registry.slot_for(key);
+        let gen = old_slot.begin_connection();
+        let mut rx = old_slot.go_online(gen).expect("online");
+
+        // Reconcile the VNC target away: the entry is dropped.
+        let mut removed = m.reconcile_with_factory(&[], &[d.clone()], None, &factory);
+        assert_eq!(removed.len(), 1, "the removed VNC target is handed back for release_all");
+        assert!(rec.nothing_sent(), "a VNC target must never open a serial worker");
+
+        // The removed target's sink still reaches the OLD slot: its Arc
+        // keeps the slot alive after the registry entry is gone.
+        assert_eq!(removed[0].sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
+        match rx.try_recv().expect("the press on the old slot") {
+            vnc_client::input::VncInput::Key { keysym, down: true } => assert_eq!(keysym, 0x61),
+            other => panic!("expected a Key press, got {other:?}"),
+        }
+
+        // A later `slot_for` for the same key builds a FRESH slot — the
+        // removed one is never handed out again.
+        let fresh = registry.slot_for(key);
+        assert!(!Arc::ptr_eq(&fresh, &old_slot));
     }
 
     // E09-REQ-18: a serial target whose worker failed to start is stored as
@@ -1517,7 +1696,7 @@ mod tests {
             let (_err_tx, err_rx) = crossbeam::channel::unbounded::<WorkerError>();
             (tx, err_rx, false, None)
         };
-        let mut m = KvmManager::new_with_factory(&[d.clone()], &failed);
+        let mut m = KvmManager::new_with_factory(&[d.clone()], test_registry(), &failed);
         assert!(
             !m.targets[0].enabled,
             "a failed worker leaves the target unavailable"

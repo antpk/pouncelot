@@ -68,16 +68,22 @@ fn wheel_notches(wheel: i8) -> i8 {
 
 /// The window-side input handle for one VNC source.
 ///
-/// Holds the source's [`VncInputSlot`] and the generation the sink was built
-/// for: every send carries that generation, and a stale one is `Offline` —
-/// the same answer a connecting or parked source gives. Clones share the
-/// slot (that is what [`VncSink::same_channel`] compares), so a pending
+/// Holds the source's [`VncInputSlot`] and tracks the slot's current
+/// generation: the sink outlives every driver — the capture thread replaces
+/// the driver on each reconnect while the sink stays installed — so it reads
+/// the generation on every operation and resets its per-connection state
+/// when a newer connection replaced the old one (the new connection releases
+/// everything at start, so a stale diff would swallow presses). Clones share
+/// the slot (that is what [`VncSink::same_channel`] compares), so a pending
 /// release-all for an old target reaches the old connection even after the
 /// registry dropped its entry.
 #[derive(Clone)]
 pub struct VncSink {
     slot: Arc<VncInputSlot>,
-    gen: u64,
+    /// The generation the sink last operated with; a newer one resets the
+    /// per-connection state below (matrix row *Auto-repeat*: the guard
+    /// resets on each new connection).
+    gen_seen: u64,
     /// Keys whose press was accepted and whose release is not confirmed
     /// yet: a `key_up` refused `Full` leaves the key here so the window's
     /// `release_keys` retry releases it (matrix row *Full channel*), and a
@@ -93,23 +99,41 @@ pub struct VncSink {
 }
 
 impl VncSink {
-    /// A sink on `slot` for generation `gen` — the generation the target's
-    /// driver took when the feed went live (task 6 wires this from the
-    /// registry).
-    pub fn new(slot: Arc<VncInputSlot>, gen: u64) -> Self {
+    /// A sink on `slot`. No generation is passed: the capture thread owns
+    /// the generation (it calls `begin_connection` per connection), and the
+    /// sink follows the slot's current one.
+    pub fn new(slot: Arc<VncInputSlot>) -> Self {
+        let gen_seen = slot.current_gen();
         Self {
             slot,
-            gen,
+            gen_seen,
             owed_keys: Vec::new(),
             last_mask: 0,
             last_position: None,
         }
     }
 
-    /// One `try_send` with the sink's generation, mapping the slot's errors
-    /// onto the matrix's outcomes.
-    fn send(&self, msg: VncInput) -> Result<(), SinkError> {
-        self.slot.try_send(self.gen, msg).map_err(|err| match err {
+    /// The slot's current generation, resetting the per-connection state
+    /// when a newer connection replaced the one the sink last served. The
+    /// new connection sends its start-of-connection releases, so the server
+    /// holds nothing: the owed keys are settled and the mask diff restarts
+    /// from all-up. The last position survives — it is where the cursor is.
+    fn current_gen(&mut self) -> u64 {
+        let gen = self.slot.current_gen();
+        if gen != self.gen_seen {
+            debug!("VNC input: generation {} → {} — per-connection state reset", self.gen_seen, gen);
+            self.owed_keys.clear();
+            self.last_mask = 0;
+            self.gen_seen = gen;
+        }
+        gen
+    }
+
+    /// One `try_send` on the slot's current generation, mapping the slot's
+    /// errors onto the matrix's outcomes.
+    fn send(&mut self, msg: VncInput) -> Result<(), SinkError> {
+        let gen = self.current_gen();
+        self.slot.try_send(gen, msg).map_err(|err| match err {
             VncInputSendError::Offline => SinkError::Disconnected,
             VncInputSendError::Full => SinkError::Full,
         })
@@ -117,12 +141,13 @@ impl VncSink {
 
     /// Whether the queue is above half full: the point past which pointer
     /// moves are refused so releases keep room (plan P8, matrix row *Mouse
-    /// flood*). Mirrors the window's own `mouse_send_allowed` rule.
+    /// flood*). Mirrors the window's own `mouse_send_allowed` rule. A read
+    /// only: no state reset here, the send that follows does it.
     fn above_half_full(&self) -> bool {
-        match self.slot.queue_load(self.gen) {
+        match self.slot.queue_load(self.slot.current_gen()) {
             Some((queued, capacity)) => queued >= (capacity / 2).max(1),
-            // Stale generation: nothing is live to fill, and the send that
-            // follows answers `Offline` anyway.
+            // Nothing live to fill, and the send that follows answers
+            // `Offline` anyway.
             None => false,
         }
     }
@@ -137,13 +162,21 @@ impl InputSink for VncSink {
             debug!("VNC input: unmapped key {:?} — nothing sent", key_code);
             return Ok(false);
         };
+        // Reset the guard when a newer connection replaced the old one.
+        self.current_gen();
+        if self.owed_keys.contains(&keysym) {
+            // Auto-repeat (matrix row *Auto-repeat*): the key is already
+            // down on the server — one KeyEvent down per press. The window
+            // filters OS repeats, so this is the belt-and-braces guard; it
+            // resets on each new connection.
+            debug!("VNC input: key {keysym:#x} already held — repeat dropped");
+            return Ok(true);
+        }
         match self.send(VncInput::Key { keysym, down: true }) {
             Ok(()) => {
                 // The driver marks the key held before it sends; remember
                 // that this press went out so `key_up` knows to release it.
-                if !self.owed_keys.contains(&keysym) {
-                    self.owed_keys.push(keysym);
-                }
+                self.owed_keys.push(keysym);
                 Ok(true)
             }
             Err(SinkError::Full) => {
@@ -164,6 +197,8 @@ impl InputSink for VncSink {
         let Some(keysym) = keysym_for_key_code(key_code) else {
             return Ok(true);
         };
+        // Reset the guard when a newer connection replaced the old one.
+        self.current_gen();
         if !self.owed_keys.contains(&keysym) {
             // Never pressed (or already released): nothing to release.
             return Ok(true);
@@ -189,6 +224,8 @@ impl InputSink for VncSink {
     /// Release every owed key without naming them — the retry for a
     /// `key_up` refused `Full`. Nothing owed → `Ok(true)`, nothing sent.
     fn release_keys(&mut self) -> Result<bool, SinkError> {
+        // Reset the guard when a newer connection replaced the old one.
+        self.current_gen();
         if self.owed_keys.is_empty() {
             return Ok(true);
         }
@@ -293,10 +330,15 @@ impl InputSink for VncSink {
         }
     }
 
-    /// A no-op that always succeeds: the driver releases everything at the
-    /// start and end of every connection, so there is no forwarding state
-    /// to toggle (plan Boundaries).
-    fn set_forwarding(&mut self, _enabled: bool) -> Result<bool, SinkError> {
+    /// Always succeeds: the driver releases everything at the start and end
+    /// of every connection, so there is no forwarding state to toggle (plan
+    /// Boundaries). Turning forwarding off releases everything best effort
+    /// (the window's `toggle_to_passive` also sends `release_all`; the
+    /// second call finds nothing held).
+    fn set_forwarding(&mut self, enabled: bool) -> Result<bool, SinkError> {
+        if !enabled {
+            let _ = self.release_all();
+        }
         Ok(true)
     }
 
@@ -306,6 +348,8 @@ impl InputSink for VncSink {
     /// absolute-only. Offline: a report that only releases is `Ok(true)`,
     /// one that presses is `Err(Disconnected)`, motion-only is dropped.
     fn send_mouse_report(&mut self, buttons: u8, _dx: i8, _dy: i8, wheel: i8) -> Result<bool, SinkError> {
+        // Reset the diff when a newer connection replaced the old one.
+        self.current_gen();
         let mask_changed = buttons != self.last_mask;
         let pressing = buttons & !self.last_mask != 0;
         if mask_changed {
@@ -350,10 +394,9 @@ impl InputSink for VncSink {
     }
 
     /// The slot's real channel fill, so the window's backpressure gating
-    /// sees actual numbers; `None` for a stale generation (nothing live to
-    /// gate).
+    /// sees actual numbers; `None` when nothing is live to gate.
     fn queue_load(&self) -> Option<(usize, usize)> {
-        self.slot.queue_load(self.gen)
+        self.slot.queue_load(self.slot.current_gen())
     }
 
     /// `false`: the server holds each key down until its release, so an
@@ -370,12 +413,13 @@ impl InputSink for VncSink {
         Box::new(self.clone())
     }
 
-    /// Same slot, same generation.
+    /// Same slot: the generation moves inside the slot, so two sinks on one
+    /// slot are always the same channel.
     fn same_channel(&self, other: &dyn InputSink) -> bool {
         other
             .as_any()
             .downcast_ref::<VncSink>()
-            .is_some_and(|o| self.gen == o.gen && Arc::ptr_eq(&self.slot, &o.slot))
+            .is_some_and(|o| Arc::ptr_eq(&self.slot, &o.slot))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -392,14 +436,14 @@ mod tests {
         let slot = Arc::new(VncInputSlot::new());
         let gen = slot.begin_connection();
         let rx = slot.go_online(gen).expect("slot online");
-        (VncSink::new(slot, gen), rx)
+        (VncSink::new(slot), rx)
     }
 
     /// A sink on a slot whose connection is down (no `go_online`).
     fn offline_sink() -> VncSink {
         let slot = Arc::new(VncInputSlot::new());
-        let gen = slot.begin_connection();
-        VncSink::new(slot, gen)
+        slot.begin_connection();
+        VncSink::new(slot)
     }
 
     #[test]
@@ -480,17 +524,22 @@ mod tests {
         let slot = Arc::new(VncInputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot), gen);
+        let mut sink = VncSink::new(Arc::clone(&slot));
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         let _ = rx.try_recv(); // drain the press
 
-        // Fill the channel: capacity is 64, so the next 64 sends are
-        // accepted and the 65th is dropped (Ok(false) — a press is never
-        // retried).
-        for _ in 0..64 {
-            assert_eq!(sink.key_down(KeyCode::KeyB, 0), Ok(true));
+        // Fill the channel: alternate button reports, each a mask change,
+        // so every one queues (a repeated press would be deduplicated by
+        // the auto-repeat guard). Capacity is 64.
+        for i in 0..64 {
+            assert_eq!(
+                sink.send_mouse_report(if i % 2 == 0 { 0x01 } else { 0x00 }, 0, 0, 0),
+                Ok(true),
+                "report {i} should fit"
+            );
         }
+        // A press now hits a full channel and is dropped (never retried).
         assert_eq!(sink.key_down(KeyCode::KeyB, 0), Ok(false));
         // The release now hits a full channel and stays owed.
         assert_eq!(sink.key_up(KeyCode::KeyA, 0), Err(SinkError::Full));
@@ -567,7 +616,7 @@ mod tests {
         let slot = Arc::new(VncInputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink2 = VncSink::new(Arc::clone(&slot), gen);
+        let mut sink2 = VncSink::new(Arc::clone(&slot));
         assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Ok(true));
         assert!(matches!(rx.try_recv(), Ok(VncInput::Buttons { rfb_mask: 0x01, .. })));
         slot.end(gen); // the connection died with left still down
@@ -633,7 +682,7 @@ mod tests {
         let slot = Arc::new(VncInputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot), gen);
+        let mut sink = VncSink::new(Arc::clone(&slot));
 
         // Fill to exactly half (32 of 64): still allowed.
         for i in 0..32u16 {
@@ -670,15 +719,88 @@ mod tests {
     }
 
     #[test]
-    fn queue_load_is_the_real_fill() {
-        let (sink, _rx) = live_sink();
-        assert_eq!(sink.queue_load(), Some((0, 64)));
-        // Stale generation: nothing live to gate.
+    fn queue_load_tracks_the_current_generation() {
         let slot = Arc::new(VncInputSlot::new());
         let gen = slot.begin_connection();
-        let stale = VncSink::new(Arc::clone(&slot), gen);
-        slot.begin_connection(); // newer generation
-        assert_eq!(stale.queue_load(), None);
+        let mut rx = slot.go_online(gen).expect("online");
+        let mut sink = VncSink::new(Arc::clone(&slot));
+        assert_eq!(sink.queue_load(), Some((0, 64)));
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.queue_load(), Some((1, 64)));
+        let _ = rx.try_recv();
+        slot.note_received(gen, 1);
+        assert_eq!(sink.queue_load(), Some((0, 64)));
+
+        // A newer connection replaces the old one: the sink follows it.
+        let gen2 = slot.begin_connection();
+        slot.go_online(gen2).expect("online again");
+        assert_eq!(sink.queue_load(), Some((0, 64)));
+    }
+
+    #[test]
+    fn auto_repeat_sends_one_press() {
+        // Matrix row *Auto-repeat*: key_down twice without key_up → one
+        // KeyEvent down on the wire; the guard resets on a new connection
+        // (see the next test).
+        let (mut sink, mut rx) = live_sink();
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "the repeat is accepted");
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg);
+        }
+        assert_eq!(got, vec![VncInput::Key { keysym: 0x61, down: true }]);
+
+        // The release goes out once, and the guard is free for the next
+        // press.
+        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg);
+        }
+        assert_eq!(
+            got,
+            vec![
+                VncInput::Key { keysym: 0x61, down: false },
+                VncInput::Key { keysym: 0x61, down: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn new_connection_resets_the_per_connection_state() {
+        // A reconnect replaces the driver: the sink follows the new
+        // generation. The new connection releases everything at start, so
+        // the repeat guard and the mask diff start over — the still-held
+        // key presses again and the same mask is sent again.
+        let slot = Arc::new(VncInputSlot::new());
+        let gen = slot.begin_connection();
+        let mut rx = slot.go_online(gen).expect("online");
+        let mut sink = VncSink::new(Arc::clone(&slot));
+
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        let _ = rx.try_recv();
+        let _ = rx.try_recv();
+        slot.end(gen); // the connection died
+
+        let gen2 = slot.begin_connection();
+        let mut rx2 = slot.go_online(gen2).expect("online again");
+
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        let mut got = Vec::new();
+        while let Ok(msg) = rx2.try_recv() {
+            got.push(msg);
+        }
+        assert_eq!(
+            got,
+            vec![
+                VncInput::Key { keysym: 0x61, down: true },
+                VncInput::Buttons { rfb_mask: 0x01, pointer: None },
+            ]
+        );
     }
 
     #[test]
@@ -695,17 +817,13 @@ mod tests {
     #[test]
     fn clone_shares_the_slot_and_same_channel_agrees() {
         let slot = Arc::new(VncInputSlot::new());
-        let gen = slot.begin_connection();
-        let sink = VncSink::new(Arc::clone(&slot), gen);
+        let sink = VncSink::new(Arc::clone(&slot));
         let clone = sink.clone_sink();
         assert!(sink.same_channel(clone.as_ref()));
-        // A different slot (or generation) is a different channel.
+        // A different slot is a different channel.
         let other_slot = Arc::new(VncInputSlot::new());
-        let other_gen = other_slot.begin_connection();
-        let other = VncSink::new(other_slot, other_gen);
+        let other = VncSink::new(other_slot);
         assert!(!sink.same_channel(&other));
-        let stale_gen = VncSink::new(Arc::clone(&slot), gen + 1);
-        assert!(!sink.same_channel(&stale_gen));
     }
 
     #[test]

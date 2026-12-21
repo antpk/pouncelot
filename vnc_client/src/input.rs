@@ -209,6 +209,15 @@ impl VncInputSlot {
         Some(rx)
     }
 
+    /// The slot's current generation (plan P2). The window-side sink holds
+    /// the slot across reconnects while the capture thread replaces the
+    /// driver on every new connection, so it reads this on each operation
+    /// and resets its per-connection state when the generation moves
+    /// (matrix row *Auto-repeat*: the guard resets on each new connection).
+    pub fn current_gen(&self) -> u64 {
+        lock(&self.state).gen
+    }
+
     /// End generation `gen`: close the slot (drop the sender) so the window
     /// side sees the source as offline. Ignored when `gen` is stale — a
     /// dying driver's `end` must never close a newer connection's slot

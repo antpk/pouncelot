@@ -340,7 +340,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
         match dev.kind() {
             SourceKind::Capture => {}
             // Network feeds never use a serial port: GameStream input goes
-            // over the stream, VNC is see-only.
+            // over the stream, VNC input goes over the connection.
             SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
@@ -1053,8 +1053,8 @@ enum KvmBlockKind {
     Serial,
     /// GameStream feed: input goes over the stream.
     Stream,
-    /// VNC feed: see-only until input forwarding lands (story 9.3).
-    VncSeeOnly,
+    /// VNC feed: input goes over the VNC connection (story 9.3).
+    Vnc,
 }
 
 /// Render the KVM forwarding block for one source. Returns true when the
@@ -1071,7 +1071,7 @@ pub fn render_kvm_block(
     let kvm_kind = match dev.kind() {
         SourceKind::Capture => KvmBlockKind::Serial,
         SourceKind::GameStream(_) => KvmBlockKind::Stream,
-        SourceKind::Vnc(_) => KvmBlockKind::VncSeeOnly,
+        SourceKind::Vnc(_) => KvmBlockKind::Vnc,
     };
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
@@ -1093,24 +1093,20 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     }
 
-    if kvm_kind == KvmBlockKind::VncSeeOnly {
-        // VNC is see-only until input forwarding lands: no serial port,
-        // no stream input, and no toggle gesture to time.
+    if matches!(kvm_kind, KvmBlockKind::Stream | KvmBlockKind::Vnc) {
+        // Network feeds (story 9.3): input goes over the network, no
+        // serial port, baud or mouse mode — but the toggle gesture still
+        // gates forwarding.
         ui.label(
-            egui::RichText::new("VNC is see-only — input forwarding arrives in a later step")
-                .size(15.0 * s)
-                .color(overlay_text_dim()),
+            egui::RichText::new(if kvm_kind == KvmBlockKind::Vnc {
+                "Input goes over the VNC connection; no serial port needed"
+            } else {
+                "Input goes over the stream; no serial port needed"
+            })
+            .size(15.0 * s)
+            .color(overlay_text_dim()),
         );
-        return warn_only(ui, s, warning, changed);
-    }
-
-    if kvm_kind == KvmBlockKind::Stream {
-        ui.label(
-            egui::RichText::new("Input goes over the stream; no serial port needed")
-                .size(15.0 * s)
-                .color(overlay_text_dim()),
-        );
-        // GameStream sources get the toggle window too — only the serial
+        // Network sources get the toggle window too — only the serial
         // port, baud and mouse mode are capture-only.
         if let Some(kvm) = dev.kvm.as_mut() {
             egui::Grid::new("source-editor-kvm-gesture")
@@ -1309,8 +1305,8 @@ fn render_kvm_overview_inner(
             let port = match dev.kind() {
                 SourceKind::GameStream(_) => "network".to_string(),
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
-                // VNC is see-only — no input path to name.
-                SourceKind::Vnc(_) => "see-only".to_string(),
+                // VNC input goes over the connection (story 9.3).
+                SourceKind::Vnc(_) => "network".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()
