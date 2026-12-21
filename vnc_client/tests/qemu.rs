@@ -111,6 +111,26 @@ fn announced_size(port: u16) -> (u16, u16) {
     (width, height)
 }
 
+/// The announced size once it has stopped changing. QEMU starts at 640x480
+/// and switches to the guest's 720x400 text mode some 30 ms after its VNC
+/// port opens, so a single early read can name a size the first real frame
+/// no longer has.
+fn settled_size(port: u16) -> (u16, u16) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut size = announced_size(port);
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_millis(500) {
+        assert!(Instant::now() < deadline, "QEMU's screen size never settled");
+        std::thread::sleep(Duration::from_millis(50));
+        let now = announced_size(port);
+        if now != size {
+            size = now;
+            since = Instant::now();
+        }
+    }
+    size
+}
+
 /// E09-REQ-06 "First picture" against a real server: QEMU's headless VNC
 /// delivers a first frame that matches the guest's announced geometry and
 /// carries real (non-black) pixels, never the all-black clear frame a
@@ -151,7 +171,7 @@ fn qemu_delivers_the_first_frame_at_the_guest_size() {
 
     // The guest size QEMU announces, read before the provider connects so
     // the frame can be checked against it instead of a hardcoded value.
-    let (guest_w, guest_h) = announced_size(port);
+    let (guest_w, guest_h) = settled_size(port);
     assert!(guest_w > 0 && guest_h > 0, "QEMU announced a degenerate size");
 
     // Connect the real provider and wait for the first frame.

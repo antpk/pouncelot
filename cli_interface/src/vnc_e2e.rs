@@ -1325,12 +1325,9 @@ mod tests {
         // The old capture drops now: its driver's stop path runs on a
         // stale generation and its guard's `end` must be ignored — the
         // new connection's slot stays open.
+        // The drop waits for the driver thread (review C12), so its guard
+        // has already run when this returns.
         drop(capture_a);
-        // Nothing signals the old driver's wind-down finishing — the
-        // provider's drop does not join its thread and a stale driver
-        // emits nothing — so wait a bounded beat for its guard to run
-        // before checking the new connection still works.
-        std::thread::sleep(Duration::from_millis(300));
 
         // Input on the new generation still flows.
         slot.try_send(gen_b, VncInput::Key { keysym: KEY_A, down: true })
