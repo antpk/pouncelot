@@ -3,7 +3,7 @@ title: 'Control a VNC machine'
 type: feature
 ticket: 3
 created: '2026-12-21'
-status: ready-for-dev
+status: in-progress
 baseline_revision: '6c4d63e7c2288fb44697824ff53a8511fe204c15'
 route: full
 route_source: pinned
