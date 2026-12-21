@@ -687,7 +687,10 @@ fn render_password_section(
                 .desired_width(320.0 * s),
         );
         let can_save = !busy && !editor.password_text.is_empty();
-        if ui.add_enabled(can_save, egui::Button::new("Save")).clicked() {
+        // Story 9.2 review C: the button says it saves NOW — a password
+        // saved under a session-assigned id is stored immediately, even if
+        // the config edit is later discarded.
+        if ui.add_enabled(can_save, egui::Button::new("Save password now")).clicked() {
             // The id is assigned on first use so it outlives renames
             // (E09-REQ-14); assigning it is a config change.
             let had_id = dev.id.is_some();
