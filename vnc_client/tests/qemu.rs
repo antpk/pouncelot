@@ -1,9 +1,13 @@
-//! QEMU integration test for the view-only VNC driver (story 9.5, task 4).
+//! QEMU integration tests for the VNC driver (story 9.5 task 4, story 9.3
+//! task 7).
 //!
 //! Boots `qemu-system-x86_64` headless with no disk, connects the real
 //! [`VncProvider`] to its VNC server and checks the first frame arrives at
 //! the guest's announced size — E09-REQ-06 against a real server, the one
-//! row the in-process fake cannot cover.
+//! row the in-process fake cannot cover. The story 9.3 test drives the input
+//! path through a real server: a mid-drag drop and a follow-up click (E09-
+//! REQ-12), which RFB's one-way protocol can only be checked for health, not
+//! for the exact bytes (the fake_server tests pin those).
 //!
 //! Ignored by default because it needs a QEMU binary and a few seconds of
 //! wall clock. Run it with:
@@ -15,9 +19,11 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use vnc_client::input::{VncInput, VncInputSlot};
 use vnc_client::{VncLogin, VncProvider, VncTarget};
 
 /// Kills the QEMU child when the test ends, however it ends.
@@ -212,4 +218,169 @@ fn qemu_delivers_the_first_frame_at_the_guest_size() {
     // The session is healthy: no error, not at end of stream.
     assert!(!provider.is_end_of_stream());
     assert!(provider.last_error().is_none());
+}
+/// Boot headless QEMU with no disk and wait until its VNC port accepts
+/// connections. Returns the port and the guard that kills QEMU when the test
+/// ends, however it ends.
+fn boot_qemu() -> (u16, QemuGuard) {
+    let display = free_display();
+    let port = 5900 + display;
+    let child = Command::new("qemu-system-x86_64")
+        .args(["-display", "none", "-vnc", &format!("127.0.0.1:{display}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn qemu-system-x86_64 — is it installed?");
+    let guard = QemuGuard { child };
+
+    // Wait for the VNC port to come up.
+    let addr = format!("127.0.0.1:{port}")
+        .parse()
+        .expect("valid loopback address");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "QEMU's VNC port never came up on {addr}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    (port, guard)
+}
+
+/// Connect a provider wired to `slot` at generation `gen` and return it once
+/// the first frame with real (non-black) pixels arrives. QEMU serves one VNC
+/// client at a time, so right after a client drops it may briefly refuse the
+/// next; this retries until the session is up or the deadline passes. A failed
+/// attempt is dropped and the next one starts a fresh generation claim.
+fn connect_with_input(port: u16, slot: Arc<VncInputSlot>, gen: u64) -> VncProvider {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let target = VncTarget {
+            host: "127.0.0.1".to_string(),
+            port,
+            login: VncLogin::None,
+            max_fps: 60,
+            input: Some((Arc::clone(&slot), gen)),
+        };
+        let mut provider = VncProvider::connect(target);
+
+        // Wait for a real frame; a refused connection ends the stream.
+        let frame_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let RgbaOutcome::Frame(_w, _h, rgba) = provider.next_frame_rgba() {
+                let has_pixels = rgba
+                    .chunks_exact(4)
+                    .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+                if has_pixels {
+                    return provider;
+                }
+            }
+            if provider.is_end_of_stream() || provider.last_error().is_some() {
+                break; // this attempt failed; retry below
+            }
+            if Instant::now() > frame_deadline {
+                break; // timed out waiting for a frame; retry below
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "QEMU never accepted a VNC connection carrying input within 40 s"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Send one absolute pointer move (window coordinates relative to a 64x48
+/// window) to the live generation.
+fn send_pointer(slot: &VncInputSlot, gen: u64, x: u16, y: u16) {
+    slot.try_send(
+        gen,
+        VncInput::Pointer {
+            x,
+            y,
+            ref_w: 64,
+            ref_h: 48,
+        },
+    )
+    .expect("the live generation accepts pointer input");
+}
+
+/// Send one button-mask change to the live generation.
+fn send_buttons(slot: &VncInputSlot, gen: u64, rfb_mask: u8) {
+    slot.try_send(gen, VncInput::Buttons {
+        rfb_mask,
+        pointer: None,
+    })
+    .expect("the live generation accepts button input");
+}
+
+/// Give the driver a moment to notice any server-side failure, then assert
+/// the session is still up and error-free.
+fn assert_healthy(provider: &mut VncProvider, stage: &str) {
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline && !provider.is_end_of_stream() {
+        let _ = provider.next_frame_rgba();
+    }
+    assert!(
+        !provider.is_end_of_stream(),
+        "the VNC session ended during {stage}"
+    );
+    assert!(
+        provider.last_error().is_none(),
+        "the VNC session errored during {stage}: {:?}",
+        provider.last_error()
+    );
+}
+
+/// E09-REQ-12 "Drop mid-drag" against a real server: the left button is held
+/// (a drag), the connection drops, a new connection takes over, and a click
+/// elsewhere follows.
+///
+/// What RFB exposes to the client is one-way: the server never echoes input
+/// back and reports no button state, and a diskless guest (SeaBIOS) gives no
+/// on-screen response to a click. So the exact releases and QEMU's per-client
+/// mask reset — the reason the follow-up click is a fresh press rather than a
+/// continuation of the old drag — cannot be asserted through the protocol
+/// here; the in-process fake_server tests pin those bytes (type 4/5) exactly.
+/// What this test can observe is that the whole sequence is valid against a
+/// real server: the drag, the mid-drag drop, the new connection's
+/// start-of-connection releases and the follow-up click are all accepted
+/// without a protocol error, and the session stays healthy throughout.
+#[test]
+#[ignore]
+fn qemu_mid_drag_drop_then_click_stays_healthy() {
+    let (port, _qemu) = boot_qemu();
+
+    let slot = Arc::new(VncInputSlot::new());
+    let gen1 = slot.begin_connection();
+
+    // First connection: start a drag — move, press the left button, drag a
+    // little with the button still down.
+    let mut provider = connect_with_input(port, Arc::clone(&slot), gen1);
+    send_pointer(&slot, gen1, 32, 24);
+    send_buttons(&slot, gen1, 1); // left down
+    send_pointer(&slot, gen1, 40, 30); // drag with the button held
+    assert_healthy(&mut provider, "during the drag");
+
+    // Mid-drag drop: the provider goes away with the button still down. The
+    // driver's stop path releases the held set on its way out.
+    drop(provider);
+
+    // A new generation takes over and clicks elsewhere. QEMU resets its
+    // per-client button mask for the new connection, so this is a fresh
+    // press+release, not a continuation of the old drag (not observable
+    // through RFB — see the doc comment).
+    let gen2 = slot.begin_connection();
+    let mut provider2 = connect_with_input(port, Arc::clone(&slot), gen2);
+    send_pointer(&slot, gen2, 50, 35); // click somewhere else
+    send_buttons(&slot, gen2, 1); // press
+    send_buttons(&slot, gen2, 0); // release
+    assert_healthy(&mut provider2, "after the mid-drag drop and the follow-up click");
 }
