@@ -190,4 +190,5 @@ plugins was not tried.
 ## Still to do (not done here)
 
 - ~~Run the probe on my-desktop~~ done 2026-12-21, see Verdict.
-- Decide with the owner: minimal custom build (recommended) or stock package; gst stub patch only if size matters.
+- ~~Decide minimal vs stock~~ **Owner decision 2026-12-21: minimal custom build.** Story 10.4 adds the Dockerfile stage. gst stub patch only if size matters.
+- Wider Linux compatibility (glibc 2.44 floor from the Arch build base) is a future, unplanned epic; the owner expects it. Keep the spice-gtk build a self-contained Dockerfile stage so it can move to another base image.
