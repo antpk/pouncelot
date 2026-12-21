@@ -113,8 +113,10 @@ pub enum SecretError {
     #[error("keyring refused the operation; unlock the keyring and try again")]
     KeyringRefused,
 
-    /// The keyring failed in some other way.
-    #[error("keyring failed: {reason}")]
+    /// The Secret Service refused the request in some other way — not
+    /// locked, not missing; the library's reason says what it refused
+    /// (review J). The reason never carries the password (INV-3).
+    #[error("keyring refused the request: {reason}")]
     KeyringFailed { reason: String },
 
     /// The password file could not be read.
@@ -322,15 +324,21 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
         },
     };
     match source.downcast_ref::<secret_service::Error>() {
-        Some(secret_service::Error::Locked) | Some(secret_service::Error::NoResult) => {
-            SecretError::KeyringLocked
-        }
+        Some(secret_service::Error::Locked) => SecretError::KeyringLocked,
         Some(secret_service::Error::Prompt) | Some(secret_service::Error::PromptDisconnected) => {
             SecretError::KeyringRefused
         }
-        Some(secret_service::Error::Unavailable) => SecretError::KeyringUnavailable {
-            reason: source.to_string(),
-        },
+        // NoResult is what secret-service 5.2 returns when there is no
+        // default collection: there is nothing to store in, so the keyring
+        // is missing/unusable, not locked (review C). Unavailable: no
+        // provider answered on the bus.
+        Some(secret_service::Error::NoResult) | Some(secret_service::Error::Unavailable) => {
+            SecretError::KeyringUnavailable {
+                reason: source.to_string(),
+            }
+        }
+        // Anything else the store wrapped: the keyring refused the request
+        // for a reason we do not know (review J).
         _ => SecretError::KeyringFailed {
             reason: source.to_string(),
         },
@@ -717,6 +725,54 @@ mod tests {
             let display = format!("{err}");
             assert!(!debug.contains(&token), "error Debug leaked: {debug}");
             assert!(!display.contains(&token), "error Display leaked: {display}");
+        }
+    }
+
+    // Review I: the locked/refused/unavailable mapping of the wrapped
+    // secret-service errors, with constructed values (no D-Bus involved).
+    #[test]
+    fn classify_source_maps_secret_service_errors() {
+        let wrapped = |err: secret_service::Error| {
+            keyring_core::Error::NoStorageAccess(Box::new(err))
+        };
+        assert!(matches!(
+            classify_source(&wrapped(secret_service::Error::Locked)),
+            SecretError::KeyringLocked
+        ));
+        assert!(matches!(
+            classify_source(&wrapped(secret_service::Error::Prompt)),
+            SecretError::KeyringRefused
+        ));
+        assert!(matches!(
+            classify_source(&wrapped(secret_service::Error::PromptDisconnected)),
+            SecretError::KeyringRefused
+        ));
+        // Review C: NoResult means there is no default collection — a
+        // missing/unusable keyring, not a locked one.
+        assert!(matches!(
+            classify_source(&wrapped(secret_service::Error::NoResult)),
+            SecretError::KeyringUnavailable { .. }
+        ));
+        assert!(matches!(
+            classify_source(&wrapped(secret_service::Error::Unavailable)),
+            SecretError::KeyringUnavailable { .. }
+        ));
+        // PlatformFailure wraps the same way.
+        assert!(matches!(
+            classify_source(&keyring_core::Error::PlatformFailure(Box::new(
+                secret_service::Error::Locked
+            ))),
+            SecretError::KeyringLocked
+        ));
+        // A wrapped error that is not a secret-service error: "refused",
+        // keeping the library's reason (review J).
+        match classify_source(&keyring_core::Error::PlatformFailure(Box::new(io::Error::other(
+            "boom",
+        )))) {
+            SecretError::KeyringFailed { reason } => {
+                assert!(reason.contains("boom"), "reason kept: {reason}");
+            }
+            err => panic!("expected KeyringFailed, got {err:?}"),
         }
     }
 
