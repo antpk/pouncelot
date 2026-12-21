@@ -354,12 +354,16 @@ impl VncInputSlot {
     }
 
     /// How full the live input channel is: `(queued, capacity)`, for the
-    /// sink's half-full pointer-move refusal (plan P8). `None` when `gen`
-    /// is stale — the caller treats that as "no live connection", the same
-    /// answer an offline slot gives everywhere else.
+    /// sink's half-full pointer-move refusal (plan P8). `None` when there is
+    /// **no live connection** — a stale `gen`, or a current generation whose
+    /// sender is gone (connecting, parked or stopped). Story 9.3 review C8:
+    /// the window's `SetNetworkStatus` gate reads `is_some()` as "the active
+    /// VNC sink is online", so an offline slot must answer `None` too, not
+    /// just a stale one. The callers that gate on it (the mouse flush and
+    /// `above_half_full`) already treat `None` as "nothing live to fill".
     pub fn queue_load(&self, gen: u64) -> Option<(usize, usize)> {
         let state = lock(&self.state);
-        if state.gen != gen {
+        if state.gen != gen || state.sender.is_none() {
             return None;
         }
         Some((state.queued, INPUT_CHANNEL_CAPACITY))
@@ -632,10 +636,18 @@ mod tests {
         slot.note_received(gen, 5);
         assert_eq!(slot.queue_load(gen), Some((0, 64)));
 
-        // A stale generation is refused like every other stale call.
+        // A stale generation is refused like every other stale call; a
+        // current generation only answers while its channel is live (story
+        // 9.3 review C8: an offline slot reports "no live connection").
         let gen2 = slot.begin_connection();
         assert_eq!(slot.queue_load(gen), None, "stale queue_load is refused");
-        assert_eq!(slot.queue_load(gen2), Some((0, 64)));
+        assert_eq!(
+            slot.queue_load(gen2),
+            None,
+            "a generation that has not gone online has no live channel"
+        );
+        let _rx2 = slot.go_online(gen2).expect("gen2 goes online");
+        assert_eq!(slot.queue_load(gen2), Some((0, 64)), "a live generation answers");
     }
 
     #[test]
@@ -652,10 +664,12 @@ mod tests {
         let rx2 = slot.go_online(gen2).expect("online again");
         assert_eq!(slot.queue_load(gen2), Some((0, 64)));
 
-        // end() resets it too: after the connection drops nothing is queued.
+        // end() closes the channel too: with no live sender there is no
+        // queue to count (story 9.3 review C8), and the next connection
+        // starts clean.
         slot.try_send(gen2, VncInput::Key { keysym: 0x62, down: true }).expect("send");
         slot.end(gen2);
-        assert_eq!(slot.queue_load(gen2), Some((0, 64)));
+        assert_eq!(slot.queue_load(gen2), None, "an ended connection has no live channel");
         drop(rx1);
         drop(rx2);
     }
