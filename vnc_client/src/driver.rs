@@ -116,6 +116,16 @@ const START_RELEASE_MODIFIERS: [u32; 13] = [
 /// and the slot is ended regardless.
 const STOP_RELEASE_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Grace period after the stop-path releases are queued (story 9.3 task 6
+/// finding): `client.input` returns once vnc-rs has the message queued,
+/// not once its network task has written it to the socket. The driver's
+/// runtime drops as soon as the session returns, cancelling that task —
+/// without this grace the queued releases die with it and the server never
+/// sees them. The writes are small buffer copies into a healthy socket,
+/// so one poll cycle suffices; this bound is generous and keeps the whole
+/// stop path well inside INV-1's one second.
+const STOP_FLUSH_GRACE: Duration = Duration::from_millis(50);
+
 /// Create the driver↔provider channel: capacity 1, the latest frame wins.
 pub(crate) fn frame_channel() -> (Sender<DriverMessage>, Receiver<DriverMessage>) {
     bounded(1)
@@ -737,7 +747,7 @@ async fn stream_session(
             debug!("VNC driver stopping: provider dropped");
             // Story 9.3 task 3: release everything this connection may have
             // left down before ending (the "Switch away" row), bounded.
-            release_on_stop(&client, slot.as_deref(), gen, &stop).await;
+            release_on_stop(&client, slot.as_deref(), gen).await;
             return Ok(());
         }
         // Hand out one frame per batch, only when something changed, at
@@ -843,7 +853,7 @@ async fn stream_session(
             } => SelectOutcome::Input(input),
             _ = stop_watcher(&stop) => {
                 debug!("VNC driver stopping while waiting for an event: provider dropped");
-                release_on_stop(&client, slot.as_deref(), gen, &stop).await;
+                release_on_stop(&client, slot.as_deref(), gen).await;
                 return Ok(());
             }
             _ = tokio::time::sleep(wait) => {
@@ -973,6 +983,22 @@ async fn send_input_event(
             "the server stopped reading input".to_string(),
         )),
     }
+}
+
+/// Send one input event on the stop path: unlike [`send_input_event`],
+/// this does NOT watch the stop flag. The stop path runs precisely
+/// because the provider is gone, so a stop watcher there would defeat
+/// every release it tries to send (story 9.3 task 6 finding: the
+/// E09-REQ-12 tests saw releases race away). Bounded per send by
+/// [`INPUT_SEND_TIMEOUT`]; the caller's [`STOP_RELEASE_TIMEOUT`] bounds
+/// the whole sequence.
+async fn send_stop_input(client: &vnc::VncClient, event: X11Event) -> Result<(), VncError> {
+    tokio::time::timeout(INPUT_SEND_TIMEOUT, client.input(event))
+        .await
+        .map_err(|_| {
+            VncError::Protocol("the server stopped reading input".to_string())
+        })?
+        .map_err(map_stream_error)
 }
 
 /// Send one key press (`down`) or release (`!down`) as an X11 keysym.
@@ -1239,29 +1265,64 @@ async fn release_on_stop(
     client: &vnc::VncClient,
     slot: Option<&VncInputSlot>,
     gen: u64,
-    stop: &AtomicBool,
 ) {
     // The whole sequence is bounded; a timeout or a failed send ends it
     // early without failing the session (the provider is already gone).
-    let _ = tokio::time::timeout(STOP_RELEASE_TIMEOUT, async {
+    let outcome = tokio::time::timeout(STOP_RELEASE_TIMEOUT, async {
         let Some(slot) = slot else {
+            debug!("VNC stop path: no input slot — nothing to release");
             return Ok(());
         };
         let (keys, mask) = slot.held_state(gen).unwrap_or_default();
+        debug!(
+            "VNC stop path: releasing {} held keys, mask {mask:#04x}",
+            keys.len()
+        );
+        // The stop path ignores the stop flag on every send (see
+        // [`send_stop_input`]): the provider is already gone, and watching
+        // for that here would skip the releases themselves.
         for &keysym in START_RELEASE_MODIFIERS.iter() {
-            send_key(client, keysym, false, stop).await?;
+            send_stop_input(
+                client,
+                X11Event::KeyEvent(ClientKeyEvent { keycode: keysym, down: false }),
+            )
+            .await?;
         }
         for keysym in keys {
-            send_key(client, keysym, false, stop).await?;
+            send_stop_input(
+                client,
+                X11Event::KeyEvent(ClientKeyEvent { keycode: keysym, down: false }),
+            )
+            .await?;
         }
         if mask != 0 {
             let at = slot.last_pointer(gen).unwrap_or((0, 0));
-            send_pointer(client, at.0, at.1, 0, stop).await?;
+            send_stop_input(
+                client,
+                X11Event::PointerEvent(ClientMouseEvent {
+                    position_x: at.0,
+                    position_y: at.1,
+                    // vnc-rs' field really is spelled `bottons`.
+                    bottons: 0,
+                }),
+            )
+            .await?;
         }
         slot.clear_held(gen);
         Ok::<(), VncError>(())
     })
     .await;
+    match outcome {
+        Ok(Ok(())) => {
+            debug!("VNC stop path: releases sent");
+            // Let vnc-rs' network task write the queued releases to the
+            // socket before the driver's runtime drops and cancels it
+            // (see [`STOP_FLUSH_GRACE`]).
+            tokio::time::sleep(STOP_FLUSH_GRACE).await;
+        }
+        Ok(Err(e)) => warn!("VNC stop path: a release failed: {e}"),
+        Err(_) => warn!("VNC stop path: the release sequence timed out"),
+    }
 }
 
 /// Flush the last dirty picture before the session ends (story 9.5 review
