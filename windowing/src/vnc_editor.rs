@@ -410,6 +410,15 @@ pub struct PasswordJobs {
     /// a job started while another runs never loses its receiver.
     tx: Sender<JobEvent>,
     rx: Receiver<JobEvent>,
+    /// Story 9.2 review B: ids of removed sources whose password removal
+    /// has NOT started yet. Removing a source is an edit like any other:
+    /// Undo puts the source (and its password) back, and Discard throws
+    /// the whole edit away — so the removal only starts when the config
+    /// save succeeds and the source is really gone (the panel then
+    /// [`flush`](Self::flush)es the queue). Undo drops the id again
+    /// ([`drop_id`](Self::drop_id)); Discard clears the queue
+    /// ([`clear`](Self::clear)).
+    pending: Vec<String>,
 }
 
 impl Default for PasswordJobs {
@@ -421,7 +430,46 @@ impl Default for PasswordJobs {
 impl PasswordJobs {
     pub fn with_backend(backend: Arc<dyn PasswordBackend>) -> Self {
         let (tx, rx) = channel();
-        Self { backend, tx, rx }
+        Self { backend, tx, rx, pending: Vec::new() }
+    }
+
+    /// Story 9.2 review B: queue a removal for a source that was removed
+    /// in the (still unsaved) edit. The worker does not start until
+    /// [`flush`](Self::flush) runs — a save that never happens must not
+    /// delete the password of a source that is still in the config.
+    pub fn queue_remove(&mut self, id: &str) {
+        if !self.pending.iter().any(|queued| queued == id) {
+            self.pending.push(id.to_string());
+        }
+    }
+
+    /// Story 9.2 review B: drop a queued removal — the source came back
+    /// (Undo), so its password stays.
+    pub fn drop_id(&mut self, id: &str) {
+        self.pending.retain(|queued| queued != id);
+    }
+
+    /// Story 9.2 review B: throw the queue away without removing anything
+    /// (the edit was discarded or replaced; the sources — and their
+    /// passwords — are back).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Story 9.2 review B: start the queued removals — the config save
+    /// succeeded, so the removed sources are really gone. Clears the
+    /// queue; a failed removal is logged, never shown (the password is
+    /// already unreachable through the config).
+    pub fn flush(&mut self) {
+        let ids = std::mem::take(&mut self.pending);
+        for id in ids {
+            self.start_remove(&id);
+        }
+    }
+
+    /// The queued ids (not yet started), for tests and bookkeeping.
+    pub fn pending(&self) -> &[String] {
+        &self.pending
     }
 
     /// Start removing the stored password of a removed source on a worker

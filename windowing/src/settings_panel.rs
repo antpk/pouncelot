@@ -527,6 +527,9 @@ impl SettingsPanel {
         self.sources.name_for = None;
         self.sources.name_error = None;
         self.sources.adding = None;
+        // Story 9.2 review B: the edited copy is replaced — queued removals
+        // referred to sources that are back; drop the queue.
+        self.secret_jobs.clear();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         self.editor_ui = Default::default();
         self.vnc.reset();
@@ -568,6 +571,9 @@ impl SettingsPanel {
         self.sources.name_for = None;
         self.sources.name_error = None;
         self.sources.adding = None;
+        // Story 9.2 review B: the edits are thrown away — the removed
+        // sources are back with their passwords; drop the queued removals.
+        self.secret_jobs.clear();
         self.editor_ui = Default::default();
         self.remote.reset();
         self.vnc.reset();
@@ -604,6 +610,10 @@ impl SettingsPanel {
         self.conflict = false;
         match result {
             Ok(()) => {
+                // Story 9.2 review B: the save committed — the removed
+                // sources are really gone; start their queued password
+                // removals now (a failed save must not delete anything).
+                self.secret_jobs.flush();
                 self.original = self.working.clone();
                 self.original_fingerprint = fingerprint(&self.original);
                 self.dirty = false;
@@ -1087,6 +1097,11 @@ impl SettingsPanel {
             }
             SourcesAction::UndoRemove => {
                 if let Some(removed) = self.sources.removed.take() {
+                    // Story 9.2 review B: the source is back — drop its
+                    // queued password removal so the password stays.
+                    if let Some(id) = removed.device.id.clone() {
+                        self.secret_jobs.drop_id(&id);
+                    }
                     self.sources.selected = sources_list::undo_remove(&mut self.working.devices, removed);
                     self.after_sources_edit();
                 }
@@ -1135,14 +1150,19 @@ impl SettingsPanel {
                 match sources_list::remove(devices, selected) {
                     Some(removed) => {
                         // Removing a source removes its stored password too
-                        // (E09-REQ-05). The job lives in `secret_jobs`, not
-                        // in the VNC editor: `after_sources_edit` resets the
-                        // editor below, and the removal must survive that.
-                        // The job sweeps both stores, so the store choice
-                        // does not matter here. Sources without an id never
-                        // had a password stored.
+                        // (E09-REQ-05) — but only once the save commits it
+                        // (story 9.2 review B): the removal is QUEUED here;
+                        // Undo puts the source (and its password) back, and
+                        // Discard throws the edit away, so starting the sweep
+                        // now could delete a password the config still reads.
+                        // The job lives in `secret_jobs`, not in the VNC
+                        // editor: `after_sources_edit` resets the editor
+                        // below, and the removal must survive that. The job
+                        // sweeps both stores, so the store choice does not
+                        // matter here. Sources without an id never had a
+                        // password stored.
                         if let Some(id) = removed.device.id.clone() {
-                            self.secret_jobs.start_remove(&id);
+                            self.secret_jobs.queue_remove(&id);
                         }
                         self.sources.selected = sources_list::selection_after_remove(devices.len(), selected);
                         self.sources.removed = Some(removed);
@@ -1151,7 +1171,14 @@ impl SettingsPanel {
                 }
             }
             SourcesAction::UndoRemove => match self.sources.removed.take() {
-                Some(removed) => self.sources.selected = sources_list::undo_remove(devices, removed),
+                Some(removed) => {
+                    // Story 9.2 review B: the source is back — drop its
+                    // queued password removal so the password stays.
+                    if let Some(id) = removed.device.id.clone() {
+                        self.secret_jobs.drop_id(&id);
+                    }
+                    self.sources.selected = sources_list::undo_remove(devices, removed)
+                }
                 None => edited = false,
             },
             SourcesAction::Add => {
@@ -2341,6 +2368,16 @@ mod tests {
         panel.select_source(0);
         panel.apply_sources_action(SourcesAction::ConfirmRemove);
         assert_eq!(panel.working().devices.len(), 2);
+        // Story 9.2 review B: removing the source only QUEUES the removal —
+        // the edit is not committed yet, so nothing touches the store.
+        assert_eq!(panel.secret_jobs.pending(), &[id.as_str()]);
+        assert!(
+            fake.removes.lock().expect("removes").is_empty(),
+            "an unsaved removal must not delete the password yet"
+        );
+        // The save commits the edit — now the queued removal starts.
+        panel.on_save_result(Ok(()), ApplyReport::default());
+        assert!(panel.secret_jobs.pending().is_empty());
         // The removal runs on a worker thread; wait for it to report.
         for _ in 0..200 {
             panel.secret_jobs.poll();
@@ -2361,6 +2398,51 @@ mod tests {
         // The list edit reset the VNC editor (after_sources_edit); the job
         // survived it — that is why it lives outside the editor.
         assert_eq!(panel.vnc.bound(), None);
+    }
+
+    #[test]
+    fn undo_drops_the_queued_removal() {
+        // Story 9.2 review B: Undo puts the source back, so its password
+        // must survive — the queued removal is dropped, and a later save
+        // starts nothing for that id.
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.secret_jobs = jobs_with(std::sync::Arc::clone(&fake));
+        panel.working_mut().devices[0].ensure_id();
+        let id = panel.working_mut().devices[0].id.clone().expect("id assigned");
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert_eq!(panel.secret_jobs.pending(), &[id.as_str()]);
+        panel.apply_sources_action(SourcesAction::UndoRemove);
+        assert!(panel.secret_jobs.pending().is_empty(), "Undo drops the queued removal");
+        assert_eq!(panel.working().devices.len(), 3);
+        panel.on_save_result(Ok(()), ApplyReport::default());
+        panel.secret_jobs.poll();
+        assert!(fake.removes.lock().expect("removes").is_empty());
+    }
+
+    #[test]
+    fn discard_drops_the_queued_removal() {
+        // Story 9.2 review B: Discard throws the whole edit away — the
+        // removed source is back, so the queue is cleared and a later save
+        // starts nothing for that id.
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.secret_jobs = jobs_with(std::sync::Arc::clone(&fake));
+        panel.working_mut().devices[0].ensure_id();
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert!(!panel.secret_jobs.pending().is_empty());
+        panel.discard_edits();
+        assert!(panel.secret_jobs.pending().is_empty(), "Discard clears the queue");
+        assert_eq!(panel.working().devices.len(), 3);
+        panel.on_save_result(Ok(()), ApplyReport::default());
+        panel.secret_jobs.poll();
+        assert!(fake.removes.lock().expect("removes").is_empty());
     }
 
     #[test]
