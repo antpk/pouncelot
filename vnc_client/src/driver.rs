@@ -305,12 +305,22 @@ fn map_connect_error(err: VncLibraryError, host: &str) -> VncError {
             reason: "the server requires a password, but none is configured"
                 .to_string(),
         },
-        // RFB failure reason: 3.7/3.8 servers send a reason string when
-        // they refuse the security negotiation or the credentials.
-        VncLibraryError::General(reason) => VncError::LoginRefused {
-            host: host.to_string(),
-            reason,
-        },
+        // Row H (story 9.5): vnc-rs reuses `General` for both the server's
+        // refusal reason and its own internal failures. The known
+        // internal-failure strings become `Protocol`; anything else is the
+        // server's refusal reason (a 3.7/3.8 server sends a reason string
+        // when it refuses the security negotiation or the credentials) and
+        // stays a login refusal.
+        VncLibraryError::General(reason) => {
+            if is_library_internal_error(&reason) {
+                VncError::Protocol(reason)
+            } else {
+                VncError::LoginRefused {
+                    host: host.to_string(),
+                    reason,
+                }
+            }
+        }
         VncLibraryError::ArdAuthFailed(reason) => VncError::ArdLoginFailed {
             host: host.to_string(),
             reason,
@@ -343,6 +353,66 @@ fn map_connect_error(err: VncLibraryError, host: &str) -> VncError {
             "the connection broke during the handshake: {e}"
         )),
         other => VncError::Protocol(format!("{other:?}")),
+    }
+}
+
+/// Whether a [`VncLibraryError::General`] string is one of vnc-rs' own
+/// internal failures (story 9.5 review H) rather than a server refusal
+/// reason. The library reuses `General` for both, so a blanket mapping to
+/// "login refused" would misreport an unsupported security type, a string
+/// size limit, a closed channel, ARD randomness trouble or an unknown auth
+/// result as a wrong password. Checked against the exact strings vnc-rs
+/// 0.6.1 emits (`limits.rs`, `error.rs`, `connector.rs`, `auth.rs`,
+/// `security/ard/{dh,creds}.rs`).
+fn is_library_internal_error(reason: &str) -> bool {
+    reason == "VNC string exceeds size limit"
+        || reason == "Channel closed"
+        || reason == "Security type apart from Vnc Auth has not been implemented"
+        || reason.starts_with("ARD: no randomness available")
+        || reason.starts_with("Unknown authentication result")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Story 9.5 review H: the known library-internal `General` strings map
+    /// to `Protocol`; a server refusal reason stays a login refusal.
+    #[test]
+    fn general_internal_strings_map_to_protocol() {
+        let internal = [
+            "VNC string exceeds size limit",
+            "Channel closed",
+            "Security type apart from Vnc Auth has not been implemented",
+            "ARD: no randomness available: os error 5",
+            "Unknown authentication result: 7",
+        ];
+        for reason in internal {
+            let mapped = map_connect_error(
+                VncLibraryError::General(reason.to_string()),
+                "127.0.0.1",
+            );
+            assert!(
+                matches!(mapped, VncError::Protocol(_)),
+                "{reason:?} should map to Protocol, got {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn general_server_reason_stays_login_refused() {
+        // A 3.8 server's refusal reason is a real login refusal.
+        let mapped = map_connect_error(
+            VncLibraryError::General("access denied".to_string()),
+            "127.0.0.1",
+        );
+        match mapped {
+            VncError::LoginRefused { host, reason } => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(reason, "access denied");
+            }
+            other => panic!("expected a login refusal, got {other:?}"),
+        }
     }
 }
 
