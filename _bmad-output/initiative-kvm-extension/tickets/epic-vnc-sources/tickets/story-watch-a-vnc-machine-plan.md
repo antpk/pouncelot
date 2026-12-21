@@ -3,7 +3,7 @@ title: 'Watch a VNC machine'
 type: feature
 ticket: 2
 created: '2026-12-21'
-status: built
+status: in-progress
 baseline_revision: '438ad1067e60e949088f9863799b10421730dea1'
 route: full
 route_source: pinned
@@ -157,6 +157,7 @@ Pass 1 (lens quick, run by Opus, Qwen and Helium) over 438ad10..3994d0b, includi
 | N | Helium | The e2e test bypasses the capture loop and builds config in memory | medium | patch | Covered for the loop by A's helper tests; also parse the e2e config from YAML through `device_manager`'s loader |
 | O | Owner test (Mac, my-desktop) | Mac Screen Sharing streams at 1-2 fps: the driver lists Raw first in SetEncodings, and RFC 6143 treats the list as a preference order, so the server sends uncompressed pixels (up to 8 MB per 1080p update). The code comment claiming RFC 6143 requires Raw first is wrong (Raw is always implicitly allowed) | high | patch | `vnc_client/src/driver.rs` connector: order CopyRect, Zrle, then Raw last (keep the pseudo encodings, still no CursorPseudo); fix the comment; fake-server test asserts Zrle comes before Raw in the received list |
 | P | Owner test (Mac, my-desktop) | A VNC source parked on "no password saved" stays failed after the password is saved in Settings; only an app restart recovered | high | patch | After a successful password save ("Save password now" or the settings Save) for the source the feed is showing, un-park and retry it on the capture thread (same path as `reselect_restarts`); a pure-helper test plus a capture-loop-level test that a parked missing-password feed restarts after the save signal |
+| R | Owner test (QEMU VM via tunnel) | Uneven motion: the driver sends incremental requests on its own fixed 34 ms timer, unrelated to when updates arrive, so frames repeat or skip (probe on a 30 steps/s pattern: 240 one-step moves, 14 repeats, 29 skips in 285; driver 23-28 fps vs 31.7/s when the next request follows each update end) | medium | patch | `vnc_client/src/driver.rs` `stream_session`: keep one request outstanding — send the next incremental Refresh when `FramebufferUpdateEnd` arrives, but never sooner than `REFRESH_INTERVAL` after the previous request (E09-REQ-06 cap; wait out the remainder, don't skip). While a request is outstanding and nothing arrives, re-send it after a keepalive interval (1 s) so a dropped request or a static screen cannot stall the pull; keep the `REFRESH_TIMEOUT` / stop-watcher handling around `client.input`. Fake-server tests: requests follow update ends (no flood while one is outstanding: count requests over a window with a slow server), the 30/s cap holds with a fast server, and the keepalive re-request fires on a silent server |
 
 ## Design Notes
 
