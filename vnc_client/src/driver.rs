@@ -330,11 +330,24 @@ async fn run_session(
     // with a stuck key is not a source the window should type into.
     let (slot, gen, input_rx, _guard) = match input {
         Some((slot, gen)) => {
-            if let Err(e) = send_start_releases(&client, &slot, gen, &stop).await {
-                warn!("VNC driver for {host}:{port} failed to release stuck input: {e}");
-                record_error(&error_slot, &e);
-                send_latest(&tx_for_fail, &rx_for_fail, DriverMessage::Failed(e));
-                return;
+            // Story 9.3 review C4: a stop mid-way through the start
+            // releases leaves the held record intact — run the stop-path
+            // releases for whatever is still held and do NOT go online.
+            match send_start_releases(&client, &slot, gen, &stop).await {
+                Ok(InputSend::Sent) => {}
+                Ok(InputSend::Stopped) => {
+                    debug!(
+                        "VNC driver for {host}:{port} stopping mid start-of-connection releases: provider dropped"
+                    );
+                    release_on_stop(&client, Some(&slot), gen).await;
+                    return;
+                }
+                Err(e) => {
+                    warn!("VNC driver for {host}:{port} failed to release stuck input: {e}");
+                    record_error(&error_slot, &e);
+                    send_latest(&tx_for_fail, &rx_for_fail, DriverMessage::Failed(e));
+                    return;
+                }
             }
             match slot.go_online(gen) {
                 Some(rx) => {
@@ -677,6 +690,25 @@ mod tests {
         assert_eq!(session_interval(0), Duration::from_secs(1));
         assert_eq!(session_interval(500), Duration::from_secs(1) / 120);
     }
+
+    /// Story 9.3 review C16: the scale multiply saturates instead of
+    /// overflowing. A window position times a remote width large enough to
+    /// push the product past `u32::MAX` overflowed the old plain multiply —
+    /// a panic in debug builds, a wrap in release that would land the pointer
+    /// at a random spot. `saturating_mul` clamps the product so the call always
+    /// returns; the result is then clamped to the remote extent and cast to
+    /// `u16` exactly as before. (Normal-range scaling is covered by the
+    /// fake-server pointer tests; this pins only the overflow edge.)
+    #[test]
+    fn scale_pointer_saturates_instead_of_overflowing() {
+        // 65535 * 100_000 = 6_553_500_000 > u32::MAX: the overflow case the
+        // old plain multiply could not handle (a panic in debug builds, a wrap
+        // in release). `saturating_mul` clamps the product, so this call
+        // returns; the coordinate is then clamped to the remote extent and cast
+        // to `u16` exactly as before. Reaching the line below at all is the
+        // assertion — the old code overflowed here.
+        let (_rx, _ry) = scale_pointer(65535, 65535, 1_000, 1_000, 100_000, 100_000);
+    }
 }
 
 /// The event loop: batch events, keep the screen, hand out frames, and keep
@@ -740,7 +772,13 @@ async fn stream_session(
     // Story 9.3 task 3: the most recent pointer position the window sent in
     // remote-screen coordinates, so a button event can carry the position it
     // belongs to (matrix row "Buttons") and the slot's record stays fresh.
-    let mut last_pointer: Option<(u16, u16)> = None;
+    // Story 9.3 review C6: seed it from the slot's record — the position the
+    // window last sent, which survives reconnects — so a Buttons/Wheel or a
+    // ReleaseAll right after connect does not fall back to (0,0), the macOS
+    // hot corner plan P10 avoids.
+    let mut last_pointer: Option<(u16, u16)> = slot
+        .as_ref()
+        .and_then(|s| s.last_pointer(gen));
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -799,6 +837,11 @@ async fn stream_session(
                     return Ok(());
                 }
                 _ = tokio::time::sleep(REFRESH_TIMEOUT) => {
+                    // Story 9.3 review C9: a session that ends in error must
+                    // still release whatever it may have left held,
+                    // best-effort and bounded (the same 250 ms the stop path
+                    // uses).
+                    release_on_stop(&client, slot.as_deref(), gen).await;
                     return Err(VncError::Protocol(
                         "the server stopped responding".to_string(),
                     ));
@@ -820,6 +863,8 @@ async fn stream_session(
                 }
                 Err(e) => {
                     flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
+                    // Story 9.3 review C9: release before ending.
+                    release_on_stop(&client, slot.as_deref(), gen).await;
                     return Err(map_stream_error(e));
                 }
             }
@@ -885,7 +930,7 @@ async fn stream_session(
                         if let Some(slot) = slot.as_deref() {
                             slot.note_received(gen, batch.len());
                         }
-                        send_input_batch(
+                        if let Err(e) = send_input_batch(
                             &client,
                             slot.as_deref(),
                             gen,
@@ -894,7 +939,12 @@ async fn stream_session(
                             &stop,
                             batch,
                         )
-                        .await?;
+                        .await
+                        {
+                            // Story 9.3 review C9: release before ending.
+                            release_on_stop(&client, slot.as_deref(), gen).await;
+                            return Err(e);
+                        }
                     }
                     // The channel closed (the slot was ended or superseded):
                     // stop polling it and carry on view-only. A `None` here is
@@ -932,7 +982,11 @@ async fn stream_session(
                         }
                         UpdateProgress::Other => {}
                     }
-                    apply_event(&mut screen, event)?;
+                    if let Err(e) = apply_event(&mut screen, event) {
+                        // Story 9.3 review C9: release before ending.
+                        release_on_stop(&client, slot.as_deref(), gen).await;
+                        return Err(e);
+                    }
                 }
                 // Connection closed: flush the last complete picture (story
                 // 9.5 review E) and end cleanly.
@@ -942,6 +996,8 @@ async fn stream_session(
                 }
                 Err(e) => {
                     flush_last_frame(&mut screen, mid_update || !pixels_seen, &tx, &rx);
+                    // Story 9.3 review C9: release before ending.
+                    release_on_stop(&client, slot.as_deref(), gen).await;
                     return Err(map_stream_error(e));
                 }
             },
@@ -968,21 +1024,41 @@ enum SelectOutcome {
 /// path.
 const INPUT_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The outcome of one input send ([`send_input_event`]): the event was
+/// queued on the client ([`InputSend::Sent`]), or the provider was dropped
+/// mid-send and the event's fate is unknown ([`InputSend::Stopped`]).
+/// Story 9.3 review C4: callers must not treat the two alike — held
+/// records are only updated for a send that actually went out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputSend {
+    /// The event was queued on the client.
+    Sent,
+    /// The stop watcher won the race: the session is ending, and the event
+    /// may or may not have reached the server.
+    Stopped,
+}
+
 /// Send one input event, bounded by [`INPUT_SEND_TIMEOUT`] and watched for
 /// the provider being dropped. A stop while the send is in flight is not a
-/// failure — the session is ending anyway — so it resolves `Ok(())`.
+/// failure — the session is ending anyway — so it resolves
+/// [`InputSend::Stopped`] instead of `Ok(())` (story 9.3 review C4: the
+/// caller must know the event did not necessarily go out).
 async fn send_input_event(
     client: &vnc::VncClient,
     event: X11Event,
     stop: &AtomicBool,
-) -> Result<(), VncError> {
-    tokio::select! {
+) -> Result<InputSend, VncError> {
+    let outcome = tokio::select! {
         result = client.input(event) => result.map_err(map_stream_error),
-        _ = stop_watcher(stop) => Ok(()),
-        _ = tokio::time::sleep(INPUT_SEND_TIMEOUT) => Err(VncError::Protocol(
-            "the server stopped reading input".to_string(),
-        )),
-    }
+        _ = stop_watcher(stop) => return Ok(InputSend::Stopped),
+        _ = tokio::time::sleep(INPUT_SEND_TIMEOUT) => {
+            return Err(VncError::Protocol(
+                "the server stopped reading input".to_string(),
+            ))
+        }
+    };
+    outcome?;
+    Ok(InputSend::Sent)
 }
 
 /// Send one input event on the stop path: unlike [`send_input_event`],
@@ -1007,7 +1083,7 @@ async fn send_key(
     keysym: u32,
     down: bool,
     stop: &AtomicBool,
-) -> Result<(), VncError> {
+) -> Result<InputSend, VncError> {
     send_input_event(
         client,
         X11Event::KeyEvent(ClientKeyEvent { keycode: keysym, down }),
@@ -1024,7 +1100,7 @@ async fn send_pointer(
     y: u16,
     mask: u8,
     stop: &AtomicBool,
-) -> Result<(), VncError> {
+) -> Result<InputSend, VncError> {
     send_input_event(
         client,
         X11Event::PointerEvent(ClientMouseEvent {
@@ -1053,37 +1129,50 @@ async fn send_pointer(
 /// position risks the (0,0) hot corner plan P10 warns about. With no
 /// recorded position there is also no recorded drag, so no button is left
 /// down to lift.
+///
+/// Resolves [`InputSend::Stopped`] when the provider is dropped mid-way
+/// (story 9.3 review C4): the held record is left intact, the caller runs
+/// the stop-path releases for whatever is still held, and the generation
+/// never goes online.
 async fn send_start_releases(
     client: &vnc::VncClient,
     slot: &VncInputSlot,
     gen: u64,
     stop: &AtomicBool,
-) -> Result<(), VncError> {
+) -> Result<InputSend, VncError> {
     // A stale generation means a newer connection owns this source: send
     // nothing. `go_online` will keep this driver view-only.
     let held = match slot.held_state(gen) {
         Some(held) => held,
-        None => return Ok(()),
+        None => return Ok(InputSend::Sent),
     };
 
     // Modifiers first — a stuck Shift or Ctrl wraps every key that follows.
     for &keysym in START_RELEASE_MODIFIERS.iter() {
-        send_key(client, keysym, false, stop).await?;
+        if send_key(client, keysym, false, stop).await? == InputSend::Stopped {
+            return Ok(InputSend::Stopped);
+        }
     }
     // Then whatever ordinary keys the slot says may still be down.
     for &keysym in held.0.iter() {
-        send_key(client, keysym, false, stop).await?;
+        if send_key(client, keysym, false, stop).await? == InputSend::Stopped {
+            return Ok(InputSend::Stopped);
+        }
     }
     // Then lift every button with a mask-0 pointer event, at the last
     // position the slot recorded (plan P10: never (0,0) by default).
     if let Some((x, y)) = slot.last_pointer(gen) {
-        send_pointer(client, x, y, 0, stop).await?;
+        if send_pointer(client, x, y, 0, stop).await? == InputSend::Stopped {
+            return Ok(InputSend::Stopped);
+        }
     }
 
     // Everything the previous connection may have left down has now been
-    // released: clear the record so the slot starts clean.
+    // released: clear the record so the slot starts clean. Only after every
+    // release actually went out — a stop mid-way leaves the record for the
+    // stop path to release (story 9.3 review C4).
     slot.clear_held(gen);
-    Ok(())
+    Ok(InputSend::Sent)
 }
 
 /// Scale a window-relative pointer position to the remote screen (matrix
@@ -1092,8 +1181,12 @@ async fn send_start_releases(
 /// wrapping. Both reference and remote dimensions are non-zero here (the
 /// caller refuses degenerate sizes).
 fn scale_pointer(x: u16, y: u16, ref_w: u16, ref_h: u16, remote_w: u32, remote_h: u32) -> (u16, u16) {
-    let rx = u32::from(x) * remote_w / u32::from(ref_w);
-    let ry = u32::from(y) * remote_h / u32::from(ref_h);
+    // Story 9.3 review C16: `saturating_mul` — a huge server size times a
+    // large reference position must not overflow (the release profile runs
+    // with overflow checks off, and a wrap would land the pointer at a
+    // random position).
+    let rx = u32::from(x).saturating_mul(remote_w) / u32::from(ref_w);
+    let ry = u32::from(y).saturating_mul(remote_h) / u32::from(ref_h);
     let rx = rx.min(remote_w.saturating_sub(1)) as u16;
     let ry = ry.min(remote_h.saturating_sub(1)) as u16;
     (rx, ry)
@@ -1141,19 +1234,50 @@ async fn send_input_batch(
     // The button mask currently down, kept in step with the slot so a pointer
     // move during a drag carries it instead of silently lifting the button.
     let mut mask = slot.and_then(|s| s.held_state(gen)).map_or(0, |(_, m)| m);
+    // Story 9.3 review C6: the position a button or wheel event carries when
+    // no pointer position was ever recorded — the screen centre, never
+    // (0,0) (the macOS hot corner plan P10 avoids). With the screen size not
+    // known yet this is (0,0), the same fallback the old code used; input
+    // only arrives after the first `SetResolution` in practice.
+    let centre: (u16, u16) = (
+        (screen.width() / 2).min(u16::MAX as u32) as u16,
+        (screen.height() / 2).min(u16::MAX as u32) as u16,
+    );
 
     for message in coalesce_input(batch) {
+        // Story 9.3 review C5: once stop is set the session is ending, and
+        // a stale generation owns nothing — a newer connection took over
+        // the source. INV-2 says an old generation sends releases only, so
+        // key presses and button-downs are skipped entirely; the release
+        // commands below still go out (they clean up what this generation
+        // held before it went stale).
+        let stale =
+            stop.load(Ordering::Relaxed) || slot.is_some_and(|s| s.current_gen() != gen);
         match message {
             VncInput::Key { keysym, down } => {
                 if down {
-                    // Mark held BEFORE the send: `client.input` returns once
-                    // the event is queued, not once the server applied it.
+                    if stale {
+                        continue;
+                    }
+                    // Mark held only AFTER the send went out (story 9.3
+                    // review C4): `client.input` returns once the event is
+                    // queued, not once the server applied it, and a
+                    // `Stopped` send may not have been queued at all —
+                    // recording it would have the stop path release a key
+                    // that was never pressed.
+                    if send_key(client, keysym, true, stop).await? == InputSend::Stopped {
+                        break;
+                    }
                     if let Some(slot) = slot {
                         slot.record_key_held(gen, keysym);
                     }
-                    send_key(client, keysym, true, stop).await?;
                 } else {
-                    send_key(client, keysym, false, stop).await?;
+                    // A release still goes out on a stopping or stale
+                    // driver (INV-2 allows releases), but the held record
+                    // is cleared only after it actually went out (C4).
+                    if send_key(client, keysym, false, stop).await? == InputSend::Stopped {
+                        break;
+                    }
                     if let Some(slot) = slot {
                         slot.clear_key_held(gen, keysym);
                     }
@@ -1179,7 +1303,9 @@ async fn send_input_batch(
                 }
                 // Carry the mask currently down so a move during a drag does
                 // not lift the button.
-                send_pointer(client, rx, ry, mask, stop).await?;
+                if send_pointer(client, rx, ry, mask, stop).await? == InputSend::Stopped {
+                    break;
+                }
             }
             VncInput::Buttons { rfb_mask, pointer } => {
                 // The move that carried the position, if the channel was full
@@ -1200,12 +1326,31 @@ async fn send_input_batch(
                         }
                     }
                 }
-                let at = last_pointer.unwrap_or((0, 0));
+                // Story 9.3 review C5: a button-DOWN (non-zero mask) is a
+                // press — a stopping or stale driver never sends it. A
+                // mask-0 lift is a release and still goes out.
+                if stale && rfb_mask != 0 {
+                    continue;
+                }
+                // Story 9.3 review C6: never (0,0) — the screen centre when
+                // no position was recorded.
+                let at = last_pointer.unwrap_or(centre);
+                // Record the superset BEFORE the send (story 9.3 review
+                // C4): a `Stopped` send may or may not have reached the
+                // server, and the stop path must still lift every button
+                // that might be down.
+                mask |= rfb_mask;
+                if let Some(slot) = slot {
+                    slot.record_mask(gen, mask);
+                }
+                if send_pointer(client, at.0, at.1, rfb_mask, stop).await? == InputSend::Stopped {
+                    break;
+                }
+                // The send went out: the mask is exactly `rfb_mask` now.
                 mask = rfb_mask;
                 if let Some(slot) = slot {
                     slot.record_mask(gen, rfb_mask);
                 }
-                send_pointer(client, at.0, at.1, rfb_mask, stop).await?;
             }
             VncInput::Wheel { notches } => {
                 // RFB has no wheel message: press and release button 4 (up) or
@@ -1219,13 +1364,24 @@ async fn send_input_batch(
                 // (up) is mask 0x08 and button 5 (down) is 0x10 — the
                 // bare numbers 4 and 5 are the right and left+right
                 // buttons instead.
+                // A wheel notch presses a button (story 9.3 review C5):
+                // a stopping or stale driver never sends it.
+                if stale {
+                    continue;
+                }
                 let button: u8 = if notches > 0 { 0x08 } else { 0x10 };
                 let count = notches.unsigned_abs().min(10);
-                let at = last_pointer.unwrap_or((0, 0));
+                // Story 9.3 review C6: never (0,0) — the screen centre when
+                // no position was recorded.
+                let at = last_pointer.unwrap_or(centre);
                 for _ in 0..count {
                     let down_mask = mask | button;
-                    send_pointer(client, at.0, at.1, down_mask, stop).await?;
-                    send_pointer(client, at.0, at.1, mask, stop).await?;
+                    if send_pointer(client, at.0, at.1, down_mask, stop).await? == InputSend::Stopped {
+                        break;
+                    }
+                    if send_pointer(client, at.0, at.1, mask, stop).await? == InputSend::Stopped {
+                        break;
+                    }
                 }
             }
             VncInput::ReleaseKeys => {
@@ -1235,29 +1391,68 @@ async fn send_input_batch(
                 // buttons, and forgetting a drag here would leave the stop
                 // path (and the next connection's start releases) unable to
                 // lift the button (story 9.3 review C2).
+                // The releases go out even on a stopping or stale driver
+                // (INV-2), but the record is cleared only after every one
+                // actually went out (story 9.3 review C4) — a `Stopped`
+                // send leaves the keys recorded for the stop path.
                 if let Some(slot) = slot {
                     let (keys, _) = slot.held_state(gen).unwrap_or_default();
+                    let mut all_sent = true;
                     for keysym in keys {
-                        send_key(client, keysym, false, stop).await?;
+                        if send_key(client, keysym, false, stop).await? == InputSend::Stopped {
+                            all_sent = false;
+                            break;
+                        }
                     }
-                    slot.clear_held_keys(gen);
+                    if all_sent {
+                        slot.clear_held_keys(gen);
+                    }
                 }
             }
             VncInput::ReleaseAll => {
                 // Everything: modifiers, held keys and the button mask.
+                // The releases go out even on a stopping or stale driver
+                // (INV-2); the mask-0 lift goes BEFORE the record is
+                // cleared, and the record is cleared only after every send
+                // actually went out (story 9.3 review C4).
+                let mut all_sent = true;
                 for &keysym in START_RELEASE_MODIFIERS.iter() {
-                    send_key(client, keysym, false, stop).await?;
-                }
-                if let Some(slot) = slot {
-                    let (keys, _) = slot.held_state(gen).unwrap_or_default();
-                    for keysym in keys {
-                        send_key(client, keysym, false, stop).await?;
+                    if send_key(client, keysym, false, stop).await? == InputSend::Stopped {
+                        all_sent = false;
+                        break;
                     }
-                    slot.clear_held(gen);
                 }
-                mask = 0;
-                let at = last_pointer.unwrap_or((0, 0));
-                send_pointer(client, at.0, at.1, 0, stop).await?;
+                if all_sent {
+                    if let Some(slot) = slot {
+                        let (keys, _) = slot.held_state(gen).unwrap_or_default();
+                        for keysym in keys {
+                            if send_key(client, keysym, false, stop).await? == InputSend::Stopped {
+                                all_sent = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_sent {
+                    // Story 9.3 review C6: the mask-0 lift only matters when
+                    // a button may be down; with no button held there is
+                    // nothing to lift, and sending a pointer event anyway
+                    // would risk the (0,0) hot corner. When a button is held
+                    // and no position was recorded, lift at the screen
+                    // centre.
+                    if mask != 0 {
+                        let at = last_pointer.unwrap_or(centre);
+                        if send_pointer(client, at.0, at.1, 0, stop).await? == InputSend::Stopped {
+                            all_sent = false;
+                        }
+                    }
+                    mask = 0;
+                }
+                if all_sent {
+                    if let Some(slot) = slot {
+                        slot.clear_held(gen);
+                    }
+                }
             }
         }
     }
@@ -1275,14 +1470,23 @@ async fn release_on_stop(
     slot: Option<&VncInputSlot>,
     gen: u64,
 ) {
-    // The whole sequence is bounded; a timeout or a failed send ends it
-    // early without failing the session (the provider is already gone).
+    // Story 9.3 review C10: `held_state(gen) == None` means this generation
+    // is no longer the owner — a newer connection took over the source. On a
+    // shared X keyboard the old driver's 13 modifier releases could lift a
+    // key the new connection just pressed, so a stale driver sends nothing.
+    let Some(slot) = slot else {
+        debug!("VNC stop path: no input slot — nothing to release");
+        return;
+    };
+    let Some((keys, mask)) = slot.held_state(gen) else {
+        debug!("VNC stop path: generation {gen} is stale — sending nothing");
+        return;
+    };
+    // The whole sequence — releases AND the flush grace — runs under one
+    // [`STOP_RELEASE_TIMEOUT`] deadline (story 9.3 review C11): the old
+    // shape let the 50 ms grace run after the timeout, so the stop path
+    // could take 300 ms.
     let outcome = tokio::time::timeout(STOP_RELEASE_TIMEOUT, async {
-        let Some(slot) = slot else {
-            debug!("VNC stop path: no input slot — nothing to release");
-            return Ok(());
-        };
-        let (keys, mask) = slot.held_state(gen).unwrap_or_default();
         debug!(
             "VNC stop path: releasing {} held keys, mask {mask:#04x}",
             keys.len()
@@ -1305,6 +1509,9 @@ async fn release_on_stop(
             .await?;
         }
         if mask != 0 {
+            // Lifting a stuck button outranks the (0,0) hot-corner worry
+            // (plan P10): a position is recorded whenever a button went
+            // down, so this fallback is the rare no-position drag.
             let at = slot.last_pointer(gen).unwrap_or((0, 0));
             send_stop_input(
                 client,
@@ -1318,17 +1525,16 @@ async fn release_on_stop(
             .await?;
         }
         slot.clear_held(gen);
+        // Let vnc-rs' network task write the queued releases to the socket
+        // before the driver's runtime drops and cancels it (see
+        // [`STOP_FLUSH_GRACE`]). Inside the timeout so the grace counts
+        // against the same 250 ms bound (story 9.3 review C11).
+        tokio::time::sleep(STOP_FLUSH_GRACE).await;
         Ok::<(), VncError>(())
     })
     .await;
     match outcome {
-        Ok(Ok(())) => {
-            debug!("VNC stop path: releases sent");
-            // Let vnc-rs' network task write the queued releases to the
-            // socket before the driver's runtime drops and cancels it
-            // (see [`STOP_FLUSH_GRACE`]).
-            tokio::time::sleep(STOP_FLUSH_GRACE).await;
-        }
+        Ok(Ok(())) => debug!("VNC stop path: releases sent"),
         Ok(Err(e)) => warn!("VNC stop path: a release failed: {e}"),
         Err(_) => warn!("VNC stop path: the release sequence timed out"),
     }
