@@ -1247,13 +1247,17 @@ impl Default for VncConfig {
 
 impl VncConfig {
     /// Validate the VNC configuration values. Returns all validation
-    /// failures at once: the host must not be empty, and an Apple Remote
+    /// failures at once: the host must not be empty, the port must be a
+    /// real one (0 is not — story 9.2 review J), and an Apple Remote
     /// Desktop login requires a user name.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         if self.host.trim().is_empty() {
             errors.push("host must not be empty".to_string());
+        }
+        if self.port == 0 {
+            errors.push("port must be between 1 and 65535".to_string());
         }
         if self.login == VncLoginKind::Apple && self.user.trim().is_empty() {
             errors.push("user must not be empty for an apple login".to_string());
@@ -2510,6 +2514,21 @@ kvm:
         let mut pw = vnc;
         pw.login = VncLoginKind::Password;
         assert!(pw.validate().is_ok());
+    }
+
+    #[test]
+    fn vnc_config_validate_rejects_port_zero() {
+        // Story 9.2 review J: port 0 is not a valid VNC endpoint — the UI
+        // range starts at 1, and a hand-edited 0 in config.yaml is
+        // rejected here.
+        let mut vnc = VncConfig::default();
+        vnc.host = "192.168.1.99".to_string();
+        assert!(vnc.validate().is_ok(), "the default port is valid");
+        vnc.port = 0;
+        let errors = vnc.validate().unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("port")), "got: {:?}", errors);
+        vnc.port = 1;
+        assert!(vnc.validate().is_ok(), "port 1 is valid");
     }
 
     #[test]

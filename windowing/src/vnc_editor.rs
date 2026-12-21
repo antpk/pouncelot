@@ -635,7 +635,9 @@ pub fn render_vnc_editor(
                 ui.end_row();
                 ui.label(egui::RichText::new("Port").size(20.0 * s));
                 if ui
-                    .add(egui::DragValue::new(&mut vnc.port).range(6..=65535).speed(1.0))
+                    // Story 9.2 review J: the range starts at 1 — port 0 is
+                    // not a valid endpoint (VncConfig::validate rejects it).
+                    .add(egui::DragValue::new(&mut vnc.port).range(1..=65535).speed(1.0))
                     .changed()
                 {
                     changed = true;
