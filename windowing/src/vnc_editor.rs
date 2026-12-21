@@ -28,6 +28,7 @@
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 use std::time::Duration;
 
 use egui::Color32;
@@ -176,7 +177,6 @@ fn password_store_id(dev: &mut ConfigDevice) -> String {
 }
 
 /// Panel-owned UI and worker state of the VNC editor.
-#[derive(Debug)]
 pub struct VncEditor {
     backend: Arc<dyn PasswordBackend>,
     tx: Sender<Event>,
@@ -185,10 +185,26 @@ pub struct VncEditor {
     state: PasswordState,
     /// The password field's buffer. Never pre-filled from the store and
     /// cleared after a successful save: the stored password is never shown
-    /// again (INV-3).
-    password_text: String,
+    /// again (INV-3). Story 9.2 review I: held in a [`Zeroizing`] buffer —
+    /// the bytes are overwritten on drop, and the manual [`Debug`](std::fmt::Debug)
+    /// impl below redacts it.
+    password_text: Zeroizing<String>,
     /// The source index this state belongs to.
     bound: Option<usize>,
+}
+
+/// Story 9.2 review I: the typed password never reaches a Debug output —
+/// the field is redacted (the buffer itself is a [`Zeroizing`] one, zeroized
+/// on drop, whose own Debug is non-exhaustive too).
+impl std::fmt::Debug for VncEditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VncEditor")
+            .field("generation", &self.generation)
+            .field("state", &self.state)
+            .field("bound", &self.bound)
+            .field("password_text", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Default for VncEditor {
@@ -206,7 +222,7 @@ impl VncEditor {
             rx,
             generation: 0,
             state: PasswordState::Idle,
-            password_text: String::new(),
+            password_text: Zeroizing::new(String::new()),
             bound: None,
         }
     }
@@ -222,7 +238,7 @@ impl VncEditor {
 
     /// The password field's buffer (never holds a stored password).
     pub fn password_text(&self) -> &str {
-        &self.password_text
+        self.password_text.as_str()
     }
 
     /// A save or remove worker is running: the owner keeps repainting so
@@ -237,7 +253,9 @@ impl VncEditor {
     pub fn reset(&mut self) {
         self.generation += 1;
         self.state = PasswordState::Idle;
-        self.password_text.clear();
+        // Story 9.2 review I: a fresh buffer — the old one's bytes are
+        // zeroized as it drops (a plain clear() would leave them in place).
+        self.password_text = Zeroizing::new(String::new());
         self.bound = None;
     }
 
@@ -252,7 +270,9 @@ impl VncEditor {
         }
         self.generation += 1;
         self.state = PasswordState::Idle;
-        self.password_text.clear();
+        // Story 9.2 review I: a fresh buffer — the old one's bytes are
+        // zeroized as it drops.
+        self.password_text = Zeroizing::new(String::new());
         self.bound = Some(index);
     }
 
@@ -334,7 +354,9 @@ impl VncEditor {
                 }
                 match result {
                     Ok(()) => {
-                        self.password_text.clear();
+                        // Story 9.2 review I: a fresh buffer — the typed
+                        // password's bytes are zeroized as the old one drops.
+                        self.password_text = Zeroizing::new(String::new());
                         self.state = PasswordState::Saved;
                     }
                     Err(e) => self.state = save_failure_state(kind, &e),
@@ -680,7 +702,9 @@ fn render_password_section(
         // successful save. Typing does not mark the config dirty — the
         // password never goes into config.yaml (INV-3).
         ui.add(
-            egui::TextEdit::singleline(&mut editor.password_text)
+            // Story 9.2 review I: explicit deref — egui's TextBuffer is
+            // implemented for String, not for the Zeroizing wrapper.
+            egui::TextEdit::singleline(&mut *editor.password_text)
                 .id(egui::Id::new("vnc-editor-password-field"))
                 .password(true)
                 .hint_text("Enter the password")
@@ -953,6 +977,20 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_shows_the_typed_password() {
+        // Story 9.2 review I: the manual Debug impl redacts the field — a
+        // debug-formatted editor (logs, test panics) must not leak it.
+        let mut editor = editor_with(FakeBackend::new());
+        editor.sync_for(0);
+        editor.password_text = Zeroizing::new("hunter2".to_string());
+        let debug = format!("{editor:?}");
+        assert!(!debug.contains("hunter2"), "Debug redacts the typed password");
+        assert!(debug.contains("<redacted>"));
+        // The field is still readable through the getter.
+        assert_eq!(editor.password_text(), "hunter2");
+    }
+
+    #[test]
     fn password_store_id_assigns_once_and_is_stable() {
         let mut dev = vnc_device("mac.local");
         assert!(dev.id.is_none());
@@ -969,7 +1007,7 @@ mod tests {
         let backend = FakeBackend::new();
         let mut editor = editor_with(Arc::clone(&backend));
         editor.sync_for(0);
-        editor.password_text = "hunter2".to_string();
+        editor.password_text = Zeroizing::new("hunter2".to_string());
         editor.start_save(SecretStoreKind::Keyring, "abc123");
         assert_eq!(editor.state(), &PasswordState::Saving);
         // A second save while busy is ignored.
@@ -1001,7 +1039,7 @@ mod tests {
         backend.fail_save_with(|| SecretError::KeyringUnavailable { reason: "no provider".to_string() });
         let mut editor = editor_with(Arc::clone(&backend));
         editor.sync_for(0);
-        editor.password_text = "hunter2".to_string();
+        editor.password_text = Zeroizing::new("hunter2".to_string());
         editor.start_save(SecretStoreKind::Keyring, "abc123");
         settle(&mut editor);
         match editor.state() {
@@ -1020,7 +1058,7 @@ mod tests {
         backend.fail_save_with(|| SecretError::KeyringLocked);
         let mut editor = editor_with(backend);
         editor.sync_for(0);
-        editor.password_text = "hunter2".to_string();
+        editor.password_text = Zeroizing::new("hunter2".to_string());
         editor.start_save(SecretStoreKind::Keyring, "abc123");
         settle(&mut editor);
         assert!(matches!(editor.state(), PasswordState::KeyringTrouble(_)));
@@ -1080,7 +1118,7 @@ mod tests {
         let backend = FakeBackend::new();
         let mut editor = editor_with(backend);
         editor.sync_for(0);
-        editor.password_text = "hunter2".to_string();
+        editor.password_text = Zeroizing::new("hunter2".to_string());
         assert_eq!(editor.bound(), Some(0));
         // Same index: the field survives.
         editor.sync_for(0);
@@ -1097,7 +1135,7 @@ mod tests {
         let backend = FakeBackend::new();
         let mut editor = editor_with(Arc::clone(&backend));
         editor.sync_for(0);
-        editor.password_text = "hunter2".to_string();
+        editor.password_text = Zeroizing::new("hunter2".to_string());
         editor.start_save(SecretStoreKind::Keyring, "abc123");
         // Reset while the worker runs: the late result is dropped.
         editor.reset();
@@ -1124,10 +1162,12 @@ mod tests {
         let mut jobs = jobs_with(Arc::clone(&fake));
         jobs.start_remove("abc123");
         // Drain until the job reported (poll once is not enough if the
-        // worker has not sent yet).
+        // worker has not sent yet). Wait for BOTH store sweeps: the worker
+        // records keyring then file before it reports, so breaking on the
+        // first entry races the second one (story 9.2 review pass).
         for _ in 0..200 {
             jobs.poll();
-            if !fake.removed().is_empty() {
+            if fake.removed().len() >= 2 {
                 break;
             }
             std::thread::yield_now();

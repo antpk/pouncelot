@@ -24,6 +24,8 @@ input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
 png = "0.17"
 serde_yaml_ng = "0.10"
+# Story 9.2 review I: the VNC password field's buffer is zeroized on drop.
+zeroize = "1.9"
 # OS file notifications for the config watcher (ticket 12): inotify on Linux,
 # FSEvents on macOS. Watching the config directory (saves are tmp + rename),
 # no polling timer.

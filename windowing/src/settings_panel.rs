@@ -2454,9 +2454,11 @@ mod tests {
         panel.on_save_result(Ok(()), ApplyReport::default());
         assert!(panel.secret_jobs.pending().is_empty());
         // The removal runs on a worker thread; wait for it to report.
+        // Both store sweeps are recorded before the job reports, so wait
+        // for both entries — breaking on the first races the second.
         for _ in 0..200 {
             panel.secret_jobs.poll();
-            if !fake.removes.lock().expect("removes").is_empty() {
+            if fake.removes.lock().expect("removes").len() >= 2 {
                 break;
             }
             std::thread::yield_now();
