@@ -305,6 +305,27 @@ Plan review (before build), Helium (H) and Opus (O), 2026-12-21. All patched int
 | P13 | O12, H8 | Repeat guard across reconnects, `ref_w/h == 0`, adjacent-only coalescing, wheel burst errors | low | patch | Matrix rows and task 3/4 text |
 | P14 | H9 | `source_editor.rs` still says VNC is see-only; wrong line refs | low | patch | Task 5 editor change; Code Map refs corrected |
 
+Code review (after build, `git diff bc26951 6006c83`), Helium (H), Opus (O) and Qwen (Q), 2026-12-21. I verified each against the code. Route "fix" rows are fixed in the review-fix batch (C1-C15).
+
+| # | Source | Finding | Verdict | Route | Evidence/action |
+|---|--------|---------|---------|-------|-----------------|
+| C1 | H1, O1 | Wheel ORs button *numbers* 4/5 into the RFB mask: scroll up = right click, scroll down = left+right. Test pins the wrong values. (Q said it was correct.) | high | fix | vnc-rs writes `bottons` straight to the wire; RFB bit n-1 = button n. Use 0x08 / 0x10; fix the test |
+| C2 | H2, Q-M1 | `ReleaseKeys` arm calls `clear_held`, which also zeroes `held_mask`: a drag in progress is forgotten and later never lifted | high | fix | Add `clear_held_keys(gen)`; ReleaseKeys clears keys only. Test: ReleaseKeys while a button is held, then drop, mask-0 lift seen |
+| C3 | H3, O4 | `reconcile` calls `registry.remove(key)` for a removed target even when a new target (rename, shared host:port) uses the same key: the live sink is orphaned until restart | high | fix | Remove a key only when no target in the new list has that key. Test: rename a VNC source, slot_for(key) still returns the sink's slot |
+| C4 | H4, O2 | `send_input_event` returns Ok when the stop watcher wins (unbiased select): callers clear held records / record mask for releases that were never sent; start releases can clear the held set and go online after stop | medium | fix | Distinct `Stopped` outcome; update held records only after a real send (buttons: record `held|new` before, `new` after); once stop is set, releases go through `send_stop_input`; no `go_online` after a stop |
+| C5 | O3 | A stale or stopping driver can still drain buffered presses and send them unrecorded: INV-2 says old generations send releases only | medium | fix | Before each key press / button-down, skip it if stop is set or `slot.current_gen() != gen` |
+| C6 | H6, O6, Q-L2 | `stream_session` starts `last_pointer = None`; Buttons/Wheel/ReleaseAll fall back to (0,0) — the macOS hot corner P10 avoids | medium | fix | Seed from `slot.last_pointer(gen)`; with no position: Buttons/Wheel use the screen centre, ReleaseAll skips the pointer event when the mask is 0 (centre otherwise) |
+| C7 | O5 | `toggle_to_active` clears pending release flags unconditionally; for VNC that discards a refused release and leaves keys down | medium | fix | Keep pending flags when `!press_replaces_state()`. Test via RecordingSink |
+| C8 | H7 | `SetNetworkStatus(Streaming)` carries no source: a queued Streaming from VNC A can clear B's latch/state while B is still connecting | medium | fix | Clear the latch only if the active VNC sink is online (`queue_load().is_some()`); otherwise ignore |
+| C9 | Q-M2 | Session error paths (input send timeout, refresh timeout) end without releasing held keys/mask | medium | fix | Best-effort `release_on_stop` on the Err path, same 250 ms bound |
+| C10 | Q-L1 | A stale driver's stop path still sends the 13 modifier releases on its old connection; on a shared X keyboard this can lift a key the new connection just pressed | low | fix | `held_state(gen) == None` means not the owner: send nothing |
+| C11 | H8 | Stop path can take 300 ms (250 ms releases + 50 ms flush grace) | low | fix | Put the releases and the flush grace under one 250 ms deadline |
+| C12 | O7 | Shutdown never waits for driver stop-path releases | low | fix | Keep the driver thread's JoinHandle; on provider drop join for up to 300 ms (never longer) |
+| C13 | H5, O10, Q-tests | Stop-path tests assert entries already present from the start releases; switch test ignores whether the release was refused; fixed sleeps; `CONTROL_L = 0xffe4` is Control_R | low | fix | Snapshot event counts before drop and assert on the suffix; rename/fix constant; wait_until instead of sleeps where it decides the result |
+| C14 | O8 | `release_keys` retry releases the whole held set, incl. keys the user still holds | low | defer | Matches CH9329 semantics; only after a full channel. Revisit if seen in use |
+| C15 | O9 | A key press getting Disconnected now latches for CH9329 too | low | accept | Consistent with the mouse paths; harmless. Recorded as an INV-4 note |
+| C16 | Q-L3 | `scale_pointer` multiply could overflow with a huge server size | low | fix | `saturating_mul` |
+
 ## Design Notes
 
 - **Why a slot per source:** the sink is built by `KvmManager` on the window side when sources load; the driver is built on the capture thread per connection and replaced on every reconnect. The slot is the one object both hold for a source. The generation number plus a fresh channel per `go_online` makes INV-2 hold even when an old driver thread is still shutting down (provider drop does not join it).
