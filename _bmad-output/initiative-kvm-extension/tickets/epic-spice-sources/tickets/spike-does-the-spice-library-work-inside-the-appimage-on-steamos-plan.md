@@ -189,6 +189,5 @@ plugins was not tried.
 
 ## Still to do (not done here)
 
-- Run `spice-probe-minimal-x86_64.AppImage` on my-desktop (with the owner's go-ahead) against a SPICE server it can
-  reach, beside, not over, the working install. Record the result in the epic's Notes with the size numbers above.
+- ~~Run the probe on my-desktop~~ done 2026-12-21, see Verdict.
 - Decide with the owner: minimal custom build (recommended) or stock package; gst stub patch only if size matters.
