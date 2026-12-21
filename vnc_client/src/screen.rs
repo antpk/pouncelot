@@ -257,3 +257,271 @@ fn regions_overlap(
     ax < bx.saturating_add(bw) && bx < ax.saturating_add(aw)
         && ay < by.saturating_add(bh) && by < ay.saturating_add(ah)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
+    /// Fill a pixel buffer with a recognisable pattern; alpha deliberately
+    /// 0, the way servers send the padding byte.
+    fn pattern_pixels(count: usize) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            pixels.extend_from_slice(&[
+                (i % 256) as u8,
+                ((i * 7) % 256) as u8,
+                ((i * 13) % 256) as u8,
+                0, // padding alpha — must come out 255
+            ]);
+        }
+        pixels
+    }
+
+    fn pixel_at(data: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let start = (y * width + x) * 4;
+        [data[start], data[start + 1], data[start + 2], data[start + 3]]
+    }
+
+    #[test]
+    fn starts_empty_and_undirty() {
+        let mut screen = ScreenImage::new();
+        assert_eq!(screen.width(), 0);
+        assert_eq!(screen.height(), 0);
+        assert!(!screen.is_dirty());
+        assert!(screen.take_frame().is_none());
+    }
+
+    #[test]
+    fn set_size_clears_to_opaque_black_and_marks_dirty() {
+        let mut screen = ScreenImage::new();
+        screen.set_size(4, 3);
+        assert_eq!(screen.width(), 4);
+        assert_eq!(screen.height(), 3);
+        assert!(screen.is_dirty());
+
+        let (w, h, data) = screen.take_frame().expect("dirty screen hands out a frame");
+        assert_eq!((w, h), (4, 3));
+        assert_eq!(data.len(), 4 * 3 * 4);
+        for px in data.chunks_exact(4) {
+            assert_eq!(&px[..], &[0, 0, 0, 255]);
+        }
+        // Handing out the frame clears the dirty flag.
+        assert!(!screen.is_dirty());
+        assert!(screen.take_frame().is_none());
+    }
+
+    #[test]
+    fn same_size_set_size_keeps_pixels_and_stays_clean() {
+        let mut screen = ScreenImage::new();
+        screen.set_size(4, 3);
+        let (_, _, data) = screen.take_frame().unwrap();
+        assert_eq!(data.len(), 48);
+
+        // A re-announcement of the same size is not a picture change.
+        screen.set_size(4, 3);
+        assert!(!screen.is_dirty());
+        assert!(screen.take_frame().is_none());
+    }
+
+    #[test]
+    fn apply_raw_writes_pixels_with_alpha_255() {
+        let mut screen = ScreenImage::new();
+        screen.set_size(8, 8);
+        // One 4x4 rectangle of known pixels at (2, 3).
+        let pixels = pattern_pixels(16);
+        screen.apply_raw(rect(2, 3, 4, 4), &pixels);
+        assert!(screen.is_dirty());
+
+        let (w, h, data) = screen.take_frame().unwrap();
+        assert_eq!((w, h), (8, 8));
+        for (i, expected) in pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (i % 4, i / 4);
+            assert_eq!(
+                pixel_at(&data, 8, 2 + x, 3 + y),
+                [expected[0], expected[1], expected[2], 255]
+            );
+        }
+        // Pixels outside the rectangle keep the cleared opaque-black fill.
+        assert_eq!(pixel_at(&data, 8, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&data, 8, 7, 7), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn first_picture_64x48_matches_server_pixels() {
+        // Matrix row "First picture": 64x48 raw rectangle, bytes match the
+        // server's pixels as RGBA with alpha 255.
+        let mut screen = ScreenImage::new();
+        screen.set_size(64, 48);
+        let pixels = pattern_pixels(64 * 48);
+        screen.apply_raw(rect(0, 0, 64, 48), &pixels);
+
+        let (w, h, data) = screen.take_frame().unwrap();
+        assert_eq!((w, h), (64, 48));
+        assert_eq!(data.len(), 64 * 48 * 4);
+        for (i, expected) in pixels.chunks_exact(4).enumerate() {
+            assert_eq!(
+                pixel_at(&data, 64, i % 64, i / 64),
+                [expected[0], expected[1], expected[2], 255]
+            );
+        }
+    }
+
+    #[test]
+    fn partial_change_leaves_the_rest_of_the_frame_alone() {
+        // Matrix row "Partial change": one 8x8 rectangle changes; the rest
+        // of the frame is untouched.
+        let mut screen = ScreenImage::new();
+        screen.set_size(64, 48);
+        let first_pixels = pattern_pixels(64 * 48);
+        screen.apply_raw(rect(0, 0, 64, 48), &first_pixels);
+        let (_, _, first) = screen.take_frame().unwrap();
+
+        // Change a single 8x8 rectangle inside it.
+        let patch = pattern_pixels(64);
+        screen.apply_raw(rect(16, 24, 8, 8), &patch);
+        let (_, _, second) = screen.take_frame().unwrap();
+
+        for y in 0..48 {
+            for x in 0..64 {
+                let inside = (16..24).contains(&x) && (24..32).contains(&y);
+                let a = pixel_at(&first, 64, x, y);
+                let b = pixel_at(&second, 64, x, y);
+                if inside {
+                    assert_ne!(a, b, "pixel ({x},{y}) should have changed");
+                    assert_eq!(b[3], 255);
+                } else {
+                    assert_eq!(a, b, "pixel ({x},{y}) must be untouched");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_raw_out_of_bounds_is_ignored_not_a_panic() {
+        let mut screen = ScreenImage::new();
+        screen.set_size(8, 8);
+        // Consume the resize frame so "dirty" from here on means only what
+        // this test applies.
+        screen.take_frame();
+        let pixels = pattern_pixels(16);
+        // Entirely outside.
+        screen.apply_raw(rect(8, 8, 4, 4), &pixels);
+        assert!(!screen.is_dirty());
+        // Partially outside (6+4 > 8): the visible part is the top-left
+        // 2x2 of the rectangle — the first 2x2 pixels of the buffer.
+        screen.apply_raw(rect(6, 6, 4, 4), &pixels);
+        assert!(screen.is_dirty());
+        let (_, _, data) = screen.take_frame().unwrap();
+        assert_eq!(pixel_at(&data, 8, 6, 6), [pixels[0], pixels[1], pixels[2], 255]);
+        // Rect-local (1,1) is pattern pixel 5 (row-major, 4 columns).
+        assert_eq!(
+            pixel_at(&data, 8, 7, 7),
+            [pixels[5 * 4], pixels[5 * 4 + 1], pixels[5 * 4 + 2], 255]
+        );
+        assert_eq!(pixel_at(&data, 8, 0, 0), [0, 0, 0, 255]);
+        // Wrong pixel-buffer length: ignored, screen stays as it was.
+        screen.apply_raw(rect(0, 0, 4, 4), &[0u8; 10]);
+        assert!(!screen.is_dirty());
+    }
+
+    #[test]
+    fn apply_copy_moves_pixels_between_regions() {
+        // Matrix row "CopyRect".
+        let mut screen = ScreenImage::new();
+        screen.set_size(16, 8);
+        let left = pattern_pixels(64); // 8x8 at (0,0)
+        screen.apply_raw(rect(0, 0, 8, 8), &left);
+        screen.apply_copy(rect(8, 0, 8, 8), rect(0, 0, 8, 8));
+        let (_, _, data) = screen.take_frame().unwrap();
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(
+                    pixel_at(&data, 16, 8 + x, y),
+                    pixel_at(&data, 16, x, y),
+                    "copied pixel ({x},{y}) differs from the source"
+                );
+                assert_eq!(pixel_at(&data, 16, 8 + x, y)[3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_copy_with_overlap_uses_snapshot_semantics() {
+        // A one-column-overlapping copy must not smear: the destination
+        // region ends up holding the source region as it was before.
+        let mut screen = ScreenImage::new();
+        screen.set_size(8, 1);
+        let pixels = pattern_pixels(8);
+        screen.apply_raw(rect(0, 0, 8, 1), &pixels);
+        // Copy columns 0..4 onto columns 1..5 (overlap at columns 1..4).
+        screen.apply_copy(rect(1, 0, 4, 1), rect(0, 0, 4, 1));
+        let (_, _, data) = screen.take_frame().unwrap();
+        // Destination column i holds source column i from BEFORE the copy.
+        for i in 0..4 {
+            assert_eq!(
+                pixel_at(&data, 8, 1 + i, 0),
+                [pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2], 255],
+                "overlapping copy column {i} is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_copy_out_of_bounds_is_ignored_not_a_panic() {
+        let mut screen = ScreenImage::new();
+        screen.set_size(8, 8);
+        let pixels = pattern_pixels(64);
+        screen.apply_raw(rect(0, 0, 8, 8), &pixels);
+        assert!(screen.take_frame().is_some());
+        // Source outside the screen: ignored.
+        screen.apply_copy(rect(0, 0, 4, 4), rect(8, 8, 4, 4));
+        assert!(!screen.is_dirty());
+        // Destination rectangle smaller than the source is rejected.
+        screen.apply_copy(rect(0, 0, 2, 2), rect(0, 0, 4, 4));
+        assert!(!screen.is_dirty());
+        // The ignored copies left the image untouched: nothing new to
+        // hand out.
+        assert!(screen.take_frame().is_none());
+    }
+
+    #[test]
+    fn resize_replaces_the_frame() {
+        // Matrix row "Resize": server announces 32x24, next frame is 32x24.
+        let mut screen = ScreenImage::new();
+        screen.set_size(64, 48);
+        let pixels = pattern_pixels(64 * 48);
+        screen.apply_raw(rect(0, 0, 64, 48), &pixels);
+        let (_, _, before) = screen.take_frame().unwrap();
+        assert_eq!(before.len(), 64 * 48 * 4);
+
+        screen.set_size(32, 24);
+        let (w, h, after) = screen.take_frame().unwrap();
+        assert_eq!((w, h), (32, 24));
+        assert_eq!(after.len(), 32 * 24 * 4);
+        for px in after.chunks_exact(4) {
+            assert_eq!(&px[..], &[0, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn take_frame_only_hands_out_when_dirty() {
+        let mut screen = ScreenImage::new();
+        screen.set_size(4, 4);
+        assert!(screen.take_frame().is_some());
+        assert!(screen.take_frame().is_none());
+        assert!(screen.take_frame().is_none());
+        let pixels = pattern_pixels(4);
+        screen.apply_raw(rect(0, 0, 2, 2), &pixels);
+        assert!(screen.take_frame().is_some());
+        assert!(screen.take_frame().is_none());
+    }
+}
