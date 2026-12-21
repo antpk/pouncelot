@@ -702,11 +702,18 @@ fn try_start_vnc(
     // The password lives in the secret store, keyed by the source's
     // stable id (story 9.4). A device without an id cannot have one
     // stored; a `none` login never touches the store at all (story 9.2
-    // review F — vnc_feed::login_outcome would ignore it anyway).
+    // review F — vnc_feed::login_outcome would ignore it anyway). The
+    // configured store is tried first and the other one second (story
+    // 9.2 review E): the store choice does not move existing passwords,
+    // so one may sit in either.
     let stored = match device.id.as_deref() {
-        Some(id) if vnc.login != VncLoginKind::None => {
-            device_manager::SecretStore::new(app_config.secrets.store).and_then(|store| store.load(id))
-        }
+        Some(id) if vnc.login != VncLoginKind::None => vnc_feed::load_password_fallback(
+            app_config.secrets.store,
+            id,
+            |kind, id| {
+                device_manager::SecretStore::new(kind).and_then(|store| store.load(id))
+            },
+        ),
         _ => Ok(None),
     };
     let login = match vnc_feed::login_outcome(vnc.login, &vnc.user, stored) {

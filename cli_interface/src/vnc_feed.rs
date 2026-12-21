@@ -13,7 +13,7 @@
 //! (INV-3).
 
 use device_manager::{Password, SecretError};
-use pouncelot_config::VncLoginKind;
+use pouncelot_config::{SecretStoreKind, VncLoginKind};
 use vnc_client::{VncError, VncLogin};
 use windowing::NetworkFeedStatus;
 
@@ -164,6 +164,39 @@ pub fn login_outcome(
             };
             VncLoginOutcome::Ready(ready)
         }
+    }
+}
+
+/// Load the password for `id`, trying the configured store first and the
+/// other one second (story 9.2 review E): the store choice does not move
+/// existing passwords, so a password may sit in either one. The first hit
+/// wins; a clean miss in both stores is `Ok(None)`; if any store failed
+/// and neither had the password, the failure is reported — the caller
+/// retries a flaky store instead of parking on "missing password".
+///
+/// `load` is injected so the fallback order can be tested with a fake
+/// backend; production passes the real [`device_manager::SecretStore`].
+pub fn load_password_fallback(
+    configured: SecretStoreKind,
+    id: &str,
+    load: impl Fn(SecretStoreKind, &str) -> Result<Option<Password>, SecretError>,
+) -> Result<Option<Password>, SecretError> {
+    let other = match configured {
+        SecretStoreKind::Keyring => SecretStoreKind::File,
+        SecretStoreKind::File => SecretStoreKind::Keyring,
+    };
+    let first_error = match load(configured, id) {
+        Ok(Some(password)) => return Ok(Some(password)),
+        Ok(None) => None,
+        Err(e) => Some(e),
+    };
+    // The configured store has nothing (or failed): try the other one.
+    match load(other, id) {
+        Ok(Some(password)) => Ok(Some(password)),
+        // The other store has nothing too: a clean miss in both is
+        // Ok(None); the configured store's failure is reported instead.
+        Ok(None) => first_error.map_or(Ok(None), Err),
+        Err(e) => Err(e),
     }
 }
 
@@ -496,5 +529,114 @@ mod tests {
         assert!(!take_first_frame_publish(&mut published), "and no later frame either");
         published = false; // session ended / new session started
         assert!(take_first_frame_publish(&mut published), "new session publishes again");
+    }
+
+    // --- story 9.2 review E: the two-store password fallback -----------
+
+    /// A fake backend: records the order the stores were asked and returns
+    /// the scripted results, keyed by store.
+    /// A fake backend: records the order the stores were asked and returns
+    /// the scripted results per store. (SecretStoreKind is not `Hash`, so
+    /// the scripts are plain fields, not a map.)
+    struct FakeStores {
+        calls: std::sync::Mutex<Vec<SecretStoreKind>>,
+        keyring: Result<Option<String>, String>,
+        file: Result<Option<String>, String>,
+    }
+
+    impl FakeStores {
+        fn load_fn(
+            &self,
+        ) -> impl Fn(SecretStoreKind, &str) -> Result<Option<Password>, SecretError> + '_ {
+            |kind, _id| {
+                self.calls.lock().expect("calls").push(kind);
+                let scripted = match kind {
+                    SecretStoreKind::Keyring => &self.keyring,
+                    SecretStoreKind::File => &self.file,
+                };
+                match scripted {
+                    Ok(Some(s)) => Ok(Some(Password::new(s))),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(SecretError::KeyringUnavailable { reason: e.clone() }),
+                }
+            }
+        }
+    }
+
+    fn store_script(
+        keyring: Result<Option<&str>, String>,
+        file: Result<Option<&str>, String>,
+    ) -> FakeStores {
+        FakeStores {
+            calls: std::sync::Mutex::new(Vec::new()),
+            keyring: keyring.map(|o| o.map(String::from)),
+            file: file.map(|o| o.map(String::from)),
+        }
+    }
+
+    #[test]
+    fn fallback_uses_the_configured_store_first() {
+        // Story 9.2 review E: a hit in the configured store never touches
+        // the other one.
+        let stores = store_script(Ok(Some("pw")), Ok(None));
+        let result = load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn());
+        assert!(result.expect("load").is_some());
+        assert_eq!(stores.calls.lock().expect("calls").as_slice(), &[SecretStoreKind::Keyring]);
+    }
+
+    #[test]
+    fn fallback_tries_the_other_store_on_a_miss() {
+        // A clean miss in the configured store falls through to the other.
+        let stores = store_script(Ok(None), Ok(Some("pw")));
+        let result = load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn());
+        assert!(result.expect("load").is_some());
+        assert_eq!(
+            stores.calls.lock().expect("calls").as_slice(),
+            &[SecretStoreKind::Keyring, SecretStoreKind::File]
+        );
+        // The other direction: file configured, keyring second.
+        let stores = store_script(Ok(Some("pw")), Ok(None));
+        let result = load_password_fallback(SecretStoreKind::File, "abc", stores.load_fn());
+        assert!(result.expect("load").is_some());
+        assert_eq!(
+            stores.calls.lock().expect("calls").as_slice(),
+            &[SecretStoreKind::File, SecretStoreKind::Keyring]
+        );
+    }
+
+    #[test]
+    fn fallback_tries_the_other_store_on_a_failure() {
+        // A failed configured store (keyring unavailable, say) falls
+        // through to the other — a password saved there still connects.
+        let stores = store_script(Err("no provider".into()), Ok(Some("pw")));
+        let result = load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn());
+        assert!(result.expect("load").is_some());
+        assert_eq!(
+            stores.calls.lock().expect("calls").as_slice(),
+            &[SecretStoreKind::Keyring, SecretStoreKind::File]
+        );
+    }
+
+    #[test]
+    fn fallback_reports_a_clean_miss_as_none() {
+        // Both stores clean-miss: Ok(None) — the caller parks on "missing
+        // password", not on a store failure.
+        let stores = store_script(Ok(None), Ok(None));
+        let result = load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn());
+        assert!(result.expect("load").is_none());
+        assert_eq!(
+            stores.calls.lock().expect("calls").as_slice(),
+            &[SecretStoreKind::Keyring, SecretStoreKind::File]
+        );
+    }
+
+    #[test]
+    fn fallback_reports_a_store_failure() {
+        // A miss plus a failure anywhere is a failure — the caller retries
+        // instead of parking on "missing password".
+        let stores = store_script(Ok(None), Err("no provider".into()));
+        assert!(load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn()).is_err());
+        let stores = store_script(Err("no provider".into()), Ok(None));
+        assert!(load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn()).is_err());
     }
 }
