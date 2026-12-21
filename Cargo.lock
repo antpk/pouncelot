@@ -4675,6 +4675,7 @@ dependencies = [
  "crossbeam",
  "device_manager",
  "ffmpeg-next",
+ "flate2",
  "log",
  "pouncelot-types",
  "thiserror 2.0.18",

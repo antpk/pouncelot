@@ -33,3 +33,9 @@ core_pipeline = { path = "../core_pipeline" }
 pouncelot-types = { path = "../pouncelot-types" }
 # ffmpeg::Error only appears in the next_frame signature of the trait.
 ffmpeg-next = "9.1"
+
+[dev-dependencies]
+# zlib compression for the fake server's ZRLE update (story 9.5 review M).
+# Already in the tree transitively (vnc-rs decodes ZRLE with it), so this
+# only adds a direct test edge — nothing new is fetched.
+flate2 = "1"

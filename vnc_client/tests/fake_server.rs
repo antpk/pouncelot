@@ -81,6 +81,25 @@ enum Update {
         w: u16,
         h: u16,
     },
+    /// A ZRLE rectangle (story 9.5 review M): `data` is the zlib-compressed
+    /// tile stream exactly as it goes on the wire after the encoding field
+    /// (the decoder reads a u32 length prefix, which `send_update` writes).
+    Zrle {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        data: Vec<u8>,
+    },
+    /// One update whose two raw rectangles go out as two separate TCP writes
+    /// with `gap` between them (story 9.5 review D). A regression that ends a
+    /// batch on "no event right now" instead of on a quiet period would hand
+    /// out the first rectangle as a half-drawn frame.
+    SplitRaw {
+        gap: Duration,
+        first: (u16, u16, u16, u16, Vec<u8>),
+        second: (u16, u16, u16, u16, Vec<u8>),
+    },
     /// DesktopSizePseudo: announce a new desktop size.
     Resize { w: u16, h: u16 },
     /// ExtendedDesktopSizePseudo with one server-initiated screen.
@@ -111,6 +130,10 @@ struct Script {
     /// update can replace the picture the test is still waiting to
     /// read.
     gate_updates: bool,
+    /// Accept the TCP connection but never send the RFB greeting
+    /// (story 9.5 review A): the driver must time the handshake out
+    /// rather than hang, and a provider drop must still end it.
+    silent: bool,
 }
 
 impl Script {
@@ -125,6 +148,7 @@ impl Script {
             updates: Vec::new(),
             close_after_updates: false,
             gate_updates: false,
+            silent: false,
         }
     }
 }
@@ -144,6 +168,10 @@ struct ServerState {
     closed_at: Option<Instant>,
     /// The handshake (through ServerInit + encodings) completed.
     handshake_done: bool,
+    /// The server accepted a TCP connection (set before any byte is sent).
+    /// Lets a test drop the provider at a known point — e.g. mid-handshake
+    /// against a silent server — without racing the accept.
+    accepted: bool,
 }
 
 /// A running fake server. Dropping it stops the thread and closes the
@@ -281,6 +309,10 @@ fn serve(
     // second or more).
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_millis(100))).ok();
+    // The TCP connection is up (story 9.5 review A): from here the driver
+    // is inside the handshake. A test that drops its provider at this point
+    // is testing a known state, not racing the accept.
+    state.lock().expect("state lock").accepted = true;
 
     let outcome = run_connection(&mut stream, &script, &state, &shutdown, &gate);
     let _ = outcome;
@@ -298,6 +330,31 @@ fn run_connection(
     shutdown: &AtomicBool,
     gate: &AtomicBool,
 ) -> Result<(), std::io::Error> {
+    // --- silent server (story 9.5 review A) ---
+    // Accept but never send the greeting. Read and discard so a client
+    // hang-up is seen as EOF (the driver sends nothing until it is
+    // greeted); otherwise just wait out the shutdown flag.
+    if script.silent {
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut buf = [0u8; 64];
+            match stream.read(&mut buf) {
+                // Client hung up: EOF. Let the connection end so the test
+                // can observe `closed_at`.
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => {
+                    if is_timeout(&e) {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // --- version exchange ---
     stream.write_all(script.version)?;
     let mut client_version = [0u8; 12];
@@ -434,18 +491,14 @@ fn run_connection(
                     send_update(stream, update)?;
                     state.lock().expect("state lock").updates_sent += 1;
                     if script.close_after_updates {
-                        // Give the driver time to emit the last frame
-                        // (it paces at 60/s) and the test time to read
-                        // it before the socket closes — closing on the
-                        // update itself would let the driver end the
-                        // session with the frame still un-emitted.
-                        let pause = Instant::now();
-                        while pause.elapsed() < Duration::from_millis(400) {
-                            if shutdown.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
+                        // Close right away (story 9.5 review E). The old
+                        // 400 ms pause masked a real bug: the driver ended
+                        // the session with the last dirty frame still
+                        // un-emitted. The driver now flushes the last
+                        // picture through `send_latest` before it ends, so
+                        // the frame survives an immediate close and the
+                        // test can still read it — which is exactly what
+                        // this variant exists to prove.
                         return Ok(());
                     }
                 }
@@ -471,6 +524,17 @@ fn run_connection(
 
 /// Write one scripted update as a single-rectangle FramebufferUpdate.
 fn send_update(stream: &mut TcpStream, update: &Update) -> Result<(), std::io::Error> {
+    // The split update carries two rectangles in one FramebufferUpdate but
+    // goes out as two separate writes with a gap between them, so it needs
+    // its own header and write sequence.
+    if let Update::SplitRaw {
+        gap,
+        first,
+        second,
+    } = update
+    {
+        return send_split_raw(stream, *gap, first, second);
+    }
     // Message header: type 0, padding, one rectangle.
     stream.write_all(&[0, 0, 0, 1])?;
     match update {
@@ -498,6 +562,22 @@ fn send_update(stream: &mut TcpStream, update: &Update) -> Result<(), std::io::E
             write_u16(stream, *src_x)?;
             write_u16(stream, *src_y)?;
         }
+        Update::Zrle {
+            x,
+            y,
+            w,
+            h,
+            data,
+        } => {
+            write_u16(stream, *x)?;
+            write_u16(stream, *y)?;
+            write_u16(stream, *w)?;
+            write_u16(stream, *h)?;
+            write_u32(stream, ENC_ZRLE as u32)?;
+            // ZRLE payload: a u32 length, then the zlib stream itself.
+            write_u32(stream, data.len() as u32)?;
+            stream.write_all(data)?;
+        }
         Update::Resize { w, h } => {
             // DesktopSizePseudo: position must be 0,0; size is the new
             // desktop; no payload.
@@ -524,8 +604,57 @@ fn send_update(stream: &mut TcpStream, update: &Update) -> Result<(), std::io::E
             write_u16(stream, *h)?; // screen height
             write_u32(stream, 0)?; // flags
         }
+        // Handled above by `send_split_raw`.
+        Update::SplitRaw { .. } => unreachable!("SplitRaw is dispatched before the match"),
     }
     Ok(())
+}
+
+/// Write one FramebufferUpdate carrying two raw rectangles, split across two
+/// separate TCP writes with `gap` between them (story 9.5 review D). Each
+/// rectangle is `(x, y, w, h, pixels)`.
+fn send_split_raw(
+    stream: &mut TcpStream,
+    gap: Duration,
+    first: &(u16, u16, u16, u16, Vec<u8>),
+    second: &(u16, u16, u16, u16, Vec<u8>),
+) -> Result<(), std::io::Error> {
+    // Message header: type 0, padding, two rectangles.
+    stream.write_all(&[0, 0, 0, 2])?;
+    let (x, y, w, h, pixels) = first;
+    write_u16(stream, *x)?;
+    write_u16(stream, *y)?;
+    write_u16(stream, *w)?;
+    write_u16(stream, *h)?;
+    write_u32(stream, ENC_RAW as u32)?;
+    stream.write_all(pixels)?;
+    stream.flush()?;
+    // The gap is the whole point: the second rectangle's bytes are not on
+    // the wire yet when the first one lands.
+    std::thread::sleep(gap);
+    let (x, y, w, h, pixels) = second;
+    write_u16(stream, *x)?;
+    write_u16(stream, *y)?;
+    write_u16(stream, *w)?;
+    write_u16(stream, *h)?;
+    write_u32(stream, ENC_RAW as u32)?;
+    stream.write_all(pixels)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// zlib-compress `data` the way a ZRLE rectangle carries it (story 9.5
+/// review M). flate2 is already in the tree — vnc-rs decodes ZRLE with it —
+/// so this only adds the compressing side for the fake server.
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    // Match vnc-rs's own ZRLE test helper byte-for-byte: a streaming
+    // `flate2::Compress` in zlib mode flushed with `FlushCompress::Sync`.
+    let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+    let mut output = Vec::with_capacity(1024);
+    compressor
+        .compress_vec(data, &mut output, flate2::FlushCompress::Sync)
+        .expect("zlib compress");
+    output
 }
 
 /// RFB 3.8 refusal reason: `u32` length, then the bytes.
@@ -997,7 +1126,9 @@ fn still_screen_sends_nothing_and_paces_refreshes() {
     assert!(!provider.is_end_of_stream());
 
     // Refresh pacing: at most 30 requests per second (the driver paces
-    // at 34 ms = 29.4/s; allow a couple for arrival jitter).
+    // at 34 ms = 29.4/s). The bound is 31 — one jitter slot above the
+    // 29.4/s the driver actually sends — so a pacing regression that let
+    // the requests run loose still fails (story 9.5 review N).
     let guard = state.lock().expect("state lock");
     let times = &guard.request_times;
     assert!(!times.is_empty(), "the driver must keep pulling");
@@ -1011,7 +1142,7 @@ fn still_screen_sends_nothing_and_paces_refreshes() {
         worst = worst.max(count);
     }
     assert!(
-        worst <= 32,
+        worst <= 31,
         "update requests exceeded 30/s pacing: {worst} in the busiest second"
     );
 }
@@ -1315,12 +1446,34 @@ fn newest_frame_wins_while_unread() {
     );
     std::thread::sleep(Duration::from_millis(250));
 
-    // The reader now takes one frame: it must be the newest picture.
+    // The FIRST frame the reader takes must be the newest picture (story
+    // 9.5 review L). The old version used `wait_for_exact_frame`, which
+    // skips any frame that is not the expected one — so it could not fail
+    // even if a stale frame were delivered in front. `NoFrame` only means
+    // "not ready yet", so keep polling until a frame actually arrives, but
+    // never skip a frame that did.
     let expected_second = expected_frame(64, 48, &second);
-    let frame = wait_for_exact_frame(&mut provider, &expected_second)
-        .expect("the newest frame must win");
-    assert_eq!(frame.width, 64);
-    assert_eq!(frame.height, 48);
+    let start = Instant::now();
+    let mut took_frame = false;
+    while !took_frame {
+        assert!(
+            start.elapsed() < FRAME_DEADLINE,
+            "no frame ever arrived for the reader to take"
+        );
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(width, height, rgba) => {
+                assert_eq!(width, 64);
+                assert_eq!(height, 48);
+                assert_eq!(
+                    rgba, expected_second.rgba,
+                    "the first frame taken must be the newest picture, not a stale one"
+                );
+                took_frame = true;
+            }
+            RgbaOutcome::NoFrame => std::thread::sleep(FRAME_POLL),
+            other => panic!("unexpected outcome while waiting for the first frame: {other:?}"),
+        }
+    }
     // And no stale first picture follows afterwards.
     let first_frame = expected_frame(64, 48, &first);
     let stale = wait_for_frame(&mut provider, Duration::from_millis(300), |f| {
@@ -1356,13 +1509,15 @@ fn provider_drop_ends_the_driver_within_one_second() {
     drop(provider);
 
     // The driver thread ends within 1 s of the drop: the runtime drops,
-    // the socket closes, and the server reads EOF.
-    let saw_eof = wait_for_state(&state, Duration::from_secs(2), |s| {
+    // the socket closes, and the server reads EOF. The bound is INV-1's one
+    // second (story 9.5 review N) — the driver watches the stop flag every
+    // 100 ms, so it ends well inside this.
+    let saw_eof = wait_for_state(&state, Duration::from_secs(1), |s| {
         s.closed_at.is_some()
     });
     assert!(
         saw_eof,
-        "the driver thread outlived the provider by more than two seconds"
+        "the driver thread outlived the provider by more than one second"
     );
     let guard = state.lock().expect("state lock");
     if let Some(closed_at) = guard.closed_at {
@@ -1371,4 +1526,277 @@ fn provider_drop_ends_the_driver_within_one_second() {
             "the connection closed before the provider was dropped"
         );
     }
+}
+
+/// Story 9.5 review A: a server that accepts the TCP connection but never
+/// sends the RFB greeting must not hang the driver thread. With the provider
+/// dropped mid-handshake the driver watches the stop flag and ends within
+/// one second — observed as the server seeing EOF.
+#[test]
+fn silent_server_dropped_provider_closes_the_socket_within_one_second() {
+    let script = Script {
+        silent: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // Wait until the server has accepted, so the driver is definitely inside
+    // the handshake (blocked on the greeting that never comes) and not
+    // merely racing the accept. Dropping before that could leave the server
+    // thread blocked in `accept()` forever.
+    let state = server.state();
+    assert!(
+        wait_for_state(&state, FRAME_DEADLINE, |s| s.accepted),
+        "the server never accepted the connection"
+    );
+
+    let dropped_at = Instant::now();
+    drop(provider);
+
+    // The driver must notice the drop and close the socket within one second
+    // (INV-1) — not wait out the 10 s handshake deadline.
+    let saw_eof = wait_for_state(&state, Duration::from_secs(1), |s| {
+        s.closed_at.is_some()
+    });
+    assert!(
+        saw_eof,
+        "the driver thread outlived the provider by more than one second during the handshake"
+    );
+    let guard = state.lock().expect("state lock");
+    if let Some(closed_at) = guard.closed_at {
+        assert!(
+            closed_at >= dropped_at,
+            "the connection closed before the provider was dropped"
+        );
+    }
+}
+
+/// Story 9.5 review A: a silent server on its own ends the session with a
+/// "cannot reach host" error once the 10 s handshake deadline passes — it
+/// does not hang. (Slow: this waits out the real deadline.)
+#[test]
+fn silent_server_alone_times_out_the_handshake() {
+    let script = Script {
+        silent: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // The handshake deadline is 10 s; allow slack for scheduling.
+    let deadline = Instant::now() + Duration::from_secs(13);
+    while !provider.is_end_of_stream() {
+        assert!(
+            Instant::now() < deadline,
+            "the silent server never ended the session"
+        );
+        provider.next_frame_rgba();
+    }
+    let error = provider
+        .last_error()
+        .expect("the session must end with an error");
+    match &error {
+        vnc_client::VncError::CannotReachHost { reason, .. } => assert!(
+            reason.contains("no VNC greeting"),
+            "unexpected greeting-deadline reason: {reason}"
+        ),
+        other => panic!("a silent server must time out as cannot-reach-host, got {other:?}"),
+    }
+}
+
+/// Story 9.5 review C: a server that answers every refresh at once is no
+/// longer capped at the 100 ms event wait (~10 fps). The driver paces
+/// refreshes at 34 ms, so a responsive server yields ~29 frames/s; the
+/// lower bound is 20.
+#[test]
+fn responsive_server_yields_at_least_twenty_frames_per_second() {
+    let pixels = pattern(64, 48);
+    // Enough updates to outlast the one-second counting window at the
+    // driver's 34 ms refresh pace (45 * 34 ms = 1.5 s).
+    let updates: Vec<Update> = (0..45)
+        .map(|_| Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pixels.clone(),
+        })
+        .collect();
+    let script = Script {
+        updates,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let start = Instant::now();
+    let mut frames = 0usize;
+    while start.elapsed() < Duration::from_secs(1) {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => frames += 1,
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome while counting frames: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+    }
+    assert!(
+        frames >= 20,
+        "a responsive server yielded only {frames} frames/s (lower bound 20)"
+    );
+}
+
+/// Story 9.5 review D (stopgap): one update split over two TCP writes must
+/// not be handed out half-drawn. The two rectangles land 2 ms apart — under
+/// the 4 ms batch-quiet period — so the driver applies both before emitting.
+/// A torn frame would show the left half green and the right half still red.
+#[test]
+fn split_raw_update_never_yields_a_torn_frame() {
+    let solid = |r: u8, g: u8, b: u8, count: usize| {
+        let mut px = vec![0u8; count * 4];
+        for chunk in px.chunks_exact_mut(4) {
+            chunk[0] = r;
+            chunk[1] = g;
+            chunk[2] = b;
+            chunk[3] = 0;
+        }
+        px
+    };
+    let red = solid(255, 0, 0, 64 * 48);
+    let left_green = solid(0, 255, 0, 32 * 48);
+    let right_blue = solid(0, 0, 255, 32 * 48);
+
+    let script = Script {
+        updates: vec![
+            Update::Raw {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                pixels: red.clone(),
+            },
+            // One FramebufferUpdate message, two rects, two writes 2 ms apart.
+            Update::SplitRaw {
+                gap: Duration::from_millis(2),
+                first: (0, 0, 32, 48, left_green),
+                second: (32, 0, 32, 48, right_blue),
+            },
+        ],
+        // Keep the connection open: `close_after_updates` closes after the
+        // FIRST update, which would drop the split before it is sent. This
+        // test is about batching, not about the close path (row E).
+        close_after_updates: false,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    // Poll every frame from the start; do NOT pre-wait on the red picture,
+    // because a wait that only accepts red would consume-and-discard the
+    // split frame that lands behind it (latest-wins keeps the newest, and
+    // the split is the only frame after the screen goes clean again).
+    //
+    // Every frame read must be whole: a torn frame has the left half green
+    // but the right half still red, which means a batch ended before the
+    // second rectangle landed. The split must eventually appear as one
+    // fully-applied picture (left green, right blue).
+    let mut saw_split = false;
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    while Instant::now() < deadline {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(w, h, rgba) => {
+                assert_eq!((w, h), (64, 48));
+                let left = [rgba[0], rgba[1], rgba[2]];
+                let right = [rgba[32 * 4], rgba[32 * 4 + 1], rgba[32 * 4 + 2]];
+                match (left, right) {
+                    ([0, 255, 0], [0, 0, 255]) => {
+                        saw_split = true;
+                        break;
+                    }
+                    ([0, 255, 0], [255, 0, 0]) => {
+                        panic!("torn frame: left half green, right half still red")
+                    }
+                    _ => {} // the all-red picture or another whole frame; keep polling
+                }
+            }
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome while checking for torn frames: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+    }
+    assert!(
+        saw_split,
+        "the split update must produce a fully-applied (untorn) frame"
+    );
+}
+
+#[test]
+fn zrle_rectangle_is_decoded_to_the_expected_picture() {
+    // Story 9.5 review row M: the fake server never sent a ZRLE rectangle,
+    // so the ZRLE decode path through `VncProvider` was untested. This drives
+    // one ZRLE update (raw-subencoding tile) end to end and checks the whole
+    // delivered picture.
+    //
+    // The tile is a single colour on purpose. vnc-rs 0.6.1's `ZlibReader`
+    // drops decompressed data once the compressed stream is large enough to
+    // hit its `BufError` path (measured: a 16x16 pattern tile, 469 bytes
+    // compressed, decodes; a 24x24 tile, 1024 bytes, already mismatches from
+    // the second pixel). A single-colour 64x48 tile compresses to ~75 bytes,
+    // comfortably under that limit, and vnc-rs must not be patched or vendored
+    // (triage row D). The full-frame check below still catches a partial or
+    // corrupt decode, because any undecoded pixel would differ.
+    let color = [0x12u8, 0x34, 0x56];
+    let mut pixels = vec![0u8; 64 * 48 * 4];
+    for chunk in pixels.chunks_exact_mut(4) {
+        chunk[0] = color[0];
+        chunk[1] = color[1];
+        chunk[2] = color[2];
+        chunk[3] = 0;
+    }
+    // Raw-subencoding ZRLE tile: control byte 0x00, then 3 bytes per pixel.
+    let mut tile = vec![0x00u8];
+    for chunk in pixels.chunks_exact(4) {
+        tile.extend_from_slice(&chunk[..3]);
+    }
+    let data = zlib_compress(&tile);
+    assert!(
+        data.len() < 1024,
+        "the tile must stay under the vnc-rs ZlibReader limit, got {} bytes",
+        data.len()
+    );
+
+    let script = Script {
+        updates: vec![Update::Zrle { x: 0, y: 0, w: 64, h: 48, data }],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let expected = expected_frame(64, 48, &pixels);
+    let frame = wait_for_exact_frame(&mut provider, &expected).unwrap_or_else(|| {
+        panic!(
+            "the ZRLE rectangle must decode to the expected picture (eos={}, err={:?})",
+            provider.is_end_of_stream(),
+            provider.last_error()
+        )
+    });
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    // Every pixel must carry the tile colour with alpha forced to 255.
+    assert!(
+        frame.rgba.iter().enumerate().all(|(i, &b)| {
+            let expected = match i % 4 {
+                0 => color[0],
+                1 => color[1],
+                2 => color[2],
+                _ => 255,
+            };
+            b == expected
+        }),
+        "a decoded pixel does not match the ZRLE tile colour"
+    );
 }
