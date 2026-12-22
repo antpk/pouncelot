@@ -170,7 +170,9 @@ fn runtime_list_changed(running: &AppConfig, new: &AppConfig) -> bool {
     if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.renamed.is_empty() || diff.reordered {
         return true;
     }
-    let pipeline_changed = |old: &ConfigDevice, kept: &ConfigDevice| !same_pipeline_config(old, kept);
+    let pipeline_changed = |old: &ConfigDevice, kept: &ConfigDevice| {
+        !same_pipeline_config(old, kept) || driver_id_changed(old, kept)
+    };
     let (old_rt, new_rt) = (runtime_devices(running), runtime_devices(new));
     old_rt.iter().any(|o| {
         let kept = new_rt.iter().find(|n| {
@@ -552,6 +554,16 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     rest == *a
 }
 
+/// True when the id of a VNC or SPICE source changed, which a first saved
+/// password does. The capture thread finds the password and the input slot
+/// by that id, so the source must be started again with the new one.
+fn driver_id_changed(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    match b.kind() {
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => a.id != b.id,
+        SourceKind::Capture | SourceKind::GameStream(_) => false,
+    }
+}
+
 /// Compare two device lists (only enabled sources count, in order). `active`
 /// is the running active source's name in `old`.
 pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&str>) -> SourceDiff {
@@ -727,8 +739,9 @@ pub enum CaptureCommand {
     /// until the app restarts. This command carries the id so the capture
     /// thread can un-park and retry the feed whose source owns it. It is
     /// independent of the switch/apply ordering: every one is kept, in
-    /// order.
-    RetrySource { id: String },
+    /// order. `name` is the source's name in the runtime list: that list may
+    /// not know the id yet, or know one whose edit was discarded.
+    RetrySource { id: String, name: String },
 }
 
 /// What the capture thread does with its running pipeline after an
@@ -772,7 +785,7 @@ pub fn plan_capture_apply(
             .renamed
             .iter()
             .any(|(from, to)| *from == o.name && *to == n.name);
-    if same_source && same_pipeline_config(o, n) {
+    if same_source && same_pipeline_config(o, n) && !driver_id_changed(o, n) {
         CaptureApply::Retarget(active)
     } else {
         CaptureApply::Recreate(active)
@@ -793,15 +806,15 @@ pub fn latest_apply(
 ) -> (
     Vec<(usize, u64)>,
     Option<(u64, Vec<ConfigDevice>, Option<usize>)>,
-    Vec<String>,
+    Vec<(String, String)>,
 ) {
     let mut best: Option<(u64, usize, Vec<ConfigDevice>, Option<usize>)> = None; // (epoch, position, devices, active)
     let mut switches: Vec<(usize, usize, u64)> = Vec::new(); // (position, index, seq)
-    let mut retries: Vec<String> = Vec::new();
+    let mut retries: Vec<(String, String)> = Vec::new();
     for (pos, cmd) in cmds.into_iter().enumerate() {
         match cmd {
             CaptureCommand::Switch { feed, seq } => switches.push((pos, feed, seq)),
-            CaptureCommand::RetrySource { id } => retries.push(id),
+            CaptureCommand::RetrySource { id, name } => retries.push((id, name)),
             CaptureCommand::ApplySources { epoch, devices, active } => {
                 let keeps = match &best {
                     Some((best_epoch, ..)) => epoch >= *best_epoch,
@@ -1719,6 +1732,29 @@ mod tests {
         assert_eq!(plan_capture_apply(&new, Some(5), &new, Some(0)), CaptureApply::Recreate(0));
     }
 
+    /// A first saved password gives the source an id. Whether the source is
+    /// on screen or not, the capture thread has to learn it.
+    #[test]
+    fn a_new_id_reaches_the_capture_thread_for_driver_sources_only() {
+        let mut spice = dev("VM", "");
+        spice.spice = Some(pouncelot_config::SpiceConfig { host: "vm".into(), ..Default::default() });
+        let mut vnc = dev("Mac", "");
+        vnc.vnc = Some(pouncelot_config::VncConfig { host: "mac".into(), ..Default::default() });
+        for (source, starts_again) in [(spice, true), (vnc, true), (dev("Card", "a"), false)] {
+            let mut with_id = source.clone();
+            with_id.ensure_id();
+            let (old, new) = (cfg(vec![dev("PC", "p"), source]), cfg(vec![dev("PC", "p"), with_id]));
+            assert_eq!(runtime_list_changed(&old, &new), starts_again);
+            let step = plan_capture_apply(&old.devices, Some(1), &new.devices, Some(1));
+            assert_eq!(step == CaptureApply::Recreate(1), starts_again, "{step:?}");
+            // Another source on screen goes on undisturbed.
+            assert_eq!(
+                plan_capture_apply(&old.devices, Some(0), &new.devices, Some(0)),
+                CaptureApply::Retarget(0)
+            );
+        }
+    }
+
     #[test]
     fn capture_apply_reorder_only_retargets() {
         let old = vec![dev("PC", "a"), dev("Console", "b"), dev("Third", "c")];
@@ -1831,15 +1867,15 @@ mod tests {
     fn latest_apply_keeps_retry_signals_in_order() {
         let d = vec![dev("PC", "a")];
         let cmds = vec![
-            CaptureCommand::RetrySource { id: "one".into() },
+            CaptureCommand::RetrySource { id: "one".into(), name: "n".into() },
             apply(1, d, Some(0)),
-            CaptureCommand::RetrySource { id: "two".into() },
-            CaptureCommand::RetrySource { id: "three".into() },
+            CaptureCommand::RetrySource { id: "two".into(), name: "n".into() },
+            CaptureCommand::RetrySource { id: "three".into(), name: "n".into() },
         ];
         let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert!(kept.is_some());
-        assert_eq!(retries, vec!["one", "two", "three"]);
+        assert_eq!(retries, ["one", "two", "three"].map(|id| (id.to_string(), "n".to_string())));
     }
 
     /// Story 9.2 review P: a retry signal alone (no apply, no switch) is
@@ -1847,11 +1883,11 @@ mod tests {
     /// signal.
     #[test]
     fn latest_apply_retry_signal_without_apply() {
-        let cmds = vec![CaptureCommand::RetrySource { id: "abc".into() }];
+        let cmds = vec![CaptureCommand::RetrySource { id: "abc".into(), name: "n".into() }];
         let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert_eq!(kept, None);
-        assert_eq!(retries, vec!["abc"]);
+        assert_eq!(retries, [("abc".to_string(), "n".to_string())]);
     }
 
     // ---- story 9.2 review P: the password-save retry signal ----

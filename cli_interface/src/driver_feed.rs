@@ -458,25 +458,18 @@ pub fn reselect_restarts(
 /// Whether a successful password save (story 9.2 review P) must restart
 /// the current feed.
 ///
-/// Only VNC feeds carry a saved password — GameStream behaviour is
-/// unchanged. The feed restarts when its source owns the saved id: the
-/// id equal to the device's, or unset — the id was only just assigned by
-/// this very save (the first password save assigns it) and the capture
-/// thread's list has not seen it yet; the caller attaches the id from
-/// the signal so the password lookup finds it. The window only signals
-/// when the saved source is the source the current feed shows
-/// ([`windowing::live_apply::saved_source_is_current`]), so an unset id
-/// here is that same source.
-pub fn password_saved_restarts(is_driver: bool, device_id: Option<&str>, saved_id: &str) -> bool {
-    if !is_driver {
-        return false;
-    }
-    match device_id {
-        // The feed's source is the one the password was saved under.
-        Some(id) => id == saved_id,
-        // The id arrived with the signal itself (see above).
-        None => true,
-    }
+/// Only driver feeds (VNC, SPICE) carry a saved password. The feed restarts
+/// when its source has the saved id, or the name the window sent with it:
+/// the first password save assigns the id, so this thread's list has none
+/// yet, or one from an edit the user discarded. The window only signals for
+/// the source on screen ([`windowing::live_apply::saved_source_is_current`]);
+/// the caller then takes over the id, so the password lookup finds it.
+pub fn password_saved_restarts(
+    is_driver: bool,
+    (device_id, device_name): (Option<&str>, &str),
+    (saved_id, saved_name): (&str, &str),
+) -> bool {
+    is_driver && (device_id == Some(saved_id) || device_name == saved_name)
 }
 
 /// The end of a session that was still running when a new password was saved
@@ -1003,20 +996,22 @@ mod tests {
     fn password_save_never_touches_gamestream() {
         // GameStream feeds carry no saved password: the signal changes
         // nothing, whatever the ids say.
-        assert!(!password_saved_restarts(false, Some("src-1"), "src-1"));
-        assert!(!password_saved_restarts(false, None, "src-1"));
+        assert!(!password_saved_restarts(false, (Some("src-1"), "PC"), ("src-1", "PC")));
+        assert!(!password_saved_restarts(false, (None, "PC"), ("src-1", "PC")));
     }
 
     #[test]
     fn password_save_restarts_the_feed_whose_source_owns_the_id() {
         // The feed's source is the saved one.
-        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
+        assert!(password_saved_restarts(true, (Some("src-1"), "Old name"), ("src-1", "PC")));
         // A different source's password was saved: leave this feed alone.
-        assert!(!password_saved_restarts(true, Some("src-2"), "src-1"));
+        assert!(!password_saved_restarts(true, (Some("src-2"), "Other"), ("src-1", "PC")));
         // The id was only just assigned by this very save: the capture
         // thread's list has not seen it yet — restart (the caller
         // attaches the id from the signal).
-        assert!(password_saved_restarts(true, None, "src-1"));
+        assert!(password_saved_restarts(true, (None, "PC"), ("src-1", "PC")));
+        // This thread still has the id of a discarded edit.
+        assert!(password_saved_restarts(true, (Some("gone"), "PC"), ("src-1", "PC")));
     }
 
     #[test]

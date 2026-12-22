@@ -14,12 +14,18 @@
 //! PEM certificate markers. A relative path is refused here too, mirroring
 //! the config rule that `ca_file` must be absolute.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 /// The most the worker reads: a CA bundle is a text file of a few
 /// kilobytes; anything bigger is not one we read.
 const MAX_CA_BYTES: u64 = 1024 * 1024;
+
+/// How often a file that cannot be used is checked again: the user may put
+/// it right without touching the path.
+pub const RECHECK_AFTER: Duration = Duration::from_secs(2);
 
 /// What the worker found about the CA file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,14 +55,17 @@ fn check_file(path: &Path) -> CaCheck {
     if !meta.is_file() {
         return CaCheck::Bad("not a file".to_string());
     }
-    if meta.len() > MAX_CA_BYTES {
+    // Bundles carry comments in any encoding; only the marker lines matter.
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_CA_BYTES + 1).read_to_end(&mut bytes));
+    if let Err(e) = read {
+        return CaCheck::Bad(format!("the file cannot be read: {e}"));
+    }
+    if bytes.len() as u64 > MAX_CA_BYTES {
         return CaCheck::Bad("the file is too large".to_string());
     }
-    // Bundles carry comments in any encoding; only the marker lines matter.
-    let text = match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) => return CaCheck::Bad(format!("the file cannot be read: {e}")),
-    };
+    let text = String::from_utf8_lossy(&bytes);
     let holds_certificate = text.lines().any(|line| {
         let trimmed = line.trim();
         trimmed == "-----BEGIN CERTIFICATE-----"
@@ -95,6 +104,8 @@ pub struct CaChecker {
     result: CaCheck,
     /// A worker is running (its reply has not been polled yet).
     busy: bool,
+    /// When a [`CaCheck::Bad`] file is checked again.
+    recheck_at: Option<Instant>,
 }
 
 impl Default for CaChecker {
@@ -106,6 +117,7 @@ impl Default for CaChecker {
             wanted: None,
             result: CaCheck::Unchecked,
             busy: false,
+            recheck_at: None,
         }
     }
 }
@@ -127,8 +139,16 @@ impl CaChecker {
             _ => false,
         };
         if unchanged {
+            // The old verdict stays on screen while the file is read again.
+            if !self.busy && self.recheck_at.is_some_and(|at| Instant::now() >= at) {
+                if let Some(path) = path {
+                    self.recheck_at = None;
+                    self.start_worker(source, path);
+                }
+            }
             return;
         }
+        self.recheck_at = None;
         self.wanted = path.map(|path| (source, path.to_path_buf()));
         match path {
             None => {
@@ -155,6 +175,8 @@ impl CaChecker {
                 None => false,
             };
             if wanted {
+                self.recheck_at = matches!(reply.result, CaCheck::Bad(_))
+                    .then(|| Instant::now() + RECHECK_AFTER);
                 self.result = reply.result;
             }
         }
@@ -356,6 +378,24 @@ mod tests {
             assert_eq!(checker.state(), &CaCheck::Ok);
             assert!(!checker.is_busy());
         }
+    }
+
+    #[test]
+    fn a_file_put_right_in_place_is_noticed() {
+        let dir = temp_dir();
+        let path = dir.path().join("ca.pem");
+        let mut checker = CaChecker::default();
+        checker.want(0, Some(&path));
+        settle(&mut checker);
+        assert!(matches!(checker.state(), CaCheck::Bad(_)));
+        write_file(&path, "-----BEGIN CERTIFICATE-----\n");
+        checker.want(0, Some(&path));
+        assert!(!checker.is_busy(), "not checked again at once");
+        checker.recheck_at = Some(Instant::now());
+        checker.want(0, Some(&path));
+        assert!(matches!(checker.state(), CaCheck::Bad(_)), "the old verdict stays meanwhile");
+        wait_idle(&mut checker);
+        assert_eq!(checker.state(), &CaCheck::Ok);
     }
 
     #[test]

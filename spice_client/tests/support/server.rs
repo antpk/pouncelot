@@ -78,7 +78,7 @@ impl Server {
         };
         let spice = format!("{ports},addr=127.0.0.1,{options}");
         let log = std::fs::File::create(&log_path).expect("create the QEMU output file");
-        let mut child = Command::new("qemu-system-x86_64")
+        let child = Command::new("qemu-system-x86_64")
             .args([
                 "-display",
                 "none",
@@ -98,13 +98,15 @@ impl Server {
             .stderr(Stdio::from(log))
             .spawn()
             .expect("start qemu-system-x86_64 — is QEMU installed?");
-        wait_ready(&mut child, port, &log_path);
-        Server {
+        // Built before the wait: its Drop kills QEMU when the wait fails.
+        let mut server = Server {
             child,
             port,
             tls_port,
             dir,
-        }
+        };
+        wait_ready(&mut server.child, port, &log_path);
+        server
     }
 }
 

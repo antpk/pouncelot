@@ -74,12 +74,17 @@ mod tests {
         let handle = started
             .driver_error
             .expect("the handle was taken at start");
-        let (width, height, y_plane, _uv_plane) = wait_frame(&mut started.capture, "S1");
-        assert!(width > 0 && height > 0, "the frame has a size: {width}x{height}");
-        assert!(
-            y_plane.iter().any(|&value| value != y_plane[0]),
-            "the luma plane is one single value — not a picture"
-        );
+        // SPICE frames are RGBA. The first one may still be blank: wait for
+        // one whose pixels differ.
+        let deadline = Instant::now() + FRAME_DEADLINE;
+        loop {
+            let (width, height, rgba, _) = wait_frame(&mut started.capture, "S1");
+            assert_eq!(rgba.len(), (width * height * 4) as usize, "{width}x{height}");
+            if rgba.chunks_exact(4).any(|pixel| pixel != &rgba[..4]) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "only blank pictures arrived");
+        }
         assert!(handle.is_connected(), "the display channel must be open");
         assert_eq!(
             handle.last_error_text(),
@@ -249,6 +254,33 @@ mod tests {
         wait_frame(&mut started.capture, "S8 after the restart");
     }
 
+    /// Row S11: QEMU drops its first viewer when a second one connects.
+    /// Three such losses soon after a picture park the source.
+    #[test]
+    #[ignore = "starts a local QEMU"]
+    fn s11_another_viewer_takes_the_screen_three_times() {
+        let server = Server::start("disable-ticketing=on", false);
+        let config = spice_config(&format!(
+            "    spice:\n      host: 127.0.0.1\n      port: {}\n      login: none\n",
+            server.port
+        ));
+        let mut session = crate::spice_session::SpiceSession::default();
+        for loss in 1..=3 {
+            let mut ours = start(&config);
+            wait_frame(&mut ours.capture, "S11, our session");
+            session.frame(Instant::now());
+            let mut other = start(&config);
+            wait_frame(&mut other.capture, "S11, the other viewer");
+            wait_end_of_stream(&mut ours.capture, "S11, our session after the other one");
+            let end = ours.driver_error.expect("the handle was taken at start").session_end_action();
+            let action = session.ended(Instant::now(), end);
+            assert_eq!(action.parks(), loss == 3, "loss {loss}: {action:?}");
+            if loss == 3 {
+                assert_eq!(action, DriverFeedAction::Park(NetworkFeedStatus::ScreenBusy));
+            }
+        }
+    }
+
     /// Switching away while connecting: a TCP listener that accepts and
     /// never answers (the kernel completes the connections into the
     /// backlog; nothing ever reads or replies), so the session hangs in
@@ -267,6 +299,8 @@ mod tests {
         // Let the session reach the handshake, so the drop happens
         // against a live, unanswered connection.
         std::thread::sleep(Duration::from_millis(300));
+        let handle = started.driver_error.as_ref().expect("the handle was taken at start");
+        assert_eq!(handle.last_error_text(), None, "the session must still be connecting");
         let begin = Instant::now();
         drop(started.capture);
         let elapsed = begin.elapsed();

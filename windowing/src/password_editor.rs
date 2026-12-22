@@ -201,8 +201,7 @@ pub struct PasswordEditor {
     /// succeeded, queued for the owner (the window) to relay to the capture
     /// thread — a parked feed must retry its source once the password it
     /// was missing exists. Drained by [`PasswordEditor::take_saved_ids`];
-    /// [`PasswordEditor::reset`] drops the queue (an abandoned save must not
-    /// signal a retry).
+    /// a reset keeps the queue, because the passwords are stored.
     saved_ids: Vec<String>,
 }
 
@@ -288,9 +287,6 @@ impl PasswordEditor {
         // zeroized as it drops (a plain clear() would leave them in place).
         self.password_text = Zeroizing::new(String::new());
         self.bound = None;
-        // Story 9.2 review P: an abandoned session must not signal a retry
-        // (a discard removes the passwords it saved, review C).
-        self.saved_ids.clear();
     }
 
     /// Bind the editor to source `index` (like `RemoteEditor::sync_for`).
@@ -397,6 +393,12 @@ impl PasswordEditor {
     fn apply(&mut self, event: Event) {
         match event {
             Event::SaveDone { generation, kind, id, result } => {
+                // The password is stored, whatever the editor shows by now:
+                // the owner decides whether a feed retries with it or the
+                // password goes again because the edit was discarded.
+                if result.is_ok() {
+                    self.saved_ids.push(id);
+                }
                 if generation != self.generation {
                     return;
                 }
@@ -406,10 +408,6 @@ impl PasswordEditor {
                         // password's bytes are zeroized as the old one drops.
                         self.password_text = Zeroizing::new(String::new());
                         self.state = PasswordState::Saved;
-                        // Story 9.2 review P: the password now exists under
-                        // `id` — queue the signal that un-parks a feed whose
-                        // source was waiting for exactly this.
-                        self.saved_ids.push(id);
                     }
                     Err(e) => self.state = save_failure_state(kind, &e),
                 }
@@ -1068,19 +1066,32 @@ mod tests {
         assert!(editor.take_saved_ids().is_empty());
     }
 
-    /// Story 9.2 review P: a reset drops the queue — an abandoned session
-    /// must not signal a retry (a discard removes the passwords it saved,
-    /// review C).
+    /// A save that finishes after the panel closed or another source was
+    /// selected still queues its id: the password is stored.
     #[test]
-    fn reset_drops_queued_saved_ids() {
+    fn a_save_that_outlives_a_reset_still_queues_the_id() {
         let backend = FakeBackend::new();
         let mut editor = editor_with(Arc::clone(&backend));
         editor.sync_for(0);
         editor.password_text = Zeroizing::new("hunter2".to_string());
+        let gate = backend.hold_save();
         editor.start_save(SecretStoreKind::Keyring, "abc123");
-        settle(&mut editor);
         editor.reset();
-        assert!(editor.take_saved_ids().is_empty());
+        editor.sync_for(1);
+        editor.password_text = Zeroizing::new("other".to_string());
+        drop(gate);
+        let mut ids = Vec::new();
+        for _ in 0..1000 {
+            editor.poll();
+            ids = editor.take_saved_ids();
+            if !ids.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ids, ["abc123"]);
+        assert_eq!(editor.state(), &PasswordState::Idle, "the other source's state is untouched");
+        assert_eq!(editor.password_text(), "other");
     }
 
     #[test]

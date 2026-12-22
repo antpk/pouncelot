@@ -202,6 +202,10 @@ pub struct SettingsPanel {
     /// once the password exists. The owner drains it with
     /// [`SettingsPanel::take_password_saved`].
     password_saved_ids: Vec<String>,
+    /// Ids whose passwords were removed for good (edit discarded, source
+    /// removed). A save still at the keyring prompt then may finish later;
+    /// its password is removed again.
+    dropped_password_ids: Vec<String>,
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
@@ -667,6 +671,7 @@ impl SettingsPanel {
         let ids = std::mem::take(&mut self.session_password_ids);
         for id in ids {
             self.secret_jobs.start_remove(&id);
+            self.dropped_password_ids.push(id);
         }
     }
 
@@ -703,6 +708,7 @@ impl SettingsPanel {
                 // Story 9.2 review B: the save committed — the removed
                 // sources are really gone; start their queued password
                 // removals now (a failed save must not delete anything).
+                self.dropped_password_ids.extend_from_slice(self.secret_jobs.pending());
                 self.secret_jobs.flush();
                 // Story 9.2 review C: the session-assigned ids are part of
                 // the saved config now — their passwords belong to the
@@ -737,6 +743,18 @@ impl SettingsPanel {
         std::mem::take(&mut self.password_saved_ids)
     }
 
+    /// Queue saved passwords for the owner, except those whose source was
+    /// dropped while the save ran: they are removed again.
+    fn relay_saved_passwords(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if self.dropped_password_ids.contains(&id) {
+                self.secret_jobs.start_remove(&id);
+            } else {
+                self.password_saved_ids.push(id);
+            }
+        }
+    }
+
     /// Draw the panel (when open) and return what the user clicked.
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
@@ -751,7 +769,8 @@ impl SettingsPanel {
         self.ca.poll();
         // Story 9.2 review P: a save that just succeeded queues its source
         // id for the owner to relay to the capture thread (un-park + retry).
-        self.password_saved_ids.extend(self.password.take_saved_ids());
+        let saved = self.password.take_saved_ids();
+        self.relay_saved_passwords(saved);
         self.secret_jobs.poll();
         if !self.open {
             return PanelAction::None;
@@ -2816,6 +2835,23 @@ mod tests {
             ],
             "the orphaned SPICE password is swept from both stores"
         );
+    }
+
+    #[test]
+    fn a_password_saved_after_the_discard_is_removed_again() {
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.secret_jobs = jobs_with(std::sync::Arc::clone(&fake));
+        panel.session_password_ids.push("late".to_string());
+        panel.discard_edits();
+        wait_for_both_removals(&mut panel, &fake, "late");
+        fake.removes.lock().expect("removes").clear();
+        // The keyring prompt is answered only now.
+        panel.relay_saved_passwords(vec!["late".to_string(), "kept".to_string()]);
+        wait_for_both_removals(&mut panel, &fake, "late");
+        assert_eq!(panel.take_password_saved(), ["kept"], "only the kept source retries");
     }
 
     #[test]

@@ -765,6 +765,7 @@ mod tests {
         cmd_tx
             .send(windowing::live_apply::CaptureCommand::RetrySource {
                 id: "test-src".to_string(),
+                name: "Fake VNC".to_string(),
             })
             .expect("send the retry signal");
 
@@ -845,6 +846,7 @@ mod tests {
         cmd_tx
             .send(windowing::live_apply::CaptureCommand::RetrySource {
                 id: "test-src".to_string(),
+                name: "Fake VNC".to_string(),
             })
             .expect("send the retry signal");
 
@@ -965,6 +967,7 @@ mod tests {
         cmd_tx
             .send(windowing::live_apply::CaptureCommand::RetrySource {
                 id: "order-a-src".to_string(),
+                name: "Fake VNC".to_string(),
             })
             .expect("send the retry signal");
         let frame = wait_for_frame(&frame_rx);
@@ -1020,6 +1023,7 @@ mod tests {
         cmd_tx
             .send(windowing::live_apply::CaptureCommand::RetrySource {
                 id: "order-b-src".to_string(),
+                name: "Fake VNC".to_string(),
             })
             .expect("send the retry signal");
         std::thread::sleep(Duration::from_millis(500));

@@ -847,7 +847,7 @@ fn try_start_spice(
     };
 
     let target = SpiceTarget {
-        host: spice.host.clone(),
+        host: spice.host.trim().to_string(),
         port: spice.port,
         tls_port: spice.tls_port,
         password,
@@ -1930,23 +1930,24 @@ fn spawn_capture_thread(
                     // current feed when its source owns the saved id and let
                     // the auto-reconnect gate below restart it through the
                     // usual reconnect path.
-                    for id in retries {
+                    for (id, name) in retries {
                         let Some(device) = app_config.devices.get(current_feed) else {
                             continue;
                         };
                         let feed_is_driver = driver_feed::is_driver_source(device.kind());
-                        let device_id = device.id.as_deref();
-                        if !driver_feed::password_saved_restarts(feed_is_driver, device_id, &id) {
+                        if !driver_feed::password_saved_restarts(
+                            feed_is_driver,
+                            (device.id.as_deref(), &device.name),
+                            (&id, &name),
+                        ) {
                             continue;
                         }
                         // The id was only just assigned by this very save (the
                         // first password save assigns it) and the runtime list
                         // has not seen it: attach it — the password is stored
-                        // under it and try_start_vnc keys on the device id.
-                        if device_id.is_none() {
-                            if let Some(device) = app_config.devices.get_mut(current_feed) {
-                                device.id = Some(id);
-                            }
+                        // under it and the driver start looks it up by the id.
+                        if let Some(device) = app_config.devices.get_mut(current_feed) {
+                            device.id = Some(id);
                         }
                         // Un-park and let the auto-reconnect gate below
                         // restart the feed through the usual reconnect path

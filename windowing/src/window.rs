@@ -1043,16 +1043,17 @@ impl WindowManager {
                 .is_some_and(|saved| {
                     crate::live_apply::saved_source_is_current(saved, current.as_ref())
                 });
+            let name = current.as_ref().map(|d| d.name.clone()).unwrap_or_default();
             if matches {
                 info!(
-                    "VNC password saved for the source feed {} shows — asking the capture thread to retry",
+                    "Password saved for the source feed {} shows — asking the capture thread to retry",
                     self.active_feed + 1
                 );
-                self.send_capture_command(crate::live_apply::CaptureCommand::RetrySource { id });
+                self.send_capture_command(crate::live_apply::CaptureCommand::RetrySource { id, name });
                 sent = true;
             } else {
                 debug!(
-                    "VNC password saved for a source the current feed does not show — no retry signal"
+                    "Password saved for a source the current feed does not show — no retry signal"
                 );
             }
         }

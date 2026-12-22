@@ -53,6 +53,10 @@ pub fn apply() {
     let appdir = std::env::var_os("APPDIR")
         .map(PathBuf::from)
         .and_then(|dir| dir.canonicalize().ok());
+    // Outside the AppImage nothing changes, and no folder is made either.
+    if plugin_env(&exe, appdir.as_deref(), Path::new(".")).is_empty() {
+        return;
+    }
     let cache = cache_folder();
     let cache_ref = cache.as_deref().unwrap_or(Path::new("."));
     let mut changes = plugin_env(&exe, appdir.as_deref(), cache_ref);

@@ -123,6 +123,9 @@ pub fn render_spice_editor(
         // Results arrive on a channel; repaint so they show without input.
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
+    if matches!(ca.state(), CaCheck::Bad(_)) {
+        ui.ctx().request_repaint_after(crate::ca_check::RECHECK_AFTER);
+    }
     crate::settings_sections::apply_form_style(ui, s);
 
     {
