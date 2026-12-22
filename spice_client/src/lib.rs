@@ -15,6 +15,9 @@
 // every size and pointer before it makes a slice.
 #![deny(unsafe_code)]
 
+// Task 3d uses it.
+#[allow(dead_code)]
+mod events;
 pub mod glib_thread;
 // Task 3e wires pacing into the session; nothing uses it until then.
 #[allow(dead_code)]
