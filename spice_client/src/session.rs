@@ -376,7 +376,7 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Instant;
 
     /// Every wait in these tests is at most this long.
@@ -388,6 +388,18 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: Some(port),
             tls_port: None,
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        }
+    }
+
+    /// A target on 127.0.0.1 with only the TLS port set.
+    fn tls_target(port: u16) -> SpiceTarget {
+        SpiceTarget {
+            host: "127.0.0.1".to_string(),
+            port: None,
+            tls_port: Some(port),
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -422,6 +434,22 @@ mod tests {
                         }
                         Ok(_) => {}
                     }
+                }
+            }
+        });
+        (port, thread)
+    }
+
+    /// A listener on 127.0.0.1:0 that accepts every connection and
+    /// closes it at once. It stays owned by the returned thread.
+    fn closing_listener() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => drop(stream),
+                    Err(_) => return,
                 }
             }
         });
@@ -518,44 +546,199 @@ mod tests {
         drop(handle);
     }
 
+    /// The drop checks: on_end never runs, the entry is gone within 1 s
+    /// and every accepted connection is closed within 1 s.
+    fn drop_while_connecting(target: SpiceTarget, notes_rx: Receiver<Note>, delay_ms: u64) {
+        let (tx, rx) = mpsc::channel();
+        let handle = open(target, None, Limits::default(), move |error| {
+            let _ = tx.send(error);
+        })
+        .expect("the session opens");
+        let id = handle.id;
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        drop(handle);
+        // The session ends by the drop, not by itself: on_end never
+        // runs, not even when the connection was still being made.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "on_end ran after the drop at {delay_ms} ms"
+        );
+        // The teardown finishes within 1 s and the entry is gone.
+        assert!(
+            eventually(|| entry_gone(id), Duration::from_secs(1)),
+            "the entry stayed in the session map after {delay_ms} ms"
+        );
+        // Every accepted connection is closed within 1 s; the 0 ms
+        // case may have no connection at all.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut open = 0;
+        while Instant::now() < deadline {
+            match notes_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Note::Accepted) => open += 1,
+                Ok(Note::Closed) => open -= 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert_eq!(open, 0, "a connection stayed open after {delay_ms} ms");
+    }
+
     #[test]
     fn a_drop_while_connecting_never_calls_on_end() {
         for delay_ms in [0u64, 1, 5, 50] {
             let (notes_tx, notes_rx) = mpsc::channel();
             let (port, _listener) = silent_listener(notes_tx);
-            let (tx, rx) = mpsc::channel();
-            let handle = open(target(port), None, Limits::default(), move |error| {
-                let _ = tx.send(error);
+            drop_while_connecting(target(port), notes_rx, delay_ms);
+        }
+    }
+
+    /// The same drop over TLS: the silent listener never answers the
+    /// handshake, and the drop must still end the session cleanly.
+    #[test]
+    fn a_drop_while_connecting_over_tls_never_calls_on_end() {
+        for delay_ms in [0u64, 1, 5, 50] {
+            let (notes_tx, notes_rx) = mpsc::channel();
+            let (port, _listener) = silent_listener(notes_tx);
+            drop_while_connecting(tls_target(port), notes_rx, delay_ms);
+        }
+    }
+
+    /// Four sessions at once to four silent listeners: the two kept
+    /// handles end with the answer limit and report once each, the two
+    /// dropped ones never report, and every entry leaves the map.
+    #[test]
+    fn four_sessions_at_once_end_independently() {
+        let (tx, rx) = mpsc::channel();
+        let limits = Limits {
+            main: Duration::from_millis(300),
+            display: Duration::from_secs(10),
+        };
+        let mut handles = Vec::new();
+        let mut ids = Vec::new();
+        for number in 0..4u32 {
+            let (notes_tx, _notes_rx) = mpsc::channel();
+            let (port, _listener) = silent_listener(notes_tx);
+            let report = tx.clone();
+            let handle = open(target(port), None, limits, move |error| {
+                let _ = report.send((number, error));
             })
             .expect("the session opens");
-            let id = handle.id;
-            std::thread::sleep(Duration::from_millis(delay_ms));
-            drop(handle);
-            // The session ends by the drop, not by itself: on_end never
-            // runs, not even when the connection was still being made.
-            assert!(
-                rx.recv_timeout(Duration::from_millis(300)).is_err(),
-                "on_end ran after the drop at {delay_ms} ms"
-            );
-            // The teardown finishes within 1 s and the entry is gone.
-            assert!(
-                eventually(|| entry_gone(id), Duration::from_secs(1)),
-                "the entry stayed in the session map after {delay_ms} ms"
-            );
-            // Every accepted connection is closed within 1 s; the 0 ms
-            // case may have no connection at all.
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let mut open = 0;
-            while Instant::now() < deadline {
-                match notes_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Note::Accepted) => open += 1,
-                    Ok(Note::Closed) => open -= 1,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            assert_eq!(open, 0, "a connection stayed open after {delay_ms} ms");
+            ids.push(handle.id);
+            handles.push(handle);
         }
+        drop(tx);
+        // Drop the handles of the last two sessions at once.
+        let dropped: Vec<SessionHandle> = handles.drain(2..).collect();
+        drop(dropped);
+        // The two kept sessions each end exactly once with the answer error.
+        let mut reported = Vec::new();
+        for _ in 0..2 {
+            let (number, error) = rx.recv_timeout(WAIT).expect("a kept session ended");
+            assert!(
+                matches!(error, SpiceError::Protocol(ref text) if text == "no answer from a SPICE server"),
+                "expected the answer protocol error, got {error:?}"
+            );
+            reported.push(number);
+        }
+        reported.sort_unstable();
+        assert_eq!(reported, vec![0, 1], "the kept sessions reported");
+        // The dropped sessions never report.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((number, _)) => panic!("the dropped session {number} reported"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // All four entries are gone.
+        for id in &ids {
+            let id = *id;
+            assert!(
+                eventually(|| entry_gone(id), WAIT),
+                "the entry of session {id} stayed in the session map"
+            );
+        }
+    }
+
+    /// With both ports set the session goes to the TLS port only: the
+    /// plain listener never sees a connection.
+    #[test]
+    fn both_ports_set_uses_the_tls_port_only() {
+        let (plain_tx, plain_rx) = mpsc::channel();
+        let (plain_port, _plain) = silent_listener(plain_tx);
+        let (tls_tx, tls_rx) = mpsc::channel();
+        let (tls_port, _tls) = silent_listener(tls_tx);
+        let (tx, rx) = mpsc::channel();
+        let both = SpiceTarget {
+            host: "127.0.0.1".to_string(),
+            port: Some(plain_port),
+            tls_port: Some(tls_port),
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        };
+        let handle = open(both, None, Limits::default(), move |error| {
+            let _ = tx.send(error);
+        })
+        .expect("the session opens");
+        let id = handle.id;
+        // The TLS listener sees the connection within 1 s.
+        assert!(
+            eventually(
+                || matches!(tls_rx.try_recv(), Ok(Note::Accepted)),
+                Duration::from_secs(1)
+            ),
+            "the TLS listener saw no connection"
+        );
+        // The plain listener sees none, also not in the 300 ms after.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            assert!(
+                matches!(plain_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "the plain listener saw a connection"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The drop ends the session without a report and the entry goes.
+        drop(handle);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(
+            eventually(|| entry_gone(id), Duration::from_secs(1)),
+            "the entry stayed in the session map"
+        );
+    }
+
+    /// A server that closes every connection at once ends the session
+    /// exactly once with a protocol error and the entry goes.
+    #[test]
+    fn a_server_that_closes_at_once_ends_with_protocol() {
+        let (port, _listener) = closing_listener();
+        let (tx, rx) = mpsc::channel();
+        let handle = open(target(port), None, Limits::default(), move |error| {
+            let _ = tx.send(error);
+        })
+        .expect("the session opens");
+        let id = handle.id;
+        let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
+        assert!(
+            matches!(error, SpiceError::Protocol(_)),
+            "expected a protocol error, got {error:?}"
+        );
+        // Exactly once: nothing more arrives.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(other) => panic!("the session ended twice: {other:?}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            eventually(|| entry_gone(id), WAIT),
+            "the entry stayed in the session map"
+        );
+        drop(handle);
     }
 
     #[test]
