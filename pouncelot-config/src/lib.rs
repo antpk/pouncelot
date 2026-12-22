@@ -4,6 +4,7 @@
 //! Each crate re-exports the types it needs rather than defining local copies.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 // ============================================================
 // CaptureFormat
@@ -1288,6 +1289,94 @@ impl VncConfig {
 }
 
 // ============================================================
+// SpiceConfig — SPICE network feed devices (story 10, task 1c-1)
+// ============================================================
+
+/// The kind of login a SPICE host asks for (story 10).
+///
+/// Only the *kind* lives in the config — a SPICE password never does
+/// (INV-3); it is read from the secret store at connect time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpiceLoginKind {
+    /// No credentials — for hosts without authentication.
+    #[default]
+    None,
+    /// SPICE password authentication.
+    Password,
+}
+
+/// SPICE network feed configuration for a device (story 10, task 1c-1).
+///
+/// Like [`VncConfig`], a device with a `spice` block is a network feed
+/// rather than a local V4L2 capture card. The block holds no password
+/// (INV-3) — the credential lives in the secret store, keyed by the
+/// source id. Not wired into a device yet (task 1c-3).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpiceConfig {
+    /// Hostname or IP address of the SPICE host (required).
+    #[serde(default)]
+    pub host: String,
+    /// TCP port of the plain SPICE server. Neither port gets a default
+    /// on load; set `port`, `tls_port` or both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// TLS port. With a TLS port set the connection is encrypted or it
+    /// fails; with both set, this is the port used everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_port: Option<u16>,
+    /// CA certificate (PEM) of a private CA; needs a TLS port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// Which login the host asks for.
+    #[serde(default)]
+    pub login: SpiceLoginKind,
+}
+
+impl SpiceConfig {
+    /// The port used for connecting, the availability probe, the feed
+    /// list and the log: the TLS port when set, else the plain port.
+    pub fn endpoint_port(&self) -> Option<u16> {
+        self.tls_port.or(self.port)
+    }
+
+    /// Validate the SPICE configuration values. Returns all validation
+    /// failures at once (story 10, F2).
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        if self.host.trim().is_empty() {
+            errors.push("host must not be empty".to_string());
+        }
+        if self.port.is_none() && self.tls_port.is_none() {
+            errors.push("set port, tls_port or both".to_string());
+        }
+        if self.port == Some(0) {
+            errors.push("port must be between 1 and 65535".to_string());
+        }
+        if self.tls_port == Some(0) {
+            errors.push("tls_port must be between 1 and 65535".to_string());
+        }
+        if let Some(ca_file) = &self.ca_file {
+            if self.tls_port.is_none() {
+                errors.push("ca_file needs a tls_port".to_string());
+            }
+            // A blank path is not absolute, so one check covers both.
+            if !ca_file.is_absolute() {
+                errors.push("ca_file must be an absolute path".to_string());
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+// ============================================================
 // FieldError
 // ============================================================
 
@@ -2545,6 +2634,186 @@ kvm:
         assert!(errors.iter().any(|e| e.contains("port")), "got: {:?}", errors);
         vnc.port = 1;
         assert!(vnc.validate().is_ok(), "port 1 is valid");
+    }
+
+    // ============================================================
+    // Story 10, task 1c-1: SPICE source config
+    // ============================================================
+
+    #[test]
+    fn spice_config_defaults_and_yaml_round_trip() {
+        // Defaults: no ports, no CA file, no login.
+        let spice = SpiceConfig::default();
+        assert!(spice.host.is_empty());
+        assert_eq!(spice.port, None);
+        assert_eq!(spice.tls_port, None);
+        assert_eq!(spice.ca_file, None);
+        assert_eq!(spice.login, SpiceLoginKind::None);
+
+        // A full block parses.
+        let yaml = "host: \"192.168.1.50\"\nport: 5900\ntls_port: 5901\nca_file: \"/etc/pouncelot/spice-ca.pem\"\nlogin: password\n";
+        let spice: SpiceConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(spice.host, "192.168.1.50");
+        assert_eq!(spice.port, Some(5900));
+        assert_eq!(spice.tls_port, Some(5901));
+        assert_eq!(
+            spice.ca_file.as_deref(),
+            Some(std::path::Path::new("/etc/pouncelot/spice-ca.pem"))
+        );
+        assert_eq!(spice.login, SpiceLoginKind::Password);
+
+        // Round trip through YAML keeps the full block.
+        let serialized = serde_yaml_ng::to_string(&spice).unwrap();
+        let reparsed: SpiceConfig = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, spice);
+
+        // A minimal block (host and port only) parses, and the written
+        // YAML has no tls_port or ca_file key.
+        let minimal: SpiceConfig = serde_yaml_ng::from_str("host: h\nport: 5900\n").unwrap();
+        assert_eq!(minimal.host, "h");
+        assert_eq!(minimal.port, Some(5900));
+        let serialized = serde_yaml_ng::to_string(&minimal).unwrap();
+        assert!(
+            !serialized.contains("tls_port") && !serialized.contains("ca_file"),
+            "got: {serialized}"
+        );
+        let reparsed: SpiceConfig = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, minimal);
+    }
+
+    #[test]
+    fn spice_login_kind_parses_the_two_yaml_names() {
+        let none: SpiceLoginKind = serde_yaml_ng::from_str("none").unwrap();
+        assert_eq!(none, SpiceLoginKind::None);
+        let password: SpiceLoginKind = serde_yaml_ng::from_str("password").unwrap();
+        assert_eq!(password, SpiceLoginKind::Password);
+
+        // VNC's apple login is not a SPICE login.
+        let apple: Result<SpiceLoginKind, _> = serde_yaml_ng::from_str("apple");
+        assert!(apple.is_err(), "apple must not parse as a SPICE login");
+    }
+
+    #[test]
+    fn spice_config_refuses_unknown_keys() {
+        // A password key must not sneak into config.yaml (INV-3).
+        let result: Result<SpiceConfig, _> =
+            serde_yaml_ng::from_str("host: h\nport: 5900\npassword: secret\n");
+        assert!(result.is_err(), "the block must not accept a password key");
+    }
+
+    #[test]
+    fn spice_config_validate_table() {
+        // (config, expected validation messages) — all failures at once.
+        let cases: Vec<(SpiceConfig, Vec<&str>)> = vec![
+            (
+                SpiceConfig::default(),
+                vec!["host must not be empty", "set port, tls_port or both"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), ..SpiceConfig::default() },
+                vec!["set port, tls_port or both"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), port: Some(0), ..SpiceConfig::default() },
+                vec!["port must be between 1 and 65535"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), tls_port: Some(0), ..SpiceConfig::default() },
+                vec!["tls_port must be between 1 and 65535"],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    port: Some(5900),
+                    ca_file: Some("/tmp/ca.pem".into()),
+                    ..SpiceConfig::default()
+                },
+                vec!["ca_file needs a tls_port"],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    tls_port: Some(5901),
+                    ca_file: Some("ca.pem".into()),
+                    ..SpiceConfig::default()
+                },
+                vec!["ca_file must be an absolute path"],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    tls_port: Some(5901),
+                    ca_file: Some(PathBuf::new()),
+                    ..SpiceConfig::default()
+                },
+                vec!["ca_file must be an absolute path"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), port: Some(5900), ..SpiceConfig::default() },
+                vec![],
+            ),
+            (
+                SpiceConfig { host: "h".into(), tls_port: Some(5901), ..SpiceConfig::default() },
+                vec![],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    port: Some(5900),
+                    tls_port: Some(5901),
+                    ca_file: Some("/tmp/ca.pem".into()),
+                    login: SpiceLoginKind::Password,
+                },
+                vec![],
+            ),
+            (
+                SpiceConfig {
+                    port: Some(0),
+                    tls_port: Some(0),
+                    ca_file: Some("ca.pem".into()),
+                    ..SpiceConfig::default()
+                },
+                vec![
+                    "host must not be empty",
+                    "port must be between 1 and 65535",
+                    "tls_port must be between 1 and 65535",
+                    "ca_file must be an absolute path",
+                ],
+            ),
+        ];
+
+        for (config, expected) in cases {
+            match config.validate() {
+                Ok(()) => assert!(
+                    expected.is_empty(),
+                    "unexpected Ok for {:?}, expected: {:?}",
+                    config,
+                    expected
+                ),
+                Err(errors) => {
+                    let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+                    assert_eq!(errors, expected, "for config {:?}", config);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spice_config_endpoint_port_prefers_tls() {
+        // Port only.
+        let spice = SpiceConfig { host: "h".into(), port: Some(5900), ..SpiceConfig::default() };
+        assert_eq!(spice.endpoint_port(), Some(5900));
+        // TLS only.
+        let spice = SpiceConfig { host: "h".into(), tls_port: Some(5901), ..SpiceConfig::default() };
+        assert_eq!(spice.endpoint_port(), Some(5901));
+        // Both: the TLS port is the one used everywhere.
+        let spice = SpiceConfig {
+            host: "h".into(),
+            port: Some(5900),
+            tls_port: Some(5901),
+            ..SpiceConfig::default()
+        };
+        assert_eq!(spice.endpoint_port(), Some(5901));
     }
 
     #[test]
