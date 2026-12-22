@@ -98,12 +98,13 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-vnc-sour
   - The extra `General(..)` string is mapped only in the `VncLogin::None` arm of `login()` in `driver.rs`; the global mapping and its test stay.
   - E4: in `open_settings_panel`, only for `Section::Sources` and only in this status. Take `runtime_devices(&running_config)[active_feed]` (enabled sources only) and find it in `full_config.devices` (all sources) by id if both have one, else by name. Call `select_source` after `settings_panel.open`, which resets the selection. Do not use `saved_source_is_current`: it refuses a source without an id.
   - The settings key also opens the panel with KVM on in this status (`settings_key_opens` refuses it today, and the key would go to an offline sink).
+  - Pill colour: the `NotPaired` orange. Centre priority: no sources, then capture problem, then the password request. An already open panel keeps its selection.
   - Tests: fake server with security types `[2]` and `[30]` and login none; both decision functions; display text; E4; E5b in both orders. Existing tests to change: `missing_password_parks_with_clear_reason` in `vnc_feed.rs`; check `vnc_e2e.rs:720`.
-- [ ] **3. Welcome page VNC** (`welcome.rs`): C1-C3 with tests. Text: "Remote PCs (Sunshine / GameStream, VNC)"; the intro line says "remote machines".
+- [ ] **3. Welcome page VNC** (`welcome.rs`): C1-C3 with tests. Port range 6-65535 for GameStream and 1-65535 for VNC, clamped when the kind changes. Rows read "Sunshine / GameStream host:port" and "VNC host:port". `WelcomeRemote` gets a kind, so update its literals in `window.rs` tests and `overlay_gpu_render.rs`. Text: "Remote PCs (Sunshine / GameStream, VNC)"; the intro line says "remote machines".
 - [ ] **4. Clipboard** (new `windowing/src/clipboard.rs`, `windowing/Cargo.toml`, `Cargo.lock`, `window.rs`): D1-D7.
   - `arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }`, Linux and other systems alike. CI builds with `--locked`.
-  - A trait with a fake backend for tests. `WindowManager` owns the worker, so copied text outlives the panel. The worker thread owns the `arboard::Clipboard` for its whole life: on X11 the owner must stay alive to serve what was copied.
-  - Chords, in `route_panel_key` after the hotkey-capture and Esc/Ctrl+S branches and before the `Event::Key` push: Ctrl+V and Shift+Insert paste; Ctrl+C and Ctrl+Insert send `Event::Copy`; Ctrl+X and Shift+Delete send `Event::Cut`. Such a press sends no `Event::Key` (egui also deletes on Shift+Delete).
+  - A trait with a fake backend for tests. `WindowManager` owns the worker, so copied text outlives the panel. The worker keeps one `arboard::Clipboard` open. On Wayland a read has no timeout, so an abandoned worker thread can leak; keep at most 3 abandoned ones, then refuse new requests with one warning.
+  - Chords, in `route_panel_key` after the hotkey-capture and Esc/Ctrl+S branches and before the `Event::Key` push: Ctrl+V and Shift+Insert paste; Ctrl+C and Ctrl+Insert send `Event::Copy`; Ctrl+X and Shift+Delete send `Event::Cut`. Alt must not be held. Return before the `Event::Key` and `Event::Text` pushes, on press, repeat and release alike (egui also deletes on Shift+Delete).
   - Copy text comes from `full_output.platform_output.commands`. `egui_ctx` lives in the handler, so store the focused id in `WindowManager` after each `run_ui` for the token.
   - `about_to_wait` polls the reply like the other workers, pushes `Event::Paste` and sets `frame_dirty`.
 
@@ -119,3 +120,4 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-vnc-sour
 ## Change Log
 
 - 2026-12-22 — plan review by Opus: A1 reworded (the panel is translucent), A5, D5, D7, E2 (Apple-only hosts), E4 mapping and KVM case, E5b, worker replacement for copies, exact chords, `Cargo.lock`.
+- 2026-12-22 — plan review by Helium: same points on A1, E4 and D5; added port ranges, pill colour, centre priority, chord releases, a cap on abandoned workers.
