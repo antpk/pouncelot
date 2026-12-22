@@ -28,7 +28,8 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 - INV-1 — every SPICE and GLib object is created, used and dropped on the `spice-glib` thread. The caller's side touches only channels, an atomic flag and the error slot.
 - Work reaches that thread through an idle source (`glib::idle_add_full`), never `MainContext::invoke`: `invoke` runs the closure on the calling thread when nobody owns the context yet.
 - INV-3 — no password in logs, errors, `Debug` or `Display`.
-- Encryption is never dropped silently: with a TLS port set, every channel uses TLS, and the plain port is not given to the library.
+- Encryption is never dropped silently: with a TLS port set, every channel uses TLS: the plain port is not given to the library, `secure-channels` is `all`, and a session the server tries to migrate is ended (migration could reconnect without TLS).
+- With a `ca_file`, only that file is trusted; without one, the system's certificates. The library silently falls back to the system's when it cannot load the file, so the crate reads and checks the file once and hands over the bytes (`set_ca`).
 - Frames are tightly packed RGBA8, alpha 255. Nothing is sent while neither the picture nor the pointer changed.
 - Data from the server is checked before it is indexed or turned into a slice: a bad size is an error, never a panic (release builds abort on panic).
 - A dropped provider leaves no session, channel or timer behind.
@@ -44,33 +45,36 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 |----|----------|---------------|----------|----------------|
 | P1 | First picture | QEMU guest, 1024x768 | One frame whose bytes match QEMU's own screenshot, pointer area aside | — |
 | P2 | Partial change | An invalidate rectangle | Only that rectangle is converted again; a rectangle reaching outside the screen is clipped | — |
-| P3 | Resize | Primary destroyed, then created at another size | The last picture stays until the new one is complete, then frames have the new size | — |
-| P4 | Not ready | Primary created but not marked | No frame until the `mark` signal, or `marked()` is already true | — |
+| P3 | Resize | Primary destroyed, then created at another size | The last picture stays until the new one is ready (P4), then frames have the new size; never a black frame in between | — |
+| P4 | Not ready | Primary created | No frame until `marked()` is true **and** either one invalidate has come since the create or 100 ms have passed since it. `marked()` alone is not enough: it stays true across a resize while the new surface is still black | — |
 | P5 | Still screen | Nothing changes for 1 s | No frame, no timer running | — |
 | P6 | Fast changes | More invalidates than `max_fps` | At most `max_fps` frames a second (clamped to 1-120), newest wins, the last change is always delivered | — |
 | P7 | Pixel formats | 32-bit xRGB / ARGB, 16-bit 555 and 565 | Right colours (5- and 6-bit values widened by bit repetition), alpha 255 | Any other format: `Unsupported` |
-| P8 | Two monitors on one surface | `monitors` reports monitor 0 smaller than the surface | Only monitor 0 is shown | A monitor area that is empty or outside the surface: whole surface |
+| P8 | Monitors | `monitors` changes, or a primary is created | Shown: the entry with surface 0 and the lowest id. After a `primary-create` with 0 or 1 entries the whole surface is shown until `monitors` changes again, because an old entry survives a resize. Invalidates wholly outside the shown area send no frame | Area empty or outside the surface, or no entries: whole surface |
+| P11 | Video stream | Server sends a region as MJPEG or another codec | Shown: the library decodes into the primary and raises an invalidate, no code of ours | A codec it cannot decode is not offered |
+| P12 | No display | Display channel 0 not open 10 s after the main channel | — | `Protocol`. Open but without a primary: stays connected, one log line |
 | P9 | Screen too large | Over 8192 a side or 8,294,400 pixels | `ScreenTooLarge`, as VNC | — |
 | P10 | More display channels | Channel id above 0 | Not connected | — |
-| C1 | Pointer, server mode | Cursor shape, then `cursor-move` | Shape drawn with its hot spot at the last position; at the screen centre until a position is known, because the library does not pass on the first one | — |
-| C2 | Pointer, client mode | Shape, no position from the server | Drawn at the screen centre (10.5 moves it to where the user points) | — |
+| C1 | Pointer moves | Shape, then `cursor-move` | Shape drawn with its hot spot at the last position, the picture restored where it was. At the screen centre until the first move, because the library drops the first position. When the main channel opens the driver asks for **server** mouse mode; the server then reports moves with a tablet too (probed) | — |
+| C2 | Server that stays in client mode, or changes mode | No `cursor-move` | The last position is kept, or the centre if there was none (10.5 asks for client mode and moves it to where the user points) | — |
 | C3 | Pointer at an edge | Partly outside | Clipped | — |
 | C4 | Hidden, reset | `cursor-hide`, `cursor-reset` | Not drawn until the next shape or move | — |
-| C5 | Monochrome or 16-colour pointer | Any type | Drawn: the library always hands over RGBA of width x height x 4 | Empty or larger than 512 a side: ignored, one debug line |
+| C5 | Any pointer type | Monochrome, 16-colour, alpha | Drawn: the library always hands over RGBA of width x height x 4. A hot spot equal to the size is valid | Null data, empty or larger than 512 a side: ignored, one debug line |
 | C6 | No cursor channel | It fails or never opens | Picture still works | One warning |
 | L1 | No password | Server without a ticket | Connects | — |
 | L2 | Right password | Ticketed server | Connects | — |
 | L3 | Wrong password | A password was given | `LoginRefused` | No password in the error |
 | L4 | Password missing | None was given, server wants one | `PasswordRequired` | — |
-| L5 | Password over 60 bytes | Longer than SPICE allows | `LoginRefused` saying SPICE passwords have at most 60 characters, before connecting | — |
+| L5 | Password over 60 bytes, or containing NUL | | `LoginRefused` saying SPICE passwords have at most 60 bytes, before connecting | — |
 | T1 | TLS, right CA file | `tls_port` and `ca_file` | Connects | — |
-| T2 | Other CA, or none for a private CA | | `UntrustedCertificate` | — |
+| T2 | Other CA, or none for a private CA | | `UntrustedCertificate`; its text also names the other cause, a port that does not speak TLS | — |
 | T3 | Certificate for another name | | `UntrustedCertificate` | — |
-| T4 | CA file missing or not a certificate | | `CaFile` naming the path, before connecting | — |
+| T4 | CA file missing, not a certificate, path not UTF-8 | | `CaFile` naming the path, before connecting | — |
+| T5 | Server demands encryption, no TLS port set | `ErrorConnect` without an error object | — | `Protocol`: "the server requires encryption; set the TLS port" |
 | E1 | Refused, no route, unknown name | | `CannotReachHost` with the reason | — |
-| E2 | Not a SPICE server, or silent | Main channel not open after 10 s, or a link error | `Protocol` | — |
-| E3 | Connection lost later | Main or display channel closes or fails | The session ends; `ConnectionLost` | — |
-| D1 | Drop while connected or connecting | | Session disconnected and freed; drop returns within 300 ms | — |
+| E2 | Not a SPICE server, or silent | Main channel not open after 15 s (the library's own connect timeout is 10 s and must win), or a link error | `Protocol`, "no answer from a SPICE server" | — |
+| E3 | Connection lost later | Main or display channel closes or fails; another client took over | The session ends; `ConnectionLost`. The first error wins: `Closed` follows an error | — |
+| D1 | Drop while connected or connecting | | Drop returns within 300 ms and nothing is delivered afterwards. Session and channels are freed and the socket closed: at once when connected, else as soon as the connection attempt ends (10 s at most) | — |
 | D2 | Open again, twice at once | Same process | Works; sessions are independent | — |
 
 </frozen-after-approval>
@@ -93,13 +97,27 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 - The library drops the position that comes with a pointer's first shape.
 - Surface seen: `_32XRGB`, stride = width x 4, `mark` right after `primary-create`.
 
+## Rules for the library calls (from both plan reviews, checked in the C source or by a probe)
+
+**Setting up.** `set_enable_audio(false)`, `set_enable_usbredir(false)`, `set_enable_smartcard(false)`, `set_gl_scanout(false)`; with TLS also `set_secure_channels(&["all"])`. Connect the signal handlers before `session.connect()`: the main channel is announced inside it. Connect only display 0 and cursor 0. End the session when `migration-state` leaves `None`.
+
+**Closing** (drop, every timeout, every error end). `session.disconnect()` alone leaks: a TCP connect or TLS handshake in flight cannot be cancelled, and the library forgets the disconnect. Instead:
+1. Set a `closed` flag that every callback checks first (`channel-new` can still fire), and cancel the pacing and timeout sources.
+2. Keep the session attached. For every channel: shut down `channel.socket()` if there is one, then `ChannelExt::disconnect(ChannelEvent::Closed)`.
+3. A channel is finished when that call no longer emits `channel-event` synchronously. Until all are, repeat every 50 ms.
+4. Then clear the channel list, `session.disconnect()`, drop the session.
+
+Probed with a silent server, plain and TLS, dropped after 0, 1, 5, 50 and 500 ms: everything freed and the socket closed within 100 ms. A list of channels held by a session's closure is a reference loop, so it must be weak or cleared. Hold no `RefCell` borrow across these calls: the signals re-enter.
+
+**Reading the surface.** Never call `DisplayPrimary::data()` or keep a `DisplayPrimary`: the slice is built without any check and the buffer is freed on destroy. In each callback fetch `primary(0)`, read the raw struct through `as_ptr()`, then in this order: width and height above 0 and within P9, known format, `stride >= width * bytes per pixel`, `stride * height` with `checked_mul`, data not null. Only then make the slice, and convert before returning. Convert nothing in `primary-destroy`. 16-bit surfaces have a stride of width x 4 bytes. Compute rectangles in `i64`. Blend premultiplied pointers with saturating arithmetic: the server can send colour above alpha.
+
 ## Tasks & Acceptance
 
 - [x] 0. Build image stage, `scripts/build-spice-gtk.sh`, licence notice, test guest (done by the orchestrator).
-- [ ] 1. `spice_client/src/picture.rs` and crate skeleton (root `Cargo.toml` members; dependencies `glib = "0.22"`, `spice-client-glib = "0.8"` in `spice_client/Cargo.toml`). Pure code, no GLib: the kept RGBA screen, `update(rect, format, stride, bytes)`, monitor crop, pointer shape and position, `take_frame()` that copies the screen and blends the pointer. P2, P7-P9, C1-C5 with unit tests.
+- [ ] 1. `spice_client/src/picture.rs` and crate skeleton (root `Cargo.toml` members; dependencies `glib = "0.22"`, `spice-client-glib = "0.8"` in `spice_client/Cargo.toml`). Pure code, no GLib: the kept RGBA screen, `update(rect, format, stride, bytes)`, monitor crop, pointer shape and position, `take_frame()` that copies the screen and blends the pointer. P2, P7-P9, C1-C5 with unit tests; the size checks take plain numbers and a byte slice, so they are tested here.
 - [ ] 2. `spice_client/src/glib_thread.rs`: the shared thread, started on first use, with a start-up handshake that reports when the default context cannot be acquired; `run(FnOnce + Send)`; GLib log messages passed on to `log`. Tests: runs on the right thread, order kept, usable from several threads.
-- [ ] 3. `spice_client/src/lib.rs` and `session.rs`: target, errors, provider, session wiring, pacing, timeouts, teardown. Signal closures hold weak references only. One-shot timers only while a frame is owed. Tests without QEMU, on plain local TCP listeners: E1, E2 with a shortened test timeout, L5, T4, D1, D2.
-- [ ] 4. `spice_client/tests/qemu.rs`, `#[ignore]`: P1 (compared with a QMP `screendump`), P3, P5, C1, C2, L1-L4, T1-T3, E3, D1, D2, each with its own QEMU on free ports, killed on every exit path. Certificates come from the `openssl` command in a temp folder.
+- [ ] 3. `spice_client/src/lib.rs` and `session.rs`: target, errors, provider, session wiring, pacing, timeouts, teardown. Signal closures hold weak references only. One-shot timers only while a frame is owed. Follow "Rules for the library calls". The CA file is parsed with `rustls-pki-types` (already in the lock file), at least one certificate. Tests without QEMU, on local TCP listeners: E1, E2 with a shortened test timeout, L5, T4, D1 (silent listener, plain and TLS, dropped at 0, 1, 5 and 50 ms: weak references dead, listener sees the close), P4 and P6 as unit tests of a pacing type that takes the time as an argument; with `port` and `tls_port` both set the plain listener sees no connection; captured log output never holds the password.
+- [ ] 4. `spice_client/tests/qemu.rs`, `#[ignore]`, each test with its own QEMU on free ports, killed on every exit path; certificates from the `openssl` command in a temp folder. The guest takes commands on its second serial port (`fill`, `animate`, `resize`, see `init.c`). P1 against a QMP `screendump` with `streaming-video=off,jpeg-wan-compression=never,zlib-glz-wan-compression=never`; P3 with `resize`; P5: first frame, 1 s without any, then `fill` gives one; P6 and P11 with `animate`, P11 with `streaming-video=all`; C1 by QMP `input-send-event`, magenta at the new place and the ramp back at the old; L1-L4; T1-T3, T5; E3; D1; D2 with two QEMUs, since a SPICE server drops its first client when a second connects.
 
 **Acceptance:** all tests pass, the QEMU ones too; clippy has no errors; `make check` in the project image passes.
 
@@ -109,3 +127,5 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 - `SpiceTarget { host, port: Option<u16>, tls_port: Option<u16>, password: Option<Password>, ca_file: Option<PathBuf>, max_fps }`; at least one port.
 
 ## Change Log
+
+- 2026-12-22: plan reviews by Helium and Opus folded in (matrix P3, P4, P8, P11, P12, C1, C2, C5, L5, T2, T4, T5, E2, E3, D1; the library rules; tests). This was before any building and before the owner had seen the plan, so the intent block was still a draft; C2 changes what the ticket author expected and is listed for the owner.

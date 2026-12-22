@@ -37,7 +37,7 @@ meson setup build \
     -Dgtk=disabled -Dwebdav=disabled -Dusbredir=disabled -Dsmartcard=disabled \
     -Dpolkit=disabled -Dlibcap-ng=disabled -Dsasl=disabled -Dopus=disabled \
     -Dintrospection=disabled -Dvapi=disabled -Dwayland-protocols=disabled \
-    -Degl=disabled -Dgtk_doc=disabled
+    -Degl=disabled -Dgtk_doc=disabled -Dlz4=enabled
 meson compile -C build
 meson install -C build
 

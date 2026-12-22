@@ -12,8 +12,8 @@ RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/o
 
 # System dependencies for building Rust crates and video processing.
 # Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs.
-# gst-plugins-base-libs, json-glib and spice-protocol are what the SPICE library
-# built below needs to link.
+# gst-plugins-base-libs, json-glib, pixman, libjpeg-turbo, lz4 and spice-protocol
+# are what the SPICE library built below needs.
 RUN pacman -Syu --noconfirm --needed \
     pkgconf \
     cmake \
@@ -36,6 +36,9 @@ RUN pacman -Syu --noconfirm --needed \
     libsoup3 \
     gst-plugins-base-libs \
     json-glib \
+    pixman \
+    libjpeg-turbo \
+    lz4 \
     spice-protocol \
     systemd-libs \
     v4l-utils \

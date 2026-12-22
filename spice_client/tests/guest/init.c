@@ -1,6 +1,11 @@
 // Test guest for the SPICE driver: PID 1 of a tiny Linux VM. It shows a known
 // picture, sets a hardware cursor, moves it like a desktop would, and prints
 // every input event it receives on the serial port. No libraries.
+// Commands, one per line, on the second serial port:
+//   fill X Y W H RRGGBB   paint a rectangle
+//   animate N             N full repaints of a moving 320x240 block, 60 a second
+//   resize WxH            switch to that mode, with the ramp redrawn
+// Each prints DONE <command> on the first port when it is finished.
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -15,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <termios.h>
 #include <unistd.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
@@ -40,6 +46,59 @@ static uint32_t *dumb(int fd, uint32_t w, uint32_t h, uint32_t *handle, uint32_t
     return p == MAP_FAILED ? 0 : p;
 }
 
+static int fd = -1, w, h;
+static uint32_t *px, handle, pitch, crtc_id, conn_id, fb_id;
+
+static void flush(int x, int y, int cw, int ch) {
+    struct drm_clip_rect clip = {.x1 = x, .y1 = y, .x2 = x + cw, .y2 = y + ch};
+    struct drm_mode_fb_dirty_cmd dirty = {.fb_id = fb_id, .num_clips = 1, .clips_ptr = (uintptr_t)&clip};
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty)) perror("dirty");
+}
+
+static uint32_t ramp(int x, int y) {
+    return ((x * 255 / (w - 1)) << 16) | ((y * 255 / (h - 1)) << 8) | 64;
+}
+
+// Known picture: red ramps left to right, green top to bottom, blue 64.
+static void show(struct drm_mode_modeinfo mode) {
+    w = mode.hdisplay; h = mode.vdisplay;
+    px = dumb(fd, w, h, &handle, &pitch);
+    if (!px) return;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) px[y * pitch / 4 + x] = ramp(x, y);
+    struct drm_mode_fb_cmd fb = {.width = w, .height = h, .pitch = pitch, .bpp = 32, .depth = 24, .handle = handle};
+    if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb)) perror("addfb");
+    fb_id = fb.fb_id;
+    struct drm_mode_crtc crtc = {.crtc_id = crtc_id, .fb_id = fb_id, .set_connectors_ptr = (uintptr_t)&conn_id, .count_connectors = 1, .mode = mode, .mode_valid = 1};
+    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc)) perror("setcrtc");
+    flush(0, 0, w, h);
+}
+
+static void fill(int x0, int y0, int fw, int fh, uint32_t colour) {
+    if (x0 < 0 || y0 < 0 || fw < 1 || fh < 1 || x0 + fw > w || y0 + fh > h) { printf("fill: outside\n"); return; }
+    for (int y = y0; y < y0 + fh; y++) for (int x = x0; x < x0 + fw; x++) px[y * pitch / 4 + x] = colour;
+    flush(x0, y0, fw, fh);
+}
+
+static void command(char *line, struct drm_mode_modeinfo *modes, int count) {
+    int a, b, c, d; unsigned colour;
+    if (sscanf(line, "fill %d %d %d %d %x", &a, &b, &c, &d, &colour) == 5) fill(a, b, c, d, colour);
+    else if (sscanf(line, "animate %d", &a) == 1) {
+        for (int i = 0; i < a; i++) {
+            for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++)
+                px[(y + 100) * pitch / 4 + x + 100] = ((x + i * 4) * 2654435761u ^ (y * 40503u + i)) & 0xffffff;
+            flush(100, 100, 320, 240);
+            usleep(16667);
+        }
+    } else if (sscanf(line, "resize %dx%d", &a, &b) == 2) {
+        int i = 0;
+        while (i < count && (modes[i].hdisplay != a || modes[i].vdisplay != b)) i++;
+        if (i == count) { printf("resize: no such mode\n"); return; }
+        show(modes[i]);
+    } else { printf("unknown: %s\n", line); return; }
+    printf("DONE %s\n", line);
+}
+
 int main(void) {
     mount("dev", "/dev", "devtmpfs", 0, "");
     mkdir("/proc", 0755); mkdir("/sys", 0755);
@@ -47,7 +106,6 @@ int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
     const char *mods[] = {"drm_exec", "ttm", "drm_ttm_helper", "virtio_dma_buf", "qxl", "virtio-gpu"};
     for (int i = 0; i < 6; i++) load(mods[i]);
-    int fd = -1;
     for (int i = 0; i < 50 && fd < 0; i++) { fd = open("/dev/dri/card0", O_RDWR); if (fd < 0) fd = open("/dev/dri/card1", O_RDWR); if (fd < 0) usleep(100000); }
     if (fd < 0) { printf("no card\n"); for (;;) pause(); }
     uint32_t crtcs[8], conns[16];
@@ -61,19 +119,8 @@ int main(void) {
     struct drm_mode_modeinfo mode = modes[0];
     for (unsigned i = 0; i < con.count_modes; i++)
         if (modes[i].hdisplay == 1024 && modes[i].vdisplay == 768) mode = modes[i];
-    int w = mode.hdisplay, h = mode.vdisplay;
-    uint32_t handle, pitch;
-    uint32_t *px = dumb(fd, w, h, &handle, &pitch);
-    // Known picture: red ramps left to right, green top to bottom, blue 64.
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            px[y * pitch / 4 + x] = ((x * 255 / (w - 1)) << 16) | ((y * 255 / (h - 1)) << 8) | 64;
-    struct drm_mode_fb_cmd fb = {.width = w, .height = h, .pitch = pitch, .bpp = 32, .depth = 24, .handle = handle};
-    if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb)) perror("addfb");
-    struct drm_mode_crtc crtc = {.crtc_id = crtcs[0], .fb_id = fb.fb_id, .set_connectors_ptr = (uintptr_t)conns, .count_connectors = 1, .mode = mode, .mode_valid = 1};
-    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc)) perror("setcrtc");
-    struct drm_mode_fb_dirty_cmd dirty = {.fb_id = fb.fb_id};
-    ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+    crtc_id = crtcs[0]; conn_id = conns[0];
+    show(mode);
     // Cursor: a 16x16 solid magenta square, hot spot 0,0, in a 64x64 image.
     uint32_t ch, cp;
     uint32_t *cpx = dumb(fd, 64, 64, &ch, &cp);
@@ -83,8 +130,12 @@ int main(void) {
     struct drm_mode_cursor2 cur = {.flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtcs[0], .x = cx, .y = cy, .width = 64, .height = 64, .handle = ch};
     if (ioctl(fd, DRM_IOCTL_MODE_CURSOR2, &cur)) perror("cursor");
     printf("READY %dx%d\n", w, h);
+    int cmd = open("/dev/ttyS1", O_RDONLY | O_NONBLOCK | O_NOCTTY), len = 0;
+    char line[128];
+    struct termios raw;
+    if (cmd >= 0 && !tcgetattr(cmd, &raw)) { cfmakeraw(&raw); tcsetattr(cmd, TCSANOW, &raw); }
     // USB devices appear a moment after boot, so look for new ones while idle.
-    struct pollfd p[16]; int ids[16], n = 0;
+    struct pollfd p[17]; int ids[16], n = 0;
     for (;;) {
         for (int i = 0; i < 16 && n < 16; i++) {
             int known = 0;
@@ -98,7 +149,14 @@ int main(void) {
             printf("INPUT %d %s\n", i, name);
             ids[n] = i; p[n].fd = e; p[n++].events = POLLIN;
         }
-        if (poll(p, n, 200) <= 0) continue;
+        p[n] = (struct pollfd){.fd = cmd, .events = POLLIN};
+        if (poll(p, n + 1, 200) <= 0) continue;
+        char byte;
+        while (cmd >= 0 && read(cmd, &byte, 1) == 1) {
+            if (byte != '\n') { if (len < 127) line[len++] = byte; continue; }
+            line[len] = 0; len = 0;
+            command(line, modes, con.count_modes);
+        }
         int moved = 0;
         for (int i = 0; i < n; i++) {
             struct input_event ev;
