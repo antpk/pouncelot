@@ -246,7 +246,11 @@ fn paint_caret(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
 fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
     match status {
         NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
-        NetworkFeedStatus::Connecting => Color32::from_rgb(120, 180, 255),
+        // Story 10 row S13: connected but no picture — the session is
+        // kept, so it shares the Connecting blue, not the failure red.
+        NetworkFeedStatus::Connecting | NetworkFeedStatus::NoPicture => {
+            Color32::from_rgb(120, 180, 255)
+        }
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
         // Plan E1/E2: the host wants a password this source has none of.
         // Not a hard failure — nothing was refused, the credential is
@@ -255,10 +259,14 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
             Color32::from_rgb(255, 140, 60)
         }
         // Hard failures that need the user to act: red like the others.
+        // Story 10: the SPICE park states (S5/S6, S10, S11) join them.
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
         | NetworkFeedStatus::LoginRefused
-        | NetworkFeedStatus::PasswordLoginUnavailable { .. } => Color32::from_rgb(255, 90, 90),
+        | NetworkFeedStatus::PasswordLoginUnavailable { .. }
+        | NetworkFeedStatus::CertificateNotTrusted
+        | NetworkFeedStatus::EncryptionRequired
+        | NetworkFeedStatus::ScreenBusy => Color32::from_rgb(255, 90, 90),
     }
 }
 
@@ -881,7 +889,9 @@ impl Overlay {
     /// Whether the activity spinner is drawn: the visible status is one that
     /// is still working toward a live stream (Connecting, Reconnecting).
     /// Error states (NotPaired, PasswordNeeded, HostUnreachable,
-    /// StreamFailed) show none — they wait for the user, not the network.
+    /// StreamFailed) and the story 10 states (CertificateNotTrusted,
+    /// EncryptionRequired, ScreenBusy, NoPicture) show none — they wait
+    /// for the user or the machine, not the network.
     fn spinner_visible(&self) -> bool {
         self.visible_network_status()
             .map(|s| {
@@ -2733,6 +2743,46 @@ mod tests {
         let second = overlay.network_pill_since;
         assert!(second.is_some());
         assert!(second > first, "a new appearance must animate in again");
+    }
+
+    #[test]
+    fn spice_statuses_colour_and_spinner() {
+        // Story 10: the three park states read the LoginRefused red — the
+        // user must act; NoPicture shares the Connecting blue, because the
+        // session is kept. None of the four shows a spinner.
+        for status in [
+            NetworkFeedStatus::CertificateNotTrusted,
+            NetworkFeedStatus::EncryptionRequired,
+            NetworkFeedStatus::ScreenBusy,
+        ] {
+            assert_eq!(
+                network_status_color(&status),
+                network_status_color(&NetworkFeedStatus::LoginRefused),
+                "{status:?} must be the LoginRefused red"
+            );
+        }
+        assert_eq!(
+            network_status_color(&NetworkFeedStatus::NoPicture),
+            network_status_color(&NetworkFeedStatus::Connecting),
+            "NoPicture must be the Connecting blue"
+        );
+
+        for status in [
+            NetworkFeedStatus::CertificateNotTrusted,
+            NetworkFeedStatus::EncryptionRequired,
+            NetworkFeedStatus::ScreenBusy,
+            NetworkFeedStatus::NoPicture,
+        ] {
+            let label = format!("{status:?}");
+            let mut overlay = Overlay::default();
+            overlay.set_network_status(Some(status));
+            overlay.backdate_network_animations(Duration::from_millis(PILL_ENTRANCE_MS + 10));
+            assert!(!overlay.spinner_visible(), "{label} must not spin");
+            assert!(
+                rendered_circles(&overlay).is_empty(),
+                "{label} must not draw a spinner"
+            );
+        }
     }
 
     #[test]
