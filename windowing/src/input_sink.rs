@@ -14,9 +14,89 @@ use std::any::Any;
 use crossbeam_channel::{Sender, TrySendError};
 use input_forwarder::{CH9329Message, Command};
 use winit::event::MouseButton;
-use winit::keyboard::KeyCode;
+use winit::keyboard::{Key, KeyCode, NamedKey};
 
 use crate::kvm_gesture::forward_keyboard_input;
+
+/// What winit actually reported for a key press — the raw material the VNC
+/// sink turns into a keysym. The window builds one with [`key_text`] from the
+/// logical key, the composed text and the physical key; position-based sinks
+/// (CH9329, GameStream) ignore it.
+///
+/// This is deliberately *not* `Option<char>`: "one character or nothing"
+/// conflates a dead key, a dropped AltGr, a cancelled compose and a genuine
+/// named key, and the VNC sink has to treat those four differently (matrix
+/// rows V1-V6 of the fix-vnc-key-characters plan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyText {
+    /// winit produced exactly one character for the press (a letter, a digit,
+    /// a punctuation mark, or the composed result of a dead key). The character
+    /// the local layout produced — what VNC servers type.
+    Char(char),
+    /// A dead key (German `´`, `^`, …): the press composes nothing by itself,
+    /// so nothing goes out. The character arrives with the *next* key.
+    Dead,
+    /// A printing key whose compose was cancelled or produced more than one
+    /// character, or an unidentified key: winit gave no single character. The
+    /// sink sends nothing — never the US-table character for the physical key
+    /// (matrix row V3).
+    NoCharacter,
+    /// AltGr (`ISO_Level3_Shift`), reported by winit as its own named key.
+    /// The sink sends `ISO_Level3_Shift` (0xfe03) down and up; it is never
+    /// confused with Alt (matrix row V4).
+    AltGraph,
+    /// Any other named key (Enter, Home, Left, Alt, Caps Lock, …). The sink
+    /// maps it through the physical key code.
+    Named(NamedKey),
+}
+
+/// The single character of `text`, or `None` when it is absent, empty or holds
+/// more than one character.
+fn single_char(text: Option<&str>) -> Option<char> {
+    let mut chars = text?.chars();
+    let first = chars.next()?;
+    chars.next().is_none().then_some(first)
+}
+
+/// Classify what winit reported for one key press into a [`KeyText`].
+///
+/// Pure: `key` is `event.logical_key`, `text` is `event.text` (the composed
+/// text winit computed — this is what carries `^` for "dead `^` then Space",
+/// matrix row V2), and `code` is the physical key. Kept free of any sink or
+/// window state so the matrix rows can be tested against real winit `Key`
+/// values.
+///
+/// `code` is not consulted yet: winit already folds AltGr into
+/// `Key::Named(NamedKey::AltGraph)` and the physical code only matters later,
+/// in the keysym table. It stays in the signature because the window has all
+/// three at hand and a future row may need the physical key.
+pub fn key_text(key: &Key, text: Option<&str>, _code: KeyCode) -> KeyText {
+    match key {
+        // A dead key sends nothing itself (V1); its character rides the next
+        // key's `text`.
+        Key::Dead(_) => KeyText::Dead,
+        // AltGr is its own named key in winit; never let it fall through to
+        // the Alt table entry (V4).
+        Key::Named(NamedKey::AltGraph) => KeyText::AltGraph,
+        Key::Named(named) => match single_char(text) {
+            // Space after a dead key is still `Key::Named(Space)`, but winit
+            // put the composed `^` in `text` (V2): send that character.
+            Some(ch) => KeyText::Char(ch),
+            None => KeyText::Named(*named),
+        },
+        Key::Character(chars) => match single_char(Some(chars.as_str())) {
+            Some(ch) => KeyText::Char(ch),
+            // A multi-character compose is not one character: nothing goes
+            // out (V3).
+            None => KeyText::NoCharacter,
+        },
+        // An unidentified key with no single character (V3).
+        Key::Unidentified(_) => match single_char(text) {
+            Some(ch) => KeyText::Char(ch),
+            None => KeyText::NoCharacter,
+        },
+    }
+}
 
 /// Why a sink could not take a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,14 +126,16 @@ pub trait InputSink: Send {
     /// report a refused press as `Ok(false)` instead of an error: a dropped
     /// press is never retried, so callers only need to know if it was accepted.
     fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError>;
-    /// [`InputSink::key_down`] with the character the user's layout produced,
-    /// for backends that send characters (VNC). Position-based backends
-    /// (CH9329, GameStream) ignore it.
-    fn key_down_with_text(
+    /// [`InputSink::key_down`] with what winit reported for the press (the
+    /// [`KeyText`] from [`key_text`]), for backends that send characters
+    /// (VNC). Position-based backends (CH9329, GameStream) ignore it and keep
+    /// their position mapping — the US table for CH9329, virtual key codes for
+    /// GameStream.
+    fn key_down_with_key_text(
         &mut self,
         key_code: KeyCode,
         modifiers: u8,
-        _text: Option<char>,
+        _key_text: KeyText,
     ) -> Result<bool, SinkError> {
         self.key_down(key_code, modifiers)
     }
@@ -538,5 +620,57 @@ mod tests {
         assert!(clone.same_channel(&a));
         assert!(!a.same_channel(&other));
         assert!(!a.same_channel(&RecordingSink::default()));
+    }
+
+    // --- fix-vnc-key-characters: [`key_text`] classification (rows V1-V3) ---
+    //
+    // Built from real winit `Key` values, not just the local enum, so a winit
+    // rename or a changed compose shape breaks these tests.
+
+    #[test]
+    fn v1_dead_key_reports_dead() {
+        // German `´` then `e`: the `´` press is a dead key. winit reports
+        // `Key::Dead(..)` with no text; the sink sends nothing for it (V1) and
+        // the `é` rides the next key's text.
+        let key = Key::Dead(Some('\u{00b4}'));
+        assert_eq!(key_text(&key, None, KeyCode::IntlBackslash), KeyText::Dead);
+    }
+
+    #[test]
+    fn v2_dead_key_then_space_sends_the_composed_character() {
+        // German `^` then Space: winit keeps the logical key as
+        // `Key::Named(Space)` (space is a named keysym) but puts the composed
+        // `^` in `event.text` (V2). `key_text` must surface that character.
+        let key = Key::Named(NamedKey::Space);
+        assert_eq!(key_text(&key, Some("^"), KeyCode::Space), KeyText::Char('^'));
+    }
+
+    #[test]
+    fn v3_multi_character_compose_reports_no_character() {
+        // A compose yielding more than one character is not a single
+        // character: nothing goes out, never the US character (V3).
+        let key = Key::Character("ab".into());
+        assert_eq!(key_text(&key, Some("ab"), KeyCode::KeyA), KeyText::NoCharacter);
+    }
+
+    #[test]
+    fn v3_unidentified_key_reports_no_character() {
+        // A cancelled compose or unknown keysym winit cannot name: no single
+        // character, so nothing goes out (V3).
+        let key = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        assert_eq!(key_text(&key, None, KeyCode::KeyA), KeyText::NoCharacter);
+    }
+
+    #[test]
+    fn single_character_and_named_keys_map_through() {
+        // The happy paths that the rows above build on: one character is a
+        // `Char`, a named key without text stays `Named`, AltGr is its own
+        // variant (V4's input side).
+        let a = Key::Character("a".into());
+        assert_eq!(key_text(&a, Some("a"), KeyCode::KeyA), KeyText::Char('a'));
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(key_text(&enter, None, KeyCode::Enter), KeyText::Named(NamedKey::Enter));
+        let alt_graph = Key::Named(NamedKey::AltGraph);
+        assert_eq!(key_text(&alt_graph, None, KeyCode::AltRight), KeyText::AltGraph);
     }
 }

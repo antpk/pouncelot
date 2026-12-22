@@ -5,6 +5,7 @@
 pub mod config;
 pub mod monitor;
 pub mod window;
+pub mod clipboard;
 pub mod input;
 pub mod input_sink;
 pub mod gamestream_sink;

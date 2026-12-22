@@ -1,8 +1,14 @@
 /// egui-based visual overlay for feed flash, error state, and telemetry.
 ///
-/// All overlay visuals are painted through egui Areas in `Order::Foreground`;
-/// the caller is responsible for tessellating the resulting `FullOutput`
-/// shapes and presenting them on the video surface.
+/// Overlay visuals are painted through layer painters in `Order::Middle`, so
+/// they sit under the egui Areas (settings panel, welcome page, feed and app
+/// lists) that live in `Order::Foreground` — egui paints non-Area layers after
+/// every Area of the same Order, so painting the overlay in `Foreground` would
+/// put its full-screen not-live dim on top of an open panel. The transient
+/// notice is the exception: it gets its own layer in `Order::Tooltip` so it
+/// stays readable over an open panel. The caller is responsible for
+/// tessellating the resulting `FullOutput` shapes and presenting them on the
+/// video surface.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -242,11 +248,17 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
         NetworkFeedStatus::Connecting => Color32::from_rgb(120, 180, 255),
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
-        NetworkFeedStatus::NotPaired { .. } => Color32::from_rgb(255, 140, 60),
+        // Plan E1/E2: the host wants a password this source has none of.
+        // Not a hard failure — nothing was refused, the credential is
+        // missing — so it shares the NotPaired "user must act" orange.
+        NetworkFeedStatus::NotPaired { .. } | NetworkFeedStatus::PasswordNeeded => {
+            Color32::from_rgb(255, 140, 60)
+        }
         // Hard failures that need the user to act: red like the others.
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
-        | NetworkFeedStatus::LoginRefused => Color32::from_rgb(255, 90, 90),
+        | NetworkFeedStatus::LoginRefused
+        | NetworkFeedStatus::PasswordLoginUnavailable { .. } => Color32::from_rgb(255, 90, 90),
     }
 }
 
@@ -409,6 +421,12 @@ pub struct Overlay {
     settings_key_hint: String,
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
+    /// True while a modal screen — the settings panel or the welcome page —
+    /// is open (R3). The overlay paints under them (its layers vs the
+    /// panel's Foreground area), and a centred request would shine through
+    /// the translucent panel: the password request stays hidden while this
+    /// is set. Pushed by the window from `sync_top_bar`.
+    modal_open: bool,
     /// Centred capture-problem line (ticket 10): why the active source could
     /// not start ("… is in use in another Pouncelot window", "Can't open
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
@@ -460,6 +478,7 @@ impl Default for Overlay {
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
             no_sources: false,
+            modal_open: false,
             capture_problem: None,
             notice: None,
             bar_pinned: false,
@@ -690,6 +709,20 @@ impl Overlay {
         self.no_sources
     }
 
+    /// R3: whether a modal screen (settings panel or welcome page) is open —
+    /// the centred password request must not shine through it.
+    pub fn set_modal_open(&mut self, modal_open: bool) {
+        if self.modal_open != modal_open {
+            self.modal_open = modal_open;
+            self.state_generation += 1;
+        }
+    }
+
+    /// Whether a modal screen (settings panel or welcome page) is open.
+    pub fn modal_open(&self) -> bool {
+        self.modal_open
+    }
+
     /// The hint text for the centred "No sources" message.
     pub fn no_sources_text(&self) -> String {
         format!("No sources \u{2014} press {} to add one", self.settings_key_hint)
@@ -847,7 +880,8 @@ impl Overlay {
 
     /// Whether the activity spinner is drawn: the visible status is one that
     /// is still working toward a live stream (Connecting, Reconnecting).
-    /// Error states (NotPaired, HostUnreachable, StreamFailed) show none.
+    /// Error states (NotPaired, PasswordNeeded, HostUnreachable,
+    /// StreamFailed) show none — they wait for the user, not the network.
     fn spinner_visible(&self) -> bool {
         self.visible_network_status()
             .map(|s| {
@@ -870,8 +904,12 @@ impl Overlay {
 
         // A layer painter (not an egui::Area): Areas get an invisible sizing
         // pass on first show and a fade-in, which would hide or delay
-        // short-lived indicators.
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
+        // short-lived indicators. `Order::Middle` keeps the whole overlay —
+        // the full-screen not-live dim included — under the egui Areas
+        // (settings panel, welcome page, lists) in `Order::Foreground`;
+        // egui paints non-Area layers after every Area of the same Order, so
+        // a `Foreground` layer would cover an open panel.
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
         if self.no_sources {
@@ -880,9 +918,15 @@ impl Overlay {
             // Ticket 10: the centred capture-problem line. The "No sources"
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
+            // Plan E1/E2: the centred password request. Centre priority:
+            // no sources, then the capture problem, then this.
+            if self.capture_problem.is_none() {
+                self.render_password_request(&p, viewport);
+            }
         }
-        // Ticket 11: the transient "Opening … in a new window" notice.
-        self.render_notice(&p, viewport);
+        // Ticket 11: the transient "Opening … in a new window" notice. Its own
+        // layer in `Order::Tooltip` so it stays readable over an open panel.
+        self.render_notice(ctx, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
@@ -970,15 +1014,61 @@ impl Overlay {
         p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
     }
 
+    /// The hint text for the centred password request (plan E1/E2), built
+    /// from the settings key hint like [`Overlay::no_sources_text`]: the
+    /// pill says "Waiting for a password", and this says how to enter one.
+    pub fn password_request_text(&self) -> String {
+        format!(
+            "This source needs a password \u{2014} press {} to enter it",
+            self.settings_key_hint
+        )
+    }
+
+    /// Whether the network status is the plan's "waiting for a password"
+    /// state (E1/E2): the host wants a password this source has none of.
+    pub fn waiting_for_password(&self) -> bool {
+        self.network_status
+            .as_ref()
+            .is_some_and(|s| matches!(s, NetworkFeedStatus::PasswordNeeded))
+    }
+
+    /// Centred panel asking for the password (plan E1/E2), drawn while the
+    /// network status is [`NetworkFeedStatus::PasswordNeeded`] — drawn FROM
+    /// the status, like the other centred panels, so it disappears on its
+    /// own when the feed reconnects or the status changes. The caller
+    /// applies the centre priority (no sources, then capture problem).
+    fn render_password_request(&self, p: &egui::Painter, viewport: Rect) {
+        if !self.waiting_for_password() {
+            return;
+        }
+        // R3: the settings panel and welcome page paint over the overlay —
+        // the request would shine through their translucent background. The
+        // error overlay has its own centred text; the two must not compete.
+        if self.modal_open || self.error_visible() {
+            return;
+        }
+        let text = self.password_request_text();
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+    }
+
     /// Transient centred notice (ticket 11): drawn while younger than
-    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call.
-    fn render_notice(&self, p: &egui::Painter, viewport: Rect) {
+    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call. Painted on its
+    /// own `Order::Tooltip` layer so it stays readable over an open settings
+    /// panel or welcome page (the overlay itself paints under them).
+    fn render_notice(&self, ctx: &egui::Context, viewport: Rect) {
         if !self.notice_visible_at(Instant::now()) {
             return;
         }
         let Some((text, _)) = self.notice.as_ref() else {
             return;
         };
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
         let s = ui_scale(viewport);
         let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
         let pad = 26.0 * s;
@@ -1279,7 +1369,10 @@ impl Overlay {
         let edge_color = edge_indicator_color();
         let line_thickness = 2.0;
 
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edge-indicators")));
+        // `Order::Middle` with the overlay: under the egui Areas in
+        // `Order::Foreground` (settings panel, welcome page, lists), so an
+        // open panel is not covered by the edge zone lines.
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("edge-indicators")));
         let rect = viewport;
 
         if active_edges.contains(&crate::input::Edge::Top) {
@@ -1786,6 +1879,76 @@ mod tests {
         assert_eq!(overlay.notice(), Some("Second notice"));
     }
 
+    /// Task 1 (A1, A3): the not-live dim must land under an open settings
+    /// panel, and the transient notice must land over it. egui drains the
+    /// non-Area layers of an Order after every Area of that Order
+    /// (`layers.rs`, `GraphicLayers::drain`), so while the overlay painted
+    /// in `Order::Foreground` the whole overlay — dim included — covered
+    /// the panel. The shape order in the frame output must be: dim, then
+    /// panel fill, then notice. Fails on the old layering.
+    #[test]
+    fn overlay_dims_under_the_panel_and_notices_over_it() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        // Settle the dim fade so the frame is measured at the full dim.
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        overlay.show_notice("Settings updated from another window");
+        let mut panel = crate::settings_panel::SettingsPanel::default();
+        panel.open(
+            &pouncelot_config::AppConfig::default(),
+            crate::settings_panel::Section::Display,
+        );
+
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for pass in 0..3 {
+            // An egui Area spends its first frame measuring itself; take the
+            // last pass, like the GPU render tests.
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                time: Some(pass as f64),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                overlay.render(ui.ctx());
+                let _ = panel.render(ui.ctx());
+            });
+            shapes = out.shapes;
+        }
+
+        // Identify the three layers by what they paint. Every alpha in the
+        // scene is distinct: backdrop 90, dim 140, overlay panels 170, top
+        // bar 215, panel fill 235.
+        fn contains(shape: &Shape, pred: &dyn Fn(&Shape) -> bool) -> bool {
+            match shape {
+                Shape::Vec(list) => list.iter().any(|s| contains(s, pred)),
+                s => pred(s),
+            }
+        }
+        let is_dim = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == NOT_LIVE_DIM);
+        let is_panel_fill =
+            |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == Color32::from_black_alpha(235));
+        let is_notice = |s: &Shape| {
+            matches!(s, Shape::Text(t) if t.galley.text().contains("Settings updated from another window"))
+        };
+        let dim_at = shapes
+            .iter()
+            .position(|c| contains(&c.shape, &is_dim))
+            .expect("dim drawn");
+        let panel_at = shapes
+            .iter()
+            .position(|c| contains(&c.shape, &is_panel_fill))
+            .expect("panel fill drawn");
+        let notice_at = shapes
+            .iter()
+            .position(|c| contains(&c.shape, &is_notice))
+            .expect("notice drawn");
+        assert!(
+            dim_at < panel_at && panel_at < notice_at,
+            "shape order must be dim ({dim_at}), panel fill ({panel_at}), notice ({notice_at})"
+        );
+    }
+
     #[test]
     fn top_bar_has_no_apps_button_without_an_app_list() {
         let mut overlay = Overlay::default();
@@ -2213,7 +2376,7 @@ mod tests {
 
     #[test]
     fn network_status_renders_each_state() {
-        let states: [(NetworkFeedStatus, &str); 4] = [
+        let states: [(NetworkFeedStatus, &str); 6] = [
             (NetworkFeedStatus::Connecting, "Connecting…"),
             (
                 NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
@@ -2224,6 +2387,16 @@ mod tests {
                 NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 },
                 "Reconnecting in 2s (attempt 2)",
             ),
+            // Plan E1/E2: the pill asks for the password — not "check the
+            // password", which would send the user looking for a credential
+            // that does not exist.
+            (NetworkFeedStatus::PasswordNeeded, "Waiting for a password"),
+            // Plan L4: the wrong-login-type states name the fix instead of
+            // "check the password".
+            (
+                NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
+                "This host has no VNC password login",
+            ),
         ];
         for (status, expected) in states {
             let mut overlay = Overlay::default();
@@ -2231,6 +2404,154 @@ mod tests {
             let texts = rendered_texts(&overlay);
             assert!(joined(&texts).contains(expected), "missing {expected:?}: {texts:?}");
         }
+    }
+
+    #[test]
+    fn password_needed_uses_the_not_paired_orange() {
+        // Plan E1/E2: the host wants a password this source has none of —
+        // not a hard failure (nothing was refused), so the pill shares the
+        // NotPaired "user must act" orange, not the red of a refusal.
+        assert_eq!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            network_status_color(&NetworkFeedStatus::NotPaired {
+                host: "10.0.0.9".to_string()
+            })
+        );
+        assert_eq!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            Color32::from_rgb(255, 140, 60)
+        );
+        assert_ne!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            network_status_color(&NetworkFeedStatus::LoginRefused)
+        );
+    }
+
+    #[test]
+    fn password_request_text_uses_the_settings_key_hint() {
+        // Plan E1/E2: the centred request says how to enter the password,
+        // built from the settings key hint like `no_sources_text`.
+        let overlay = Overlay::default();
+        assert_eq!(
+            overlay.password_request_text(),
+            "This source needs a password \u{2014} press F12 to enter it"
+        );
+        let mut overlay = Overlay::default();
+        overlay.set_settings_key_hint("Shift+F11");
+        assert_eq!(
+            overlay.password_request_text(),
+            "This source needs a password \u{2014} press Shift+F11 to enter it"
+        );
+    }
+
+    #[test]
+    fn waiting_for_password_tracks_the_status() {
+        // Plan E1/E2: the flag the window's E4 routing reads. Only the
+        // PasswordNeeded status sets it — Streaming, a refusal or no
+        // status at all leave it off.
+        let mut overlay = Overlay::default();
+        assert!(!overlay.waiting_for_password());
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        assert!(overlay.waiting_for_password());
+        overlay.set_network_status(Some(NetworkFeedStatus::LoginRefused));
+        assert!(!overlay.waiting_for_password());
+        // Plan L4: the wrong-login-type states behave like a refusal here —
+        // no password is going to fix them, so the request never shows.
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordLoginUnavailable {
+            apple: false,
+        }));
+        assert!(!overlay.waiting_for_password());
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert!(!overlay.waiting_for_password());
+        overlay.set_network_status(None);
+        assert!(!overlay.waiting_for_password());
+    }
+
+    // --- R3: the centred request must not shine through a modal ---------
+
+    /// The control: with the password status and nothing else, the request
+    /// IS drawn — so the hidden-below tests can't pass vacuously.
+    #[test]
+    fn password_request_drawn_while_waiting() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        assert!(
+            joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the centred request must show while the feed waits"
+        );
+    }
+
+    #[test]
+    fn password_request_hidden_while_a_modal_is_open() {
+        // R3: the settings panel and welcome page paint over the overlay;
+        // a centred request would shine through the translucent panel.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_modal_open(true);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the request must not shine through the open modal"
+        );
+    }
+
+    #[test]
+    fn password_request_hidden_while_the_error_overlay_shows() {
+        // R3: the error overlay has its own centred text — the request must
+        // not compete with it.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_error_state(ErrorState::Disconnected);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the request must not show while the error overlay is up"
+        );
+    }
+
+    // --- R5: the render output, not just the text -------------------------
+    //
+    // The centring priority (no sources, then the capture problem, then
+    // the request) and the status gate live in `render`; these assert the
+    // drawn output so a change there cannot pass unnoticed.
+
+    #[test]
+    fn password_request_not_drawn_with_a_capture_problem() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_capture_problem(Some("No signal".to_string()));
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the capture problem wins the centre"
+        );
+    }
+
+    #[test]
+    fn password_request_not_drawn_with_no_sources() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_no_sources(true);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the no-sources hint wins the centre"
+        );
+    }
+
+    #[test]
+    fn password_request_not_drawn_after_the_status_changes() {
+        // Drawn while the feed waits …
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        assert!(joined(&rendered_texts(&overlay)).contains("This source needs a password"));
+        // … gone once the status moves on — in either direction.
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "a streaming feed has nothing to ask for"
+        );
+        overlay.set_network_status(None);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "no status, no request"
+        );
     }
 
     #[test]

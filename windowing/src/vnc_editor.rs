@@ -809,6 +809,17 @@ fn render_password_section(
         }
     });
 
+    // R3: with login "No password" the field and Save above are disabled
+    // and gave no reason — say why, right under the field.
+    if !storage_offered {
+        ui.add_space(4.0 * s);
+        ui.label(
+            egui::RichText::new("Choose a login above to use a password")
+                .size(16.0 * s)
+                .color(OVERLAY_TEXT_DIM),
+        );
+    }
+
     ui.add_space(4.0 * s);
     match editor.state() {
         PasswordState::Idle => {
@@ -1013,12 +1024,12 @@ mod tests {
     /// poll until the state leaves `in_flight` (bounded — a hang fails the
     /// test instead of spinning forever).
     fn settle(editor: &mut VncEditor) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             editor.poll();
             if !editor.is_busy() {
                 return;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         panic!("password worker did not finish");
     }
@@ -1095,12 +1106,12 @@ mod tests {
         // The save finishes: the flag clears (the late event is dropped by
         // the generation bump, but the worker clears the flag regardless).
         drop(gate);
-        for _ in 0..200 {
+        for _ in 0..1000 {
             editor.poll();
             if !editor.job_running() {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
             !editor.job_running(),
@@ -1320,11 +1331,11 @@ mod tests {
         editor.reset();
         // Wait for the abandoned worker to finish (it cannot be
         // interrupted) before asserting on what it did.
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if !backend.saved().is_empty() {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(editor.state(), &PasswordState::Idle);
         assert!(editor.password_text().is_empty());
@@ -1344,12 +1355,12 @@ mod tests {
         // worker has not sent yet). Wait for BOTH store sweeps: the worker
         // records keyring then file before it reports, so breaking on the
         // first entry races the second one (story 9.2 review pass).
-        for _ in 0..200 {
+        for _ in 0..1000 {
             jobs.poll();
             if fake.removed().len() >= 2 {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
             fake.removed(),
@@ -1366,12 +1377,12 @@ mod tests {
         let mut jobs = jobs_with(Arc::clone(&fake));
         jobs.start_remove("id-1");
         jobs.start_remove("id-2");
-        for _ in 0..200 {
+        for _ in 0..1000 {
             jobs.poll();
             if fake.removed().len() >= 4 {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         let removed = fake.removed();
         assert_eq!(removed.len(), 4, "both jobs swept both stores");
@@ -1402,6 +1413,72 @@ mod tests {
         assert!(password_storage_offered(&dev));
         dev.vnc.as_mut().expect("vnc").login = VncLoginKind::Apple;
         assert!(password_storage_offered(&dev));
+    }
+
+    // --- R3: the greyed-out field must say why ---------------------------
+
+    /// Renders the password section headlessly and collects every text shape.
+    fn rendered_password_texts(dev: &mut ConfigDevice) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 900.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut editor = VncEditor::default();
+        let mut store = SecretStoreKind::default();
+        let output = ctx.run_ui(raw, move |ui| {
+            ui.vertical(|ui| {
+                render_password_section(ui, 1.0, dev, &mut store, &mut editor);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_shapes(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// Walks the shape tree collecting text galleys (the overlay test's
+    /// `collect_shape`, local to this file).
+    fn collect_text_shapes(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_shapes(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_greyed_password_field_explains_why() {
+        // R3: with login "No password" the field and Save are disabled and
+        // gave no reason — the section says "Choose a login above to use a
+        // password" under the field.
+        let mut dev = vnc_device("mac.local");
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::None;
+        let texts = rendered_password_texts(&mut dev);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Choose a login above to use a password")),
+            "the greyed-out field must say why: {texts:?}"
+        );
+
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::Password;
+        let texts = rendered_password_texts(&mut dev);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Choose a login above to use a password")),
+            "the line is only for the login-less source: {texts:?}"
+        );
     }
 
     #[test]

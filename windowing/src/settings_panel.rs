@@ -187,6 +187,10 @@ pub struct SettingsPanel {
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
+    /// K3: raised whenever the source list or the selection changes, so a
+    /// clipboard paste in flight is dropped instead of landing in another
+    /// source under the same row number. Part of the clipboard token.
+    sources_generation: u64,
 }
 
 /// UI state of the Sources section (the model lives in `sources_list`).
@@ -302,6 +306,11 @@ impl SettingsPanel {
     /// Selected source row.
     pub fn selected_source(&self) -> usize {
         self.sources.selected
+    }
+
+    /// K3: the source-list/selection counter for the clipboard paste token.
+    pub fn sources_generation(&self) -> u64 {
+        self.sources_generation
     }
 
     /// Replace the GameStream backend of the Remote PC editor (tests inject
@@ -569,6 +578,8 @@ impl SettingsPanel {
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         self.editor_ui = Default::default();
         self.vnc.reset();
+        // K3: the whole list was replaced — a paste in flight must not land.
+        self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
         let by_ids: Vec<String> = self
             .working
@@ -618,6 +629,9 @@ impl SettingsPanel {
         self.remote.reset();
         self.vnc.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
+        // K3: the list reverted to the original — a paste in flight must not
+        // land in whatever row number the edit had moved things to.
+        self.sources_generation = self.sources_generation.wrapping_add(1);
     }
 
     /// Story 9.2 review C: remove the passwords saved under ids assigned
@@ -1191,6 +1205,9 @@ impl SettingsPanel {
                 // Showing another source closes the add chooser.
                 self.sources.adding = None;
                 edited = false;
+                // K3: the selection moved — a paste in flight belongs to the
+                // row it was asked in.
+                self.sources_generation = self.sources_generation.wrapping_add(1);
             }
             SourcesAction::ToggleEnabled(i) => {
                 edited = sources_list::toggle_enabled(devices, i).is_some();
@@ -1355,6 +1372,10 @@ impl SettingsPanel {
         self.editor_ui = Default::default();
         self.remote.reset();
         self.vnc.reset();
+        // K3: the list changed — a paste in flight must not land in another
+        // source (removing, moving, duplicating or undoing a row shifts the
+        // rows under it).
+        self.sources_generation = self.sources_generation.wrapping_add(1);
         self.mark_edited();
     }
 
@@ -1982,17 +2003,24 @@ impl SettingsPanel {
 
 /// Whether this key press opens the settings panel: it matches the
 /// configured key and KVM forwarding is off (with KVM on the key belongs to
-/// the target, like F2/F3). Pure so it can be tested without a window.
+/// the target, like F2/F3). Exception (plan E4): while the VNC feed waits
+/// for a password (`password_wait`), the key opens the panel even with KVM
+/// on — the key would otherwise go to an offline sink. Pure so it can be
+/// tested without a window.
 pub fn settings_key_opens(
     key: Option<ParsedKey>,
     code: Option<KeyCode>,
     mods: ModifiersState,
     kvm_active: bool,
+    password_wait: bool,
 ) -> bool {
     let (Some(key), Some(code)) = (key, code) else {
         return false;
     };
-    if kvm_active || key.code != code {
+    if key.code != code {
+        return false;
+    }
+    if kvm_active && !password_wait {
         return false;
     }
     match key.required_modifier {
@@ -2112,6 +2140,73 @@ mod tests {
         assert!(!panel.is_dirty());
         assert_eq!(panel.working().window.screenshot_directory.as_deref(), Some("/shots"));
         assert_eq!(panel.screenshot_dir_text, "/shots");
+    }
+
+    #[test]
+    fn sources_generation_raises_on_list_and_selection_changes() {
+        // K3: the counter behind the clipboard paste token moves whenever
+        // the source list or the selection changes — removing, moving,
+        // duplicating or undoing a row must not leave a paste in flight
+        // landing in another source under the same row number.
+        let mut base = AppConfig::default();
+        base.devices.push(
+            crate::source_editor::new_remote_source("host-a", 47989, &[]).expect("valid host"),
+        );
+        base.devices.push(
+            crate::source_editor::new_remote_source("host-b", 47989, &["host-a".to_string()])
+                .expect("valid host"),
+        );
+        let mut panel = SettingsPanel::default();
+        panel.open(&base, Section::Sources);
+
+        let g = panel.sources_generation();
+        // Selecting a row moves the selection: the generation rises.
+        panel.select_source(1);
+        assert_eq!(panel.selected_source(), 1);
+        assert!(panel.sources_generation() > g, "a selection change raises the generation");
+        let mut g = panel.sources_generation();
+
+        // Duplicating changes the list.
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert_eq!(panel.working().devices.len(), 3);
+        assert!(panel.sources_generation() > g, "duplicating raises the generation");
+        g = panel.sources_generation();
+
+        // Removing the first source shifts every row up.
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::AskRemove);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert_eq!(panel.working().devices.len(), 2);
+        assert!(panel.sources_generation() > g, "removing raises the generation");
+        g = panel.sources_generation();
+
+        // Undo brings the list back — and raises the generation again.
+        panel.apply_sources_action(SourcesAction::UndoRemove);
+        assert_eq!(panel.working().devices.len(), 3);
+        assert!(panel.sources_generation() > g, "undo raises the generation");
+        g = panel.sources_generation();
+
+        // Moving a row raises it too.
+        panel.apply_sources_action(SourcesAction::MoveDown);
+        assert!(panel.sources_generation() > g, "moving raises the generation");
+
+        // A reload working (a save landed, or an external config was adopted)
+        // replaces the whole list.
+        let g = panel.sources_generation();
+        panel.reload_working(&base);
+        assert!(panel.sources_generation() > g, "reload raises the generation");
+
+        // Discarding edits reverts the list.
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        let g = panel.sources_generation();
+        panel.discard_edits();
+        assert!(panel.sources_generation() > g, "discard raises the generation");
+
+        // The add chooser opening alone changes nothing.
+        let g = panel.sources_generation();
+        panel.apply_sources_action(SourcesAction::Add);
+        assert_eq!(panel.sources_generation(), g, "opening the chooser raises nothing");
     }
 
     #[test]
@@ -2475,12 +2570,12 @@ mod tests {
         // The removal runs on a worker thread; wait for it to report.
         // Both store sweeps are recorded before the job reports, so wait
         // for both entries — breaking on the first races the second.
-        for _ in 0..200 {
+        for _ in 0..1000 {
             panel.secret_jobs.poll();
             if fake.removes.lock().expect("removes").len() >= 2 {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let removed = fake.removes.lock().expect("removes").clone();
         assert_eq!(
@@ -2544,13 +2639,19 @@ mod tests {
     /// Wait until the removal worker recorded both store sweeps for `id`
     /// (the sweep is one worker doing keyring then file, then reporting).
     fn wait_for_both_removals(panel: &mut SettingsPanel, fake: &RecordingBackend, id: &str) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             panel.secret_jobs.poll();
-            let removes = fake.removes.lock().expect("removes");
-            if removes.len() >= 2 && removes.iter().all(|(_, rid)| rid == id) {
+            // The guard must not outlive the check: the worker blocks on
+            // this very mutex, and holding it across the sleep starves it
+            // (it loses every unlock/relock race) until the loop gives up.
+            let done = {
+                let removes = fake.removes.lock().expect("removes");
+                removes.len() >= 2 && removes.iter().all(|(_, rid)| rid == id)
+            };
+            if done {
                 return;
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("the removal worker did not finish");
     }
@@ -3053,18 +3154,22 @@ mod tests {
     #[test]
     fn settings_key_opens_only_with_kvm_off() {
         let key = parse_key_name("F12");
-        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), false));
-        assert!(!settings_key_opens(key, Some(KeyCode::F12), no_mods(), true));
-        assert!(!settings_key_opens(key, Some(KeyCode::F11), no_mods(), false));
-        assert!(!settings_key_opens(None, Some(KeyCode::F12), no_mods(), false));
-        assert!(!settings_key_opens(key, None, no_mods(), false));
+        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), false, false));
+        assert!(!settings_key_opens(key, Some(KeyCode::F12), no_mods(), true, false));
+        // Plan E4: while the feed waits for a password the key opens the
+        // panel even with KVM on — otherwise it would go to an offline sink.
+        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), true, true));
+        assert!(!settings_key_opens(key, Some(KeyCode::F11), no_mods(), false, false));
+        assert!(!settings_key_opens(None, Some(KeyCode::F12), no_mods(), false, false));
+        assert!(!settings_key_opens(key, None, no_mods(), false, false));
         let shifted = parse_key_name("Shift+F11");
         assert_eq!(shifted.and_then(|k| k.required_modifier), Some(Modifier::Shift));
-        assert!(!settings_key_opens(shifted, Some(KeyCode::F11), no_mods(), false));
+        assert!(!settings_key_opens(shifted, Some(KeyCode::F11), no_mods(), false, false));
         assert!(settings_key_opens(
             shifted,
             Some(KeyCode::F11),
             ModifiersState::new(true, false, false, false),
+            false,
             false
         ));
     }

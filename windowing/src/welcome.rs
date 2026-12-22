@@ -6,13 +6,45 @@
 //! worker thread via [`crate::source_editor::PickerCache`] — never on the
 //! winit render thread.
 
-use crate::source_editor::{new_remote_source, PickerCache};
+use crate::source_editor::{new_remote_source, new_vnc_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
 use log::warn;
 use pouncelot_config::{AppConfig, ConfigDevice};
 
 /// Default GameStream/Sunshine port, used until the user edits it.
-const DEFAULT_REMOTE_PORT: u16 = 47989;
+const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
+/// Default VNC port, used until the user edits it.
+const DEFAULT_VNC_PORT: u16 = 5900;
+
+/// The kinds offered in the add-remote row, in display order.
+fn remote_kinds() -> [WelcomeRemoteKind; 2] {
+    [WelcomeRemoteKind::GameStream, WelcomeRemoteKind::Vnc]
+}
+
+/// The display label for a kind: the combo text and the row prefix.
+fn remote_kind_label(kind: WelcomeRemoteKind) -> &'static str {
+    match kind {
+        WelcomeRemoteKind::GameStream => "Sunshine / GameStream",
+        WelcomeRemoteKind::Vnc => "VNC",
+    }
+}
+
+/// The default port for a kind.
+fn default_port_for(kind: WelcomeRemoteKind) -> u16 {
+    match kind {
+        WelcomeRemoteKind::GameStream => DEFAULT_GAMESTREAM_PORT,
+        WelcomeRemoteKind::Vnc => DEFAULT_VNC_PORT,
+    }
+}
+
+/// The inclusive port range for a kind. GameStream/Sunshine refuses ports
+/// below 6; VNC accepts any real port (1-65535).
+fn port_range_for(kind: WelcomeRemoteKind) -> (u16, u16) {
+    match kind {
+        WelcomeRemoteKind::GameStream => (6, 65535),
+        WelcomeRemoteKind::Vnc => (1, 65535),
+    }
+}
 
 /// Display size of the app icon on the welcome screen, in points.
 const ICON_SIZE: f32 = 56.0;
@@ -90,11 +122,23 @@ pub struct WelcomeRow {
     pub name: String,
 }
 
+/// The kind of remote PC a [`WelcomeRemote`] adds (plan 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WelcomeRemoteKind {
+    /// Sunshine / GameStream.
+    #[default]
+    GameStream,
+    /// VNC.
+    Vnc,
+}
+
 /// One manually added remote PC.
 pub struct WelcomeRemote {
+    /// Which kind of remote this is (plan 2).
+    pub kind: WelcomeRemoteKind,
     /// Hostname or IP (trimmed, never empty).
     pub host: String,
-    /// GameStream/Sunshine port.
+    /// Port for this kind.
     pub port: u16,
 }
 
@@ -122,6 +166,8 @@ pub struct WelcomeScreen {
     pub remotes: Vec<WelcomeRemote>,
     host_buf: String,
     port_buf: u16,
+    /// The kind selected in the add-remote row (plan 2).
+    remote_kind: WelcomeRemoteKind,
     status: Option<Result<(), String>>,
     saving: bool,
     /// The app icon, decoded and uploaded on the first frame the screen is
@@ -130,6 +176,11 @@ pub struct WelcomeScreen {
     /// True once icon loading has been attempted, so a decode failure is
     /// not retried on every frame.
     icon_attempted: bool,
+    /// K3: raised whenever the card rows change (a discovery sync adds,
+    /// removes or reorders rows, a remote is added or removed), so a
+    /// clipboard paste in flight is dropped instead of landing in another
+    /// row's field. Part of the clipboard token.
+    rows_generation: u64,
 }
 
 impl Default for WelcomeScreen {
@@ -141,11 +192,13 @@ impl Default for WelcomeScreen {
             rows: Vec::new(),
             remotes: Vec::new(),
             host_buf: String::new(),
-            port_buf: DEFAULT_REMOTE_PORT,
+            port_buf: DEFAULT_GAMESTREAM_PORT,
+            remote_kind: WelcomeRemoteKind::default(),
             status: None,
             saving: false,
             icon: None,
             icon_attempted: false,
+            rows_generation: 0,
         }
     }
 }
@@ -171,6 +224,11 @@ impl WelcomeScreen {
     /// Restart device discovery (the "Refresh" button).
     pub fn refresh(&mut self) {
         self.picker.refresh(Vec::new());
+    }
+
+    /// K3: the card-rows counter for the clipboard paste token.
+    pub fn rows_generation(&self) -> u64 {
+        self.rows_generation
     }
 
     /// True while device discovery is running.
@@ -210,7 +268,18 @@ impl WelcomeScreen {
                 name,
             });
         }
+        // K3: rows added, removed or reordered — a paste in flight must not
+        // land in another row's field. A rebuild that keeps the same rows
+        // in the same order changes nothing structural.
+        let structure_changed = rebuilt.len() != self.rows.len()
+            || rebuilt
+                .iter()
+                .zip(self.rows.iter())
+                .any(|(a, b)| a.by_id != b.by_id);
         self.rows = rebuilt;
+        if structure_changed {
+            self.rows_generation = self.rows_generation.wrapping_add(1);
+        }
     }
 
     /// Turn the host buffer into a remote entry. Returns false (and keeps
@@ -221,10 +290,13 @@ impl WelcomeScreen {
             return false;
         }
         self.remotes.push(WelcomeRemote {
+            kind: self.remote_kind,
             host: host.to_string(),
             port: self.port_buf,
         });
         self.host_buf.clear();
+        // K3: a new row — a paste in flight belongs to the rows it asked in.
+        self.rows_generation = self.rows_generation.wrapping_add(1);
         true
     }
 
@@ -232,7 +304,24 @@ impl WelcomeScreen {
     pub fn remove_remote(&mut self, index: usize) {
         if index < self.remotes.len() {
             self.remotes.remove(index);
+            // K3: a row went away — the rows under it shifted up.
+            self.rows_generation = self.rows_generation.wrapping_add(1);
         }
+    }
+
+    /// Change the kind selected in the add-remote row (plan C2). A port
+    /// still at the old kind's default follows to the new kind's default;
+    /// an edited port is kept but clamped into the new kind's range.
+    pub fn set_remote_kind(&mut self, kind: WelcomeRemoteKind) {
+        if self.remote_kind == kind {
+            return;
+        }
+        if self.port_buf == default_port_for(self.remote_kind) {
+            self.port_buf = default_port_for(kind);
+        }
+        let (min, max) = port_range_for(kind);
+        self.port_buf = self.port_buf.clamp(min, max);
+        self.remote_kind = kind;
     }
 
     /// True when there is at least one source to save and no save is running.
@@ -259,7 +348,13 @@ impl WelcomeScreen {
             devices.push(ConfigDevice::with_defaults(&name, &row.by_id));
         }
         for remote in self.remotes.iter() {
-            if let Some(device) = new_remote_source(&remote.host, remote.port, &names) {
+            let device = match remote.kind {
+                WelcomeRemoteKind::GameStream => {
+                    new_remote_source(&remote.host, remote.port, &names)
+                }
+                WelcomeRemoteKind::Vnc => new_vnc_source(&remote.host, remote.port, &names),
+            };
+            if let Some(device) = device {
                 names.push(device.name.clone());
                 devices.push(device);
             }
@@ -373,8 +468,8 @@ impl WelcomeScreen {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    "No configuration file yet. Pick the capture cards and remote PCs you want \
-                     as sources; you can change everything later with F12.",
+                    "No configuration file yet. Pick the capture cards and remote machines you \
+                     want as sources; you can change everything later with F12.",
                 );
             });
         });
@@ -424,14 +519,27 @@ impl WelcomeScreen {
         ui.add_space(14.0);
 
         // ---- Remote PCs ----------------------------------------------
-        ui.label(RichText::new("Remote PCs (Sunshine / GameStream)").strong().size(18.0));
+        ui.label(RichText::new("Remote PCs (Sunshine / GameStream, VNC)").strong().size(18.0));
         ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("welcome-remote-kind-combo")
+                .selected_text(remote_kind_label(self.remote_kind))
+                .show_ui(ui, |ui| {
+                    for kind in remote_kinds() {
+                        if ui
+                            .selectable_label(self.remote_kind == kind, remote_kind_label(kind))
+                            .clicked()
+                        {
+                            self.set_remote_kind(kind);
+                        }
+                    }
+                });
             ui.add(
                 egui::TextEdit::singleline(&mut self.host_buf)
                     .hint_text("host or IP")
                     .desired_width(300.0),
             );
-            ui.add(egui::DragValue::new(&mut self.port_buf).range(6..=65535));
+            let (min, max) = port_range_for(self.remote_kind);
+            ui.add(egui::DragValue::new(&mut self.port_buf).range(min..=max));
             if ui.button("Add").clicked() {
                 self.add_remote();
             }
@@ -439,7 +547,12 @@ impl WelcomeScreen {
         let mut remove_index = None;
         for (index, remote) in self.remotes.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.label(format!("{}:{}", remote.host, remote.port));
+                ui.label(format!(
+                    "{} {}:{}",
+                    remote_kind_label(remote.kind),
+                    remote.host,
+                    remote.port
+                ));
                 if ui.button("Remove").clicked() {
                     remove_index = Some(index);
                 }
@@ -613,7 +726,7 @@ mod tests {
         assert_eq!(config.devices[2].by_id, "");
         let gamestream = config.devices[2].gamestream.as_ref().expect("gamestream block");
         assert_eq!(gamestream.host, "pc.local");
-        assert_eq!(gamestream.port, DEFAULT_REMOTE_PORT);
+        assert_eq!(gamestream.port, DEFAULT_GAMESTREAM_PORT);
 
         // Duplicate display names stay unique in the built config too.
         let dupes = [
@@ -635,6 +748,91 @@ mod tests {
         let config = screen.build_config(&AppConfig::default());
         let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
         assert!(errors.is_empty(), "welcome output must validate: {errors:?}");
+    }
+
+    /// C1: kind VNC, host typed, Add → a `vnc` block that passes
+    /// `validate_all`; a blank host is refused and the buffer is kept.
+    #[test]
+    fn add_vnc_remote_builds_a_vnc_block_that_validates() {
+        let mut screen = WelcomeScreen::default();
+        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+
+        // A blank host is refused and the buffer is kept (C1 error path).
+        screen.host_buf = "   ".to_string();
+        assert!(!screen.add_remote());
+        assert!(screen.remotes.is_empty());
+        assert_eq!(screen.host_buf, "   ");
+
+        screen.host_buf = "vnc.local".to_string();
+        assert!(screen.add_remote());
+        assert_eq!(screen.remotes.len(), 1);
+        assert_eq!(screen.remotes[0].kind, WelcomeRemoteKind::Vnc);
+        assert_eq!(screen.remotes[0].host, "vnc.local");
+        // The VNC default port followed the kind.
+        assert_eq!(screen.remotes[0].port, DEFAULT_VNC_PORT);
+
+        let config = screen.build_config(&AppConfig::default());
+        assert_eq!(config.devices.len(), 1);
+        assert!(config.devices[0].gamestream.is_none());
+        let vnc = config.devices[0].vnc.as_ref().expect("vnc block");
+        assert_eq!(vnc.host, "vnc.local");
+        assert_eq!(vnc.port, DEFAULT_VNC_PORT);
+        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(errors.is_empty(), "welcome VNC output must validate: {errors:?}");
+    }
+
+    /// C2: the port follows the kind while it is still the old kind's
+    /// default; an edited port is kept; the port is clamped into the new
+    /// kind's range when the kind changes.
+    #[test]
+    fn port_follows_the_kind_and_is_clamped_on_change() {
+        let mut screen = WelcomeScreen::default();
+        // The default kind is GameStream and the port is its default.
+        assert_eq!(screen.port_buf, DEFAULT_GAMESTREAM_PORT);
+
+        // Switch to VNC while the port is still the GameStream default: the
+        // port follows the kind.
+        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+        assert_eq!(screen.port_buf, DEFAULT_VNC_PORT);
+
+        // Switch back: the port is the VNC default, so it follows again.
+        screen.set_remote_kind(WelcomeRemoteKind::GameStream);
+        assert_eq!(screen.port_buf, DEFAULT_GAMESTREAM_PORT);
+
+        // An edited port is kept across a kind change.
+        screen.port_buf = 1234;
+        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+        assert_eq!(screen.port_buf, 1234, "an edited port is kept");
+
+        // Clamping: a port valid for VNC but below GameStream's minimum (6)
+        // is clamped when the kind changes to GameStream.
+        screen.port_buf = 3;
+        assert_eq!(screen.remote_kind, WelcomeRemoteKind::Vnc);
+        screen.set_remote_kind(WelcomeRemoteKind::GameStream);
+        assert_eq!(screen.port_buf, 6, "clamped into the GameStream range");
+    }
+
+    /// C3: GameStream and VNC on one host get unique names and both blocks
+    /// validate.
+    #[test]
+    fn same_host_twice_gets_unique_names() {
+        let mut screen = WelcomeScreen::default();
+        // GameStream to the host.
+        screen.host_buf = "pc.local".to_string();
+        assert!(screen.add_remote());
+        // VNC to the same host.
+        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+        screen.host_buf = "pc.local".to_string();
+        assert!(screen.add_remote());
+
+        let config = screen.build_config(&AppConfig::default());
+        assert_eq!(config.devices.len(), 2);
+        assert_eq!(config.devices[0].name, "pc.local");
+        assert_eq!(config.devices[1].name, "pc.local (2)");
+        assert!(config.devices[0].gamestream.is_some());
+        assert!(config.devices[1].vnc.is_some());
+        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(errors.is_empty(), "same host twice must validate: {errors:?}");
     }
 
     #[test]

@@ -451,19 +451,54 @@ async fn login(
     let host = target.host.clone();
     match target.login {
         VncLogin::None => {
+            // Plan R1: a Mac greets with `RFB 003.889`. Without ARD
+            // credentials vnc-rs falls back to the 3.3 handshake, where
+            // the Apple login cannot be offered, so a real Mac would end
+            // this in `ConnectError`, an IO error, a timeout or the
+            // unimplemented-security-type string — an endless retry or
+            // "Login refused" today. Peek the greeting first (nothing
+            // consumed): on an Apple greeting this login has nothing it
+            // can complete, so ask for a password at once, without a
+            // handshake. A failed peek carries on into the normal
+            // handshake.
+            if is_apple_server(&stream).await.unwrap_or(false) {
+                return Err(VncError::PasswordRequired {
+                    host,
+                    reason: NO_PASSWORD_REASON.to_string(),
+                });
+            }
             // No credentials. The auth future is still required to pin the
             // connector's type parameter (vnc-rs gives `F` no default); it
             // is only ever awaited when the server demands VNC auth despite
             // our having no password, and then it refuses rather than send
-            // an empty password — the server's refusal becomes "login
-            // refused" with NoPassword's reason.
-            handshake_and_login(
-                stream,
-                &host,
-                None,
-                async { Err(VncLibraryError::NoPassword) },
-            )
-            .await
+            // an empty password.
+            let result = handshake_and_login(stream, None, async {
+                Err(VncLibraryError::NoPassword)
+            })
+            .await;
+            match result {
+                Ok(client) => Ok(client),
+                // Plan E1/E2: the host wants a password this source does
+                // not have — VNC auth was demanded, or the host offers only
+                // an Apple login the client cannot negotiate without ARD
+                // credentials. Either way the fix is the same: save a
+                // password. Ask for one (PasswordNeeded) instead of
+                // reporting a login refusal (E3, wrong password) or looping
+                // on an "invalid protocol response" retry. The extra
+                // `General` string is mapped HERE only — the global mapping
+                // in `map_connect_error` and its test stay for the other
+                // login types.
+                Err(VncLibraryError::NoPassword) => Err(VncError::PasswordRequired {
+                    host,
+                    reason: NO_PASSWORD_REASON.to_string(),
+                }),
+                Err(VncLibraryError::General(reason))
+                    if reason == SECURITY_TYPE_UNIMPLEMENTED =>
+                {
+                    Err(VncError::PasswordRequired { host, reason })
+                }
+                Err(e) => Err(map_connect_error(e, &host)),
+            }
         }
         VncLogin::Password(password) => {
             // The one place the secret leaves the type. vnc-rs takes the
@@ -474,10 +509,29 @@ async fn login(
             // `Deref` (story 9.5 review P, INV-3). Never logged, never in an
             // error.
             let secret = Zeroizing::new(password.expose().to_string());
-            handshake_and_login(stream, &host, None, async move {
-                Ok((*secret).clone())
-            })
-            .await
+            // Plan R1: an Apple greeting does not skip the handshake — a
+            // Mac can carry a classic VNC password too (type 2 as a u32
+            // in the 3.3 fallback). But the failures that mean "this Mac
+            // wants the Apple Screen Sharing login" park with a clear
+            // reason instead of retrying forever; on any other host only
+            // the unimplemented-security-type string parks. IO errors keep
+            // retrying: a restarting Mac must not park the feed. A failed
+            // peek carries on as a non-Apple host.
+            let apple = is_apple_server(&stream).await.unwrap_or(false);
+            let result =
+                handshake_and_login(stream, None, async move { Ok((*secret).clone()) }).await;
+            match result {
+                Ok(client) => Ok(client),
+                Err(e) if apple && means_ard_login_needed(&e) => {
+                    Err(VncError::PasswordLoginUnavailable { host, apple: true })
+                }
+                Err(VncLibraryError::General(reason))
+                    if reason == SECURITY_TYPE_UNIMPLEMENTED =>
+                {
+                    Err(VncError::PasswordLoginUnavailable { host, apple: false })
+                }
+                Err(e) => Err(map_connect_error(e, &host)),
+            }
         }
         VncLogin::Apple { user, password } => {
             // ARD carries its own crypto; the auth future is the fallback
@@ -490,11 +544,11 @@ async fn login(
             let secret = Zeroizing::new(password.expose().to_string());
             handshake_and_login(
                 stream,
-                &host,
                 Some((user, (*secret).clone())),
                 async move { Ok((*secret).clone()) },
             )
             .await
+            .map_err(|e| map_connect_error(e, &host))
         }
     }
 }
@@ -503,13 +557,13 @@ async fn login(
 /// login, and return the client. `ard` carries Apple Remote Desktop
 /// credentials when the target is a macOS server; `auth` is the password
 /// future for VNC-auth servers (see [`login`] for what each login type
-/// passes).
+/// passes). The library error is returned raw: each login type maps it
+/// itself (the no-password arm remaps before [`map_connect_error`]).
 async fn handshake_and_login<F>(
     stream: TcpStream,
-    host: &str,
     ard: Option<(String, String)>,
     auth: F,
-) -> Result<vnc::VncClient, VncError>
+) -> Result<vnc::VncClient, VncLibraryError>
 where
     F: std::future::Future<Output = Result<String, VncLibraryError>>
         + Send
@@ -546,7 +600,74 @@ where
         state.finish()
     }
     .await;
-    result.map_err(|e| map_connect_error(e, host))
+    result
+}
+
+/// The reason given when the server demands a password and the source has
+/// none configured: shared by the global [`map_connect_error`] mapping and
+/// the no-password arm of [`login`] (plan E1/E2).
+const NO_PASSWORD_REASON: &str = "the server requires a password, but none is configured";
+
+/// vnc-rs' `General` reason when the host offers no security type this
+/// client can use without ARD credentials — e.g. an Apple-login-only
+/// host. In the no-password arm of [`login`] it means "the host wants a
+/// password", never a protocol error (plan E2).
+const SECURITY_TYPE_UNIMPLEMENTED: &str =
+    "Security type apart from Vnc Auth has not been implemented";
+
+/// Apple's non-standard RFB version string (plan R1). A server that
+/// greets with it — a Mac's Screen Sharing — offers the ARD login, which
+/// this client cannot complete without ARD credentials: vnc-rs falls
+/// back to the 3.3 handshake, where the Apple login cannot even be
+/// offered.
+const APPLE_RFB_VERSION: &[u8; 12] = b"RFB 003.889\n";
+
+/// How long [`is_apple_server`] waits between peeks while fewer than 12
+/// greeting bytes have arrived (plan R1). The wait yields to the runtime,
+/// so the handshake deadline and the stop watcher keep firing while the
+/// greeting dribbles in.
+const GREETING_PEEK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Peek the server's 12-byte RFB greeting without consuming it and say
+/// whether it is Apple's `RFB 003.889` (plan R1).
+///
+/// `peek` returns as soon as any byte is there, so a greeting that arrives
+/// in parts needs the loop; it waits [`GREETING_PEEK_INTERVAL`] between
+/// attempts. Every wait yields, so this runs inside the handshake timeout
+/// and the stop watcher of [`run_session`] — a silent server ends the
+/// session there, not here. 0 bytes means the peer closed: false, and the
+/// normal handshake reports the close. Nothing is consumed — the handshake
+/// reads the greeting itself.
+async fn is_apple_server(stream: &TcpStream) -> std::io::Result<bool> {
+    let mut buf = [0u8; 12];
+    loop {
+        match stream.peek(&mut buf).await? {
+            // The peer closed without sending a greeting.
+            0 => return Ok(false),
+            n if n >= buf.len() => return Ok(&buf == APPLE_RFB_VERSION),
+            _ => tokio::time::sleep(GREETING_PEEK_INTERVAL).await,
+        }
+    }
+}
+
+/// The library errors that mean "this host wants the Apple Screen Sharing
+/// login" for a password source that met an Apple greeting (plan R1):
+///
+/// - `ConnectError` — in the 3.3 fallback the security word said a type
+///   this client refuses (an ARD-only Mac says 30, which 3.3 rejects);
+/// - `ArdNotOffered` — ARD was not on offer and no legacy method could
+///   complete;
+/// - the unimplemented-security-type string — the host offers only types
+///   this client will not use without ARD credentials.
+///
+/// IO errors are deliberately absent: a restarting Mac must not park the
+/// feed, it must retry.
+fn means_ard_login_needed(err: &VncLibraryError) -> bool {
+    match err {
+        VncLibraryError::ConnectError | VncLibraryError::ArdNotOffered => true,
+        VncLibraryError::General(reason) => reason == SECURITY_TYPE_UNIMPLEMENTED,
+        _ => false,
+    }
 }
 
 /// Map a vnc-rs error from the connect/login phase onto `VncError`.
@@ -564,8 +685,7 @@ fn map_connect_error(err: VncLibraryError, host: &str) -> VncError {
         },
         VncLibraryError::NoPassword => VncError::LoginRefused {
             host: host.to_string(),
-            reason: "the server requires a password, but none is configured"
-                .to_string(),
+            reason: NO_PASSWORD_REASON.to_string(),
         },
         // Row H (story 9.5): vnc-rs reuses `General` for both the server's
         // refusal reason and its own internal failures. The known
@@ -654,6 +774,31 @@ mod tests {
                 assert_eq!(message, VncInput::Key { keysym: to, down });
             }
         }
+    }
+
+    /// Row V5: for an Apple login the AltGr messages (0xfe03, press and
+    /// release) are dropped — the server gets the finished character — and
+    /// the character itself passes through untouched. An empty batch is
+    /// harmless.
+    #[test]
+    fn altgr_is_dropped_for_a_mac() {
+        let mut batch = vec![
+            VncInput::Key { keysym: 0xfe03, down: true },
+            VncInput::Key { keysym: 0x0100_20ac, down: true },
+            VncInput::Key { keysym: 0x0100_20ac, down: false },
+            VncInput::Key { keysym: 0xfe03, down: false },
+        ];
+        keys_for_a_mac(&mut batch);
+        assert_eq!(
+            batch,
+            vec![
+                VncInput::Key { keysym: 0x0100_20ac, down: true },
+                VncInput::Key { keysym: 0x0100_20ac, down: false },
+            ]
+        );
+        let mut empty: Vec<VncInput> = Vec::new();
+        keys_for_a_mac(&mut empty);
+        assert!(empty.is_empty());
     }
 
     /// Story 9.5 review H: the known library-internal `General` strings map
@@ -968,7 +1113,7 @@ async fn stream_session(
                             slot.note_received(gen, batch.len());
                         }
                         if apple {
-                            batch.iter_mut().for_each(alt_to_option);
+                            keys_for_a_mac(&mut batch);
                         }
                         if let Err(e) = send_input_batch(
                             &client,
@@ -1268,6 +1413,16 @@ fn alt_to_option(message: &mut VncInput) {
             other => other,
         };
     }
+}
+
+/// The keys a Mac expects (matrix row V5). With an Apple login the server
+/// gets the finished character, so AltGr (`ISO_Level3_Shift`, 0xfe03) means
+/// nothing to it: its press and release are dropped before the batch is sent.
+/// Alt then becomes Meta (Option), as [`alt_to_option`] does. An empty batch is
+/// harmless.
+fn keys_for_a_mac(batch: &mut Vec<VncInput>) {
+    batch.retain(|msg| !matches!(msg, VncInput::Key { keysym: 0xfe03, .. }));
+    batch.iter_mut().for_each(alt_to_option);
 }
 
 /// Send one batch of window input messages (story 9.3 task 3). Adjacent

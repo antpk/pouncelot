@@ -31,6 +31,10 @@ zeroize = "1.9"
 # FSEvents on macOS. Watching the config directory (saves are tmp + rename),
 # no polling timer.
 notify = "8"
+# Plan 4 (clipboard): the settings panel and welcome page paste/copy/cut via
+# the system clipboard. `wayland-data-control` is the native Wayland path;
+# default features (image clipboard) are off because only text is used.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Keyboard-shortcuts-inhibit on winit's own Wayland connection. Same versions

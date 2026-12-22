@@ -23,10 +23,14 @@ use crate::feed_menu::{
     ListKind, ListMenu, ListSection, MenuKeys, Pick,
 };
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
+use crate::clipboard::{
+    classify_clipboard_chord, system_backend_factory, ClipboardChord, ClipboardReply, ClipboardText,
+    ClipboardToken, ClipboardWorker,
+};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
-use crate::input_sink::{Ch9329Sink, InputSink, SinkError};
+use crate::input_sink::{key_text, Ch9329Sink, InputSink, KeyText, SinkError};
 use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, Overlay};
@@ -112,6 +116,19 @@ pub enum WindowCommand {
 /// allocation on the winit hot path.
 const PENDING_BUTTON_MASK_CAPACITY: usize = 8;
 
+/// R2: the status memory of a pending feed switch. `feed` is the device
+/// index of the feed the switch leaves behind; `status` is what that feed
+/// showed when the request went out, updated by a status that arrives after
+/// the request but before the capture thread's `None` erasure (such a
+/// status still belongs to the old feed); `erased` is set once that `None`
+/// arrives — after it, later pushes belong to the new feed and no longer
+/// touch this memory.
+struct PendingSwitchStatus {
+    feed: usize,
+    status: Option<NetworkFeedStatus>,
+    erased: bool,
+}
+
 pub struct WindowManager {
     config: WindowConfig,
     window: Option<Arc<winit::window::Window>>,
@@ -148,6 +165,24 @@ pub struct WindowManager {
     /// honoured while its `seq` still equals this counter (review fix: a
     /// late rejection must not revert a newer switch).
     switch_seq: u64,
+    /// The network status the window last pushed to the overlay (R2) — the
+    /// window's own copy, so a switch request can remember what the user
+    /// was looking at even though `SetNetworkStatus` carries no feed.
+    network_status: Option<NetworkFeedStatus>,
+    /// R2: the status of the feed a pending switch leaves behind, kept so a
+    /// rejected switch can put it back: the capture thread publishes `None`
+    /// before it can fail, and without the memory the window returns to a
+    /// still-parked feed with no pill, no password request and no F12.
+    /// `feed` is the feed the switch leaves — a rejection's `active` names
+    /// the same feed when the capture thread keeps it, so a rejection for a
+    /// different feed never restores it (a switch that succeeded simply
+    /// leaves the memory to be replaced by the next request). `erased` marks
+    /// the `None` for the new feed: before it arrives, statuses still belong
+    /// to the old feed and update the memory; after it, they belong to the
+    /// new feed and are ignored here. A source-list change renumbers the
+    /// rows, so `apply_sources` drops the memory with the switch it
+    /// belonged to. `None` (outer) = no switch pending.
+    pending_switch_status: Option<PendingSwitchStatus>,
     /// An `ApplySources` command a full capture channel refused. Retried from
     /// `about_to_wait`; `switch_feed` folds its target into this command
     /// instead of overtaking it.
@@ -291,6 +326,21 @@ pub struct WindowManager {
     /// Input events queued for egui (pointer buttons, list scrolling);
     /// drained into raw_input at render, so the Vec's capacity is reused.
     pending_egui_events: Vec<egui::Event>,
+    /// Clipboard worker (plan task 4): owns the worker thread so no `arboard`
+    /// call ever runs on the winit thread. Kept for the whole run, so a copy
+    /// outlives the panel that started it.
+    clipboard: ClipboardWorker,
+    /// Bumped every time a modal (settings panel or welcome page) opens or
+    /// closes; a late clipboard reply from a closed modal is dropped.
+    modal_session: u64,
+    /// K2/L2: the physical keys whose presses were consumed as clipboard
+    /// chords; each one's repeats and its release are swallowed whatever the
+    /// modifiers are by then, and several chords may be held at once
+    /// (Ctrl+V and Ctrl+C). Cleared on modal close and on window focus loss.
+    consumed_chord_keys: Vec<winit::keyboard::KeyCode>,
+    /// The egui widget focused after the last `run_ui`; part of the clipboard
+    /// paste token, so a paste only lands in the field that asked for it.
+    focused_egui_id: Option<egui::Id>,
     /// Full app config, cloned at startup; seeds the settings panel's
     /// working copy. Nothing on the render path reads it.
     full_config: pouncelot_config::AppConfig,
@@ -369,6 +419,8 @@ impl WindowManager {
             feed_switch_tx: None,
             capture_epoch: 0,
             switch_seq: 0,
+            network_status: None,
+            pending_switch_status: None,
             pending_capture_apply: None,
             device_count,
             cursor_visible: true,
@@ -416,6 +468,10 @@ impl WindowManager {
             settings_key_hint,
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
+            clipboard: ClipboardWorker::new(system_backend_factory()),
+            modal_session: 0,
+            consumed_chord_keys: Vec::new(),
+            focused_egui_id: None,
             full_config: pouncelot_config::AppConfig::default(),
             running_config: pouncelot_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
@@ -639,6 +695,10 @@ impl WindowManager {
     /// Show the first-run welcome screen (started without a config file).
     pub fn show_welcome(&mut self) {
         self.welcome.open();
+        // A modal opening invalidates any in-flight clipboard reply (D5).
+        self.modal_session += 1;
+        // K4: pre-warm the copy worker (see open_settings_panel).
+        self.clipboard.prewarm_copy();
     }
 
     /// Whether the first-run welcome screen is showing.
@@ -661,6 +721,10 @@ impl WindowManager {
             crate::welcome::WelcomeAction::Skip => {
                 info!("Welcome screen skipped; running without a config file");
                 self.welcome.close();
+                // A modal closing invalidates any in-flight clipboard reply.
+                self.modal_session += 1;
+                // K2: the chord memory does not outlive the modal.
+                self.consumed_chord_keys.clear();
             }
             crate::welcome::WelcomeAction::Start => self.begin_welcome_save(),
         }
@@ -697,6 +761,9 @@ impl WindowManager {
         };
         self.welcome.set_saving();
         self.welcome_save_rx = Some(crate::config_save::spawn_save(job));
+        // K3: the save started — a paste in flight must not land while the
+        // screen switches into its saving state.
+        self.modal_session += 1;
         info!("Welcome screen: writing the first config");
     }
 
@@ -725,6 +792,9 @@ impl WindowManager {
                     crate::config_save::SaveOutcome::Saved { .. } => {
                         info!("Welcome screen: config written; restarting into it");
                         self.welcome.on_save_result(Ok(()));
+                        // K3: the app restarts into the new config —
+                        // invalidate any paste still in flight.
+                        self.modal_session += 1;
                         self.restart_now();
                     }
                     crate::config_save::SaveOutcome::Conflict => {
@@ -769,10 +839,76 @@ impl WindowManager {
             self.reset_kvm_mouse_state();
         }
         self.settings_panel.open(&self.full_config, section);
+        // A modal opening invalidates any in-flight clipboard reply (D5).
+        self.modal_session += 1;
+        // K4: pre-warm the copy worker so a cut finds an opened clipboard
+        // when the user presses Ctrl+X. The open runs inside the worker
+        // thread (INV-1); a failed open is only re-probed on the next modal
+        // open, so arboard's warnings do not repeat per key press.
+        self.clipboard.prewarm_copy();
+        // Plan E4: while a VNC feed waits for a password, the panel opens
+        // with that source selected — the user came to enter the password,
+        // not to browse. `open` resets the selection to the first row, so
+        // this runs after it; an already open panel keeps its selection
+        // (the early return above). Not found in the config: the first
+        // row, as today.
+        if section == Section::Sources && self.overlay_waiting_for_password() {
+            if let Some(row) = self.active_source_row() {
+                self.settings_panel.select_source(row);
+            }
+        }
         self.refresh_panel_presence();
         self.cursor_visible = true;
         self.apply_cursor_visibility();
         info!("Settings panel opened on {:?} (resume KVM on close: {})", section, self.panel_resume_kvm);
+    }
+
+    /// Whether the overlay shows the "waiting for a password" state
+    /// (plan E1/E2): the active VNC feed parked because the host wants a
+    /// password this source has none of.
+    fn overlay_waiting_for_password(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.waiting_for_password())
+    }
+
+    /// The `full_config.devices` row of the active source, for the panel's
+    /// selection (plan E4). The active feed indexes the runtime (enabled)
+    /// list; the panel lists every source, disabled ones included, so the
+    /// active device is looked up there. Two passes (review R4): by id when
+    /// the active source carries one; only then by name, an enabled row
+    /// first. `None` when the runtime list is empty or the active device is
+    /// not in the config. (`saved_source_is_current` is deliberately not
+    /// used: it refuses a source without an id.)
+    fn active_source_row(&self) -> Option<usize> {
+        let runtime = crate::live_apply::runtime_devices(&self.running_config);
+        let active = runtime.get(self.active_feed)?;
+        // R4, first pass: when the active source carries an id, match by
+        // id. The old single pass fell through to the name match for any
+        // row without one, so a disabled namesake listed earlier won the
+        // selection over the id match behind it.
+        if let Some(running_id) = active.id.as_deref() {
+            if let Some(row) = self.full_config.devices.iter().position(|device| {
+                device.id.as_deref() == Some(running_id)
+            }) {
+                return Some(row);
+            }
+        }
+        // Second pass: by name, an enabled row first — a disabled namesake
+        // must not take the selection over the row the feed actually runs.
+        // With no enabled namesake, the old behaviour stands: the first row
+        // with the name, disabled or not.
+        let enabled_row = self
+            .full_config
+            .devices
+            .iter()
+            .position(|device| device.name == active.name && device.enabled);
+        enabled_row.or_else(|| {
+            self.full_config
+                .devices
+                .iter()
+                .position(|device| device.name == active.name)
+        })
     }
 
     /// React to what the panel returned. `Closed` restores the KVM state
@@ -789,6 +925,10 @@ impl WindowManager {
                     self.panel_resume_kvm = false;
                     self.set_kvm_state(KvmState::Active);
                 }
+                // A modal closing invalidates any in-flight clipboard reply.
+                self.modal_session += 1;
+                // K2: the chord memory does not outlive the modal.
+                self.consumed_chord_keys.clear();
                 info!("Settings panel closed");
             }
         }
@@ -968,12 +1108,15 @@ impl WindowManager {
     /// Route one key event while the panel is open. Everything is the
     /// panel's: Esc asks to close, Ctrl+S saves, the rest goes to egui as key
     /// and text events. Nothing reaches local shortcuts or the KVM sink.
-    /// Returns true when a redraw is needed.
+    /// `logical` is winit's logical key (the character typed, layout-aware);
+    /// the clipboard chords match C, V and X on it. Returns true when a
+    /// redraw is needed.
     pub fn route_panel_key(
         &mut self,
         pressed: bool,
         repeat: bool,
         code: Option<winit::keyboard::KeyCode>,
+        logical: Option<&winit::keyboard::Key>,
         text: Option<&str>,
     ) -> bool {
         if !self.settings_panel.is_open() && !self.welcome.is_open() {
@@ -1012,6 +1155,72 @@ impl WindowManager {
             // Releases and repeats of Esc / Ctrl+S are ours too.
             return false;
         }
+        // Clipboard chords (plan D1-D3, D7, K2): Ctrl+V / Shift+Insert
+        // paste, Ctrl+C / Ctrl+Insert copy, Ctrl+X / Shift+Delete cut; Alt
+        // disarms them. C, V and X match on the logical key (any case); the
+        // physical key only when the logical key is not a Latin letter.
+        //
+        // A press consumed as a chord owns its repeats and its release,
+        // whatever the modifiers are by then: egui never saw the press, so
+        // it must not see a raw "v" or delete either. Only a fresh press can
+        // start a chord (L2); a repeat or a release of a remembered key is
+        // swallowed, and a release forgets the key. Every other repeat or
+        // release falls through to egui as an ordinary key — a release whose
+        // modifiers changed by then must not be mistaken for a chord. Several
+        // keys can be remembered at once, so Ctrl+V held and then Ctrl+C
+        // keeps both.
+        if repeat || !pressed {
+            if let Some(k) = code {
+                if self.consumed_chord_keys.contains(&k) {
+                    if !pressed {
+                        // The release closes the chord cycle for this key.
+                        self.consumed_chord_keys.retain(|other| *other != k);
+                    }
+                    return true;
+                }
+            }
+        }
+        if pressed && !repeat {
+            if let Some(chord) = classify_clipboard_chord(logical, code, mods) {
+                // Remember the physical key: its repeats and release are
+                // ours even if the modifiers change before they arrive.
+                if let Some(k) = code {
+                    if !self.consumed_chord_keys.contains(&k) {
+                        self.consumed_chord_keys.push(k);
+                    }
+                }
+                match chord {
+                    ClipboardChord::Paste => {
+                        let token = self.clipboard_token();
+                        self.clipboard.request_paste(token);
+                    }
+                    ClipboardChord::Copy => {
+                        self.pending_egui_events.push(egui::Event::Copy);
+                    }
+                    ClipboardChord::Cut => {
+                        // K4/L1b: egui deletes the selection before the
+                        // text reaches the clipboard. A cut is only safe
+                        // when the copy worker has opened and is idle
+                        // (`cut_ready`); while the first open is still
+                        // running — or after it failed — the chord is
+                        // consumed without Event::Cut, so the field keeps
+                        // its text. The next modal open re-probes
+                        // (pre-warm).
+                        if self.clipboard.cut_ready() {
+                            self.pending_egui_events.push(egui::Event::Cut);
+                        } else {
+                            debug!("Clipboard: cut chord consumed — the clipboard is not ready for a cut");
+                        }
+                    }
+                }
+                return true;
+            }
+            // A fresh press that is not a chord: forget any earlier chord
+            // memory for this key, so its release reaches egui.
+            if let Some(k) = code {
+                self.consumed_chord_keys.retain(|other| *other != k);
+            }
+        }
         let egui_mods = egui::Modifiers {
             alt: mods.alt_key(),
             ctrl: mods.control_key(),
@@ -1037,6 +1246,93 @@ impl WindowManager {
             }
         }
         true
+    }
+
+    /// The clipboard paste token for the current context (plan D5): modal
+    /// session, open section, selected source and the focused widget. A reply
+    /// whose token no longer matches is dropped.
+    fn clipboard_token(&self) -> ClipboardToken {
+        ClipboardToken {
+            modal_session: self.modal_session,
+            section: self.settings_panel.section(),
+            source: self.settings_panel.selected_source(),
+            focused: self.focused_egui_id,
+            // K3: the panel's list/selection counter plus the welcome page's
+            // card-rows counter — only one screen is ever open, so the sum
+            // moves whenever either's rows move.
+            generation: self.settings_panel.sources_generation() + self.welcome.rows_generation(),
+        }
+    }
+
+    /// Hand the text egui wants copied (the Ctrl+C / Ctrl+X output) to the
+    /// clipboard worker. K5: a small function taking egui's output commands
+    /// so tests drive it without a window or a render pass. The token marks
+    /// each request, so a Set reply that arrives after the context moved on
+    /// still lands — a cut's text is already gone from the field.
+    fn apply_copy_commands(&mut self, commands: &[egui::OutputCommand]) {
+        for command in commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                let token = self.clipboard_token();
+                self.clipboard.request_set_text(ClipboardText::new(text.clone()), token);
+            }
+        }
+    }
+
+    /// Pick up a clipboard worker reply without blocking (plan task 4). A
+    /// paste whose token still matches pushes `Event::Paste` for the next
+    /// frame; a stale token (modal closed/reopened, focus or selection moved)
+    /// is dropped. Copy/Cut replies need no redraw. Returns true when a frame
+    /// must be redrawn to deliver the paste.
+    fn poll_clipboard(&mut self) -> bool {
+        let Some(reply) = self.clipboard.poll_reply() else {
+            return false;
+        };
+        match reply {
+            ClipboardReply::Paste { token, result } => {
+                if token != self.clipboard_token() {
+                    debug!("Clipboard: dropped a paste reply whose context moved on");
+                    return false;
+                }
+                match result {
+                    Ok(text) => {
+                        // D2: a trailing CR/LF from the source must not be
+                        // pasted. D1: an empty clipboard does nothing.
+                        let sanitized = ClipboardText::sanitize_paste(text.as_str());
+                        if sanitized.is_empty() {
+                            return false;
+                        }
+                        self.pending_egui_events.push(egui::Event::Paste(sanitized));
+                        true
+                    }
+                    Err(e) => {
+                        debug!("Clipboard paste failed: {e}");
+                        false
+                    }
+                }
+            }
+            ClipboardReply::Set { result, .. } => {
+                // A cut's text is already gone from the field, so it reaches
+                // the clipboard even if the context moved on: no token check.
+                if let Err(e) = result {
+                    warn!("Clipboard copy/cut failed: {e}");
+                }
+                false
+            }
+            ClipboardReply::OpenFailed { slot, error } => {
+                // K1: the worker could not open the clipboard. The warn-once
+                // log lives in the worker (poll_reply); here the reply only
+                // needs a trace. A cut stays consumed until the next
+                // pre-warm opens a fresh worker (L1b).
+                debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
+                false
+            }
+        }
+    }
+
+    /// K2: drop the chord memory — keys whose presses were consumed as
+    /// clipboard chords must not keep swallowing events across a focus loss.
+    pub fn clear_chord_memory(&mut self) {
+        self.consumed_chord_keys.clear();
     }
 
     /// Answer the panel's unsaved-changes prompt (also used by tests).
@@ -1303,6 +1599,9 @@ impl WindowManager {
     /// render; every setter compares first, so nothing allocates unless
     /// something changed.
     fn sync_top_bar(&mut self) {
+        // Computed before the overlay borrow below: `modal_open` reads
+        // `self`, and `overlay` borrows `self.overlay` mutably.
+        let modal_open = self.modal_open();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -1314,7 +1613,14 @@ impl WindowManager {
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
         overlay.set_settings_key_hint(&self.settings_key_hint);
-        overlay.set_no_sources(self.device_count == 0);
+        // The welcome page paints over the overlay, so its "No sources" hint
+        // would be hidden anyway; keep it off while the page is open and
+        // switch it back on once the page is skipped or dismissed.
+        overlay.set_no_sources(self.device_count == 0 && !self.welcome.is_open());
+        // R3: the centred password request must not shine through the
+        // translucent settings panel or welcome page — the overlay learns
+        // it here, the same way it learns the welcome state for no_sources.
+        overlay.set_modal_open(modal_open);
         overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
@@ -2293,9 +2599,10 @@ impl WindowManager {
     }
 
     /// Forward a key press to the target. The caller has already checked that
-    /// KVM is Active and the window is focused. `text` is the character the
-    /// user's keyboard layout produced, if the key prints one.
-    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode, text: Option<char>) {
+    /// KVM is Active and the window is focused. `key_text` is what winit
+    /// reported for the press (built with [`key_text`]); the VNC sink turns it
+    /// into a keysym, position-based sinks ignore it.
+    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode, key_text: KeyText) {
         // Ordering fix: a pending ReleaseAll/ReleaseKeys refers to
         // the PREVIOUS key state. Flush it to the target BEFORE
         // the new press goes out, so the target sees
@@ -2308,7 +2615,7 @@ impl WindowManager {
         // the target unavailable: the sink contract says that error means
         // the worker died or the connection is gone. Full and the bare
         // `false` do not latch.
-        let press_accepted = match self.get_kvm_sink_mut().map(|sink| sink.key_down_with_text(code, mod_byte, text)) {
+        let press_accepted = match self.get_kvm_sink_mut().map(|sink| sink.key_down_with_key_text(code, mod_byte, key_text)) {
             Some(Ok(true)) => true,
             Some(Err(SinkError::Disconnected)) => {
                 warn!("KVM: channel DISCONNECTED — target unavailable");
@@ -2434,6 +2741,25 @@ impl WindowManager {
     /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
     /// value only — no I/O on the render path.
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        // R2: while a switch is pending and the erasure for the new feed has
+        // not arrived yet, the push still belongs to the feed the switch
+        // leaves: `None` IS the erasure (mark it — later pushes belong to
+        // the new feed), `Some(s)` updates the remembered status. Once
+        // erased, nothing here touches the memory again.
+        if let Some(memory) = self.pending_switch_status.as_mut() {
+            if !memory.erased {
+                if status.is_none() {
+                    memory.erased = true;
+                } else {
+                    memory.status = status.clone();
+                }
+            }
+        }
+        // R2: the window's own copy of the latest status — what a switch
+        // request remembers when it keeps track of what it leaves behind.
+        // Cloned: the overlay and the streaming-latch check below keep the
+        // original. Status pushes are seconds apart, not per-frame.
+        self.network_status = status.clone();
         // E09-REQ-13 (story 9.3): a VNC feed reporting Streaming means its
         // driver is live again — clear the input latch and the per-
         // connection mouse state so input flows on the new connection.
@@ -2685,6 +3011,11 @@ impl WindowManager {
 
         // Rebuild the window's view of the source list.
         self.device_count = new_rt.len();
+        // The switch memory is keyed by row number and the rows are
+        // renumbered here: a remembered "password needed" must not surface
+        // on another source. The apply supersedes the switch it belonged
+        // to (the capture thread stamps a new epoch), so drop it.
+        self.pending_switch_status = None;
         self.active_feed = new_active;
         let overrides: Vec<_> = new_rt.iter().map(crate::live_apply::feed_color_override).collect();
         self.set_device_matrices(overrides.iter().map(|(m, _)| *m).collect());
@@ -2837,10 +3168,35 @@ impl WindowManager {
         }
     }
 
+    /// R2: remember the status of the feed this switch leaves behind. A
+    /// second switch request while one is pending must not overwrite the
+    /// memory with the `None` erasure the capture thread publishes before
+    /// it can fail — the remembered status survives until the rejection
+    /// consumes it or the next request replaces it with a real status. Until
+    /// that erasure arrives the status on screen still belongs to the feed
+    /// in the memory, not to `active_feed`, so the memory stays as it is.
+    fn remember_status_for_switch(&mut self) {
+        if let Some(memory) = &self.pending_switch_status {
+            if !memory.erased || self.network_status.is_none() {
+                return;
+            }
+        }
+        self.pending_switch_status = Some(PendingSwitchStatus {
+            feed: self.active_feed,
+            status: self.network_status.clone(),
+            erased: false,
+        });
+    }
+
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
         if device_index != self.active_feed {
+            // R2: remember the status this switch leaves behind before the
+            // command goes out — if the capture thread rejects the switch,
+            // the window puts it back instead of landing on a still-parked
+            // feed with the status erased.
+            self.remember_status_for_switch();
             self.change_feed_state(device_index);
             // Flash feed ID in overlay (display as 1-based number) — only for
             // a user's switch: a rejected switch restores state via
@@ -2952,6 +3308,8 @@ impl WindowManager {
     /// [`WindowCommand::SwitchRejected`]. Sends NO capture command (the
     /// capture thread already keeps the old feed), does not flash the
     /// switch confirmation, and leaves the capture-problem notice visible.
+    /// It also puts the remembered network status back (R2): the capture
+    /// thread erased it before the rejected switch could fail.
     ///
     /// `seq` is the sequence number the failed switch carried and `epoch`
     /// the source-list epoch the capture thread had applied. A rejection
@@ -2986,6 +3344,15 @@ impl WindowManager {
             self.active_feed + 1, active + 1, active
         );
         self.change_feed_state(active);
+        // R2: put the remembered status back — the capture thread erased it
+        // before it could fail, and the feed the window returns to is still
+        // parked. A rejection for a different feed than the memory belongs
+        // to never restores it; the memory is spent either way.
+        if let Some(memory) = self.pending_switch_status.take() {
+            if memory.feed == active {
+                self.set_network_status(memory.status);
+            }
+        }
         true
     }
 
@@ -3376,6 +3743,11 @@ impl WindowAppHandler {
             if dot_shown { self.wm.cursor_dot.alpha_at(Instant::now(), kvm_active_at_draw) } else { 0.0 };
         let dot_live_at_draw = dot_alpha_at_draw > 0.0;
 
+        // K5: the copy/cut text egui emitted this frame. The worker call
+        // happens after the renderer borrow below ends — a method on
+        // `self.wm` would conflict with it.
+        let mut copy_commands: Vec<egui::OutputCommand> = Vec::new();
+
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
@@ -3576,6 +3948,23 @@ impl WindowAppHandler {
                     }
                 });
                 self.wm.bar_hits = bar_hits;
+
+                // Plan task 4: remember which widget egui focused so the paste
+                // token can tell "same field" from "focus moved"; then hand any
+                // text egui wants copied (Ctrl+C / Ctrl+X) to the clipboard
+                // worker instead of the platform clipboard.
+                self.wm.focused_egui_id = self.egui_ctx.memory(|m| m.focused());
+                // Plan task 4 / K5: collect the copy/cut text egui emitted;
+                // it reaches the worker through apply_copy_commands after
+                // this frame's renderer borrow ends.
+                copy_commands.extend(
+                    full_output
+                        .platform_output
+                        .commands
+                        .iter()
+                        .filter(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+                        .cloned(),
+                );
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -3783,6 +4172,10 @@ impl WindowAppHandler {
             }
         }
 
+        // K5: the copy/cut text goes to the clipboard worker through the
+        // small function tests drive directly.
+        self.wm.apply_copy_commands(&copy_commands);
+
         if panel_was_open {
             // The panel is modal: this frame's click was its own.
             if welcome_action != crate::welcome::WelcomeAction::None {
@@ -3974,6 +4367,38 @@ impl WindowAppHandler {
         }
     }
 
+    /// The settings hotkey leg of [`Self::handle_keyboard_input`]: the key
+    /// opens the panel with KVM off; with KVM on it belongs to the target —
+    /// except while the feed waits for a password (plan E4), where it would
+    /// otherwise go to the offline sink. Returns true when the press was
+    /// consumed (the panel opened). Split out so tests drive the real path:
+    /// winit 0.30 keeps `KeyEvent`'s fields crate-private, so no synthetic
+    /// event can be built.
+    fn settings_hotkey(
+        &mut self,
+        code: Option<winit::keyboard::KeyCode>,
+        pressed: bool,
+    ) -> bool {
+        if !pressed {
+            return false;
+        }
+        if settings_panel::settings_key_opens(
+            self.wm.settings_key,
+            code,
+            self.wm.input_manager.modifiers(),
+            self.wm.kvm_active_state(),
+            self.wm.overlay_waiting_for_password(),
+        ) {
+            self.wm.open_settings_panel(Section::Sources);
+            self.frame_dirty = true;
+            if let Some(window) = &self.wm.window {
+                window.request_redraw();
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
         // Settings panel (epic 8): while it is open EVERY key is the panel's
         // — before the repeat filter (text fields need repeats), the
@@ -3985,7 +4410,7 @@ impl WindowAppHandler {
             };
             let pressed = event.state == winit::event::ElementState::Pressed;
             let text = event.text.as_ref().map(|t| t.as_str());
-            if self.wm.route_panel_key(pressed, event.repeat, code, text) {
+            if self.wm.route_panel_key(pressed, event.repeat, code, Some(&event.logical_key), text) {
                 self.frame_dirty = true;
                 if let Some(window) = &self.wm.window {
                     window.request_redraw();
@@ -4000,25 +4425,16 @@ impl WindowAppHandler {
         }
 
         // The settings hotkey (default F12): opens the panel with KVM off;
-        // with KVM on the key belongs to the target like F2/F3.
-        if event.state == winit::event::ElementState::Pressed {
-            let code = match event.physical_key {
-                PhysicalKey::Code(code) => Some(code),
-                PhysicalKey::Unidentified(_) => None,
-            };
-            if settings_panel::settings_key_opens(
-                self.wm.settings_key,
-                code,
-                self.wm.input_manager.modifiers(),
-                self.wm.kvm_active_state(),
-            ) {
-                self.wm.open_settings_panel(Section::Sources);
-                self.frame_dirty = true;
-                if let Some(window) = &self.wm.window {
-                    window.request_redraw();
-                }
-                return;
-            }
+        // with KVM on the key belongs to the target like F2/F3. Split into
+        // [`Self::settings_hotkey`] so the tests drive the real path —
+        // winit 0.30 keeps `KeyEvent`'s fields crate-private, so no
+        // synthetic event can be built.
+        let code = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        if self.settings_hotkey(code, event.state == winit::event::ElementState::Pressed) {
+            return;
         }
 
         // Story 5.5: the feeds/apps list hotkeys (default F2/F3) and input
@@ -4217,14 +4633,12 @@ impl WindowAppHandler {
             let focused = self.wm.is_focused();
             if kvm_active && focused {
                 if event.state == winit::event::ElementState::Pressed {
-                    let text = match &event.logical_key {
-                        winit::keyboard::Key::Character(s) => {
-                            let mut chars = s.chars();
-                            chars.next().filter(|_| chars.next().is_none())
-                        }
-                        _ => None,
-                    };
-                    self.wm.forward_kvm_key_press(code, text);
+                    // What winit really reported: the logical key, the composed
+                    // text (which carries `^` for "dead ^ then Space", row V2)
+                    // and the physical key. The VNC sink decides the keysym
+                    // from this; CH9329 and GameStream ignore it.
+                    let reported = key_text(&event.logical_key, event.text.as_deref(), code);
+                    self.wm.forward_kvm_key_press(code, reported);
                 } else {
                     self.wm.forward_kvm_key_release(code);
                 }
@@ -4358,6 +4772,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Track whether the Pouncelot window has focus.
                 // The triple-Ctrl gesture only fires when this is true.
                 debug!("Window focused: {}", focused);
+
+                // K2: a focus loss ends any chord cycle — a key whose press
+                // was consumed as a chord must not keep swallowing the
+                // events that arrive after the window lost focus.
+                if !*focused {
+                    self.wm.clear_chord_memory();
+                }
                 
                 // Bug 3: Release keys on focus loss while KVM is Active to prevent stuck modifiers.
                 if !*focused && self.wm.kvm_active_state() {
@@ -4674,6 +5095,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         }
         // First-run welcome screen: picker refresh and its save worker.
         if self.wm.poll_welcome() {
+            self.frame_dirty = true;
+        }
+        // Clipboard worker reply (plan task 4): a paste is queued for the next
+        // frame; try_recv only, so a stuck read never blocks the loop.
+        if self.wm.poll_clipboard() {
             self.frame_dirty = true;
         }
 
@@ -5068,7 +5494,7 @@ mod tests {
         active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
         cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
         overlay_redraw_due, window_title, AppConfig, Ch9329Sink, KvmManager, KvmState,
-        SinkError, WindowConfig, WindowManager,
+        NetworkFeedStatus, SinkError, WindowAppHandler, WindowConfig, WindowManager,
     };
 
     use crate::config::Edge;
@@ -5261,6 +5687,65 @@ mod tests {
         wm.overlay = Some(crate::overlay::Overlay::default());
         wm.sync_top_bar();
         assert!(!wm.overlay.as_ref().map_or(true, |o| o.no_sources()));
+    }
+
+    /// Task 1 (B1/B2): while the first-run welcome page is open the "No
+    /// sources — press …" hint must not be switched on (the welcome Area
+    /// paints over the overlay, so the hint would be hidden anyway and
+    /// only confuse the state); once it is skipped, the hint returns.
+    #[test]
+    fn no_sources_hint_is_suppressed_while_welcome_is_open() {
+        let mut wm = wm_with_devices(0);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.no_sources()),
+            "no sources and no welcome page: the hint is shown"
+        );
+
+        wm.show_welcome();
+        wm.sync_top_bar();
+        assert!(
+            !wm.overlay.as_ref().map_or(true, |o| o.no_sources()),
+            "welcome page open: the hint must stay off"
+        );
+
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.no_sources()),
+            "welcome page skipped: the hint is shown again"
+        );
+    }
+
+    /// R3: the overlay must know a modal screen is open — the centred
+    /// password request must not shine through the translucent settings
+    /// panel or welcome page. `sync_top_bar` passes it the same way it
+    /// passes the welcome state for the "No sources" hint.
+    #[test]
+    fn sync_top_bar_passes_the_modal_state_to_the_overlay() {
+        let mut wm = wm_with_devices(2);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(!wm.overlay.as_ref().map_or(true, |o| o.modal_open()));
+
+        wm.show_welcome();
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.modal_open()),
+            "welcome page open: the overlay must know"
+        );
+
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        wm.sync_top_bar();
+        assert!(!wm.overlay.as_ref().map_or(true, |o| o.modal_open()));
+
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.modal_open()),
+            "settings panel open: the overlay must know"
+        );
     }
 
     #[test]
@@ -6760,6 +7245,7 @@ mod tests {
     // Call-site routing: what WindowManager asks of its InputSink.
 
     use crate::input_sink::fake::{Call, RecordingSink};
+    use crate::input_sink::KeyText;
     use crate::settings_panel::{ConfirmChoice, Section};
     use vnc_client::input::VncInputRegistry;
     use winit::keyboard::KeyCode;
@@ -6786,7 +7272,7 @@ mod tests {
     #[test]
     fn sink_receives_key_down_and_up() {
         let (mut wm, fake) = wm_with_fake_sink();
-        wm.forward_kvm_key_press(KeyCode::KeyA, None);
+        wm.forward_kvm_key_press(KeyCode::KeyA, KeyText::NoCharacter);
         wm.forward_kvm_key_release(KeyCode::KeyA);
         assert_eq!(
             fake.take(),
@@ -6819,7 +7305,7 @@ mod tests {
         let (mut wm, fake) = wm_with_fake_sink();
         wm.pending_release_all = true;
         wm.pending_key_release = true;
-        wm.forward_kvm_key_press(KeyCode::KeyB, None);
+        wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
         assert_eq!(
             fake.take(),
             vec![Call::ReleaseAll, Call::ReleaseKeys, Call::KeyDown(KeyCode::KeyB, 0)]
@@ -6831,7 +7317,7 @@ mod tests {
         let (mut wm, fake) = wm_with_fake_sink();
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full);
-        wm.forward_kvm_key_press(KeyCode::KeyB, None);
+        wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
         assert_eq!(fake.take(), vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]);
         assert!(!wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 1, "the mouse-button release survives as a resend");
@@ -6843,7 +7329,7 @@ mod tests {
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full); // the flush
         fake.fail_next(SinkError::Full); // the press
-        wm.forward_kvm_key_press(KeyCode::KeyB, None);
+        wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
         assert!(wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 0);
     }
@@ -6856,12 +7342,12 @@ mod tests {
         // just busy.
         let (mut wm, fake) = wm_with_fake_sink();
         fake.fail_next(SinkError::Disconnected);
-        wm.forward_kvm_key_press(KeyCode::KeyA, None);
+        wm.forward_kvm_key_press(KeyCode::KeyA, KeyText::NoCharacter);
         assert!(wm.kvm_target_unavailable);
 
         let (mut wm, fake) = wm_with_fake_sink();
         fake.fail_next(SinkError::Full);
-        wm.forward_kvm_key_press(KeyCode::KeyA, None);
+        wm.forward_kvm_key_press(KeyCode::KeyA, KeyText::NoCharacter);
         assert!(!wm.kvm_target_unavailable);
     }
 
@@ -6875,7 +7361,7 @@ mod tests {
         fake.set_press_replaces_state(false);
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full); // the pre-press flush of the release
-        wm.forward_kvm_key_press(KeyCode::KeyB, None);
+        wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
         assert!(
             wm.pending_release_all,
             "the pending release survives an accepted VNC press"
@@ -7295,6 +7781,324 @@ mod tests {
         assert_eq!(wm.active_feed(), 1);
     }
 
+    // R2 (review fix): the capture thread publishes status `None` before it
+    // can fail, so a rejected switch used to drop the window back onto a
+    // still-parked feed with no pill, no password request and no F12
+    // shortcut. The window remembers the status the switch left behind and
+    // puts it back when the rejection restores the feed.
+
+    /// A switch requested from a feed parked on a missing password, whose
+    /// rejection returns the window to that feed: the remembered status is
+    /// restored, not left erased.
+    #[test]
+    fn rejected_switch_restores_the_status_the_switch_left_behind() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        // Feed A is parked on the missing password — the status shows.
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+
+        // The switch to B is requested; the capture thread erases the
+        // status before it can fail, then rejects the switch.
+        wm.switch_feed(2);
+        wm.set_network_status(None);
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::PasswordNeeded),
+            "the rejected switch must put the remembered status back"
+        );
+    }
+
+    /// A second switch request while one is pending must not overwrite the
+    /// memory with the `None` erasure: A → B → C, both B and C fail, and
+    /// C's rejection returns the window to the still-parked A.
+    #[test]
+    fn a_second_switch_request_does_not_erase_the_remembered_status() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure before B can fail
+        wm.switch_feed(3); // B → C: must NOT overwrite with the erasure
+        wm.set_network_status(None); // C's erasure
+
+        // C is rejected; the capture thread is still on A (device index 0).
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(wm.active_feed(), 0, "restored to the still-parked A");
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::PasswordNeeded),
+            "A is still parked — its request must survive the second switch"
+        );
+    }
+
+    /// A switch that succeeds silently (a V4L2 feed publishes nothing)
+    /// must not leave the memory to misfire: A → B (B opens, no status)
+    /// → C is rejected, returning the window to B — A's password request
+    /// must not surface on the V4L2 feed.
+    #[test]
+    fn a_switch_that_succeeds_silently_leaves_the_remembered_status_unrestored() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure — B opens fine, publishes nothing
+        wm.switch_feed(3); // B → C: the erasure must not overwrite the memory
+        wm.set_network_status(None); // C's erasure
+
+        // C is rejected; the capture thread is still on B (device index 1).
+        assert!(wm.on_switch_rejected(1, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(wm.active_feed(), 1, "restored to B");
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            None,
+            "A's password request must not surface on the V4L2 feed B"
+        );
+    }
+
+    /// A successful switch whose feed publishes a status replaces the
+    /// memory: A → B (B comes up: Connecting) → C is rejected, returning
+    /// the window to B — B's status shows, not A's.
+    #[test]
+    fn a_successful_switch_replaces_the_remembered_status() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure
+        wm.set_network_status(Some(NetworkFeedStatus::Connecting)); // B comes up
+        wm.switch_feed(3); // B → C: B's status replaces the memory
+        wm.set_network_status(None); // C's erasure
+
+        assert!(wm.on_switch_rejected(1, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::Connecting),
+            "the window returns to B and shows B's status, not A's"
+        );
+    }
+
+    /// A status arriving after the rejection wins: the capture thread may
+    /// republish for the feed it keeps, and that is newer than anything the
+    /// window remembered. The memory also follows the newest request.
+    #[test]
+    fn a_status_arriving_after_the_rejection_wins() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+
+        wm.switch_feed(2);
+        wm.set_network_status(None);
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        // The capture thread republishes for the feed it keeps — that wins.
+        wm.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::HostUnreachable)
+        );
+
+        // The memory follows the newest request: a switch requested while
+        // the status is HostUnreachable restores HostUnreachable, not the
+        // first request's PasswordNeeded.
+        wm.switch_feed(2);
+        wm.set_network_status(None);
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::HostUnreachable),
+            "the memory follows the newest request"
+        );
+    }
+
+    /// Review fix (L3): the memory is keyed by row number and survived a
+    /// change of the source list, so a "password needed" that belonged to a
+    /// removed source could surface on another source after the rows were
+    /// renumbered. An apply supersedes the switch and drops the memory.
+    #[test]
+    fn a_source_list_change_clears_the_remembered_status() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure — B opens fine, publishes nothing
+
+        // The source list is applied without A: the rows renumber (B → 0,
+        // C → 1) and the remembered password belonged to the removed A.
+        let mut without_a = cfg.clone();
+        without_a.devices.retain(|d| d.name != "A");
+        wm.apply_saved_config(&without_a);
+        assert_eq!(wm.device_count, 2);
+        assert_eq!(wm.device_names, vec!["B".to_string(), "C".to_string()]);
+        assert_eq!(wm.active_feed(), 0, "B is followed to its new row");
+
+        // A switch to C is rejected back to row 0 (B): the status is the
+        // new switch's (none), not A's password request.
+        wm.switch_feed(2);
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(wm.active_feed(), 0);
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            None,
+            "A's password request must not surface on the renumbered row"
+        );
+    }
+
+    /// Review fix (L3): a status that arrives after the switch request but
+    /// before the capture thread's `None` erasure still belongs to the feed
+    /// the switch leaves — it must update the memory, not be lost with the
+    /// erasure.
+    #[test]
+    fn a_status_between_the_request_and_the_erasure_updates_the_memory() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::Connecting)); // A connecting
+
+        wm.switch_feed(2); // A → B: remember (A, Connecting)
+        // The status that lands before the erasure still belongs to A.
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        wm.set_network_status(None); // the erasure before B can fail
+
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::PasswordNeeded),
+            "A's latest status before the erasure must survive, not the request-time one"
+        );
+    }
+
+    /// Two switches before the first erasure is processed: the status still
+    /// belongs to A, whichever feed the window ends up on.
+    #[test]
+    fn two_quick_switches_keep_the_status_with_its_own_feed() {
+        for (kept, expected) in [(1, None), (0, Some(NetworkFeedStatus::PasswordNeeded))] {
+            let (mut wm, _sink) = wm_with_fake_sink();
+            wm.kvm_active = false;
+            let mut cfg = two_source_config();
+            cfg.devices
+                .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+            wm.set_app_config(two_source_config());
+            wm.apply_saved_config(&cfg);
+            wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+            wm.overlay = Some(crate::overlay::Overlay::default());
+            let (tx, _rx) = crossbeam::channel::unbounded();
+            wm.set_feed_switch_tx(tx);
+            wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+            wm.switch_feed(2);
+            wm.switch_feed(3); // before B's erasure
+            wm.set_network_status(None);
+            wm.set_network_status(None);
+
+            assert!(wm.on_switch_rejected(kept, wm.switch_seq, wm.capture_epoch));
+            assert_eq!(
+                wm.overlay.as_ref().unwrap().network_feed_status(),
+                expected.as_ref(),
+                "back on row {kept}"
+            );
+        }
+    }
+
+    /// Selecting the active feed again switches nothing, so there is nothing
+    /// to remember.
+    #[test]
+    fn selecting_the_active_feed_remembers_no_status() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        wm.switch_feed(1);
+        assert!(wm.pending_switch_status.is_none());
+    }
+
+    /// Review fix (L3): once the erasure has arrived, later pushes belong to
+    /// the new feed — a rejection back to the old feed restores the
+    /// remembered status, not one of the new feed's.
+    #[test]
+    fn statuses_after_the_erasure_belong_to_the_new_feed() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure
+        // B comes up and publishes its own statuses.
+        wm.set_network_status(Some(NetworkFeedStatus::Connecting));
+        wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+
+        // B is rejected; the window returns to the still-parked A.
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::PasswordNeeded),
+            "A's remembered status, not B's Streaming"
+        );
+    }
+
     // Story 5.5: keyboard picks in the apps list reach the capture thread.
     #[test]
     fn apps_list_pick_sends_the_title_and_closes_the_list() {
@@ -7688,8 +8492,8 @@ mod tests {
             (KeyCode::ControlRight, None),
             (KeyCode::KeyA, Some("a")),
         ] {
-            assert!(wm.route_panel_key(true, false, Some(code), text));
-            assert!(wm.route_panel_key(false, false, Some(code), None));
+            assert!(wm.route_panel_key(true, false, Some(code), None, text));
+            assert!(wm.route_panel_key(false, false, Some(code), None, None));
         }
         assert!(wm.settings_panel_open(), "none of these closes or quits");
         assert!(!wm.list_menu.is_open(), "F2/F3 do not open lists over the panel");
@@ -7711,8 +8515,8 @@ mod tests {
 
         // F-keys and Tab never reach egui (no mapping / no focus move): they
         // become the binding.
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::F6), None));
-        assert!(wm.route_panel_key(false, false, Some(KeyCode::F6), None));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::F6), None, None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::F6), None, None));
         assert_eq!(wm.settings_panel.working().input.app_menu_key, "F6");
         assert!(wm.settings_panel.is_dirty());
         assert!(!wm.settings_panel.is_capturing());
@@ -7720,20 +8524,20 @@ mod tests {
 
         // Esc while armed cancels the capture; the panel stays open.
         wm.settings_panel.arm_capture(crate::settings_sections::Binding::CycleNext);
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(wm.settings_panel_open() && !wm.settings_panel.is_capturing());
         assert!(!wm.settings_panel.is_confirming());
         assert_eq!(wm.settings_panel.working().input.cycling.next_key, "Tab");
 
         // Tab binds too, without moving egui focus.
         wm.settings_panel.arm_capture(crate::settings_sections::Binding::CyclePrev);
-        wm.route_panel_key(true, false, Some(KeyCode::Tab), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Tab), None, None);
         assert_eq!(wm.settings_panel.working().input.cycling.prev_key, "Tab");
         assert!(wm.pending_egui_events.is_empty());
         assert_eq!(sink.take(), Vec::<Call>::new());
 
         // Disarmed: Esc is the panel's again.
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(wm.settings_panel.is_confirming(), "dirty panel asks before closing");
     }
 
@@ -7745,18 +8549,18 @@ mod tests {
         wm.settings_panel.working_mut().input.cursor_dot = false;
         wm.settings_panel.mark_edited();
 
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(wm.settings_panel_open() && wm.settings_panel.is_confirming());
         wm.confirm_settings_prompt(ConfirmChoice::KeepEditing);
         assert!(wm.settings_panel_open() && wm.settings_panel.is_dirty());
 
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         wm.confirm_settings_prompt(ConfirmChoice::Discard);
         assert!(!wm.settings_panel_open());
 
         // Clean: Esc closes at once.
         wm.open_settings_panel(Section::Display);
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(!wm.settings_panel_open());
     }
 
@@ -7768,14 +8572,795 @@ mod tests {
         wm.input_manager_mut()
             .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
         // Clean: nothing to save, still consumed.
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), None, Some("s")));
         assert!(wm.pending_egui_events.is_empty());
         wm.settings_panel.working_mut().input.cursor_dot = false;
         wm.settings_panel.mark_edited();
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), None, Some("s")));
         assert!(wm.pending_egui_events.is_empty(), "Ctrl+S is not typed into a field");
         assert_eq!(sink.take(), Vec::<Call>::new());
         assert!(wm.settings_panel.is_dirty(), "the save is only requested, not wired yet");
+    }
+
+    // ---- Clipboard chord swallowing (review K2) ----
+
+    /// A WindowManager whose clipboard is a fake backend: automated tests
+    /// must never touch the real clipboard.
+    fn wm_with_fake_clipboard() -> WindowManager {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let fake = crate::clipboard::FakeClipboard::new(Some("host".into()), None);
+        let factory: crate::clipboard::BackendFactory =
+            Arc::new(move || Ok(Box::new(fake.clone())));
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        wm
+    }
+
+    #[test]
+    fn chord_press_owns_its_repeats_and_release() {
+        // K2: Ctrl+V held, Ctrl released first, then more repeats and the
+        // release: no text and no key event reaches egui at any point.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let plain = crate::input::ModifiersState::new(false, false, false, false);
+        let v = winit::keyboard::Key::Character("v".into());
+
+        // Ctrl held, V pressed: the paste chord is consumed (the request
+        // goes to the fake clipboard; nothing reaches egui).
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        // Ctrl released first; V still held: repeats arrive without Ctrl.
+        wm.input_manager_mut().update_modifiers(plain);
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        // The release, also without Ctrl: swallowed, the cycle ends.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        // No text and no key event: egui saw neither the press nor the release.
+        assert!(
+            !wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })),
+            "egui saw a raw chord key: {:?}",
+            wm.pending_egui_events
+        );
+        // The release cleared the memory: a plain V now types.
+        wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v"));
+        assert!(
+            wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(t) if t == "v")),
+            "after the cycle a plain V must reach egui"
+        );
+    }
+
+    #[test]
+    fn shift_delete_cycle_is_swallowed_too() {
+        // K2: Shift+Delete — same pattern: the press is consumed as Cut;
+        // Shift released first; repeats and the release are swallowed.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        // L1b: the cut chord only lands while the copy worker is opened
+        // and idle; wait for the pre-warm before pressing.
+        assert!(wait_cut_ready(&mut wm), "the pre-warmed worker is ready for a cut");
+        wm.pending_egui_events.clear();
+        let shift = crate::input::ModifiersState::new(true, false, false, false);
+        let plain = crate::input::ModifiersState::new(false, false, false, false);
+        let del = winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete);
+
+        wm.input_manager_mut().update_modifiers(shift);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Delete), Some(&del), None));
+        assert_eq!(
+            wm.pending_egui_events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Cut))
+                .count(),
+            1,
+            "the press acts once"
+        );
+        // Shift released first; repeats without Shift.
+        wm.input_manager_mut().update_modifiers(plain);
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::Delete), Some(&del), None));
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::Delete), Some(&del), None));
+        // The release: swallowed.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::Delete), Some(&del), None));
+        // Still exactly one Cut, and no raw key or text reached egui.
+        assert_eq!(
+            wm.pending_egui_events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Cut))
+                .count(),
+            1
+        );
+        assert!(!wm.pending_egui_events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })));
+    }
+
+    #[test]
+    fn a_key_that_went_to_egui_keeps_its_release() {
+        // K2: the swallow memory belongs to a chord press only. A plain key
+        // press went to egui; its release must reach egui too.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        wm.input_manager_mut()
+            .update_modifiers(crate::input::ModifiersState::new(false, false, false, false));
+        let a = winit::keyboard::Key::Character("a".into());
+        // Press: egui's (key event + text).
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), Some(&a), Some("a")));
+        // Release: also egui's.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyA), Some(&a), None));
+        assert!(
+            wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: false, .. })),
+            "the release of a key egui saw must reach it: {:?}",
+            wm.pending_egui_events
+        );
+    }
+
+    #[test]
+    fn chord_memory_clears_on_modal_close_and_focus_loss() {
+        // K2: the memory does not outlive the modal; focus loss drops it too.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.input_manager_mut()
+            .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
+        let v = winit::keyboard::Key::Character("v".into());
+        wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v"));
+        assert_eq!(wm.consumed_chord_keys, vec![KeyCode::KeyV]);
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.settings_panel_open());
+        assert!(
+            wm.consumed_chord_keys.is_empty(),
+            "modal close clears the chord memory"
+        );
+        // Focus loss: the WindowManager method the Focused(false) arm calls.
+        wm.consumed_chord_keys.push(KeyCode::KeyV);
+        wm.clear_chord_memory();
+        assert!(wm.consumed_chord_keys.is_empty());
+    }
+
+    #[test]
+    fn a_chord_press_followed_by_a_modifiers_change_keeps_its_release() {
+        // L2: press V (plain, egui's), then Ctrl goes down, then V is
+        // released. The release must not be classified as a chord by the
+        // modifiers that arrived after the press: egui saw the V press, so
+        // it must see the V release, and nothing may be pasted.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let plain = crate::input::ModifiersState::new(false, false, false, false);
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let v = winit::keyboard::Key::Character("v".into());
+        // Plain V press: egui's (key event + text), no chord.
+        wm.input_manager_mut().update_modifiers(plain);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        // Ctrl goes down while V is held.
+        wm.input_manager_mut().update_modifiers(ctrl);
+        // V release with Ctrl now held: egui's, not a chord.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(
+            wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: false, .. })),
+            "the release of a key egui saw must reach it: {:?}",
+            wm.pending_egui_events
+        );
+        // Nothing was pasted: no chord press ever happened.
+        assert!(
+            wm.consumed_chord_keys.is_empty(),
+            "a plain press must not be remembered as a chord: {:?}",
+            wm.consumed_chord_keys
+        );
+    }
+
+    #[test]
+    fn two_chords_held_at_once_both_keep_their_events() {
+        // L2: Ctrl+V held, then Ctrl+C pressed: both presses are chords and
+        // both are remembered. Releasing either order must swallow both
+        // releases; egui sees no raw V or C press or release.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let v = winit::keyboard::Key::Character("v".into());
+        let c = winit::keyboard::Key::Character("c".into());
+        wm.input_manager_mut().update_modifiers(ctrl);
+        // Ctrl+V press: chord, paste.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), None));
+        // Ctrl+C press while V is still held: chord, copy.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert_eq!(
+            wm.consumed_chord_keys,
+            vec![KeyCode::KeyV, KeyCode::KeyC],
+            "both held chords are remembered"
+        );
+        // Release in one order: V then C. Both swallowed.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert!(wm.consumed_chord_keys.is_empty());
+        // The other order, from a fresh start: C then V. Both swallowed.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(wm.consumed_chord_keys.is_empty());
+        // No raw V or C press or release reached egui; only the Copy event
+        // (from the C chords) may be there — never a Key or Text event.
+        assert!(
+            !wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))),
+            "no raw key or text reached egui: {:?}",
+            wm.pending_egui_events
+        );
+    }
+
+    // ---- Paste-token invalidation (review K3) ----
+
+    #[test]
+    fn token_moves_when_the_source_list_changes_under_the_selection() {
+        // K3: the wrong-source paste scenario — row 0 is selected and a paste
+        // is asked for; the list is then replaced under it and the selection
+        // stays row 0. The token must differ even though section, source and
+        // focus are unchanged.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.select_source(0);
+        let token_before = wm.clipboard_token();
+        assert_eq!(token_before.source, 0);
+
+        // The list shrinks to one source; the selection clamps to row 0.
+        let mut single = two_source_config();
+        single.devices.truncate(1);
+        wm.settings_panel.reload_working(&single);
+        let token_after = wm.clipboard_token();
+        assert_eq!(token_after.source, token_before.source, "the row number is the same");
+        assert_eq!(token_after.modal_session, token_before.modal_session);
+        assert_ne!(token_after, token_before, "the generation moved");
+
+        // Even selecting the row that is already selected raises the counter
+        // — over-invalidating is the safe direction.
+        let g = wm.settings_panel.sources_generation();
+        wm.settings_panel.select_source(0);
+        assert!(
+            wm.settings_panel.sources_generation() > g,
+            "a same-row select still raises the generation"
+        );
+    }
+
+    #[test]
+    fn welcome_token_moves_when_the_card_rows_change() {
+        // K3: the welcome card rows belong to the paste token — a discovery
+        // sync that changes the rows must move the token; an identical
+        // rebuild must not.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.show_welcome();
+        let token_before = wm.clipboard_token();
+        let card = || device_manager::CaptureCandidate {
+            by_id: "card-a".to_string(),
+            display_name: "Card A".to_string(),
+            video_node: Some("/dev/video0".to_string()),
+            connected: true,
+            configured_as: None,
+        };
+        wm.welcome.sync_rows(&[card()]);
+        let token_after = wm.clipboard_token();
+        assert_ne!(token_after, token_before, "a row appeared: the token moved");
+        wm.welcome.sync_rows(&[card()]);
+        assert_eq!(wm.clipboard_token(), token_after, "an identical rebuild does not move it");
+    }
+
+    #[test]
+    fn welcome_save_bumps_the_modal_session() {
+        // K3: starting the welcome save and its success move the modal
+        // session, so a paste in flight cannot land after the screen
+        // switches state.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(pouncelot_config::AppConfig::default());
+        wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
+        wm.show_welcome();
+        let session_at_open = wm.modal_session;
+        wm.welcome.remotes.push(crate::welcome::WelcomeRemote {
+            kind: crate::welcome::WelcomeRemoteKind::GameStream,
+            host: "192.168.1.20".to_string(),
+            port: 47989,
+        });
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
+        assert!(wm.welcome.is_saving());
+        assert_eq!(
+            wm.modal_session,
+            session_at_open + 1,
+            "starting the save bumps the session"
+        );
+        for _ in 0..500 {
+            wm.poll_welcome();
+            if wm.welcome_save_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wm.welcome_save_rx.is_none(), "save worker reported");
+        assert_eq!(
+            wm.modal_session,
+            session_at_open + 2,
+            "the successful save bumps the session again"
+        );
+    }
+
+    #[test]
+    fn cut_is_consumed_when_the_clipboard_cannot_open() {
+        // K4/L1b: egui deletes the selection before the cut text reaches
+        // the clipboard. A cut is only pushed when the copy worker has
+        // opened and is idle (`cut_ready`); while the first open runs —
+        // and after it failed — the cut chord is consumed without
+        // Event::Cut, so the field keeps its text. The next modal open
+        // re-probes; once that open completes the cut works again.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let opens = Arc::new(AtomicUsize::new(0));
+        let factory: crate::clipboard::BackendFactory = {
+            let opens = Arc::clone(&opens);
+            Arc::new(move || {
+                // The first two opens fail (the manual pre-warm and the
+                // first panel open); the third succeeds.
+                if opens.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(crate::clipboard::ClipboardError::Unavailable(
+                        "no clipboard".to_string(),
+                    ))
+                } else {
+                    Ok(Box::new(crate::clipboard::FakeClipboard::empty()))
+                }
+            })
+        };
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        wm.clipboard.prewarm_copy();
+        // Wait for the first failed open: count the factory calls and poll
+        // until the OpenFailed reply has retired the worker — cut_ready()
+        // is false both while the open runs and after it failed.
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            if opens.load(Ordering::SeqCst) >= 1 && !wm.clipboard.has_live_worker() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "the first open ran");
+        assert!(!wm.clipboard.has_live_worker(), "the failed open retires the worker");
+        assert!(!wm.clipboard.cut_ready(), "the failed open keeps the cut chord consumed");
+
+        // Opening a modal re-probes — and fails again (the second open).
+        wm.open_settings_panel(Section::Display);
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            if opens.load(Ordering::SeqCst) >= 2 && !wm.clipboard.has_live_worker() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 2, "the re-probe open ran");
+        assert!(!wm.clipboard.cut_ready(), "the second failed open keeps the cut chord consumed");
+
+        // The cut chord is consumed: no Event::Cut, so egui keeps the
+        // selection. Its release closes the cycle.
+        wm.pending_egui_events.clear();
+        let shift = crate::input::ModifiersState::new(true, false, false, false);
+        let del = winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete);
+        wm.input_manager_mut().update_modifiers(shift);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Delete), Some(&del), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::Delete), Some(&del), None));
+        assert!(
+            !wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Cut)),
+            "the cut chord is consumed without Event::Cut: {:?}",
+            wm.pending_egui_events
+        );
+
+        // The copy chord still passes (a copy deletes nothing).
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let c = winit::keyboard::Key::Character("c".into());
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyC), Some(&c), Some("c")));
+        assert!(wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None);
+
+        // Closing and reopening re-probes: the third open succeeds. The
+        // cut chord only works again once that open has completed — wait
+        // for `cut_ready()` instead of assuming the cut lands while the
+        // open still runs.
+        let close_action = wm.settings_panel.request_close();
+        wm.apply_panel_action(close_action);
+        wm.open_settings_panel(Section::Display);
+        assert!(
+            wait_cut_ready(&mut wm),
+            "once the third open completes the cut is ready again"
+        );
+        wm.pending_egui_events.clear();
+        wm.input_manager_mut().update_modifiers(shift);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Delete), Some(&del), None));
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "after the re-probe the cut chord works again"
+        );
+    }
+
+    // ---- Clipboard through the window (review K5) ----
+
+    /// A WindowManager whose clipboard is a fake whose state the test can
+    /// read and steer. `unblock`: a one-shot receiver that blocks the next
+    /// read, like a stuck clipboard owner (D4).
+    fn wm_with_spy_clipboard(
+        contents: Option<String>,
+        unblock: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (WindowManager, Arc<std::sync::Mutex<crate::clipboard::FakeState>>) {
+        let fake = crate::clipboard::FakeClipboard::new(contents, unblock);
+        let state = fake.state();
+        let factory: crate::clipboard::BackendFactory =
+            Arc::new(move || Ok(Box::new(fake.clone())));
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        (wm, state)
+    }
+
+    /// A Ctrl+<key> chord through route_panel_key, the way
+    /// handle_keyboard_input calls it for a fresh press.
+    fn chord_press(wm: &mut WindowManager, code: KeyCode, logical: &str) -> bool {
+        let mods = crate::input::ModifiersState::new(false, true, false, false);
+        wm.input_manager_mut().update_modifiers(mods);
+        wm.route_panel_key(
+            true,
+            false,
+            Some(code),
+            Some(&winit::keyboard::Key::Character(logical.into())),
+            Some(logical),
+        )
+    }
+
+    /// Poll the clipboard worker until a cut is ready (bounded wait): the
+    /// cut chord needs an opened, idle copy worker with nothing queued
+    /// (L1b).
+    fn wait_cut_ready(wm: &mut WindowManager) -> bool {
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            if wm.clipboard.cut_ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wm.clipboard.cut_ready()
+    }
+
+    /// Poll until a paste event lands (bounded wait).
+    fn wait_for_paste(wm: &mut WindowManager) -> bool {
+        for _ in 0..500 {
+            if wm.poll_clipboard() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    /// Poll the worker for a while, then report whether a paste event ever
+    /// landed (the drop tests need the replies consumed, not just awaited).
+    fn poll_for_a_while(wm: &mut WindowManager) {
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn has_paste_event(wm: &WindowManager) -> bool {
+        wm.pending_egui_events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_)))
+    }
+
+    #[test]
+    fn paste_arrives_trimmed() {
+        // D1/D2 through the window: a Ctrl+V chord drives route_panel_key ->
+        // the paste slot -> poll_clipboard, and the event egui receives has
+        // the trailing CR/LF removed.
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host\r\n".to_string()), None);
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        assert!(wait_for_paste(&mut wm), "the paste reply landed");
+        let pasted = wm.pending_egui_events.iter().find_map(|e| match e {
+            egui::Event::Paste(c) => Some(c.to_string()),
+            _ => None,
+        });
+        assert_eq!(pasted.as_deref(), Some("host"), "the paste event carries the trimmed text");
+    }
+
+    #[test]
+    fn empty_clipboard_gives_no_paste_event() {
+        // D1 through the window: an empty clipboard gives no event.
+        let (mut wm, _state) = wm_with_spy_clipboard(None, None);
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        // The NoText reply is consumed; wait for the worker to be done by
+        // giving it time, then assert nothing was pushed.
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "an empty clipboard pastes nothing");
+    }
+
+    #[test]
+    fn paste_dropped_after_close() {
+        // D5 through the window: the panel closed while the paste was in
+        // flight — the reply must not land.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        // Close while the read is stuck.
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        // Release the stuck read; the reply arrives with the old token.
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "a paste after close is dropped");
+    }
+
+    #[test]
+    fn paste_dropped_after_close_and_reopen() {
+        // D5 through the window: closed and reopened — the session moved
+        // twice; the reply is dropped even though a panel is open again.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        wm.open_settings_panel(Section::Sources);
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "a paste after close and reopen is dropped");
+    }
+
+    #[test]
+    fn paste_dropped_after_focus_change() {
+        // D5 through the window: the focused widget changed while the paste
+        // was in flight.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        // egui focus moved to another widget (the render pass updates this
+        // every frame from egui's memory).
+        wm.focused_egui_id = Some(egui::Id::new("another-field"));
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "a paste after a focus change is dropped");
+    }
+
+    #[test]
+    fn paste_dropped_after_the_selected_source_is_removed() {
+        // D5 + K3 through the window: row 0 is selected and a paste is
+        // asked for; the source is removed — the working copy no longer
+        // holds it — and the selection stays row 0. The reply must not
+        // land; only the generation tells the two lists apart. (The panel's
+        // own remove action is private to the panel module; replacing the
+        // working copy here is what the remove does to it.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.set_app_config(two_source_config());
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.select_source(0);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        let mut single = two_source_config();
+        single.devices.truncate(1);
+        wm.settings_panel.reload_working(&single);
+        assert_eq!(wm.settings_panel.selected_source(), 0, "the row number is the same");
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(
+            !has_paste_event(&wm),
+            "a paste whose source was removed is dropped"
+        );
+    }
+
+    #[test]
+    fn copy_and_cut_chords_give_events_and_consume_the_key() {
+        // D3 through the window: the copy and cut chords push their egui
+        // events and consume the key — the caller does not forward it, so
+        // no key event reaches egui.
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.pending_egui_events.clear();
+
+        assert!(chord_press(&mut wm, KeyCode::KeyC, "c"), "the chord consumed the press");
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Copy)),
+            "Ctrl+C pushes Event::Copy"
+        );
+        // The release of the consumed chord is ours too.
+        let mods = crate::input::ModifiersState::new(false, true, false, false);
+        wm.input_manager_mut().update_modifiers(mods);
+        assert!(wm.route_panel_key(
+            false,
+            false,
+            Some(KeyCode::KeyC),
+            Some(&winit::keyboard::Key::Character("c".into())),
+            None
+        ));
+
+        wm.pending_egui_events.clear();
+        // L1b: the cut chord only lands while the copy worker is opened
+        // and idle; the panel open pre-warmed it — wait for that, then cut.
+        assert!(wait_cut_ready(&mut wm), "the pre-warmed worker is ready for a cut");
+        assert!(chord_press(&mut wm, KeyCode::KeyX, "x"), "the chord consumed the press");
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "Ctrl+X pushes Event::Cut"
+        );
+    }
+
+    #[test]
+    fn cut_during_a_blocked_open_is_consumed_and_works_after_it() {
+        // L1b: while the copy worker's open is blocked the cut chord is
+        // consumed — no Event::Cut, so the field keeps its text. Once the
+        // open completes and `cut_ready()` turns true, the next Ctrl+X
+        // pushes Event::Cut.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // The closure must be Send + Sync: hold the receiver in a Mutex.
+        let rx = std::sync::Mutex::new(Some(rx));
+        let factory: crate::clipboard::BackendFactory = Arc::new(move || {
+            // The open blocks until the test releases it.
+            let blocker = rx.lock().expect("factory lock").take();
+            if let Some(rx) = blocker {
+                let _ = rx.recv();
+            }
+            Ok(Box::new(crate::clipboard::FakeClipboard::empty()))
+        });
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        wm.open_settings_panel(Section::Sources);
+        // The open is blocked: the cut chord is consumed, no Event::Cut.
+        wm.pending_egui_events.clear();
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let x = winit::keyboard::Key::Character("x".into());
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyX), Some(&x), Some("x")));
+        assert!(
+            !wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "a cut during the blocked open is consumed: {:?}",
+            wm.pending_egui_events
+        );
+        // Release the factory; once the worker has opened, the cut works.
+        drop(tx);
+        assert!(wait_cut_ready(&mut wm), "the open completed: the cut is ready");
+        wm.pending_egui_events.clear();
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyX), Some(&x), Some("x")));
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "after the open the cut chord pushes Event::Cut"
+        );
+    }
+
+    #[test]
+    fn copy_text_output_reaches_the_clipboard_worker() {
+        // K5: the extracted function — egui's CopyText output commands go
+        // to the clipboard worker; the fake receives the text.
+        let (mut wm, state) = wm_with_spy_clipboard(Some("old".to_string()), None);
+        wm.apply_copy_commands(&[egui::OutputCommand::CopyText("secret".to_string())]);
+        for _ in 0..500 {
+            if state.lock().expect("fake lock").contents.as_deref() == Some("secret") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            state.lock().expect("fake lock").contents.as_deref(),
+            Some("secret"),
+            "the CopyText command reached the clipboard"
+        );
+        // Drain the Set reply so nothing lingers.
+        wm.poll_clipboard();
+    }
+
+    #[test]
+    fn masked_password_field_copies_nothing() {
+        // D3 through a real egui pass: a masked field never emits a
+        // CopyText command, even when the app pushes Event::Copy (what
+        // route_panel_key does for Ctrl+C) — egui's copy_if_not_password
+        // guard. The plain field next to it does copy, proving the event
+        // reaches the widget.
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 160.0));
+        let mut plain = "plain-text".to_string();
+        let mut masked = "hunter2".to_string();
+        let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let mut t = 0.0f64;
+        // Macros, not closures: the frames borrow `plain`, `masked`,
+        // `rects` and `t` mutably, and nested closures over them do not
+        // compile. Each expansion runs one egui frame.
+        macro_rules! frame {
+            ($events:expr) => {{
+                t += 0.1;
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: $events,
+                    ..Default::default()
+                };
+                ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui.ctx(), |ui| {
+                        let r1 = egui::TextEdit::singleline(&mut plain)
+                            .id(egui::Id::new("plain"))
+                            .show(ui);
+                        let r2 = egui::TextEdit::singleline(&mut masked)
+                            .id(egui::Id::new("masked"))
+                            .password(true)
+                            .show(ui);
+                        rects = (r1.response.rect, r2.response.rect);
+                    });
+                })
+            }};
+        }
+        // Click to focus, Ctrl+A to select all, then the app's Ctrl+C chord
+        // (Event::Copy) — and the output commands of that last frame.
+        macro_rules! focus_select_copy {
+            ($center:expr) => {{
+                frame!(vec![egui::Event::PointerMoved($center)]);
+                frame!(vec![egui::Event::PointerButton {
+                    pos: $center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                frame!(vec![egui::Event::PointerButton {
+                    pos: $center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                frame!(vec![]);
+                frame!(vec![egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        command: true,
+                        ..egui::Modifiers::NONE
+                    },
+                }]);
+                frame!(vec![egui::Event::Copy]).platform_output.commands
+            }};
+        }
+
+        frame!(vec![]);
+        let masked_center = rects.1.center();
+        let masked_cmds = focus_select_copy!(masked_center);
+        assert!(
+            !masked_cmds
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+            "a masked field copies nothing: {masked_cmds:?}"
+        );
+        let plain_center = rects.0.center();
+        let plain_cmds = focus_select_copy!(plain_center);
+        assert!(
+            plain_cmds
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "plain-text")),
+            "the plain field next to it does copy: {plain_cmds:?}"
+        );
     }
 
     #[test]
@@ -7787,9 +9372,9 @@ mod tests {
         sink.take();
         // Esc does not close the welcome screen; Ctrl+S is not a shortcut;
         // keys go to egui, never to local shortcuts or the KVM sink.
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::Escape), None));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None));
         assert!(wm.welcome_open());
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), Some("a")));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), None, Some("a")));
         assert!(!wm.pending_egui_events.is_empty(), "keys reach egui text fields");
         assert_eq!(sink.take(), Vec::<Call>::new());
         // Start with nothing chosen does nothing.
@@ -7810,7 +9395,7 @@ mod tests {
         wm.set_app_config(base);
         wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
         wm.show_welcome();
-        wm.welcome.remotes.push(crate::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 });
+        wm.welcome.remotes.push(crate::welcome::WelcomeRemote { kind: crate::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989 });
         wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
         assert!(wm.welcome.is_saving());
         // Skip is ignored while the first config is being written.
@@ -8585,6 +10170,256 @@ mod tests {
         assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
         assert!(wm.apply_list_action(ListAction::Pick));
         assert!(wm.settings_panel_open());
+    }
+
+    // ---- Plan E4: open settings while a feed waits for a password ----
+
+    /// A WindowManager whose overlay carries `status`, with `cfg` as both
+    /// the running and the full config, and KVM `kvm_active`.
+    fn wm_with_status(
+        cfg: pouncelot_config::AppConfig,
+        status: NetworkFeedStatus,
+        kvm_active: bool,
+    ) -> WindowManager {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = kvm_active;
+        wm.set_app_config(cfg);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.set_network_status(Some(status));
+        wm
+    }
+
+    /// Two sources, the first disabled: the runtime (enabled) list is
+    /// ["Waiting"], so active feed 0 is the second row of the full config.
+    fn cfg_with_disabled_source_before() -> pouncelot_config::AppConfig {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Old", "/dev/v4l/by-id/old"),
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+        ];
+        cfg.devices[0].enabled = false;
+        cfg.devices[1].id = Some("wait-1".to_string());
+        cfg
+    }
+
+    #[test]
+    fn open_settings_panel_selects_the_waiting_source() {
+        // Plan E4: the user came to enter the password, so the panel opens
+        // on the source that needs it — found by id, with a disabled
+        // source before it in the list.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 1);
+    }
+
+    #[test]
+    fn open_settings_panel_selects_the_waiting_source_without_ids() {
+        // Plan E4: old configs carry no ids — the lookup falls back to
+        // the name (`saved_source_is_current` would refuse an idless
+        // source, so it is deliberately not used).
+        let mut cfg = cfg_with_disabled_source_before();
+        cfg.devices[1].id = None;
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 1);
+    }
+
+    // --- R4: the id pass runs before the name pass ----------------------
+
+    /// The exact list from the review: a disabled source with the same
+    /// name and no id, listed first, used to win the selection over the
+    /// id match behind it.
+    #[test]
+    fn open_settings_panel_prefers_the_id_match_over_an_earlier_namesake() {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/stale"),
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+        ];
+        cfg.devices[0].enabled = false; // the disabled namesake carries no id
+        cfg.devices[1].id = Some("wait-1".to_string());
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(
+            wm.settings_panel.selected_source(),
+            1,
+            "the id match must win over an earlier same-named row"
+        );
+    }
+
+    /// Names differ but the ids match: the id pass still finds the row —
+    /// a source renamed in the config selects by its id.
+    #[test]
+    fn open_settings_panel_matches_by_id_when_the_names_differ() {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+            pouncelot_config::ConfigDevice::with_defaults("Other", "/dev/v4l/by-id/other"),
+        ];
+        cfg.devices[0].id = Some("wait-1".to_string());
+        cfg.devices[1].id = Some("other-1".to_string());
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        // The running config still carries the old name for the same id.
+        wm.running_config.devices[0].name = "Old name".to_string();
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    /// No ids anywhere: the name pass takes an enabled row over a
+    /// disabled namesake listed earlier.
+    #[test]
+    fn open_settings_panel_prefers_an_enabled_row_when_matching_by_name() {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/stale"),
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+        ];
+        cfg.devices[0].enabled = false; // both rows stay idless
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(
+            wm.settings_panel.selected_source(),
+            1,
+            "the enabled row the feed actually runs must win"
+        );
+    }
+
+    #[test]
+    fn open_settings_panel_keeps_the_first_source_when_not_found() {
+        // Plan E4: the active source is not among the panel's rows — the
+        // first source, as today.
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            pouncelot_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+        ];
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        // The runtime list diverged from the config: the active device is
+        // not in the full config.
+        wm.running_config.devices[0].name = "Ghost".to_string();
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn open_settings_panel_does_not_select_in_another_status() {
+        // Plan E4: only while the feed waits for a password. A refused
+        // login keeps today's behaviour: the first source.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::LoginRefused,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn open_settings_panel_does_not_select_another_section() {
+        // Plan E4: only the Sources section carries the selection.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Advanced);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn open_settings_panel_keeps_the_selection_when_already_open() {
+        // Plan E4: an already open panel keeps its selection — re-opening
+        // (F12 again) must not yank the row out from under the user.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 1);
+        wm.settings_panel.select_source(0);
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn settings_key_opens_with_kvm_on_while_waiting_for_a_password() {
+        // Plan E4: with KVM forwarding on the settings key belongs to the
+        // target — except while the feed waits for a password, where the
+        // key would go to an offline sink. The routing decision is
+        // `settings_key_opens` (tested in settings_panel.rs); this checks
+        // the flag the window feeds it.
+        let wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            true,
+        );
+        assert!(wm.overlay_waiting_for_password());
+        let wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::LoginRefused,
+            true,
+        );
+        assert!(!wm.overlay_waiting_for_password());
+    }
+
+    // --- R5: the real key path, KVM on -----------------------------------
+    //
+    // `handle_keyboard_input` and winit's `KeyEvent` are both unreachable
+    // from tests (the fields are crate-private), so these drive the
+    // handler's own hotkey leg — `settings_hotkey`, the function the
+    // handler calls — with the same pieces it reads off the event.
+
+    /// R5: the settings key through the real key path with KVM forwarding
+    /// on. While the feed waits for a password the key opens the panel (it
+    /// would otherwise go to the offline sink).
+    #[test]
+    fn settings_key_opens_through_the_key_handler_while_waiting() {
+        let mut app = WindowAppHandler::new(wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            true, // KVM on
+        ));
+        assert!(
+            app.settings_hotkey(Some(winit::keyboard::KeyCode::F12), true),
+            "the hotkey leg must consume the press"
+        );
+        assert!(
+            app.wm.modal_open(),
+            "F12 with KVM on must open the panel while the feed waits"
+        );
+    }
+
+    /// R5: and with KVM on a refused login keeps the key with the target —
+    /// the key path must not open the panel.
+    #[test]
+    fn settings_key_does_not_open_through_the_key_handler_on_refusal() {
+        let mut app = WindowAppHandler::new(wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::LoginRefused,
+            true, // KVM on
+        ));
+        assert!(
+            !app.settings_hotkey(Some(winit::keyboard::KeyCode::F12), true),
+            "the hotkey leg must leave the press to the target"
+        );
+        assert!(
+            !app.wm.modal_open(),
+            "with KVM on a refusal keeps the settings key with the target"
+        );
     }
 }
 

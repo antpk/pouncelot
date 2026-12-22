@@ -22,7 +22,6 @@ use windowing::NetworkFeedStatus;
 const REASON_CONNECTION_LOST: &str = "the connection was lost";
 const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
-const REASON_MISSING_PASSWORD: &str = "no password saved for this source";
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
@@ -79,6 +78,19 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
         Some(VncError::LoginRefused { .. }) | Some(VncError::ArdLoginFailed { .. }) => {
             VncFeedAction::Park(NetworkFeedStatus::LoginRefused)
         }
+        // Plan L4: the host offers no VNC password login — retrying cannot
+        // help and a VNC password is not the fix; park with the status
+        // that names what the host wants instead.
+        Some(VncError::PasswordLoginUnavailable { apple, .. }) => {
+            VncFeedAction::Park(NetworkFeedStatus::PasswordLoginUnavailable { apple: *apple })
+        }
+        // Plan E1/E2: the host wants a password this source has none of.
+        // Parking with the request state: the overlay asks for the password
+        // (centred, built from the settings key hint) and a password save
+        // restarts the feed — retrying without one would fail identically.
+        Some(VncError::PasswordRequired { .. }) => {
+            VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+        }
         // A desktop size the driver refuses never becomes supported by
         // retrying; the user has to shrink the server's desktop.
         Some(VncError::ScreenTooLarge) => VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
@@ -95,16 +107,15 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
     }
 }
 
-/// Overlay status for a source whose password was never saved. The plan's
-/// design note asks for a "Login refused"-style message saying no password
-/// is saved; [`NetworkFeedStatus::LoginRefused`] cannot carry that text
-/// ("Login refused — check the password" would send the user looking for a
-/// password that does not exist), so the clear `StreamFailed` reason is
-/// used instead — the action still parks.
+/// Overlay status for a source whose password was never saved (plan E1).
+/// The same state the driver's [`VncError::PasswordRequired`] parks on
+/// (plan E2): the overlay pill reads "Waiting for a password" and the
+/// centred request — built from the settings key hint — says how to enter
+/// one. [`NetworkFeedStatus::LoginRefused`] cannot carry that text ("Login
+/// refused — check the password" would send the user looking for a
+/// password that does not exist).
 pub fn missing_password_action() -> VncFeedAction {
-    VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
-        reason: REASON_MISSING_PASSWORD.to_string(),
-    })
+    VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
 }
 
 /// Overlay status for a secret-store failure (keyring unavailable, locked,
@@ -328,6 +339,24 @@ mod tests {
     }
 
     #[test]
+    fn password_login_unavailable_parks_with_the_matching_status() {
+        // Plan L4: the wrong-login-type error parks (retrying cannot fix
+        // it) with the status that names the fix, carrying the same
+        // `apple` flag — not "check the password".
+        for apple in [true, false] {
+            let action = session_end_action(Some(&VncError::PasswordLoginUnavailable {
+                host: "mac".into(),
+                apple,
+            }));
+            assert!(action.parks(), "apple={apple} must park");
+            assert_eq!(
+                action.status(),
+                &NetworkFeedStatus::PasswordLoginUnavailable { apple }
+            );
+        }
+    }
+
+    #[test]
     fn screen_too_large_parks_with_error_status() {
         let action = session_end_action(Some(&VncError::ScreenTooLarge));
         assert!(action.parks());
@@ -366,16 +395,39 @@ mod tests {
     fn missing_password_parks_with_clear_reason() {
         let action = missing_password_action();
         assert!(action.parks());
-        // The reason says no password is SAVED — not "check the password",
-        // which would send the user looking for a credential that does
-        // not exist.
-        assert_eq!(
-            action.status(),
-            &NetworkFeedStatus::StreamFailed {
-                reason: REASON_MISSING_PASSWORD.to_string()
-            }
-        );
+        // Plan E1: the state says the password is MISSING — not "check the
+        // password" (LoginRefused), which would send the user looking for
+        // a credential that does not exist. The overlay pill reads "Waiting
+        // for a password" and the centred request says how to enter one.
+        assert_eq!(action.status(), &NetworkFeedStatus::PasswordNeeded);
     }
+
+    /// Plan E2: the driver reports the host wants a password this source
+    /// has none of (`NoPassword`, or an Apple-login-only host) — the feed
+    /// parks with the same request state as a missing password, not with
+    /// a login refusal and not with an endless protocol-error retry.
+    #[test]
+    fn password_required_parks_with_password_needed() {
+        for reason in [
+            "the server requires a password, but none is configured",
+            "Security type apart from Vnc Auth has not been implemented",
+        ] {
+            let action = session_end_action(Some(&VncError::PasswordRequired {
+                host: "127.0.0.1".to_string(),
+                reason: reason.to_string(),
+            }));
+            assert!(action.parks(), "{reason:?} must park");
+            assert_eq!(
+                action.status(),
+                &NetworkFeedStatus::PasswordNeeded,
+                "{reason:?} must ask for the password"
+            );
+        }
+    }
+
+    // Plan E5b (review R5) moved to `cli_interface/src/vnc_e2e.rs`:
+    // `e5b_config_and_password_saves_in_either_order_connect_only_after_the_second`
+    // drives the real capture thread instead of the decision functions.
 
     #[test]
     fn store_failure_retries() {

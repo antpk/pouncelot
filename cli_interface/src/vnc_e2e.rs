@@ -865,6 +865,203 @@ mod tests {
         drop(server);
     }
 
+    /// A VNC source for the fake server on `port`, with the given login
+    /// kind and a stable id — the password-save signals carry the id.
+    fn vnc_source(
+        id: &str,
+        name: &str,
+        port: u16,
+        login: pouncelot_config::VncLoginKind,
+    ) -> device_manager::ConfigDevice {
+        let mut device = device_manager::ConfigDevice::with_defaults(name, "");
+        device.id = Some(id.to_string());
+        device.vnc = Some(pouncelot_config::VncConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            login,
+            user: String::new(),
+        });
+        device
+    }
+
+    /// Plan E5b (review R5): the owner's "enter a password for a source
+    /// that had none" story, end to end on the real capture thread — a
+    /// server demanding VNC auth, the config save (`ApplySources`) and
+    /// the password save's retry signal (`RetrySource`) in both orders.
+    /// The feed connects only after the second one has landed: a retry
+    /// with the config still "No password" reconnects without credentials
+    /// and the host demands one again; an apply that changes the login to
+    /// "Password" with nothing stored parks on the missing password.
+    /// Replaces the pure `e5b_password_and_config_saves_in_either_order`
+    /// unit test, which asserted the decision functions rather than the
+    /// thread.
+    #[test]
+    fn e5b_config_and_password_saves_in_either_order_connect_only_after_the_second() {
+        let xdg = tempfile::TempDir::new().expect("temp xdg dir");
+        let _xdg_guard = XdgGuard::set(xdg.path());
+        let pixels = pattern(64, 48);
+
+        // ---- Order A: the config save lands first ------------------------
+
+        // 1. The server demands VNC auth and accepts whatever response it
+        //    receives — the gating is on the client side.
+        let server = FakeServer::start_with_auth(
+            64,
+            48,
+            pixels.clone(),
+            Auth::VncAuth {
+                accept: Arc::new(AtomicBool::new(true)),
+            },
+        );
+
+        // 2. The source starts on "No password": the start attempt
+        //    connects, the host demands one and the driver parks — no
+        //    completed connection, no frame.
+        let (handle, cmd_tx, frame_rx, shutdown, _registry) = spawn_vnc_capture_thread(vec![
+            vnc_source(
+                "order-a-src",
+                "Fake VNC",
+                server.port,
+                pouncelot_config::VncLoginKind::None,
+            ),
+        ]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            server.connections(),
+            0,
+            "the demanded password parks before connecting"
+        );
+        assert!(frame_rx.try_recv().is_err(), "a parked feed produces no frames");
+
+        // 3. The config save: login -> "Password", nothing stored yet. The
+        //    restart parks on the missing password — still no connection.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 1,
+                devices: vec![vnc_source(
+                    "order-a-src",
+                    "Fake VNC",
+                    server.port,
+                    pouncelot_config::VncLoginKind::Password,
+                )],
+                active: Some(0),
+            })
+            .expect("send the config save");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            server.connections(),
+            0,
+            "an apply with nothing stored parks on the missing password"
+        );
+        assert!(frame_rx.try_recv().is_err(), "no frame before the password");
+
+        // 4. The password save: store it, then send the retry signal. The
+        //    feed reconnects with credentials and the picture arrives.
+        let store = device_manager::SecretStore::new(pouncelot_config::SecretStoreKind::File)
+            .expect("file store in the temp config dir");
+        store
+            .save("order-a-src", &device_manager::Password::new("hunter2"))
+            .expect("save the password");
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::RetrySource {
+                id: "order-a-src".to_string(),
+            })
+            .expect("send the retry signal");
+        let frame = wait_for_frame(&frame_rx);
+        assert_eq!(
+            frame.y_plane,
+            expected_frame(&pixels),
+            "the picture arrives after the second save"
+        );
+        assert_eq!(
+            server.connections(),
+            1,
+            "exactly one completed connection"
+        );
+
+        // 5. Teardown.
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        drop(server);
+
+        // ---- Order B: the password save lands first ----------------------
+
+        let server = FakeServer::start_with_auth(
+            64,
+            48,
+            pixels.clone(),
+            Auth::VncAuth {
+                accept: Arc::new(AtomicBool::new(true)),
+            },
+        );
+        let (handle, cmd_tx, frame_rx, shutdown, _registry) = spawn_vnc_capture_thread(vec![
+            vnc_source(
+                "order-b-src",
+                "Fake VNC",
+                server.port,
+                pouncelot_config::VncLoginKind::None,
+            ),
+        ]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            server.connections(),
+            0,
+            "the demanded password parks before connecting"
+        );
+
+        // 3. The password save lands first — the config still says "No
+        //    password". The un-park reconnects without credentials; the
+        //    host demands one again and the feed parks anew.
+        let store = device_manager::SecretStore::new(pouncelot_config::SecretStoreKind::File)
+            .expect("file store in the temp config dir");
+        store
+            .save("order-b-src", &device_manager::Password::new("hunter2"))
+            .expect("save the password");
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::RetrySource {
+                id: "order-b-src".to_string(),
+            })
+            .expect("send the retry signal");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            server.connections(),
+            0,
+            "a retry without credentials never completes a connection"
+        );
+        assert!(frame_rx.try_recv().is_err(), "no frame before the config save");
+
+        // 4. The config save: login -> "Password". Now the feed has
+        //    credentials and the picture arrives.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 1,
+                devices: vec![vnc_source(
+                    "order-b-src",
+                    "Fake VNC",
+                    server.port,
+                    pouncelot_config::VncLoginKind::Password,
+                )],
+                active: Some(0),
+            })
+            .expect("send the config save");
+        let frame = wait_for_frame(&frame_rx);
+        assert_eq!(
+            frame.y_plane,
+            expected_frame(&pixels),
+            "the picture arrives after the second save"
+        );
+        assert_eq!(
+            server.connections(),
+            1,
+            "exactly one completed connection"
+        );
+
+        // 5. Teardown.
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        drop(server);
+    }
+
     // ------------------------------------------------------------------
     // Story 9.3: VNC input through the capture loop (E09-REQ-11/12/13,
     // INV-2). Every test here drives the real capture path —
