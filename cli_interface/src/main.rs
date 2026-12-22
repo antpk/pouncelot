@@ -69,7 +69,7 @@ mod spice_start;
 mod spice_e2e;
 
 use spice_client::{SpiceProvider, SpiceTarget};
-use vnc_client::input::VncInputRegistry;
+use remote_input::InputRegistry;
 use vnc_client::{VncProvider, VncTarget};
 use driver_feed::{
     missing_password_action, session_end_action, store_failed_action, DriverErrorHandle,
@@ -308,7 +308,7 @@ fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
     network_feed: &mut Option<NetworkFeed>,
-    vnc_registry: &VncInputRegistry,
+    vnc_registry: &InputRegistry,
     driver_error: &mut Option<DriverErrorHandle>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
@@ -705,7 +705,7 @@ fn try_start_gamestream(
 fn try_start_vnc(
     app_config: &device_manager::AppConfig,
     device_index: usize,
-    vnc_registry: &VncInputRegistry,
+    vnc_registry: &InputRegistry,
     driver_error: &mut Option<DriverErrorHandle>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
@@ -892,7 +892,7 @@ fn try_start_spice(
 fn try_start_driver(
     app_config: &device_manager::AppConfig,
     device_index: usize,
-    vnc_registry: &VncInputRegistry,
+    vnc_registry: &InputRegistry,
     driver_error: &mut Option<DriverErrorHandle>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
@@ -1150,7 +1150,7 @@ fn reconnect_network_feed(
 fn reconnect_driver_feed(
     app_config: &device_manager::AppConfig,
     current_feed: usize,
-    vnc_registry: &VncInputRegistry,
+    vnc_registry: &InputRegistry,
     driver_error: &mut Option<DriverErrorHandle>,
     shutdown: &AtomicBool,
     feed_switch_rx: &crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
@@ -1253,7 +1253,7 @@ fn switch_capture_for_feed(
     claimed: &mut ClaimedCapture,
     current_feed: &mut usize,
     network_feed: &mut Option<NetworkFeed>,
-    vnc_registry: &VncInputRegistry,
+    vnc_registry: &InputRegistry,
     driver_error: &mut Option<DriverErrorHandle>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
@@ -1473,7 +1473,7 @@ fn spawn_capture_thread(
     status_rx: crossbeam::channel::Receiver<SessionEvent>,
     // VNC input registry (story 9.3): shared with the window's KvmManager;
     // every VNC start claims the source's slot and hands it to the driver.
-    vnc_registry: Arc<VncInputRegistry>,
+    vnc_registry: Arc<InputRegistry>,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
@@ -3313,7 +3313,7 @@ fn main() {
     // between the capture thread (the driver side) and the window's
     // KvmManager (the sink side). Both compute a source's key with
     // ConfigDevice::vnc_source_key so they land on the same slot.
-    let vnc_registry = Arc::new(VncInputRegistry::new());
+    let vnc_registry = Arc::new(InputRegistry::new());
 
     // Spawn capture thread — it will send frames through the latest-frame
     // sender, which holds a receiver clone so the channel never disconnects.
@@ -3955,7 +3955,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 LatestFrameSender::new(frame_tx, frame_rx), app_config.clone(), 0, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(VncInputRegistry::new()), audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
             std::thread::sleep(Duration::from_millis(300));
@@ -3973,7 +3973,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 LatestFrameSender::new(frame_tx, frame_rx), app_config.clone(), 0, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(VncInputRegistry::new()), #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), #[cfg(feature = "telemetry")] telemetry_logger,
             );
 
             std::thread::sleep(Duration::from_millis(300));
@@ -4027,7 +4027,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 LatestFrameSender::new(frame_tx, frame_rx.clone()), app_config, initial_feed, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(VncInputRegistry::new()), audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
             );
             (handle, cmd_tx, frame_rx, shutdown)
         }
@@ -4041,7 +4041,7 @@ mod tests {
 
             let handle = spawn_capture_thread(
                 LatestFrameSender::new(frame_tx, frame_rx.clone()), app_config, initial_feed, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(VncInputRegistry::new()), #[cfg(feature = "telemetry")] telemetry_logger,
+                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), #[cfg(feature = "telemetry")] telemetry_logger,
             );
             (handle, cmd_tx, frame_rx, shutdown)
         }
@@ -4510,7 +4510,7 @@ fn test_pre_held_claim_makes_startup_busy() {
         &config,
         0,
         &mut network_feed,
-        &VncInputRegistry::new(),
+        &InputRegistry::new(),
         &mut driver_error,
         &status_tx,
         &proxy,
@@ -4574,7 +4574,7 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
         &mut claimed,
         &mut current_feed,
         &mut network_feed,
-        &VncInputRegistry::new(),
+        &InputRegistry::new(),
         &mut driver_error,
         &status_tx,
         &proxy,

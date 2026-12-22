@@ -1,0 +1,10 @@
+[package]
+name = "remote_input"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "The input path of a remote source: one slot per source between the window and its driver (VNC, SPICE)"
+
+[dependencies]
+# Only the bounded channel between the window and a driver; no runtime.
+tokio = { version = "1", features = ["sync"] }

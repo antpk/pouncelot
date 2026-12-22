@@ -30,7 +30,7 @@ mod tests {
 
     use core_pipeline::CaptureOutcome;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
-    use vnc_client::input::{VncInput, VncInputRegistry};
+    use remote_input::{RemoteInput, InputRegistry};
     use crate::driver_feed::DriverErrorHandle;
 
     /// The standard RFB 3.8 version string.
@@ -508,7 +508,7 @@ mod tests {
         // installing a live VNC provider must set it, or the gates read
         // the feed as dead.
         let mut vnc_session_live = false;
-        let vnc_registry = VncInputRegistry::new();
+        let vnc_registry = InputRegistry::new();
         let crate::ClaimedCapture {
             mut capture,
             claim,
@@ -623,7 +623,7 @@ mod tests {
         crossbeam::channel::Sender<windowing::live_apply::CaptureCommand>,
         crossbeam::channel::Receiver<windowing::IncomingFrame>,
         Arc<AtomicBool>,
-        Arc<VncInputRegistry>,
+        Arc<InputRegistry>,
     ) {
         let _ = env_logger::Builder::from_default_env().try_init();
         // The mock switch must be off: these tests drive the real VNC
@@ -659,7 +659,7 @@ mod tests {
         // The input registry main.rs shares between the capture thread
         // and the window's KvmManager (story 9.3): the test inspects it
         // to see what the driver claimed and released.
-        let vnc_registry = Arc::new(VncInputRegistry::new());
+        let vnc_registry = Arc::new(InputRegistry::new());
         let handle = crate::spawn_capture_thread(
             crate::LatestFrameSender::new(frame_tx, frame_rx.clone()),
             app_config,
@@ -1121,7 +1121,7 @@ mod tests {
         /// The temp config file must outlive the loaded config.
         _config_file: tempfile::NamedTempFile,
         config: device_manager::AppConfig,
-        registry: Arc<VncInputRegistry>,
+        registry: Arc<InputRegistry>,
         status_tx: crossbeam::channel::Sender<gamestream_client::SessionEvent>,
         /// The receiver stays alive so the capture thread's session
         /// events never hit a closed channel.
@@ -1155,7 +1155,7 @@ mod tests {
             Self {
                 _config_file: config_file,
                 config,
-                registry: Arc::new(VncInputRegistry::new()),
+                registry: Arc::new(InputRegistry::new()),
                 status_tx,
                 _status_rx: status_rx,
                 network_feed: None,
@@ -1225,12 +1225,12 @@ mod tests {
         assert_eq!(gen, 1, "the first connection takes generation 1");
 
         // The user holds Ctrl and presses `a` with it.
-        slot.try_send(gen, VncInput::Key { keysym: CTRL_L, down: true })
+        slot.try_send(gen, RemoteInput::Key { code: CTRL_L, down: true })
             .expect("the source is online");
         wait_until("the server to see the Ctrl press", || {
             saw(&server, &ServerInput::Key { keysym: CTRL_L, down: true })
         });
-        slot.try_send(gen, VncInput::Key { keysym: KEY_A, down: true })
+        slot.try_send(gen, RemoteInput::Key { code: KEY_A, down: true })
             .expect("the source is online");
         wait_until("the server to see the `a` press", || {
             saw(&server, &ServerInput::Key { keysym: KEY_A, down: true })
@@ -1273,14 +1273,14 @@ mod tests {
         // Move first so the drag has a position to lift at.
         slot.try_send(
             gen,
-            VncInput::Pointer { x: 32, y: 24, ref_w: 64, ref_h: 48 },
+            RemoteInput::Pointer { x: 32, y: 24, ref_w: 64, ref_h: 48 },
         )
         .expect("the source is online");
         wait_until("the server to see the move", || {
             saw(&server, &ServerInput::Pointer { mask: 0, x: 32, y: 24 })
         });
         // Press the left button: a drag starts.
-        slot.try_send(gen, VncInput::Buttons { rfb_mask: 1, pointer: None })
+        slot.try_send(gen, RemoteInput::Buttons { rfb_mask: 1, pointer: None })
             .expect("the source is online");
         wait_until("the server to see the button press", || {
             server
@@ -1291,7 +1291,7 @@ mod tests {
         // Drag: the move carries the mask so the button stays down.
         slot.try_send(
             gen,
-            VncInput::Pointer { x: 40, y: 30, ref_w: 64, ref_h: 48 },
+            RemoteInput::Pointer { x: 40, y: 30, ref_w: 64, ref_h: 48 },
         )
         .expect("the source is online");
         wait_until("the server to see the drag move", || {
@@ -1334,7 +1334,7 @@ mod tests {
         let gen = slot.current_gen();
 
         // The user holds Ctrl.
-        slot.try_send(gen, VncInput::Key { keysym: CTRL_L, down: true })
+        slot.try_send(gen, RemoteInput::Key { code: CTRL_L, down: true })
             .expect("the source is online");
         wait_until("the server to see the Ctrl press", || {
             saw(&server, &ServerInput::Key { keysym: CTRL_L, down: true })
@@ -1344,7 +1344,7 @@ mod tests {
         for _ in 0..64 {
             let _ = slot.try_send(
                 gen,
-                VncInput::Pointer { x: 10, y: 10, ref_w: 64, ref_h: 48 },
+                RemoteInput::Pointer { x: 10, y: 10, ref_w: 64, ref_h: 48 },
             );
         }
         // The fill races the driver's drain (the channel holds 64), so
@@ -1355,7 +1355,7 @@ mod tests {
         // the stop path releases the held set no matter what the channel
         // held, and the new connection replays nothing (story 9.3 review
         // C13).
-        let _ = slot.try_send(gen, VncInput::ReleaseAll);
+        let _ = slot.try_send(gen, RemoteInput::ReleaseAll);
 
         // Switch away: the old driver's stop path releases the held set
         // no matter what the channel held. The connection's start
@@ -1380,7 +1380,7 @@ mod tests {
         // The new connection's first messages are the releases, before
         // any user input: an `a` press now must arrive on its own, with
         // no replay of the old session's input.
-        slot.try_send(gen2, VncInput::Key { keysym: KEY_A, down: true })
+        slot.try_send(gen2, RemoteInput::Key { code: KEY_A, down: true })
             .expect("the new connection is online");
         wait_until("the server to see the `a` press on the new connection", || {
             saw(&server, &ServerInput::Key { keysym: KEY_A, down: true })
@@ -1416,7 +1416,7 @@ mod tests {
         wait_for_capture_frame(&mut capture.capture);
         let slot_a = harness.registry.slot_for(&VncHarness::key(server_a.port));
         let gen_a = slot_a.current_gen();
-        slot_a.try_send(gen_a, VncInput::Key { keysym: CTRL_L, down: true })
+        slot_a.try_send(gen_a, RemoteInput::Key { code: CTRL_L, down: true })
             .expect("source A is online");
         wait_until("server A to see the Ctrl press", || {
             saw(&server_a, &ServerInput::Key { keysym: CTRL_L, down: true })
@@ -1438,7 +1438,7 @@ mod tests {
         wait_for_capture_frame(&mut capture.capture);
         let slot_b = harness.registry.slot_for(&VncHarness::key(server_b.port));
         let gen_b = slot_b.current_gen();
-        slot_b.try_send(gen_b, VncInput::Key { keysym: KEY_A, down: true })
+        slot_b.try_send(gen_b, RemoteInput::Key { code: KEY_A, down: true })
             .expect("source B is online");
         wait_until("server B to see the `a` press", || {
             saw(&server_b, &ServerInput::Key { keysym: KEY_A, down: true })
@@ -1456,7 +1456,7 @@ mod tests {
         wait_for_capture_frame(&mut capture.capture);
         let gen_a2 = slot_a.current_gen();
         assert_eq!(gen_a2, 2, "returning to A takes generation 2");
-        slot_a.try_send(gen_a2, VncInput::Key { keysym: KEY_A, down: true })
+        slot_a.try_send(gen_a2, RemoteInput::Key { code: KEY_A, down: true })
             .expect("source A is online again");
         wait_until("server A to see the `a` press", || {
             saw(&server_a, &ServerInput::Key { keysym: KEY_A, down: true })
@@ -1494,7 +1494,7 @@ mod tests {
         let gen_a = slot.current_gen();
 
         // The user holds Ctrl on the first connection.
-        slot.try_send(gen_a, VncInput::Key { keysym: CTRL_L, down: true })
+        slot.try_send(gen_a, RemoteInput::Key { code: CTRL_L, down: true })
             .expect("the source is online");
         wait_until("the server to see the Ctrl press", || {
             saw(&server, &ServerInput::Key { keysym: CTRL_L, down: true })
@@ -1527,7 +1527,7 @@ mod tests {
         drop(capture_a);
 
         // Input on the new generation still flows.
-        slot.try_send(gen_b, VncInput::Key { keysym: KEY_A, down: true })
+        slot.try_send(gen_b, RemoteInput::Key { code: KEY_A, down: true })
             .expect("the new connection must still be online after the stale driver ended");
         wait_until("the server to see the `a` press", || {
             saw(&server, &ServerInput::Key { keysym: KEY_A, down: true })

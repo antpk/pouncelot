@@ -13,7 +13,7 @@ use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
 use pouncelot_config::{ConfigDevice, SourceKind};
 use std::sync::Arc;
-use vnc_client::input::VncInputRegistry;
+use remote_input::InputRegistry;
 
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
@@ -494,7 +494,7 @@ pub struct KvmManager {
     /// 9.3 task 6): VNC sinks are built on registry slots, and reconcile
     /// drops the entries of removed VNC targets so a removed slot is
     /// never handed to a new target.
-    registry: Arc<VncInputRegistry>,
+    registry: Arc<InputRegistry>,
 }
 
 impl KvmManager {
@@ -509,14 +509,14 @@ impl KvmManager {
     /// dongle must already be configured out-of-band; `kvm.baud_rate` in the
     /// YAML must match the baud rate the chip is already set to and is only
     /// used to open the serial port.
-    pub fn new(devices: &[ConfigDevice], registry: Arc<VncInputRegistry>) -> Self {
+    pub fn new(devices: &[ConfigDevice], registry: Arc<InputRegistry>) -> Self {
         Self::new_with_factory(devices, registry, &default_worker_factory)
     }
 
     /// Internal constructor allowing tests to inject a worker factory.
     fn new_with_factory(
         devices: &[ConfigDevice],
-        registry: Arc<VncInputRegistry>,
+        registry: Arc<InputRegistry>,
         factory: WorkerFactory,
     ) -> Self {
         let mut targets = Vec::with_capacity(devices.len());
@@ -546,7 +546,7 @@ impl KvmManager {
         device: &ConfigDevice,
         idx: usize,
         factory: WorkerFactory,
-        registry: &VncInputRegistry,
+        registry: &InputRegistry,
     ) -> TargetKvmState {
         match device.kind() {
             // VNC targets forward input over the VNC input slot (story
@@ -905,7 +905,7 @@ impl KvmManager {
         Self {
             targets,
             active_feed: Some(0),
-            registry: Arc::new(VncInputRegistry::new()),
+            registry: Arc::new(InputRegistry::new()),
         }
     }
 
@@ -1072,8 +1072,8 @@ mod tests {
     use pouncelot_config::KvmConfig;
 
     /// A fresh input registry per test: slots never leak between tests.
-    fn test_registry() -> Arc<VncInputRegistry> {
-        Arc::new(VncInputRegistry::new())
+    fn test_registry() -> Arc<InputRegistry> {
+        Arc::new(InputRegistry::new())
     }
 
     /// A VNC-feed test device with the given kvm block.
@@ -1580,7 +1580,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            let target = KvmManager::build_target(d, idx, &factory, &VncInputRegistry::new());
+            let target = KvmManager::build_target(d, idx, &factory, &InputRegistry::new());
             assert_eq!(TargetKind::of_device(d), TargetKind::of_state(&target), "{}", d.name);
         }
     }
@@ -1603,7 +1603,7 @@ mod tests {
             ..KvmConfig::default()
         });
         for d in [&gs_no_serial, &gs_empty_serial] {
-            let target = KvmManager::build_target(d, 0, &factory, &VncInputRegistry::new());
+            let target = KvmManager::build_target(d, 0, &factory, &InputRegistry::new());
             assert_eq!(TargetKind::of_state(&target), TargetKind::GameStream, "{}", d.name);
             assert_eq!(TargetKind::of_device(d), TargetKind::GameStream, "{}", d.name);
             assert!(rec.nothing_sent(), "a GameStream target must never send a CH9329 command");
@@ -1642,7 +1642,7 @@ mod tests {
         let mut sink = m.targets[0].sender.clone_sink();
         assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
         match rx.try_recv().expect("the press") {
-            vnc_client::input::VncInput::Key { keysym, down: true } => assert_eq!(keysym, 0x61),
+            remote_input::RemoteInput::Key { code: keysym, down: true } => assert_eq!(keysym, 0x61),
             other => panic!("expected a Key press, got {other:?}"),
         }
     }
@@ -1717,7 +1717,7 @@ mod tests {
         // keeps the slot alive after the registry entry is gone.
         assert_eq!(removed[0].sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
         match rx.try_recv().expect("the press on the old slot") {
-            vnc_client::input::VncInput::Key { keysym, down: true } => assert_eq!(keysym, 0x61),
+            remote_input::RemoteInput::Key { code: keysym, down: true } => assert_eq!(keysym, 0x61),
             other => panic!("expected a Key press, got {other:?}"),
         }
 
@@ -1765,7 +1765,7 @@ mod tests {
         let mut sink = m.targets[0].sender.clone_sink();
         assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
         match rx.try_recv().expect("the press on the live slot") {
-            vnc_client::input::VncInput::Key { keysym, down: true } => assert_eq!(keysym, 0x61),
+            remote_input::RemoteInput::Key { code: keysym, down: true } => assert_eq!(keysym, 0x61),
             other => panic!("expected a Key press, got {other:?}"),
         }
     }

@@ -21,7 +21,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use core_pipeline::CaptureOutcome;
-    use vnc_client::input::VncInputRegistry;
+    use remote_input::InputRegistry;
 
     use crate::driver_feed::{
         DriverErrorHandle, DriverFeedAction, REASON_PROTOCOL,
@@ -71,7 +71,7 @@ pub(crate) mod tests {
         let app_overrides = HashMap::new();
         let mut park_reconnect = false;
         let mut session_live = false;
-        let vnc_registry = VncInputRegistry::new();
+        let vnc_registry = InputRegistry::new();
         let crate::ClaimedCapture { capture, claim } = crate::create_capture_for_feed(
             config,
             0,

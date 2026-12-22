@@ -7166,7 +7166,7 @@ mod tests {
     use crate::input_sink::fake::{Call, RecordingSink};
     use crate::input_sink::KeyText;
     use crate::settings_panel::{ConfirmChoice, Section};
-    use vnc_client::input::VncInputRegistry;
+    use remote_input::InputRegistry;
     use winit::keyboard::KeyCode;
 
     fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
@@ -7370,7 +7370,7 @@ mod tests {
         let key = vnc_device
             .vnc_source_key()
             .expect("the VNC device has a source key");
-        let registry = Arc::new(VncInputRegistry::new());
+        let registry = Arc::new(InputRegistry::new());
         let mut manager = KvmManager::new(&[vnc_device], Arc::clone(&registry));
         manager.switch_target(0).expect("the only target is valid");
         // Bring the VNC slot online so the C8 gate sees a live channel.
@@ -7397,7 +7397,7 @@ mod tests {
         assert_eq!(wm.kvm_last_mouse_pos, None);
 
         // GameStream: Streaming leaves the latch alone.
-        let mut manager = KvmManager::new(&[gs_device], Arc::new(VncInputRegistry::new()));
+        let mut manager = KvmManager::new(&[gs_device], Arc::new(InputRegistry::new()));
         manager.switch_target(0).expect("the only target is valid");
         let mut wm = WindowManager::new(
             WindowConfig::default(),
@@ -7453,7 +7453,7 @@ mod tests {
             unknown: Default::default(),
         };
 
-        let mut manager = KvmManager::new(&[vnc_device], Arc::new(VncInputRegistry::new()));
+        let mut manager = KvmManager::new(&[vnc_device], Arc::new(InputRegistry::new()));
         manager.switch_target(0).expect("the only target is valid");
         // The slot stays offline — no begin_connection/go_online — so the
         // VNC source is still connecting and its sink has no live channel.

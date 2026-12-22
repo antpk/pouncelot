@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use device_manager::Password;
-use vnc_client::input::{VncInput, VncInputSlot};
+use remote_input::{RemoteInput, InputSlot};
 use vnc_client::{VncLogin, VncProvider, VncTarget};
 
 /// Encoding numbers on the wire (vnc-rs `VncEncoding` as `i32`).
@@ -2578,7 +2578,7 @@ fn silent_server_gets_a_re_request_after_the_keepalive() {
 // ---------------------------------------------------------------------------
 // Story 9.3 task 3: the driver-side input matrix.
 //
-// These tests wire a `VncInputSlot` into the target, bring the driver online,
+// These tests wire a `InputSlot` into the target, bring the driver online,
 // then send window input through the slot and assert on the KeyEvent (type 4)
 // and PointerEvent (type 5) messages the fake server recorded. Every
 // connection begins with the start-of-connection releases (the modifier set,
@@ -2604,7 +2604,7 @@ fn fresh_start_releases() -> Vec<(u32, bool)> {
 
 /// A target wired to `slot` at generation `gen` (story 9.3 task 3), paced at
 /// the default rate. The shared `target` helpers stay view-only.
-fn input_target(server: &FakeServer, slot: Arc<VncInputSlot>, gen: u64) -> VncTarget {
+fn input_target(server: &FakeServer, slot: Arc<InputSlot>, gen: u64) -> VncTarget {
     VncTarget {
         host: "127.0.0.1".to_string(),
         port: server.port,
@@ -2627,10 +2627,10 @@ fn wait_online(provider: &mut VncProvider) {
 /// floors let each test wait past the start-of-connection releases plus the
 /// input it just sent.
 fn send_and_wait(
-    slot: &Arc<VncInputSlot>,
+    slot: &Arc<InputSlot>,
     gen: u64,
     state: &Arc<Mutex<ServerState>>,
-    msgs: &[VncInput],
+    msgs: &[RemoteInput],
     key_floor: usize,
     pointer_floor: usize,
 ) {
@@ -2653,7 +2653,7 @@ fn send_and_wait(
 /// down then up, after the start-of-connection releases.
 #[test]
 fn type_press_and_release_reach_the_server() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -2673,12 +2673,12 @@ fn type_press_and_release_reach_the_server() {
         gen,
         &server.state(),
         &[
-            VncInput::Key {
-                keysym: 0x61,
+            RemoteInput::Key {
+                code: 0x61,
                 down: true,
             },
-            VncInput::Key {
-                keysym: 0x61,
+            RemoteInput::Key {
+                code: 0x61,
                 down: false,
             },
         ],
@@ -2699,7 +2699,7 @@ fn type_press_and_release_reach_the_server() {
 #[test]
 fn modifier_wraps_the_key() {
     const SHIFT_L: u32 = 0xffe1;
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -2719,20 +2719,20 @@ fn modifier_wraps_the_key() {
         gen,
         &server.state(),
         &[
-            VncInput::Key {
-                keysym: SHIFT_L,
+            RemoteInput::Key {
+                code: SHIFT_L,
                 down: true,
             },
-            VncInput::Key {
-                keysym: 0x61,
+            RemoteInput::Key {
+                code: 0x61,
                 down: true,
             },
-            VncInput::Key {
-                keysym: 0x61,
+            RemoteInput::Key {
+                code: 0x61,
                 down: false,
             },
-            VncInput::Key {
-                keysym: SHIFT_L,
+            RemoteInput::Key {
+                code: SHIFT_L,
                 down: false,
             },
         ],
@@ -2761,7 +2761,7 @@ fn altgr_is_dropped_and_alt_becomes_meta_on_an_apple_login() {
     const EURO: u32 = 0x0100_20ac;
     const ALT_L: u32 = 0xffe9;
     const META_L: u32 = 0xffe7;
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         version: VERSION_APPLE,
@@ -2795,28 +2795,28 @@ fn altgr_is_dropped_and_alt_becomes_meta_on_an_apple_login() {
         gen,
         &server.state(),
         &[
-            VncInput::Key {
-                keysym: ALT_GRAPH,
+            RemoteInput::Key {
+                code: ALT_GRAPH,
                 down: true,
             },
-            VncInput::Key {
-                keysym: EURO,
+            RemoteInput::Key {
+                code: EURO,
                 down: true,
             },
-            VncInput::Key {
-                keysym: EURO,
+            RemoteInput::Key {
+                code: EURO,
                 down: false,
             },
-            VncInput::Key {
-                keysym: ALT_GRAPH,
+            RemoteInput::Key {
+                code: ALT_GRAPH,
                 down: false,
             },
-            VncInput::Key {
-                keysym: ALT_L,
+            RemoteInput::Key {
+                code: ALT_L,
                 down: true,
             },
-            VncInput::Key {
-                keysym: ALT_L,
+            RemoteInput::Key {
+                code: ALT_L,
                 down: false,
             },
         ],
@@ -2843,7 +2843,7 @@ fn altgr_is_dropped_and_alt_becomes_meta_on_an_apple_login() {
 /// hide the first.
 #[test]
 fn pointer_move_is_scaled_to_the_remote_screen() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -2863,7 +2863,7 @@ fn pointer_move_is_scaled_to_the_remote_screen() {
         &slot,
         gen,
         &server.state(),
-        &[VncInput::Pointer {
+        &[RemoteInput::Pointer {
             x: 64,
             y: 48,
             ref_w: 128,
@@ -2877,7 +2877,7 @@ fn pointer_move_is_scaled_to_the_remote_screen() {
         &slot,
         gen,
         &server.state(),
-        &[VncInput::Pointer {
+        &[RemoteInput::Pointer {
             x: 200,
             y: 200,
             ref_w: 128,
@@ -2898,7 +2898,7 @@ fn pointer_move_is_scaled_to_the_remote_screen() {
 /// ignored — no pointer event reaches the server and the session stays healthy.
 #[test]
 fn degenerate_pointer_reference_size_is_ignored() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -2913,7 +2913,7 @@ fn degenerate_pointer_reference_size_is_ignored() {
     let mut provider = VncProvider::connect(input_target(&server, Arc::clone(&slot), gen));
     wait_online(&mut provider);
 
-    slot.try_send(gen, VncInput::Pointer {
+    slot.try_send(gen, RemoteInput::Pointer {
         x: 10,
         y: 10,
         ref_w: 0,
@@ -2939,7 +2939,7 @@ fn degenerate_pointer_reference_size_is_ignored() {
 /// swaps the HID bits; the driver passes the RFB mask through).
 #[test]
 fn buttons_send_rfb_masks_at_the_last_pointer_position() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -2960,21 +2960,21 @@ fn buttons_send_rfb_masks_at_the_last_pointer_position() {
         &server.state(),
         &[
             // Establish the last pointer position first.
-            VncInput::Pointer {
+            RemoteInput::Pointer {
                 x: 32,
                 y: 24,
                 ref_w: 64,
                 ref_h: 48,
             },
-            VncInput::Buttons {
+            RemoteInput::Buttons {
                 rfb_mask: 1,
                 pointer: None,
             },
-            VncInput::Buttons {
+            RemoteInput::Buttons {
                 rfb_mask: 4,
                 pointer: None,
             },
-            VncInput::Buttons {
+            RemoteInput::Buttons {
                 rfb_mask: 2,
                 pointer: None,
             },
@@ -3000,7 +3000,7 @@ fn buttons_send_rfb_masks_at_the_last_pointer_position() {
 /// right and left+right buttons.
 #[test]
 fn wheel_sends_rfb_masks_0x08_and_0x10_for_up_and_down() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3020,14 +3020,14 @@ fn wheel_sends_rfb_masks_0x08_and_0x10_for_up_and_down() {
         gen,
         &server.state(),
         &[
-            VncInput::Pointer {
+            RemoteInput::Pointer {
                 x: 32,
                 y: 24,
                 ref_w: 64,
                 ref_h: 48,
             },
-            VncInput::Wheel { notches: 1 },
-            VncInput::Wheel { notches: -1 },
+            RemoteInput::Wheel { notches: 1 },
+            RemoteInput::Wheel { notches: -1 },
         ],
         fresh_start_releases().len(),
         5,
@@ -3057,7 +3057,7 @@ fn wheel_sends_rfb_masks_0x08_and_0x10_for_up_and_down() {
 #[test]
 fn release_keys_keeps_a_drag_mask_for_the_stop_path() {
     const CONTROL_R: u32 = 0xffe4;
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3079,18 +3079,18 @@ fn release_keys_keeps_a_drag_mask_for_the_stop_path() {
         gen,
         &server.state(),
         &[
-            VncInput::Pointer {
+            RemoteInput::Pointer {
                 x: 32,
                 y: 24,
                 ref_w: 64,
                 ref_h: 48,
             },
-            VncInput::Buttons {
+            RemoteInput::Buttons {
                 rfb_mask: 1,
                 pointer: None,
             },
-            VncInput::Key {
-                keysym: CONTROL_R,
+            RemoteInput::Key {
+                code: CONTROL_R,
                 down: true,
             },
         ],
@@ -3099,7 +3099,7 @@ fn release_keys_keeps_a_drag_mask_for_the_stop_path() {
     );
 
     // The window's retry: release the held keys, keep the drag.
-    slot.try_send(gen, VncInput::ReleaseKeys).expect("the source is online");
+    slot.try_send(gen, RemoteInput::ReleaseKeys).expect("the source is online");
     // The key release lands on the server — 13 start releases plus the
     // press plus this release.
     wait_for_state(&server.state(), FRAME_DEADLINE, |s| {
@@ -3131,7 +3131,7 @@ fn release_keys_keeps_a_drag_mask_for_the_stop_path() {
 fn drop_with_ctrl_held_releases_modifiers_and_held_key_first() {
     // 0xffe3 is Control_L; 0xffe4 is Control_R (review C13).
     const CONTROL_L: u32 = 0xffe3;
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
     let server_a = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3152,8 +3152,8 @@ fn drop_with_ctrl_held_releases_modifiers_and_held_key_first() {
         &slot,
         gen1,
         &server_a.state(),
-        &[VncInput::Key {
-            keysym: CONTROL_L,
+        &[RemoteInput::Key {
+            code: CONTROL_L,
             down: true,
         }],
         fresh_start_releases().len() + 1,
@@ -3187,8 +3187,8 @@ fn drop_with_ctrl_held_releases_modifiers_and_held_key_first() {
         &slot,
         gen2,
         &server_b.state(),
-        &[VncInput::Key {
-            keysym: 0x61,
+        &[RemoteInput::Key {
+            code: 0x61,
             down: true,
         }],
         expected.len() + 1,
@@ -3217,7 +3217,7 @@ fn server_cut_while_held_is_released_by_the_next_connection() {
         }],
         ..Script::new()
     };
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
     let server_a = FakeServer::start(script());
     let mut provider_a =
@@ -3228,9 +3228,9 @@ fn server_cut_while_held_is_released_by_the_next_connection() {
         gen1,
         &server_a.state(),
         &[
-            VncInput::Key { keysym: KEY_A, down: true },
-            VncInput::Pointer { x: 32, y: 24, ref_w: 64, ref_h: 48 },
-            VncInput::Buttons { rfb_mask: 1, pointer: None },
+            RemoteInput::Key { code: KEY_A, down: true },
+            RemoteInput::Pointer { x: 32, y: 24, ref_w: 64, ref_h: 48 },
+            RemoteInput::Buttons { rfb_mask: 1, pointer: None },
         ],
         fresh_start_releases().len() + 1,
         2,
@@ -3240,7 +3240,7 @@ fn server_cut_while_held_is_released_by_the_next_connection() {
     drop(server_a);
     let start = Instant::now();
     // A zero reference size makes this a no-op probe for "still online".
-    let probe = VncInput::Pointer { x: 0, y: 0, ref_w: 0, ref_h: 0 };
+    let probe = RemoteInput::Pointer { x: 0, y: 0, ref_w: 0, ref_h: 0 };
     while slot.try_send(gen1, probe.clone()).is_ok() {
         assert!(start.elapsed() < FRAME_DEADLINE, "the cut session never ended");
         std::thread::sleep(Duration::from_millis(10));
@@ -3267,7 +3267,7 @@ fn server_cut_while_held_is_released_by_the_next_connection() {
 /// recorded position.
 #[test]
 fn drop_mid_drag_lifts_the_button_at_the_last_position() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
     let server_a = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3290,13 +3290,13 @@ fn drop_mid_drag_lifts_the_button_at_the_last_position() {
         gen1,
         &server_a.state(),
         &[
-            VncInput::Pointer {
+            RemoteInput::Pointer {
                 x: 32,
                 y: 24,
                 ref_w: 64,
                 ref_h: 48,
             },
-            VncInput::Buttons {
+            RemoteInput::Buttons {
                 rfb_mask: 1,
                 pointer: None,
             },
@@ -3344,7 +3344,7 @@ fn drop_mid_drag_lifts_the_button_at_the_last_position() {
 /// driver's generation is stale, so its slot calls cannot end the new one.
 #[test]
 fn stale_driver_after_new_go_online_stays_view_only() {
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
     let server_a = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3391,8 +3391,8 @@ fn stale_driver_after_new_go_online_stays_view_only() {
         &slot,
         gen2,
         &server_b.state(),
-        &[VncInput::Key {
-            keysym: 0x61,
+        &[RemoteInput::Key {
+            code: 0x61,
             down: true,
         }],
         fresh_start_releases().len() + 1,
@@ -3412,7 +3412,7 @@ fn presses_queued_before_a_drop_never_reach_the_next_connection() {
     // start-of-connection releases, so any of them on the new connection would
     // be a leak.
     let burst_keys = [0x100u32, 0x101, 0x102, 0x103, 0x104];
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
     let server_a = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3430,10 +3430,10 @@ fn presses_queued_before_a_drop_never_reach_the_next_connection() {
 
     // Queue a burst of presses on the first connection, then drop it before
     // the driver can necessarily drain them.
-    let burst: Vec<VncInput> = burst_keys
+    let burst: Vec<RemoteInput> = burst_keys
         .iter()
-        .map(|&k| VncInput::Key {
-            keysym: k,
+        .map(|&k| RemoteInput::Key {
+            code: k,
             down: true,
         })
         .collect();
@@ -3478,7 +3478,7 @@ fn presses_queued_before_a_drop_never_reach_the_next_connection() {
 fn switch_away_stop_releases_the_held_set() {
     // 0xffe3 is Control_L; 0xffe4 is Control_R (review C13).
     const CONTROL_L: u32 = 0xffe3;
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
     let server = FakeServer::start(Script {
         updates: vec![Update::Raw {
@@ -3500,18 +3500,18 @@ fn switch_away_stop_releases_the_held_set() {
         gen1,
         &server.state(),
         &[
-            VncInput::Pointer {
+            RemoteInput::Pointer {
                 x: 32,
                 y: 24,
                 ref_w: 64,
                 ref_h: 48,
             },
-            VncInput::Buttons {
+            RemoteInput::Buttons {
                 rfb_mask: 1,
                 pointer: None,
             },
-            VncInput::Key {
-                keysym: CONTROL_L,
+            RemoteInput::Key {
+                code: CONTROL_L,
                 down: true,
             },
         ],

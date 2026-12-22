@@ -29,6 +29,7 @@ input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
 # VNC network feeds (story 9.2): the driver, provider and error handle
 # the capture thread wires in main.rs / vnc_feed.rs.
+remote_input = { path = "../remote_input" }
 vnc_client = { path = "../vnc_client" }
 # SPICE network feeds (story 10): the driver, provider and error handle
 # the capture thread wires in main.rs (task 2b).
