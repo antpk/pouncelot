@@ -44,6 +44,12 @@ pub enum FeedKind {
         /// The host's VNC TCP port (5900 unless configured).
         port: u16,
     },
+    /// SPICE server; its TLS port when it has one, else its plain port.
+    Spice {
+        host: String,
+        /// The host's SPICE TCP port.
+        port: u16,
+    },
 }
 
 /// One configured feed, in config order. Passed to the window at startup.
@@ -119,10 +125,11 @@ impl FeedTable {
     ) -> Self {
         let mut probes = Vec::new();
         for (index, feed) in feeds.iter().enumerate() {
-            // Network feeds — GameStream and VNC alike — get a reachability
-            // probe worker; capture cards are watched by the device monitor.
+            // Network feeds — GameStream, VNC and SPICE alike — get a
+            // reachability probe worker; capture cards are watched by the
+            // device monitor.
             let target = match &feed.kind {
-                FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } => {
+                FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } | FeedKind::Spice { host, port } => {
                     Some((host, *port))
                 }
                 FeedKind::Capture => None,
@@ -176,7 +183,7 @@ impl FeedTable {
         if let Some(status_tx) = &self.status_tx {
             for (index, feed) in feeds.iter().enumerate() {
                 let target = match &feed.kind {
-                    FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } => {
+                    FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } | FeedKind::Spice { host, port } => {
                         Some((host, *port))
                     }
                     FeedKind::Capture => None,
@@ -248,7 +255,16 @@ fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
         (FeedKind::Vnc { host: ha, port: pa }, FeedKind::Vnc { host: hb, port: pb }) => {
             ha == hb && pa == pb
         }
-        _ => false,
+        (FeedKind::Spice { host: ha, port: pa }, FeedKind::Spice { host: hb, port: pb }) => {
+            ha == hb && pa == pb
+        }
+        // Cross-kind pairs, no catch-all: a new kind fails to compile.
+        (FeedKind::Capture, FeedKind::Network { .. }) | (FeedKind::Network { .. }, FeedKind::Capture) => false,
+        (FeedKind::Capture, FeedKind::Vnc { .. }) | (FeedKind::Vnc { .. }, FeedKind::Capture) => false,
+        (FeedKind::Capture, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Capture) => false,
+        (FeedKind::Network { .. }, FeedKind::Vnc { .. }) | (FeedKind::Vnc { .. }, FeedKind::Network { .. }) => false,
+        (FeedKind::Network { .. }, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Network { .. }) => false,
+        (FeedKind::Vnc { .. }, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Vnc { .. }) => false,
     }
 }
 
@@ -270,7 +286,9 @@ fn apply_status_event(
             for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
                 let same_target = matches!(
                     &feed.kind,
-                    FeedKind::Network { host: h, port: p, .. } | FeedKind::Vnc { host: h, port: p }
+                    FeedKind::Network { host: h, port: p, .. }
+                        | FeedKind::Vnc { host: h, port: p }
+                        | FeedKind::Spice { host: h, port: p }
                         if *h == host && *p == port
                 );
                 if same_target && feed.name == name {
@@ -576,10 +594,10 @@ pub fn feed_sections(
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
-            // VNC and GameStream feeds are both network feeds; they share
-            // the neutral "Network" section (story 9.2, task 4: the header
-            // used to say "Network (Sunshine)", which mislabelled VNC).
-            FeedKind::Network { .. } | FeedKind::Vnc { .. } => network.push(row),
+            // VNC, GameStream and SPICE feeds are all network feeds; they
+            // share the neutral "Network" section (story 9.2, task 4: the
+            // header used to say "Network (Sunshine)", which mislabelled VNC).
+            FeedKind::Network { .. } | FeedKind::Vnc { .. } | FeedKind::Spice { .. } => network.push(row),
         }
     }
     let mut sections = Vec::new();
@@ -1068,6 +1086,13 @@ mod tests {
         }
     }
 
+    fn spice(name: &str) -> FeedInfo {
+        FeedInfo {
+            name: name.to_string(),
+            kind: FeedKind::Spice { host: "127.0.0.1".to_string(), port: 61000 },
+        }
+    }
+
     fn summary(sections: &[ListSection]) -> Vec<(Option<&str>, Vec<(Option<usize>, &str)>)> {
         sections
             .iter()
@@ -1297,6 +1322,35 @@ mod tests {
         apply_status_event(&feeds, &mut status, &mut claimed, reach("A"));
         apply_status_event(&feeds, &mut status, &mut claimed, reach("gone"));
         assert_eq!(status, [Availability::Down, Availability::Up, Availability::Up]);
+    }
+
+    // SPICE feeds are network targets like VNC: equal host and port match,
+    // a different port or another kind does not.
+    #[test]
+    fn same_target_covers_spice() {
+        let spice = |host: &str, port: u16| FeedKind::Spice { host: host.to_string(), port };
+        let vnc = FeedKind::Vnc { host: "10.0.0.1".to_string(), port: 5900 };
+        assert!(same_target(&spice("10.0.0.1", 5900), &spice("10.0.0.1", 5900)));
+        assert!(!same_target(&spice("10.0.0.1", 5900), &spice("10.0.0.1", 5901)));
+        assert!(!same_target(&spice("10.0.0.1", 5900), &vnc));
+    }
+
+    // A SPICE feed gets its availability from reachability events, like the
+    // GameStream and VNC feeds above.
+    #[test]
+    fn reachability_events_update_spice_feeds() {
+        let feeds = [card("A"), spice("S"), vnc("V")];
+        let mut status = vec![Availability::Unknown; 3];
+        let mut claimed = vec![false; 3];
+        let reach = FeedStatusEvent::Reachability {
+            name: "S".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 61000,
+            reachable: true,
+        };
+        apply_status_event(&feeds, &mut status, &mut claimed, reach);
+        // Only the named SPICE feed moves; the card is never probed.
+        assert_eq!(status, [Availability::Unknown, Availability::Up, Availability::Unknown]);
     }
 
     // Ticket 10: a Claim event marks the capture feed by name; network feeds
