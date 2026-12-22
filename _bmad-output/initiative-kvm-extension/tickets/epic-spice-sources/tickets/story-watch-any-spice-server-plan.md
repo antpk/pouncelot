@@ -110,7 +110,7 @@ Line numbers from `feat/spice-sources`; grep, they move.
 - [x] 1c-3. `ConfigDevice.spice`, `kind()`, exactly one source, the messages (`pouncelot-config`, `device_manager`). Tests for F1, F2, K1 and `same_endpoint`.
 - [x] 2a. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
 - [x] 2b-1. `SpiceErrorHandle::is_connected()` in `spice_client`: the display channel is open. S13 needs it.
-- [ ] 2b-2. Start and reconnect SPICE in the capture thread. S1-S7, S9, S10, S12, S14; S2 and S7 against local TCP listeners, not ignored.
+- [x] 2b-2. Start and reconnect SPICE in the capture thread. S1-S7, S9, S10, S12, S14; S2 and S7 against local TCP listeners, not ignored.
 - [ ] 2b-3. The state machine of 2a in the capture thread: S8, S11, S13.
 - [x] 3a. Move the password section and its state (`reset`, `poll`, `take_saved_ids`, `session_password_ids`, `job_running`) out of `VncEditor` into a shared module. No behaviour change.
 - [ ] 3b. `spice_editor.rs` and the chooser tab: F3, F5-F7, S3b in both orders. Shows "Not encrypted" or "Encrypted (TLS)". Feed menu availability and `settings_panel.rs:1733` with tests.

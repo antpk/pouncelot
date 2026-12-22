@@ -49,7 +49,7 @@ use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
-use pouncelot_config::{SourceKind, VncLoginKind};
+use pouncelot_config::{SourceKind, SpiceLoginKind, VncLoginKind};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,7 +62,10 @@ mod driver_feed;
 mod spice_session;
 #[cfg(test)]
 mod vnc_e2e;
+#[cfg(test)]
+mod spice_start;
 
+use spice_client::{SpiceProvider, SpiceTarget};
 use vnc_client::input::VncInputRegistry;
 use vnc_client::{VncProvider, VncTarget};
 use driver_feed::{
@@ -289,13 +292,13 @@ struct ClaimedCapture {
 ///
 /// `park_reconnect` is set to `true` when the setup failed in a way that
 /// retrying cannot fix — GameStream: the host is not paired (see
-/// [`setup_failure_parks_reconnect`]); VNC: no password is saved for the
-/// source. The caller should then park the automatic reconnect.
+/// [`setup_failure_parks_reconnect`]); a driver source: no password is
+/// saved for it. The caller should then park the automatic reconnect.
 ///
-/// `driver_error` is the VNC error-handle slot (story 9.2): [`try_start_vnc`
-/// stores the handle of the provider it starts there, and the capture loop
-/// reads it back when a VNC session ends — the handle outlives the boxed
-/// provider (plan Change Log C1).
+/// `driver_error` is the driver error-handle slot (story 9.2):
+/// [`try_start_driver`] stores the handle of the provider it starts
+/// there, and the capture loop reads it back when a driver session ends
+/// — the handle outlives the boxed provider (plan Change Log C1).
 #[allow(unused_mut)]
 fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
@@ -386,40 +389,20 @@ fn create_capture_for_feed(
             }
         }
         SourceKind::Capture => {}
-        // Story 9.2: VNC is a network feed like GameStream — the driver
+        // Story 9.2: VNC and SPICE are driver sources — the driver
         // connects on its own thread and a failure is asynchronous, so
         // this never returns Err either (an Err on a feed switch would
         // keep the OLD feed active even though its session was just
         // stopped below, freezing the last frame). Setup-time failures
         // are credential problems only; publish the status and fall back
         // to an idle capture, exactly like the GameStream branch.
-        // Story 10: SPICE sources are not capturable yet — publish the
-        // "not supported" status and hand back an idle capture; auto-reconnect
-        // stays parked because retrying cannot fix it. Replaced by task 2b.
-        SourceKind::Spice(_) => {
-            stop_session_if_any(network_feed);
-            publish_app_list(proxy, false, Vec::new(), None);
-            publish_network_status(proxy, Some(NetworkFeedStatus::StreamFailed {
-                reason: "SPICE sources are not supported yet".to_string(),
-            }));
-            *driver_error = None;
-            *park_reconnect = true;
-            *driver_session_live = false;
-            return Ok(ClaimedCapture {
-                capture: idle_capture(
-                    app_config.pipeline.fps,
-                    #[cfg(feature = "telemetry")] telemetry_logger,
-                ),
-                claim: None,
-            });
-        }
-        SourceKind::Vnc(_) => {
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => {
             // Stop a live GameStream session from the previous feed first
             // (same as the mock and V4L2 paths): switching away must drop
             // the session, not leave it running (R3-d).
             stop_session_if_any(network_feed);
             publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
-            match try_start_vnc(
+            match try_start_driver(
                 app_config,
                 feed_index,
                 vnc_registry,
@@ -428,12 +411,13 @@ fn create_capture_for_feed(
                 #[cfg(feature = "telemetry")] telemetry_logger.clone(),
             ) {
                 Ok(capture) => {
-                    // Story 9.2 review A: a live VNC provider is installed —
-                    // the reconnect/switch/retarget gates must read "live".
-                    // Story 9.2 review D: NO Streaming status here — the
-                    // provider connects asynchronously; the status stays
-                    // Connecting until the first frame arrives (the capture
-                    // loop's Frame arm publishes Streaming once).
+                    // Story 9.2 review A: a live driver provider is
+                    // installed — the reconnect/switch/retarget gates must
+                    // read "live". Story 9.2 review D: NO Streaming status
+                    // here — the provider connects asynchronously; the
+                    // status stays Connecting until the first frame
+                    // arrives (the capture loop's Frame arm publishes
+                    // Streaming once).
                     *driver_session_live = true;
                     return Ok(ClaimedCapture { capture, claim: None });
                 }
@@ -442,9 +426,9 @@ fn create_capture_for_feed(
                     // and fall back to an idle capture — the switch still
                     // succeeds, the capture thread keeps running, and no
                     // frames are shown.
-                    error!("VNC feed '{}' could not start: {}", device.name, action.status().display());
-                    // VNC has no app menu — clear any list a previous
-                    // feed published (story 5.2).
+                    error!("feed '{}' could not start: {}", device.name, action.status().display());
+                    // A driver source has no app menu — clear any list a
+                    // previous feed published (story 5.2).
                     publish_app_list(proxy, false, Vec::new(), None);
                     publish_network_status(proxy, Some(action.status().clone()));
                     // A missing password parks the auto-reconnect right
@@ -798,6 +782,148 @@ fn try_start_vnc(
     Ok(capture)
 }
 
+/// Start a SPICE feed for `device_index` (story 10): load the source's
+/// password from the secret store ON THIS THREAD (the keyring is an
+/// external call — never on the winit event loop), build the target and
+/// hand the provider to a fresh [`VideoCapture`].
+///
+/// The connection itself is asynchronous — the driver reports failures
+/// later through `CaptureOutcome::EndOfStream`, decided by
+/// [`spice_session_end_action`]. The only setup-time failures are
+/// credentials: a missing password parks ([`missing_password_action`]),
+/// a secret-store failure retries ([`store_failed_action`]).
+///
+/// Plan Change Log C1: the [`DriverErrorHandle`] MUST be taken BEFORE the
+/// provider is boxed into the capture — afterwards the provider belongs
+/// to the capture, and the handle is the only way to read why a session
+/// ended. The password never enters a log line or a status (INV-3).
+#[allow(unused_mut)]
+fn try_start_spice(
+    app_config: &device_manager::AppConfig,
+    device_index: usize,
+    driver_error: &mut Option<DriverErrorHandle>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Result<VideoCapture, DriverFeedAction> {
+    let device = app_config.devices.get(device_index).ok_or_else(|| {
+        DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: "feed index out of range".to_string(),
+        })
+    })?;
+    let spice = match device.kind() {
+        SourceKind::Spice(spice) => spice,
+        // Defensive: the caller matched the kind before calling.
+        _ => {
+            return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                reason: format!("device '{}' has no SPICE config", device.name),
+            }));
+        }
+    };
+
+    // The password lives in the secret store, keyed by the source's
+    // stable id (story 9.4). A device without an id cannot have one
+    // stored; a `none` login never touches the store at all. The
+    // configured store is tried first and the other one second (story
+    // 9.2 review E): the store choice does not move existing passwords,
+    // so one may sit in either.
+    let stored = match device.id.as_deref() {
+        Some(id) if spice.login == SpiceLoginKind::Password => driver_feed::load_password_fallback(
+            app_config.secrets.store,
+            id,
+            |kind, id| {
+                device_manager::SecretStore::new(kind).and_then(|store| store.load(id))
+            },
+        ),
+        _ => Ok(None),
+    };
+    let password = match driver_feed::spice_login_outcome(spice.login, stored) {
+        driver_feed::SpiceLoginOutcome::Ready(password) => password,
+        driver_feed::SpiceLoginOutcome::MissingPassword => return Err(missing_password_action()),
+        driver_feed::SpiceLoginOutcome::StoreFailed => return Err(store_failed_action()),
+    };
+
+    let target = SpiceTarget {
+        host: spice.host.clone(),
+        port: spice.port,
+        tls_port: spice.tls_port,
+        password,
+        ca_file: spice.ca_file.clone(),
+        // Story 9.2 review R2, as VNC: pace the driver's frames at the
+        // rate Pouncelot displays at.
+        max_fps: app_config.pipeline.fps,
+    };
+    let provider = SpiceProvider::connect(target);
+    // Plan Change Log C1: take the error handle BEFORE boxing — from
+    // here on the provider belongs to the capture, and this handle is
+    // the only way to read why a session ended.
+    *driver_error = Some(DriverErrorHandle::Spice(provider.error_handle()));
+
+    let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
+    let mut capture =
+        VideoCapture::new_with_provider(Box::new(provider), pool, app_config.pipeline.fps);
+    #[cfg(feature = "telemetry")]
+    capture.set_logger(telemetry_logger);
+    // SPICE has no app menu — clear any list a previous feed published.
+    publish_app_list(proxy, false, Vec::new(), None);
+    // The log names the endpoint the session uses: the TLS port when
+    // set, else the plain port. The encryption is the TLS port's
+    // presence — never the password (INV-3).
+    let endpoint = match spice.endpoint_port() {
+        Some(port) => port.to_string(),
+        None => "no port".to_string(),
+    };
+    let encryption = if spice.tls_port.is_some() { "encrypted" } else { "not encrypted" };
+    info!(
+        "Feed '{}': SPICE network feed active — {}:{} ({})",
+        device.name, spice.host, endpoint, encryption
+    );
+    Ok(capture)
+}
+
+/// Start any driver feed (VNC or SPICE) for `device_index`: an
+/// exhaustive match on the device kind, so a new kind fails to compile
+/// here instead of being silently misrouted. Capture cards and
+/// GameStream feeds are not driver sources — reaching them here is a
+/// caller bug, reported as a parking stream failure.
+fn try_start_driver(
+    app_config: &device_manager::AppConfig,
+    device_index: usize,
+    vnc_registry: &VncInputRegistry,
+    driver_error: &mut Option<DriverErrorHandle>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Result<VideoCapture, DriverFeedAction> {
+    let device = app_config.devices.get(device_index).ok_or_else(|| {
+        DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: "feed index out of range".to_string(),
+        })
+    })?;
+    match device.kind() {
+        SourceKind::Vnc(_) => try_start_vnc(
+            app_config,
+            device_index,
+            vnc_registry,
+            driver_error,
+            proxy,
+            #[cfg(feature = "telemetry")]
+            telemetry_logger,
+        ),
+        SourceKind::Spice(_) => try_start_spice(
+            app_config,
+            device_index,
+            driver_error,
+            proxy,
+            #[cfg(feature = "telemetry")]
+            telemetry_logger,
+        ),
+        SourceKind::Capture | SourceKind::GameStream(_) => {
+            Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                reason: "not a driver source".to_string(),
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many statuses this thread published, for the tests.
@@ -913,11 +1039,9 @@ fn reconnect_network_feed(
     match device.kind() {
         SourceKind::Capture => return None,
         SourceKind::GameStream(_) => {}
-        // Defensive: VNC feeds reconnect through reconnect_vnc_feed —
-        // the capture loop routes by kind.
+        // Defensive: driver feeds reconnect through
+        // reconnect_driver_feed — the capture loop routes by kind.
         SourceKind::Vnc(_) => return None,
-        // SPICE sources never open a session yet (task 2b), so there is
-        // nothing to reconnect.
         SourceKind::Spice(_) => return None,
     }
 
@@ -1003,10 +1127,10 @@ fn reconnect_network_feed(
     }
 }
 
-/// Automatically reconnect the active VNC feed with the same exponential
-/// backoff as GameStream (story 9.2): wait out `backoff.next_delay()` in
-/// ≤1s steps — publishing the `Reconnecting` countdown — then start a
-/// fresh provider through [`try_start_vnc`].
+/// Automatically reconnect the active driver feed (VNC or SPICE) with the
+/// same exponential backoff as GameStream (story 9.2): wait out
+/// `backoff.next_delay()` in ≤1s steps — publishing the `Reconnecting`
+/// countdown — then start a fresh provider through [`try_start_driver`].
 ///
 /// The driver connects asynchronously, so a new provider is a success
 /// even if it fails right after; a session that dies before its first
@@ -1019,7 +1143,7 @@ fn reconnect_network_feed(
 /// the app shuts down, or when a retry turns up a parking failure (the
 /// password was deleted mid-loop). Returns the new capture, or `None`
 /// when interrupted or terminal.
-fn reconnect_vnc_feed(
+fn reconnect_driver_feed(
     app_config: &device_manager::AppConfig,
     current_feed: usize,
     vnc_registry: &VncInputRegistry,
@@ -1039,11 +1163,11 @@ fn reconnect_vnc_feed(
         let mut remaining = delay;
         while !remaining.is_zero() {
             if shutdown.load(Ordering::Relaxed) {
-                info!("Feed {}: VNC reconnect aborted — shutdown requested", current_feed);
+                info!("Feed {}: driver reconnect aborted — shutdown requested", current_feed);
                 return None;
             }
             if !feed_switch_rx.is_empty() {
-                info!("Feed {}: VNC reconnect aborted — command pending", current_feed);
+                info!("Feed {}: driver reconnect aborted — command pending", current_feed);
                 return None;
             }
             publish_network_status(
@@ -1058,7 +1182,7 @@ fn reconnect_vnc_feed(
             remaining -= step;
         }
 
-        match try_start_vnc(
+        match try_start_driver(
             app_config,
             current_feed,
             vnc_registry,
@@ -1071,12 +1195,12 @@ fn reconnect_vnc_feed(
                 // frame arrives (the capture loop's Frame arm). Story 9.2
                 // review D: no Streaming status here either — the status
                 // stays Reconnecting until the first frame.
-                info!("Feed {}: VNC reconnect succeeded", current_feed);
+                info!("Feed {}: driver reconnect succeeded", current_feed);
                 return Some(new_capture);
             }
             Err(action) => {
                 warn!(
-                    "Feed {}: VNC reconnect attempt {} failed: {}",
+                    "Feed {}: driver reconnect attempt {} failed: {}",
                     current_feed, attempt, action.status().display()
                 );
                 publish_network_status(proxy, Some(action.status().clone()));
@@ -1956,7 +2080,7 @@ fn spawn_capture_thread(
                     // helpers (story 9.2): the same backoff, the same
                     // Reconnecting countdown, different start paths.
                     let result = if feed_is_driver {
-                        reconnect_vnc_feed(
+                        reconnect_driver_feed(
                             &app_config,
                             current_feed,
                             &vnc_registry,
@@ -2181,7 +2305,7 @@ fn spawn_capture_thread(
                     Ok(CaptureOutcome::EndOfStream)
                         if driver_feed::is_driver_feed(app_config.devices.get(current_feed)) =>
                     {
-                        // The VNC session ended (host reboot, network
+                        // The driver session ended (host reboot, network
                         // drop, the server closed). Read the driver's
                         // error through the handle taken before the
                         // provider was boxed (plan Change Log C1) and
@@ -2189,15 +2313,16 @@ fn spawn_capture_thread(
                         // screen size park, everything else retries with
                         // the same backoff as GameStream (story 9.2).
                         let handle = driver_error.take();
-                        let err = handle.as_ref().and_then(|h| h.last_error());
                         let action = match handle.as_ref() {
                             Some(h) => h.session_end_action(),
                             None => session_end_action(None),
                         };
                         warn!(
-                            "Feed {}: VNC session ended ({}) — {}",
+                            "Feed {}: session ended ({}) — {}",
                             current_feed,
-                            err.map(|e| e.to_string())
+                            handle
+                                .as_ref()
+                                .and_then(|h| h.last_error_text())
                                 .unwrap_or_else(|| "connection lost".to_string()),
                             if action.parks() {
                                 "not retrying"
@@ -2221,7 +2346,7 @@ fn spawn_capture_thread(
                             reconnect_parked = true;
                             continue;
                         }
-                        if let Some(new_capture) = reconnect_vnc_feed(
+                        if let Some(new_capture) = reconnect_driver_feed(
                             &app_config,
                             current_feed,
                             &vnc_registry,

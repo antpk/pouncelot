@@ -13,8 +13,8 @@
 //! (INV-3).
 
 use device_manager::{Password, SecretError};
-use pouncelot_config::{ConfigDevice, SecretStoreKind, SourceKind, VncLoginKind};
-use spice_client::SpiceError;
+use pouncelot_config::{ConfigDevice, SecretStoreKind, SourceKind, SpiceLoginKind, VncLoginKind};
+use spice_client::{SpiceError, SpiceErrorHandle};
 use vnc_client::{VncError, VncErrorHandle, VncLogin};
 use windowing::NetworkFeedStatus;
 
@@ -22,7 +22,9 @@ use windowing::NetworkFeedStatus;
 /// shows one line). None of them may ever contain a password.
 // pub(crate) for spice_session's tests, which build the same action.
 pub(crate) const REASON_CONNECTION_LOST: &str = "the connection was lost";
-const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
+// pub(crate) for the capture-path tests, which accept either lost
+// connection or protocol as the retry reason of a dead session.
+pub(crate) const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
 const REASON_UNSUPPORTED: &str = "the server uses something Pouncelot cannot show";
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
@@ -89,21 +91,29 @@ pub enum DriverErrorHandle {
     /// A VNC session: the driver's last error (never the password,
     /// INV-3).
     Vnc(VncErrorHandle),
+    /// A SPICE session: the driver's last error (never the password,
+    /// INV-3).
+    Spice(SpiceErrorHandle),
 }
 
 impl DriverErrorHandle {
-    /// The error that ended the session, if there was one.
-    pub fn last_error(&self) -> Option<VncError> {
+    /// The error that ended the session, as its Display text, if there
+    /// was one — for the log line only, never a status (INV-3).
+    pub fn last_error_text(&self) -> Option<String> {
         match self {
-            Self::Vnc(handle) => handle.last_error(),
+            Self::Vnc(handle) => handle.last_error().map(|err| err.to_string()),
+            Self::Spice(handle) => handle.last_error().map(|err| err.to_string()),
         }
     }
 
-    /// The capture-thread action for this session's end: the same
-    /// decision [`session_end_action`] makes from the driver's last
-    /// error.
+    /// The capture-thread action for this session's end: the decision
+    /// [`session_end_action`] (VNC) or [`spice_session_end_action`]
+    /// (SPICE) makes from the driver's last error.
     pub fn session_end_action(&self) -> DriverFeedAction {
-        session_end_action(self.last_error().as_ref())
+        match self {
+            Self::Vnc(handle) => session_end_action(handle.last_error().as_ref()),
+            Self::Spice(handle) => spice_session_end_action(handle.last_error().as_ref()),
+        }
     }
 }
 
@@ -170,7 +180,6 @@ pub fn session_end_action(err: Option<&VncError>) -> DriverFeedAction {
 /// The match is exhaustive on purpose — no catch-all — so a new
 /// [`SpiceError`] variant fails to compile here instead of being
 /// silently classified.
-#[allow(dead_code)] // used by task 2b
 pub fn spice_session_end_action(err: Option<&SpiceError>) -> DriverFeedAction {
     match err {
         // The connection died without a recorded error, or the driver
@@ -299,6 +308,45 @@ pub fn login_outcome(
             };
             VncLoginOutcome::Ready(ready)
         }
+    }
+}
+
+/// What building the SPICE login for a source produced.
+#[derive(Debug, PartialEq)]
+pub enum SpiceLoginOutcome {
+    /// The config's login and the stored credential agree — connect with
+    /// this password, when the login is `password`.
+    Ready(Option<Password>),
+    /// The config asks for a password but the store has none for this
+    /// source id: park with a clear status.
+    MissingPassword,
+    /// The secret store itself failed (keyring unavailable, locked, ...):
+    /// retry — the store may come back.
+    StoreFailed,
+}
+
+/// Build the login a SPICE source's config asks for, from the password
+/// the secret store returned for it (keyed by the source's stable id).
+///
+/// The same rules as [`login_outcome`]: a `none` login needs no
+/// credential and ignores whatever the store holds; a `password` login
+/// needs the stored one. Pure decision — the caller does the store I/O,
+/// on the capture thread. The password is moved into the returned
+/// outcome and never logged, shown or copied into a status (INV-3).
+pub fn spice_login_outcome(
+    login: SpiceLoginKind,
+    stored: Result<Option<Password>, SecretError>,
+) -> SpiceLoginOutcome {
+    // A `none` login needs no credential: ignore whatever the store holds.
+    if login == SpiceLoginKind::None {
+        return SpiceLoginOutcome::Ready(None);
+    }
+    match stored {
+        // The store itself failed — not the credentials' fault. Retry.
+        Err(_) => SpiceLoginOutcome::StoreFailed,
+        // Nothing saved for this source id: the user must save one.
+        Ok(None) => SpiceLoginOutcome::MissingPassword,
+        Ok(Some(password)) => SpiceLoginOutcome::Ready(Some(password)),
     }
 }
 
@@ -764,6 +812,61 @@ mod tests {
                 matches!(outcome, VncLoginOutcome::StoreFailed),
                 "{kind:?} with a broken store must report StoreFailed"
             );
+        }
+    }
+
+    // ---- spice_login_outcome: the same rules as login_outcome ----
+
+    #[test]
+    fn spice_login_outcome_table() {
+        // One row per login kind and store result: a `none` login ignores
+        // the store, a `password` login needs the stored credential, and
+        // a broken store is never a missing password.
+        #[derive(Debug, Clone, Copy)]
+        enum Stored {
+            None,
+            Some,
+            Err,
+        }
+        let table: [(SpiceLoginKind, Stored, SpiceLoginOutcome); 5] = [
+            // A `none` login connects with or without a stored password.
+            (SpiceLoginKind::None, Stored::None, SpiceLoginOutcome::Ready(None)),
+            (SpiceLoginKind::None, Stored::Some, SpiceLoginOutcome::Ready(None)),
+            // A `password` login needs the stored credential.
+            (
+                SpiceLoginKind::Password,
+                Stored::None,
+                SpiceLoginOutcome::MissingPassword,
+            ),
+            (
+                SpiceLoginKind::Password,
+                Stored::Some,
+                SpiceLoginOutcome::Ready(Some(Password::new("hunter2"))),
+            ),
+            // The store itself failed: retry, not "missing password".
+            (
+                SpiceLoginKind::Password,
+                Stored::Err,
+                SpiceLoginOutcome::StoreFailed,
+            ),
+        ];
+        for (login, stored, expected) in table {
+            let stored_result = match stored {
+                Stored::None => Ok(None),
+                Stored::Some => Ok(Some(Password::new("hunter2"))),
+                Stored::Err => Err(SecretError::KeyringUnavailable {
+                    reason: "no provider".into(),
+                }),
+            };
+            let outcome = spice_login_outcome(login, stored_result);
+            // INV-3: the outcome's Debug never carries the password.
+            assert!(!format!("{outcome:?}").contains("hunter2"));
+            assert_eq!(outcome, expected, "{login:?} with {stored:?}");
+        }
+        // The Ready password is exactly the stored one.
+        match spice_login_outcome(SpiceLoginKind::Password, Ok(Some(Password::new("hunter2")))) {
+            SpiceLoginOutcome::Ready(Some(password)) => assert_eq!(password.expose(), "hunter2"),
+            other => panic!("expected a ready password, got {other:?}"),
         }
     }
 
