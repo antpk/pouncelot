@@ -1,4 +1,5 @@
-//! QEMU integration tests for the SPICE source (plan task 4a: P1, P3, P5).
+//! QEMU integration tests for the SPICE source (plan task 4a: P1, P3, P5;
+//! 4b: P6, P11, C1, D1, E3).
 //!
 //! Each test boots a throwaway VM from `tests/guest/out` (build it with
 //! `spice_client/tests/guest/build-guest.sh`), talks SPICE to it through
@@ -23,6 +24,9 @@ use tempfile::TempDir;
 const MAGENTA: [u8; 3] = [0xFF, 0x00, 0xFF];
 /// A 16x16 cursor square, the most magenta pixels one may differ by.
 const MAX_POINTER_PIXELS: usize = 16 * 16;
+/// The `-spice` options after `addr=127.0.0.1` that [`Guest::start`] uses.
+const DEFAULT_SPICE_OPTIONS: &str = "disable-ticketing=on,streaming-video=off,\
+     jpeg-wan-compression=never,zlib-glz-wan-compression=never";
 
 /// Connect to `127.0.0.1:port`, retrying until `within` has passed.
 fn connect(port: u16, within: Duration) -> TcpStream {
@@ -79,6 +83,12 @@ impl Guest {
     /// Boot the guest exactly like tests/guest/run.sh, on three ports
     /// reserved at once so parallel tests never collide.
     fn start() -> Guest {
+        Guest::start_with(DEFAULT_SPICE_OPTIONS)
+    }
+
+    /// Boot the guest with `spice_options` replacing the part of the
+    /// `-spice` argument after `addr=127.0.0.1` (plan task 4b).
+    fn start_with(spice_options: &str) -> Guest {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let kernel = manifest.join("tests/guest/out/vmlinuz");
         let initrd = manifest.join("tests/guest/out/initrd");
@@ -132,12 +142,7 @@ impl Guest {
                 "-device",
                 "usb-tablet",
                 "-spice",
-                format!(
-                    "port={spice_port},addr=127.0.0.1,disable-ticketing=on,\
-                     streaming-video=off,jpeg-wan-compression=never,\
-                     zlib-glz-wan-compression=never"
-                )
-                .as_str(),
+                format!("port={spice_port},addr=127.0.0.1,{spice_options}").as_str(),
                 "-qmp",
                 format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off").as_str(),
             ])
@@ -372,6 +377,79 @@ fn assert_same(
     );
 }
 
+/// One frame together with the instant it arrived.
+type TimedFrame = (Instant, (u32, u32, Vec<u8>));
+
+/// Collect every frame for `time`, each with the instant it arrived.
+fn frames_timed(provider: &mut SpiceProvider, time: Duration) -> Vec<TimedFrame> {
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + time;
+    while Instant::now() < deadline {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(w, h, rgba) => frames.push((Instant::now(), (w, h, rgba))),
+            RgbaOutcome::Failed(reason) => panic!("the SPICE session failed: {reason}"),
+            RgbaOutcome::NoFrame | RgbaOutcome::Unavailable => {
+                if provider.is_end_of_stream() {
+                    panic!("the SPICE session ended: {:?}", provider.last_error());
+                }
+            }
+        }
+    }
+    frames
+}
+
+/// The (x, y) of every magenta pixel in a frame, row by row.
+fn magenta_pixels(frame: &(u32, u32, Vec<u8>)) -> Vec<(u32, u32)> {
+    let (w, _h, rgba) = frame;
+    let mut out = Vec::new();
+    for i in 0..rgba.len() / 4 {
+        if rgba[i * 4..i * 4 + 3] == MAGENTA {
+            out.push((i as u32 % w, i as u32 / w));
+        }
+    }
+    out
+}
+
+/// Every (x, y) in the half-open rectangle [x0, x1) x [y0, y1), row by row.
+fn block(x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+/// QMP: move the absolute pointer so the tablet reports pixel (x, y) on a
+/// screen of (w, h); the guest maps value * size / 32768 back to pixels.
+fn qmp_pointer_move(guest: &mut Guest, x: u32, y: u32, w: u32, h: u32) {
+    // Built with replace so the JSON braces need no format escaping.
+    let template = r#"{"execute":"input-send-event","arguments":{"events":[{"type":"abs","data":{"axis":"x","value":XVAL}},{"type":"abs","data":{"axis":"y","value":YVAL}}]}}"#;
+    let json = template
+        .replace("XVAL", &(x * 32768 / w).to_string())
+        .replace("YVAL", &(y * 32768 / h).to_string());
+    guest.qmp(&json);
+}
+
+/// Wait until the serial log holds a line containing `needle`.
+fn wait_for_serial(guest: &Guest, needle: &str, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        let found = std::fs::read_to_string(&guest.serial)
+            .map(|log| log.lines().any(|line| line.contains(needle)))
+            .unwrap_or(false);
+        if found {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no serial line containing \"{needle}\" within {within:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// P1: the first picture the guest paints matches the screendump.
 #[test]
 #[ignore = "needs QEMU and the test guest"]
@@ -519,4 +597,210 @@ fn d2_dropping_and_connecting_again_works_every_time() {
         drop(provider);
         provider = guest.connect();
     }
+}
+
+/// P6: repaints faster than max_fps are paced — at most max_fps frames in
+/// any second, the newest change always delivered, then silence.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn p6_faster_than_max_fps_is_paced() {
+    let mut guest = Guest::start();
+    let mut provider = guest.connect();
+    let first = frames_for(&mut provider, Duration::from_secs(2));
+    assert!(
+        (1..=3).contains(&first.len()),
+        "expected 1..=3 frames in the first 2 s, got {}",
+        first.len()
+    );
+
+    // 120 repaints at 60 a second: two seconds of changes, twice the cap.
+    // Written without waiting so the animation runs while frames are read.
+    writeln!(guest.commands, "animate 120").expect("write the guest command");
+    guest.commands.flush().expect("flush the guest command");
+    let frames = frames_timed(&mut provider, Duration::from_secs(3));
+    assert!(
+        frames.len() >= 20,
+        "only {} frames arrived during the animation",
+        frames.len()
+    );
+
+    // At most max_fps + 1 frames in any 1 s window of arrival times; 32 is
+    // allowed because the clock is not exact.
+    let times: Vec<Instant> = frames.iter().map(|(t, _)| *t).collect();
+    for (i, &start) in times.iter().enumerate() {
+        let window = times[i..]
+            .iter()
+            .take_while(|t| **t <= start + Duration::from_secs(1))
+            .count();
+        assert!(window <= 32, "{window} frames in a 1 s window at 30 fps");
+    }
+
+    // The newest change is always delivered: the last frame is the final
+    // picture, and then the screen goes quiet.
+    let last = frames.last().expect("at least one frame").1.clone();
+    let shot = guest.screenshot();
+    assert_same(&last, &shot, true);
+    let quiet = frames_for(&mut provider, Duration::from_millis(500));
+    assert!(
+        quiet.is_empty(),
+        "{} frames arrived after the animation ended",
+        quiet.len()
+    );
+}
+
+/// P11: with video streaming on, a fast-changing region is streamed and
+/// decoded by the library; the session survives and a later fill still
+/// arrives exactly, though the moving block stays lossy.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn p11_video_streaming_survives_and_a_fill_still_lands() {
+    let mut guest = Guest::start_with("disable-ticketing=on,streaming-video=all");
+    let mut provider = guest.connect();
+    let first = frames_for(&mut provider, Duration::from_secs(2));
+    assert!(
+        !first.is_empty(),
+        "no frame at the start with streaming-video=all"
+    );
+
+    writeln!(guest.commands, "animate 120").expect("write the guest command");
+    guest.commands.flush().expect("flush the guest command");
+    let frames = frames_timed(&mut provider, Duration::from_secs(3));
+    assert!(
+        frames.len() >= 20,
+        "only {} frames arrived during the animation",
+        frames.len()
+    );
+    assert!(!provider.is_end_of_stream(), "the session ended during the animation");
+
+    // The fill runs only after the animation is done, so its DONE line
+    // also marks the end of the animation. Video is lossy, so the moving
+    // block is not compared; the fill region must still land exactly.
+    guest.command("fill 0 0 64 64 00FF00");
+    let after = frames_for(&mut provider, Duration::from_secs(1));
+    let last = after.last().expect("a frame after the fill").clone();
+    let (w, _h, rgba) = &last;
+    let at = (32 + 32 * *w) as usize * 4;
+    assert_eq!(
+        &rgba[at..at + 3],
+        &[0x00, 0xFF, 0x00],
+        "the filled pixel at (32, 32) is not 00FF00"
+    );
+
+    // Other parts of the picture may stay different from the screenshot
+    // once the video ended. Count them, but do not fail on them.
+    let shot = guest.screenshot();
+    let (fw, fh, fp) = &last;
+    let (sw, sh, sp) = &shot;
+    assert_eq!((fw, fh), (sw, sh), "size mismatch after the video");
+    let mut diffs = 0usize;
+    for i in 0..(*fw as usize) * (*fh as usize) {
+        if fp[i * 4..i * 4 + 3] != sp[i * 3..i * 3 + 3] {
+            diffs += 1;
+        }
+    }
+    println!("{diffs} pixels still differ from the screenshot after the video");
+}
+
+/// C1: the pointer follows QMP tablet moves — the magenta square lands
+/// exactly where the tablet says, the picture behind it is restored, and
+/// the corner clamps to a single pixel.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn c1_pointer_follows_qmp_moves() {
+    let mut guest = Guest::start();
+    let mut provider = guest.connect();
+    let first = frames_for(&mut provider, Duration::from_secs(2));
+    assert!(!first.is_empty(), "no first picture within 2 s");
+
+    // The guest prints an INPUT line per input device once it has found
+    // the tablet; wait for one before the first move.
+    wait_for_serial(&guest, "Tablet", Duration::from_secs(10));
+
+    let (w, h, _) = &first[first.len() - 1];
+    // Move to (256, 192): value = pixel * 32768 / size.
+    qmp_pointer_move(&mut guest, 256, 192, *w, *h);
+    let moved = frames_for(&mut provider, Duration::from_secs(1));
+    let last = moved.last().expect("a frame after the move").clone();
+    assert_eq!(
+        magenta_pixels(&last),
+        block(256, 192, 272, 208),
+        "the magenta square is not exactly at 256..272, 192..208"
+    );
+    let shot = guest.screenshot();
+    assert_same(&last, &shot, true);
+
+    // Move to (768, 384): magenta there, and the old place shows the
+    // screenshot's pixels again (no magenta left over).
+    qmp_pointer_move(&mut guest, 768, 384, *w, *h);
+    let moved = frames_for(&mut provider, Duration::from_secs(1));
+    let last = moved.last().expect("a frame after the move").clone();
+    assert_eq!(
+        magenta_pixels(&last),
+        block(768, 384, 784, 400),
+        "the magenta square is not exactly at 768..784, 384..400"
+    );
+    let shot = guest.screenshot();
+    assert_same(&last, &shot, true);
+
+    // Move to the far corner: value 32767 on both axes clamps to exactly
+    // one magenta pixel at (1023, 767).
+    guest.qmp(
+        r#"{"execute":"input-send-event","arguments":{"events":[{"type":"abs","data":{"axis":"x","value":32767}},{"type":"abs","data":{"axis":"y","value":32767}}]}}"#,
+    );
+    let moved = frames_for(&mut provider, Duration::from_secs(1));
+    let last = moved.last().expect("a frame after the move").clone();
+    assert_eq!(
+        magenta_pixels(&last),
+        vec![(1023, 767)],
+        "the corner move did not leave exactly one magenta pixel at (1023, 767)"
+    );
+}
+
+/// E3: killing QEMU while connected ends the session within 5 s with a
+/// ConnectionLost error.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn e3_killing_qemu_ends_the_session_with_connection_lost() {
+    let mut guest = Guest::start();
+    let mut provider = guest.connect();
+    assert!(!frames_for(&mut provider, Duration::from_secs(1)).is_empty());
+
+    guest.child.kill().expect("kill qemu");
+    let _ = guest.child.wait();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !provider.is_end_of_stream() {
+        assert!(
+            Instant::now() < deadline,
+            "the session went on after qemu died"
+        );
+        let _ = provider.next_frame_rgba();
+    }
+    assert!(
+        matches!(provider.last_error(), Some(SpiceError::ConnectionLost { .. })),
+        "unexpected end: {:?}",
+        provider.last_error()
+    );
+}
+
+/// D1: dropping the provider while connected returns at once, and an
+/// error handle taken before the drop still reads None afterwards.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn d1_dropping_while_connected_is_quick_and_quiet() {
+    let guest = Guest::start();
+    let mut provider = guest.connect();
+    assert!(!frames_for(&mut provider, Duration::from_secs(1)).is_empty());
+
+    let handle = provider.error_handle();
+    let start = Instant::now();
+    drop(provider);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "dropping the provider took {elapsed:?}, not under 300 ms"
+    );
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(handle.last_error(), None, "a clean drop recorded an error");
 }

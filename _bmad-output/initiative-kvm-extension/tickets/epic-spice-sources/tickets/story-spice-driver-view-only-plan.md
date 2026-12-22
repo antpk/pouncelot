@@ -136,7 +136,7 @@ Task 3 (`lib.rs`, `session.rs`: target, errors, provider, session wiring, pacing
 Task 4, `spice_client/tests/qemu.rs`, `#[ignore]`, each test with its own QEMU on free ports, killed on every exit path; certificates from the `openssl` command in a temp folder. The guest takes commands on its second serial port (`fill`, `animate`, `resize`, see `init.c`). P1 against a QMP `screendump` with `streaming-video=off,jpeg-wan-compression=never,zlib-glz-wan-compression=never`; P3 with `resize`; P5: first frame, 1 s without any, then `fill` gives one; P6 and P11 with `animate`, P11 with `streaming-video=all`; C1 by QMP `input-send-event`, magenta at the new place and the ramp back at the old; L1-L4; T1-T3, T5; E3; D1; D2 with two QEMUs, since a SPICE server drops its first client when a second connects.
 
 - [x] 4a. The harness (start, wait for the guest, QMP, guest commands, kill on every exit path) and P1, P3, P5.
-- [ ] 4b. P6 and P11 with `animate`, C1 with QMP moves, D1 while connected, E3 when QEMU is killed.
+- [x] 4b. P6 and P11 with `animate`, C1 with QMP moves, D1 while connected, E3 when QEMU is killed.
 - [ ] 4c. Passwords and TLS: L1-L4, T1-T3, T5; D2 with two QEMUs.
 
 **Acceptance:** all tests pass, the QEMU ones too; clippy has no errors; `make check` in the project image passes.
