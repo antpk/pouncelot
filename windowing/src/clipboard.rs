@@ -479,10 +479,8 @@ impl ClipboardWorker {
             let sent = worker.job_tx.send(SlotJob::Set { text, token });
             match sent {
                 Ok(()) => {
-                    if let Some(worker) = self.copy.worker.as_mut() {
-                        worker.job_sent = true;
-                        worker.in_flight_since = Some(Instant::now());
-                    }
+                    worker.job_sent = true;
+                    worker.in_flight_since = Some(Instant::now());
                     return true;
                 }
                 // `SendError` carries the job back: the thread is gone.
@@ -492,7 +490,14 @@ impl ClipboardWorker {
                     let SlotJob::Set { text, token } = job else {
                         return false;
                     };
+                    // It may have gone because the open failed, with that
+                    // answer not polled yet: then there is no retry (L1c).
+                    let answer = worker.reply_rx.try_recv();
                     self.copy.worker = None;
+                    if let Ok(ClipboardReply::OpenFailed { slot, error }) = answer {
+                        self.note_open_failed(slot, &error);
+                        return false;
+                    }
                     pending = (text, token);
                     if attempt == 1 {
                         // L1d: the second attempt failed too — the text is
@@ -683,28 +688,12 @@ impl ClipboardWorker {
                     self.copy_flush();
                 }
                 ClipboardReply::OpenFailed { slot, error } => {
-                    // L1c: mark the slot failed before anything could flush
-                    // `next` onto a fresh worker; the next modal open's
-                    // pre-warm clears the flags and re-probes.
-                    match slot {
-                        ClipboardSlot::Paste => self.paste.open_failed = true,
-                        ClipboardSlot::Copy => {
-                            self.copy.open_failed = true;
-                            self.copy.next = None;
-                        }
-                    }
-                    if !self.warned_unavailable {
-                        warn!(
-                            "Clipboard: the {slot:?} worker could not open the clipboard: {error}"
-                        );
-                        self.warned_unavailable = true;
-                    } else {
-                        debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
-                    }
+                    self.note_open_failed(*slot, error);
                 }
                 ClipboardReply::Paste { .. } => {}
             }
-        } else if self.copy.next.is_some() && self.is_stuck(&self.copy.worker) {
+        }
+        if self.copy.next.is_some() && self.is_stuck(&self.copy.worker) {
             // L1d: a copy waiting behind a stuck worker is sent by polling
             // alone. `copy_flush` replaces the stuck worker (within the cap)
             // and hands `next` to a fresh one; text it cannot send is
@@ -713,6 +702,25 @@ impl ClipboardWorker {
             self.copy_flush();
         }
         reply
+    }
+
+    /// Mark a slot whose worker could not open the clipboard (L1c): it is not
+    /// tried again until the next modal open, and a waiting copy is dropped.
+    /// Warns the first time only.
+    fn note_open_failed(&mut self, slot: ClipboardSlot, error: &ClipboardError) {
+        match slot {
+            ClipboardSlot::Paste => self.paste.open_failed = true,
+            ClipboardSlot::Copy => {
+                self.copy.open_failed = true;
+                self.copy.next = None;
+            }
+        }
+        if self.warned_unavailable {
+            debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
+        } else {
+            warn!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
+            self.warned_unavailable = true;
+        }
     }
 
     /// Poll one slot. A worker whose thread died without answering is
@@ -1974,6 +1982,33 @@ mod tests {
             Some("fourth"),
             "only the last of the three may be written after the in-flight one"
         );
+        assert_eq!(started.load(Ordering::SeqCst), 2, "the second and third were never written");
+    }
+
+    /// The open failed, but the user copies before the window polls: the copy
+    /// is refused and the clipboard is not opened a second time.
+    #[test]
+    fn a_copy_before_the_failed_open_is_polled_does_not_open_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: BackendFactory = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ClipboardError::Unavailable("no display".to_string()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        worker.prewarm_copy();
+        for _ in 0..1000 {
+            if worker.copy.worker.as_ref().is_some_and(|w| w.join.is_finished()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!worker.request_set_text(ClipboardText::new("text".to_string()), token(1)));
+        assert!(worker.copy.open_failed);
+        assert!(!worker.request_set_text(ClipboardText::new("text".to_string()), token(2)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

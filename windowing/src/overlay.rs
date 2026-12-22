@@ -2376,7 +2376,7 @@ mod tests {
 
     #[test]
     fn network_status_renders_each_state() {
-        let states: [(NetworkFeedStatus, &str); 6] = [
+        let states: [(NetworkFeedStatus, &str); 7] = [
             (NetworkFeedStatus::Connecting, "Connecting…"),
             (
                 NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
@@ -2396,6 +2396,10 @@ mod tests {
             (
                 NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
                 "This host has no VNC password login",
+            ),
+            (
+                NetworkFeedStatus::PasswordLoginUnavailable { apple: true },
+                "This Mac needs the Apple login",
             ),
         ];
         for (status, expected) in states {

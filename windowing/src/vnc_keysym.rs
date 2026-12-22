@@ -265,6 +265,21 @@ fn keypad_keysym(code: KeyCode, key_text: KeyText) -> Option<u32> {
     }
 }
 
+/// The letter a shortcut means, whatever Caps Lock does to its case. Without
+/// Shift that is the small letter. With Shift an ASCII letter is a capital;
+/// any other character stays as reported, because Shift can give a different
+/// letter there (Italian `è` and `é`).
+fn letter_with_shift(ch: char, shift: bool) -> char {
+    if shift {
+        return ch.to_ascii_uppercase();
+    }
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(letter), None) if u32::from(letter) <= 0xff => letter,
+        _ => ch,
+    }
+}
+
 /// The keysym for one key press. `key_text` is what winit reported for the
 /// press (the window builds it with `input_sink::key_text`), or `None` when
 /// the caller has no character information — then the US table decides.
@@ -290,17 +305,26 @@ pub fn keysym_for_press(
     }
     match key_text {
         // A dead key carries no character: nothing goes out, never the
-        // US-table character (row V1).
-        KeyText::Dead => None,
-        // winit has no name for some keys that are not printing keys: a
-        // layout that makes Alt or Super a Meta key (`altwin:meta_alt`)
-        // reports them as unidentified. Those still ride the table; printing
-        // keys and the keypad (0xff80..=0xffbd) send nothing (row V3).
-        KeyText::NoCharacter => {
-            table.filter(|keysym| *keysym > 0xff && !(0xff80..=0xffbd).contains(keysym))
-        }
+        // US-table character (row V1). A shortcut composes nothing, so there
+        // the key means its own character: Ctrl+' on US International.
+        KeyText::Dead(accent) if shortcut => match accent {
+            Some('\u{00b4}') => Some(u32::from('\'')),
+            Some('\u{00a8}') => Some(u32::from('"')),
+            Some(ch) if u32::from(ch) <= 0xff && !ch.is_control() => Some(u32::from(ch)),
+            Some(_) => table,
+            // Any key inside an unfinished Compose sequence.
+            None => None,
+        },
+        KeyText::Dead(_) => None,
+        // A cancelled or multi-character compose, or a key winit cannot name
+        // (a level-5 shift, a disabled Caps Lock): nothing goes out, never
+        // what the physical key would be on a US keyboard (row V3).
+        KeyText::NoCharacter => None,
         // AltGr is ISO_Level3_Shift, never Alt_R (row V4).
         KeyText::AltGraph => Some(ISO_LEVEL3_SHIFT),
+        // The Compose key works on this side only: sending the key it sits on
+        // (right Alt, Caps Lock) would open menus or switch capitals there.
+        KeyText::Named(NamedKey::Compose) => None,
         // Every other named key (Enter, Alt, …) rides the physical key's
         // table entry (row V6).
         KeyText::Named(_) => table,
@@ -320,14 +344,7 @@ pub fn keysym_for_press(
             // Caps Lock and a shortcut (row V7): with Caps Lock on, Ctrl+C
             // reports 'C' and Ctrl+Shift+C reports 'c', so the case follows
             // `shift`, not the case of the character winit reported.
-            if shortcut && ch.is_ascii_alphabetic() {
-                let letter = if shift {
-                    ch.to_ascii_uppercase()
-                } else {
-                    ch.to_ascii_lowercase()
-                };
-                return Some(u32::from(letter));
-            }
+            let ch = if shortcut { letter_with_shift(ch, shift) } else { ch };
             // Plain typing: the character itself. X11: Latin-1 keysyms equal
             // the code point; the rest of Unicode is offset by 0x0100_0000.
             if !ch.is_control() {
@@ -378,22 +395,60 @@ mod tests {
         assert_eq!(keysym_for_press(KeyC, Some(KeyText::Char('c')), false, true), Some(0x63));
     }
 
-    /// Alt or Super set up as Meta (`altwin:meta_alt`, `altwin:meta_win`):
-    /// winit reports the key as unidentified, and it must still go out. A
-    /// printing or keypad key without a character still sends nothing (V3).
+    /// A dead key types nothing, but Ctrl with it is a shortcut of its own.
     #[test]
-    fn a_modifier_winit_cannot_name_is_still_sent() {
+    fn a_dead_key_with_a_shortcut_sends_its_character() {
+        for (accent, code, keysym) in [
+            (Some('\u{00b4}'), KeyCode::Quote, 0x27),
+            (Some('\u{00a8}'), KeyCode::Quote, 0x22),
+            (Some('`'), KeyCode::Backquote, 0x60),
+            (Some('\u{02c7}'), KeyCode::Equal, 0x3d),
+        ] {
+            let key = Key::Dead(accent);
+            assert_eq!(press_keysym(&key, None, code, false, true), Some(keysym), "{accent:?}");
+            assert_eq!(press_keysym(&key, None, code, false, false), None, "{accent:?}");
+        }
+        // Inside a Compose sequence winit reports a dead key without a
+        // character for any key: AZERTY Ctrl+A must not become Ctrl+Q.
+        assert_eq!(press_keysym(&Key::Dead(None), None, KeyCode::KeyQ, false, true), None);
+    }
+
+    /// Compose is a local key, whichever key it was put on.
+    #[test]
+    fn the_compose_key_is_not_sent() {
+        let compose = Key::Named(NamedKey::Compose);
+        for code in [KeyCode::AltRight, KeyCode::CapsLock, KeyCode::ContextMenu] {
+            assert_eq!(press_keysym(&compose, None, code, false, false), None, "{code:?}");
+        }
+    }
+
+    /// Keypad Delete stays KP_Delete where the platform reports a control
+    /// character with it.
+    #[test]
+    fn a_control_character_does_not_hide_a_named_key() {
+        let delete = Key::Named(NamedKey::Delete);
+        assert_eq!(press_keysym(&delete, Some("\u{7f}"), KeyCode::NumpadDecimal, false, false), Some(0xff9f));
+        assert_eq!(press_keysym(&delete, Some("\u{7f}"), KeyCode::Delete, false, false), Some(0xffff));
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(press_keysym(&enter, Some("\r"), KeyCode::Enter, false, false), Some(0xff0d));
+    }
+
+    /// Alt or Super set up as Meta (`altwin:meta_alt`, `altwin:meta_win`):
+    /// winit has no name for the key, and it must still go out. Other keys it
+    /// cannot name send nothing: the level-5 shift, a disabled Caps Lock.
+    #[test]
+    fn only_meta_is_sent_among_the_keys_winit_cannot_name() {
         for (code, native, keysym) in [
-            (KeyCode::AltLeft, 0xffe7, 0xffe9),
-            (KeyCode::AltRight, 0xffe8, 0xffea),
-            (KeyCode::SuperLeft, 0xffe7, 0xffeb),
+            (KeyCode::AltLeft, 0xffe7, Some(0xffe9)),
+            (KeyCode::AltRight, 0xffe8, Some(0xffea)),
+            (KeyCode::SuperLeft, 0xffe7, Some(0xffeb)),
+            (KeyCode::ControlRight, 0xfe11, None),
+            (KeyCode::AltRight, 0xfe11, None),
+            (KeyCode::CapsLock, 0x00ff_ffff, None),
+            (KeyCode::KeyA, 0, None),
         ] {
             let key = Key::Unidentified(NativeKey::Xkb(native));
-            assert_eq!(press_keysym(&key, None, code, true, false), Some(keysym), "{code:?}");
-        }
-        let unknown = Key::Unidentified(NativeKey::Unidentified);
-        for code in [KeyCode::KeyA, KeyCode::Space, KeyCode::Numpad4, KeyCode::NumpadDecimal] {
-            assert_eq!(press_keysym(&unknown, None, code, false, false), None, "{code:?}");
+            assert_eq!(press_keysym(&key, None, code, true, false), keysym, "{code:?}");
         }
     }
 
@@ -419,6 +474,12 @@ mod tests {
         // Ctrl+Shift+C with Caps Lock on: 'c' with Shift → 'C'.
         let shift_c = Key::Character("c".into());
         assert_eq!(press_keysym(&shift_c, None, KeyCode::KeyC, true, true), Some(0x43));
+        // Outside ASCII only the case without Shift is certain: Italian
+        // Shift+è is `é`, and stays that.
+        for (reported, shift, keysym) in [("Ö", false, 0xf6), ("Ö", true, 0xd6), ("é", true, 0xe9), ("ß", false, 0xdf)] {
+            let key = Key::Character(reported.into());
+            assert_eq!(press_keysym(&key, None, KeyCode::Semicolon, shift, true), Some(keysym), "{reported}");
+        }
     }
 
     /// Row V8: a shortcut with a Latin-1 character sends the character —
