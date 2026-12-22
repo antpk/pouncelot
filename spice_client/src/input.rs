@@ -206,7 +206,7 @@ impl Translator {
     /// pending 0,0, so the first pointer or button call sends the last known
     /// position — clamped into the shown area — or its centre. Once per
     /// connection; Relative mode sends nothing and resets `placed` (M3).
-    fn place(&mut self, calls: &mut Vec<Call>, mode: PointerMode, shown: Rect) {
+    fn place(&mut self, calls: &mut Vec<Call>, mode: PointerMode, shown: Rect, mask: u8) {
         if mode != PointerMode::Absolute {
             self.placed = false;
             return;
@@ -228,7 +228,7 @@ impl Translator {
                 (i64::from(shown.y) + i64::from(shown.height) / 2) as i32,
             ),
         };
-        calls.push(Call::Position { x, y, mask: 0 });
+        calls.push(Call::Position { x, y, mask });
     }
 
     /// Start of a connection: the first position (M9), the releases (the
@@ -239,8 +239,14 @@ impl Translator {
             return Vec::new();
         }
         let mut calls = Vec::new();
-        self.place(&mut calls, mode, shown);
+        // The position carries no buttons: the server releases them with it.
+        self.place(&mut calls, mode, shown, 0);
         self.push_start_releases(&mut calls);
+        if mode == PointerMode::Relative {
+            // No position went out, and the last connection may have died
+            // with a release it never delivered.
+            calls.extend((1..=3).map(|button| Call::ButtonRelease { button, mask: 0 }));
+        }
         self.slot.clear_held(self.gen);
         calls
     }
@@ -306,7 +312,7 @@ impl Translator {
                         };
                         self.push_pointer(&mut calls, pos, mode, shown);
                     }
-                    self.place(&mut calls, mode, shown);
+                    self.place(&mut calls, mode, shown, self.held_mask());
                     // Compare the held mask with the new one (M6): the
                     // record changes before the sends go out (plan P3).
                     let old = self.held_mask() & 7;
@@ -320,7 +326,7 @@ impl Translator {
                     if notches == 0 {
                         continue;
                     }
-                    self.place(&mut calls, mode, shown);
+                    self.place(&mut calls, mode, shown, self.held_mask());
                     let button = if notches > 0 { 4 } else { 5 };
                     let mask = self.held_mask();
                     for _ in 0..notches.unsigned_abs().min(10) {
@@ -564,6 +570,23 @@ mod tests {
         // Absolute after the switch: the position carries the same mask.
         let calls = t.translate(vec![pointer(400, 300, 800, 600)], PointerMode::Absolute, SHOWN_M1);
         assert_eq!(calls, vec![Call::Position { x: 500, y: 300, mask: 1 }]);
+
+        // A wheel turn is the first message after the switch: the position
+        // placed before it must not lift the button.
+        t.placed = false;
+        let calls =
+            t.translate(vec![RemoteInput::Wheel { notches: 1 }], PointerMode::Absolute, SHOWN_M1);
+        assert!(matches!(calls[0], Call::Position { mask: 1, .. }), "{calls:?}");
+    }
+
+    /// R1 in server mode: no position goes out at the start, so all three
+    /// buttons are released, recorded or not.
+    #[test]
+    fn r1_relative_start_releases_every_button() {
+        let (slot, gen) = slot_with_held(&[]);
+        let calls = Translator::new(Arc::clone(&slot), gen).start(PointerMode::Relative, SHOWN);
+        let buttons = (1..=3).map(|button| Call::ButtonRelease { button, mask: 0 }).collect();
+        assert_eq!(calls, [modifier_releases(), buttons].concat());
     }
 
     /// M6: left, right and middle are SPICE buttons 1, 3 and 2; a second
@@ -676,13 +699,13 @@ mod tests {
         let (slot, gen) = slot_with_held(&[]);
         let mut t = Translator::new(Arc::clone(&slot), gen);
         let mut calls = Vec::new();
-        t.place(&mut calls, PointerMode::Absolute, Rect { width: 0, height: 0, ..SHOWN });
+        t.place(&mut calls, PointerMode::Absolute, Rect { width: 0, height: 0, ..SHOWN }, 0);
         assert!(calls.is_empty(), "a degenerate area sends nothing");
         assert!(!t.placed, "the attempt stays open");
-        t.place(&mut calls, PointerMode::Absolute, SHOWN);
-        t.place(&mut calls, PointerMode::Absolute, SHOWN);
+        t.place(&mut calls, PointerMode::Absolute, SHOWN, 0);
+        t.place(&mut calls, PointerMode::Absolute, SHOWN, 0);
         assert_eq!(calls.len(), 1, "placed once, not repeated");
-        t.place(&mut calls, PointerMode::Relative, SHOWN);
+        t.place(&mut calls, PointerMode::Relative, SHOWN, 0);
         assert!(!t.placed, "Relative resets placed");
     }
 

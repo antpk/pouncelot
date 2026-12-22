@@ -143,6 +143,13 @@ impl Screen {
         }
     }
 
+    /// Show a hidden pointer again where it is (story 10.5, M4).
+    pub(crate) fn show_pointer(&mut self) {
+        if self.pointer.show() {
+            self.pacer.changed();
+        }
+    }
+
     /// Hide the pointer (plan C4), cursor-hide and cursor-reset alike.
     pub(crate) fn hide_pointer(&mut self) {
         if self.pointer.hide() {

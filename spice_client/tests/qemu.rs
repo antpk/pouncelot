@@ -1223,14 +1223,18 @@ fn r2_exit_child() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    // A button, not only a key: the server releases keys by itself when a
+    // viewer leaves, buttons it does not.
     slot.try_send(gen, RemoteInput::Key { code: 0x1d, down: true })
         .expect("the online slot takes the press");
+    slot.try_send(gen, RemoteInput::Buttons { rfb_mask: 1, pointer: None })
+        .expect("the online slot takes the button");
     // The press must reach the guest before the drop, or there would be
     // nothing to release.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let pressed = std::fs::read_to_string(&serial)
-            .map(|log| log.lines().any(|line| line.contains("KEY 29 1")))
+            .map(|log| log.contains("KEY 29 1") && log.contains("KEY 272 1"))
             .unwrap_or(false);
         if pressed {
             break;
@@ -1256,6 +1260,8 @@ fn r2_exit_child() {
 #[ignore = "needs QEMU and the test guest"]
 fn r2_exit_the_releases_arrive_when_the_process_ends_at_once() {
     let guest = Guest::start();
+    // Button events sent before the tablet appears are lost.
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
     let exe = std::env::current_exe().expect("the test binary");
     let mut child = Command::new(exe)
         .args([
@@ -1290,4 +1296,5 @@ fn r2_exit_the_releases_arrive_when_the_process_ends_at_once() {
     // The release of the Ctrl press reaches the guest after the child
     // has already ended.
     wait_for_serial(&guest, "KEY 29 0", Duration::from_secs(2));
+    wait_for_serial(&guest, "KEY 272 0", Duration::from_secs(2));
 }

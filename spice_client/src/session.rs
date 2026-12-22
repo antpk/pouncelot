@@ -489,13 +489,16 @@ fn connect_cursor(weak: &Weak<Inner>, cursor: &CursorChannel) {
         }
         // M4 (story 10.5, task 4c): with the input online in client
         // mouse mode the pointer is drawn where the user's own pointer
-        // is — the position calls place — and the server's move is
+        // is — the position calls place. The server then sends a move
+        // only to show a hidden pointer again, so its position is
         // ignored. In server mode and in a view-only session the move
         // is drawn as before (M5); shape, hide and reset are unaffected.
         if let Some(input) = inner.input.as_ref() {
             if input.state.get() == InputState::Online {
                 if let Some(main) = find_main_channel(&inner) {
                     if main.mouse_mode() == MOUSE_MODE_CLIENT {
+                        inner.screen.borrow_mut().show_pointer();
+                        pump(&inner);
                         return;
                     }
                 }
@@ -717,6 +720,13 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
             | ChannelEvent::ErrorIo => {
                 // Read-only would block the mouse mode request below.
                 inner.session.set_read_only(false);
+                if inner.input.as_ref().is_some_and(|i| i.state.get() == InputState::Off) {
+                    // The input went off before this channel failed: that
+                    // request was blocked until now.
+                    if let Some(main) = find_main_channel(inner) {
+                        main.request_mouse_mode(MOUSE_MODE_SERVER);
+                    }
+                }
                 input_off(inner, &format!("the inputs channel reported {event:?}"));
             }
             _ => {}
@@ -1068,22 +1078,24 @@ fn close(id: u64, done: mpsc::Sender<()>) {
     // calls and throws the queue away when the channel closes. `finish`
     // reads the held record, so it runs before `mark_closed` drops the
     // guard — a stale number gives nothing.
+    // An online session flushes even when nothing is held: releases sent a
+    // moment ago may still wait in the library's queue.
     let calls = match inner.input.as_ref() {
         Some(input) if input.state.get() == InputState::Online => {
-            input.translator.borrow().finish()
+            Some(input.translator.borrow().finish())
         }
-        _ => Vec::new(),
+        _ => None,
     };
     if !mark_closed(&inner) {
         drop(done);
         return;
     }
     *inner.on_end.borrow_mut() = None;
-    if calls.is_empty() {
+    let Some(calls) = calls else {
         step(id);
         drop(done);
         return;
-    }
+    };
     // The releases go straight on the channel: `apply` does not return
     // early because the session is closed.
     apply(&inner, &calls);
@@ -1415,7 +1427,7 @@ mod tests {
     /// waits for the flush answer; against a silent listener nothing is
     /// held, so the answer comes at once and the drop stays under 400 ms.
     #[test]
-    fn an_input_drop_against_a_silent_listener_returns_within_400_ms() {
+    fn an_input_drop_against_a_silent_listener_does_not_wait() {
         let (notes_tx, _notes_rx) = mpsc::channel();
         let (port, _listener) = silent_listener(notes_tx);
         let slot = Arc::new(InputSlot::new());
@@ -1434,8 +1446,8 @@ mod tests {
         let start = Instant::now();
         drop(handle);
         assert!(
-            start.elapsed() < Duration::from_millis(400),
-            "an input drop took {:?}, not under 400 ms",
+            start.elapsed() < Duration::from_millis(150),
+            "an input drop took {:?}, it waited for nothing",
             start.elapsed()
         );
     }

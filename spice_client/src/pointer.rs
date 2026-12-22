@@ -126,6 +126,14 @@ impl Pointer {
         self.shape.is_some() && !self.hidden && changed
     }
 
+    /// Make a hidden pointer visible again where it is. Returns `true` when
+    /// it was hidden and has a shape.
+    pub fn show(&mut self) -> bool {
+        let was_hidden = self.shape.is_some() && self.hidden;
+        self.hidden = false;
+        was_hidden
+    }
+
     /// Hide the pointer; `cursor-hide` and `cursor-reset` both land here
     /// (plan C4). The shape and the position are kept, and the pointer
     /// stays hidden until the next shape or move. Returns `true` when the
@@ -540,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn place_keeps_a_hidden_pointer_hidden() {
+    fn place_keeps_a_hidden_pointer_hidden_until_show() {
         let mut p = white_at(3, 3);
         assert!(p.hide());
         // A place never shows a hidden pointer again: false, at a new
@@ -549,6 +557,13 @@ mod tests {
         let mut f = frame(10, 10);
         p.draw(WHOLE, &mut f);
         assert!(f.chunks_exact(4).all(|px| *px == BG));
+        // Shown again, it is where the place put it.
+        assert!(p.show());
+        assert!(!p.show(), "already visible");
+        let mut f = frame(10, 10);
+        p.draw(WHOLE, &mut f);
+        assert_eq!(at(WHOLE, &f, 6, 6), [255, 255, 255, 255]);
+        assert!(p.hide());
         // The position was kept: the next shape shows it there.
         assert!(p.set_shape(2, 2, 0, 0, false, &white2x2()));
         let mut f = frame(10, 10);
