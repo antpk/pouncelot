@@ -59,6 +59,7 @@ use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 
 mod network_feed;
 mod driver_feed;
+mod spice_session;
 #[cfg(test)]
 mod vnc_e2e;
 

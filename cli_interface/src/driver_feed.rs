@@ -20,7 +20,8 @@ use windowing::NetworkFeedStatus;
 
 /// Short overlay reasons (INV: the full text goes to the log, the pill
 /// shows one line). None of them may ever contain a password.
-const REASON_CONNECTION_LOST: &str = "the connection was lost";
+// pub(crate) for spice_session's tests, which build the same action.
+pub(crate) const REASON_CONNECTION_LOST: &str = "the connection was lost";
 const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
 const REASON_UNSUPPORTED: &str = "the server uses something Pouncelot cannot show";
@@ -214,6 +215,19 @@ pub fn spice_session_end_action(err: Option<&SpiceError>) -> DriverFeedAction {
         Some(SpiceError::Unsupported(_)) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
             reason: REASON_UNSUPPORTED.to_string(),
         }),
+    }
+}
+
+/// Whether `action` is a Retry of a lost connection (the S11 count):
+/// a StreamFailed whose reason is [`REASON_CONNECTION_LOST`]. A Park,
+/// or a Retry of any other reason, is not.
+pub fn is_lost_connection_retry(action: &DriverFeedAction) -> bool {
+    match action {
+        DriverFeedAction::Retry(status) => matches!(
+            status,
+            NetworkFeedStatus::StreamFailed { reason } if reason == REASON_CONNECTION_LOST
+        ),
+        DriverFeedAction::Park(_) => false,
     }
 }
 

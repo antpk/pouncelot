@@ -108,7 +108,7 @@ Line numbers from `feat/spice-sources`; grep, they move.
 - [x] 1c-1. `SpiceConfig` and `SpiceLoginKind` with `validate()` in `pouncelot-config`, not used by a device yet. The rules of F2 for one block, with tests.
 - [x] 1c-2. `SourceKind::Spice` and every `match` the compiler reports; `kind()` does not return it yet. Until task 2, `create_capture_for_feed` gives a SPICE source an idle, parked capture with the status "not supported yet", and auto-reconnect stays off for it. `same_endpoint`: host and both ports; a VNC and a SPICE source on one address are not the same endpoint.
 - [x] 1c-3. `ConfigDevice.spice`, `kind()`, exactly one source, the messages (`pouncelot-config`, `device_manager`). Tests for F1, F2, K1 and `same_endpoint`.
-- [ ] 2a. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
+- [x] 2a. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
 - [ ] 2b-1. `SpiceErrorHandle::is_connected()` in `spice_client`: the display channel is open. S13 needs it.
 - [ ] 2b-2. Start and reconnect SPICE in the capture thread. S1-S7, S9, S10, S12, S14; S2 and S7 against local TCP listeners, not ignored.
 - [ ] 2b-3. The state machine of 2a in the capture thread: S8, S11, S13.
