@@ -23,7 +23,7 @@ use crate::glib_thread::GlibThreadError;
 use crate::pacing::Pace;
 use crate::picture::{Monitor, Rect};
 use crate::screen::{Frame, Screen};
-use crate::surface::with_primary;
+use crate::surface::{set_pointer_shape, with_primary};
 use crate::target::{SpiceError, SpiceTarget};
 
 /// The call the session ends with, once, on the `spice-glib` thread.
@@ -226,6 +226,9 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     if let Some(display) = channel.downcast_ref::<DisplayChannel>() {
         connect_display(&weak, display);
     }
+    if let Some(cursor) = channel.downcast_ref::<CursorChannel>() {
+        connect_cursor(&weak, cursor);
+    }
     ChannelExt::connect_channel_event(channel, move |channel, event| {
         if let Some(inner) = weak.upgrade() {
             channel_event(&inner, channel, event);
@@ -328,6 +331,74 @@ fn connect_display(weak: &Weak<Inner>, display: &DisplayChannel) {
     });
 }
 
+/// Connect the cursor signals of the kept cursor channel (plan C1,
+/// C2, C4-C6): the shape, the move, the hide and the reset. Every
+/// closure holds only a weak reference, upgrades it and returns when
+/// the session is closed; the screen changes in one short statement
+/// and the pump runs only after the borrow is gone.
+fn connect_cursor(weak: &Weak<Inner>, cursor: &CursorChannel) {
+    let notify_weak = weak.clone();
+    cursor.connect_cursor_notify(move |cursor| {
+        let Some(inner) = notify_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        // The shape is a library call: it goes first, never under the
+        // screen borrow.
+        let Some(shape) = cursor.cursor() else {
+            return;
+        };
+        // `change_pointer` does not return the answer, so a local
+        // records it.
+        let mut accepted = false;
+        inner.screen.borrow_mut().change_pointer(|pointer| {
+            accepted = set_pointer_shape(pointer, &shape);
+            accepted
+        });
+        if !accepted {
+            // Plan C5: a refused shape is ignored with one debug line.
+            log::debug!("the cursor shape was refused");
+            return;
+        }
+        pump(&inner);
+    });
+    let move_weak = weak.clone();
+    cursor.connect_cursor_move(move |_, x, y| {
+        let Some(inner) = move_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        inner.screen.borrow_mut().move_pointer(x, y);
+        pump(&inner);
+    });
+    let hide_weak = weak.clone();
+    cursor.connect_cursor_hide(move |_| {
+        let Some(inner) = hide_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        inner.screen.borrow_mut().hide_pointer();
+        pump(&inner);
+    });
+    let reset_weak = weak.clone();
+    cursor.connect_cursor_reset(move |_| {
+        let Some(inner) = reset_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        inner.screen.borrow_mut().hide_pointer();
+        pump(&inner);
+    });
+}
+
 /// The monitors of `display` in the picture's own type. An entry whose
 /// coordinates or sizes do not fit `u32` is left out.
 fn monitors(display: &DisplayChannel) -> Vec<Monitor> {
@@ -417,6 +488,10 @@ fn cancel_pace_timer(inner: &Rc<Inner>) {
     }
 }
 
+/// The SPICE mouse mode the server reports pointer moves in; only this
+/// mode makes the server report moves with a tablet too (plan C1).
+const MOUSE_MODE_SERVER: i32 = 1;
+
 /// The `channel-event` handler of a kept channel (plan rows L3, L4,
 /// P12, C1): the Opened events drive the answer limits, the cursor
 /// channel never ends the session, and every other event goes through
@@ -431,6 +506,12 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
             inner.main_open.set(true);
             if !inner.display_open.get() {
                 arm_timer(inner, inner.limits.display, "the server opened no display");
+            }
+            // Ask for the server mouse mode: only in this mode the
+            // server reports pointer moves (plan C1). No borrow is
+            // held during this call.
+            if let Some(main) = channel.downcast_ref::<MainChannel>() {
+                main.request_mouse_mode(MOUSE_MODE_SERVER);
             }
         } else if channel.is::<DisplayChannel>() {
             inner.display_open.set(true);
@@ -1189,6 +1270,54 @@ mod tests {
             assert!(frames.try_recv().is_err());
             std::thread::sleep(Duration::from_millis(150));
             assert!(frames.try_recv().is_err(), "a frame came after the close");
+        });
+    }
+
+    /// The cursor wiring (plan C1, C4): an emitted `cursor-move` and
+    /// `cursor-hide` on an unconnected cursor channel reach the screen
+    /// through [`connect_cursor`] and the pacing — the move sends
+    /// exactly one more frame, the hide one more, and the same hide
+    /// again sends none. The shape cannot arrive through the notify
+    /// signal without a real channel, so the screen takes it directly.
+    #[test]
+    fn emitted_cursor_signals_reach_the_screen_and_the_pacing() {
+        on_thread(move || {
+            let (inner, frames) = test_inner(10);
+            let bytes = vec![0u8; 8 * 6 * 4];
+            let surf = test_surface(8, 6, &bytes);
+            inner.screen.borrow_mut().created(Instant::now(), &surf, &[]).expect("create");
+            inner.screen.borrow_mut().marked(true);
+            inner
+                .screen
+                .borrow_mut()
+                .invalidated(test_full(8, 6), &surf)
+                .expect("invalidate");
+            pump(&inner);
+            let _first = frames.recv_timeout(Duration::from_millis(100)).expect("the first frame");
+            // A shape, so the pointer has something to draw and move.
+            inner
+                .screen
+                .borrow_mut()
+                .change_pointer(|p| p.set_shape(2, 2, 0, 0, false, &[255; 16]));
+            let cursor = glib::Object::new::<CursorChannel>();
+            let weak = Rc::downgrade(&inner);
+            connect_cursor(&weak, &cursor);
+            // Past the frame interval, so the next change sends at once.
+            std::thread::sleep(Duration::from_millis(120));
+            // The emitted move reaches the screen: exactly one more
+            // frame, sent inside the emit.
+            cursor.emit_by_name::<()>("cursor-move", &[&3i32, &2i32]);
+            let _moved = frames.recv_timeout(Duration::from_millis(100)).expect("the move frame");
+            // The same move again sends none: the pointer sits still.
+            cursor.emit_by_name::<()>("cursor-move", &[&3i32, &2i32]);
+            assert!(frames.try_recv().is_err(), "a still pointer sent a frame");
+            // Past the interval again, then the hide: one more frame.
+            std::thread::sleep(Duration::from_millis(120));
+            cursor.emit_by_name::<()>("cursor-hide", &[]);
+            let _hidden = frames.recv_timeout(Duration::from_millis(100)).expect("the hide frame");
+            // The same hide again sends none: it is already hidden.
+            cursor.emit_by_name::<()>("cursor-hide", &[]);
+            assert!(frames.try_recv().is_err(), "a second hide sent a frame");
         });
     }
 }

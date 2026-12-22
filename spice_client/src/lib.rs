@@ -20,14 +20,14 @@ pub mod glib_thread;
 mod pacing;
 pub mod picture;
 pub mod pointer;
-// Task 3e-3 wires the pointer methods in; until then nothing uses them.
+// The `Frame` fields are read only in tests until task 3f wires the
+// provider's frame consumer.
 #[allow(dead_code)]
 mod screen;
 // Task 3f wires the session into the provider; nothing uses it until then.
 #[allow(dead_code)]
 mod session;
-// The only module with `unsafe`; task 3e-3 wires `set_pointer_shape`
-// in, so nothing uses it until then.
-#[allow(unsafe_code, dead_code)]
+// The only module with `unsafe`.
+#[allow(unsafe_code)]
 mod surface;
 pub mod target;
