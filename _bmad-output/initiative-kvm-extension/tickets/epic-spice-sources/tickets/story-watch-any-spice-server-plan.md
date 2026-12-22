@@ -56,13 +56,13 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 | S6 | CA file missing or unreadable | | "Certificate not trusted — check the CA file", parked; the editor shows the path problem | Log names the path |
 | S7 | Not a SPICE server | | "Stream failed: the host sent an invalid protocol response", retried | — |
 | S8 | Server stops and starts | | "Connection lost", reconnects by itself. The backoff resets after 10 s of live session, not at the first picture (VNC keeps its own rule) | — |
+| S9 | Screen changes size | | Picture follows | — |
+| S10 | Server demands encryption | Only the plain port is set | "Server requires encryption — set the TLS port", parked | — |
 | S11 | Another viewer takes the screen | Session lost within 10 s of its first picture, 3 times in a row | Parked: "Connection keeps closing — another viewer may be using this screen". A SPICE server drops its first client when a second connects, so retrying for ever would make two viewers fight | — |
 | S12 | Screen too large, or a pixel format we cannot show | | Parked, each with its own text | — |
 | S13 | No picture | Connected 10 s, no frame | "Connected — the machine is not showing a picture"; the session is kept | — |
 | S14 | Select a parked source again | S3-S6, S10-S12 | Tried again: a CA file may have been replaced at the same path | — |
 | K1 | KVM on a SPICE source | With or without an enabled `kvm` block | See-only target, no serial port opened; the editor says "View only for now" instead of the checkbox; not in the KVM overview; the block is kept on save | — |
-| S10 | Server demands encryption | Only the plain port is set | "Server requires encryption — set the TLS port", parked | — |
-| S9 | Screen changes size | | Picture follows | — |
 | A1 | AppImage | Clean container | Starts and shows the test server; licence files present | — |
 | A2 | Host plugins | AppImage on a host with its own GIO modules and GStreamer plugins | They are not loaded into the process | — |
 
@@ -82,22 +82,42 @@ Line numbers from `feat/spice-sources`; grep, they move.
 - Existing tests use `spice:` as the *unknown* kind (`pouncelot-config/src/lib.rs:2418`, `device_manager/src/config.rs:657`): switch them to `rdp:`, and update every "supports by_id, gamestream or vnc" message.
 - `spice_client` — `SpiceTarget`, `SpiceProvider`, `SpiceErrorHandle`, `SpiceError`.
 
+## Fixed names and mappings
+
+- `SpiceConfig { host: String, port: Option<u16>, tls_port: Option<u16>, ca_file: Option<PathBuf>, login: SpiceLoginKind }`, unknown keys refused; `SpiceLoginKind { None, Password }`, not VNC's, which has Apple. Blank strings are refused like missing ones.
+- `FeedKind::Spice { host, port }`, where `port` is `tls_port.or(port)`; ports in the editor go from 1 to 65535 (VNC's add dialog starts at 6 by mistake: do not copy that).
+- `spice_client` goes into `cli_interface/Cargo.toml`, never the root file's dependencies.
+- New statuses need `windowing/src/network_status.rs` (`display`) and `overlay.rs` (`network_status_color`, `spinner_visible`).
+- `PasswordNeeded` and opening the settings from it come from `fix-network-source-ui`, which must be merged first.
+
+| `SpiceError` | Action | Status |
+|---|---|---|
+| `CannotReachHost` | retry | Host unreachable |
+| `ConnectionLost`, or no error | retry, counted for S11 | Connection lost, then "Reconnecting in Ns" as VNC |
+| `Protocol` | retry | Stream failed, with the driver's reason |
+| `PasswordRequired` | park | `PasswordNeeded` |
+| `LoginRefused` | park | Login refused |
+| `UntrustedCertificate`, `CaFile` | park | `CertificateNotTrusted` |
+| `EncryptionRequired` | park | `EncryptionRequired` |
+| `ScreenTooLarge`, `Unsupported` | park | Stream failed, with its own reason |
+
 ## Tasks & Acceptance
 
-- [ ] 1. **Config** (`pouncelot-config`, `device_manager`) and every `match` the compiler reports. Until task 2, `create_capture_for_feed` gives a SPICE source an idle, parked capture with the status "not supported yet", and auto-reconnect stays off for it. F1, F2, K1, and `same_endpoint` (host and both ports; a VNC and a SPICE source on one address are not the same endpoint), with tests.
-- [ ] 2a. Rename `vnc_feed.rs` to `driver_feed.rs` and the `vnc_*` session state to `driver_*`. No behaviour change, VNC tests green.
-- [ ] 2b. `is_driver_source(kind)`, an exhaustive `match`, replaces every `matches!` listed above in `main.rs`; one enum for the driver error handle. Still VNC only.
-- [ ] 2c. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
-- [ ] 2d. Start and reconnect SPICE in the capture thread. S1-S14; S2 and S7 against local TCP listeners, not ignored.
+- [ ] 1a. Rename `vnc_feed.rs` to `driver_feed.rs` and the `vnc_*` session state to `driver_*`. No behaviour change, VNC tests green.
+- [ ] 1b. `is_driver_source(kind)`, an exhaustive `match`, replaces every `matches!` listed above in `main.rs`; one enum for the driver error handle. Still VNC only.
+- [ ] 1c. **Config** (`pouncelot-config`, `device_manager`) and every `match` the compiler reports. Until task 2, `create_capture_for_feed` gives a SPICE source an idle, parked capture with the status "not supported yet", and auto-reconnect stays off for it. F1, F2, K1, and `same_endpoint` (host and both ports; a VNC and a SPICE source on one address are not the same endpoint), with tests.
+- [ ] 2a. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
+- [ ] 2b. Start and reconnect SPICE in the capture thread. S1-S14; S2 and S7 against local TCP listeners, not ignored.
 - [ ] 3a. Move the password section and its state (`reset`, `poll`, `take_saved_ids`, `session_password_ids`, `job_running`) out of `VncEditor` into a shared module. No behaviour change.
 - [ ] 3b. `spice_editor.rs` and the chooser tab: F3, F5-F7, S3b in both orders. Shows "Not encrypted" or "Encrypted (TLS)". Feed menu availability and `settings_panel.rs:1733` with tests.
-- [ ] 3c. CA path check on a worker; replies for another source or an older path are dropped.
+- [ ] 3c. CA path check on a worker; started only when the path changed, one at a time, replies for another source or an older path dropped. It checks that the file can be read and holds a certificate. Test with a missing file (S6).
 - [ ] 3d. Welcome page: F4.
 - [ ] 4. **End to end** (`cli_interface/src/spice_e2e.rs`, `#[ignore]`, QEMU and the guest in `spice_client/tests/guest`): S1, S3-S6, S8-S11 and switching away while connecting, through the real capture path. The task report quotes the command and its output, since `make ci-local` skips ignored tests.
-- [ ] 5. **AppImage**: before `env_logger::init()` and before any thread, only when the running program lies inside `APPDIR` (it can be inherited from another AppImage): set `GIO_MODULE_DIR`, `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_PATH_1_0` to `usr/lib/pouncelot-no-plugins`, an empty folder `build-appimage.sh` creates; remove `GIO_EXTRA_MODULES`; `GST_REGISTRY_1_0` to a file in the Pouncelot cache folder (new `cache_dir()` in `app_paths.rs`, `XDG_CACHE_HOME` respected, else a private temp folder), so the user's own GStreamer registry is never rewritten. Always overwrite, since new windows inherit the values. Tests on the pure function that picks the values. A1, and A2 through `/proc/<pid>/maps`, by the orchestrator.
+- [ ] 5. **AppImage**: before `env_logger::init()` and before any thread, only when the running program lies inside `APPDIR` (it can be inherited from another AppImage): set `GIO_MODULE_DIR`, `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_PATH_1_0` to `usr/lib/pouncelot-no-plugins`, an empty folder `build-appimage.sh` creates; remove `GIO_EXTRA_MODULES`; `GST_REGISTRY_1_0` to a file in the Pouncelot cache folder (new `cache_dir()` in `app_paths.rs`, `XDG_CACHE_HOME` respected, else a private temp folder), so the user's own GStreamer registry is never rewritten. Always overwrite, since new windows inherit the values. Tests on the pure function that picks the values. With no plugins, video streams (P11 of 10.4) use the library's own MJPEG decoder, which needs none; other codecs are then not offered. That is intended. A1 including an MJPEG stream, and A2 through `/proc/<pid>/maps`, by the orchestrator.
 
 **Acceptance:** all tests pass; `make ci-local` passes in the new image; the AppImage shows a QEMU SPICE server from a clean container.
 
 ## Change Log
 
+- 2026-12-22: Helium plan review folded in (renames before the new kind, error table, fixed names).
 - 2026-12-22: Opus plan review folded in (F2, F5, F7, S3, S8, S11-S14, K1, places the compiler misses, smaller tasks, stricter environment rules). `network_source_key()` dropped from this story.
