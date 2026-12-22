@@ -93,7 +93,7 @@ devices:
   #     login: password        # none | password | apple (apple also needs `user:`)
   #   kvm: { enabled: true }   # keyboard and mouse go over the VNC connection
 
-  # Example: SPICE server (a QEMU or KVM virtual machine). View only for now.
+  # Example: SPICE server (a QEMU or KVM virtual machine).
   # - name: "Test VM"
   #   spice:
   #     host: "192.168.1.70"
@@ -101,6 +101,7 @@ devices:
   #     tls_port: 5901         # set it to encrypt the connection
   #     ca_file: /home/me/ca.pem  # only for a private CA; absolute path
   #     login: none            # none | password
+  #   kvm: { enabled: true }   # keyboard and mouse go over the SPICE connection
 
   # Add more devices as needed...
 

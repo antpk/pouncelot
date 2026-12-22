@@ -340,8 +340,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
         match dev.kind() {
             SourceKind::Capture => {}
             // Network feeds never use a serial port: GameStream input goes
-            // over the stream, VNC input over the connection, SPICE is
-            // view only until story 10.5.
+            // over the stream, VNC and SPICE input over their connections.
             SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
@@ -1075,8 +1074,8 @@ enum KvmBlockKind {
     Stream,
     /// VNC feed: input goes over the VNC connection (story 9.3).
     Vnc,
-    /// SPICE feed: view only until story 10.5 — no KVM UI at all.
-    ViewOnly,
+    /// SPICE feed: input goes over the SPICE connection (story 10.5).
+    Spice,
 }
 
 /// Render the KVM forwarding block for one source. Returns true when the
@@ -1094,17 +1093,8 @@ pub fn render_kvm_block(
         SourceKind::Capture => KvmBlockKind::Serial,
         SourceKind::GameStream(_) => KvmBlockKind::Stream,
         SourceKind::Vnc(_) => KvmBlockKind::Vnc,
-        SourceKind::Spice(_) => KvmBlockKind::ViewOnly,
+        SourceKind::Spice(_) => KvmBlockKind::Spice,
     };
-
-    // SPICE is view only until story 10.5: no checkbox, and the source's
-    // kvm block is never changed.
-    if kvm_kind == KvmBlockKind::ViewOnly {
-        ui.label(
-            egui::RichText::new("View only for now").size(15.0 * s).color(overlay_text_dim()),
-        );
-        return false;
-    }
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
     let kvm_response = ui.checkbox(
@@ -1125,18 +1115,18 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     }
 
-    if matches!(kvm_kind, KvmBlockKind::Stream | KvmBlockKind::Vnc) {
-        // Network feeds (story 9.3): input goes over the network, no
-        // serial port, baud or mouse mode — but the toggle gesture still
-        // gates forwarding.
+    if matches!(kvm_kind, KvmBlockKind::Stream | KvmBlockKind::Vnc | KvmBlockKind::Spice) {
+        // Network feeds (stories 9.3 and 10.5): input goes over the
+        // network, no serial port, baud or mouse mode — but the toggle
+        // gesture still gates forwarding.
+        let text = match kvm_kind {
+            KvmBlockKind::Vnc => "Input goes over the VNC connection; no serial port needed",
+            KvmBlockKind::Spice => "Input goes over the SPICE connection; no serial port needed",
+            // Stream (Serial is guarded out above): over the stream.
+            _ => "Input goes over the stream; no serial port needed",
+        };
         ui.label(
-            egui::RichText::new(if kvm_kind == KvmBlockKind::Vnc {
-                "Input goes over the VNC connection; no serial port needed"
-            } else {
-                "Input goes over the stream; no serial port needed"
-            })
-            .size(15.0 * s)
-            .color(overlay_text_dim()),
+            egui::RichText::new(text).size(15.0 * s).color(overlay_text_dim()),
         );
         // Network sources get the toggle window too — only the serial
         // port, baud and mouse mode are capture-only.
@@ -1303,8 +1293,8 @@ pub fn render_kvm_block(
 }
 
 /// Read-only KVM overview for the KVM section: one row per enabled source
-/// with KVM forwarding on ("network" in the port column for GameStream
-/// sources), the shared-port warnings in amber, and a dim note. The
+/// with KVM forwarding on ("network" in the port column for the network
+/// feeds), the shared-port warnings in amber, and a dim note. The
 /// warnings come from the caller's cached `kvm_warnings` so they are not
 /// recomputed every frame. See-only — always returns false (the section
 /// never edits the config).
@@ -1320,13 +1310,11 @@ pub fn render_kvm_overview(
         .inner
 }
 
-fn render_kvm_overview_inner(
-    ui: &mut egui::Ui,
-    s: f32,
-    devices: &[ConfigDevice],
-    warnings: &[(usize, String)],
-) -> bool {
-    let rows: Vec<(&str, String, String, String)> = devices
+/// One row per enabled source with KVM forwarding on: name, port column
+/// ("network" for the network feeds, the serial port for capture cards),
+/// baud and mode.
+fn kvm_overview_rows(devices: &[ConfigDevice]) -> Vec<(&str, String, String, String)> {
+    devices
         .iter()
         .filter(|dev| dev.enabled)
         .filter_map(|dev| {
@@ -1337,10 +1325,9 @@ fn render_kvm_overview_inner(
             let port = match dev.kind() {
                 SourceKind::GameStream(_) => "network".to_string(),
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
-                // VNC input goes over the connection (story 9.3).
-                SourceKind::Vnc(_) => "network".to_string(),
-                // View only until story 10.5, whatever its kvm block says.
-                SourceKind::Spice(_) => return None,
+                // VNC and SPICE input go over the connection (stories 9.3
+                // and 10.5).
+                SourceKind::Vnc(_) | SourceKind::Spice(_) => "network".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()
@@ -1354,7 +1341,16 @@ fn render_kvm_overview_inner(
                 mode,
             ))
         })
-        .collect();
+        .collect()
+}
+
+fn render_kvm_overview_inner(
+    ui: &mut egui::Ui,
+    s: f32,
+    devices: &[ConfigDevice],
+    warnings: &[(usize, String)],
+) -> bool {
+    let rows = kvm_overview_rows(devices);
 
     if rows.is_empty() {
         ui.label(
@@ -1890,6 +1886,33 @@ mod tests {
         });
         let devices = vec![kvm_device("a", Some("/dev/ttyUSB0")), remote];
         assert!(shared_port_warnings(&devices).is_empty());
+    }
+
+    // Story 10.5 task 5c: a SPICE source with KVM on appears in the
+    // overview's rows with "network", like VNC; KVM off keeps it out.
+    #[test]
+    fn kvm_overview_rows_list_a_spice_source_with_kvm_on() {
+        let mut spice = device("");
+        spice.name = "Farm".to_string();
+        spice.spice = Some(pouncelot_config::SpiceConfig {
+            host: "192.0.2.60".to_string(),
+            port: Some(5900),
+            ..Default::default()
+        });
+        spice.kvm = Some(KvmConfig { enabled: true, ..Default::default() });
+
+        let devices = [spice];
+        let rows = kvm_overview_rows(&devices);
+        assert_eq!(rows.len(), 1, "a SPICE source with KVM on gets a row");
+        assert_eq!(rows[0].0, "Farm");
+        assert_eq!(rows[0].1, "network");
+        assert_eq!(rows[0].2, "9600");
+        assert_eq!(rows[0].3, "Relative");
+
+        // KVM off: no row — the filter is on the kvm block, not the kind.
+        let mut off = devices[0].clone();
+        off.kvm.as_mut().expect("kvm").enabled = false;
+        assert!(kvm_overview_rows(&[off]).is_empty());
     }
 
     #[test]
