@@ -107,7 +107,7 @@ Line numbers from `feat/spice-sources`; grep, they move.
 - [x] 1b. `is_driver_source(kind)`, an exhaustive `match`, replaces every `matches!` listed above in `main.rs`; one enum for the driver error handle. Still VNC only.
 - [x] 1c-1. `SpiceConfig` and `SpiceLoginKind` with `validate()` in `pouncelot-config`, not used by a device yet. The rules of F2 for one block, with tests.
 - [x] 1c-2. `SourceKind::Spice` and every `match` the compiler reports; `kind()` does not return it yet. Until task 2, `create_capture_for_feed` gives a SPICE source an idle, parked capture with the status "not supported yet", and auto-reconnect stays off for it. `same_endpoint`: host and both ports; a VNC and a SPICE source on one address are not the same endpoint.
-- [ ] 1c-3. `ConfigDevice.spice`, `kind()`, exactly one source, the messages (`pouncelot-config`, `device_manager`). Tests for F1, F2, K1 and `same_endpoint`.
+- [x] 1c-3. `ConfigDevice.spice`, `kind()`, exactly one source, the messages (`pouncelot-config`, `device_manager`). Tests for F1, F2, K1 and `same_endpoint`.
 - [ ] 2a. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
 - [ ] 2b. Start and reconnect SPICE in the capture thread. S1-S14; S2 and S7 against local TCP listeners, not ignored.
 - [ ] 3a. Move the password section and its state (`reset`, `poll`, `take_saved_ids`, `session_password_ids`, `job_running`) out of `VncEditor` into a shared module. No behaviour change.

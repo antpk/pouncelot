@@ -7358,6 +7358,7 @@ mod tests {
                 port: 5900,
                 ..Default::default()
             }),
+            spice: None,
             unknown: Default::default(),
         };
         let mut gs_device = vnc_device.clone();
@@ -7448,6 +7449,7 @@ mod tests {
                 port: 5900,
                 ..Default::default()
             }),
+            spice: None,
             unknown: Default::default(),
         };
 

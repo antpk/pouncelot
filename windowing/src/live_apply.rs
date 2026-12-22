@@ -1416,7 +1416,7 @@ mod tests {
             name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
-            vnc: _, unknown: _,
+            vnc: _, spice: _, unknown: _,
         } = dev("x", "y");
     }
 
@@ -1637,6 +1637,37 @@ mod tests {
         assert!(same_pipeline_config(&a, &b));
         b.target_fps = Some(1);
         assert!(!same_pipeline_config(&a, &b));
+    }
+
+    #[test]
+    fn same_endpoint_spice_table() {
+        fn spice(host: &str, port: Option<u16>, tls_port: Option<u16>) -> ConfigDevice {
+            let mut d = dev("S", "");
+            d.spice = Some(pouncelot_config::SpiceConfig {
+                host: host.into(),
+                port,
+                tls_port,
+                ..Default::default()
+            });
+            d
+        }
+        let a = spice("192.0.2.9", Some(5900), None);
+        // Equal SPICE sources: same host and both ports.
+        assert!(same_endpoint(&a, &spice("192.0.2.9", Some(5900), None)));
+        // Different port, tls_port or host — and an empty host — differ.
+        assert!(!same_endpoint(&a, &spice("192.0.2.9", Some(5901), None)));
+        assert!(!same_endpoint(&spice("h", None, Some(5901)), &spice("h", None, Some(5902))));
+        assert!(!same_endpoint(&a, &spice("192.0.2.10", Some(5900), None)));
+        assert!(!same_endpoint(&spice("", Some(5900), None), &spice("", Some(5900), None)));
+        // SPICE against VNC on the same address: never the same source.
+        let mut v = dev("V", "");
+        v.vnc = Some(pouncelot_config::VncConfig {
+            host: "192.0.2.9".into(),
+            port: 5900,
+            ..Default::default()
+        });
+        assert!(!same_endpoint(&a, &v));
+        assert!(!same_endpoint(&v, &a));
     }
 
     #[test]

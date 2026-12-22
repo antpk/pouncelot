@@ -130,18 +130,21 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
 
     // Validate feed source per device (fatal — a device with no usable source
     // is unusable): exactly one of a non-empty `by_id` (V4L2 capture card),
-    // a `gamestream` block (network feed) or a `vnc` block (VNC feed) must be
-    // present (E09-REQ-05).
+    // a `gamestream` block (network feed), a `vnc` block (VNC feed) or a
+    // `spice` block (SPICE feed) must be present (E09-REQ-05).
     for device in &config.devices {
         let has_by_id = !device.by_id.trim().is_empty();
         let has_gamestream = device.gamestream.is_some();
         let has_vnc = device.vnc.is_some();
-        let source_count =
-            usize::from(has_by_id) + usize::from(has_gamestream) + usize::from(has_vnc);
+        let has_spice = device.spice.is_some();
+        let source_count = usize::from(has_by_id)
+            + usize::from(has_gamestream)
+            + usize::from(has_vnc)
+            + usize::from(has_spice);
 
         if source_count > 1 {
             return Err(ConfigError::ValidationError(vec![format!(
-                "device '{}': specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed) or vnc — not more than one",
+                "device '{}': specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc or spice — not more than one",
                 device.name
             )]));
         }
@@ -151,12 +154,12 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
             // source is missing.
             let message = if device.unknown.is_empty() {
                 format!(
-                    "device '{}': missing feed source — set by_id (V4L2 capture card), a gamestream block or a vnc block",
+                    "device '{}': missing feed source — set by_id (V4L2 capture card), a gamestream block, a vnc block or a spice block",
                     device.name
                 )
             } else {
                 format!(
-                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card), gamestream or vnc",
+                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card), gamestream, vnc or spice",
                     device.name,
                     if device.unknown.len() == 1 { "" } else { "s" },
                     format_unknown_keys(device.unknown.keys()),
@@ -177,6 +180,15 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
             if let Err(errors) = vnc.validate() {
                 return Err(ConfigError::ValidationError(vec![format!(
                     "device '{}': invalid vnc config: {}",
+                    device.name,
+                    errors.join(", ")
+                )]));
+            }
+        }
+        if let Some(ref spice) = device.spice {
+            if let Err(errors) = spice.validate() {
+                return Err(ConfigError::ValidationError(vec![format!(
+                    "device '{}': invalid spice config: {}",
                     device.name,
                     errors.join(", ")
                 )]));
@@ -655,12 +667,12 @@ mod tests {
 
     #[test]
     fn load_config_with_only_unknown_source_block_fails_and_names_it() {
-        // E09-REQ-04: `spice: {host: x}` with no by_id, gamestream or vnc →
-        // load fails; the error names the device and the unrecognised
-        // setting. (`spice:` stands in for the pre-9.2 `vnc:` example,
-        // which is a known source now.)
+        // E09-REQ-04: `rdp: {host: x}` with no by_id, gamestream, vnc or
+        // spice → load fails; the error names the device and the
+        // unrecognised setting. (`rdp:` stands in for the pre-9.2 `vnc:`
+        // and pre-story-10 `spice:` examples, which are known sources now.)
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let yaml = "devices:\n  - name: \"Mac\"\n    spice:\n      host: \"192.168.1.99\"\n";
+        let yaml = "devices:\n  - name: \"Mac\"\n    rdp:\n      host: \"192.168.1.99\"\n";
         let path = write_config(&dir, yaml);
         let err =
             load_config(&path).expect_err("a device with only an unknown source block must fail");
@@ -668,7 +680,7 @@ mod tests {
             ConfigError::ValidationError(errors) => {
                 assert_eq!(errors.len(), 1, "got: {:?}", errors);
                 assert!(errors[0].contains("'Mac'"), "must name the device: {}", errors[0]);
-                assert!(errors[0].contains("spice"), "must name the unrecognised setting: {}", errors[0]);
+                assert!(errors[0].contains("rdp"), "must name the unrecognised setting: {}", errors[0]);
                 assert!(errors[0].contains("unrecognised setting"), "must say what the key is: {}", errors[0]);
                 assert!(errors[0].contains("by_id"), "must name what is supported: {}", errors[0]);
             }
@@ -721,6 +733,36 @@ mod tests {
     }
 
     #[test]
+    fn load_config_accepts_spice_source_and_rejects_unknown_keys() {
+        // F1: a device with a valid `spice:` block and no by_id, gamestream
+        // or vnc loads as a SPICE feed.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let yaml = "devices:\n  - name: \"Farm\"\n    spice:\n      host: \"192.0.2.60\"\n      port: 5900\n      tls_port: 5901\n      login: password\n";
+        let path = write_config(&dir, yaml);
+        let config = load_config(&path).expect("a valid spice device must load");
+        let spice = config.devices[0].spice.as_ref().expect("spice block");
+        assert_eq!(spice.host, "192.0.2.60");
+        assert_eq!(spice.port, Some(5900));
+        assert_eq!(spice.tls_port, Some(5901));
+        assert_eq!(spice.login, SpiceLoginKind::Password);
+        assert_eq!(config.devices[0].kind(), SourceKind::Spice(spice));
+
+        // An unknown key inside the block (`password:`) fails the load and
+        // the error names the key — the block must not accept a password
+        // (INV-3), exactly as the vnc block does.
+        let yaml = "devices:\n  - name: \"Farm\"\n    spice:\n      host: \"192.0.2.60\"\n      port: 5900\n      password: x\n";
+        let path = write_config(&dir, yaml);
+        let err =
+            load_config(&path).expect_err("a password key in the spice block must fail");
+        match err {
+            ConfigError::ParseError(text) => {
+                assert!(text.contains("password"), "must name the key: {}", text);
+            }
+            other => panic!("expected ParseError, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn load_config_with_known_source_and_unknown_keys_warns_and_keeps_them() {
         // E09-REQ-20: by_id plus unknown keys → loads with exactly one
         // warning naming the keys, and load → save → load keeps key and value.
@@ -729,10 +771,10 @@ mod tests {
         // unknown-keys warning stays the only one.
         let by_id = dir.path().join("fake-by-id");
         std::fs::write(&by_id, b"").expect("write fake by_id target");
-        // (`spice:` stands in for the pre-9.2 `vnc:` example, which is a
-        // known source now.)
+        // (`rdp:` stands in for the pre-9.2 `vnc:` and pre-story-10
+        // `spice:` examples, which are known sources now.)
         let yaml = format!(
-            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    spice:\n      host: \"10.0.0.1\"\n",
+            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    rdp:\n      host: \"10.0.0.1\"\n",
             by_id.display()
         );
         let path = write_config(&dir, &yaml);
@@ -761,7 +803,7 @@ mod tests {
             .collect();
         assert_eq!(mine.len(), 1, "expected exactly one warning, got: {:?}", messages);
         assert!(mine[0].contains("future_setting"), "got: {}", mine[0]);
-        assert!(mine[0].contains("spice"), "got: {}", mine[0]);
+        assert!(mine[0].contains("rdp"), "got: {}", mine[0]);
 
         // Load → save → load keeps the keys and values.
         let saved = dir.path().join("saved.yaml");

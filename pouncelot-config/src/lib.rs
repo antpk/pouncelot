@@ -305,15 +305,20 @@ pub struct ConfigDevice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kvm: Option<KvmConfig>,
     /// GameStream network feed config (optional). Exactly one of `by_id`,
-    /// `gamestream` or `vnc` must be present — enforced in
+    /// `gamestream`, `vnc` or `spice` must be present — enforced in
     /// `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gamestream: Option<GameStreamConfig>,
     /// VNC network feed config (optional, story 9.2). Exactly one of
-    /// `by_id`, `gamestream` or `vnc` must be present — enforced in
-    /// `device_manager::load_config`.
+    /// `by_id`, `gamestream`, `vnc` or `spice` must be present — enforced
+    /// in `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vnc: Option<VncConfig>,
+    /// SPICE network feed config (optional, story 10). Exactly one of
+    /// `by_id`, `gamestream`, `vnc` or `spice` must be present — enforced
+    /// in `device_manager::load_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spice: Option<SpiceConfig>,
     /// Keys in this device's YAML block that this version of Pouncelot does
     /// not recognise (e.g. a block written by a newer version).
     /// Captured by `flatten` so a load-save-load cycle writes them back
@@ -366,6 +371,7 @@ impl ConfigDevice {
             kvm: None,
             gamestream: None,
             vnc: None,
+            spice: None,
             unknown: serde_yaml_ng::Mapping::new(),
         }
     }
@@ -381,18 +387,20 @@ impl ConfigDevice {
 
     /// The feed source kind of this device: [`SourceKind::GameStream`] when
     /// a `gamestream` block is present, [`SourceKind::Vnc`] when a `vnc`
-    /// block is present, else [`SourceKind::Capture`]. Validation still
-    /// rejects devices with more than one source or none, so on a validated
-    /// config the result is well-defined.
+    /// block is present, [`SourceKind::Spice`] when a `spice` block is
+    /// present, else [`SourceKind::Capture`]. Validation still rejects
+    /// devices with more than one source or none, so on a validated config
+    /// the result is well-defined.
     pub fn kind(&self) -> SourceKind<'_> {
-        match (&self.gamestream, &self.vnc) {
-            (Some(gs), None) => SourceKind::GameStream(gs),
-            (None, Some(vnc)) => SourceKind::Vnc(vnc),
-            // Validation rejects both-or-none before the runtime sees a
+        match (&self.gamestream, &self.vnc, &self.spice) {
+            (Some(gs), _, _) => SourceKind::GameStream(gs),
+            (None, Some(vnc), _) => SourceKind::Vnc(vnc),
+            (None, None, Some(spice)) => SourceKind::Spice(spice),
+            // Validation rejects several-or-none before the runtime sees a
             // config; these arms keep the function total. GameStream wins
-            // over Vnc, so a config holding both keeps its pre-VNC kind.
-            (Some(gs), Some(_)) => SourceKind::GameStream(gs),
-            (None, None) => SourceKind::Capture,
+            // over Vnc, Vnc over Spice, so a config holding several keeps
+            // its oldest kind.
+            (None, None, None) => SourceKind::Capture,
         }
     }
 
@@ -1229,7 +1237,8 @@ pub enum VncLoginKind {
 ///
 /// A device with a `vnc` block is a network feed rather than a local V4L2
 /// capture card. `device_manager::load_config` enforces that exactly one of
-/// a non-empty `by_id`, a `gamestream` block or a `vnc` block is present.
+/// a non-empty `by_id`, a `gamestream` block, a `vnc` block or a `spice`
+/// block is present.
 /// The block holds no password (INV-3) — the credential lives in the secret
 /// store, keyed by the source id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1313,7 +1322,7 @@ pub enum SpiceLoginKind {
 /// Like [`VncConfig`], a device with a `spice` block is a network feed
 /// rather than a local V4L2 capture card. The block holds no password
 /// (INV-3) — the credential lives in the secret store, keyed by the
-/// source id. Not wired into a device yet (task 1c-3).
+/// source id.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpiceConfig {
@@ -1497,9 +1506,10 @@ impl AppConfig {
     /// - per device `i`: [`KvmConfig::validate`] (if present) →
     ///   `"devices[i].kvm"`; [`GameStreamConfig::validate`] (if present) →
     ///   `"devices[i].gamestream"`; [`VncConfig::validate`] (if present) →
-    ///   `"devices[i].vnc"`; exactly one of a non-empty `by_id`, a
-    ///   `gamestream` block or a `vnc` block → `"devices[i]"`; non-empty
-    ///   name → `"devices[i].name"`
+    ///   `"devices[i].vnc"`; [`SpiceConfig::validate`] (if present) →
+    ///   `"devices[i].spice"`; exactly one of a non-empty `by_id`, a
+    ///   `gamestream` block, a `vnc` block or a `spice` block →
+    ///   `"devices[i]"`; non-empty name → `"devices[i].name"`
     /// - across devices: unique non-empty names (case-sensitive) →
     ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
     ///   two devices → `"devices[i].by_id"` on the duplicate; unique
@@ -1575,6 +1585,14 @@ impl AppConfig {
                     }));
                 }
             }
+            if let Some(ref spice) = device.spice {
+                if let Err(messages) = spice.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].spice", i),
+                        message,
+                    }));
+                }
+            }
 
             if let Some(res) = device.target_resolution {
                 if res.width == 0 || res.height == 0 {
@@ -1602,22 +1620,25 @@ impl AppConfig {
                 }
             }
 
-            // Exactly one of by_id / gamestream / vnc (E09-REQ-05).
+            // Exactly one of by_id / gamestream / vnc / spice (E09-REQ-05).
             let has_by_id = !device.by_id.trim().is_empty();
             let has_gamestream = device.gamestream.is_some();
             let has_vnc = device.vnc.is_some();
-            let source_count =
-                usize::from(has_by_id) + usize::from(has_gamestream) + usize::from(has_vnc);
+            let has_spice = device.spice.is_some();
+            let source_count = usize::from(has_by_id)
+                + usize::from(has_gamestream)
+                + usize::from(has_vnc)
+                + usize::from(has_spice);
             if source_count != 1 {
                 let message = if source_count > 1 {
-                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed) or vnc — not more than one".to_string()
+                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc or spice — not more than one".to_string()
                 } else if device.unknown.is_empty() {
-                    "missing feed source — set by_id (V4L2 capture card), a gamestream block or a vnc block".to_string()
+                    "missing feed source — set by_id (V4L2 capture card), a gamestream block, a vnc block or a spice block".to_string()
                 } else {
                     // Settings this version does not know explain the
                     // missing feed source — name them (E09-REQ-04).
                     format!(
-                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream or vnc",
+                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream, vnc or spice",
                         if device.unknown.len() == 1 { "" } else { "s" },
                         format_unknown_keys(device.unknown.keys()),
                     )
@@ -2424,15 +2445,15 @@ gamestream:
     fn unknown_device_keys_round_trip_and_known_fields_are_unchanged() {
         // E09-REQ-20: keys this version does not know are captured verbatim
         // and written back on save; every known field behaves exactly as
-        // before (defaults, Option fields, kvm, gamestream, vnc).
+        // before (defaults, Option fields, kvm, gamestream, vnc, spice).
         // (`vnc:` was the unknown-key example before story 9.2 made it a
-        // known source — `spice:` takes its place.)
+        // known source, `spice:` before story 10 — `rdp:` takes its place.)
         let yaml = r#"
 name: "Mac"
 by_id: "/dev/v4l/by-id/mac"
 enabled: false
 future_setting: 3
-spice:
+rdp:
   host: "192.168.1.99"
   port: 5900
 controls:
@@ -2465,13 +2486,13 @@ kvm:
             device.unknown["future_setting"],
             serde_yaml_ng::from_str::<serde_yaml_ng::Value>("3").unwrap()
         );
-        assert!(device.unknown["spice"].is_mapping());
+        assert!(device.unknown["rdp"].is_mapping());
 
         // Round trip: the unknown keys and values survive to_string and
         // from_str unchanged, and so does everything else.
         let serialized = serde_yaml_ng::to_string(&device).unwrap();
         assert!(serialized.contains("future_setting: 3"), "got:\n{}", serialized);
-        assert!(serialized.contains("spice:"), "got:\n{}", serialized);
+        assert!(serialized.contains("rdp:"), "got:\n{}", serialized);
         let reparsed: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
         assert_eq!(reparsed, device);
         assert_eq!(reparsed.unknown, device.unknown);
@@ -2509,10 +2530,10 @@ kvm:
     #[test]
     fn validate_all_missing_source_names_unknown_keys() {
         // E09-REQ-04: only an unknown block → the error names the block.
-        // (`spice:` stands in for the pre-9.2 `vnc:` example, which is a
-        // known source now.)
+        // (`rdp:` stands in for the pre-9.2 `vnc:` and pre-story-10 `spice:`
+        // examples, which are known sources now.)
         let device: ConfigDevice =
-            serde_yaml_ng::from_str("name: \"Mac\"\nspice:\n  host: \"192.168.1.99\"\n").unwrap();
+            serde_yaml_ng::from_str("name: \"Mac\"\nrdp:\n  host: \"192.168.1.99\"\n").unwrap();
         let mut config = AppConfig::default();
         config.devices.push(device);
         let errors = config.validate_all();
@@ -2520,12 +2541,12 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        assert!(err.message.contains("spice"), "must name the setting: {}", err.message);
+        assert!(err.message.contains("rdp"), "must name the setting: {}", err.message);
         assert!(err.message.contains("by_id"), "must name what is supported: {}", err.message);
 
         // Several unknown keys are all named.
         let device: ConfigDevice = serde_yaml_ng::from_str(
-            "name: \"Mac\"\nspice:\n  host: x\nrdp:\n  host: y\nfuture_setting: 3\n",
+            "name: \"Mac\"\nteradici:\n  host: x\nrdp:\n  host: y\nfuture_setting: 3\n",
         )
         .unwrap();
         let mut config = AppConfig::default();
@@ -2535,7 +2556,7 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        for key in ["spice", "rdp", "future_setting"] {
+        for key in ["teradici", "rdp", "future_setting"] {
             assert!(err.message.contains(key), "must name {}: {}", key, err.message);
         }
 
@@ -2875,6 +2896,97 @@ kvm:
         config.devices.push(device);
         let errors = config.validate_all();
         assert!(errors.is_empty(), "got: {:?}", errors);
+    }
+
+    // ============================================================
+    // Story 10 (task 1c-3): a spice block is a device source (F1, F2)
+    // ============================================================
+
+    #[test]
+    fn spice_device_round_trips_validates_and_clashes() {
+        // F1: a spice block survives a YAML round trip and kind() is Spice.
+        let yaml = "name: \"Farm\"\nspice:\n  host: \"192.0.2.60\"\n  port: 5900\n  tls_port: 5901\n  login: password\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        let spice = device.spice.clone().expect("spice block");
+        assert_eq!(device.kind(), SourceKind::Spice(&spice));
+        let serialized = serde_yaml_ng::to_string(&device).unwrap();
+        let back: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(back, device);
+
+        // F2: a valid block validates clean.
+        let mut config = AppConfig::default();
+        config.devices.push(device.clone());
+        let errors = config.validate_all();
+        assert!(errors.is_empty(), "got: {:?}", errors);
+
+        // A bad block reports devices[0].spice and still counts as a source.
+        let mut bad = device.clone();
+        bad.spice.as_mut().expect("spice block").host = String::new();
+        let mut config = AppConfig::default();
+        config.devices.push(bad);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].spice"),
+            "got: {:?}",
+            errors
+        );
+        assert!(
+            !errors.iter().any(|e| e.path == "devices[0]"),
+            "a spice block is a source, got: {:?}",
+            errors
+        );
+
+        // spice next to each other source → the "exactly one" error (table).
+        let valid_spice = SpiceConfig {
+            host: "192.0.2.60".to_string(),
+            port: Some(5900),
+            ..SpiceConfig::default()
+        };
+        let valid_vnc = VncConfig { host: "192.0.2.61".to_string(), ..VncConfig::default() };
+        let valid_gs = GameStreamConfig { host: "192.0.2.62".to_string(), ..GameStreamConfig::default() };
+        let cases: Vec<(&str, ConfigDevice)> = vec![
+            (
+                "vnc",
+                {
+                    let mut d = test_device("Farm", "");
+                    d.spice = Some(valid_spice.clone());
+                    d.vnc = Some(valid_vnc);
+                    d
+                },
+            ),
+            (
+                "gamestream",
+                {
+                    let mut d = test_device("Farm", "");
+                    d.spice = Some(valid_spice.clone());
+                    d.gamestream = Some(valid_gs);
+                    d
+                },
+            ),
+            (
+                "by_id",
+                {
+                    let mut d = test_device("Farm", "/dev/v4l/by-id/farm");
+                    d.spice = Some(valid_spice);
+                    d
+                },
+            ),
+        ];
+        for (other, device) in cases {
+            let mut config = AppConfig::default();
+            config.devices.push(device);
+            let errors = config.validate_all();
+            let err = errors
+                .iter()
+                .find(|e| e.path == "devices[0]")
+                .unwrap_or_else(|| panic!("{} clash: device error, got: {:?}", other, errors));
+            assert!(
+                err.message.contains("exactly one"),
+                "{} clash: got: {}",
+                other,
+                err.message
+            );
+        }
     }
 
     // ---- Story 9.4: stable source ids and the secrets section ----

@@ -1104,6 +1104,7 @@ mod tests {
             kvm: None,
             gamestream: None,
             vnc: None,
+            spice: None,
             unknown: Default::default(),
         };
         if kvm_enabled {
@@ -1653,6 +1654,27 @@ mod tests {
         let registry = test_registry();
         let m = KvmManager::new_with_factory(&[d], Arc::clone(&registry), &|_p, _b, _i| {
             panic!("a VNC target must never open a serial worker");
+        });
+        assert!(!m.targets[0].enabled);
+        assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::SeeOnly);
+    }
+
+    // K1: SPICE is view only until story 10.5 — even with an enabled kvm
+    // block carrying a serial_port the target is SeeOnly and the worker
+    // factory is never called.
+    #[test]
+    fn spice_targets_are_see_only_and_never_spawn_a_worker() {
+        let mut d = make_test_device("Farm", true);
+        d.by_id.clear();
+        d.spice = Some(pouncelot_config::SpiceConfig {
+            host: "192.0.2.60".to_string(),
+            port: Some(5900),
+            ..Default::default()
+        });
+        d.kvm.as_mut().unwrap().serial_port = Some("/dev/ttyUSBZ".to_string());
+        assert_eq!(TargetKind::of_device(&d), TargetKind::SeeOnly);
+        let m = KvmManager::new_with_factory(&[d], test_registry(), &|_p, _b, _i| {
+            panic!("a SPICE target must never open a serial worker");
         });
         assert!(!m.targets[0].enabled);
         assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::SeeOnly);
