@@ -31,7 +31,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -158,8 +160,16 @@ pub type BackendFactory =
     Arc<dyn Fn() -> Result<Box<dyn ClipboardBackend>, ClipboardError> + Send + Sync>;
 
 /// The production factory: a fresh `arboard` clipboard per worker.
+#[cfg(not(test))]
 pub fn system_backend_factory() -> BackendFactory {
     Arc::new(|| Ok(Box::new(SystemClipboard::new()?)))
+}
+
+/// Unit tests get an empty fake: opening a modal starts the copy worker, and
+/// a test run must never touch the clipboard of the person running it.
+#[cfg(test)]
+pub fn system_backend_factory() -> BackendFactory {
+    Arc::new(|| Ok(Box::new(FakeClipboard::empty())))
 }
 
 /// The two independent worker slots (K1): `Paste` reads, `Copy` writes. Each
