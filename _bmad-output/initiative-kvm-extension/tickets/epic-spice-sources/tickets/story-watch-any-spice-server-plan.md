@@ -104,7 +104,7 @@ Line numbers from `feat/spice-sources`; grep, they move.
 ## Tasks & Acceptance
 
 - [x] 1a. Rename `vnc_feed.rs` to `driver_feed.rs` and the `vnc_*` session state to `driver_*`. No behaviour change, VNC tests green.
-- [ ] 1b. `is_driver_source(kind)`, an exhaustive `match`, replaces every `matches!` listed above in `main.rs`; one enum for the driver error handle. Still VNC only.
+- [x] 1b. `is_driver_source(kind)`, an exhaustive `match`, replaces every `matches!` listed above in `main.rs`; one enum for the driver error handle. Still VNC only.
 - [ ] 1c. **Config** (`pouncelot-config`, `device_manager`) and every `match` the compiler reports. Until task 2, `create_capture_for_feed` gives a SPICE source an idle, parked capture with the status "not supported yet", and auto-reconnect stays off for it. F1, F2, K1, and `same_endpoint` (host and both ports; a VNC and a SPICE source on one address are not the same endpoint), with tests.
 - [ ] 2a. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
 - [ ] 2b. Start and reconnect SPICE in the capture thread. S1-S14; S2 and S7 against local TCP listeners, not ignored.

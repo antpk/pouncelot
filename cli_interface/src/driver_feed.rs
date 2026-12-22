@@ -13,8 +13,8 @@
 //! (INV-3).
 
 use device_manager::{Password, SecretError};
-use pouncelot_config::{SecretStoreKind, VncLoginKind};
-use vnc_client::{VncError, VncLogin};
+use pouncelot_config::{ConfigDevice, SecretStoreKind, SourceKind, VncLoginKind};
+use vnc_client::{VncError, VncErrorHandle, VncLogin};
 use windowing::NetworkFeedStatus;
 
 /// Short overlay reasons (INV: the full text goes to the log, the pill
@@ -52,6 +52,55 @@ impl DriverFeedAction {
     /// Whether the auto-reconnect must park (retrying cannot fix it).
     pub fn parks(&self) -> bool {
         matches!(self, Self::Park(_))
+    }
+}
+
+/// A driver source is one whose session lives inside the capture
+/// provider, on the driver's own thread: the `network_feed` slot stays
+/// `None` while its session runs, and the capture thread tracks a
+/// liveness flag for it instead. Capture cards and GameStream feeds are
+/// not driver sources.
+///
+/// The match is exhaustive on purpose — no catch-all — so a new
+/// [`SourceKind`] variant fails to compile here instead of being
+/// silently classified.
+pub fn is_driver_source(kind: SourceKind<'_>) -> bool {
+    match kind {
+        SourceKind::Vnc(_) => true,
+        SourceKind::Capture | SourceKind::GameStream(_) => false,
+    }
+}
+
+/// [`is_driver_source`] for the config-lookup call sites: `None` (an
+/// index past the end of the device list) is not a driver source.
+pub fn is_driver_feed(device: Option<&ConfigDevice>) -> bool {
+    device.is_some_and(|d| is_driver_source(d.kind()))
+}
+
+/// The error handle of a driver session, stored in the capture thread's
+/// `driver_error` slot (plan Change Log C1): it is taken before the
+/// provider is boxed into the capture, so it outlives the provider and
+/// the loop can still read why a session ended.
+#[derive(Debug, Clone)]
+pub enum DriverErrorHandle {
+    /// A VNC session: the driver's last error (never the password,
+    /// INV-3).
+    Vnc(VncErrorHandle),
+}
+
+impl DriverErrorHandle {
+    /// The error that ended the session, if there was one.
+    pub fn last_error(&self) -> Option<VncError> {
+        match self {
+            Self::Vnc(handle) => handle.last_error(),
+        }
+    }
+
+    /// The capture-thread action for this session's end: the same
+    /// decision [`session_end_action`] makes from the driver's last
+    /// error.
+    pub fn session_end_action(&self) -> DriverFeedAction {
+        session_end_action(self.last_error().as_ref())
     }
 }
 
@@ -302,12 +351,44 @@ pub fn take_first_frame_publish(published: &mut bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pouncelot_config::{ConfigDevice, GameStreamConfig, VncConfig};
 
     fn err_login_refused() -> VncError {
         VncError::LoginRefused {
             host: "desktop".into(),
             reason: "password mismatch".into(),
         }
+    }
+
+    // ---- task 1b: the driver-source predicates and the error handle ----
+
+    #[test]
+    fn driver_source_table() {
+        // Table-driven over every kind the compiler knows: a new
+        // SourceKind variant breaks is_driver_source's exhaustive match
+        // instead of slipping through this table unnoticed.
+        let gs = GameStreamConfig::default();
+        let vnc = VncConfig::default();
+        for (kind, expected) in [
+            (SourceKind::Capture, false),
+            (SourceKind::GameStream(&gs), false),
+            (SourceKind::Vnc(&vnc), true),
+        ] {
+            assert_eq!(is_driver_source(kind), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn is_driver_feed_resolves_the_device_or_none() {
+        // None (index past the list) is not a driver source.
+        assert!(!is_driver_feed(None));
+        let mut device = ConfigDevice::with_defaults("cam", "");
+        assert!(!is_driver_feed(Some(&device)), "a capture card is not");
+        device.vnc = Some(VncConfig::default());
+        assert!(is_driver_feed(Some(&device)), "a VNC source is");
+        device.vnc = None;
+        device.gamestream = Some(GameStreamConfig::default());
+        assert!(!is_driver_feed(Some(&device)), "GameStream is not");
     }
 
     // ---- session_end_action: which errors park, which retry (C1) ----

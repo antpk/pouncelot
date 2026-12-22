@@ -31,7 +31,7 @@ mod tests {
     use core_pipeline::CaptureOutcome;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use vnc_client::input::{VncInput, VncInputRegistry};
-    use vnc_client::VncErrorHandle;
+    use crate::driver_feed::DriverErrorHandle;
 
     /// The standard RFB 3.8 version string.
     const VERSION: &[u8; 12] = b"RFB 003.008\n";
@@ -1127,7 +1127,7 @@ mod tests {
         /// events never hit a closed channel.
         _status_rx: crossbeam::channel::Receiver<gamestream_client::SessionEvent>,
         network_feed: Option<crate::network_feed::NetworkFeed>,
-        vnc_error: Option<VncErrorHandle>,
+        vnc_error: Option<DriverErrorHandle>,
         vnc_session_live: bool,
     }
 

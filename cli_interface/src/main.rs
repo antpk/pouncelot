@@ -63,8 +63,11 @@ mod driver_feed;
 mod vnc_e2e;
 
 use vnc_client::input::VncInputRegistry;
-use vnc_client::{VncErrorHandle, VncProvider, VncTarget};
-use driver_feed::{missing_password_action, session_end_action, store_failed_action, DriverFeedAction};
+use vnc_client::{VncProvider, VncTarget};
+use driver_feed::{
+    missing_password_action, session_end_action, store_failed_action, DriverErrorHandle,
+    DriverFeedAction,
+};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use gamestream_client::{GameStreamProvider, SessionEvent};
@@ -298,7 +301,7 @@ fn create_capture_for_feed(
     feed_index: usize,
     network_feed: &mut Option<NetworkFeed>,
     vnc_registry: &VncInputRegistry,
-    driver_error: &mut Option<VncErrorHandle>,
+    driver_error: &mut Option<DriverErrorHandle>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     app_overrides: &std::collections::HashMap<String, String>,
@@ -678,7 +681,7 @@ fn try_start_gamestream(
 /// a missing password parks ([`missing_password_action`]), a
 /// secret-store failure retries ([`store_failed_action`]).
 ///
-/// Plan Change Log C1: the [`VncErrorHandle`] MUST be taken BEFORE the
+/// Plan Change Log C1: the [`DriverErrorHandle`] MUST be taken BEFORE the
 /// provider is boxed into the capture — afterwards the provider belongs
 /// to the capture, and the handle is the only way to read why a session
 /// ended. The password never enters a log line or a status (INV-3).
@@ -687,7 +690,7 @@ fn try_start_vnc(
     app_config: &device_manager::AppConfig,
     device_index: usize,
     vnc_registry: &VncInputRegistry,
-    driver_error: &mut Option<VncErrorHandle>,
+    driver_error: &mut Option<DriverErrorHandle>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<VideoCapture, DriverFeedAction> {
@@ -754,7 +757,7 @@ fn try_start_vnc(
     // Plan Change Log C1: take the error handle BEFORE boxing — from
     // here on the provider belongs to the capture, and this handle is
     // the only way to read why a session ended.
-    *driver_error = Some(provider.error_handle());
+    *driver_error = Some(DriverErrorHandle::Vnc(provider.error_handle()));
 
     let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
     let mut capture =
@@ -989,7 +992,7 @@ fn reconnect_vnc_feed(
     app_config: &device_manager::AppConfig,
     current_feed: usize,
     vnc_registry: &VncInputRegistry,
-    driver_error: &mut Option<VncErrorHandle>,
+    driver_error: &mut Option<DriverErrorHandle>,
     shutdown: &AtomicBool,
     feed_switch_rx: &crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
@@ -1092,7 +1095,7 @@ fn switch_capture_for_feed(
     current_feed: &mut usize,
     network_feed: &mut Option<NetworkFeed>,
     vnc_registry: &VncInputRegistry,
-    driver_error: &mut Option<VncErrorHandle>,
+    driver_error: &mut Option<DriverErrorHandle>,
     status_tx: &crossbeam::channel::Sender<SessionEvent>,
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     app_overrides: &std::collections::HashMap<String, String>,
@@ -1339,7 +1342,7 @@ fn spawn_capture_thread(
         // handle of the provider it starts; when a VNC session ends the
         // handle outlives the boxed provider, so the loop can still read
         // why it died (plan Change Log C1). Owned by this thread.
-        let mut driver_error: Option<VncErrorHandle> = None;
+        let mut driver_error: Option<DriverErrorHandle> = None;
         // Story 9.2 review A: whether the CURRENT capture holds a live VNC
         // session. A VNC provider lives inside the capture, so the
         // `network_feed` slot stays None while it runs — this flag is the
@@ -1617,10 +1620,8 @@ fn spawn_capture_thread(
                                 // slot is always None for VNC, and un-parking on
                                 // it would retry a refused login the gates had
                                 // parked. A live session keeps its state.
-                                let feed_is_driver = matches!(
-                                    app_config.devices.get(i).map(|d| d.kind()),
-                                    Some(SourceKind::Vnc(_))
-                                );
+                                let feed_is_driver =
+                                    driver_feed::is_driver_feed(app_config.devices.get(i));
                                 if !driver_feed::session_is_live(
                                     feed_is_driver,
                                     network_feed.is_some(),
@@ -1693,10 +1694,8 @@ fn spawn_capture_thread(
                         // `network_feed.is_none()` test was always true for
                         // VNC, so re-selecting a LIVE feed tore its provider
                         // down and restarted it every time.
-                        let feed_is_driver = matches!(
-                            app_config.devices.get(new_feed).map(|d| d.kind()),
-                            Some(SourceKind::Vnc(_))
-                        );
+                        let feed_is_driver =
+                            driver_feed::is_driver_feed(app_config.devices.get(new_feed));
                         let reconnect = new_feed == current_feed
                             && feed_is_network
                             && driver_feed::reselect_restarts(
@@ -1761,7 +1760,7 @@ fn spawn_capture_thread(
                         let Some(device) = app_config.devices.get(current_feed) else {
                             continue;
                         };
-                        let feed_is_driver = matches!(device.kind(), SourceKind::Vnc(_));
+                        let feed_is_driver = driver_feed::is_driver_source(device.kind());
                         let device_id = device.id.as_deref();
                         if !driver_feed::password_saved_restarts(feed_is_driver, device_id, &id) {
                             continue;
@@ -1903,10 +1902,8 @@ fn spawn_capture_thread(
                     },
                     None => false,
                 };
-                let feed_is_driver = matches!(
-                    app_config.devices.get(current_feed).map(|d| d.kind()),
-                    Some(SourceKind::Vnc(_))
-                );
+                let feed_is_driver =
+                    driver_feed::is_driver_feed(app_config.devices.get(current_feed));
                 // Story 9.2 review A: the gate reads the feed's own liveness —
                 // the session slot for GameStream, the thread's flag for VNC.
                 // `network_feed.is_none()` alone was always true for VNC: the
@@ -2002,10 +1999,7 @@ fn spawn_capture_thread(
                         // frame also publishes Streaming (once per session)
                         // — the status stays Connecting / Reconnecting until
                         // a real frame proves the session works.
-                        if matches!(
-                            app_config.devices.get(current_feed).map(|d| d.kind()),
-                            Some(SourceKind::Vnc(_))
-                        ) {
+                        if driver_feed::is_driver_feed(app_config.devices.get(current_feed)) {
                             reconnect_backoff.reset();
                             if driver_feed::take_first_frame_publish(&mut driver_streaming_published) {
                                 publish_network_status(
@@ -2152,10 +2146,7 @@ fn spawn_capture_thread(
                         continue;
                     }
                     Ok(CaptureOutcome::EndOfStream)
-                        if matches!(
-                            app_config.devices.get(current_feed).map(|d| d.kind()),
-                            Some(SourceKind::Vnc(_))
-                        ) =>
+                        if driver_feed::is_driver_feed(app_config.devices.get(current_feed)) =>
                     {
                         // The VNC session ended (host reboot, network
                         // drop, the server closed). Read the driver's
@@ -2164,8 +2155,12 @@ fn spawn_capture_thread(
                         // decide: login failures and an unsupported
                         // screen size park, everything else retries with
                         // the same backoff as GameStream (story 9.2).
-                        let err = driver_error.take().and_then(|h| h.last_error());
-                        let action = session_end_action(err.as_ref());
+                        let handle = driver_error.take();
+                        let err = handle.as_ref().and_then(|h| h.last_error());
+                        let action = match handle.as_ref() {
+                            Some(h) => h.session_end_action(),
+                            None => session_end_action(None),
+                        };
                         warn!(
                             "Feed {}: VNC session ended ({}) — {}",
                             current_feed,
