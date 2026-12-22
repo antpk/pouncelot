@@ -472,6 +472,20 @@ fn connect_cursor(weak: &Weak<Inner>, cursor: &CursorChannel) {
         if inner.closed.get() {
             return;
         }
+        // M4 (story 10.5, task 4c): with the input online in client
+        // mouse mode the pointer is drawn where the user's own pointer
+        // is — the position calls place — and the server's move is
+        // ignored. In server mode and in a view-only session the move
+        // is drawn as before (M5); shape, hide and reset are unaffected.
+        if let Some(input) = inner.input.as_ref() {
+            if input.state.get() == InputState::Online {
+                if let Some(main) = find_main_channel(&inner) {
+                    if main.mouse_mode() == MOUSE_MODE_CLIENT {
+                        return;
+                    }
+                }
+            }
+        }
         inner.screen.borrow_mut().move_pointer(x, y);
         pump(&inner);
     });
@@ -883,15 +897,28 @@ fn apply(inner: &Rc<Inner>, calls: &[Call]) {
     let Some(channel) = input.channel.borrow().clone() else {
         return;
     };
+    let mut placed = false;
     for call in calls {
         match *call {
             Call::KeyPress(code) => channel.key_press(code),
             Call::KeyRelease(code) => channel.key_release(code),
-            Call::Position { x, y, mask } => channel.position(x, y, 0, mask as i32),
+            Call::Position { x, y, mask } => {
+                // No borrow is held during the library call. The
+                // pointer is drawn where the user's own pointer is
+                // (M4, story 10.5 task 4c); a hidden one stays hidden.
+                channel.position(x, y, 0, mask as i32);
+                inner.screen.borrow_mut().place_pointer(x, y);
+                placed = true;
+            }
             Call::Motion { dx, dy, mask } => channel.motion(dx, dy, mask as i32),
             Call::ButtonPress { button, mask } => channel.button_press(button, mask as i32),
             Call::ButtonRelease { button, mask } => channel.button_release(button, mask as i32),
         }
+    }
+    // The whole list pumps once when a position went out, so the frame
+    // with the pointer at it goes out (M4).
+    if placed {
+        pump(inner);
     }
 }
 

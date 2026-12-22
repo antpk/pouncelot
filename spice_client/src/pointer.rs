@@ -114,6 +114,18 @@ impl Pointer {
         self.shape.is_some() && changed
     }
 
+    /// Place the pointer at the surface position `(x, y)` the user's own
+    /// pointer is at, without showing a hidden pointer again (story
+    /// 10.5, task 4c, M4): the guest hid it, and only the next shape or
+    /// move shows it. Returns `true` when the drawn result can differ:
+    /// there is a shape, the pointer is not hidden and the position
+    /// changed.
+    pub fn place(&mut self, x: i32, y: i32) -> bool {
+        let changed = self.position != Some((x, y));
+        self.position = Some((x, y));
+        self.shape.is_some() && !self.hidden && changed
+    }
+
     /// Hide the pointer; `cursor-hide` and `cursor-reset` both land here
     /// (plan C4). The shape and the position are kept, and the pointer
     /// stays hidden until the next shape or move. Returns `true` when the
@@ -510,5 +522,38 @@ mod tests {
         // hide: true while visible, false once hidden.
         assert!(p.hide());
         assert!(!p.hide());
+    }
+
+    #[test]
+    fn place_return_values() {
+        // Without a shape nothing can change on screen; the position is
+        // still kept, as with move_to.
+        let mut p = Pointer::default();
+        assert!(!p.place(5, 5));
+        // With a shape: a place to a new position shows it ...
+        assert!(p.set_shape(2, 2, 0, 0, false, &white2x2()));
+        assert!(p.place(6, 6));
+        // ... the same position again changes nothing ...
+        assert!(!p.place(6, 6));
+        // ... and a new position does.
+        assert!(p.place(6, 5));
+    }
+
+    #[test]
+    fn place_keeps_a_hidden_pointer_hidden() {
+        let mut p = white_at(3, 3);
+        assert!(p.hide());
+        // A place never shows a hidden pointer again: false, at a new
+        // position, and nothing is drawn.
+        assert!(!p.place(6, 6));
+        let mut f = frame(10, 10);
+        p.draw(WHOLE, &mut f);
+        assert!(f.chunks_exact(4).all(|px| *px == BG));
+        // The position was kept: the next shape shows it there.
+        assert!(p.set_shape(2, 2, 0, 0, false, &white2x2()));
+        let mut f = frame(10, 10);
+        p.draw(WHOLE, &mut f);
+        assert_eq!(at(WHOLE, &f, 6, 6), [255, 255, 255, 255]);
+        assert_eq!(at(WHOLE, &f, 3, 3), BG);
     }
 }

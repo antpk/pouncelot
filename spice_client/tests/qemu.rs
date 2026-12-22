@@ -1036,3 +1036,82 @@ fn many_moves() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// M4 (story 10.5, task 4c): with the input online in client mode the
+/// pointer is drawn where the user's own pointer is — the magenta square
+/// lands exactly at the positions sent through the slot, the picture
+/// behind it is restored, and the screen is otherwise still. The guest
+/// has a tablet, so the pointer mode becomes absolute (client); the
+/// server's cursor-move is ignored there.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn m4_pointer_is_drawn_where_the_user_s_pointer_is() {
+    let mut guest = Guest::start();
+    let (mut provider, slot, gen) = guest.connect_with_input();
+
+    // The first picture, taken right after connecting the way many_moves
+    // takes it, before the online wait below eats it. Its size is the
+    // guest's screen size, the reference the moves are relative to.
+    let first = frames_for(&mut provider, Duration::from_secs(2));
+    assert!(!first.is_empty(), "no first picture within 2 s");
+    let (w, h, _) = first[first.len() - 1];
+
+    // Go online as i1 does: frames keep the session going.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() {
+        assert!(Instant::now() < deadline, "the slot never came online");
+        let _ = provider.next_frame_rgba();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.pointer_mode() != PointerMode::Absolute {
+        assert!(
+            Instant::now() < deadline,
+            "the pointer mode never became absolute"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Move to (256, 192): the drawn magenta square lands exactly there,
+    // and the picture behind it matches the screendump.
+    slot.try_send(
+        gen,
+        RemoteInput::Pointer {
+            x: 256,
+            y: 192,
+            ref_w: w as u16,
+            ref_h: h as u16,
+        },
+    )
+    .expect("the online slot takes the move");
+    let moved = frames_for(&mut provider, Duration::from_secs(1));
+    let last = moved.last().expect("a frame after the move").clone();
+    assert_eq!(
+        magenta_pixels(&last),
+        block(256, 192, 272, 208),
+        "the magenta square is not exactly at 256..272, 192..208"
+    );
+    let shot = guest.screenshot();
+    assert_same(&last, &shot, true);
+
+    // Move to (768, 384): magenta there, and the old place shows the
+    // screenshot's pixels again (no magenta left over).
+    slot.try_send(
+        gen,
+        RemoteInput::Pointer {
+            x: 768,
+            y: 384,
+            ref_w: w as u16,
+            ref_h: h as u16,
+        },
+    )
+    .expect("the online slot takes the move");
+    let moved = frames_for(&mut provider, Duration::from_secs(1));
+    let last = moved.last().expect("a frame after the move").clone();
+    assert_eq!(
+        magenta_pixels(&last),
+        block(768, 384, 784, 400),
+        "the magenta square is not exactly at 768..784, 384..400"
+    );
+    let shot = guest.screenshot();
+    assert_same(&last, &shot, true);
+}

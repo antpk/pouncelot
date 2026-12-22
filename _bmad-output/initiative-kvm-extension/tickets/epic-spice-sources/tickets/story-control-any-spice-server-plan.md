@@ -104,7 +104,7 @@ Written before 10.2 is built; grep, names may have moved.
 - [x] 3. `RemoteSink` (from `vnc_sink.rs`) with `Protocol`: K6, M1-M3, M6, M7, R3, R5 through the real trait methods for SPICE; the VNC tests unchanged. One report sends motion, then buttons, then wheel, and remembers what was accepted, so a retry after `Err(Full)` repeats nothing. The last absolute position is remembered in both modes.
 - [x] 4a. `spice_client/src/input.rs`: a pure translator from messages to a list of library calls. Unit tests: K1, K4, M1-M3, M6-M9, R1, R4, stale connection numbers, held record.
 - [x] 4b. Channel wiring in the opening order, a future on the GLib context instead of polling, `note_received` for every message (without it moves are refused for good after 32). I1, I4.
-- [ ] 4c. Pointer drawing: M4, M5.
+- [x] 4c. Pointer drawing: M4, M5.
 - [ ] 4d. Closing order: R2, including a program that drops the provider and exits at once.
 - [ ] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind; one `input_slot_key()` used on both sides, VNC's key unchanged, SPICE's with `spice:` in front; `active_target_is_vnc` covers SPICE too; I2, I3.
 - [ ] 6. Guest: load the PS/2 mouse module, close and forget removed inputs. Then `spice_client/tests/qemu.rs`, ignored, checked on the guest's serial log: K1, K2, M1, M2, M4-M9, R1, R2, R5, I5; M3 starts with a USB mouse and a tablet and removes and adds the tablet by QMP.

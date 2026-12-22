@@ -133,6 +133,16 @@ impl Screen {
         }
     }
 
+    /// The pointer is placed at the surface position `(x, y)` the user's
+    /// own pointer is at (story 10.5, task 4c, M4): like
+    /// [`Screen::move_pointer`], but a hidden pointer stays hidden. The
+    /// pacing becomes dirty only when the drawn result can differ.
+    pub(crate) fn place_pointer(&mut self, x: i32, y: i32) {
+        if self.pointer.place(x, y) {
+            self.pacer.changed();
+        }
+    }
+
     /// Hide the pointer (plan C4), cursor-hide and cursor-reset alike.
     pub(crate) fn hide_pointer(&mut self) {
         if self.pointer.hide() {
@@ -478,5 +488,43 @@ mod tests {
         assert_eq!(screen.next(later), Pace::Send);
         let frame = screen.take_frame(later).expect("a frame");
         assert_eq!((frame.width, frame.height), (8, 6));
+    }
+
+    /// Story 10.5, task 4c: on a still screen a place owes exactly one
+    /// frame, and the pointer lands where the place said.
+    #[test]
+    fn place_pointer_on_a_still_screen_owes_one_frame() {
+        let mut screen = Screen::new(30);
+        let now = Instant::now();
+        let later = now + Duration::from_millis(100);
+        let after = later + Duration::from_millis(100);
+        let bytes = color_surface(8, 6, 10, 20, 30);
+        let surf = surface(8, 6, true, &bytes);
+        screen.created(now, &surf, &[]).expect("create");
+        screen.marked(true);
+        screen.invalidated(full(8, 6), &surf).expect("invalidate");
+        assert_eq!(screen.next(now), Pace::Send);
+        screen.take_frame(now).expect("a frame");
+        // The screen is still: nothing is owed.
+        assert_eq!(screen.next(now), Pace::Idle);
+        // A shape alone makes a frame owed after the interval; send it
+        // so the screen is still again before the place.
+        screen.change_pointer(|p| p.set_shape(2, 2, 0, 0, false, &[255; 16]));
+        assert_eq!(screen.next(later), Pace::Send);
+        screen.take_frame(later).expect("a frame");
+        assert_eq!(screen.next(later), Pace::Idle);
+        // The place alone owes the next frame, which goes out once the
+        // interval has passed, and the pointer lands where the place
+        // said.
+        screen.place_pointer(3, 2);
+        assert_eq!(screen.next(after), Pace::Send);
+        let frame = screen.take_frame(after).expect("a frame");
+        assert_eq!(at(&frame, 3, 2), [255, 255, 255, 255]);
+        assert_eq!(at(&frame, 4, 3), [255, 255, 255, 255]);
+        // The frame went out: still again, and a place at the same
+        // position owes nothing.
+        assert_eq!(screen.next(after), Pace::Idle);
+        screen.place_pointer(3, 2);
+        assert_eq!(screen.next(after), Pace::Idle);
     }
 }
