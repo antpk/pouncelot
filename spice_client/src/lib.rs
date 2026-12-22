@@ -12,3 +12,4 @@
 //! before it is touched. The GLib session wiring comes with task 2.
 
 pub mod picture;
+pub mod pointer;

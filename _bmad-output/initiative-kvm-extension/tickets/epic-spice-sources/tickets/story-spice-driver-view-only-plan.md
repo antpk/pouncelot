@@ -118,7 +118,7 @@ Task 1 is pure code without GLib; the `glib` and `spice-client-glib` dependencie
 
 - [x] 1a. Crate skeleton (root `Cargo.toml` members, `spice_client/Cargo.toml`, `lib.rs`) and `picture.rs`: the kept RGBA screen, size and buffer checks, `update(rect, format, stride, bytes)`. P2, P7, P9.
 - [x] 1b. `picture.rs`: which part of the surface is shown. P8.
-- [ ] 1c. `pointer.rs`: shape, position, hidden, blending into a copy. C1-C5.
+- [x] 1c. `pointer.rs`: shape, position, hidden, blending into a copy. C1-C5.
 
 - [ ] 2. `spice_client/src/glib_thread.rs`: the shared thread, started on first use, with a start-up handshake that reports when the default context cannot be acquired; `run(FnOnce + Send)`; GLib log messages passed on to `log`. Tests: runs on the right thread, order kept, usable from several threads.
 - [ ] 3. `spice_client/src/lib.rs` and `session.rs`: target, errors, provider, session wiring, pacing, timeouts, teardown. Signal closures hold weak references only. One-shot timers only while a frame is owed. Follow "Rules for the library calls". The CA file is parsed with `rustls-pki-types` (already in the lock file), at least one certificate. Tests without QEMU, on local TCP listeners: E1, E2 with a shortened test timeout, L5, T4, D1 (silent listener, plain and TLS, dropped at 0, 1, 5 and 50 ms: weak references dead, listener sees the close), P4 and P6 as unit tests of a pacing type that takes the time as an argument; with `port` and `tls_port` both set the plain listener sees no connection; captured log output never holds the password.
