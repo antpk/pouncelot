@@ -2494,6 +2494,53 @@ mod tests {
         );
     }
 
+    // --- R5: the render output, not just the text -------------------------
+    //
+    // The centring priority (no sources, then the capture problem, then
+    // the request) and the status gate live in `render`; these assert the
+    // drawn output so a change there cannot pass unnoticed.
+
+    #[test]
+    fn password_request_not_drawn_with_a_capture_problem() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_capture_problem(Some("No signal".to_string()));
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the capture problem wins the centre"
+        );
+    }
+
+    #[test]
+    fn password_request_not_drawn_with_no_sources() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_no_sources(true);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the no-sources hint wins the centre"
+        );
+    }
+
+    #[test]
+    fn password_request_not_drawn_after_the_status_changes() {
+        // Drawn while the feed waits …
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        assert!(joined(&rendered_texts(&overlay)).contains("This source needs a password"));
+        // … gone once the status moves on — in either direction.
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "a streaming feed has nothing to ask for"
+        );
+        overlay.set_network_status(None);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "no status, no request"
+        );
+    }
+
     #[test]
     fn set_network_status_bumps_generation_only_on_change() {
         let mut overlay = Overlay::default();

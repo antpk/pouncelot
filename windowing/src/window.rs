@@ -4218,6 +4218,38 @@ impl WindowAppHandler {
         }
     }
 
+    /// The settings hotkey leg of [`Self::handle_keyboard_input`]: the key
+    /// opens the panel with KVM off; with KVM on it belongs to the target —
+    /// except while the feed waits for a password (plan E4), where it would
+    /// otherwise go to the offline sink. Returns true when the press was
+    /// consumed (the panel opened). Split out so tests drive the real path:
+    /// winit 0.30 keeps `KeyEvent`'s fields crate-private, so no synthetic
+    /// event can be built.
+    fn settings_hotkey(
+        &mut self,
+        code: Option<winit::keyboard::KeyCode>,
+        pressed: bool,
+    ) -> bool {
+        if !pressed {
+            return false;
+        }
+        if settings_panel::settings_key_opens(
+            self.wm.settings_key,
+            code,
+            self.wm.input_manager.modifiers(),
+            self.wm.kvm_active_state(),
+            self.wm.overlay_waiting_for_password(),
+        ) {
+            self.wm.open_settings_panel(Section::Sources);
+            self.frame_dirty = true;
+            if let Some(window) = &self.wm.window {
+                window.request_redraw();
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
         // Settings panel (epic 8): while it is open EVERY key is the panel's
         // — before the repeat filter (text fields need repeats), the
@@ -4244,29 +4276,16 @@ impl WindowAppHandler {
         }
 
         // The settings hotkey (default F12): opens the panel with KVM off;
-        // with KVM on the key belongs to the target like F2/F3.
-        if event.state == winit::event::ElementState::Pressed {
-            let code = match event.physical_key {
-                PhysicalKey::Code(code) => Some(code),
-                PhysicalKey::Unidentified(_) => None,
-            };
-            if settings_panel::settings_key_opens(
-                self.wm.settings_key,
-                code,
-                self.wm.input_manager.modifiers(),
-                self.wm.kvm_active_state(),
-                // Plan E4: while the feed waits for a password the key
-                // opens the panel even with KVM on — the key would
-                // otherwise go to the offline sink.
-                self.wm.overlay_waiting_for_password(),
-            ) {
-                self.wm.open_settings_panel(Section::Sources);
-                self.frame_dirty = true;
-                if let Some(window) = &self.wm.window {
-                    window.request_redraw();
-                }
-                return;
-            }
+        // with KVM on the key belongs to the target like F2/F3. Split into
+        // [`Self::settings_hotkey`] so the tests drive the real path —
+        // winit 0.30 keeps `KeyEvent`'s fields crate-private, so no
+        // synthetic event can be built.
+        let code = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        if self.settings_hotkey(code, event.state == winit::event::ElementState::Pressed) {
+            return;
         }
 
         // Story 5.5: the feeds/apps list hotkeys (default F2/F3) and input
@@ -5321,7 +5340,7 @@ mod tests {
         active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
         cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
         overlay_redraw_due, window_title, AppConfig, Ch9329Sink, KvmManager, KvmState,
-        NetworkFeedStatus, SinkError, WindowConfig, WindowManager,
+        NetworkFeedStatus, SinkError, WindowAppHandler, WindowConfig, WindowManager,
     };
 
     use crate::config::Edge;
@@ -9273,6 +9292,52 @@ mod tests {
             true,
         );
         assert!(!wm.overlay_waiting_for_password());
+    }
+
+    // --- R5: the real key path, KVM on -----------------------------------
+    //
+    // `handle_keyboard_input` and winit's `KeyEvent` are both unreachable
+    // from tests (the fields are crate-private), so these drive the
+    // handler's own hotkey leg — `settings_hotkey`, the function the
+    // handler calls — with the same pieces it reads off the event.
+
+    /// R5: the settings key through the real key path with KVM forwarding
+    /// on. While the feed waits for a password the key opens the panel (it
+    /// would otherwise go to the offline sink).
+    #[test]
+    fn settings_key_opens_through_the_key_handler_while_waiting() {
+        let mut app = WindowAppHandler::new(wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            true, // KVM on
+        ));
+        assert!(
+            app.settings_hotkey(Some(winit::keyboard::KeyCode::F12), true),
+            "the hotkey leg must consume the press"
+        );
+        assert!(
+            app.wm.modal_open(),
+            "F12 with KVM on must open the panel while the feed waits"
+        );
+    }
+
+    /// R5: and with KVM on a refused login keeps the key with the target —
+    /// the key path must not open the panel.
+    #[test]
+    fn settings_key_does_not_open_through_the_key_handler_on_refusal() {
+        let mut app = WindowAppHandler::new(wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::LoginRefused,
+            true, // KVM on
+        ));
+        assert!(
+            !app.settings_hotkey(Some(winit::keyboard::KeyCode::F12), true),
+            "the hotkey leg must leave the press to the target"
+        );
+        assert!(
+            !app.wm.modal_open(),
+            "with KVM on a refusal keeps the settings key with the target"
+        );
     }
 }
 

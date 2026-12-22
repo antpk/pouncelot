@@ -401,57 +401,9 @@ mod tests {
         }
     }
 
-    /// Plan E5b, both orders. The login changes from "No password" to
-    /// "Password"; the password save and the config save land in either
-    /// order, and the feed only connects after the second one. A password
-    /// save alone (config still "No password") comes back to
-    /// PasswordNeeded — the retry reconnects without a password and the
-    /// host wants one again.
-    #[test]
-    fn e5b_password_and_config_saves_in_either_order() {
-        let wants_password = || {
-            VncError::PasswordRequired {
-                host: "127.0.0.1".to_string(),
-                reason: "the server requires a password".to_string(),
-            }
-        };
-
-        // The starting state: login "No password", host wants one.
-        let parked = session_end_action(Some(&wants_password()));
-        assert_eq!(parked.status(), &NetworkFeedStatus::PasswordNeeded);
-
-        // Order A: the config save lands first (login -> "Password", no
-        // password stored yet). The restart parks on the missing password
-        // — the same request state. Then the password save un-parks and
-        // the login is ready, so the feed connects.
-        let after_config = missing_password_action();
-        assert_eq!(after_config.status(), &NetworkFeedStatus::PasswordNeeded);
-        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
-        assert!(matches!(
-            login_outcome(
-                VncLoginKind::Password,
-                "",
-                Ok(Some(Password::new("hunter2")))
-            ),
-            VncLoginOutcome::Ready(_)
-        ));
-
-        // Order B: the password save lands first (config still "No
-        // password"). The un-park reconnects without a password; the host
-        // wants one again, so the state comes back to PasswordNeeded. Only
-        // the config save then makes the login ready and the feed connects.
-        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
-        let back_to_waiting = session_end_action(Some(&wants_password()));
-        assert_eq!(back_to_waiting.status(), &NetworkFeedStatus::PasswordNeeded);
-        assert!(matches!(
-            login_outcome(
-                VncLoginKind::Password,
-                "",
-                Ok(Some(Password::new("hunter2")))
-            ),
-            VncLoginOutcome::Ready(_)
-        ));
-    }
+    // Plan E5b (review R5) moved to `cli_interface/src/vnc_e2e.rs`:
+    // `e5b_config_and_password_saves_in_either_order_connect_only_after_the_second`
+    // drives the real capture thread instead of the decision functions.
 
     #[test]
     fn store_failure_retries() {
