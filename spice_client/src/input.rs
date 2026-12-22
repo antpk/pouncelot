@@ -801,4 +801,24 @@ mod tests {
         assert!(t.finish().is_empty());
         assert_eq!(held_after(&slot, gen), vec![0x1e], "record unchanged");
     }
+
+    /// While the guest changes its resolution there is no shown area: keys
+    /// and buttons still go through, only positions are ignored.
+    #[test]
+    fn without_a_shown_area_releases_still_go_out() {
+        let none = Rect { x: 0, y: 0, width: 0, height: 0 };
+        let (slot, gen) = slot_with_held(&[0x1e]);
+        slot.record_mask(gen, 1);
+        let batch = vec![
+            RemoteInput::Pointer { x: 1, y: 1, ref_w: 10, ref_h: 10 },
+            key(0x1e, false),
+            RemoteInput::Buttons { rfb_mask: 0, pointer: None },
+        ];
+        let calls =
+            Translator::new(Arc::clone(&slot), gen).translate(batch, PointerMode::Absolute, none);
+        assert_eq!(
+            calls,
+            [Call::KeyRelease(0x1e), Call::ButtonRelease { button: 1, mask: 0 }]
+        );
+    }
 }

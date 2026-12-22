@@ -767,6 +767,9 @@ fn try_go_online(inner: &Rc<Inner>) {
     }
 }
 
+/// The shown area while there is no picture: positions in it are ignored.
+const NO_AREA: Rect = Rect { x: 0, y: 0, width: 0, height: 0 };
+
 /// The drain task (story 10.5, task 4b-1b): every message the slot
 /// carries goes through the translator to the inputs channel, until
 /// the slot ends — its sender drops, so `recv` ends by itself — or
@@ -801,18 +804,14 @@ fn drain_inputs(
             if input.state.get() != InputState::Online {
                 break;
             }
-            // No borrow is held during a call into the library; a
-            // missing mouse mode or picture skips the batch and the
-            // drain goes on.
-            let Some(main) = find_main_channel(&inner) else {
-                continue;
-            };
-            let Some(mode) = pointer_mode_of(main.mouse_mode()) else {
-                continue;
- };
-            let Some(shown) = inner.screen.borrow().shown() else {
-                continue;
-            };
+            // No borrow is held during a call into the library. A batch is
+            // never skipped, or a key release in it would be lost: without
+            // a mouse mode the last one counts, and without a picture (the
+            // guest changes its resolution) the empty area ignores moves.
+            let mode = find_main_channel(&inner)
+                .and_then(|main| pointer_mode_of(main.mouse_mode()))
+                .unwrap_or_else(|| slot.pointer_mode());
+            let shown = inner.screen.borrow().shown().unwrap_or(NO_AREA);
             let calls = input.translator.borrow_mut().translate(batch, mode, shown);
             apply(&inner, &calls);
         }
