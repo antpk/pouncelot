@@ -42,25 +42,28 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 | K1 | Type | KVM on, press and release A | Scancode 0x1e down, up | — |
 | K2 | Extended key | Right Ctrl, arrows, Home, Super, keypad Enter and divide | Library form: set 1 code + 0x100 (right Ctrl 0x11d, up 0x148, left Super 0x15b) | — |
 | K3 | Non-US key | The key beside left Shift on ISO boards, Yen, Ro | 0x56, 0x7d, 0x73 | — |
-| K4 | Pause, Print Screen | | Print Screen 0x137. Pause has no one-code form in this protocol: 0x146 (Ctrl+Break), the same as other clients | — |
+| K4 | Pause, Print Screen | | Print Screen 0x137. Pause: 0x21d and 0x45 down, then both up, as spice-gtk's own widget does. The driver expands it from one private code, so the held record keeps one entry | — |
 | K5 | Unmapped key | F13 and up, media keys | Nothing sent, `Ok(false)` | — |
 | K6 | Auto-repeat | Key held | One press; the guest repeats | — |
 | M1 | Pointer, client mode | The server accepts it (tablet, or guest agent) | Position scaled to the shown area plus its offset in the surface (P8 of 10.4), clamped; relative motion ignored | — |
-| M2 | Pointer, server mode | Guest has only a mouse | Relative motion sent; absolute positions ignored | — |
-| M3 | Server changes mode | Tablet driver loads after boot | The next motion uses the new mode; nothing is stuck, held buttons keep their state | — |
-| M4 | Pointer seen, client mode | User moves | Drawn at the position last sent (the server does not report it back). Moving alone gives new frames, within `max_fps` | — |
+| M2 | Pointer, server mode | Guest has only a mouse | Relative motion sent; absolute positions ignored. The pointer stops when the local one reaches the window edge, as with capture cards | — |
+| M3 | Server changes mode | Tablet driver loads after boot | The driver decides by the mode at the moment it handles a message: it drops motion in client mode and positions in server mode. Held buttons keep their state | — |
+| M4 | Pointer seen, client mode | User moves over a still picture | Drawn at the position last sent; `cursor-move` ignored. Moving alone gives new frames, within `max_fps` | — |
 | M5 | Pointer seen, server mode | | Drawn where `cursor-move` says, as 10.4 | — |
 | M6 | Buttons | Left, right, middle | SPICE buttons 1, 3, 2, with the mask in SPICE order (left 1, middle 2, right 4) | — |
 | M7 | Wheel | One notch up, down | Press and release of button 4, 5; at most 10 a report | — |
 | M8 | Click after a move | Move then click at once | The click lands at the new position | — |
+| M9 | First button call on a connection | Client mode | A position (last known, else centre) is sent first: the library starts with a pending position of 0,0 and would send that | — |
 | R1 | Drop with Ctrl held, or mid-drag | Connection drops, comes back | First messages: release of all eight modifiers, every held key, every held button; then new input | — |
-| R2 | Switch away with a key held | | Releases sent on the old connection before it closes, within 250 ms | — |
-| R3 | Pressed while offline | | Refused and never sent later; releases settle | As 9.3 |
+| R2 | Switch away, or quit, with a key held | | Releases are written to the server before the connection closes; dropping the provider waits for that, 300 ms at most | — |
+| R3 | Offline | Press; release; motion-only report | Press refused (`Disconnected`), never sent later; releases settle; motion: `Ok(true)` and dropped, never `Disconnected`, which would switch the target off | As 9.3 |
 | R4 | Old driver ends late | A newer connection is online | The newer one is untouched | — |
 | R5 | Release-all, KVM off, window loses focus | Key and button held | All released | — |
-| I1 | No inputs channel | It fails or never opens | The picture stays; input is refused as offline | One warning |
-| I2 | KVM off for the source | `kvm.enabled: false` | See-only, as VNC | — |
-| I3 | SPICE and VNC source with the same address | | Separate slots | — |
+| I1 | No inputs channel | It fails, never opens, or closes later | The picture stays; the slot is ended, so input is refused as offline | One warning |
+| I2 | KVM off for the source | `kvm.enabled: false` | See-only: no slot is passed, so 10.4's server mouse mode stays and the pointer is still shown right | — |
+| I3 | SPICE and VNC source with the same address | No ids | Separate slots | — |
+| I4 | Key pressed while connecting | Display opens before inputs | Input works once the picture shows. The first frame waits until the slot is online, the inputs channel has failed, or 2 s have passed; after those 2 s the connection stays see-only | — |
+| I5 | Guest has Num Lock on | Connect, reconnect | Still on | — |
 
 </frozen-after-approval>
 
@@ -79,15 +82,35 @@ Written before 10.2 is built; grep, names may have moved.
 - The library asks for client mouse mode by itself. 10.4 overrides that with server mode, because a viewer that sends nothing would otherwise not know where the pointer is. With an input slot the override is left out.
 - The library's `key_press` takes a set 1 code, with 0x100 added for codes that have the 0xe0 prefix.
 
+- `Streaming` clears the window's "target unavailable" latch only if the sink is online then, and it is sent once, on the first frame: the reason for I4.
+- Input calls only queue. Closing the channel throws the queue away, so releases need `flush_future`.
+- When the inputs channel comes up, the library sends its stored lock state (0), and the server switches the guest's locks to match. Its `read_only` flag prevents that, but also blocks the mouse mode request.
+
+## Order of calls in the driver
+
+**Opening.** Just before connecting the inputs channel: `session.set_read_only(true)`. After its `Opened`, in an idle callback and not in the handler: clear it, ask for client mouse mode again, wait until `mouse_mode()` is client or server (not 0), send M9 and the start releases, `go_online`.
+
+**Closing.** 1. Stop taking messages; if the connection number is stale or the channel is not ready, skip to 4. 2. Queue releases for held keys and buttons. 3. In the same turn `flush_future` on the inputs channel, 200 ms at most. 4. The closing steps of 10.4. 5. Signal done; `Drop` waits for it, 300 ms at most. The held record is not cleared on this path. `ConnectionGuard` ends the slot on every exit.
+
+**Modifiers for the start releases:** 0x2a, 0x36, 0x1d, 0x11d, 0x38, 0x138, 0x15b, 0x15c.
+
+**Buttons.** SPICE has one call for each button: compare the held mask with the new one, bit by bit.
+
 ## Tasks & Acceptance
 
-- [ ] 1. Crate `remote_input`: move the file, rename `Vnc*` to `RemoteInput`, `InputSlot`, `InputRegistry`; `VncInput::Key.keysym` becomes `code`. One commit without behaviour change; all VNC tests pass. The next commit adds `Motion { dx, dy }` (coalesced by adding) and the pointer mode in the slot (`Absolute` by default, `set_pointer_mode(gen, ..)`, ignored when stale), with tests.
-- [ ] 2. `windowing/src/pc_scancode.rs`: winit `KeyCode` to set 1 code. K1-K5, table tests including no two keys with the same code.
-- [ ] 3. `RemoteSink` (from `vnc_sink.rs`) with `Protocol`: K6, M1-M3, M6, M7, R3 through the real trait methods, for SPICE; the VNC tests unchanged. In relative mode a full channel returns `Err(Full)`, so the window keeps the motion.
-- [ ] 4. `spice_client`: `SpiceTarget.input: Option<(Arc<InputSlot>, u64)>`; connect the inputs channel only when it is set; start releases then `go_online` when that channel opens **and** the mouse mode is known; stop releases in the closing sequence of 10.4, before the sockets are shut down, with at most 250 ms for them to be written; M4. Receive with a future on the GLib context, not a polling timer.
-- [ ] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind, slot per source (key with the kind in it, I3), I2.
-- [ ] 6. `spice_client/tests/qemu.rs`, ignored: the guest prints each input event on its serial port. K1, K2, M1, M2, M4, M6-M8, R1, R2 checked there; M3 with QMP `device_del`/`device_add` of the tablet.
+- [ ] 1a. Crate `remote_input` (root members; tokio with `sync` only): move the file, rename `Vnc*` to `RemoteInput`, `InputSlot`, `InputRegistry`; `Key.keysym` becomes `code`. No behaviour change, all VNC tests pass.
+- [ ] 1b. `Motion { dx, dy }` (coalesced by adding; the VNC driver ignores it) and the pointer mode in the slot (`Absolute` by default, `set_pointer_mode(gen, ..)`, ignored when stale), with tests.
+- [ ] 2. `windowing/src/pc_scancode.rs`: K1-K5, table tests, no two keys with one code (`KeyCode::Meta` unmapped; Pause's private code apart).
+- [ ] 3. `RemoteSink` (from `vnc_sink.rs`) with `Protocol`: K6, M1-M3, M6, M7, R3, R5 through the real trait methods for SPICE; the VNC tests unchanged. One report sends motion, then buttons, then wheel, and remembers what was accepted, so a retry after `Err(Full)` repeats nothing. The last absolute position is remembered in both modes.
+- [ ] 4a. `spice_client/src/input.rs`: a pure translator from messages to a list of library calls. Unit tests: K1, K4, M1-M3, M6-M9, R1, R4, stale connection numbers, held record.
+- [ ] 4b. Channel wiring in the opening order, a future on the GLib context instead of polling, `note_received` for every message (without it moves are refused for good after 32). I1, I4.
+- [ ] 4c. Pointer drawing: M4, M5.
+- [ ] 4d. Closing order: R2, including a program that drops the provider and exits at once.
+- [ ] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind; one `input_slot_key()` used on both sides, VNC's key unchanged, SPICE's with `spice:` in front; `active_target_is_vnc` covers SPICE too; I2, I3.
+- [ ] 6. Guest: load the PS/2 mouse module, close and forget removed inputs. Then `spice_client/tests/qemu.rs`, ignored, checked on the guest's serial log: K1, K2, M1, M2, M4-M9, R1, R2, R5, I5; M3 starts with a USB mouse and a tablet and removes and adds the tablet by QMP.
 
 **Acceptance:** all tests pass, VNC's included; the guest log shows no key or button left down after R1, R2, R5.
 
 ## Change Log
+
+- 2026-12-22: Helium and Opus plan reviews folded in.
