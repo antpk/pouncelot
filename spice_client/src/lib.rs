@@ -17,8 +17,6 @@
 
 mod events;
 pub mod glib_thread;
-// Used from task 4b on.
-#[cfg_attr(not(test), allow(dead_code))]
 mod input;
 mod pacing;
 pub mod picture;

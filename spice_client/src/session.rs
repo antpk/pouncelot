@@ -7,19 +7,23 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glib::object::ObjectExt as _;
 use glib::ControlFlow;
 use glib::Priority;
 use glib::SourceId;
+use remote_input::{ConnectionGuard, InputSlot, PointerMode};
 use spice_client_glib::prelude::{Cast, ChannelExt, SocketExt};
 use spice_client_glib::{
-    Channel, ChannelEvent, CursorChannel, DisplayChannel, MainChannel, Session, SessionMigration,
+    Channel, ChannelEvent, CursorChannel, DisplayChannel, InputsChannel, MainChannel, Session,
+    SessionMigration,
 };
 
 use crate::events::{session_error, Context};
 use crate::glib_thread::GlibThreadError;
+use crate::input::{Call, InputSide, InputState, Translator};
 use crate::pacing::Pace;
 use crate::picture::{Monitor, Rect};
 use crate::screen::{Frame, Screen};
@@ -104,6 +108,8 @@ struct Inner {
     pace: RefCell<Option<(Instant, SourceId)>>,
     /// The picture, pointer and pacing of this session (plan 3e-1).
     screen: RefCell<Screen>,
+    /// The input of this session; `None` keeps it view-only (story 10.5).
+    input: Option<InputSide>,
     on_frame: OnFrame,
     on_connected: OnConnected,
     on_end: RefCell<Option<OnEnd>>,
@@ -118,16 +124,18 @@ thread_local! {
 }
 
 /// Start one session and return its handle. `ca` holds the CA bytes the
-/// caller read from the target's `ca_file`; `on_frame` runs on the
-/// `spice-glib` thread for every frame that goes out, never after a
-/// close; `on_connected` runs once on the `spice-glib` thread when the
-/// display channel opens; `on_end` runs at most once, on the
-/// `spice-glib` thread, when the session ends by itself — never after
-/// the handle was dropped.
+/// caller read from the target's `ca_file`; `input` is the input slot,
+/// its connection number and its guard (story 10.5) — `None` keeps the
+/// session view-only; `on_frame` runs on the `spice-glib` thread for
+/// every frame that goes out, never after a close; `on_connected` runs
+/// once on the `spice-glib` thread when the display channel opens;
+/// `on_end` runs at most once, on the `spice-glib` thread, when the
+/// session ends by itself — never after the handle was dropped.
 pub(crate) fn open(
     target: SpiceTarget,
     ca: Option<Vec<u8>>,
     limits: Limits,
+    input: Option<(Arc<InputSlot>, u64, ConnectionGuard)>,
     on_frame: impl Fn(Frame) + Send + 'static,
     on_connected: impl Fn() + Send + 'static,
     on_end: impl FnOnce(SpiceError) + Send + 'static,
@@ -139,6 +147,7 @@ pub(crate) fn open(
             target,
             ca,
             limits,
+            input,
             Box::new(on_frame),
             Box::new(on_connected),
             Box::new(on_end),
@@ -149,11 +158,15 @@ pub(crate) fn open(
 
 /// The start, on the `spice-glib` thread: set the session up, put it in
 /// [`SESSIONS`], connect the signals, arm the first limit, then connect.
+// The session setup takes the input alongside the three callbacks; the
+// argument count is the price of keeping every call on this thread.
+#[allow(clippy::too_many_arguments)]
 fn start_session(
     id: u64,
     target: SpiceTarget,
     ca: Option<Vec<u8>>,
     limits: Limits,
+    input: Option<(Arc<InputSlot>, u64, ConnectionGuard)>,
     on_frame: OnFrame,
     on_connected: OnConnected,
     on_end: OnEnd,
@@ -182,6 +195,17 @@ fn start_session(
     session.set_enable_smartcard(false);
     session.set_gl_scanout(false);
 
+    // The inputs live on this thread only: the channel is a GObject.
+    let input = input.map(|(slot, gen, guard)| InputSide {
+        slot: Arc::clone(&slot),
+        gen,
+        guard: RefCell::new(Some(guard)),
+        translator: RefCell::new(Translator::new(Arc::clone(&slot), gen)),
+        channel: RefCell::new(None),
+        rx: RefCell::new(None),
+        state: Cell::new(InputState::Waiting),
+    });
+
     let inner = Rc::new(Inner {
         id,
         session,
@@ -198,6 +222,7 @@ fn start_session(
         timer: RefCell::new(None),
         pace: RefCell::new(None),
         screen: RefCell::new(Screen::new(target.max_fps)),
+        input,
         on_frame,
         on_connected,
         on_end: RefCell::new(Some(on_end)),
@@ -238,7 +263,8 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     let id = ChannelExt::channel_id(channel);
     let keep = channel.is::<MainChannel>()
         || (channel.is::<DisplayChannel>() && id == 0)
-        || (channel.is::<CursorChannel>() && id == 0);
+        || (channel.is::<CursorChannel>() && id == 0)
+        || (inner.input.is_some() && channel.is::<InputsChannel>() && id == 0);
     if !keep {
         return;
     }
@@ -251,12 +277,21 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     let weak = Rc::downgrade(inner);
     if let Some(main) = channel.downcast_ref::<MainChannel>() {
         refuse_migration(&weak, main);
+        if inner.input.is_some() {
+            connect_mouse_mode(&weak, main);
+        }
     }
     if let Some(display) = channel.downcast_ref::<DisplayChannel>() {
         connect_display(&weak, display);
     }
     if let Some(cursor) = channel.downcast_ref::<CursorChannel>() {
         connect_cursor(&weak, cursor);
+    }
+    if let Some(inputs) = channel.downcast_ref::<InputsChannel>() {
+        if let Some(input) = inner.input.as_ref() {
+            // Kept for [`apply`]; the events come through `channel_event`.
+            *input.channel.borrow_mut() = Some(inputs.clone());
+        }
     }
     ChannelExt::connect_channel_event(channel, move |channel, event| {
         if let Some(inner) = weak.upgrade() {
@@ -265,6 +300,11 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     });
     if !channel.is::<MainChannel>() {
         // The session connects the main channel itself.
+        if channel.is::<InputsChannel>() {
+            // Read-only blocks the library's lock-state send while the
+            // channel connects; the Opened idle clears it again (plan 4b).
+            inner.session.set_read_only(true);
+        }
         ChannelExt::connect(channel);
     }
 }
@@ -319,6 +359,9 @@ fn connect_display(weak: &Weak<Inner>, display: &DisplayChannel) {
             // No primary: nothing to do.
             None => {}
         }
+        // A picture that arrives after the inputs opened is the last
+        // thing the slot waits for (story 10.5, task 4b).
+        try_go_online(&inner);
     });
     let destroy_weak = weak.clone();
     display.connect_display_primary_destroy(move |_| {
@@ -542,6 +585,10 @@ fn cancel_pace_timer(inner: &Rc<Inner>) {
 /// mode makes the server report moves with a tablet too (plan C1).
 const MOUSE_MODE_SERVER: i32 = 1;
 
+/// The SPICE mouse mode the client sends absolute positions in (plan
+/// 4b): the slot takes them then.
+const MOUSE_MODE_CLIENT: i32 = 2;
+
 /// The `channel-event` handler of a kept channel (plan rows L3, L4,
 /// P12, C1): the Opened events drive the answer limits, the cursor
 /// channel never ends the session, and every other event goes through
@@ -558,10 +605,13 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
                 arm_timer(inner, inner.limits.display, "the server opened no display");
             }
             // Ask for the server mouse mode: only in this mode the
-            // server reports pointer moves (plan C1). No borrow is
-            // held during this call.
-            if let Some(main) = channel.downcast_ref::<MainChannel>() {
-                main.request_mouse_mode(MOUSE_MODE_SERVER);
+            // server reports pointer moves (plan C1). With an input
+            // slot the library asks for client mode by itself. No
+            // borrow is held during this call.
+            if inner.input.is_none() {
+                if let Some(main) = channel.downcast_ref::<MainChannel>() {
+                    main.request_mouse_mode(MOUSE_MODE_SERVER);
+                }
             }
         } else if channel.is::<DisplayChannel>() {
             inner.display_open.set(true);
@@ -570,6 +620,24 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
             (inner.on_connected)();
             cancel_timer(inner);
             log::debug!("the display channel is open");
+        } else if channel.is::<InputsChannel>() {
+            inputs_opened_later(inner);
+        }
+        return;
+    }
+    if channel.is::<InputsChannel>() {
+        // The inputs channel never ends the session: it goes offline on
+        // its own, and the picture goes on (story 10.5, task 4b).
+        match event {
+            ChannelEvent::Closed
+            | ChannelEvent::ErrorConnect
+            | ChannelEvent::ErrorTls
+            | ChannelEvent::ErrorLink
+            | ChannelEvent::ErrorAuth
+            | ChannelEvent::ErrorIo => {
+                input_off(inner, &format!("the inputs channel reported {event:?}"));
+            }
+            _ => {}
         }
         return;
     }
@@ -599,6 +667,169 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
     if let Some(error) = session_error(event, context) {
         end(inner, error);
     }
+}
+
+/// The slot pointer mode of a reported mouse mode; `None` for a mode
+/// that is neither server (1) nor client (2) (story 10.5, task 4b).
+fn pointer_mode_of(mode: i32) -> Option<PointerMode> {
+    match mode {
+        MOUSE_MODE_CLIENT => Some(PointerMode::Absolute),
+        MOUSE_MODE_SERVER => Some(PointerMode::Relative),
+        _ => None,
+    }
+}
+
+/// The main channel of the session, cloned out of [`Inner::channels`],
+/// so no borrow is held during the calls made with it.
+fn find_main_channel(inner: &Rc<Inner>) -> Option<MainChannel> {
+    inner
+        .channels
+        .borrow()
+        .iter()
+        .find_map(|c| c.downcast_ref::<MainChannel>())
+        .cloned()
+}
+
+/// The inputs channel opened: an idle runs after the handler, because
+/// the library calls must not run inside the signal handler (story
+/// 10.5, task 4b).
+fn inputs_opened_later(inner: &Rc<Inner>) {
+    let weak = Rc::downgrade(inner);
+    glib::idle_add_local_once(move || {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        inputs_opened(&inner);
+    });
+}
+
+/// What the inputs-opened idle does: read-only is cleared, client mouse
+/// mode is asked for, the state moves to `Opened`, and the slot comes
+/// online when the rest is ready too (story 10.5, task 4b).
+fn inputs_opened(inner: &Rc<Inner>) {
+    let Some(input) = inner.input.as_ref() else {
+        return;
+    };
+    if input.state.get() != InputState::Waiting {
+        // The channel went offline before the idle ran.
+        return;
+    }
+    // No borrow is held during either library call.
+    inner.session.set_read_only(false);
+    if let Some(main) = find_main_channel(inner) {
+        main.request_mouse_mode(MOUSE_MODE_CLIENT);
+    }
+    input.state.set(InputState::Opened);
+    try_go_online(inner);
+}
+
+/// Bring the slot online when everything is ready (story 10.5, task
+/// 4b): the inputs channel opened, the server reports a mouse mode and
+/// the screen has a picture. Called from the inputs-opened idle, the
+/// primary create and the mouse-mode notify; it does nothing else.
+fn try_go_online(inner: &Rc<Inner>) {
+    let Some(input) = inner.input.as_ref() else {
+        return;
+    };
+    if inner.closed.get() || input.state.get() != InputState::Opened {
+        return;
+    }
+    let Some(main) = find_main_channel(inner) else {
+        return;
+    };
+    // No borrow is held during any of these calls.
+    let Some(mode) = pointer_mode_of(main.mouse_mode()) else {
+        return;
+    };
+    let Some(shown) = inner.screen.borrow().shown() else {
+        return;
+    };
+    input.slot.set_pointer_mode(input.gen, mode);
+    let calls = input.translator.borrow_mut().start(mode, shown);
+    apply(inner, &calls);
+    match input.slot.go_online(input.gen) {
+        None => input_off(inner, "the input generation is stale"),
+        Some(rx) => {
+            *input.rx.borrow_mut() = Some(rx);
+            input.state.set(InputState::Online);
+            log::debug!("the SPICE input is online");
+        }
+    }
+}
+
+/// One [`InputsChannel`] call for every [`Call`] (story 10.5, task 4b).
+/// The channel is cloned out first: no borrow is held during a call
+/// into the library.
+fn apply(inner: &Rc<Inner>, calls: &[Call]) {
+    let Some(input) = inner.input.as_ref() else {
+        return;
+    };
+    let Some(channel) = input.channel.borrow().clone() else {
+        return;
+    };
+    for call in calls {
+        match *call {
+            Call::KeyPress(code) => channel.key_press(code),
+            Call::KeyRelease(code) => channel.key_release(code),
+            Call::Position { x, y, mask } => channel.position(x, y, 0, mask as i32),
+            Call::Motion { dx, dy, mask } => channel.motion(dx, dy, mask as i32),
+            Call::ButtonPress { button, mask } => channel.button_press(button, mask as i32),
+            Call::ButtonRelease { button, mask } => channel.button_release(button, mask as i32),
+        }
+    }
+}
+
+/// The inputs are off for the rest of the session (story 10.5, task
+/// 4b): the guard ends the slot, one warn line, and the server mouse
+/// mode comes back so the pointer is still shown right. Once only.
+fn input_off(inner: &Rc<Inner>, reason: &str) {
+    let Some(input) = inner.input.as_ref() else {
+        return;
+    };
+    if input.state.get() == InputState::Off {
+        return;
+    }
+    input.state.set(InputState::Off);
+    // Taken and dropped: the slot refuses input as offline from now on.
+    *input.guard.borrow_mut() = None;
+    log::warn!("SPICE keyboard and mouse are off: {reason}; the picture goes on");
+    // No borrow is held during this call.
+    if let Some(main) = find_main_channel(inner) {
+        main.request_mouse_mode(MOUSE_MODE_SERVER);
+    }
+}
+
+/// The main channel's mouse-mode notify (story 10.5, task 4b): while
+/// the slot is online the new mode is recorded in it (M3), and a mode
+/// that arrives late is the last chance to bring the slot online.
+fn mouse_mode_changed(inner: &Rc<Inner>, main: &MainChannel) {
+    let Some(input) = inner.input.as_ref() else {
+        return;
+    };
+    if input.state.get() == InputState::Online {
+        if let Some(mode) = pointer_mode_of(main.mouse_mode()) {
+            input.slot.set_pointer_mode(input.gen, mode);
+        }
+    }
+    try_go_online(inner);
+}
+
+/// Connect the main channel's mouse-mode notify, only with an input
+/// slot (story 10.5, task 4b).
+fn connect_mouse_mode(weak: &Weak<Inner>, main: &MainChannel) {
+    let notify_weak = weak.clone();
+    main.connect_mouse_mode_notify(move |main| {
+        let Some(inner) = notify_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        mouse_mode_changed(&inner, main);
+    });
 }
 
 /// How long the teardown waits before it looks at the channels again: a
@@ -679,6 +910,13 @@ fn mark_closed(inner: &Rc<Inner>) -> bool {
     }
     cancel_timer(inner);
     cancel_pace_timer(inner);
+    // The caller ended the session: the slot ends with the guard, and
+    // there is no warning — the picture went down on purpose (story
+    // 10.5, task 4b).
+    if let Some(input) = inner.input.as_ref() {
+        *input.guard.borrow_mut() = None;
+        input.state.set(InputState::Off);
+    }
     true
 }
 
@@ -848,7 +1086,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), |_frame| {}, || {}, move |error| {
+        let handle = open(target(port), None, Limits::default(), None, |_frame| {}, || {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -873,7 +1111,7 @@ mod tests {
             display: Duration::from_secs(10),
         };
         let handle =
-            open(target(port), None, limits, |_frame| {}, || {}, move |error| {
+            open(target(port), None, limits, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -896,7 +1134,7 @@ mod tests {
     fn drop_while_connecting(target: SpiceTarget, notes_rx: Receiver<Note>, delay_ms: u64) {
         let (tx, rx) = mpsc::channel();
         let handle =
-            open(target, None, Limits::default(), |_frame| {}, || {}, move |error| {
+            open(target, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -969,6 +1207,7 @@ mod tests {
                 target(port),
                 None,
                 limits,
+                None,
                 |_frame| {},
                 || {},
                 move |error| {
@@ -1032,7 +1271,7 @@ mod tests {
             max_fps: 30,
         };
         let handle =
-            open(both, None, Limits::default(), |_frame| {}, || {}, move |error| {
+            open(both, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1070,7 +1309,7 @@ mod tests {
         let (port, _listener) = closing_listener();
         let (tx, rx) = mpsc::channel();
         let handle =
-            open(target(port), None, Limits::default(), |_frame| {}, || {}, move |error| {
+            open(target(port), None, Limits::default(), None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1102,7 +1341,7 @@ mod tests {
         let (port, _listener) = silent_listener(notes_tx);
         let (tx, rx) = mpsc::channel();
         let handle =
-            open(target(port), None, Limits::default(), |_frame| {}, || {}, move |error| {
+            open(target(port), None, Limits::default(), None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1150,6 +1389,7 @@ mod tests {
             timer: RefCell::new(None),
             pace: RefCell::new(None),
             screen: RefCell::new(Screen::new(max_fps)),
+            input: None,
             on_frame: Box::new(move |frame| {
                 let _ = tx.send(frame);
             }),

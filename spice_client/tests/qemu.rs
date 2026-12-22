@@ -11,12 +11,14 @@
 //! Run with: `cargo test -p spice_client --test qemu -- --ignored`
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use remote_input::{InputSendError, InputSlot, PointerMode, RemoteInput};
 use spice_client::{SpiceError, SpiceProvider, SpiceTarget};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -259,6 +261,25 @@ impl Guest {
             ca_file: None,
             max_fps: 30,
         })
+    }
+
+    /// A [`SpiceProvider`] with an input slot against this guest (story
+    /// 10.5, task 4b): the slot and the connection number it began.
+    fn connect_with_input(&self) -> (SpiceProvider, Arc<InputSlot>, u64) {
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        let provider = SpiceProvider::connect_with_input(
+            SpiceTarget {
+                host: "127.0.0.1".to_string(),
+                port: Some(self.spice_port),
+                tls_port: None,
+                password: None,
+                ca_file: None,
+                max_fps: 30,
+            },
+            Some((Arc::clone(&slot), gen)),
+        );
+        (provider, slot, gen)
     }
 }
 
@@ -812,4 +833,46 @@ fn d1_dropping_while_connected_is_quick_and_quiet() {
 
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(handle.last_error(), None, "a clean drop recorded an error");
+}
+
+/// I1: a session with an input slot brings the slot online, and
+/// dropping the provider takes it offline again (story 10.5, task 4b).
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn i1_input_comes_online_and_ends_with_the_provider() {
+    let guest = Guest::start();
+    let (mut provider, slot, gen) = guest.connect_with_input();
+
+    // Frames keep the session going while the slot comes online.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() {
+        assert!(Instant::now() < deadline, "the slot never came online");
+        let _ = provider.next_frame_rgba();
+    }
+
+    // The guest has a tablet: the pointer mode becomes absolute.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.pointer_mode() != PointerMode::Absolute {
+        assert!(
+            Instant::now() < deadline,
+            "the pointer mode never became absolute"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Dropping the provider ends the session: input is refused.
+    drop(provider);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match slot.try_send(gen, RemoteInput::Key { code: 0x61, down: true }) {
+            Err(InputSendError::Offline) => break,
+            _ => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the slot still took input after the drop"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }

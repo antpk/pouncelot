@@ -150,6 +150,13 @@ impl Screen {
         }
     }
 
+    /// The shown area, `None` without a picture (story 10.5, task 4b:
+    /// the translator scales positions into it).
+    pub(crate) fn shown(&self) -> Option<Rect> {
+        let picture = self.picture.as_ref()?;
+        Some(picture.shown())
+    }
+
     /// What may go out at `now` (plan P4-P6).
     pub(crate) fn next(&mut self, now: Instant) -> Pace {
         self.pacer.next(now)
@@ -238,6 +245,19 @@ mod tests {
         assert!(frame.rgba.chunks_exact(4).all(|px| *px == stored(10, 20, 30)));
         // The frame went out: nothing more is owed.
         assert_eq!(screen.next(now), Pace::Idle);
+    }
+
+    /// `shown` is `None` before a create and the whole surface after it
+    /// (story 10.5, task 4b).
+    #[test]
+    fn shown_is_none_before_and_the_whole_surface_after_a_create() {
+        let mut screen = Screen::new(30);
+        assert_eq!(screen.shown(), None);
+        let now = Instant::now();
+        let bytes = color_surface(8, 6, 10, 20, 30);
+        let surf = surface(8, 6, true, &bytes);
+        screen.created(now, &surf, &[]).expect("create");
+        assert_eq!(screen.shown(), Some(full(8, 6)));
     }
 
     #[test]

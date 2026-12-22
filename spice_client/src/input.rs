@@ -2,11 +2,18 @@
 //! (story 10.5, task 4a). No GLib, no channel, no thread: task 4b drains
 //! the slot's receiver, hands the batch here, and sends the returned calls
 //! to the SPICE client on the GLib thread. Covers keys, the pointer (both
-//! modes), buttons and the wheel.
+//! modes), buttons and the wheel. The session's own input state
+//! ([`InputSide`], [`InputState`]) lives here too; it is the one part
+//! that is not pure.
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use remote_input::{coalesce, InputSlot, PointerMode, RemoteInput, MODIFIERS, PAUSE};
+use remote_input::{
+    coalesce, ConnectionGuard, InputSlot, PointerMode, RemoteInput, MODIFIERS, PAUSE,
+};
+use spice_client_glib::InputsChannel;
+use tokio::sync::mpsc::Receiver;
 
 use crate::picture::Rect;
 
@@ -16,6 +23,8 @@ const PAUSE_CODES: [u32; 2] = [0x21d, 0x45];
 
 /// One call on the inputs channel. `mask` is the button state after the
 /// call, SPICE order: left 1, middle 2, right 4.
+// The press variants are built by the drain task (4b-1b).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     KeyPress(u32),
@@ -41,6 +50,8 @@ pub(crate) enum Call {
 }
 
 /// Push the press calls for one held code; `PAUSE` is two.
+// Built by the drain task (4b-1b).
+#[allow(dead_code)]
 fn push_press(calls: &mut Vec<Call>, code: u32) {
     let codes = if code == PAUSE { &PAUSE_CODES[..] } else { std::slice::from_ref(&code) };
     for c in codes {
@@ -80,6 +91,8 @@ fn push_button_releases(calls: &mut Vec<Call>, mask: u8) {
 /// Push the button calls that take `old` to `new` (matrix M6): releases
 /// for the bits that went away, then presses for the new ones, lowest bit
 /// first, each carrying the mask after its own change.
+// Built by the drain task (4b-1b).
+#[allow(dead_code)]
 fn push_mask_change(calls: &mut Vec<Call>, old: u8, new: u8) {
     let mut rest = old;
     for bit in [1_u8, 2, 4] {
@@ -104,6 +117,8 @@ fn push_mask_change(calls: &mut Vec<Call>, old: u8, new: u8) {
 }
 
 /// A window-relative position and the window size it is relative to.
+// Built by the drain task (4b-1b).
+#[allow(dead_code)]
 struct WindowPos {
     x: u16,
     y: u16,
@@ -113,6 +128,8 @@ struct WindowPos {
 
 /// `shown.lo + min(v * shown.size / ref, shown.size - 1)` in i64 (matrix
 /// M1); `None` when the reference is 0 or the shown size degenerate.
+// Built by the drain task (4b-1b).
+#[allow(dead_code)]
 fn scale_axis(value: i64, ref_size: u16, shown_lo: i32, shown_size: i32) -> Option<i64> {
     if ref_size == 0 || shown_size <= 0 {
         return None;
@@ -131,6 +148,8 @@ pub(crate) struct Translator {
     placed: bool,
 }
 
+// The drain task (4b-1b) and the closing sequence (4d) use the rest.
+#[allow(dead_code)]
 impl Translator {
     pub(crate) fn new(slot: Arc<InputSlot>, gen: u64) -> Self {
         Self {
@@ -344,6 +363,35 @@ impl Translator {
         }
         calls
     }
+}
+
+/// How far the input of one session got (story 10.5, task 4b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputState {
+    /// The session started; the inputs channel has not opened.
+    Waiting,
+    /// The inputs channel opened; waiting for a mouse mode and a picture.
+    Opened,
+    /// The slot is online and carries messages.
+    Online,
+    /// The inputs are off for the rest of the session.
+    Off,
+}
+
+/// The input of one session, on the `spice-glib` thread only: the inputs
+/// channel is a GObject, so none of this is `Send` (story 10.5, task 4b).
+pub(crate) struct InputSide {
+    pub(crate) slot: Arc<InputSlot>,
+    /// The connection number the slot was begun with.
+    pub(crate) gen: u64,
+    /// Taken and dropped once the inputs are off: the slot ends with it.
+    pub(crate) guard: RefCell<Option<ConnectionGuard>>,
+    pub(crate) translator: RefCell<Translator>,
+    /// The inputs channel, kept from `channel-new` on.
+    pub(crate) channel: RefCell<Option<InputsChannel>>,
+    /// The receiver `go_online` made; the drain task takes it.
+    pub(crate) rx: RefCell<Option<Receiver<RemoteInput>>>,
+    pub(crate) state: Cell<InputState>,
 }
 
 #[cfg(test)]

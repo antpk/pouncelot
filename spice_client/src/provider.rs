@@ -16,6 +16,7 @@ use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use ffmpeg_next as ffmpeg;
 use pouncelot_types::PoolBuffer;
+use remote_input::{ConnectionGuard, InputSlot};
 
 use crate::screen::Frame;
 use crate::session::{self, Limits, SessionHandle};
@@ -118,6 +119,19 @@ impl SpiceProvider {
     /// itself: a failed check or a thread that cannot start is recorded
     /// in the error slot and pushed as a `Failed` message.
     pub fn connect(target: SpiceTarget) -> Self {
+        Self::connect_with_input(target, None)
+    }
+
+    /// [`connect`] with the input of the session: `input` is the slot and
+    /// the connection number the caller's [`InputSlot::begin_connection`]
+    /// made. The guard is made first: every early return below drops it,
+    /// and the slot ends with it, so a failed check never leaves the slot
+    /// online (story 10.5, task 4b).
+    pub fn connect_with_input(target: SpiceTarget, input: Option<(Arc<InputSlot>, u64)>) -> Self {
+        let guard = input
+            .as_ref()
+            .map(|(slot, gen)| ConnectionGuard::new(Arc::clone(slot), *gen));
+        let session_input = input.zip(guard).map(|((slot, gen), guard)| (slot, gen, guard));
         let (tx, rx) = bounded(1);
         let error = Arc::new(Mutex::new(None));
         let connected = Arc::new(AtomicBool::new(false));
@@ -145,6 +159,7 @@ impl SpiceProvider {
                     target,
                     ca,
                     Limits::default(),
+                    session_input,
                     move |frame| push(&on_frame_tx, &on_frame_rx, Message::Frame(frame)),
                     move || on_connected.store(true, Ordering::Relaxed),
                     move |spice_error| {
