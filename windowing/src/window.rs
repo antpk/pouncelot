@@ -116,6 +116,19 @@ pub enum WindowCommand {
 /// allocation on the winit hot path.
 const PENDING_BUTTON_MASK_CAPACITY: usize = 8;
 
+/// R2: the status memory of a pending feed switch. `feed` is the device
+/// index of the feed the switch leaves behind; `status` is what that feed
+/// showed when the request went out, updated by a status that arrives after
+/// the request but before the capture thread's `None` erasure (such a
+/// status still belongs to the old feed); `erased` is set once that `None`
+/// arrives — after it, later pushes belong to the new feed and no longer
+/// touch this memory.
+struct PendingSwitchStatus {
+    feed: usize,
+    status: Option<NetworkFeedStatus>,
+    erased: bool,
+}
+
 pub struct WindowManager {
     config: WindowConfig,
     window: Option<Arc<winit::window::Window>>,
@@ -160,12 +173,16 @@ pub struct WindowManager {
     /// rejected switch can put it back: the capture thread publishes `None`
     /// before it can fail, and without the memory the window returns to a
     /// still-parked feed with no pill, no password request and no F12.
-    /// The index is the feed the switch leaves — a rejection's `active`
-    /// names the same feed when the capture thread keeps it, so a rejection
-    /// for a different feed never restores it (a switch that succeeded
-    /// simply leaves the memory to be replaced by the next request). `None`
-    /// (outer) = no switch pending.
-    pending_switch_status: Option<(usize, Option<NetworkFeedStatus>)>,
+    /// `feed` is the feed the switch leaves — a rejection's `active` names
+    /// the same feed when the capture thread keeps it, so a rejection for a
+    /// different feed never restores it (a switch that succeeded simply
+    /// leaves the memory to be replaced by the next request). `erased` marks
+    /// the `None` for the new feed: before it arrives, statuses still belong
+    /// to the old feed and update the memory; after it, they belong to the
+    /// new feed and are ignored here. A source-list change renumbers the
+    /// rows, so `apply_sources` drops the memory with the switch it
+    /// belonged to. `None` (outer) = no switch pending.
+    pending_switch_status: Option<PendingSwitchStatus>,
     /// An `ApplySources` command a full capture channel refused. Retried from
     /// `about_to_wait`; `switch_feed` folds its target into this command
     /// instead of overtaking it.
@@ -2724,6 +2741,20 @@ impl WindowManager {
     /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
     /// value only — no I/O on the render path.
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        // R2: while a switch is pending and the erasure for the new feed has
+        // not arrived yet, the push still belongs to the feed the switch
+        // leaves: `None` IS the erasure (mark it — later pushes belong to
+        // the new feed), `Some(s)` updates the remembered status. Once
+        // erased, nothing here touches the memory again.
+        if let Some(memory) = self.pending_switch_status.as_mut() {
+            if !memory.erased {
+                if status.is_none() {
+                    memory.erased = true;
+                } else {
+                    memory.status = status.clone();
+                }
+            }
+        }
         // R2: the window's own copy of the latest status — what a switch
         // request remembers when it keeps track of what it leaves behind.
         // Cloned: the overlay and the streaming-latch check below keep the
@@ -2980,6 +3011,11 @@ impl WindowManager {
 
         // Rebuild the window's view of the source list.
         self.device_count = new_rt.len();
+        // The switch memory is keyed by row number and the rows are
+        // renumbered here: a remembered "password needed" must not surface
+        // on another source. The apply supersedes the switch it belonged
+        // to (the capture thread stamps a new epoch), so drop it.
+        self.pending_switch_status = None;
         self.active_feed = new_active;
         let overrides: Vec<_> = new_rt.iter().map(crate::live_apply::feed_color_override).collect();
         self.set_device_matrices(overrides.iter().map(|(m, _)| *m).collect());
@@ -3141,7 +3177,11 @@ impl WindowManager {
         if self.pending_switch_status.is_some() && self.network_status.is_none() {
             return;
         }
-        self.pending_switch_status = Some((self.active_feed, self.network_status.clone()));
+        self.pending_switch_status = Some(PendingSwitchStatus {
+            feed: self.active_feed,
+            status: self.network_status.clone(),
+            erased: false,
+        });
     }
 
     pub fn switch_feed(&mut self, feed: usize) {
@@ -3304,9 +3344,9 @@ impl WindowManager {
         // before it could fail, and the feed the window returns to is still
         // parked. A rejection for a different feed than the memory belongs
         // to never restores it; the memory is spent either way.
-        if let Some((feed, status)) = self.pending_switch_status.take() {
-            if feed == active {
-                self.set_network_status(status);
+        if let Some(memory) = self.pending_switch_status.take() {
+            if memory.feed == active {
+                self.set_network_status(memory.status);
             }
         }
         true
@@ -7906,6 +7946,107 @@ mod tests {
             wm.overlay.as_ref().unwrap().network_feed_status(),
             Some(&NetworkFeedStatus::HostUnreachable),
             "the memory follows the newest request"
+        );
+    }
+
+    /// Review fix (L3): the memory is keyed by row number and survived a
+    /// change of the source list, so a "password needed" that belonged to a
+    /// removed source could surface on another source after the rows were
+    /// renumbered. An apply supersedes the switch and drops the memory.
+    #[test]
+    fn a_source_list_change_clears_the_remembered_status() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let mut cfg = two_source_config();
+        cfg.devices
+            .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+        wm.set_app_config(two_source_config());
+        wm.apply_saved_config(&cfg);
+        assert_eq!(wm.device_count, 3);
+        wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure — B opens fine, publishes nothing
+
+        // The source list is applied without A: the rows renumber (B → 0,
+        // C → 1) and the remembered password belonged to the removed A.
+        let mut without_a = cfg.clone();
+        without_a.devices.retain(|d| d.name != "A");
+        wm.apply_saved_config(&without_a);
+        assert_eq!(wm.device_count, 2);
+        assert_eq!(wm.device_names, vec!["B".to_string(), "C".to_string()]);
+        assert_eq!(wm.active_feed(), 0, "B is followed to its new row");
+
+        // A switch to C is rejected back to row 0 (B): the status is the
+        // new switch's (none), not A's password request.
+        wm.switch_feed(2);
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(wm.active_feed(), 0);
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            None,
+            "A's password request must not surface on the renumbered row"
+        );
+    }
+
+    /// Review fix (L3): a status that arrives after the switch request but
+    /// before the capture thread's `None` erasure still belongs to the feed
+    /// the switch leaves — it must update the memory, not be lost with the
+    /// erasure.
+    #[test]
+    fn a_status_between_the_request_and_the_erasure_updates_the_memory() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::Connecting)); // A connecting
+
+        wm.switch_feed(2); // A → B: remember (A, Connecting)
+        // The status that lands before the erasure still belongs to A.
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        wm.set_network_status(None); // the erasure before B can fail
+
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::PasswordNeeded),
+            "A's latest status before the erasure must survive, not the request-time one"
+        );
+    }
+
+    /// Review fix (L3): once the erasure has arrived, later pushes belong to
+    /// the new feed — a rejection back to the old feed restores the
+    /// remembered status, not one of the new feed's.
+    #[test]
+    fn statuses_after_the_erasure_belong_to_the_new_feed() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feed_switch_tx(tx);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+        wm.switch_feed(2); // A → B: remember (A, PasswordNeeded)
+        wm.set_network_status(None); // the erasure
+        // B comes up and publishes its own statuses.
+        wm.set_network_status(Some(NetworkFeedStatus::Connecting));
+        wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+
+        // B is rejected; the window returns to the still-parked A.
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert_eq!(
+            wm.overlay.as_ref().unwrap().network_feed_status(),
+            Some(&NetworkFeedStatus::PasswordNeeded),
+            "A's remembered status, not B's Streaming"
         );
     }
 

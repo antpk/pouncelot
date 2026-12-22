@@ -19,7 +19,7 @@ L1a-L1d all change `windowing/src/clipboard.rs` and are sent one at a time. No `
 - [x] **L2. A key egui saw keeps its release** (`route_panel_key`).
   Press V, press Ctrl, release V: the release is swallowed. Only a press can start a chord; a repeat or release is consumed only when its key is remembered. Remember more than one key, so that holding Ctrl+V and then pressing C keeps both. Tests for both cases.
 
-- [ ] **L3. A remembered status never reaches another source** (`pending_switch_status`).
+- [x] **L3. A remembered status never reaches another source** (`pending_switch_status`).
   Clear it in `apply_sources`. While a switch is pending, a real status that arrives before the first `None` updates the memory; after that `None`, statuses belong to the new feed and must not. Tests: the removed-source case (A waiting, switch to B, remove A, switch to C rejected: no status on B), and Connecting then PasswordNeeded before the rejection gives PasswordNeeded.
 
 - [ ] **L4. A wrong login type says so.**
