@@ -536,7 +536,9 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 /// True when `a` and `b` would build the identical capture/network pipeline:
 /// every field except the name, enable flag, colours, brightness/contrast,
 /// KVM and audio selection is equal. A field added to `ConfigDevice` later
-/// counts as a pipeline field until listed here.
+/// counts as a pipeline field until listed here. Two SPICE sources also
+/// compare their KVM on/off state, because it decides how the session is
+/// opened (story 10.5 task 5b); every other KVM field stays ignored.
 pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let mut rest = b.clone();
     rest.name = a.name.clone();
@@ -551,6 +553,14 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     rest.kvm = a.kvm.clone();
     rest.audio_enabled = a.audio_enabled;
     rest.audio_input_device = a.audio_input_device.clone();
+    // Story 10.5 task 5b: for two SPICE sources the KVM on/off state is a
+    // pipeline field — it decides whether the session claims an input slot.
+    if matches!(a.kind(), SourceKind::Spice(_)) && matches!(b.kind(), SourceKind::Spice(_)) {
+        let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
+        if kvm_on(a) != kvm_on(b) {
+            return false;
+        }
+    }
     rest == *a
 }
 
@@ -1650,6 +1660,52 @@ mod tests {
         assert!(same_pipeline_config(&a, &b));
         b.target_fps = Some(1);
         assert!(!same_pipeline_config(&a, &b));
+    }
+
+    // Story 10.5 task 5b: a SPICE source's KVM on/off state decides how
+    // its session is opened, so it counts as a pipeline change; every other
+    // KVM field — and KVM on any other kind — stays ignored.
+    #[test]
+    fn spice_kvm_on_off_is_a_pipeline_change_but_other_kvm_fields_are_not() {
+        fn spice(kvm: Option<KvmConfig>) -> ConfigDevice {
+            let mut d = dev("VM", "");
+            d.spice = Some(pouncelot_config::SpiceConfig { host: "vm".into(), ..Default::default() });
+            d.kvm = kvm;
+            d
+        }
+        fn vnc(kvm: Option<KvmConfig>) -> ConfigDevice {
+            let mut d = dev("Mac", "");
+            d.vnc = Some(pouncelot_config::VncConfig { host: "mac".into(), ..Default::default() });
+            d.kvm = kvm;
+            d
+        }
+        fn kvm_on() -> KvmConfig {
+            KvmConfig { enabled: true, ..Default::default() }
+        }
+        // (running, saved, runtime list changed?, capture-thread step)
+        let cases = [
+            // SPICE KVM off→on: the session opens differently — recreate.
+            (spice(None), spice(Some(kvm_on())), true, CaptureApply::Recreate(0)),
+            // SPICE toggle_window alone: not a pipeline field — retarget.
+            (
+                spice(Some(kvm_on())),
+                spice(Some(KvmConfig { enabled: true, toggle_window: 2.5, ..Default::default() })),
+                false,
+                CaptureApply::Retarget(0),
+            ),
+            // The same KVM change on a VNC source stays ignored — retarget.
+            (vnc(None), vnc(Some(kvm_on())), false, CaptureApply::Retarget(0)),
+        ];
+        for (old_dev, new_dev, list_changed, step) in cases {
+            let what = format!("{} → {}", old_dev.name, new_dev.name);
+            let (old, new) = (cfg(vec![old_dev]), cfg(vec![new_dev]));
+            assert_eq!(runtime_list_changed(&old, &new), list_changed);
+            assert_eq!(
+                plan_capture_apply(&old.devices, Some(0), &new.devices, Some(0)),
+                step,
+                "{what}"
+            );
+        }
     }
 
     #[test]

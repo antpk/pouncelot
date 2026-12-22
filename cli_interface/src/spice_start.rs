@@ -58,6 +58,9 @@ pub(crate) mod tests {
         pub(crate) driver_error: Option<DriverErrorHandle>,
         pub(crate) park_reconnect: bool,
         pub(crate) session_live: bool,
+        /// The registry `start` created — a test reads the slot's
+        /// generation from it (story 10.5 task 5b).
+        pub(crate) registry: InputRegistry,
     }
 
     /// Start feed 0 of `config` through `create_capture_for_feed` — the
@@ -71,12 +74,12 @@ pub(crate) mod tests {
         let app_overrides = HashMap::new();
         let mut park_reconnect = false;
         let mut session_live = false;
-        let vnc_registry = InputRegistry::new();
+        let input_registry = InputRegistry::new();
         let crate::ClaimedCapture { capture, claim } = crate::create_capture_for_feed(
             config,
             0,
             &mut network_feed,
-            &vnc_registry,
+            &input_registry,
             &mut driver_error,
             &status_tx,
             &proxy,
@@ -97,6 +100,7 @@ pub(crate) mod tests {
             driver_error,
             park_reconnect,
             session_live,
+            registry: input_registry,
         }
     }
 
@@ -242,6 +246,42 @@ pub(crate) mod tests {
             DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
             "a missing CA file never becomes trusted by retrying: {action:?}"
         );
+    }
+
+    /// Story 10.5 task 5b (row I2): starting a SPICE feed with KVM on
+    /// claims the source's input slot — the slot's connection number moves
+    /// on; with KVM off or no kvm block the session stays view-only and
+    /// the number does not. The port is closed, so the session fails
+    /// asynchronously — the claim itself happens synchronously at start.
+    #[test]
+    fn the_kvm_block_decides_whether_start_claims_the_input_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        // (what, device-level `kvm:` block, is the slot claimed?)
+        let cases = [
+            ("kvm on", "    kvm:\n      enabled: true\n", true),
+            ("kvm off", "    kvm:\n      enabled: false\n", false),
+            ("no kvm block", "", false),
+        ];
+        for (what, kvm_yaml, claims) in cases {
+            let config = spice_config(&format!(
+                "    spice:\n      host: 127.0.0.1\n      port: {port}\n      login: none\n{kvm_yaml}"
+            ));
+            // Both sides of a source compute the key through
+            // `input_slot_key` — the test uses the same function.
+            let key = config.devices[0]
+                .input_slot_key()
+                .expect("a SPICE source always has a slot key");
+            let mut started = start(&config);
+            wait_end_of_stream(&mut started.capture, "a closed port must end the session");
+            let gen = started.registry.slot_for(&key).current_gen();
+            assert_eq!(
+                gen > 0,
+                claims,
+                "{what}: the slot's generation is {gen} — claim expected: {claims}"
+            );
+        }
     }
 
     /// A listener that accepts and closes at once, three times through the

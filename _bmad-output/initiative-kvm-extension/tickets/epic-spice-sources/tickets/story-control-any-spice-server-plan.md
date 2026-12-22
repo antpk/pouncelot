@@ -106,7 +106,7 @@ Written before 10.2 is built; grep, names may have moved.
 - [x] 4b. Channel wiring in the opening order, a future on the GLib context instead of polling, `note_received` for every message (without it moves are refused for good after 32). I1, I4.
 - [x] 4c. Pointer drawing: M4, M5.
 - [x] 4d. Closing order: R2, including a program that drops the provider and exits at once.
-- [ ] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind; one `input_slot_key()` used on both sides, VNC's key unchanged, SPICE's with `spice:` in front; `active_target_is_vnc` covers SPICE too; I2, I3.
+- [x] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind; one `input_slot_key()` used on both sides, VNC's key unchanged, SPICE's with `spice:` in front; `active_target_is_vnc` covers SPICE too; I2, I3.
 - [ ] 6. Guest: load the PS/2 mouse module, close and forget removed inputs. Then `spice_client/tests/qemu.rs`, ignored, checked on the guest's serial log: K1, K2, M1, M2, M4-M9, R1, R2, R5, I5; M3 starts with a USB mouse and a tablet and removes and adds the tablet by QMP.
 
 **Acceptance:** all tests pass, VNC's included; the guest log shows no key or button left down after R1, R2, R5.
