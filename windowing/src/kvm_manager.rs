@@ -18,7 +18,7 @@ use remote_input::InputRegistry;
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
 use crate::kvm_gesture::KvmState;
-use crate::remote_sink::RemoteSink;
+use crate::remote_sink::{Protocol, RemoteSink};
 
 /// Creates the command/error channels for one target's CH9329 connection and
 /// starts the worker thread. Returns the channels plus whether the worker was
@@ -571,7 +571,7 @@ impl KvmManager {
                     TargetKvmState::new(
                         String::new(),
                         0,
-                        Box::new(RemoteSink::new(slot)),
+                        Box::new(RemoteSink::new(slot, Protocol::Vnc)),
                         error_rx,
                         true,
                         // VNC input has no serial port to claim.
