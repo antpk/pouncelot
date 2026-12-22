@@ -63,6 +63,16 @@ pub enum RemoteInput {
         /// The window height `y` is relative to (0 → ignore).
         ref_h: u16,
     },
+    /// Relative pointer motion since the last report, for a server that
+    /// takes no positions (SPICE in server mouse mode, matrix row M2). The
+    /// guest's own pointer accumulates the deltas. Coalesced by adding —
+    /// see [`coalesce`].
+    Motion {
+        /// Pixels moved right since the last report.
+        dx: i32,
+        /// Pixels moved down since the last report.
+        dy: i32,
+    },
     /// A button-mask change at the pointer position. `rfb_mask` uses the
     /// RFB bit order (left 1, middle 2, right 4), not the HID order the
     /// window sends. `pointer` carries the position the buttons belong to
@@ -93,6 +103,46 @@ pub enum RemoteInput {
     /// the button mask (a `PointerEvent` with mask 0). The driver clears
     /// the whole held set afterwards.
     ReleaseAll,
+}
+
+/// Collapse a drained batch in place: adjacent [`RemoteInput::Motion`]
+/// messages become one with their sums (saturating), adjacent
+/// [`RemoteInput::Pointer`] messages keep the last one; everything else and
+/// all order stays. The VNC driver keeps its own coalescing for pointers;
+/// this is the SPICE sink's (task 3), which also has motion to merge.
+pub fn coalesce(batch: &mut Vec<RemoteInput>) {
+    let mut out: Vec<RemoteInput> = Vec::with_capacity(batch.len());
+    for msg in batch.drain(..) {
+        match msg {
+            RemoteInput::Motion { dx, dy } => match out.last_mut() {
+                Some(RemoteInput::Motion { dx: prev_dx, dy: prev_dy }) => {
+                    *prev_dx = prev_dx.saturating_add(dx);
+                    *prev_dy = prev_dy.saturating_add(dy);
+                }
+                _ => out.push(RemoteInput::Motion { dx, dy }),
+            },
+            RemoteInput::Pointer { .. } => {
+                if matches!(out.last(), Some(RemoteInput::Pointer { .. })) {
+                    out.pop();
+                }
+                out.push(msg);
+            }
+            other => out.push(other),
+        }
+    }
+    *batch = out;
+}
+
+/// How the window sends pointer moves to a source (story 10.5 task 1b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerMode {
+    /// Absolute positions: every move carries a window position the driver
+    /// scales to the remote screen (VNC, SPICE client mouse mode).
+    #[default]
+    Absolute,
+    /// Relative motion: every move carries the delta since the last report
+    /// (SPICE server mouse mode); the server's own pointer accumulates it.
+    Relative,
 }
 
 /// A window-relative pointer position plus the window size it is relative
@@ -142,6 +192,9 @@ struct SlotState {
     held_keys: Vec<u32>,
     /// The RFB button mask that may be down (same mark-before-send rule).
     held_mask: u8,
+    /// How pointer moves reach this source; reset to
+    /// [`PointerMode::Absolute`] by every [`InputSlot::begin_connection`].
+    pointer_mode: PointerMode,
     /// The last pointer position in remote-screen coordinates, so the next
     /// connection can send its mask-0 pointer event there instead of a
     /// position the user never chose (plan P10: (0,0) can hit a macOS hot
@@ -191,6 +244,7 @@ impl InputSlot {
         state.gen = state.gen.wrapping_add(1);
         state.sender = None;
         state.queued = 0;
+        state.pointer_mode = PointerMode::Absolute;
         state.gen
     }
 
@@ -270,6 +324,22 @@ impl InputSlot {
         if state.gen == gen {
             state.last_pointer = Some((x, y));
         }
+    }
+
+    /// Set how generation `gen` sends pointer moves (story 10.5 task 1b).
+    /// No-op when `gen` is stale.
+    pub fn set_pointer_mode(&self, gen: u64, mode: PointerMode) {
+        let mut state = lock(&self.state);
+        if state.gen == gen {
+            state.pointer_mode = mode;
+        }
+    }
+
+    /// The current pointer mode. Reset to [`PointerMode::Absolute`] by
+    /// every [`InputSlot::begin_connection`]; the sink reads it per report
+    /// so a mode change on the server takes effect at the next one (M3).
+    pub fn pointer_mode(&self) -> PointerMode {
+        lock(&self.state).pointer_mode
     }
 
     /// Clear the held keys and the held mask (after everything was
@@ -673,6 +743,75 @@ mod tests {
         assert_eq!(slot.queue_load(gen2), None, "an ended connection has no live channel");
         drop(rx1);
         drop(rx2);
+    }
+
+    /// Plan task 1b: `coalesce` merges adjacent motions by adding and keeps
+    /// the last of adjacent pointers; everything else keeps its order.
+    #[test]
+    fn coalesce_is_a_table() {
+        let motion = |dx: i32, dy: i32| RemoteInput::Motion { dx, dy };
+        let pointer = |x: u16, y: u16| {
+            RemoteInput::Pointer { x, y, ref_w: 800, ref_h: 600 }
+        };
+        let key = |code: u32| RemoteInput::Key { code, down: true };
+
+        let cases: Vec<(Vec<RemoteInput>, Vec<RemoteInput>)> = vec![
+            // Adjacent motions add up.
+            (vec![motion(1, 2), motion(3, 4)], vec![motion(4, 6)]),
+            (vec![motion(-5, 7), motion(2, -2), motion(1, 1)], vec![motion(-2, 6)]),
+            // A button between two motions keeps them apart.
+            (
+                vec![motion(1, 0), key(0x61), motion(2, 0)],
+                vec![motion(1, 0), key(0x61), motion(2, 0)],
+            ),
+            // Adjacent pointers keep the last one.
+            (vec![pointer(1, 2), pointer(3, 4)], vec![pointer(3, 4)]),
+            (vec![pointer(1, 1), pointer(2, 2), pointer(3, 3)], vec![pointer(3, 3)]),
+            // Motion between pointers keeps all three.
+            (
+                vec![pointer(1, 1), motion(5, 5), pointer(2, 2)],
+                vec![pointer(1, 1), motion(5, 5), pointer(2, 2)],
+            ),
+            // i32 overflow saturates.
+            (vec![motion(i32::MAX, 0), motion(1, 0)], vec![motion(i32::MAX, 0)]),
+            (vec![motion(i32::MIN, 0), motion(-1, 0)], vec![motion(i32::MIN, 0)]),
+            // Everything else keeps its order.
+            (
+                vec![motion(1, 1), key(0x61), key(0x62), RemoteInput::Wheel { notches: 2 }],
+                vec![motion(1, 1), key(0x61), key(0x62), RemoteInput::Wheel { notches: 2 }],
+            ),
+            (vec![], vec![]),
+            (vec![key(0x61)], vec![key(0x61)]),
+        ];
+        for (input, expected) in cases {
+            let mut batch = input.clone();
+            coalesce(&mut batch);
+            assert_eq!(batch, expected, "coalesce of {input:?}");
+        }
+    }
+
+    /// Plan task 1b: the pointer mode defaults to Absolute, is set per
+    /// generation, ignores a stale generation, and resets on a new
+    /// connection.
+    #[test]
+    fn pointer_mode_lives_per_connection() {
+        let slot = InputSlot::new();
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute, "the default");
+
+        let gen = slot.begin_connection();
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute);
+        slot.set_pointer_mode(gen, PointerMode::Relative);
+        assert_eq!(slot.pointer_mode(), PointerMode::Relative, "set takes");
+
+        // A newer connection resets the mode and makes `gen` stale.
+        let newer = slot.begin_connection();
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute, "begin_connection resets");
+        slot.set_pointer_mode(gen, PointerMode::Relative);
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute, "stale set is ignored");
+
+        // The live generation can still set it.
+        slot.set_pointer_mode(newer, PointerMode::Relative);
+        assert_eq!(slot.pointer_mode(), PointerMode::Relative);
     }
 
     #[test]

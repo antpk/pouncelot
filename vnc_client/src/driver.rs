@@ -1514,6 +1514,8 @@ async fn send_input_batch(
                     break;
                 }
             }
+            // VNC has only positions.
+            RemoteInput::Motion { .. } => {}
             RemoteInput::Buttons { rfb_mask, pointer } => {
                 // The move that carried the position, if the channel was full
                 // when the buttons changed (plan P8): send it with the mask.
