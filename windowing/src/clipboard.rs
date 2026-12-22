@@ -470,10 +470,13 @@ impl ClipboardWorker {
             }
             // Move the text into this attempt; the `Err` arm puts it back.
             let (text, token) = pending;
-            let sent = {
-                let worker = self.copy.worker.as_mut().expect("worker spawned above");
-                worker.job_tx.send(SlotJob::Set { text, token })
+            // The check above spawns a worker when the slot is empty, so
+            // this is Some in practice; without a worker there is nothing
+            // to send to and the text is dropped (L1d).
+            let Some(worker) = self.copy.worker.as_mut() else {
+                return false;
             };
+            let sent = worker.job_tx.send(SlotJob::Set { text, token });
             match sent {
                 Ok(()) => {
                     if let Some(worker) = self.copy.worker.as_mut() {
@@ -484,8 +487,10 @@ impl ClipboardWorker {
                 }
                 // `SendError` carries the job back: the thread is gone.
                 Err(mpsc::SendError(job)) => {
+                    // The copy slot only sends Set jobs; anything else is
+                    // not ours to send, and the text goes with it (L1d).
                     let SlotJob::Set { text, token } = job else {
-                        unreachable!("the copy slot only sends Set jobs")
+                        return false;
                     };
                     self.copy.worker = None;
                     pending = (text, token);
@@ -497,7 +502,7 @@ impl ClipboardWorker {
                 }
             }
         }
-        unreachable!("the loop returns on every path")
+        false
     }
 
     /// Send a paste job, spawning a worker when there is none.
@@ -519,15 +524,15 @@ impl ClipboardWorker {
 
     /// Hand one paste job to the existing worker.
     fn paste_dispatch(&mut self, token: &ClipboardToken) -> bool {
-        let sent = {
-            let worker = self.paste.worker.as_mut().expect("worker spawned above");
-            worker.job_tx.send(SlotJob::Paste(token.clone())).is_ok()
+        // Callers spawn a worker when the slot is empty, so this is Some in
+        // practice; without one the job is not sent and the caller retries.
+        let Some(worker) = self.paste.worker.as_mut() else {
+            return false;
         };
+        let sent = worker.job_tx.send(SlotJob::Paste(token.clone())).is_ok();
         if sent {
-            if let Some(worker) = self.paste.worker.as_mut() {
-                worker.job_sent = true;
-                worker.in_flight_since = Some(Instant::now());
-            }
+            worker.job_sent = true;
+            worker.in_flight_since = Some(Instant::now());
         }
         sent
     }
