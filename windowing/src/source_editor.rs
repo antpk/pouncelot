@@ -1311,12 +1311,6 @@ fn render_kvm_overview_inner(
         .iter()
         .filter(|dev| dev.enabled)
         .filter_map(|dev| {
-            // SPICE is view only until story 10.5 — left out whatever
-            // its kvm block says.
-            match dev.kind() {
-                SourceKind::Spice(_) => return None,
-                SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_) => {}
-            }
             let kvm = dev.kvm.as_ref()?;
             if !kvm.enabled {
                 return None;
@@ -1326,8 +1320,8 @@ fn render_kvm_overview_inner(
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
                 // VNC input goes over the connection (story 9.3).
                 SourceKind::Vnc(_) => "network".to_string(),
-                // Filtered out above; never reached.
-                SourceKind::Spice(_) => "network".to_string(),
+                // View only until story 10.5, whatever its kvm block says.
+                SourceKind::Spice(_) => return None,
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()
