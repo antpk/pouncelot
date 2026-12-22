@@ -14,7 +14,7 @@ Each item: write the test first and see it fail, then fix.
 - [x] **R3. The request in the way, and the dead end behind it** (`overlay.rs`, `window.rs`, `vnc_editor.rs`).
   - Do not draw the centred request while the settings panel or welcome page is open (it shines through the translucent panel), nor while the error overlay shows its own centred text.
   - Login "No password": the password field is greyed out with no reason. Show a line under it: "Choose a login above to use a password".
-- [ ] **R4. F12 can select the wrong row** (`window.rs`, `active_source_row`). A disabled source with the same name and no id, listed first, wins over the id match. Two passes: by id if the active source has one; only then by name, an enabled row first. Test with that exact list, and one where the names differ but the ids match.
+- [x] **R4. F12 can select the wrong row** (`window.rs`, `active_source_row`). A disabled source with the same name and no id, listed first, wins over the id match. Two passes: by id if the active source has one; only then by name, an enabled row first. Test with that exact list, and one where the names differ but the ids match.
 - [ ] **R5. Tests that would pass without the code.**
   - `Overlay::render` output: request drawn in `PasswordNeeded`; not drawn with a capture problem, with no sources, or after the status changes.
   - The settings key with KVM on through the real key path (`handle_keyboard_input` or the function the handler calls), for `PasswordNeeded` (opens) and `LoginRefused` (does not).

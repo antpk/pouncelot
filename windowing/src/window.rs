@@ -837,18 +837,39 @@ impl WindowManager {
     /// The `full_config.devices` row of the active source, for the panel's
     /// selection (plan E4). The active feed indexes the runtime (enabled)
     /// list; the panel lists every source, disabled ones included, so the
-    /// active device is looked up there — by id when both sides carry one,
-    /// by name otherwise (`saved_source_is_current` is deliberately not
-    /// used: it refuses a source without an id). `None` when the runtime
-    /// list is empty or the active device is not in the config.
+    /// active device is looked up there. Two passes (review R4): by id when
+    /// the active source carries one; only then by name, an enabled row
+    /// first. `None` when the runtime list is empty or the active device is
+    /// not in the config. (`saved_source_is_current` is deliberately not
+    /// used: it refuses a source without an id.)
     fn active_source_row(&self) -> Option<usize> {
         let runtime = crate::live_apply::runtime_devices(&self.running_config);
         let active = runtime.get(self.active_feed)?;
-        self.full_config.devices.iter().position(|device| {
-            match (&device.id, &active.id) {
-                (Some(saved_id), Some(running_id)) => saved_id == running_id,
-                _ => device.name == active.name,
+        // R4, first pass: when the active source carries an id, match by
+        // id. The old single pass fell through to the name match for any
+        // row without one, so a disabled namesake listed earlier won the
+        // selection over the id match behind it.
+        if let Some(running_id) = active.id.as_deref() {
+            if let Some(row) = self.full_config.devices.iter().position(|device| {
+                device.id.as_deref() == Some(running_id)
+            }) {
+                return Some(row);
             }
+        }
+        // Second pass: by name, an enabled row first — a disabled namesake
+        // must not take the selection over the row the feed actually runs.
+        // With no enabled namesake, the old behaviour stands: the first row
+        // with the name, disabled or not.
+        let enabled_row = self
+            .full_config
+            .devices
+            .iter()
+            .position(|device| device.name == active.name && device.enabled);
+        enabled_row.or_else(|| {
+            self.full_config
+                .devices
+                .iter()
+                .position(|device| device.name == active.name)
         })
     }
 
@@ -9106,6 +9127,69 @@ mod tests {
         wm.active_feed = 0;
         wm.open_settings_panel(crate::settings_panel::Section::Sources);
         assert_eq!(wm.settings_panel.selected_source(), 1);
+    }
+
+    // --- R4: the id pass runs before the name pass ----------------------
+
+    /// The exact list from the review: a disabled source with the same
+    /// name and no id, listed first, used to win the selection over the
+    /// id match behind it.
+    #[test]
+    fn open_settings_panel_prefers_the_id_match_over_an_earlier_namesake() {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/stale"),
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+        ];
+        cfg.devices[0].enabled = false; // the disabled namesake carries no id
+        cfg.devices[1].id = Some("wait-1".to_string());
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(
+            wm.settings_panel.selected_source(),
+            1,
+            "the id match must win over an earlier same-named row"
+        );
+    }
+
+    /// Names differ but the ids match: the id pass still finds the row —
+    /// a source renamed in the config selects by its id.
+    #[test]
+    fn open_settings_panel_matches_by_id_when_the_names_differ() {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+            pouncelot_config::ConfigDevice::with_defaults("Other", "/dev/v4l/by-id/other"),
+        ];
+        cfg.devices[0].id = Some("wait-1".to_string());
+        cfg.devices[1].id = Some("other-1".to_string());
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        // The running config still carries the old name for the same id.
+        wm.running_config.devices[0].name = "Old name".to_string();
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    /// No ids anywhere: the name pass takes an enabled row over a
+    /// disabled namesake listed earlier.
+    #[test]
+    fn open_settings_panel_prefers_an_enabled_row_when_matching_by_name() {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/stale"),
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+        ];
+        cfg.devices[0].enabled = false; // both rows stay idless
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(
+            wm.settings_panel.selected_source(),
+            1,
+            "the enabled row the feed actually runs must win"
+        );
     }
 
     #[test]
