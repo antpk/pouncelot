@@ -1688,8 +1688,8 @@ impl SettingsPanel {
             .map(|(_, message)| message.clone());
         // Which editor this source gets: the card editor, the GameStream
         // remote editor, the VNC editor (story 9.2, task 4), or the SPICE
-        // placeholder (story 10). Exhaustive on SourceKind so a new source
-        // kind cannot silently fall into the wrong editor.
+        // editor (story 10, task 3b). Exhaustive on SourceKind so a new
+        // source kind cannot silently fall into the wrong editor.
         let editor_kind = match self.working.devices[index].kind() {
             SourceKind::Capture => SourceEditorKind::Card,
             SourceKind::GameStream(_) => SourceEditorKind::Remote,
@@ -1736,13 +1736,14 @@ impl SettingsPanel {
                             password,
                         );
                     }
-                    // Story 10: SPICE sources are edited in config.yaml
-                    // only for now; task 3b replaces this placeholder.
                     SourceEditorKind::Spice => {
-                        ui.label(
-                            egui::RichText::new("SPICE sources are edited in config.yaml for now")
-                                .size(20.0 * s)
-                                .color(OVERLAY_TEXT_DIM),
+                        changed |= crate::spice_editor::render_spice_editor(
+                            ui,
+                            s,
+                            index,
+                            dev,
+                            &mut working.secrets.store,
+                            password,
                         );
                     }
                 }
