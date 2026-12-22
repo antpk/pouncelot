@@ -316,6 +316,10 @@ pub struct WindowManager {
     /// Bumped every time a modal (settings panel or welcome page) opens or
     /// closes; a late clipboard reply from a closed modal is dropped.
     modal_session: u64,
+    /// K2: the physical key whose press was consumed as a clipboard chord;
+    /// its repeats and its release are swallowed whatever the modifiers are
+    /// by then. Cleared on modal close and on window focus loss.
+    consumed_chord_key: Option<winit::keyboard::KeyCode>,
     /// The egui widget focused after the last `run_ui`; part of the clipboard
     /// paste token, so a paste only lands in the field that asked for it.
     focused_egui_id: Option<egui::Id>,
@@ -448,6 +452,7 @@ impl WindowManager {
             pending_egui_events: Vec::new(),
             clipboard: ClipboardWorker::new(system_backend_factory()),
             modal_session: 0,
+            consumed_chord_key: None,
             focused_egui_id: None,
             full_config: pouncelot_config::AppConfig::default(),
             running_config: pouncelot_config::AppConfig::default(),
@@ -698,6 +703,8 @@ impl WindowManager {
                 self.welcome.close();
                 // A modal closing invalidates any in-flight clipboard reply.
                 self.modal_session += 1;
+                // K2: the chord memory does not outlive the modal.
+                self.consumed_chord_key = None;
             }
             crate::welcome::WelcomeAction::Start => self.begin_welcome_save(),
         }
@@ -889,6 +896,8 @@ impl WindowManager {
                 }
                 // A modal closing invalidates any in-flight clipboard reply.
                 self.modal_session += 1;
+                // K2: the chord memory does not outlive the modal.
+                self.consumed_chord_key = None;
                 info!("Settings panel closed");
             }
         }
@@ -1068,12 +1077,15 @@ impl WindowManager {
     /// Route one key event while the panel is open. Everything is the
     /// panel's: Esc asks to close, Ctrl+S saves, the rest goes to egui as key
     /// and text events. Nothing reaches local shortcuts or the KVM sink.
-    /// Returns true when a redraw is needed.
+    /// `logical` is winit's logical key (the character typed, layout-aware);
+    /// the clipboard chords match C, V and X on it. Returns true when a
+    /// redraw is needed.
     pub fn route_panel_key(
         &mut self,
         pressed: bool,
         repeat: bool,
         code: Option<winit::keyboard::KeyCode>,
+        logical: Option<&winit::keyboard::Key>,
         text: Option<&str>,
     ) -> bool {
         if !self.settings_panel.is_open() && !self.welcome.is_open() {
@@ -1112,14 +1124,28 @@ impl WindowManager {
             // Releases and repeats of Esc / Ctrl+S are ours too.
             return false;
         }
-        // Clipboard chords (plan D1-D3, D7): Ctrl+V / Shift+Insert paste,
-        // Ctrl+C / Ctrl+Insert copy, Ctrl+X / Shift+Delete cut; Alt disarms
-        // them. The chord is consumed on press, repeat and release alike so
-        // egui never sees the raw key (which would type "v" or delete); only
-        // the press acts. Copy/Cut hand egui the event and it emits the text
-        // back through the platform output; Paste asks the worker for it.
-        if let Some(chord) = classify_clipboard_chord(code, mods) {
+        // Clipboard chords (plan D1-D3, D7, K2): Ctrl+V / Shift+Insert
+        // paste, Ctrl+C / Ctrl+Insert copy, Ctrl+X / Shift+Delete cut; Alt
+        // disarms them. C, V and X match on the logical key (any case); the
+        // physical key only when the logical key is not a Latin letter.
+        //
+        // A press consumed as a chord owns its repeats and its release,
+        // whatever the modifiers are by then: egui never saw the press, so
+        // it must not see a raw "v" or delete either. A press that went to
+        // egui keeps its release.
+        let chord_key = code.is_some() && self.consumed_chord_key == code;
+        if (repeat || !pressed) && chord_key {
+            if !pressed {
+                // The release closes the chord cycle.
+                self.consumed_chord_key = None;
+            }
+            return true;
+        }
+        if let Some(chord) = classify_clipboard_chord(logical, code, mods) {
             if pressed && !repeat {
+                // Remember the physical key: its repeats and release are
+                // ours even if the modifiers change before they arrive.
+                self.consumed_chord_key = code;
                 match chord {
                     ClipboardChord::Paste => {
                         let token = self.clipboard_token();
@@ -1134,6 +1160,11 @@ impl WindowManager {
                 }
             }
             return true;
+        }
+        // A fresh press that is not a chord: forget any earlier chord memory
+        // for this key, so its release reaches egui.
+        if chord_key && pressed && !repeat {
+            self.consumed_chord_key = None;
         }
         let egui_mods = egui::Modifiers {
             alt: mods.alt_key(),
@@ -1222,6 +1253,12 @@ impl WindowManager {
                 false
             }
         }
+    }
+
+    /// K2: drop the chord memory — a key whose press was consumed as a
+    /// clipboard chord must not keep swallowing events across a focus loss.
+    pub fn clear_chord_memory(&mut self) {
+        self.consumed_chord_key = None;
     }
 
     /// Answer the panel's unsaved-changes prompt (also used by tests).
@@ -4268,7 +4305,7 @@ impl WindowAppHandler {
             };
             let pressed = event.state == winit::event::ElementState::Pressed;
             let text = event.text.as_ref().map(|t| t.as_str());
-            if self.wm.route_panel_key(pressed, event.repeat, code, text) {
+            if self.wm.route_panel_key(pressed, event.repeat, code, Some(&event.logical_key), text) {
                 self.frame_dirty = true;
                 if let Some(window) = &self.wm.window {
                     window.request_redraw();
@@ -4632,6 +4669,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // Track whether the Pouncelot window has focus.
                 // The triple-Ctrl gesture only fires when this is true.
                 debug!("Window focused: {}", focused);
+
+                // K2: a focus loss ends any chord cycle — a key whose press
+                // was consumed as a chord must not keep swallowing the
+                // events that arrive after the window lost focus.
+                if !*focused {
+                    self.wm.clear_chord_memory();
+                }
                 
                 // Bug 3: Release keys on focus loss while KVM is Active to prevent stuck modifiers.
                 if !*focused && self.wm.kvm_active_state() {
@@ -8198,8 +8242,8 @@ mod tests {
             (KeyCode::ControlRight, None),
             (KeyCode::KeyA, Some("a")),
         ] {
-            assert!(wm.route_panel_key(true, false, Some(code), text));
-            assert!(wm.route_panel_key(false, false, Some(code), None));
+            assert!(wm.route_panel_key(true, false, Some(code), None, text));
+            assert!(wm.route_panel_key(false, false, Some(code), None, None));
         }
         assert!(wm.settings_panel_open(), "none of these closes or quits");
         assert!(!wm.list_menu.is_open(), "F2/F3 do not open lists over the panel");
@@ -8221,8 +8265,8 @@ mod tests {
 
         // F-keys and Tab never reach egui (no mapping / no focus move): they
         // become the binding.
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::F6), None));
-        assert!(wm.route_panel_key(false, false, Some(KeyCode::F6), None));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::F6), None, None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::F6), None, None));
         assert_eq!(wm.settings_panel.working().input.app_menu_key, "F6");
         assert!(wm.settings_panel.is_dirty());
         assert!(!wm.settings_panel.is_capturing());
@@ -8230,20 +8274,20 @@ mod tests {
 
         // Esc while armed cancels the capture; the panel stays open.
         wm.settings_panel.arm_capture(crate::settings_sections::Binding::CycleNext);
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(wm.settings_panel_open() && !wm.settings_panel.is_capturing());
         assert!(!wm.settings_panel.is_confirming());
         assert_eq!(wm.settings_panel.working().input.cycling.next_key, "Tab");
 
         // Tab binds too, without moving egui focus.
         wm.settings_panel.arm_capture(crate::settings_sections::Binding::CyclePrev);
-        wm.route_panel_key(true, false, Some(KeyCode::Tab), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Tab), None, None);
         assert_eq!(wm.settings_panel.working().input.cycling.prev_key, "Tab");
         assert!(wm.pending_egui_events.is_empty());
         assert_eq!(sink.take(), Vec::<Call>::new());
 
         // Disarmed: Esc is the panel's again.
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(wm.settings_panel.is_confirming(), "dirty panel asks before closing");
     }
 
@@ -8255,18 +8299,18 @@ mod tests {
         wm.settings_panel.working_mut().input.cursor_dot = false;
         wm.settings_panel.mark_edited();
 
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(wm.settings_panel_open() && wm.settings_panel.is_confirming());
         wm.confirm_settings_prompt(ConfirmChoice::KeepEditing);
         assert!(wm.settings_panel_open() && wm.settings_panel.is_dirty());
 
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         wm.confirm_settings_prompt(ConfirmChoice::Discard);
         assert!(!wm.settings_panel_open());
 
         // Clean: Esc closes at once.
         wm.open_settings_panel(Section::Display);
-        wm.route_panel_key(true, false, Some(KeyCode::Escape), None);
+        wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None);
         assert!(!wm.settings_panel_open());
     }
 
@@ -8278,14 +8322,150 @@ mod tests {
         wm.input_manager_mut()
             .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
         // Clean: nothing to save, still consumed.
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), None, Some("s")));
         assert!(wm.pending_egui_events.is_empty());
         wm.settings_panel.working_mut().input.cursor_dot = false;
         wm.settings_panel.mark_edited();
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), Some("s")));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyS), None, Some("s")));
         assert!(wm.pending_egui_events.is_empty(), "Ctrl+S is not typed into a field");
         assert_eq!(sink.take(), Vec::<Call>::new());
         assert!(wm.settings_panel.is_dirty(), "the save is only requested, not wired yet");
+    }
+
+    // ---- Clipboard chord swallowing (review K2) ----
+
+    /// A WindowManager whose clipboard is a fake backend: automated tests
+    /// must never touch the real clipboard.
+    fn wm_with_fake_clipboard() -> WindowManager {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        let fake = crate::clipboard::FakeClipboard::new(Some("host".into()), None);
+        let factory: crate::clipboard::BackendFactory =
+            Arc::new(move || Ok(Box::new(fake.clone())));
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        wm
+    }
+
+    #[test]
+    fn chord_press_owns_its_repeats_and_release() {
+        // K2: Ctrl+V held, Ctrl released first, then more repeats and the
+        // release: no text and no key event reaches egui at any point.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let plain = crate::input::ModifiersState::new(false, false, false, false);
+        let v = winit::keyboard::Key::Character("v".into());
+
+        // Ctrl held, V pressed: the paste chord is consumed (the request
+        // goes to the fake clipboard; nothing reaches egui).
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        // Ctrl released first; V still held: repeats arrive without Ctrl.
+        wm.input_manager_mut().update_modifiers(plain);
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        // The release, also without Ctrl: swallowed, the cycle ends.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        // No text and no key event: egui saw neither the press nor the release.
+        assert!(
+            !wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })),
+            "egui saw a raw chord key: {:?}",
+            wm.pending_egui_events
+        );
+        // The release cleared the memory: a plain V now types.
+        wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v"));
+        assert!(
+            wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(t) if t == "v")),
+            "after the cycle a plain V must reach egui"
+        );
+    }
+
+    #[test]
+    fn shift_delete_cycle_is_swallowed_too() {
+        // K2: Shift+Delete — same pattern: the press is consumed as Cut;
+        // Shift released first; repeats and the release are swallowed.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let shift = crate::input::ModifiersState::new(true, false, false, false);
+        let plain = crate::input::ModifiersState::new(false, false, false, false);
+        let del = winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete);
+
+        wm.input_manager_mut().update_modifiers(shift);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Delete), Some(&del), None));
+        assert_eq!(
+            wm.pending_egui_events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Cut))
+                .count(),
+            1,
+            "the press acts once"
+        );
+        // Shift released first; repeats without Shift.
+        wm.input_manager_mut().update_modifiers(plain);
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::Delete), Some(&del), None));
+        assert!(wm.route_panel_key(true, true, Some(KeyCode::Delete), Some(&del), None));
+        // The release: swallowed.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::Delete), Some(&del), None));
+        // Still exactly one Cut, and no raw key or text reached egui.
+        assert_eq!(
+            wm.pending_egui_events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Cut))
+                .count(),
+            1
+        );
+        assert!(!wm.pending_egui_events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })));
+    }
+
+    #[test]
+    fn a_key_that_went_to_egui_keeps_its_release() {
+        // K2: the swallow memory belongs to a chord press only. A plain key
+        // press went to egui; its release must reach egui too.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        wm.input_manager_mut()
+            .update_modifiers(crate::input::ModifiersState::new(false, false, false, false));
+        let a = winit::keyboard::Key::Character("a".into());
+        // Press: egui's (key event + text).
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), Some(&a), Some("a")));
+        // Release: also egui's.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyA), Some(&a), None));
+        assert!(
+            wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: false, .. })),
+            "the release of a key egui saw must reach it: {:?}",
+            wm.pending_egui_events
+        );
+    }
+
+    #[test]
+    fn chord_memory_clears_on_modal_close_and_focus_loss() {
+        // K2: the memory does not outlive the modal; focus loss drops it too.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.input_manager_mut()
+            .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
+        let v = winit::keyboard::Key::Character("v".into());
+        wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v"));
+        assert_eq!(wm.consumed_chord_key, Some(KeyCode::KeyV));
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.settings_panel_open());
+        assert_eq!(wm.consumed_chord_key, None, "modal close clears the chord memory");
+        // Focus loss: the WindowManager method the Focused(false) arm calls.
+        wm.consumed_chord_key = Some(KeyCode::KeyV);
+        wm.clear_chord_memory();
+        assert_eq!(wm.consumed_chord_key, None);
     }
 
     #[test]
@@ -8297,9 +8477,9 @@ mod tests {
         sink.take();
         // Esc does not close the welcome screen; Ctrl+S is not a shortcut;
         // keys go to egui, never to local shortcuts or the KVM sink.
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::Escape), None));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Escape), None, None));
         assert!(wm.welcome_open());
-        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), Some("a")));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyA), None, Some("a")));
         assert!(!wm.pending_egui_events.is_empty(), "keys reach egui text fields");
         assert_eq!(sink.take(), Vec::<Call>::new());
         // Start with nothing chosen does nothing.

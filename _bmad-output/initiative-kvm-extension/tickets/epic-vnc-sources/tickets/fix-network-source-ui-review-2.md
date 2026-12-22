@@ -10,7 +10,7 @@ Each item: test first, see it fail, then fix.
   - Abandoned workers: keep their `JoinHandle`s, drop those where `is_finished()`, and count only the rest against `MAX_ABANDONED_WORKERS`.
   - `FakeClipboard`, `FakeState` under `#[cfg(test)]`. Use `thread::Builder::spawn` and handle its error: `thread::spawn` panics.
   - Tests: factory runs on another thread (compare thread ids); a cut during a hung paste arrives; a cancelled worker does not write after it is released; the cap opens again once the stuck threads end (the present cap test must block every worker); newest of three quick copies wins.
-- [ ] **K2. Chords** (`clipboard.rs`, `window.rs` `route_panel_key`).
+- [x] **K2. Chords** (`clipboard.rs`, `window.rs` `route_panel_key`).
   - Remember the physical key whose press was consumed as a chord and swallow its repeats and release whatever the modifiers are by then. Do not swallow the release of a key whose press went to egui. Clear on modal close and on window focus loss.
   - Match C, V and X on the logical key, any letter case. Use the physical key only when the logical key is not a Latin letter (Cyrillic, Greek). Insert and Delete stay as they are. `route_panel_key` gets the logical key from its caller.
   - Tests: Ctrl+V held, Ctrl released first, more repeats: no text and no key event. Shift+Delete the same. Dvorak (physical KeyK, logical "v") pastes; physical KeyV, logical "k" does not. Cyrillic (physical KeyV, logical "м") pastes.

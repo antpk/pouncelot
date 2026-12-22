@@ -36,7 +36,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use log::{debug, warn};
-use winit::keyboard::KeyCode;
+use winit::keyboard::{Key, KeyCode};
 
 use crate::input::ModifiersState;
 use crate::settings_panel::Section;
@@ -775,10 +775,18 @@ pub enum ClipboardChord {
 }
 
 /// Classify a clipboard chord: Ctrl+V / Shift+Insert paste, Ctrl+C /
-/// Ctrl+Insert copy, Ctrl+X / Shift+Delete cut. Alt must not be held. Only
-/// the press matters for the action; the caller consumes press, repeat and
-/// release alike so egui never sees the raw key.
+/// Ctrl+Insert copy, Ctrl+X / Shift+Delete cut. Alt must not be held.
+///
+/// C, V and X match on the **logical** key (the character actually typed),
+/// any case, so a Dvorak layout's physical KeyK with logical "v" pastes and
+/// a physical KeyV with logical "k" does not. The physical key is consulted
+/// only when the logical key is not a Latin letter (Cyrillic, Greek, …).
+/// Insert and Delete match on the physical key, as before.
+///
+/// Only the press matters for the action; the caller consumes press, repeat
+/// and release alike so egui never sees the raw key.
 pub fn classify_clipboard_chord(
+    logical: Option<&Key>,
     code: Option<KeyCode>,
     mods: ModifiersState,
 ) -> Option<ClipboardChord> {
@@ -787,6 +795,23 @@ pub fn classify_clipboard_chord(
     }
     let ctrl = mods.control_key();
     let shift = mods.shift_key();
+    // A single Latin letter decides on the logical key alone: the physical
+    // key must not second-guess the layout (K2).
+    if let Some(Key::Character(ch)) = logical {
+        let mut chars = ch.chars();
+        if let Some(c) = chars.next() {
+            if chars.next().is_none() && c.is_ascii_alphabetic() {
+                return match c.to_ascii_lowercase() {
+                    'v' if ctrl => Some(ClipboardChord::Paste),
+                    'c' if ctrl => Some(ClipboardChord::Copy),
+                    'x' if ctrl => Some(ClipboardChord::Cut),
+                    _ => None,
+                };
+            }
+        }
+    }
+    // Not a Latin letter (Cyrillic, Greek, …) or no logical key: the
+    // physical key decides. Insert and Delete stay as they are.
     let code = code?;
     let chord = match code {
         KeyCode::KeyV if ctrl => ClipboardChord::Paste,
@@ -809,34 +834,77 @@ mod tests {
         ModifiersState::new(shift, ctrl, alt, false)
     }
 
+    /// A winit logical key from one character.
+    fn logical(ch: &str) -> Key {
+        Key::Character(ch.into())
+    }
+
     #[test]
     fn chords_match_the_plan() {
         // Paste: Ctrl+V and Shift+Insert.
         assert_eq!(
-            classify_clipboard_chord(Some(KeyCode::KeyV), mods(true, false, false)),
+            classify_clipboard_chord(Some(&logical("v")), Some(KeyCode::KeyV), mods(true, false, false)),
             Some(ClipboardChord::Paste)
         );
         assert_eq!(
-            classify_clipboard_chord(Some(KeyCode::Insert), mods(false, true, false)),
+            classify_clipboard_chord(None, Some(KeyCode::Insert), mods(false, true, false)),
             Some(ClipboardChord::Paste)
         );
         // Copy: Ctrl+C and Ctrl+Insert.
         assert_eq!(
-            classify_clipboard_chord(Some(KeyCode::KeyC), mods(true, false, false)),
+            classify_clipboard_chord(Some(&logical("c")), Some(KeyCode::KeyC), mods(true, false, false)),
             Some(ClipboardChord::Copy)
         );
         assert_eq!(
-            classify_clipboard_chord(Some(KeyCode::Insert), mods(true, false, false)),
+            classify_clipboard_chord(None, Some(KeyCode::Insert), mods(true, false, false)),
             Some(ClipboardChord::Copy)
         );
         // Cut: Ctrl+X and Shift+Delete.
         assert_eq!(
-            classify_clipboard_chord(Some(KeyCode::KeyX), mods(true, false, false)),
+            classify_clipboard_chord(Some(&logical("x")), Some(KeyCode::KeyX), mods(true, false, false)),
             Some(ClipboardChord::Cut)
         );
         assert_eq!(
-            classify_clipboard_chord(Some(KeyCode::Delete), mods(false, true, false)),
+            classify_clipboard_chord(None, Some(KeyCode::Delete), mods(false, true, false)),
             Some(ClipboardChord::Cut)
+        );
+    }
+
+    #[test]
+    fn layout_aware_letters() {
+        // K2: C, V and X match on the logical key, any case.
+        // Dvorak: the logical key decides — physical KeyK, logical "v".
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("v")), Some(KeyCode::KeyK), mods(true, false, false)),
+            Some(ClipboardChord::Paste)
+        );
+        // Physical KeyV with logical "k": not a chord — the logical key is
+        // a Latin letter and says so; the physical key is not consulted.
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("k")), Some(KeyCode::KeyV), mods(true, false, false)),
+            None
+        );
+        // Any case: "V" with Ctrl pastes.
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("V")), Some(KeyCode::KeyV), mods(true, false, false)),
+            Some(ClipboardChord::Paste)
+        );
+        // Cyrillic: the logical key is not a Latin letter, so the physical
+        // one decides — physical KeyV, logical "м" pastes.
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("м")), Some(KeyCode::KeyV), mods(true, false, false)),
+            Some(ClipboardChord::Paste)
+        );
+        // Greek layout too: physical KeyC, logical "ς" (Greek final sigma)
+        // is not Latin, so the physical key copies.
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("ς")), Some(KeyCode::KeyC), mods(true, false, false)),
+            Some(ClipboardChord::Copy)
+        );
+        // A non-Latin logical key on a non-chord physical key is no chord.
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("м")), Some(KeyCode::KeyK), mods(true, false, false)),
+            None
         );
     }
 
@@ -844,21 +912,26 @@ mod tests {
     fn alt_disables_every_chord() {
         for code in [KeyCode::KeyV, KeyCode::KeyC, KeyCode::KeyX, KeyCode::Insert, KeyCode::Delete] {
             assert_eq!(
-                classify_clipboard_chord(Some(code), mods(true, true, true)),
+                classify_clipboard_chord(None, Some(code), mods(true, true, true)),
                 None,
                 "{code:?} with Alt held must not be a clipboard chord"
             );
         }
+        // Even a Latin logical key: Alt disarms.
+        assert_eq!(
+            classify_clipboard_chord(Some(&logical("v")), Some(KeyCode::KeyV), mods(true, false, true)),
+            None
+        );
     }
 
     #[test]
     fn bare_keys_are_not_chords() {
         // No modifier: egui's own keys, not clipboard chords.
-        assert_eq!(classify_clipboard_chord(Some(KeyCode::KeyV), mods(false, false, false)), None);
-        assert_eq!(classify_clipboard_chord(Some(KeyCode::Insert), mods(false, false, false)), None);
-        assert_eq!(classify_clipboard_chord(Some(KeyCode::Delete), mods(false, false, false)), None);
+        assert_eq!(classify_clipboard_chord(Some(&logical("v")), Some(KeyCode::KeyV), mods(false, false, false)), None);
+        assert_eq!(classify_clipboard_chord(None, Some(KeyCode::Insert), mods(false, false, false)), None);
+        assert_eq!(classify_clipboard_chord(None, Some(KeyCode::Delete), mods(false, false, false)), None);
         // Ctrl+Shift+Insert is ambiguous, left to egui.
-        assert_eq!(classify_clipboard_chord(Some(KeyCode::Insert), mods(true, true, false)), None);
+        assert_eq!(classify_clipboard_chord(None, Some(KeyCode::Insert), mods(true, true, false)), None);
     }
 
     #[test]
