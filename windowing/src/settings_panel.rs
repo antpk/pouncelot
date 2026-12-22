@@ -162,13 +162,13 @@ pub struct SettingsPanel {
     editor_ui: crate::source_editor::EditorUi,
     /// Remote PC editor state: pairing worker, status check, app list.
     remote: crate::remote_editor::RemoteEditor,
-    /// VNC editor state (story 9.2, task 4): the password field buffer,
+    /// Password section state (story 9.2, task 4): the field buffer,
     /// the save/remove worker channel and the session status.
-    vnc: crate::vnc_editor::VncEditor,
+    password: crate::password_editor::PasswordEditor,
     /// Fire-and-forget password removals for removed sources
-    /// (E09-REQ-05). Lives outside [`crate::vnc_editor::VncEditor`] so a
+    /// (E09-REQ-05). Lives outside [`crate::password_editor::PasswordEditor`] so a
     /// removal survives the editor reset that a source-list edit triggers.
-    secret_jobs: crate::vnc_editor::PasswordJobs,
+    secret_jobs: crate::password_editor::PasswordJobs,
     /// Ids assigned during this edit session that received a password
     /// (story 9.2 review C). A VNC source gets its store id when its
     /// first password is saved; if the edit is then discarded or closed
@@ -184,8 +184,8 @@ pub struct SettingsPanel {
     /// editor's worker results) for the owner to relay to the capture
     /// thread — a feed parked on a missing password must retry its source
     /// once the password exists. The owner drains it with
-    /// [`SettingsPanel::take_vnc_password_saved`].
-    vnc_saved_ids: Vec<String>,
+    /// [`SettingsPanel::take_password_saved`].
+    password_saved_ids: Vec<String>,
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
@@ -381,7 +381,7 @@ impl SettingsPanel {
         self.secret_jobs.clear();
         self.session_password_ids.clear();
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -482,7 +482,7 @@ impl SettingsPanel {
         self.flush_session_passwords();
         // Abandon in-flight probes/pairing: nothing may act while closed.
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
         self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;
@@ -579,7 +579,7 @@ impl SettingsPanel {
         self.flush_session_passwords();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         self.editor_ui = Default::default();
-        self.vnc.reset();
+        self.password.reset();
         // K3: the whole list was replaced — a paste in flight must not land.
         self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
@@ -629,7 +629,7 @@ impl SettingsPanel {
         self.flush_session_passwords();
         self.editor_ui = Default::default();
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         // K3: the list reverted to the original — a paste in flight must not
         // land in whatever row number the edit had moved things to.
@@ -640,7 +640,7 @@ impl SettingsPanel {
     /// during this edit session. Discard / close-without-save makes those
     /// sources disappear from the config, so their passwords would be
     /// orphaned. Removals run through the same worker
-    /// ([`crate::vnc_editor::PasswordJobs`]); a save that never stored
+    /// ([`crate::password_editor::PasswordJobs`]); a save that never stored
     /// anything makes the removal a no-op (a missing password is not an
     /// error).
     fn flush_session_passwords(&mut self) {
@@ -713,8 +713,8 @@ impl SettingsPanel {
     /// capture thread so a feed parked on a missing password retries its
     /// source. The queue is filled by [`SettingsPanel::render`], which
     /// polls the editor's worker results; empty in the common case.
-    pub fn take_vnc_password_saved(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.vnc_saved_ids)
+    pub fn take_password_saved(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.password_saved_ids)
     }
 
     /// Draw the panel (when open) and return what the user clicked.
@@ -726,10 +726,10 @@ impl SettingsPanel {
         self.remote.poll();
         // Apply pending VNC password results and removed-source password
         // jobs off the render path (INV-1: the workers never block here).
-        self.vnc.poll();
+        self.password.poll();
         // Story 9.2 review P: a save that just succeeded queues its source
         // id for the owner to relay to the capture thread (un-park + retry).
-        self.vnc_saved_ids.extend(self.vnc.take_saved_ids());
+        self.password_saved_ids.extend(self.password.take_saved_ids());
         self.secret_jobs.poll();
         if !self.open {
             return PanelAction::None;
@@ -1373,7 +1373,7 @@ impl SettingsPanel {
         // The card editor state belonged to the old source list.
         self.editor_ui = Default::default();
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
         // K3: the list changed — a paste in flight must not land in another
         // source (removing, moving, duplicating or undoing a row shifts the
         // rows under it).
@@ -1705,7 +1705,7 @@ impl SettingsPanel {
             modes,
             streaming_by_id,
             remote,
-            vnc,
+            password,
             ..
         } = self;
         let dev = &mut working.devices[index];
@@ -1733,7 +1733,7 @@ impl SettingsPanel {
                             index,
                             dev,
                             &mut working.secrets.store,
-                            vnc,
+                            password,
                         );
                     }
                     // Story 10: SPICE sources are edited in config.yaml
@@ -1764,8 +1764,8 @@ impl SettingsPanel {
         // existing source's id is in the baseline — its overwrite is a
         // normal overwrite and is not tracked.
         if editor_kind == SourceEditorKind::Vnc
-            && self.vnc.bound() == Some(index)
-            && matches!(self.vnc.state(), crate::vnc_editor::PasswordState::Saving)
+            && self.password.bound() == Some(index)
+            && matches!(self.password.state(), crate::password_editor::PasswordState::Saving)
         {
             if let Some(id) = self.working.devices.get(index).and_then(|d| d.id.as_deref()) {
                 let in_baseline = self
@@ -2527,7 +2527,7 @@ mod tests {
         removes: std::sync::Mutex<Vec<(pouncelot_config::SecretStoreKind, String)>>,
     }
 
-    impl crate::vnc_editor::PasswordBackend for RecordingBackend {
+    impl crate::password_editor::PasswordBackend for RecordingBackend {
         fn save(
             &self,
             _kind: pouncelot_config::SecretStoreKind,
@@ -2548,8 +2548,8 @@ mod tests {
 
     /// Coerce the concrete recorder to the trait object at the call site
     /// (`Arc::clone` cannot infer the upcast itself).
-    fn jobs_with(backend: std::sync::Arc<RecordingBackend>) -> crate::vnc_editor::PasswordJobs {
-        crate::vnc_editor::PasswordJobs::with_backend(backend)
+    fn jobs_with(backend: std::sync::Arc<RecordingBackend>) -> crate::password_editor::PasswordJobs {
+        crate::password_editor::PasswordJobs::with_backend(backend)
     }
 
     // E09-REQ-05: removing a source removes its stored password. The job
@@ -2600,7 +2600,7 @@ mod tests {
         );
         // The list edit reset the VNC editor (after_sources_edit); the job
         // survived it — that is why it lives outside the editor.
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]
@@ -3123,34 +3123,34 @@ mod tests {
     /// A panel whose VNC editor was bound to a source, for the reset tests
     /// below (the observable binding state, like the Remote editor's
     /// "Checking" pill).
-    fn panel_with_bound_vnc() -> SettingsPanel {
+    fn panel_with_bound_password() -> SettingsPanel {
         let mut panel = opened_abc();
-        panel.vnc.sync_for(0);
-        assert_eq!(panel.vnc.bound(), Some(0));
+        panel.password.sync_for(0);
+        assert_eq!(panel.password.bound(), Some(0));
         panel
     }
 
     #[test]
-    fn open_resets_vnc_editor_state() {
-        let mut panel = panel_with_bound_vnc();
+    fn open_resets_password_state() {
+        let mut panel = panel_with_bound_password();
         panel.request_close();
         panel.open(&config_abc(), Section::Sources);
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]
-    fn discard_edits_resets_vnc_editor_state() {
-        let mut panel = panel_with_bound_vnc();
+    fn discard_edits_resets_password_state() {
+        let mut panel = panel_with_bound_password();
         panel.discard_edits();
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]
-    fn sources_edit_resets_vnc_editor_state() {
-        let mut panel = panel_with_bound_vnc();
+    fn sources_edit_resets_password_state() {
+        let mut panel = panel_with_bound_password();
         panel.select_source(0);
         panel.apply_sources_action(SourcesAction::Duplicate);
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]

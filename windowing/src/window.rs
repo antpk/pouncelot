@@ -1020,7 +1020,7 @@ impl WindowManager {
     /// restarts. Returns true when at least one signal was sent (the
     /// caller marks the frame dirty).
     fn poll_vnc_password_saved(&mut self) -> bool {
-        let ids = self.settings_panel.take_vnc_password_saved();
+        let ids = self.settings_panel.take_password_saved();
         if ids.is_empty() {
             return false;
         }
