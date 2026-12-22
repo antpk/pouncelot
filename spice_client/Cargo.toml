@@ -11,3 +11,11 @@ thiserror = "2.0"
 # The SPICE library needs GLib's default main context (plan task 2).
 glib = "0.22"
 log = "0.4"
+# Passwords are held as device_manager's Password (plan task 3a).
+device_manager = { path = "../device_manager" }
+# Reading the CA file as PEM (plan task 3a); the "std" feature provides
+# the pem module. The version already in Cargo.lock stays.
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"

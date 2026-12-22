@@ -14,3 +14,4 @@
 pub mod glib_thread;
 pub mod picture;
 pub mod pointer;
+pub mod target;

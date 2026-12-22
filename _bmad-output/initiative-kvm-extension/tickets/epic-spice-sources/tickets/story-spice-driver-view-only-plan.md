@@ -123,7 +123,7 @@ Task 1 is pure code without GLib; the `glib` and `spice-client-glib` dependencie
 - [x] 2. `spice_client/src/glib_thread.rs`: the shared thread, started on first use, with a start-up handshake that reports when the default context cannot be acquired; `run(FnOnce + Send)`; GLib log messages passed on to `log`. Tests: runs on the right thread, order kept, usable from several threads.
 Task 3 (`lib.rs`, `session.rs`: target, errors, provider, session wiring, pacing, timeouts, teardown) is split; 3a and 3b are plain logic, the others go one at a time. Signal closures hold weak references only, one-shot timers run only while a frame is owed, and "Rules for the library calls" applies to all of them.
 
-- [ ] 3a. `target.rs`: `SpiceTarget`, `SpiceError`, and the checks before connecting. The CA file is read once and parsed with `rustls-pki-types`, at least one certificate. L5, T4.
+- [x] 3a. `target.rs`: `SpiceTarget`, `SpiceError`, and the checks before connecting. The CA file is read once and parsed with `rustls-pki-types`, at least one certificate. L5, T4.
 - [ ] 3b. `pacing.rs`: when a frame may go out, with the time as an argument. P4, P5, P6.
 - [ ] 3c. `surface.rs`: reading the library's primary surface and pointer shape through the raw struct, the only `unsafe` in the crate. P7, C5.
 - [ ] 3d. `session.rs`: connecting, channel events to errors, the 15 s and 10 s limits, teardown. No picture yet. Tests on local TCP listeners: E1, E2 with a shortened limit, D1 (silent listener, plain and TLS, dropped at 0, 1, 5 and 50 ms: weak references dead, listener sees the close); with `port` and `tls_port` both set the plain listener sees no connection.

@@ -4184,8 +4184,11 @@ dependencies = [
 name = "spice_client"
 version = "0.1.0"
 dependencies = [
+ "device_manager",
  "glib",
  "log",
+ "rustls-pki-types",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 

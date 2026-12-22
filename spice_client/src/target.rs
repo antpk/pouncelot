@@ -1,0 +1,439 @@
+//! The target of one SPICE source and the checks before connecting
+//! (plan task 3a, rows L5 and T4).
+//!
+//! [`SpiceTarget::check`] runs everything that can be wrong before the
+//! session connects — no port, a password SPICE cannot carry, a CA file
+//! that is missing or holds no certificate — so a bad source fails with a
+//! clear error instead of a broken connection attempt. The CA file is read
+//! once here and its bytes are handed to the library, which silently falls
+//! back to the system certificates when it cannot load the file itself.
+
+use std::path::{Path, PathBuf};
+
+use device_manager::Password;
+use rustls_pki_types::{pem::PemObject, CertificateDer};
+
+use crate::picture::PictureError;
+
+/// The largest SPICE password, in bytes (plan L5).
+// Task 3d calls `check` when a session starts; nothing uses it until then.
+#[allow(dead_code)]
+const MAX_PASSWORD_BYTES: usize = 60;
+
+/// Where to connect and how: one SPICE source (plan, Decisions).
+///
+/// At least one of [`SpiceTarget::port`] and [`SpiceTarget::tls_port`]
+/// must be set; [`SpiceTarget::check`] says so before connecting. The
+/// password is held as [`Password`], redacted in `Debug` and `Display`
+/// (INV-3).
+#[derive(Debug)]
+pub struct SpiceTarget {
+    /// The host name or address of the SPICE server.
+    pub host: String,
+    /// The plain SPICE port; `None` when only TLS is used.
+    pub port: Option<u16>,
+    /// The TLS port; with it set, every channel uses TLS and encryption
+    /// is never dropped silently.
+    pub tls_port: Option<u16>,
+    /// The login password, when the server has one (plan L1-L5).
+    pub password: Option<Password>,
+    /// A file of PEM certificates to trust instead of the system's; with
+    /// it set, only that file is trusted (plan T1-T4).
+    pub ca_file: Option<PathBuf>,
+    /// The frame rate cap of the session (plan P6, clamped to 1-120).
+    pub max_fps: u32,
+}
+
+/// Why a SPICE session ended or could not start.
+///
+/// Every variant says what to check. No variant ever carries the password
+/// (INV-3): reasons come from the server's failure strings or from text
+/// this crate writes, never from credentials.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpiceError {
+    /// The TCP connection could not be made: refused, timed out, no route
+    /// or an unknown name (plan E1).
+    #[error("cannot reach the SPICE server at {host} — check the address and that the server runs ({reason})")]
+    CannotReachHost {
+        /// The host that could not be reached.
+        host: String,
+        /// What the OS or the library said.
+        reason: String,
+    },
+    /// The server was reached but refused the login: wrong password, or a
+    /// password problem this crate found before connecting (plan L3, L5).
+    #[error("login to the SPICE server at {host} was refused — check the password ({reason})")]
+    LoginRefused {
+        /// The host that refused.
+        host: String,
+        /// The refusal reason, or what this crate knows about it.
+        reason: String,
+    },
+    /// The server wants a password and this source has none (plan L4).
+    #[error("the SPICE server at {host} wants a password — none is set for this source")]
+    PasswordRequired {
+        /// The host that asked for a password.
+        host: String,
+    },
+    /// The server's certificate is not trusted: it is signed by an
+    /// authority this source does not trust, it is for another name, or
+    /// the TLS port does not speak TLS at all (plan T2, T3).
+    #[error("the SPICE server at {host} is not trusted — its certificate is not trusted or is for another name, or the TLS port does not speak TLS")]
+    UntrustedCertificate {
+        /// The host whose certificate is not trusted.
+        host: String,
+    },
+    /// The CA file cannot be used: the path is not valid UTF-8, the file
+    /// cannot be read, or it holds no certificate (plan T4). Found
+    /// before connecting.
+    #[error("the CA file {path} cannot be used ({reason})")]
+    CaFile {
+        /// The CA file path, lossy when it is not valid UTF-8.
+        path: String,
+        /// What is wrong with the path or the file.
+        reason: String,
+    },
+    /// The server demands encryption and no TLS port is set (plan T5).
+    #[error("the server requires encryption; set the TLS port")]
+    EncryptionRequired {
+        /// The host that demands encryption.
+        host: String,
+    },
+    /// The screen is zero, over 8192 a side or over 8,294,400 pixels
+    /// (plan P9), the same limits and wording as VNC.
+    #[error("the SPICE server's screen size is not supported — it is zero, wider or taller than 8192, or more than 8,294,400 pixels; shrink the server's desktop resolution")]
+    ScreenTooLarge,
+    /// The server sent something this driver cannot use, like a pixel
+    /// format or a codec it does not know (plan P7, P11).
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// The connection was lost while the session ran: a channel closed or
+    /// failed, or another client took over (plan E3).
+    #[error("the connection to the SPICE server at {host} was lost")]
+    ConnectionLost {
+        /// The host that was connected.
+        host: String,
+    },
+    /// Anything else in the protocol: no answer from a SPICE server
+    /// (plan E2), a display channel that never opens (plan P12), or
+    /// server data that does not add up.
+    #[error("SPICE protocol error: {0}")]
+    Protocol(String),
+}
+
+impl From<PictureError> for SpiceError {
+    fn from(error: PictureError) -> Self {
+        match error {
+            PictureError::ScreenTooLarge { .. } => SpiceError::ScreenTooLarge,
+            PictureError::BadSurface(text) => SpiceError::Protocol(text.to_string()),
+        }
+    }
+}
+
+impl SpiceTarget {
+    /// Everything that can be wrong before connecting (plan L5, T4).
+    ///
+    /// On success the result holds the bytes of the CA file when one is
+    /// set: the session hands them to the library, because the library
+    /// silently falls back to the system certificates when it cannot load
+    /// the file itself.
+    // Task 3d calls this before connecting; nothing uses it until then.
+    #[allow(dead_code)]
+    pub(crate) fn check(&self) -> Result<Option<Vec<u8>>, SpiceError> {
+        if self.port.is_none() && self.tls_port.is_none() {
+            return Err(SpiceError::Protocol("no port is set".to_string()));
+        }
+        if let Some(password) = &self.password {
+            let text = password.expose();
+            if text.len() > MAX_PASSWORD_BYTES {
+                return Err(SpiceError::LoginRefused {
+                    host: self.host.clone(),
+                    reason: "SPICE passwords have at most 60 bytes".to_string(),
+                });
+            }
+            if text.contains('\0') {
+                return Err(SpiceError::LoginRefused {
+                    host: self.host.clone(),
+                    reason: "a SPICE password cannot contain a NUL character".to_string(),
+                });
+            }
+        }
+        let ca_bytes = match &self.ca_file {
+            Some(path) => Some(read_ca_file(path)?),
+            None => None,
+        };
+        Ok(ca_bytes)
+    }
+}
+
+/// Read the CA file once and check it holds at least one PEM certificate
+/// (plan T4). The path must be valid UTF-8 to go into errors and logs;
+/// the lossy form names it when it is not.
+// `check` calls this; nothing else does until task 3d.
+#[allow(dead_code)]
+fn read_ca_file(path: &Path) -> Result<Vec<u8>, SpiceError> {
+    let path_text = match path.to_str() {
+        Some(text) => text,
+        None => {
+            return Err(SpiceError::CaFile {
+                path: path.to_string_lossy().into_owned(),
+                reason: "the path is not valid UTF-8".to_string(),
+            });
+        }
+    };
+    let bytes = std::fs::read(path).map_err(|error| SpiceError::CaFile {
+        path: path_text.to_string(),
+        reason: error.to_string(),
+    })?;
+    let mut certificates = 0;
+    for certificate in CertificateDer::pem_slice_iter(&bytes) {
+        certificate.map_err(|error| SpiceError::CaFile {
+            path: path_text.to_string(),
+            reason: error.to_string(),
+        })?;
+        certificates += 1;
+    }
+    if certificates == 0 {
+        return Err(SpiceError::CaFile {
+            path: path_text.to_string(),
+            reason: "no certificate found".to_string(),
+        });
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use tempfile::NamedTempFile;
+
+    /// A target with only the host and the plain port set.
+    fn target() -> SpiceTarget {
+        SpiceTarget {
+            host: "guest".to_string(),
+            port: Some(5900),
+            tls_port: None,
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        }
+    }
+
+    /// A target with `password` set.
+    fn with_password(text: &str) -> SpiceTarget {
+        SpiceTarget {
+            password: Some(Password::new(text)),
+            ..target()
+        }
+    }
+
+    /// Write `text` to a fresh file and return the file.
+    fn write_file(text: &str) -> NamedTempFile {
+        let file = NamedTempFile::new().expect("temp file");
+        std::fs::write(file.path(), text).expect("write");
+        file
+    }
+
+    /// A PEM file holding one certificate. The DER is not checked, so any
+    /// base64 body works.
+    const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nQUJDREVG\n-----END CERTIFICATE-----\n";
+
+    /// A PEM file holding a private key and no certificate.
+    const KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nQUJDREVG\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn check_rejects_missing_ports() {
+        let mut t = target();
+        t.port = None;
+        assert_eq!(
+            t.check(),
+            Err(SpiceError::Protocol("no port is set".to_string()))
+        );
+        // Either port alone is enough.
+        let mut t = target();
+        t.port = None;
+        t.tls_port = Some(5901);
+        assert_eq!(t.check(), Ok(None));
+    }
+
+    #[test]
+    fn check_password_length() {
+        // Table-driven: (password, accepted). The limit is 60 bytes.
+        // Owned strings are bound first so the borrows outlive the loop.
+        let sixty = "a".repeat(60);
+        let sixty_one = "a".repeat(61);
+        // 61 bytes made of two-byte characters: 30 x "é" (60 bytes) plus
+        // one ASCII byte. Counting characters would accept it.
+        let sixty_one_wide = format!("{}a", "é".repeat(30));
+        let sixty_wide = "é".repeat(30); // 60 bytes, 30 characters
+        let cases: Vec<(String, bool)> = vec![
+            (String::new(), true),
+            ("s3cret".to_string(), true),
+            (sixty, true),
+            (sixty_one, false),
+            (sixty_one_wide, false),
+            (sixty_wide, true),
+        ];
+        for (password, accepted) in cases {
+            let result = with_password(&password).check();
+            if accepted {
+                assert_eq!(result, Ok(None), "password {password:?}");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(SpiceError::LoginRefused {
+                        host: "guest".to_string(),
+                        reason: "SPICE passwords have at most 60 bytes".to_string(),
+                    }),
+                    "password of {} bytes",
+                    password.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_password_nul() {
+        let result = with_password("ab\0cd").check();
+        assert_eq!(
+            result,
+            Err(SpiceError::LoginRefused {
+                host: "guest".to_string(),
+                reason: "a SPICE password cannot contain a NUL character".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn check_ca_file() {
+        // Table-driven: (file text, expected error reason).
+        let cases: Vec<(&str, &str)> = vec![
+            ("", "no certificate found"),
+            ("just some text\n", "no certificate found"),
+            (KEY_PEM, "no certificate found"),
+        ];
+        for (text, reason) in cases {
+            let file = write_file(text);
+            let mut t = target();
+            t.ca_file = Some(file.path().to_path_buf());
+            assert_eq!(
+                t.check(),
+                Err(SpiceError::CaFile {
+                    path: file.path().to_string_lossy().into_owned(),
+                    reason: reason.to_string(),
+                }),
+                "file {text:?}"
+            );
+        }
+
+        // A missing file names the path and the OS reason.
+        let missing = std::env::temp_dir().join("pouncelot-spice-missing-ca.pem");
+        let _ = std::fs::remove_file(&missing);
+        let mut t = target();
+        t.ca_file = Some(missing.clone());
+        match t.check() {
+            Err(SpiceError::CaFile { path, reason }) => {
+                assert_eq!(path, missing.to_string_lossy());
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected CaFile, got {other:?}"),
+        }
+
+        // A valid certificate: the bytes come back unchanged.
+        let file = write_file(CERT_PEM);
+        let mut t = target();
+        t.ca_file = Some(file.path().to_path_buf());
+        assert_eq!(t.check(), Ok(Some(CERT_PEM.as_bytes().to_vec())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_ca_file_non_utf8_path() {
+        // A file whose name holds invalid UTF-8 bytes: CaFile names the
+        // lossy path (plan T4).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let name = OsString::from_vec(b"bad\xff\xfe-ca.pem".to_vec());
+        let path = dir.path().join(name);
+        std::fs::write(&path, CERT_PEM).expect("write");
+        let mut t = target();
+        t.ca_file = Some(path.clone());
+        match t.check() {
+            Err(SpiceError::CaFile { path: named, reason }) => {
+                assert!(named.contains("bad"), "lossy path: {named}");
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected CaFile, got {other:?}"),
+        }
+    }
+
+    /// The password text used in the redaction tests; it must never show
+    /// up in any `Debug` or `Display` output.
+    const SECRET: &str = "s3cr3t-password";
+
+    #[test]
+    fn target_debug_hides_password() {
+        let t = with_password(SECRET);
+        let shown = format!("{t:?}");
+        assert!(!shown.contains(SECRET), "password in {shown}");
+        assert!(shown.contains("redacted"), "missing redaction: {shown}");
+    }
+
+    #[test]
+    fn error_display_hides_password() {
+        // Every variant, formatted as `Debug` and `Display`, must never
+        // carry the password text (INV-3).
+        let errors = [
+            SpiceError::CannotReachHost {
+                host: "guest".to_string(),
+                reason: "connection refused".to_string(),
+            },
+            SpiceError::LoginRefused {
+                host: "guest".to_string(),
+                reason: "wrong password".to_string(),
+            },
+            SpiceError::PasswordRequired {
+                host: "guest".to_string(),
+            },
+            SpiceError::UntrustedCertificate {
+                host: "guest".to_string(),
+            },
+            SpiceError::CaFile {
+                path: "/tmp/ca.pem".to_string(),
+                reason: "no certificate found".to_string(),
+            },
+            SpiceError::EncryptionRequired {
+                host: "guest".to_string(),
+            },
+            SpiceError::ScreenTooLarge,
+            SpiceError::Unsupported("codec".to_string()),
+            SpiceError::ConnectionLost {
+                host: "guest".to_string(),
+            },
+            SpiceError::Protocol("no answer from a SPICE server".to_string()),
+        ];
+        for error in errors {
+            let shown = format!("{error:?}");
+            assert!(!shown.contains(SECRET), "Debug leaks: {shown}");
+            let shown = error.to_string();
+            assert!(!shown.contains(SECRET), "Display leaks: {shown}");
+            // And the messages are meant for a user: not empty.
+            assert!(!shown.is_empty());
+        }
+    }
+
+    #[test]
+    fn picture_error_converts() {
+        let large = PictureError::ScreenTooLarge {
+            width: 9000,
+            height: 100,
+        };
+        assert_eq!(SpiceError::from(large), SpiceError::ScreenTooLarge);
+        let bad = PictureError::BadSurface("width is zero");
+        assert_eq!(
+            SpiceError::from(bad),
+            SpiceError::Protocol("width is zero".to_string())
+        );
+    }
+}
