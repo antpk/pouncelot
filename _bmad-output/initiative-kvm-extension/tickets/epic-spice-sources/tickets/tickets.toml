@@ -17,18 +17,17 @@ risk = "high"
 [[entry]]
 id = 2
 type = "story"
-title = "Watch and control any SPICE server"
-description = "The user adds a SPICE server by address in the settings panel, with optional password and encryption, then watches and controls it."
-verify = "Against a local QEMU SPICE server: plain, password, wrong password, TLS and untrusted certificate each behave as required; typing, pointing in absolute and relative modes, and clicking work; dropping the connection with a key held releases it, the source reconnects by itself, and input sent while it was down never reaches the new connection; make native-test passes. The shipped AppImage includes the library."
-covers = ["E10-REQ-02", "E10-REQ-03", "E10-REQ-04", "E10-REQ-05", "E10-REQ-06", "E10-REQ-07"]
-invariants = ["INV-1", "INV-2", "INV-3", "INV-4", "INV-5", "INV-6"]
+title = "Watch any SPICE server"
+description = "The user adds a SPICE server by address in the settings panel, with optional password and encryption, and watches its screen. View only."
+verify = "The owner adds a local QEMU SPICE server in the panel and sees it; password, wrong password, TLS and untrusted certificate each show the right message; stopping and starting the server reconnects by itself; make native-test passes; a newly built AppImage opens the same server."
+covers = ["E10-REQ-01", "E10-REQ-02", "E10-REQ-03", "E10-REQ-04", "E10-REQ-07"]
+invariants = ["INV-1", "INV-3", "INV-4", "INV-6"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
-# needs 1: a go decision and the build recipe
-# needs 9.2: the password storage and network status messages
-# needs 9.3: the per-connection input rules
-after = [1, "9.2", "9.3"]
+# needs 4: the SPICE driver crate
+# needs 9.2: network status messages, reconnect and the password field in an editor
+after = [4, "9.2"]
 hitl = true
-risk = "high"
+risk = "medium"
 
 [[entry]]
 id = 3
@@ -39,7 +38,38 @@ verify = "The owner picks a test VM from the list, restarts it and sees the firm
 covers = ["E10-REQ-08", "E10-REQ-09", "E10-REQ-10"]
 invariants = ["INV-1", "INV-3", "INV-6"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
-# needs 2: the SPICE driver and its editor
-after = [2]
+# needs 2: the SPICE source and its editor
+# needs 5: typing at the boot loader
+after = [2, 5]
 hitl = true
 risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "SPICE driver, view only"
+description = "The spice_client crate connects to a SPICE server by address on its own GLib thread and hands full-colour frames to the pipeline. Not yet reachable from the app."
+verify = "Against a local QEMU SPICE server: the picture matches QEMU's own screenshot; plain, password, wrong password, TLS and untrusted certificate each behave as required; the pointer is visible in both pointer modes; nothing is sent while the screen is still; dropping the driver ends its thread, and opening it again in the same process works."
+covers = ["E10-REQ-02", "E10-REQ-03", "E10-REQ-04", "E10-REQ-11"]
+invariants = ["INV-1", "INV-3", "INV-6"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 1: a go decision and the build recipe
+# needs 9.1: the full-colour path
+after = [1, "9.1"]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Control any SPICE server"
+description = "With KVM on, the user types, points, clicks and scrolls on a SPICE server, and a dropped connection never leaves a key or button held."
+verify = "Against a local QEMU SPICE server: typing, clicking and pointing in absolute and relative modes work; dropping the connection with a key held releases it, and input sent while it was down never reaches the new connection."
+covers = ["E10-REQ-05", "E10-REQ-06", "E10-REQ-07"]
+invariants = ["INV-1", "INV-2", "INV-5", "INV-6"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 2: the SPICE source in the app
+# needs 9.3: the per-connection input rules
+after = [2, "9.3"]
+hitl = true
+risk = "high"

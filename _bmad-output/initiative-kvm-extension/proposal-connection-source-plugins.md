@@ -1,6 +1,6 @@
 # Proposal: connection sources as built-in drivers
 
-Status: v4, 2026-12-20. The SPICE spike is done and passed. RDP, the SPICE driver section and the spike results were added after the Helium review, so Helium has not seen them. Reviewed by Gemini Helium (approve with changes); its main findings were checked against the code and are folded in. Approved by the owner on 2026-12-20 and turned into tickets: epics 9 (VNC), 10 (SPICE and Incus) and 11 (RDP) under `tickets/`. Where they differ, the tickets win. Only the spike is built.
+Status: v5, 2026-12-20. The SPICE spike is done and passed. Reviewed twice by Gemini Helium (approve with changes), the second time with the SPICE and RDP parts; its findings were checked against the code and are folded into the epics. Approved by the owner on 2026-12-20 and turned into tickets: epics 9 (VNC), 10 (SPICE and Incus) and 11 (RDP) under `tickets/`. Where they differ, the tickets win. Only the spike is built.
 
 ## The question
 
@@ -18,7 +18,7 @@ Yes to the separation, no to runtime-loaded plugins.
 
 - Video is already behind a trait: `VideoCaptureProvider` (`core_pipeline/src/lib.rs:48`). V4L2 and GameStream both implement it.
 - Input is already behind a trait: `InputSink` (`windowing/src/input_sink.rs:42`), with relative and absolute mouse. Keys are passed as physical `KeyCode`.
-- Everything else is hard-wired. Roughly 60 places (counted by hand, so approximate) branch on "capture card or GameStream", 17 of them in `cli_interface/src/main.rs`. Five modules are GameStream-only.
+- Everything else is hard-wired. Dozens of places branch on "capture card or GameStream". Five modules are GameStream-only.
 - Config has no kind field. `ConfigDevice` is a capture card if `by_id` is set and a network feed if `gamestream` is present (`pouncelot-config/src/lib.rs:224`). An unknown block such as `vnc:` is silently ignored, then fails with a misleading "missing feed source" error.
 - The renderer can draw RGBA (an empty `uv_plane` means `y_plane` holds RGBA), but **a source cannot supply it**. `extract_yuv420p` (`core_pipeline/src/lib.rs:489`) rejects every format except NV12, YUYV422 and YUV420P. VNC and SPICE need this fixed first.
 - When a source has no new frame, the capture loop sleeps 100 ms (`cli_interface/src/main.rs:1452`). On a still VNC screen that can add up to 100 ms before a keypress shows.
@@ -99,7 +99,7 @@ Costs and notes:
 ## RDP driver
 
 - Library: IronRDP (`ironrdp` 0.19.0, `ironrdp-client` 0.3.0, both 2026-12-19, MIT/Apache-2.0, pure Rust, actively maintained). `ironrdp-client` is a library that does not depend on a window toolkit.
-- Good fit: it keeps a full RGBA screen image, takes raw keyboard scancodes (so no layout guessing), has a `release_all`, and supports Windows login (NLA), audio output, clipboard and resizing.
+- Good fit: it keeps a full RGBA screen image, takes raw keyboard scancodes (so no layout guessing), has a `release_all` (in the `ironrdp-input` crate), and supports Windows login (NLA), audio output, clipboard and resizing.
 - Needs: `tokio`, like VNC. Windows usually presents a self-signed certificate, so pin it on first use, as we do for GameStream hosts.
 - Still changing: both crates are pre-1.0, so pin exact versions.
 - Limits: works only once Windows is running with Remote Desktop enabled, and Windows Home cannot host it. On desktop Windows, connecting over RDP locks the machine's own screen, so a SPICE view of the same VM then shows the lock screen.

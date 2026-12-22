@@ -39,6 +39,7 @@ The user picks a VM from a list, or types a SPICE server's address, and watches 
 - **E10-REQ-05 — Control:** WHILE KVM is on, Project X shall send keys as scancodes, plus pointer, buttons and wheel, to the SPICE server.
 - **E10-REQ-06 — Pointer modes:** The SPICE driver shall follow the server's choice of absolute or relative pointer.
 - **E10-REQ-07 — Reconnect cleanly:** IF a SPICE connection drops, THEN Project X shall reconnect automatically and release all keys and buttons first.
+- **E10-REQ-11 — Pointer visible:** WHILE a SPICE source is shown, the remote pointer shall be visible, also when the server sends it separately from the picture.
 - **E10-REQ-08 — Pick a VM:** The settings panel shall list the VMs on each Incus server this machine trusts, with running state.
 - **E10-REQ-09 — Watch it boot:** WHEN a selected Incus VM starts or restarts, Project X shall show its screen from firmware onwards.
 - **E10-REQ-10 — Incus trouble explained:** IF a VM is stopped, its console is in use or Incus refuses access, THEN the overlay shall say which.
@@ -48,14 +49,16 @@ The user picks a VM from a list, or types a SPICE server's address, and watches 
 | Story | Slice | Requirements Covered | Binding Invariants |
 | --- | --- | --- | --- |
 | **1** | Spike: the library in the AppImage | E10-REQ-01 | INV-5 |
-| **2** | Watch and control any SPICE server | E10-REQ-02, 03, 04, 05, 06, 07 | INV-1, INV-2, INV-3, INV-4, INV-5, INV-6 |
+| **4** | SPICE driver, view only | E10-REQ-02, 03, 04, 11 | INV-1, INV-3, INV-6 |
+| **2** | Watch any SPICE server | E10-REQ-01, 02, 03, 04, 07 | INV-1, INV-3, INV-4, INV-6 |
+| **5** | Control any SPICE server | E10-REQ-05, 06, 07 | INV-1, INV-2, INV-5, INV-6 |
 | **3** | Pick an Incus VM and watch it boot | E10-REQ-08, 09, 10 | INV-1, INV-3, INV-6 |
 
 ## Design
 
 - Library: `spice-client-glib` 0.8.0, bindings to C spice-gtk. The pure-Rust `spice-client` 0.2.0 failed the spike and is rejected. Results are in the proposal; working code is in `spike-spice/` (never depend on it).
 - New crate `spice_client`. The library needs a GLib main loop, so it gets its own thread. The spike ran it on the main thread, so prove the background thread first.
-- Frames arrive as 32-bit xRGB in a full screen image with change notifications. Red and blue must be swapped for the RGBA path from story 9.1.
+- Frames arrive as 32-bit xRGB in a full screen image with change notifications. Bytes are B, G, R, unused: swap red and blue and set alpha to 255 for the RGBA path from story 9.1. SPICE sends the pointer on its own channel, so draw it into the outgoing copy when the server does not.
 - Input reuses the connection-number and release rules from story 9.3.
 - Config: one `spice:` block with either `host`/`port`/`tls_port` or `incus: { remote, instance }`, never both. Passwords use the store built in story 9.2 (keyring by default, private file as an option).
 - Incus route: `POST /1.0/instances/{name}/console` with type `vga`, then one control websocket held open for the whole session plus one websocket per SPICE channel. Reuse the machine's Incus client files in `~/.config/incus` and pin the server certificate. my-desktop has these files but no `incus` command, so never call it.
@@ -84,5 +87,8 @@ The user picks a VM from a list, or types a SPICE server's address, and watches 
 - Decision: 2026-12-20 — SPICE must work with any server, not only Incus (owner).
 - Decision: 2026-12-20 — the packaging spike needs no other story and can run beside epic 9, because it can still change the library choice. It waits for the rename (_bmad-output/plan-rename-pouncelot.md), which edits the same AppImage script and file names.
 - Decision: 2026-12-20 — stories are built straight from this epic and their entries, as in epic 8; no separate story files.
+- Decision: 2026-12-20 — reviewed by Helium and Opus before building. Story 2 was split into the driver (4), watching it in the app (2) and controlling it (5). Build order: 1, 4, 2, 5, 3.
+- Decision: 2026-12-20 — not adopted from the review: a local lock so two windows cannot open one console. The server already says a console is in use, and a local lock would miss viewers on other machines.
+- To check in story 1: spice-gtk is LGPL, so the AppImage must ship its licence text and say where its source is.
 - Assumption: the Incus client files on my-desktop are already trusted by the server; not tested.
 - Parked: `.vv` connection files, which Proxmox and others hand out.

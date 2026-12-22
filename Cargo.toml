@@ -9,6 +9,7 @@ members = [
     "moonlight_sys",
     "pouncelot-config",
     "pouncelot-types",
+    "vnc_client",
     "windowing",
 ]
 
@@ -16,3 +17,11 @@ members = [
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# vnc-rs PR #26 (optional end-of-update event), used by vnc_client so a VNC
+# picture is never handed out half-drawn. Its base is identical to the
+# crates.io 0.6.1 sources; its Cargo.toml still says 0.6.0, so vnc_client
+# requires "0.6". TODO: remove once PR #26 is merged and released.
+# https://github.com/HsuJv/vnc-rs/pull/26
+[patch.crates-io]
+vnc-rs = { git = "https://github.com/mishushakov/vnc-rs", rev = "e769a4aee8818b25d1b6b24533502acbfb8b9e28", version = "=0.6.0" }

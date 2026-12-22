@@ -5,8 +5,8 @@ id = 1
 type = "story"
 title = "Groundwork for full-colour network sources"
 description = "Project X can draw full-colour frames from a source, reacts at once when a still source changes, and knows every source by an explicit kind. Nothing changes for capture cards and GameStream."
-verify = "A test source that supplies RGBA frames renders with the right colours in the overlay_gpu_render PNG; a frame arriving after a still period is sent on without the 100 ms sleep; an unknown block gives an error naming it; a network source with no serial port is not treated as GameStream by the KVM manager; sample_config.yaml and existing configs load to the same values as before; make native-test passes. The owner checks a capture card and a GameStream feed still work."
-covers = ["E09-REQ-01", "E09-REQ-02", "E09-REQ-03", "E09-REQ-04", "E09-REQ-18"]
+verify = "A test source that supplies RGBA frames renders with the right colours in the overlay_gpu_render PNG; a frame arriving after a still period is sent on without the 100 ms sleep; a frame refused because the window was busy is shown without another change on the source; an unknown block gives an error naming it, and an unknown setting on a source is still in config.yaml after a save from the settings panel; renaming or adding a network source is not mistaken for a capture card by live apply; a network source with no serial port is not treated as GameStream by the KVM manager; sample_config.yaml and existing configs load to the same values as before; make native-test passes. The owner checks a capture card and a GameStream feed still work."
+covers = ["E09-REQ-01", "E09-REQ-02", "E09-REQ-03", "E09-REQ-04", "E09-REQ-18", "E09-REQ-19", "E09-REQ-20", "E09-REQ-21"]
 invariants = ["INV-1", "INV-4", "INV-5"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
 # starts after the rename: _bmad-output/plan-rename-pouncelot.md
@@ -20,11 +20,12 @@ type = "story"
 title = "Watch a VNC machine"
 description = "The user adds a VNC machine in the settings panel and watches its screen, with a clear message when it cannot connect and automatic reconnection. View only. Its password is kept in the system keyring, or in a private file if the user prefers."
 verify = "The owner adds the Mac in the panel and sees its screen; a wrong password and an unreachable host each show their own message; dropping and restoring the network reconnects by itself; the editor says the connection is not encrypted; the log of a failed login contains no password; after a restart the password is read back from the keyring, and from a file with mode 0600 when that option is chosen; with the keyring stopped the app says so and offers the file; config.yaml never contains the password; make native-test passes."
-covers = ["E09-REQ-05", "E09-REQ-06", "E09-REQ-07", "E09-REQ-08", "E09-REQ-09", "E09-REQ-10", "E09-REQ-14", "E09-REQ-15", "E09-REQ-16", "E09-REQ-17"]
+covers = ["E09-REQ-05", "E09-REQ-06", "E09-REQ-08", "E09-REQ-09", "E09-REQ-10", "E09-REQ-14", "E09-REQ-15", "E09-REQ-16"]
 invariants = ["INV-1", "INV-3", "INV-4"]
 context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
-# needs 1: full-colour frames, no idle sleep and the source kind list
-after = [1]
+# needs 4: the password store
+# needs 5: the VNC driver crate (which needs 1)
+after = [1, 4, 5]
 hitl = true
 risk = "medium"
 
@@ -41,3 +42,30 @@ context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plu
 after = [2]
 hitl = true
 risk = "high"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Password store"
+description = "A small module saves, reads and removes a source's password, in the system keyring by default or in a private file if the user chose that. The settings panel uses it from story 2 onwards."
+verify = "Tests: a password survives a new store instance in both modes; the file has mode 0600 and is replaced whole, never half written; renaming a source keeps its password and removing the source removes it; with no keyring service running the module returns a distinct error and never writes the file by itself; Debug and Display output contain no password; config.yaml gets no password and no store setting while the default is used. A manual check stores and reads one entry in the real keyring on my-workstation."
+covers = ["E09-REQ-14", "E09-REQ-15", "E09-REQ-16", "E09-REQ-17"]
+invariants = ["INV-1", "INV-3"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+after = []
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 5
+type = "story"
+title = "VNC driver, view only"
+description = "The vnc_client crate connects to a VNC server on its own thread, logs in, keeps the whole screen image and hands full-colour frames to the pipeline. Not yet reachable from the app."
+verify = "Against a local VNC server: the first picture matches the server's own screenshot; a partial change updates only that area; resizing the remote screen is followed; no password, a right and a wrong password each behave as required, and a refused port is told apart from a refused login; the pointer is in the picture; a screen over 8,294,400 pixels gives a clear error; nothing is sent while the screen is still; dropping the driver ends its thread."
+covers = ["E09-REQ-06", "E09-REQ-07", "E09-REQ-22"]
+invariants = ["INV-1", "INV-3"]
+context = ["_bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md"]
+# needs 1: the full-colour path on VideoCaptureProvider
+after = [1]
+hitl = false
+risk = "medium"

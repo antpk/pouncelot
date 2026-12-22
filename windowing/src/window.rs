@@ -902,6 +902,56 @@ impl WindowManager {
         true
     }
 
+    /// Story 9.2 review P: relay the VNC password-save results to the
+    /// capture thread. A save that succeeded queues its source id (the
+    /// panel drains the editor's worker results during `render`); when
+    /// the saved source is the one the current feed shows, the capture
+    /// thread must un-park that feed and retry it — a password save
+    /// changes nothing in the runtime source list (the id is not
+    /// pipeline-relevant), so no apply would ever reach it and a feed
+    /// parked on the missing password would stay parked until the app
+    /// restarts. Returns true when at least one signal was sent (the
+    /// caller marks the frame dirty).
+    fn poll_vnc_password_saved(&mut self) -> bool {
+        let ids = self.settings_panel.take_vnc_password_saved();
+        if ids.is_empty() {
+            return false;
+        }
+        // The runtime list's view of the current feed, owned: sending the
+        // signal below needs &mut self, which a borrow into running_config
+        // would block. (ids may be unset: the runtime list learns them
+        // only through a saved config.)
+        let current = crate::live_apply::runtime_devices(&self.running_config)
+            .get(self.active_feed)
+            .map(|d| (*d).clone());
+        let mut sent = false;
+        for id in ids {
+            // The saved source in the panel's working copy (it owns the id).
+            let matches = self
+                .settings_panel
+                .working()
+                .devices
+                .iter()
+                .find(|d| d.id.as_deref() == Some(id.as_str()))
+                .is_some_and(|saved| {
+                    crate::live_apply::saved_source_is_current(saved, current.as_ref())
+                });
+            if matches {
+                info!(
+                    "VNC password saved for the source feed {} shows — asking the capture thread to retry",
+                    self.active_feed + 1
+                );
+                self.send_capture_command(crate::live_apply::CaptureCommand::RetrySource { id });
+                sent = true;
+            } else {
+                debug!(
+                    "VNC password saved for a source the current feed does not show — no retry signal"
+                );
+            }
+        }
+        sent
+    }
+
     /// "Restart now": shut down the way quit does; the process re-launches
     /// itself once everything has stopped (see `config_save::restart_if_requested`).
     fn restart_now(&mut self) {
@@ -1423,9 +1473,15 @@ impl WindowManager {
         // Pending must-deliver releases belong to the PREVIOUS Active
         // session: toggle_to_passive already sent (or latched for retry) a
         // ReleaseAll for it. Carrying them into the new session could
-        // release keys the user is holding right after re-activating.
-        self.pending_release_all = false;
-        self.pending_key_release = false;
+        // release keys the user is holding right after re-activating — but
+        // only for a sink whose presses replace state (CH9329). A VNC press
+        // does not replace state (RFB KeyEvents accumulate; the server holds
+        // the key until released), so a release that was refused there is
+        // still owed and must survive the toggle (story 9.3 review C7).
+        if self.get_kvm_sink().map_or(true, |sink| sink.press_replaces_state()) {
+            self.pending_release_all = false;
+            self.pending_key_release = false;
+        }
         self.clear_pending_button_queue();
         self.pre_click_motion = (0, 0);
         self.pending_wheel = 0;
@@ -2237,8 +2293,9 @@ impl WindowManager {
     }
 
     /// Forward a key press to the target. The caller has already checked that
-    /// KVM is Active and the window is focused.
-    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode) {
+    /// KVM is Active and the window is focused. `text` is the character the
+    /// user's keyboard layout produced, if the key prints one.
+    fn forward_kvm_key_press(&mut self, code: winit::keyboard::KeyCode, text: Option<char>) {
         // Ordering fix: a pending ReleaseAll/ReleaseKeys refers to
         // the PREVIOUS key state. Flush it to the target BEFORE
         // the new press goes out, so the target sees
@@ -2246,16 +2303,30 @@ impl WindowManager {
         // can never release the key the user is now holding.
         self.flush_pending_key_releases();
         let mod_byte = self.input_manager.modifiers().to_mod_byte();
-        // A refused press is never retried, so only acceptance matters here.
-        let press_accepted = matches!(
-            self.get_kvm_sink_mut().map(|sink| sink.key_down(code, mod_byte)),
-            Some(Ok(true))
-        );
-        // An ACCEPTED press report replaced the chip's keyboard
-        // state, so any release still pending is stale: supersede
-        // it (see apply_key_press_supersede for the rule).
+        // A refused press is never retried, so only acceptance matters
+        // here — but E09-REQ-13 (story 9.3) makes `Disconnected` latch
+        // the target unavailable: the sink contract says that error means
+        // the worker died or the connection is gone. Full and the bare
+        // `false` do not latch.
+        let press_accepted = match self.get_kvm_sink_mut().map(|sink| sink.key_down_with_text(code, mod_byte, text)) {
+            Some(Ok(true)) => true,
+            Some(Err(SinkError::Disconnected)) => {
+                warn!("KVM: channel DISCONNECTED — target unavailable");
+                self.kvm_target_unavailable = true;
+                false
+            }
+            _ => false,
+        };
+        // An ACCEPTED press report replaced the target's keyboard state —
+        // but only when the sink's presses replace state: a VNC press
+        // does not (RFB KeyEvents accumulate; the server holds the key
+        // until released), so a pending VNC release is not stale and must
+        // survive. CH9329's SendKeys does replace state (plan P12).
+        let replaces_state = self
+            .get_kvm_sink()
+            .map_or(true, |sink| sink.press_replaces_state());
         let (release_all, key_release, mouse_buttons) = apply_key_press_supersede(
-            press_accepted,
+            press_accepted && replaces_state,
             self.pending_release_all,
             self.pending_key_release,
         );
@@ -2363,10 +2434,41 @@ impl WindowManager {
     /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
     /// value only — no I/O on the render path.
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        // E09-REQ-13 (story 9.3): a VNC feed reporting Streaming means its
+        // driver is live again — clear the input latch and the per-
+        // connection mouse state so input flows on the new connection.
+        // Only the ACTIVE target matters, and only the VNC path: the
+        // GameStream reconnect path has its own state machine and is
+        // untouched (plan P7).
+        let is_streaming = status == Some(NetworkFeedStatus::Streaming);
         if let Some(ref mut overlay) = self.overlay {
             overlay.set_network_status(status);
             // The live status overrides the active feed's dot in the feeds list.
             self.list_sections_dirty = true;
+        }
+        if is_streaming {
+            let active_is_vnc = self
+                .kvm_manager
+                .as_ref()
+                .is_some_and(|manager| manager.active_target_is_vnc());
+            // Story 9.3 review C8: a SetNetworkStatus carries no source, so
+            // a Streaming queued while VNC feed A was active can land after
+            // the user switched to feed B — while B is still connecting. Only
+            // clear the latch when the ACTIVE VNC sink already has a live
+            // input channel (queue_load answers Some); an offline sink means
+            // the Streaming is stale and B's owed releases must survive.
+            let active_sink_online = self
+                .get_kvm_sink()
+                .and_then(|sink| sink.queue_load())
+                .is_some();
+            if active_is_vnc && active_sink_online {
+                self.kvm_target_unavailable = false;
+                self.pending_release_all = false;
+                self.pending_key_release = false;
+                // Includes kvm_last_mouse_pos, the pending button queue,
+                // pre-click motion and the accumulated wheel.
+                self.reset_kvm_mouse_state();
+            }
         }
     }
 
@@ -2723,9 +2825,10 @@ impl WindowManager {
             match tx.try_send(cmd) {
                 Ok(()) => {}
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    // Only ApplySources is kept pending; a full Switch is
-                    // dropped, as before.
-                    debug!("Capture channel full — Switch dropped");
+                    // Only ApplySources is kept pending; a full Switch or
+                    // RetrySource is dropped, as before (the next password
+                    // save signals again).
+                    debug!("Capture channel full — Switch/RetrySource dropped");
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     warn!("Capture channel DISCONNECTED — command dropped");
@@ -4114,7 +4217,14 @@ impl WindowAppHandler {
             let focused = self.wm.is_focused();
             if kvm_active && focused {
                 if event.state == winit::event::ElementState::Pressed {
-                    self.wm.forward_kvm_key_press(code);
+                    let text = match &event.logical_key {
+                        winit::keyboard::Key::Character(s) => {
+                            let mut chars = s.chars();
+                            chars.next().filter(|_| chars.next().is_none())
+                        }
+                        _ => None,
+                    };
+                    self.wm.forward_kvm_key_press(code, text);
                 } else {
                     self.wm.forward_kvm_key_release(code);
                 }
@@ -4133,6 +4243,10 @@ impl WindowAppHandler {
 /// a newer press is accepted, retrying it later would release the key the
 /// user is now holding — so the pending keyboard release is stale and must be
 /// dropped.
+///
+/// The caller only counts an accepted press as replacing state when the
+/// sink's presses do (story 9.3 task 5, `InputSink::press_replaces_state`):
+/// a VNC press does not, so a pending VNC release survives a VNC press.
 ///
 /// A pending `ReleaseAll` also owns the mouse-button release. When it is
 /// superseded, the keyboard side is cleared but the current (all-up after
@@ -4553,6 +4667,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         if self.wm.poll_save_result() {
             self.frame_dirty = true;
         }
+        // Story 9.2 review P: VNC password saves relayed to the capture
+        // thread (un-park + retry a feed parked on the missing password).
+        if self.wm.poll_vnc_password_saved() {
+            self.frame_dirty = true;
+        }
         // First-run welcome screen: picker refresh and its save worker.
         if self.wm.poll_welcome() {
             self.frame_dirty = true;
@@ -4954,6 +5073,7 @@ mod tests {
 
     use crate::config::Edge;
     use std::collections::HashSet;
+    use std::sync::Arc;
     use std::time::Duration;
     use winit::event::ElementState;
 
@@ -6641,6 +6761,7 @@ mod tests {
 
     use crate::input_sink::fake::{Call, RecordingSink};
     use crate::settings_panel::{ConfirmChoice, Section};
+    use vnc_client::input::VncInputRegistry;
     use winit::keyboard::KeyCode;
 
     fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
@@ -6665,7 +6786,7 @@ mod tests {
     #[test]
     fn sink_receives_key_down_and_up() {
         let (mut wm, fake) = wm_with_fake_sink();
-        wm.forward_kvm_key_press(KeyCode::KeyA);
+        wm.forward_kvm_key_press(KeyCode::KeyA, None);
         wm.forward_kvm_key_release(KeyCode::KeyA);
         assert_eq!(
             fake.take(),
@@ -6698,7 +6819,7 @@ mod tests {
         let (mut wm, fake) = wm_with_fake_sink();
         wm.pending_release_all = true;
         wm.pending_key_release = true;
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert_eq!(
             fake.take(),
             vec![Call::ReleaseAll, Call::ReleaseKeys, Call::KeyDown(KeyCode::KeyB, 0)]
@@ -6710,7 +6831,7 @@ mod tests {
         let (mut wm, fake) = wm_with_fake_sink();
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full);
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert_eq!(fake.take(), vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]);
         assert!(!wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 1, "the mouse-button release survives as a resend");
@@ -6722,9 +6843,238 @@ mod tests {
         wm.pending_release_all = true;
         fake.fail_next(SinkError::Full); // the flush
         fake.fail_next(SinkError::Full); // the press
-        wm.forward_kvm_key_press(KeyCode::KeyB);
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
         assert!(wm.pending_release_all);
         assert_eq!(wm.pending_button_len, 0);
+    }
+
+    #[test]
+    fn sink_disconnect_on_key_press_latches_unavailable() {
+        // E09-REQ-13 (story 9.3): a press refused with `Disconnected`
+        // means the channel is dead — the target latches unavailable.
+        // A `Full` refusal does not latch: the channel exists, it is
+        // just busy.
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.fail_next(SinkError::Disconnected);
+        wm.forward_kvm_key_press(KeyCode::KeyA, None);
+        assert!(wm.kvm_target_unavailable);
+
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.fail_next(SinkError::Full);
+        wm.forward_kvm_key_press(KeyCode::KeyA, None);
+        assert!(!wm.kvm_target_unavailable);
+    }
+
+    #[test]
+    fn accepted_press_from_a_state_preserving_sink_keeps_pending_releases() {
+        // P5: the CH9329 rule — an accepted press supersedes a pending
+        // release — must not fire for a sink whose presses do not replace
+        // state (VNC): the pending release is still owed to the target,
+        // so Ctrl stays held there until it is actually released.
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.set_press_replaces_state(false);
+        wm.pending_release_all = true;
+        fake.fail_next(SinkError::Full); // the pre-press flush of the release
+        wm.forward_kvm_key_press(KeyCode::KeyB, None);
+        assert!(
+            wm.pending_release_all,
+            "the pending release survives an accepted VNC press"
+        );
+        assert_eq!(wm.pending_button_len, 0);
+        assert_eq!(
+            fake.take(),
+            vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]
+        );
+    }
+
+    #[test]
+    fn toggle_to_active_keeps_pending_releases_for_a_vnc_sink() {
+        // Story 9.3 review C7: toggle_to_active used to clear the pending
+        // release flags unconditionally. For a VNC sink — whose presses do
+        // not replace state — a release that was refused is still owed, so
+        // the flags must survive re-activation; clearing them would leave the
+        // key held on the remote.
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.set_press_replaces_state(false);
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.toggle_to_active();
+        assert!(
+            wm.pending_release_all,
+            "the pending ReleaseAll survives re-activation for a VNC sink"
+        );
+        assert!(
+            wm.pending_key_release,
+            "the pending ReleaseKeys survives re-activation for a VNC sink"
+        );
+    }
+
+    #[test]
+    fn toggle_to_active_clears_pending_releases_for_a_ch9329_sink() {
+        // The CH9329 rule is unchanged: a press replaces state, so pending
+        // releases from the previous Active session are stale and cleared.
+        let (mut wm, fake) = wm_with_fake_sink();
+        fake.set_press_replaces_state(true);
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.toggle_to_active();
+        assert!(!wm.pending_release_all);
+        assert!(!wm.pending_key_release);
+    }
+
+    #[test]
+    fn streaming_clears_the_latch_only_for_an_active_vnc_target() {
+        // E09-REQ-13 / P7: a VNC feed reporting Streaming clears the input
+        // latch and the per-connection mouse state; a GameStream feed does
+        // not (its reconnect path has its own state machine).
+        let vnc_device = pouncelot_config::ConfigDevice {
+            name: "V".to_string(),
+            id: None,
+            enabled: true,
+            by_id: String::new(),
+            video_node: None,
+            yuv_color_range: device_manager::YuvColorRange::default(),
+            yuv_color_matrix: Default::default(),
+            brightness_offset: None,
+            contrast: None,
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+            audio_enabled: None,
+            audio_input_device: None,
+            controls: None,
+            kvm: Some(pouncelot_config::KvmConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            gamestream: None,
+            vnc: Some(pouncelot_config::VncConfig {
+                host: "h".to_string(),
+                port: 5900,
+                ..Default::default()
+            }),
+            unknown: Default::default(),
+        };
+        let mut gs_device = vnc_device.clone();
+        gs_device.vnc = None;
+        gs_device.gamestream = Some(pouncelot_config::GameStreamConfig::default());
+
+        // VNC: Streaming clears the latch and the mouse state — but only
+        // when the active VNC sink is online (story 9.3 review C8).
+        let key = vnc_device
+            .vnc_source_key()
+            .expect("the VNC device has a source key");
+        let registry = Arc::new(VncInputRegistry::new());
+        let mut manager = KvmManager::new(&[vnc_device], Arc::clone(&registry));
+        manager.switch_target(0).expect("the only target is valid");
+        // Bring the VNC slot online so the C8 gate sees a live channel.
+        let slot = registry.slot_for(&key);
+        let gen = slot.begin_connection();
+        slot.go_online(gen).expect("the slot goes online");
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_manager(manager);
+        wm.kvm_target_unavailable = true;
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.kvm_last_mouse_pos = Some((10, 20));
+        wm.set_network_status(Some(super::NetworkFeedStatus::Streaming));
+        assert!(!wm.kvm_target_unavailable);
+        assert!(!wm.pending_release_all);
+        assert!(!wm.pending_key_release);
+        assert_eq!(wm.kvm_last_mouse_pos, None);
+
+        // GameStream: Streaming leaves the latch alone.
+        let mut manager = KvmManager::new(&[gs_device], Arc::new(VncInputRegistry::new()));
+        manager.switch_target(0).expect("the only target is valid");
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_manager(manager);
+        wm.kvm_target_unavailable = true;
+        wm.set_network_status(Some(super::NetworkFeedStatus::Streaming));
+        assert!(
+            wm.kvm_target_unavailable,
+            "the GameStream reconnect path owns its own state"
+        );
+    }
+
+    #[test]
+    fn streaming_keeps_the_latch_when_the_active_vnc_sink_is_offline() {
+        // Story 9.3 review C8: a SetNetworkStatus carries no source, so a
+        // Streaming queued while VNC feed A was active can land after the
+        // user switched to feed B — while B is still connecting. The active
+        // VNC sink has no live input channel yet (queue_load answers None),
+        // so that Streaming is stale and B's owed releases must survive.
+        let vnc_device = pouncelot_config::ConfigDevice {
+            name: "V".to_string(),
+            id: None,
+            enabled: true,
+            by_id: String::new(),
+            video_node: None,
+            yuv_color_range: device_manager::YuvColorRange::default(),
+            yuv_color_matrix: Default::default(),
+            brightness_offset: None,
+            contrast: None,
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+            audio_enabled: None,
+            audio_input_device: None,
+            controls: None,
+            kvm: Some(pouncelot_config::KvmConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            gamestream: None,
+            vnc: Some(pouncelot_config::VncConfig {
+                host: "h".to_string(),
+                port: 5900,
+                ..Default::default()
+            }),
+            unknown: Default::default(),
+        };
+
+        let mut manager = KvmManager::new(&[vnc_device], Arc::new(VncInputRegistry::new()));
+        manager.switch_target(0).expect("the only target is valid");
+        // The slot stays offline — no begin_connection/go_online — so the
+        // VNC source is still connecting and its sink has no live channel.
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_manager(manager);
+        wm.kvm_target_unavailable = true;
+        wm.pending_release_all = true;
+        wm.pending_key_release = true;
+        wm.kvm_last_mouse_pos = Some((10, 20));
+        wm.set_network_status(Some(super::NetworkFeedStatus::Streaming));
+        assert!(
+            wm.kvm_target_unavailable,
+            "a stale Streaming must not clear the latch while the VNC sink is offline"
+        );
+        assert!(wm.pending_release_all, "the owed ReleaseAll survives");
+        assert!(wm.pending_key_release, "the owed key release survives");
+        assert_eq!(
+            wm.kvm_last_mouse_pos,
+            Some((10, 20)),
+            "the per-connection mouse state survives"
+        );
     }
 
     #[test]

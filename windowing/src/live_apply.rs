@@ -25,7 +25,7 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, GameStreamCodec, YuvColorMatrix, YuvColorRange,
+    AppConfig, ConfigDevice, GameStreamCodec, SourceKind, YuvColorMatrix, YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -94,6 +94,10 @@ pub const REASON_WINDOW: &str = "window settings";
 pub const REASON_PIPELINE: &str = "pipeline";
 pub const REASON_AUDIO: &str = "audio";
 pub const REASON_MONITOR: &str = "device monitor interval";
+/// Story 9.2 review L: the feeds read the password store at connect time —
+/// a store switch needs a restart, and it gets its own reason so it is not
+/// hidden behind the generic backstop when another reason is present.
+pub const REASON_PASSWORD_STORE: &str = "password store";
 
 /// The sources the runtime actually uses: enabled ones, in order.
 pub fn runtime_devices(config: &AppConfig) -> Vec<&ConfigDevice> {
@@ -119,7 +123,11 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             let Some(d) = new.devices.iter().find(|d| d.name == name) else {
                 continue;
             };
-            if d.gamestream.is_none() && d.is_audio_enabled() {
+            let is_capture = match d.kind() {
+                SourceKind::Capture => true,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+            };
+            if is_capture && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
                 new_audio.push(name);
             }
@@ -144,8 +152,11 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 /// Opening or closing such a worker live is not proven on hardware yet, so
 /// adding or removing one of these still needs a restart.
 fn serial_kvm(d: &ConfigDevice) -> bool {
-    d.gamestream.is_none()
-        && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
+    let is_capture = match d.kind() {
+        SourceKind::Capture => true,
+        SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+    };
+    is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
 
 /// Does the capture thread's view of the source list actually change: a
@@ -262,7 +273,11 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // no audio stream until restart; it plays silence. Record audio
             // as off in the running baseline so the restart reason persists
             // across later saves instead of vanishing after one.
-            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev.gamestream.is_none() && dev.is_audio_enabled() {
+            let dev_is_capture = match dev.kind() {
+                SourceKind::Capture => true,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+            };
+            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
             }
             let Some(rd) = rd else {
@@ -298,6 +313,9 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             *dev = nd.clone();
             continue;
         }
+        // The password-store id is a config identifier, not a runtime
+        // value: it follows the source, as the live path does (review F).
+        dev.id = nd.id.clone();
         dev.yuv_color_range = nd.yuv_color_range;
         dev.yuv_color_matrix = nd.yuv_color_matrix;
         if first_running.as_deref() != Some(dev.name.as_str()) {
@@ -395,6 +413,9 @@ fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
         rest.kvm = m.kvm.clone();
         rest.audio_enabled = m.audio_enabled;
         rest.audio_input_device = m.audio_input_device.clone();
+        // The password-store id identifies the source, like the name does;
+        // it is not a capture setting (review F).
+        rest.id = m.id.clone();
         if rest != **m {
             add_reason(&mut reasons, format!("capture settings of \"{}\"", m.name));
         }
@@ -411,6 +432,12 @@ fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
     }
     if merged.monitor != new.monitor {
         add_reason(&mut reasons, REASON_MONITOR.to_string());
+    }
+    // Story 9.2 review L: the password store is restart-only (the feeds load
+    // their passwords at connect time); it gets its own reason instead of
+    // the generic backstop.
+    if merged.secrets != new.secrets {
+        add_reason(&mut reasons, REASON_PASSWORD_STORE.to_string());
     }
     // Backstop for sections not named above (`input` is fully merged, device
     // lists were handled per source): any leftover difference needs a restart.
@@ -452,7 +479,7 @@ pub struct SourceDiff {
     /// Names only in `old` (and not a rename).
     pub removed: Vec<String>,
     /// `(old name, new name)` pairs recognised as the same source: same
-    /// non-empty `by_id`, or same GameStream host and port.
+    /// non-empty `by_id`, or same GameStream/VNC host and port.
     pub renamed: Vec<(String, String)>,
     /// Surviving sources (kept or renamed) appear in a different order.
     pub reordered: bool,
@@ -474,10 +501,25 @@ impl SourceDiff {
 
 /// Same physical/network source under another name?
 fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
-    if let (Some(ga), Some(gb)) = (&a.gamestream, &b.gamestream) {
-        return !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port;
+    match (a.kind(), b.kind()) {
+        // Two GameStream sources: same non-empty host and port.
+        (SourceKind::GameStream(ga), SourceKind::GameStream(gb)) => {
+            !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port
+        }
+        // Two capture sources: same non-empty by-id path.
+        (SourceKind::Capture, SourceKind::Capture) => !a.by_id.is_empty() && a.by_id == b.by_id,
+        // Two VNC sources: same non-empty host and port.
+        (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
+            !va.host.is_empty() && va.host == vb.host && va.port == vb.port
+        }
+        // Different kinds are never the same source.
+        (SourceKind::Capture, SourceKind::GameStream(_))
+        | (SourceKind::GameStream(_), SourceKind::Capture)
+        | (SourceKind::Capture, SourceKind::Vnc(_))
+        | (SourceKind::Vnc(_), SourceKind::Capture)
+        | (SourceKind::GameStream(_), SourceKind::Vnc(_))
+        | (SourceKind::Vnc(_), SourceKind::GameStream(_)) => false,
     }
-    !a.by_id.is_empty() && a.by_id == b.by_id
 }
 
 /// True when `a` and `b` would build the identical capture/network pipeline:
@@ -487,6 +529,9 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let mut rest = b.clone();
     rest.name = a.name.clone();
+    // The stable password-store id follows the source across renames and is
+    // not a pipeline setting (story 9.4).
+    rest.id = a.id.clone();
     rest.enabled = a.enabled;
     rest.yuv_color_range = a.yuv_color_range;
     rest.yuv_color_matrix = a.yuv_color_matrix;
@@ -580,21 +625,22 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
 }
 
 /// Matrix and range the renderer should use for `device`: GameStream feeds
-/// are always decoded to limited-range BT.709, capture cards use the
-/// configured values.
+/// are always decoded to limited-range BT.709, VNC feeds arrive as RGB and
+/// bypass the YUV path (the neutral network default keeps the match
+/// exhaustive), capture cards use the configured values.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
-    if device.gamestream.is_some() {
-        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
-    } else {
-        (device.yuv_color_matrix, device.yuv_color_range)
+    match device.kind() {
+        SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
+        SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
+        SourceKind::Vnc(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
     }
 }
 
 /// Name and kind of one configured feed, as the overlay's feeds list shows it.
 pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
-    let kind = match &device.gamestream {
-        None => FeedKind::Capture,
-        Some(gs) => FeedKind::Network {
+    let kind = match device.kind() {
+        SourceKind::Capture => FeedKind::Capture,
+        SourceKind::GameStream(gs) => FeedKind::Network {
             host: gs.host.clone(),
             port: gs.port,
             codec: match gs.codec {
@@ -604,8 +650,41 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
                 GameStreamCodec::Av1 => Some("AV1".to_string()),
             },
         },
+        SourceKind::Vnc(vnc) => FeedKind::Vnc {
+            host: vnc.host.clone(),
+            port: vnc.port,
+        },
     };
     FeedInfo { name: device.name.clone(), kind }
+}
+
+/// Story 9.2 review P: is the source the panel just saved a password for
+/// (`saved`, from the working copy — a save always assigns the source an
+/// id, so it always carries the id the password was stored under) the
+/// source the current feed shows (`current`, from the runtime list)?
+///
+/// The runtime list learns a source's id only through a saved config
+/// (an id-only change never triggers an apply — the id is not
+/// pipeline-relevant), so the common case is `current.id == None`: the
+/// id was only just assigned by this very save, and the two are matched
+/// by name. A rename made in the panel without saving the config breaks
+/// the name match: no signal is sent and the feed stays parked until the
+/// config is saved — deliberate, because attaching a wrong id would
+/// connect the feed with another source's password.
+pub fn saved_source_is_current(saved: &ConfigDevice, current: Option<&ConfigDevice>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    match (saved.id.as_deref(), current.id.as_deref()) {
+        // Both lists know the id: the same id is the same source.
+        (Some(saved_id), Some(current_id)) => saved_id == current_id,
+        // The runtime list has not seen the id yet (the first password
+        // save assigns it): match by name.
+        (Some(_), None) => saved.name == current.name,
+        // A save always assigns an id; a source without one was never
+        // saved a password, so there is nothing to signal.
+        (None, _) => false,
+    }
 }
 
 // ============================================================
@@ -626,6 +705,15 @@ pub enum CaptureCommand {
     /// order) and make `active` the active feed (None only when empty).
     /// Idempotent; the newest epoch wins.
     ApplySources { epoch: u64, devices: Vec<ConfigDevice>, active: Option<usize> },
+    /// Story 9.2 review P: a VNC password was just saved under this store
+    /// id. A password save changes nothing in the runtime list (the id is
+    /// not pipeline-relevant), so no apply would ever reach the capture
+    /// thread — a feed parked on the missing password would stay parked
+    /// until the app restarts. This command carries the id so the capture
+    /// thread can un-park and retry the feed whose source owns it. It is
+    /// independent of the switch/apply ordering: every one is kept, in
+    /// order.
+    RetrySource { id: String },
 }
 
 /// What the capture thread does with its running pipeline after an
@@ -681,14 +769,24 @@ pub fn plan_capture_apply(
 /// old list) and replaces an earlier apply whose epoch is lower or equal
 /// (newest epoch wins; equal epoch: the later command wins). Switches after
 /// the kept apply are returned in order.
+///
+/// Story 9.2 review P: [`CaptureCommand::RetrySource`] commands are neither
+/// switches nor applies — they are kept in order, independent of the
+/// switch/apply folding, and returned as the third element.
 pub fn latest_apply(
     cmds: Vec<CaptureCommand>,
-) -> (Vec<(usize, u64)>, Option<(u64, Vec<ConfigDevice>, Option<usize>)>) {
+) -> (
+    Vec<(usize, u64)>,
+    Option<(u64, Vec<ConfigDevice>, Option<usize>)>,
+    Vec<String>,
+) {
     let mut best: Option<(u64, usize, Vec<ConfigDevice>, Option<usize>)> = None; // (epoch, position, devices, active)
     let mut switches: Vec<(usize, usize, u64)> = Vec::new(); // (position, index, seq)
+    let mut retries: Vec<String> = Vec::new();
     for (pos, cmd) in cmds.into_iter().enumerate() {
         match cmd {
             CaptureCommand::Switch { feed, seq } => switches.push((pos, feed, seq)),
+            CaptureCommand::RetrySource { id } => retries.push(id),
             CaptureCommand::ApplySources { epoch, devices, active } => {
                 let keeps = match &best {
                     Some((best_epoch, ..)) => epoch >= *best_epoch,
@@ -701,7 +799,11 @@ pub fn latest_apply(
         }
     }
     match best {
-        None => (switches.into_iter().map(|(_, i, s)| (i, s)).collect(), None),
+        None => (
+            switches.into_iter().map(|(_, i, s)| (i, s)).collect(),
+            None,
+            retries,
+        ),
         Some((epoch, pos, devices, active)) => (
             switches
                 .into_iter()
@@ -709,6 +811,7 @@ pub fn latest_apply(
                 .map(|(_, i, s)| (i, s))
                 .collect(),
             Some((epoch, devices, active)),
+            retries,
         ),
     }
 }
@@ -716,7 +819,9 @@ pub fn latest_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pouncelot_config::{CaptureFormat, GameStreamConfig, KvmConfig, TargetResolution};
+    use pouncelot_config::{
+        CaptureFormat, GameStreamConfig, KvmConfig, SecretStoreKind, TargetResolution,
+    };
 
     fn dev(name: &str, by_id: &str) -> ConfigDevice {
         ConfigDevice::with_defaults(name, by_id)
@@ -744,6 +849,29 @@ mod tests {
         assert!(p.live.contains(&LiveChange::Sources), "{p:?}");
         assert!(p.restart_reasons.is_empty(), "{p:?}");
         assert_eq!(merge_live_with(&base(), &new, true).devices[1].name, "Xbox");
+    }
+
+    // Review F: the password-store id is a config identifier, not a
+    // capture setting. A change of only `id` must not ask for a restart,
+    // on either path.
+    #[test]
+    fn id_only_change_needs_no_restart() {
+        let mut new = base();
+        new.devices[0].id = Some("stable-id".into());
+        new.devices[1].id = Some("other-id".into());
+
+        // Non-live path: `id` is copied into the merged baseline and
+        // excluded from the capture-settings catch-all.
+        let p = plan_with(&base(), &new, false);
+        assert_nothing(&p);
+        assert_eq!(
+            merge_live_with(&base(), &new, false).devices[0].id.as_deref(),
+            Some("stable-id")
+        );
+
+        // Live path: the source list applies as-is.
+        let p = plan_with(&base(), &new, true);
+        assert_nothing(&p);
     }
 
     #[test]
@@ -1244,7 +1372,7 @@ mod tests {
     #[test]
     fn every_app_config_section_is_classified() {
         // Fails to compile when a section is added to AppConfig.
-        let AppConfig { devices: _, window: _, input: _, pipeline: _, audio: _, monitor: _, state: _ } =
+        let AppConfig { devices: _, window: _, input: _, pipeline: _, audio: _, monitor: _, secrets: _, state: _ } =
             AppConfig::default();
     }
 
@@ -1270,9 +1398,10 @@ mod tests {
     #[test]
     fn every_device_field_is_classified() {
         let ConfigDevice {
-            name: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
+            name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
+            vnc: _, unknown: _,
         } = dev("x", "y");
     }
 
@@ -1303,6 +1432,31 @@ mod tests {
         let mut new = base();
         new.audio.per_device.insert("PC".into(), Default::default());
         assert!(!plan(&base(), &new).restart_reasons.is_empty());
+        // Story 9.4: the secrets section is restart-only too. Story 9.2
+        // review L gave it its own reason instead of the generic backstop.
+        let mut new = base();
+        new.secrets.store = SecretStoreKind::File;
+        assert_eq!(
+            plan(&base(), &new).restart_reasons,
+            vec![REASON_PASSWORD_STORE.to_string()]
+        );
+    }
+
+    #[test]
+    fn password_store_reason_lists_alongside_others() {
+        // Story 9.2 review L: the backstop only fires when no reason is
+        // listed yet, so a secrets change alongside another one used to be
+        // invisible — now both are listed.
+        let mut new = base();
+        new.secrets.store = SecretStoreKind::File;
+        new.window.width = 800;
+        let p = plan(&base(), &new);
+        assert!(
+            p.restart_reasons.contains(&REASON_PASSWORD_STORE.to_string()),
+            "got: {:?}",
+            p.restart_reasons
+        );
+        assert!(p.restart_reasons.contains(&REASON_WINDOW.to_string()));
     }
 
     // ---- Stage B1: diff_sources ----
@@ -1581,9 +1735,10 @@ mod tests {
             apply(1, d.clone(), Some(0)),
             CaptureCommand::Switch { feed: 2, seq: 11 },
         ];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert_eq!(switches, vec![(2, 11)]);
         assert_eq!(kept, Some((1, d, Some(0))));
+        assert!(retries.is_empty());
     }
 
     #[test]
@@ -1591,9 +1746,10 @@ mod tests {
         let d1 = vec![dev("PC", "a")];
         let d2 = vec![dev("PC", "a"), dev("Console", "b")];
         let cmds = vec![apply(2, d2.clone(), Some(1)), apply(1, d1, Some(0))];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert_eq!(kept, Some((2, d2, Some(1))));
+        assert!(retries.is_empty());
     }
 
     #[test]
@@ -1604,9 +1760,10 @@ mod tests {
             CaptureCommand::Switch { feed: 3, seq: 5 },
             apply(1, d.clone(), Some(0)),
         ];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert_eq!(kept, Some((1, d, Some(0))));
+        assert!(retries.is_empty());
     }
 
     #[test]
@@ -1616,8 +1773,82 @@ mod tests {
             CaptureCommand::Switch { feed: 2, seq: 2 },
             CaptureCommand::Switch { feed: 1, seq: 3 },
         ];
-        let (switches, kept) = latest_apply(cmds);
+        let (switches, kept, retries) = latest_apply(cmds);
         assert_eq!(switches, vec![(0, 1), (2, 2), (1, 3)]);
         assert_eq!(kept, None);
+        assert!(retries.is_empty());
+    }
+
+    /// Story 9.2 review P: retry signals survive the batch in order, and
+    /// are neither dropped by an apply nor folded.
+    #[test]
+    fn latest_apply_keeps_retry_signals_in_order() {
+        let d = vec![dev("PC", "a")];
+        let cmds = vec![
+            CaptureCommand::RetrySource { id: "one".into() },
+            apply(1, d, Some(0)),
+            CaptureCommand::RetrySource { id: "two".into() },
+            CaptureCommand::RetrySource { id: "three".into() },
+        ];
+        let (switches, kept, retries) = latest_apply(cmds);
+        assert!(switches.is_empty());
+        assert!(kept.is_some());
+        assert_eq!(retries, vec!["one", "two", "three"]);
+    }
+
+    /// Story 9.2 review P: a retry signal alone (no apply, no switch) is
+    /// kept — the common case is a batch with just the password-save
+    /// signal.
+    #[test]
+    fn latest_apply_retry_signal_without_apply() {
+        let cmds = vec![CaptureCommand::RetrySource { id: "abc".into() }];
+        let (switches, kept, retries) = latest_apply(cmds);
+        assert!(switches.is_empty());
+        assert_eq!(kept, None);
+        assert_eq!(retries, vec!["abc"]);
+    }
+
+    // ---- story 9.2 review P: the password-save retry signal ----
+
+    #[test]
+    fn saved_source_match_needs_a_current_feed() {
+        let saved = dev("Mac", "");
+        assert!(!saved_source_is_current(&saved, None));
+    }
+
+    #[test]
+    fn saved_source_matches_by_id_when_both_lists_know_it() {
+        let mut saved = dev("Mac", "");
+        saved.id = Some("src-1".into());
+        let mut current = dev("Mac", "");
+        current.id = Some("src-1".into());
+        assert!(saved_source_is_current(&saved, Some(&current)));
+        // A different id is a different source — even with the same name.
+        let mut other = dev("Mac", "");
+        other.id = Some("src-2".into());
+        assert!(!saved_source_is_current(&saved, Some(&other)));
+    }
+
+    #[test]
+    fn saved_source_with_a_fresh_id_matches_the_runtime_list_by_name() {
+        // The common case: the first password save assigns the id, the
+        // runtime list has not seen it yet — matched by name.
+        let mut saved = dev("Mac", "");
+        saved.id = Some("src-1".into());
+        let current = dev("Mac", "");
+        assert!(saved_source_is_current(&saved, Some(&current)));
+        // A name that differs (renamed in the panel, config not saved)
+        // matches nothing: no signal, the feed stays parked.
+        let renamed = dev("iMac", "");
+        assert!(!saved_source_is_current(&saved, Some(&renamed)));
+    }
+
+    #[test]
+    fn saved_source_without_an_id_never_signals() {
+        // A save always assigns an id; a source without one was never
+        // saved a password.
+        let saved = dev("Mac", "");
+        let current = dev("Mac", "");
+        assert!(!saved_source_is_current(&saved, Some(&current)));
     }
 }

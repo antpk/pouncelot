@@ -46,6 +46,17 @@ pub trait InputSink: Send {
     /// report a refused press as `Ok(false)` instead of an error: a dropped
     /// press is never retried, so callers only need to know if it was accepted.
     fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError>;
+    /// [`InputSink::key_down`] with the character the user's layout produced,
+    /// for backends that send characters (VNC). Position-based backends
+    /// (CH9329, GameStream) ignore it.
+    fn key_down_with_text(
+        &mut self,
+        key_code: KeyCode,
+        modifiers: u8,
+        _text: Option<char>,
+    ) -> Result<bool, SinkError> {
+        self.key_down(key_code, modifiers)
+    }
     /// Release `key_code`.
     fn key_up(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError>;
     /// Release the held keys without naming them — used to retry a key
@@ -71,6 +82,19 @@ pub trait InputSink: Send {
     /// `(queued, capacity)` of the transport, for backpressure gating.
     /// `None` means unknown: the caller must not gate on it.
     fn queue_load(&self) -> Option<(usize, usize)>;
+
+    /// Whether an accepted key press replaces the pending-release state
+    /// (the CH9329 and GameStream rule: the worker releases everything on
+    /// the next press, so a pending release is stale once a press lands).
+    ///
+    /// `false` for sinks whose backend keeps per-key state across presses
+    /// (the VNC sink: the server holds each key down until *its* release,
+    /// so an accepted press must not cancel an owed release — story 9.3,
+    /// matrix row *Full channel*). The window consults this in
+    /// `forward_kvm_key_press`.
+    fn press_replaces_state(&self) -> bool {
+        true
+    }
 
     /// Another handle to the same transport. Used to keep a ReleaseAll pending
     /// for an old target after a feed switch.
@@ -216,10 +240,23 @@ pub(crate) mod fake {
         MouseReport { buttons: u8, dx: i8, dy: i8, wheel: i8 },
     }
 
-    #[derive(Default)]
     struct State {
         calls: Vec<Call>,
         errors: VecDeque<SinkError>,
+        /// The `InputSink::press_replaces_state` hook: true (the default,
+        /// the CH9329 rule) means an accepted press supersedes pending
+        /// releases; false (VNC) means a pending release survives a press.
+        press_replaces: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                calls: Vec::new(),
+                errors: VecDeque::new(),
+                press_replaces: true,
+            }
+        }
     }
 
     /// Records every call. Clones share one log, so a test keeps a clone and
@@ -242,6 +279,13 @@ pub(crate) mod fake {
         /// Make the next call (after any already scripted) fail with `err`.
         pub(crate) fn fail_next(&self, err: SinkError) {
             self.state.lock().expect("recording sink lock").errors.push_back(err);
+        }
+
+        /// Script whether accepted presses replace the target's keyboard
+        /// state (the `InputSink::press_replaces_state` hook). Default:
+        /// true — the CH9329 rule. Story 9.3 tests use false for VNC.
+        pub(crate) fn set_press_replaces_state(&self, replaces: bool) {
+            self.state.lock().expect("recording sink lock").press_replaces = replaces;
         }
 
         /// Return the calls recorded since the last `take`.
@@ -286,6 +330,9 @@ pub(crate) mod fake {
         }
         fn queue_load(&self) -> Option<(usize, usize)> {
             None
+        }
+        fn press_replaces_state(&self) -> bool {
+            self.state.lock().expect("recording sink lock").press_replaces
         }
         fn clone_sink(&self) -> Box<dyn InputSink> {
             Box::new(self.clone())

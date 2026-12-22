@@ -1,15 +1,15 @@
 //! Network feed status for the overlay status line (story 5.1).
 //!
 //! The capture thread publishes [`NetworkFeedStatus`] values for the active
-//! gamestream (network) feed through the winit event-loop proxy (see
-//! `WindowCommand::SetNetworkStatus`); the overlay stores the latest value and
-//! renders it as a bottom-left pill. V4L2 and mock feeds publish `None` and
-//! show nothing new on screen.
+//! network feed — gamestream or VNC (story 9.2) — through the winit
+//! event-loop proxy (see `WindowCommand::SetNetworkStatus`); the overlay
+//! stores the latest value and renders it as a bottom-left pill. V4L2 and
+//! mock feeds publish `None` and show nothing new on screen.
 //!
 //! The event loop only ever reads the latest value from the overlay field —
 //! no I/O, no channel access, no allocation on the render path (INV-1).
 
-/// Connection state of the active network (gamestream) feed.
+/// Connection state of the active network feed (GameStream or VNC).
 ///
 /// Published by the capture thread, rendered by the overlay. The reconnect
 /// countdown arrives as a fresh `Reconnecting` value once per elapsed second,
@@ -31,6 +31,11 @@ pub enum NetworkFeedStatus {
     /// launch, the app is missing, or the session failed). Details are in
     /// the log; the short reason is shown.
     StreamFailed { reason: String },
+    /// The host rejected the login credentials (VNC feeds, story 9.2): a
+    /// wrong password, or a login method the client cannot provide. The
+    /// capture thread does not retry this state — the user must fix the
+    /// credentials (story 9.4 stores them in the secret store).
+    LoginRefused,
     /// A previous session died; the capture thread is waiting out the
     /// current backoff delay before the next attempt.
     Reconnecting {
@@ -52,6 +57,7 @@ impl NetworkFeedStatus {
             }
             Self::HostUnreachable => "Host unreachable".to_string(),
             Self::StreamFailed { reason } => format!("Stream failed: {reason}"),
+            Self::LoginRefused => "Login refused — check the password".to_string(),
             Self::Reconnecting {
                 attempt,
                 retry_in_secs,
@@ -91,6 +97,15 @@ mod tests {
     #[test]
     fn host_unreachable_displays() {
         assert_eq!(NetworkFeedStatus::HostUnreachable.display(), "Host unreachable");
+    }
+
+    #[test]
+    fn login_refused_displays() {
+        // Story 9.2: a VNC host that rejects the credentials.
+        assert_eq!(
+            NetworkFeedStatus::LoginRefused.display(),
+            "Login refused — check the password"
+        );
     }
 
     #[test]

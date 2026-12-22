@@ -6,8 +6,8 @@
 //! worker thread ([`PickerCache`]) — never on the winit render thread.
 
 use pouncelot_config::{
-    CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES,
-    TargetResolution, V4l2Controls, YuvColorMatrix, YuvColorRange,
+    CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
+    TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -334,8 +334,14 @@ pub fn kvm_serial_port(kvm: &KvmConfig) -> Option<&str> {
 pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
     let mut warnings = Vec::new();
     for (i, dev) in devices.iter().enumerate() {
-        if !dev.enabled || dev.gamestream.is_some() {
+        if !dev.enabled {
             continue;
+        }
+        match dev.kind() {
+            SourceKind::Capture => {}
+            // Network feeds never use a serial port: GameStream input goes
+            // over the stream, VNC input goes over the connection.
+            SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
             continue;
@@ -349,8 +355,12 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             continue;
         };
         for other in devices.iter().take(i) {
-            if !other.enabled || other.gamestream.is_some() {
+            if !other.enabled {
                 continue;
+            }
+            match other.kind() {
+                SourceKind::Capture => {}
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
                 continue;
@@ -401,6 +411,25 @@ pub fn new_remote_source(host: &str, port: u16, existing: &[String]) -> Option<C
     let name = device_manager::default_source_name(host, existing);
     let mut device = ConfigDevice::with_defaults(&name, "");
     device.gamestream = Some(GameStreamConfig {
+        host: host.to_string(),
+        port,
+        ..Default::default()
+    });
+    Some(device)
+}
+
+/// Build a new VNC source (story 9.2, task 4): trims the host, refuses an
+/// empty one, and mirrors [`new_remote_source`] — a non-viable entry would
+/// fail config validation and block every other save. The login kind and
+/// password start at their defaults; the user sets them in the editor.
+pub fn new_vnc_source(host: &str, port: u16, existing: &[String]) -> Option<ConfigDevice> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(host, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.vnc = Some(VncConfig {
         host: host.to_string(),
         port,
         ..Default::default()
@@ -1015,6 +1044,19 @@ pub fn render_capture_editor(
     changed
 }
 
+/// What the KVM forwarding block shows under its checkbox, decided by an
+/// exhaustive match on [`SourceKind`] so a new source kind cannot silently
+/// fall into the wrong KVM UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KvmBlockKind {
+    /// Capture card: serial port, baud and mouse mode.
+    Serial,
+    /// GameStream feed: input goes over the stream.
+    Stream,
+    /// VNC feed: input goes over the VNC connection (story 9.3).
+    Vnc,
+}
+
 /// Render the KVM forwarding block for one source. Returns true when the
 /// user changed anything. `warning` (shared serial port) shows in amber and
 /// never blocks saving.
@@ -1026,7 +1068,11 @@ pub fn render_kvm_block(
     warning: Option<&str>,
 ) -> bool {
     let mut changed = false;
-    let remote = dev.gamestream.is_some();
+    let kvm_kind = match dev.kind() {
+        SourceKind::Capture => KvmBlockKind::Serial,
+        SourceKind::GameStream(_) => KvmBlockKind::Stream,
+        SourceKind::Vnc(_) => KvmBlockKind::Vnc,
+    };
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
     let kvm_response = ui.checkbox(
@@ -1047,13 +1093,20 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     }
 
-    if remote {
+    if matches!(kvm_kind, KvmBlockKind::Stream | KvmBlockKind::Vnc) {
+        // Network feeds (story 9.3): input goes over the network, no
+        // serial port, baud or mouse mode — but the toggle gesture still
+        // gates forwarding.
         ui.label(
-            egui::RichText::new("Input goes over the stream; no serial port needed")
-                .size(15.0 * s)
-                .color(overlay_text_dim()),
+            egui::RichText::new(if kvm_kind == KvmBlockKind::Vnc {
+                "Input goes over the VNC connection; no serial port needed"
+            } else {
+                "Input goes over the stream; no serial port needed"
+            })
+            .size(15.0 * s)
+            .color(overlay_text_dim()),
         );
-        // GameStream sources get the toggle window too — only the serial
+        // Network sources get the toggle window too — only the serial
         // port, baud and mouse mode are capture-only.
         if let Some(kvm) = dev.kvm.as_mut() {
             egui::Grid::new("source-editor-kvm-gesture")
@@ -1249,10 +1302,11 @@ fn render_kvm_overview_inner(
             if !kvm.enabled {
                 return None;
             }
-            let port = if dev.gamestream.is_some() {
-                "network".to_string()
-            } else {
-                kvm_serial_port(kvm).unwrap_or("none").to_string()
+            let port = match dev.kind() {
+                SourceKind::GameStream(_) => "network".to_string(),
+                SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
+                // VNC input goes over the connection (story 9.3).
+                SourceKind::Vnc(_) => "network".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()
@@ -1379,6 +1433,27 @@ mod tests {
             !errors.iter().any(|p| p.starts_with("devices[1]")),
             "new source must validate: {errors:?}"
         );
+    }
+
+    #[test]
+    fn new_vnc_source_defaults_and_rejects_empty_host() {
+        // The host gate mirrors the Remote PC editor: an empty host fails
+        // config validation and blocks every other save (REQ-03).
+        assert!(new_vnc_source("", 5900, &[]).is_none());
+        assert!(new_vnc_source("   ", 5900, &[]).is_none());
+        let dev = new_vnc_source("  mac.local  ", 5901, &["mac.local".to_string()])
+            .expect("host");
+        // The host is trimmed; the name gets a " (2)" suffix because a
+        // source with that exact name already exists.
+        let vnc = dev.vnc.as_ref().expect("vnc config");
+        assert_eq!(vnc.host, "mac.local");
+        assert_eq!(vnc.port, 5901);
+        assert_eq!(dev.name, "mac.local (2)");
+        // Login starts at the defaults: no password, no user, keyring store.
+        assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
+        assert!(vnc.user.is_empty());
+        // KVM is off on a fresh VNC source (REQ-13).
+        assert!(!dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
     }
 
     #[test]

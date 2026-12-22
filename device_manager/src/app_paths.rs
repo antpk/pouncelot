@@ -46,6 +46,7 @@ const CONFIG_FILE: &str = "config.yaml";
 const STATE_FILE: &str = "state.yaml";
 const GAMESTREAM_DIR: &str = "gamestream";
 const TELEMETRY_FILE: &str = "telemetry.jsonl";
+const SECRETS_FILE: &str = "secrets.yaml";
 
 /// What [`carry_over_settings`] copies. The telemetry log stays behind.
 const CARRIED_OVER: [&str; 3] = [CONFIG_FILE, STATE_FILE, GAMESTREAM_DIR];
@@ -86,6 +87,14 @@ pub fn gamestream_dir() -> Option<PathBuf> {
 /// The telemetry log. Follows `$XDG_CONFIG_HOME`.
 pub fn telemetry_path() -> Option<PathBuf> {
     dirs::config_dir().map(|base| base.join(APP_DIR).join(TELEMETRY_FILE))
+}
+
+/// The private password file of the file secret store (story 9.4). Follows
+/// `$XDG_CONFIG_HOME`; `None` when there is no config folder at all. It is
+/// deliberately not in [`CARRIED_OVER`]: passwords are per-install and the
+/// user chooses the store.
+pub fn secrets_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join(APP_DIR).join(SECRETS_FILE))
 }
 
 /// The directory device lock files live in: `$XDG_RUNTIME_DIR/project-x/claims`,

@@ -38,6 +38,12 @@ pub enum FeedKind {
         /// Codec pinned in the feed config; `None` when the host negotiates.
         codec: Option<String>,
     },
+    /// VNC host.
+    Vnc {
+        host: String,
+        /// The host's VNC TCP port (5900 unless configured).
+        port: u16,
+    },
 }
 
 /// One configured feed, in config order. Passed to the window at startup.
@@ -113,8 +119,16 @@ impl FeedTable {
     ) -> Self {
         let mut probes = Vec::new();
         for (index, feed) in feeds.iter().enumerate() {
-            if let FeedKind::Network { host, port, .. } = &feed.kind {
-                if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
+            // Network feeds — GameStream and VNC alike — get a reachability
+            // probe worker; capture cards are watched by the device monitor.
+            let target = match &feed.kind {
+                FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } => {
+                    Some((host, *port))
+                }
+                FeedKind::Capture => None,
+            };
+            if let Some((host, port)) = target {
+                if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
                     probes.push(tx);
                 }
             }
@@ -161,8 +175,14 @@ impl FeedTable {
         let mut probes = Vec::new();
         if let Some(status_tx) = &self.status_tx {
             for (index, feed) in feeds.iter().enumerate() {
-                if let FeedKind::Network { host, port, .. } = &feed.kind {
-                    if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), *port, status_tx.clone()) {
+                let target = match &feed.kind {
+                    FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } => {
+                        Some((host, *port))
+                    }
+                    FeedKind::Capture => None,
+                };
+                if let Some((host, port)) = target {
+                    if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
                         probes.push(tx);
                     }
                 }
@@ -225,6 +245,9 @@ fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
         (FeedKind::Network { host: ha, port: pa, .. }, FeedKind::Network { host: hb, port: pb, .. }) => {
             ha == hb && pa == pb
         }
+        (FeedKind::Vnc { host: ha, port: pa }, FeedKind::Vnc { host: hb, port: pb }) => {
+            ha == hb && pa == pb
+        }
         _ => false,
     }
 }
@@ -247,7 +270,8 @@ fn apply_status_event(
             for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
                 let same_target = matches!(
                     &feed.kind,
-                    FeedKind::Network { host: h, port: p, .. } if *h == host && *p == port
+                    FeedKind::Network { host: h, port: p, .. } | FeedKind::Vnc { host: h, port: p }
+                        if *h == host && *p == port
                 );
                 if same_target && feed.name == name {
                     *slot = Availability::from_up(reachable);
@@ -552,7 +576,10 @@ pub fn feed_sections(
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
-            FeedKind::Network { .. } => network.push(row),
+            // VNC and GameStream feeds are both network feeds; they share
+            // the neutral "Network" section (story 9.2, task 4: the header
+            // used to say "Network (Sunshine)", which mislabelled VNC).
+            FeedKind::Network { .. } | FeedKind::Vnc { .. } => network.push(row),
         }
     }
     let mut sections = Vec::new();
@@ -560,7 +587,7 @@ pub fn feed_sections(
         sections.push(ListSection { header: Some("Capture cards"), rows: capture });
     }
     if !network.is_empty() {
-        sections.push(ListSection { header: Some("Network (Sunshine)"), rows: network });
+        sections.push(ListSection { header: Some("Network"), rows: network });
     }
     sections
 }
@@ -1034,6 +1061,13 @@ mod tests {
         }
     }
 
+    fn vnc(name: &str) -> FeedInfo {
+        FeedInfo {
+            name: name.to_string(),
+            kind: FeedKind::Vnc { host: "127.0.0.1".to_string(), port: 5900 },
+        }
+    }
+
     fn summary(sections: &[ListSection]) -> Vec<(Option<&str>, Vec<(Option<usize>, &str)>)> {
         sections
             .iter()
@@ -1069,7 +1103,7 @@ mod tests {
             summary(&sections),
             vec![
                 (Some("Capture cards"), vec![(Some(1), "A"), (Some(3), "C")]),
-                (Some("Network (Sunshine)"), vec![(Some(2), "B"), (Some(4), "D")]),
+                (Some("Network"), vec![(Some(2), "B"), (Some(4), "D")]),
             ]
         );
     }
@@ -1080,8 +1114,26 @@ mod tests {
         let sections = feed_sections(&[card("A")], &[], &[], 0, None);
         assert_eq!(summary(&sections), vec![(Some("Capture cards"), vec![(Some(1), "A")])]);
         let sections = feed_sections(&[net("B")], &[], &[], 0, None);
-        assert_eq!(summary(&sections), vec![(Some("Network (Sunshine)"), vec![(Some(1), "B")])]);
+        assert_eq!(summary(&sections), vec![(Some("Network"), vec![(Some(1), "B")])]);
         assert!(feed_sections(&[], &[], &[], 0, None).is_empty());
+    }
+
+    // Story 9.2, task 4: VNC feeds sit under the neutral "Network" header,
+    // not under a "Network (Sunshine)" one.
+    #[test]
+    fn vnc_feeds_share_the_neutral_network_header() {
+        let feeds = [card("A"), vnc("Mac"), net("B")];
+        let sections = feed_sections(&feeds, &[], &[], 0, None);
+        assert_eq!(
+            summary(&sections),
+            vec![
+                (Some("Capture cards"), vec![(Some(1), "A")]),
+                (Some("Network"), vec![(Some(2), "Mac"), (Some(3), "B")]),
+            ]
+        );
+        // A VNC-only setup still gets the neutral header.
+        let sections = feed_sections(&[vnc("Mac")], &[], &[], 0, None);
+        assert_eq!(summary(&sections), vec![(Some("Network"), vec![(Some(1), "Mac")])]);
     }
 
     // R6-02: exactly the active feed's row is marked, wherever grouping put it.
