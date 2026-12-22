@@ -655,7 +655,7 @@ pub fn render_password_section(
                 .id(egui::Id::new("password-editor-field"))
                 .password(true)
                 .hint_text("Enter the password")
-                .desired_width(320.0 * s),
+                .desired_width(300.0 * s),
         );
         let can_save = !busy && storage_offered && !editor.password_text.is_empty();
         // Story 9.2 review C: the button says it saves NOW — a password

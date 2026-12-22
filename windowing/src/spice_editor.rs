@@ -214,25 +214,17 @@ pub fn render_spice_editor(
                     }
                     ui.end_row();
 
-                    // S6: the worker's verdict on the path, under the field.
-                    match ca.state() {
-                        CaCheck::Checking => {
-                            ui.label(
-                                egui::RichText::new("Checking the file…")
-                                    .size(16.0 * s)
-                                    .color(OVERLAY_TEXT_DIM),
-                            );
-                        }
-                        CaCheck::Bad(reason) => {
-                            ui.label(
-                                egui::RichText::new(format!("CA file: {reason}"))
-                                    .size(16.0 * s)
-                                    .color(ERROR_COLOR),
-                            );
-                        }
-                        CaCheck::Unchecked | CaCheck::Ok => {}
+                    // S6: the worker's verdict, in a row of its own under the field.
+                    let verdict = match ca.state() {
+                        CaCheck::Checking => Some(("Checking the file…".to_string(), OVERLAY_TEXT_DIM)),
+                        CaCheck::Bad(reason) => Some((format!("CA file: {reason}"), ERROR_COLOR)),
+                        CaCheck::Unchecked | CaCheck::Ok => None,
+                    };
+                    if let Some((text, color)) = verdict {
+                        ui.label("");
+                        ui.label(egui::RichText::new(text).size(16.0 * s).color(color));
+                        ui.end_row();
                     }
-                    ui.end_row();
                 }
 
                 ui.label(egui::RichText::new("Login").size(20.0 * s));

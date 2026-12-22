@@ -52,8 +52,9 @@ fn check_file(path: &Path) -> CaCheck {
     if meta.len() > MAX_CA_BYTES {
         return CaCheck::Bad("the file is too large".to_string());
     }
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    // Bundles carry comments in any encoding; only the marker lines matter.
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) => return CaCheck::Bad(format!("the file cannot be read: {e}")),
     };
     let holds_certificate = text.lines().any(|line| {
@@ -297,6 +298,10 @@ mod tests {
         let plain = dir.path().join("ca.pem");
         write_file(&plain, "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
         assert_eq!(check_file(&plain), CaCheck::Ok);
+        // A comment that is not UTF-8.
+        let latin = dir.path().join("latin.pem");
+        std::fs::write(&latin, b"# Caf\xe9\n-----BEGIN CERTIFICATE-----\n").expect("write");
+        assert_eq!(check_file(&latin), CaCheck::Ok);
 
         // The trusted-certificate marker counts too, and a marker that is
         // only part of a line does not.
