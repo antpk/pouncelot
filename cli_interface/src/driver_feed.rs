@@ -25,14 +25,14 @@ const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
-/// give up until the user acts ([`VncFeedAction::Park`]) or keep retrying
+/// give up until the user acts ([`DriverFeedAction::Park`]) or keep retrying
 /// with the shared [`ReconnectBackoff`](crate::ReconnectBackoff)
-/// ([`VncFeedAction::Retry`]).
+/// ([`DriverFeedAction::Retry`]).
 ///
 /// Both variants carry the [`NetworkFeedStatus`] the overlay should show —
 /// the reason the feed is down, in one line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VncFeedAction {
+pub enum DriverFeedAction {
     /// Stop the auto-reconnect: `status` is what the overlay shows until
     /// the user re-selects the feed or edits it. No amount of retrying
     /// fixes a missing password or a refused login.
@@ -41,7 +41,7 @@ pub enum VncFeedAction {
     Retry(NetworkFeedStatus),
 }
 
-impl VncFeedAction {
+impl DriverFeedAction {
     /// The overlay status for this action.
     pub fn status(&self) -> &NetworkFeedStatus {
         match self {
@@ -66,42 +66,42 @@ impl VncFeedAction {
 /// Only the login failures and an unsupported screen size park: a wrong
 /// password and a screen the driver refuses will fail the same way every
 /// retry.
-pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
+pub fn session_end_action(err: Option<&VncError>) -> DriverFeedAction {
     match err {
         // The connection died without a recorded error: a lost or reset
         // link is the normal case, and retrying is exactly right.
-        None => VncFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+        None => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
             reason: REASON_CONNECTION_LOST.to_string(),
         }),
         // Login failures: the user must fix the credentials — retrying
         // cannot help and would hammer a host that just said "no".
         Some(VncError::LoginRefused { .. }) | Some(VncError::ArdLoginFailed { .. }) => {
-            VncFeedAction::Park(NetworkFeedStatus::LoginRefused)
+            DriverFeedAction::Park(NetworkFeedStatus::LoginRefused)
         }
         // Plan L4: the host offers no VNC password login — retrying cannot
         // help and a VNC password is not the fix; park with the status
         // that names what the host wants instead.
         Some(VncError::PasswordLoginUnavailable { apple, .. }) => {
-            VncFeedAction::Park(NetworkFeedStatus::PasswordLoginUnavailable { apple: *apple })
+            DriverFeedAction::Park(NetworkFeedStatus::PasswordLoginUnavailable { apple: *apple })
         }
         // Plan E1/E2: the host wants a password this source has none of.
         // Parking with the request state: the overlay asks for the password
         // (centred, built from the settings key hint) and a password save
         // restarts the feed — retrying without one would fail identically.
         Some(VncError::PasswordRequired { .. }) => {
-            VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+            DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
         }
         // A desktop size the driver refuses never becomes supported by
         // retrying; the user has to shrink the server's desktop.
-        Some(VncError::ScreenTooLarge) => VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
+        Some(VncError::ScreenTooLarge) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
             reason: REASON_SCREEN_TOO_LARGE.to_string(),
         }),
         // The host was not reachable, or spoke broken protocol: both are
         // transient — the host may come back, the glitch may pass.
         Some(VncError::CannotReachHost { .. }) => {
-            VncFeedAction::Retry(NetworkFeedStatus::HostUnreachable)
+            DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable)
         }
-        Some(VncError::Protocol(_)) => VncFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+        Some(VncError::Protocol(_)) => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
             reason: REASON_PROTOCOL.to_string(),
         }),
     }
@@ -114,15 +114,15 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
 /// one. [`NetworkFeedStatus::LoginRefused`] cannot carry that text ("Login
 /// refused — check the password" would send the user looking for a
 /// password that does not exist).
-pub fn missing_password_action() -> VncFeedAction {
-    VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+pub fn missing_password_action() -> DriverFeedAction {
+    DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
 }
 
 /// Overlay status for a secret-store failure (keyring unavailable, locked,
 /// ...). Unlike a wrong password this CAN fix itself — the keyring may come
 /// back or get unlocked — so the action retries.
-pub fn store_failed_action() -> VncFeedAction {
-    VncFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+pub fn store_failed_action() -> DriverFeedAction {
+    DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
         reason: REASON_STORE_UNAVAILABLE.to_string(),
     })
 }
@@ -217,12 +217,12 @@ pub fn load_password_fallback(
 /// A GameStream session IS the `network_feed` slot, so `network_feed.is_some()`
 /// is its liveness. A VNC provider lives inside the capture instead, so the
 /// slot stays `None` while the session runs — the capture thread tracks the
-/// `vnc_session_live` flag for it. Reading the slot for VNC always says
+/// `driver_session_live` flag for it. Reading the slot for VNC always says
 /// "dead": that is the release bug where the reconnect gate tore a live VNC
 /// session down on every loop pass and no picture ever showed.
-pub fn session_is_live(is_vnc: bool, network_feed_live: bool, vnc_session_live: bool) -> bool {
-    if is_vnc {
-        vnc_session_live
+pub fn session_is_live(is_driver: bool, network_feed_live: bool, driver_session_live: bool) -> bool {
+    if is_driver {
+        driver_session_live
     } else {
         network_feed_live
     }
@@ -233,15 +233,15 @@ pub fn session_is_live(is_vnc: bool, network_feed_live: bool, vnc_session_live: 
 /// capture thread's `reconnect_parked` flag; the feed-switch/shutdown
 /// checks stay at the call site (they need the live channels).
 ///
-/// GameStream behaviour is unchanged: `is_vnc = false` makes this exactly
+/// GameStream behaviour is unchanged: `is_driver = false` makes this exactly
 /// the old `network_feed.is_none() && !reconnect_parked`.
 pub fn should_auto_reconnect(
-    is_vnc: bool,
+    is_driver: bool,
     network_feed_live: bool,
-    vnc_session_live: bool,
+    driver_session_live: bool,
     parked: bool,
 ) -> bool {
-    !session_is_live(is_vnc, network_feed_live, vnc_session_live) && !parked
+    !session_is_live(is_driver, network_feed_live, driver_session_live) && !parked
 }
 
 /// Whether re-selecting the current feed must (re)start it (story 9.2
@@ -250,14 +250,14 @@ pub fn should_auto_reconnect(
 /// switch path resets the park on success).
 ///
 /// GameStream behaviour is unchanged: the slot being empty WAS the dead
-/// test. VNC now uses the thread's `vnc_session_live` flag instead of the
+/// test. VNC now uses the thread's `driver_session_live` flag instead of the
 /// always-`None` slot, so re-selecting a LIVE feed no longer restarts it.
 pub fn reselect_restarts(
-    is_vnc: bool,
+    is_driver: bool,
     network_feed_live: bool,
-    vnc_session_live: bool,
+    driver_session_live: bool,
 ) -> bool {
-    !session_is_live(is_vnc, network_feed_live, vnc_session_live)
+    !session_is_live(is_driver, network_feed_live, driver_session_live)
 }
 
 /// Whether a successful password save (story 9.2 review P) must restart
@@ -272,8 +272,8 @@ pub fn reselect_restarts(
 /// when the saved source is the source the current feed shows
 /// ([`windowing::live_apply::saved_source_is_current`]), so an unset id
 /// here is that same source.
-pub fn password_saved_restarts(is_vnc: bool, device_id: Option<&str>, saved_id: &str) -> bool {
-    if !is_vnc {
+pub fn password_saved_restarts(is_driver: bool, device_id: Option<&str>, saved_id: &str) -> bool {
+    if !is_driver {
         return false;
     }
     match device_id {

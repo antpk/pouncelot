@@ -483,7 +483,7 @@ mod tests {
         //    device_manager's loader. The device carries no `id`: a
         //    `none` login never touches the secret store, so the test
         //    needs no keyring — and the login decision is still the real
-        //    one (`vnc_feed::login_outcome`).
+        //    one (`driver_feed::login_outcome`).
         let yaml = format!(
             "devices:\n  - name: Fake VNC\n    vnc:\n      host: 127.0.0.1\n      port: {}\n      login: none\n",
             server.port
