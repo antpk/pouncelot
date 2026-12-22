@@ -1,10 +1,13 @@
-//! The kept screen picture of a SPICE session (plan task 1a: P2, P7, P9).
+//! The kept screen picture of a SPICE session (plan tasks 1a, 1b: P2, P7,
+//! P8, P9).
 //!
 //! A SPICE server sends invalidate rectangles in the surface's own pixel
 //! format; [`Picture::update`] converts the clipped part into the RGBA8
-//! buffer the pipeline shows. Every size and length the server sends is
-//! checked before it is used to index or slice: a bad value is an error,
-//! never a panic (release builds abort on panic).
+//! buffer the pipeline shows. A surface can hold several monitors side by
+//! side; [`Picture::set_monitors`] picks the shown area (P8) and
+//! [`Picture::shown_rgba`] hands out its pixels. Every size and length the
+//! server sends is checked before it is used to index or slice: a bad value
+//! is an error, never a panic (release builds abort on panic).
 
 /// The largest accepted side of a screen, in pixels (plan P9).
 const MAX_SIDE: u32 = 8192;
@@ -45,6 +48,27 @@ pub struct Rect {
     pub height: i32,
 }
 
+/// One monitor of a SPICE server surface (plan P8).
+///
+/// A surface can hold several monitors side by side; only the entry with
+/// `surface_id` 0 and the lowest `id` is shown. Coordinates and sizes are
+/// surface pixels and are checked in u64 before they reach a `Rect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    /// Server-side monitor id; the lowest one wins.
+    pub id: u32,
+    /// The surface the monitor sits on; only surface 0 is shown.
+    pub surface_id: u32,
+    /// Left edge of the monitor in surface pixels.
+    pub x: u32,
+    /// Top edge of the monitor in surface pixels.
+    pub y: u32,
+    /// Width of the monitor in pixels.
+    pub width: u32,
+    /// Height of the monitor in pixels.
+    pub height: u32,
+}
+
 /// Why a picture could not be made or updated.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PictureError {
@@ -74,6 +98,10 @@ pub struct Picture {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    /// The part of the surface that is shown (plan P8). Always inside the
+    /// picture; only [`Picture::set_shown`] writes it and keeps that
+    /// invariant, which is what makes [`Picture::shown_rgba`] panic-free.
+    shown: Rect,
 }
 
 impl Picture {
@@ -102,6 +130,14 @@ impl Picture {
             width,
             height,
             rgba,
+            // The whole surface starts out shown. Both sides are at most
+            // MAX_SIDE here, so the casts cannot fail.
+            shown: Rect {
+                x: 0,
+                y: 0,
+                width: width as i32,
+                height: height as i32,
+            },
         })
     }
 
@@ -120,14 +156,150 @@ impl Picture {
         &self.rgba
     }
 
+    /// The part of the surface that is shown (plan P8); always inside the
+    /// picture.
+    pub fn shown(&self) -> Rect {
+        self.shown
+    }
+
+    /// The rect covering the whole surface. Both sides are at most
+    /// [`MAX_SIDE`], so the casts cannot fail.
+    fn whole_surface(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.width as i32,
+            height: self.height as i32,
+        }
+    }
+
+    /// The one place `shown` is written. `rect` is kept only when it lies
+    /// wholly inside the picture; anything else falls back to the whole
+    /// surface. That invariant is what makes [`Picture::shown_rgba`] and the
+    /// overlap check in [`Picture::update`] panic-free. Returns whether the
+    /// shown area changed.
+    fn set_shown(&mut self, rect: Rect) -> bool {
+        // Every sum in i64: a caller could hand over values that overflow
+        // i32 together.
+        let inside = rect.width > 0
+            && rect.height > 0
+            && rect.x >= 0
+            && rect.y >= 0
+            && i64::from(rect.x) + i64::from(rect.width) <= i64::from(self.width)
+            && i64::from(rect.y) + i64::from(rect.height) <= i64::from(self.height);
+        let shown = if inside {
+            rect
+        } else {
+            self.whole_surface()
+        };
+        if shown == self.shown {
+            false
+        } else {
+            self.shown = shown;
+            true
+        }
+    }
+
+    /// The rect the given monitors ask to show, or the whole surface when no
+    /// valid entry exists (plan P8).
+    fn chosen_shown(&self, monitors: &[Monitor]) -> Rect {
+        // Of the entries on surface 0, the lowest id wins; `min_by_key`
+        // keeps the first entry on a tie.
+        let Some(m) = monitors
+            .iter()
+            .filter(|m| m.surface_id == 0)
+            .min_by_key(|m| m.id)
+        else {
+            return self.whole_surface();
+        };
+        if m.width == 0 || m.height == 0 {
+            return self.whole_surface();
+        }
+        // The sums in u64: x + width can overflow u32 (plan P8).
+        let right = u64::from(m.x) + u64::from(m.width);
+        let bottom = u64::from(m.y) + u64::from(m.height);
+        if right > u64::from(self.width) || bottom > u64::from(self.height) {
+            return self.whole_surface();
+        }
+        // Every value is at most a surface side here (at most MAX_SIDE), so
+        // the casts cannot fail.
+        Rect {
+            x: m.x as i32,
+            y: m.y as i32,
+            width: m.width as i32,
+            height: m.height as i32,
+        }
+    }
+
+    /// Show one monitor of the server surface (plan P8).
+    ///
+    /// Of the entries with `surface_id` 0, the one with the lowest `id` is
+    /// shown when its width and height are above 0 and it lies wholly inside
+    /// the surface (the sums are computed in u64); in every other case — no
+    /// such entry included — the whole surface is shown. Returns whether the
+    /// shown area changed.
+    pub fn set_monitors(&mut self, monitors: &[Monitor]) -> bool {
+        let shown = self.chosen_shown(monitors);
+        self.set_shown(shown)
+    }
+
+    /// Show one monitor right after a new surface was created (plan P8).
+    ///
+    /// With 0 or 1 entries the whole surface is shown: an old monitor entry
+    /// survives a resize, so a single entry can still describe the layout
+    /// before the resize and must not be trusted. With 2 or more entries the
+    /// list is fresh and this does the same as [`Picture::set_monitors`].
+    /// Returns whether the shown area changed.
+    pub fn set_monitors_after_create(&mut self, monitors: &[Monitor]) -> bool {
+        if monitors.len() < 2 {
+            self.set_shown(self.whole_surface())
+        } else {
+            self.set_monitors(monitors)
+        }
+    }
+
+    /// A tightly packed RGBA copy of the shown area (plan P8).
+    ///
+    /// When the whole surface is shown this is one plain copy of the buffer;
+    /// otherwise the rows of the area are copied one by one. No panic is
+    /// possible: `shown` is always inside the picture (kept by
+    /// [`Picture::set_shown`]), so every slice below is inside `rgba`.
+    pub fn shown_rgba(&self) -> Vec<u8> {
+        let shown = self.shown;
+        // `shown` is inside the picture, so these are all valid coordinates
+        // and sizes here.
+        let left = shown.x as usize;
+        let top = shown.y as usize;
+        let width = shown.width as usize;
+        let height = shown.height as usize;
+        if left == 0 && top == 0 && width == self.width as usize && height == self.height as usize
+        {
+            return self.rgba.clone();
+        }
+        let src_stride = self.width as usize * 4;
+        let mut out = Vec::with_capacity(width * height * 4);
+        for row in top..top + height {
+            let start = row * src_stride + left * 4;
+            // row < height and left + width <= width hold, so the slice is
+            // inside the buffer.
+            out.extend_from_slice(&self.rgba[start..start + width * 4]);
+        }
+        out
+    }
+
     /// Convert one invalidation rectangle of a server surface into the
-    /// picture (plan P2, P7).
+    /// picture (plan P2, P7, P8).
     ///
     /// `surface` is the whole surface, the same size as the picture, top row
     /// first; `stride` is the bytes per row (a 16-bit surface may carry a
     /// stride of `width * 4`, so every row start uses `stride`). `rect` may
     /// reach outside the picture and is clipped in `i64`; an empty or wholly
     /// outside result changes nothing and returns `Ok(false)`.
+    ///
+    /// The clipped rect is always converted into the buffer, but the result
+    /// is `Ok(true)` only when it overlaps the shown area (plan P8): an
+    /// invalidate wholly outside the shown area still lands its pixels, but
+    /// the caller sends no frame for it.
     ///
     /// The surface is checked before any indexing: a stride shorter than one
     /// row, an overflowing `stride * height` or a buffer shorter than
@@ -167,6 +339,15 @@ impl Picture {
             // Empty or wholly outside: nothing changes.
             return Ok(false);
         }
+        // P8: does the clipped rect overlap the shown area? The pixels are
+        // converted either way; only this decides the return value. `shown`
+        // is inside the picture, so every term fits i64 without care.
+        let shown = &self.shown;
+        let touches_shown = left < i64::from(shown.x) + i64::from(shown.width)
+            && top < i64::from(shown.y) + i64::from(shown.height)
+            && right > i64::from(shown.x)
+            && bottom > i64::from(shown.y);
+
         // Both pairs are within 0..=width and 0..=height here, so the casts
         // cannot fail.
         let left = left as usize;
@@ -213,7 +394,7 @@ impl Picture {
                 }
             }
         }
-        Ok(true)
+        Ok(touches_shown)
     }
 }
 
@@ -729,5 +910,190 @@ mod tests {
             .update(full(4, 4), SurfaceFormat::Xrgb8888, huge, &[])
             .unwrap_err();
         assert!(matches!(err, PictureError::BadSurface(_)));
+    }
+
+    // --- plan task 1b: the shown area (P8) ---
+
+    fn mon(id: u32, surface_id: u32, x: u32, y: u32, width: u32, height: u32) -> Monitor {
+        Monitor {
+            id,
+            surface_id,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn shown_starts_whole() {
+        let p = Picture::new(4, 3).unwrap();
+        assert_eq!(p.shown(), Rect { x: 0, y: 0, width: 4, height: 3 });
+        // The whole surface shown: shown_rgba is one plain copy.
+        assert_eq!(p.shown_rgba(), p.rgba());
+    }
+
+    #[test]
+    fn lowest_id_wins_whatever_the_order() {
+        let a = mon(2, 0, 0, 0, 4, 3);
+        let b = mon(1, 0, 1, 1, 2, 2);
+        for list in [[a, b], [b, a]] {
+            let mut p = Picture::new(4, 3).unwrap();
+            assert!(p.set_monitors(&list));
+            assert_eq!(p.shown(), Rect { x: 1, y: 1, width: 2, height: 2 });
+        }
+        // An entry that reaches exactly to the edge is still inside.
+        let mut p = Picture::new(4, 3).unwrap();
+        assert!(p.set_monitors(&[mon(0, 0, 2, 1, 2, 2)]));
+        assert_eq!(p.shown(), Rect { x: 2, y: 1, width: 2, height: 2 });
+    }
+
+    #[test]
+    fn entries_on_other_surfaces_are_ignored() {
+        // A lower id on another surface does not win over a valid entry on
+        // surface 0.
+        let mut p = Picture::new(4, 3).unwrap();
+        assert!(p.set_monitors(&[mon(0, 1, 0, 0, 4, 3), mon(5, 0, 1, 1, 2, 2)]));
+        assert_eq!(p.shown(), Rect { x: 1, y: 1, width: 2, height: 2 });
+        // No entry on surface 0 at all: the whole surface is shown.
+        assert!(p.set_monitors(&[mon(0, 1, 0, 0, 4, 3)]));
+        assert_eq!(p.shown(), Rect { x: 0, y: 0, width: 4, height: 3 });
+    }
+
+    #[test]
+    fn invalid_entries_show_the_whole_surface() {
+        // Every case resolves to the whole surface; the picture already
+        // shows it, so each call also returns false.
+        let cases: Vec<(&str, Vec<Monitor>)> = vec![
+            ("empty list", vec![]),
+            ("zero width", vec![mon(0, 0, 0, 0, 0, 3)]),
+            ("zero height", vec![mon(0, 0, 0, 0, 4, 0)]),
+            ("partly outside right", vec![mon(0, 0, 3, 0, 2, 3)]),
+            ("partly outside bottom", vec![mon(0, 0, 0, 2, 4, 2)]),
+            ("u32::MAX x", vec![mon(0, 0, u32::MAX, 0, 1, 1)]),
+            ("u32::MAX width", vec![mon(0, 0, 0, 0, u32::MAX, 1)]),
+            ("u32::MAX y", vec![mon(0, 0, 0, u32::MAX, 1, 1)]),
+            ("u32::MAX height", vec![mon(0, 0, 0, 0, 1, u32::MAX)]),
+        ];
+        for (name, list) in cases {
+            let mut p = Picture::new(4, 3).unwrap();
+            assert!(!p.set_monitors(&list), "{name}");
+            assert_eq!(p.shown(), Rect { x: 0, y: 0, width: 4, height: 3 }, "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_changed_returns_false() {
+        let mut p = Picture::new(4, 3).unwrap();
+        // Already showing the whole surface: an empty list changes nothing.
+        assert!(!p.set_monitors(&[]));
+        // The same entry again changes nothing, whatever its id.
+        assert!(p.set_monitors(&[mon(0, 0, 1, 1, 2, 2)]));
+        assert!(!p.set_monitors(&[mon(0, 0, 1, 1, 2, 2)]));
+        assert!(!p.set_monitors(&[mon(7, 0, 1, 1, 2, 2)]));
+        // After a create an empty list shows the whole surface: from the
+        // non-whole area above that is a change ...
+        assert!(p.set_monitors_after_create(&[]));
+        assert_eq!(p.shown(), Rect { x: 0, y: 0, width: 4, height: 3 });
+        // ... and from the whole surface it changes nothing.
+        assert!(!p.set_monitors_after_create(&[]));
+    }
+
+    #[test]
+    fn after_create_ignores_a_single_entry() {
+        let mut p = Picture::new(4, 3).unwrap();
+        // One entry can be the stale one that survived a resize: ignored,
+        // the whole surface stays shown.
+        assert!(!p.set_monitors_after_create(&[mon(0, 0, 1, 1, 2, 2)]));
+        assert_eq!(p.shown(), Rect { x: 0, y: 0, width: 4, height: 3 });
+        // Two entries: the list is fresh, the lowest id is shown.
+        assert!(p.set_monitors_after_create(&[mon(2, 0, 0, 0, 4, 3), mon(1, 0, 1, 1, 2, 2)]));
+        assert_eq!(p.shown(), Rect { x: 1, y: 1, width: 2, height: 2 });
+    }
+
+    #[test]
+    fn update_outside_the_shown_area_still_lands() {
+        // Show the left half only.
+        let mut p = Picture::new(4, 2).unwrap();
+        assert!(p.set_monitors(&[mon(0, 0, 0, 0, 2, 2)]));
+        // A surface that is red on the left half, blue on the right half.
+        let mut surface = vec![0u8; 4 * 2 * 4];
+        for row in 0..2 {
+            for (col, px) in [(0, bgr(0, 0, 255)), (1, bgr(0, 0, 255)), (2, bgr(255, 0, 0)), (3, bgr(255, 0, 0))] {
+                let i = (row * 4 + col) * 4;
+                surface[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        // An update wholly in the right half: no frame (Ok(false)) ...
+        assert!(!p
+            .update(
+                Rect { x: 2, y: 0, width: 2, height: 2 },
+                SurfaceFormat::Xrgb8888,
+                4 * 4,
+                &surface,
+            )
+            .unwrap());
+        // ... but the pixels are in the buffer ...
+        assert_eq!(pixel(&p, 2, 0), blue());
+        // ... and shown once the shown area covers them.
+        assert!(p.set_monitors(&[mon(0, 0, 2, 0, 2, 2)]));
+        let mut want = Vec::new();
+        for _ in 0..4 {
+            want.extend_from_slice(&blue());
+        }
+        assert_eq!(p.shown_rgba(), want);
+    }
+
+    #[test]
+    fn update_touching_the_shown_edge_returns_true() {
+        // Show the left half of a 4x2 picture.
+        let mut p = Picture::new(4, 2).unwrap();
+        assert!(p.set_monitors(&[mon(0, 0, 0, 0, 2, 2)]));
+        let surface = vec![0u8; 4 * 2 * 4];
+        // A rect straddling the shown edge: part inside, part outside.
+        assert!(p
+            .update(
+                Rect { x: 1, y: 0, width: 2, height: 1 },
+                SurfaceFormat::Xrgb8888,
+                4 * 4,
+                &surface,
+            )
+            .unwrap());
+        // A rect that only touches the boundary line of the shown area (it
+        // starts exactly where the shown area ends) does not overlap it.
+        assert!(!p
+            .update(
+                Rect { x: 2, y: 0, width: 1, height: 1 },
+                SurfaceFormat::Xrgb8888,
+                4 * 4,
+                &surface,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn shown_rgba_copies_a_middle_area() {
+        // A 4x3 grid of distinct pixels; show the 2x2 area at (1,1).
+        let mut surface = vec![0u8; 4 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 4;
+                surface[i..i + 4].copy_from_slice(&bgr(x as u8, y as u8, 0));
+            }
+        }
+        let mut p = Picture::new(4, 3).unwrap();
+        assert!(p.set_monitors(&[mon(0, 0, 1, 1, 2, 2)]));
+        assert!(p
+            .update(full(4, 3), SurfaceFormat::Xrgb8888, 4 * 4, &surface)
+            .unwrap());
+        // Rows (1,1) and (2,1), columns 1 and 2, tightly packed. The
+        // surface pixel (x, y) is bgr(x, y, 0), so the RGBA conversion
+        // gives (0, y, x, 255).
+        let want: Vec<u8> = [((1, 1), [0, 1, 1, 255]), ((2, 1), [0, 1, 2, 255]), ((1, 2), [0, 2, 1, 255]), ((2, 2), [0, 2, 2, 255])]
+            .iter()
+            .flat_map(|(_, px)| px.iter().copied())
+            .collect();
+        assert_eq!(p.shown_rgba(), want);
+        assert_eq!(p.shown_rgba().len(), 2 * 2 * 4);
     }
 }

@@ -117,7 +117,7 @@ Probed with a silent server, plain and TLS, dropped after 0, 1, 5, 50 and 500 ms
 Task 1 is pure code without GLib; the `glib` and `spice-client-glib` dependencies come with task 2. Each part is about 150-200 lines with tests.
 
 - [x] 1a. Crate skeleton (root `Cargo.toml` members, `spice_client/Cargo.toml`, `lib.rs`) and `picture.rs`: the kept RGBA screen, size and buffer checks, `update(rect, format, stride, bytes)`. P2, P7, P9.
-- [ ] 1b. `picture.rs`: which part of the surface is shown. P8.
+- [x] 1b. `picture.rs`: which part of the surface is shown. P8.
 - [ ] 1c. `pointer.rs`: shape, position, hidden, blending into a copy. C1-C5.
 
 - [ ] 2. `spice_client/src/glib_thread.rs`: the shared thread, started on first use, with a start-up handshake that reports when the default context cannot be acquired; `run(FnOnce + Send)`; GLib log messages passed on to `log`. Tests: runs on the right thread, order kept, usable from several threads.
