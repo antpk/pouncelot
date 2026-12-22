@@ -383,6 +383,12 @@ impl PasswordEditor {
         self.state = PasswordState::Idle;
     }
 
+    /// Fill the field as the user would.
+    #[cfg(test)]
+    pub(crate) fn type_password(&mut self, text: &str) {
+        self.password_text = Zeroizing::new(text.to_string());
+    }
+
     /// Apply pending worker results. Non-blocking; call once per frame.
     pub fn poll(&mut self) {
         while let Ok(event) = self.rx.try_recv() {

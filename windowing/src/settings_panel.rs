@@ -737,9 +737,9 @@ impl SettingsPanel {
     /// Story 9.2 review P: drain the ids of VNC sources whose password
     /// save just succeeded. The owner (the window) relays each id to the
     /// capture thread so a feed parked on a missing password retries its
-    /// source. The queue is filled by [`SettingsPanel::render`], which
-    /// polls the editor's worker results; empty in the common case.
+    /// source. Applies finished saves first; empty in the common case.
     pub fn take_password_saved(&mut self) -> Vec<String> {
+        self.poll_passwords();
         std::mem::take(&mut self.password_saved_ids)
     }
 
@@ -755,6 +755,17 @@ impl SettingsPanel {
         }
     }
 
+    /// Apply finished password saves and removals (INV-1: the workers never
+    /// block here). A save that succeeded queues its source id for the owner,
+    /// which asks the capture thread to retry. The event loop calls this too:
+    /// a save can finish after the panel closed, when nothing is drawn.
+    fn poll_passwords(&mut self) {
+        self.password.poll();
+        let saved = self.password.take_saved_ids();
+        self.relay_saved_passwords(saved);
+        self.secret_jobs.poll();
+    }
+
     /// Draw the panel (when open) and return what the user clicked.
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
@@ -762,16 +773,9 @@ impl SettingsPanel {
         // Apply any pending card-mode reply off the render path.
         self.modes.poll();
         self.remote.poll();
-        // Apply pending VNC password results and removed-source password
-        // jobs off the render path (INV-1: the workers never block here).
-        self.password.poll();
+        self.poll_passwords();
         // Apply pending SPICE CA file check results (task 3c, INV-1).
         self.ca.poll();
-        // Story 9.2 review P: a save that just succeeded queues its source
-        // id for the owner to relay to the capture thread (un-park + retry).
-        let saved = self.password.take_saved_ids();
-        self.relay_saved_passwords(saved);
-        self.secret_jobs.poll();
         if !self.open {
             return PanelAction::None;
         }
@@ -2852,6 +2856,27 @@ mod tests {
         panel.relay_saved_passwords(vec!["late".to_string(), "kept".to_string()]);
         wait_for_both_removals(&mut panel, &fake, "late");
         assert_eq!(panel.take_password_saved(), ["kept"], "only the kept source retries");
+    }
+
+    /// The keyring prompt can be answered after the panel closed, when
+    /// nothing is drawn: the event loop's own call must still see the save.
+    #[test]
+    fn a_password_saved_after_the_panel_closed_is_relayed_without_a_redraw() {
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.password = crate::password_editor::PasswordEditor::with_backend(fake);
+        panel.password.type_password("secret");
+        panel.password.start_save(pouncelot_config::SecretStoreKind::Keyring, "kept");
+        panel.open = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saved = Vec::new();
+        while saved.is_empty() && std::time::Instant::now() < deadline {
+            saved = panel.take_password_saved();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(saved, ["kept"]);
     }
 
     #[test]
