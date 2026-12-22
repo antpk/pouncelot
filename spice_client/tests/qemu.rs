@@ -877,6 +877,39 @@ fn i1_input_comes_online_and_ends_with_the_provider() {
     }
 }
 
+/// I4 (story 10.5, task 4b-2): with an input slot the first picture
+/// waits until the slot is online — when a frame arrives the slot is
+/// already online and answers `queue_load`.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn i4_the_first_picture_waits_until_the_input_is_online() {
+    let guest = Guest::start();
+    let (mut provider, slot, gen) = guest.connect_with_input();
+
+    // The first picture: it waits for the slot, so it arrives within
+    // the 2 s hold limit, online or not.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = false;
+    while !seen {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => seen = true,
+            RgbaOutcome::Failed(reason) => panic!("the SPICE session failed: {reason}"),
+            RgbaOutcome::NoFrame | RgbaOutcome::Unavailable => {
+                assert!(Instant::now() < deadline, "no first picture within 5 s");
+                assert!(
+                    !provider.is_end_of_stream(),
+                    "the SPICE session ended: {:?}",
+                    provider.last_error()
+                );
+            }
+        }
+    }
+    assert!(
+        slot.queue_load(gen).is_some(),
+        "the first picture went out before the input was online"
+    );
+}
+
 /// K1: a key sent through the slot reaches the guest (story 10.5,
 /// task 4b-1b): the drain task carries it to the inputs channel, and
 /// the guest logs the evdev code — 0x1e is 30, the code of `a`.

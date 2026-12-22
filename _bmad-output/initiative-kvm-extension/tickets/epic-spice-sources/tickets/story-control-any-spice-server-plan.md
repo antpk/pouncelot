@@ -103,7 +103,7 @@ Written before 10.2 is built; grep, names may have moved.
 - [x] 2. `windowing/src/pc_scancode.rs`: K1-K5, table tests, no two keys with one code (`KeyCode::Meta` unmapped; Pause's private code apart).
 - [x] 3. `RemoteSink` (from `vnc_sink.rs`) with `Protocol`: K6, M1-M3, M6, M7, R3, R5 through the real trait methods for SPICE; the VNC tests unchanged. One report sends motion, then buttons, then wheel, and remembers what was accepted, so a retry after `Err(Full)` repeats nothing. The last absolute position is remembered in both modes.
 - [x] 4a. `spice_client/src/input.rs`: a pure translator from messages to a list of library calls. Unit tests: K1, K4, M1-M3, M6-M9, R1, R4, stale connection numbers, held record.
-- [ ] 4b. Channel wiring in the opening order, a future on the GLib context instead of polling, `note_received` for every message (without it moves are refused for good after 32). I1, I4.
+- [x] 4b. Channel wiring in the opening order, a future on the GLib context instead of polling, `note_received` for every message (without it moves are refused for good after 32). I1, I4.
 - [ ] 4c. Pointer drawing: M4, M5.
 - [ ] 4d. Closing order: R2, including a program that drops the provider and exits at once.
 - [ ] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind; one `input_slot_key()` used on both sides, VNC's key unchanged, SPICE's with `spice:` in front; `active_target_is_vnc` covers SPICE too; I2, I3.

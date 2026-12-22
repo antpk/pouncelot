@@ -53,6 +53,8 @@ pub(crate) struct Limits {
     pub main: Duration,
     /// Until the display channel opens after the main one.
     pub display: Duration,
+    /// How long the first picture waits for the input (matrix I4).
+    pub input: Duration,
 }
 
 impl Default for Limits {
@@ -60,6 +62,7 @@ impl Default for Limits {
         Self {
             main: Duration::from_secs(15),
             display: Duration::from_secs(10),
+            input: Duration::from_secs(2),
         }
     }
 }
@@ -107,6 +110,9 @@ struct Inner {
     /// The one pace timer and the instant it was armed for (plan P5);
     /// `None` while no timer runs.
     pace: RefCell<Option<(Instant, SourceId)>>,
+    /// The hold on the first picture until the input works (matrix
+    /// I4); `None` while no timer runs.
+    input_timer: RefCell<Option<SourceId>>,
     /// The picture, pointer and pacing of this session (plan 3e-1).
     screen: RefCell<Screen>,
     /// The input of this session; `None` keeps it view-only (story 10.5).
@@ -221,6 +227,7 @@ fn start_session(
         channels: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
         pace: RefCell::new(None),
+        input_timer: RefCell::new(None),
         screen: RefCell::new(Screen::new(target.max_fps)),
         input,
         on_frame,
@@ -521,6 +528,19 @@ fn pump(inner: &Rc<Inner>) {
     if inner.closed.get() {
         return;
     }
+    // Matrix I4 (story 10.5, task 4b-2): the first picture waits until
+    // the input works — the slot online, the inputs failed, or
+    // `limits.input` passed. A view-only session is never held.
+    if let Some(input) = inner.input.as_ref() {
+        if matches!(input.state.get(), InputState::Waiting | InputState::Opened)
+            && inner.screen.borrow().shown().is_some()
+        {
+            if inner.input_timer.borrow().is_none() {
+                arm_input_timer(inner);
+            }
+            return;
+        }
+    }
     let now = Instant::now();
     let pace = inner.screen.borrow_mut().next(now);
     match pace {
@@ -577,6 +597,37 @@ fn arm_pace_timer(inner: &Rc<Inner>, at: Instant, now: Instant) {
 fn cancel_pace_timer(inner: &Rc<Inner>) {
     let source = inner.pace.borrow_mut().take();
     if let Some((_, source)) = source {
+        source.remove();
+    }
+}
+
+/// Hold the first picture until the input works, at most
+/// `limits.input` (matrix I4): when the timer fires the inputs go
+/// off, and the picture goes out with them.
+fn arm_input_timer(inner: &Rc<Inner>) {
+    let weak = Rc::downgrade(inner);
+    let after = inner.limits.input;
+    let source = glib::timeout_add_local_once(after, move || {
+        // A fired timer clears its own slot first, because removing a
+        // finished source aborts.
+        if let Some(inner) = weak.upgrade() {
+            *inner.input_timer.borrow_mut() = None;
+            let state = inner.input.as_ref().map(|input| input.state.get());
+            if !matches!(state, Some(InputState::Online) | Some(InputState::Off)) {
+                // `input_off` ends with the pump that lets the first
+                // picture out (matrix I4).
+                input_off(&inner, "the server did not get ready for input in time");
+            }
+        }
+    });
+    *inner.input_timer.borrow_mut() = Some(source);
+}
+
+/// Take the running hold timer out and cancel it. A slot already
+/// cleared by a fired timer is left alone.
+fn cancel_input_timer(inner: &Rc<Inner>) {
+    let source = inner.input_timer.borrow_mut().take();
+    if let Some(source) = source {
         source.remove();
     }
 }
@@ -763,6 +814,10 @@ fn try_go_online(inner: &Rc<Inner>) {
             log::debug!("the SPICE input is online");
             // The drain task takes the receiver from here on (4b-1b).
             drain_inputs(rx, Arc::clone(&input.slot), input.gen, Rc::downgrade(inner));
+            // The hold on the first picture is over; it goes out now
+            // (matrix I4, story 10.5, task 4b-2).
+            cancel_input_timer(inner);
+            pump(inner);
         }
     }
 }
@@ -858,6 +913,10 @@ fn input_off(inner: &Rc<Inner>, reason: &str) {
     if let Some(main) = find_main_channel(inner) {
         main.request_mouse_mode(MOUSE_MODE_SERVER);
     }
+    // The hold on the first picture is over: it goes out now (matrix
+    // I4, story 10.5, task 4b-2).
+    cancel_input_timer(inner);
+    pump(inner);
 }
 
 /// The main channel's mouse-mode notify (story 10.5, task 4b): while
@@ -968,6 +1027,7 @@ fn mark_closed(inner: &Rc<Inner>) -> bool {
     }
     cancel_timer(inner);
     cancel_pace_timer(inner);
+    cancel_input_timer(inner);
     // The caller ended the session: the slot ends with the guard, and
     // there is no warning — the picture went down on purpose (story
     // 10.5, task 4b).
@@ -1167,6 +1227,7 @@ mod tests {
         let limits = Limits {
             main: Duration::from_millis(200),
             display: Duration::from_secs(10),
+            ..Limits::default()
         };
         let handle =
             open(target(port), None, limits, None, |_frame| {}, || {}, move |error| {
@@ -1254,6 +1315,7 @@ mod tests {
         let limits = Limits {
             main: Duration::from_millis(300),
             display: Duration::from_secs(10),
+            ..Limits::default()
         };
         let mut handles = Vec::new();
         let mut ids = Vec::new();
@@ -1446,6 +1508,7 @@ mod tests {
             channels: RefCell::new(Vec::new()),
             timer: RefCell::new(None),
             pace: RefCell::new(None),
+            input_timer: RefCell::new(None),
             screen: RefCell::new(Screen::new(max_fps)),
             input: None,
             on_frame: Box::new(move |frame| {
@@ -1501,6 +1564,71 @@ mod tests {
     /// Take the kept test inner out again and drop it.
     fn drop_test_inner(id: u64) {
         TEST_INNERS.with(|inners| inners.borrow_mut().remove(&id));
+    }
+
+    /// An `Inner` with an input slot at `Waiting`, for the first-picture
+    /// hold (matrix I4, story 10.5, task 4b-2): the hold limit is
+    /// `input_limit`, and the slot's generation comes back with it.
+    fn test_inner_with_input(
+        max_fps: u32,
+        input_limit: Duration,
+    ) -> (Rc<Inner>, Receiver<Frame>, Arc<InputSlot>, u64) {
+        let (tx, rx) = mpsc::channel();
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        let inner = Rc::new(Inner {
+            id: u64::MAX,
+            session: Session::new(),
+            host: "test".to_string(),
+            password_given: false,
+            tls: false,
+            limits: Limits {
+                input: input_limit,
+                ..Limits::default()
+            },
+            closed: Cell::new(false),
+            main_open: Cell::new(false),
+            display_open: Cell::new(false),
+            event_seen: Cell::new(false),
+            cursor_warned: Cell::new(false),
+            channels: RefCell::new(Vec::new()),
+            timer: RefCell::new(None),
+            pace: RefCell::new(None),
+            input_timer: RefCell::new(None),
+            screen: RefCell::new(Screen::new(max_fps)),
+            input: Some(InputSide {
+                slot: Arc::clone(&slot),
+                gen,
+                guard: RefCell::new(Some(ConnectionGuard::new(Arc::clone(&slot), gen))),
+                translator: RefCell::new(Translator::new(Arc::clone(&slot), gen)),
+                channel: RefCell::new(None),
+                state: Cell::new(InputState::Waiting),
+            }),
+            on_frame: Box::new(move |frame| {
+                let _ = tx.send(frame);
+            }),
+            on_connected: Box::new(|| {}),
+            on_end: RefCell::new(None),
+        });
+        (inner, rx, slot, gen)
+    }
+
+    /// A created, marked and invalidated picture: the next pump owes a
+    /// frame.
+    fn test_picture(inner: &Rc<Inner>) {
+        let bytes = vec![90u8; 8 * 6 * 4];
+        let surf = test_surface(8, 6, &bytes);
+        inner
+            .screen
+            .borrow_mut()
+            .created(Instant::now(), &surf, &[])
+            .expect("create");
+        inner.screen.borrow_mut().marked(true);
+        inner
+            .screen
+            .borrow_mut()
+            .invalidated(test_full(8, 6), &surf)
+            .expect("invalidate");
     }
 
     /// A Send pace calls `on_frame` once with the right size and
@@ -1687,6 +1815,115 @@ mod tests {
             // The same hide again sends none: it is already hidden.
             cursor.emit_by_name::<()>("cursor-hide", &[]);
             assert!(frames.try_recv().is_err(), "a second hide sent a frame");
+        });
+    }
+
+    /// Matrix I4 (story 10.5, task 4b-2): with an input slot the first
+    /// picture waits — pump sends nothing while the state is `Waiting`,
+    /// one hold timer runs and no pace timer — and the frame goes out
+    /// once when the inputs go off.
+    #[test]
+    fn the_first_picture_waits_until_input_off_releases_it() {
+        on_thread(move || {
+            let (inner, frames, _slot, _gen) =
+                test_inner_with_input(30, Duration::from_secs(2));
+            test_picture(&inner);
+            pump(&inner);
+            assert!(frames.try_recv().is_err(), "the held picture went out");
+            assert!(
+                inner.input_timer.borrow().is_some(),
+                "the hold armed no timer"
+            );
+            assert!(inner.pace.borrow().is_none(), "the hold armed a pace timer");
+            // Held again while the timer runs: no second timer, still
+            // nothing out.
+            pump(&inner);
+            assert!(frames.try_recv().is_err(), "the held picture went out");
+            assert!(
+                inner.input_timer.borrow().is_some(),
+                "the second pump changed the hold timer"
+            );
+            input_off(&inner, "the test ended the inputs");
+            let frame = frames
+                .recv_timeout(Duration::from_millis(100))
+                .expect("the frame went out after input_off");
+            assert_eq!((frame.width, frame.height), (8, 6));
+            assert!(frames.try_recv().is_err(), "the frame went out twice");
+            assert!(
+                inner.input_timer.borrow().is_none(),
+                "input_off left the hold timer running"
+            );
+        });
+    }
+
+    /// Matrix I4: the hold lasts at most `limits.input` — with a 100 ms
+    /// limit the frame goes out by the timer, and the inputs are off
+    /// from then on (the slot ends with its guard).
+    #[test]
+    fn the_hold_timer_releases_the_first_picture_after_the_limit() {
+        let (frames, key, slot, gen) = on_thread(move || {
+            let (inner, frames, slot, gen) =
+                test_inner_with_input(30, Duration::from_millis(100));
+            let key = keep_test_inner(&inner);
+            test_picture(&inner);
+            pump(&inner);
+            assert!(frames.try_recv().is_err(), "the held picture went out");
+            assert!(
+                inner.input_timer.borrow().is_some(),
+                "the hold armed no timer"
+            );
+            (frames, key, slot, gen)
+        });
+        // The frame comes by the timer, not at once.
+        let armed = Instant::now();
+        let frame = frames
+            .recv_timeout(WAIT)
+            .expect("the frame came by the hold timer");
+        assert_eq!((frame.width, frame.height), (8, 6));
+        assert!(
+            armed.elapsed() >= Duration::from_millis(50),
+            "the frame came after {:?}, not by the ~100 ms timer",
+            armed.elapsed()
+        );
+        // The inputs are off: the guard ended the slot.
+        assert!(
+            slot.queue_load(gen).is_none(),
+            "the slot is still live after the hold timer fired"
+        );
+        on_thread(move || {
+            let inner = TEST_INNERS
+                .with(|inners| inners.borrow().get(&key).cloned())
+                .expect("the test inner");
+            assert!(
+                inner.input_timer.borrow().is_none(),
+                "the fired timer left its slot armed"
+            );
+            let input = inner.input.as_ref().expect("the input");
+            assert_eq!(
+                input.state.get(),
+                InputState::Off,
+                "the hold timer did not end the inputs"
+            );
+            drop_test_inner(key);
+        });
+    }
+
+    /// Matrix I4: a view-only session (no input slot) is not held — the
+    /// first picture goes out at once and no hold timer runs.
+    #[test]
+    fn a_view_only_session_is_not_held() {
+        on_thread(move || {
+            let (inner, frames) = test_inner(30);
+            test_picture(&inner);
+            pump(&inner);
+            let frame = frames
+                .recv_timeout(Duration::from_millis(100))
+                .expect("the view-only first picture went out at once");
+            assert_eq!((frame.width, frame.height), (8, 6));
+            assert!(
+                inner.input_timer.borrow().is_none(),
+                "a view-only session armed a hold timer"
+            );
         });
     }
 }
