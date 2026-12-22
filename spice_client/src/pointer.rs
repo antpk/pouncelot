@@ -249,6 +249,7 @@ mod tests {
 
     /// Every frame pixel inside `(x0, y0)-(x1, y1)` of `shown` is `want`,
     /// every pixel outside is `BG`.
+    #[allow(clippy::too_many_arguments)]
     fn check_region(
         ctx: &str,
         shown: Rect,
@@ -429,6 +430,7 @@ mod tests {
     #[test]
     fn refused_shapes_keep_the_old_one() {
         let good = vec![1, 2, 3, 255]; // 1x1
+        #[allow(clippy::type_complexity)]
         let cases: Vec<(&str, i32, i32, i32, i32, Vec<u8>)> = vec![
             ("zero width", 0, 1, 0, 0, vec![0; 4]),
             ("negative width", -1, 1, 0, 0, vec![0; 4]),
