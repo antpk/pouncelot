@@ -81,6 +81,11 @@ impl Drop for Guest {
     }
 }
 
+/// A wait between coming online and the first key press. The modifier
+/// releases at the start fill QEMU's short keyboard queue, which drops a
+/// key when a busy guest has not read them yet.
+const KEYBOARD_SETTLE: Duration = Duration::from_millis(500);
+
 impl Guest {
     /// Boot the guest exactly like tests/guest/run.sh, on three ports
     /// reserved at once so parallel tests never collide.
@@ -934,6 +939,7 @@ fn k1_a_key_reaches_the_guest() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    std::thread::sleep(KEYBOARD_SETTLE);
     slot.try_send(gen, RemoteInput::Key { code: 0x1e, down: true })
         .expect("the online slot takes the press");
     wait_for_serial(&guest, "KEY 30 1", Duration::from_secs(5));
@@ -1145,6 +1151,7 @@ fn r2_held_keys_and_buttons_are_released_before_the_close() {
     // has logged the tablet before pressing anything.
     wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
 
+    std::thread::sleep(KEYBOARD_SETTLE);
     // Hold Ctrl and A, and the left button.
     slot.try_send(gen, RemoteInput::Key { code: 0x1d, down: true })
         .expect("the online slot takes the Ctrl press");
@@ -1223,6 +1230,7 @@ fn r2_exit_child() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    std::thread::sleep(KEYBOARD_SETTLE);
     // A button, not only a key: the server releases keys by itself when a
     // viewer leaves, buttons it does not.
     slot.try_send(gen, RemoteInput::Key { code: 0x1d, down: true })
@@ -1241,7 +1249,8 @@ fn r2_exit_child() {
         }
         assert!(
             Instant::now() < deadline,
-            "the guest never logged the press"
+            "the guest never logged the press: {}",
+            std::fs::read_to_string(&serial).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1273,8 +1282,6 @@ fn r2_exit_the_releases_arrive_when_the_process_ends_at_once() {
         ])
         .env("QEMU_R2_PORT", guest.spice_port.to_string())
         .env("QEMU_R2_SERIAL", guest.serial.display().to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start the child test process");
     // The child presses, drops and exits; its drop waits for the flush.

@@ -151,19 +151,18 @@ impl Translator {
         self.slot.held_state(self.gen).map_or(0, |(_, mask)| mask)
     }
 
-    /// The releases `start` and `ReleaseAll` share (matrix R1): the eight
-    /// modifiers, every held key that is not one of them, then the held
-    /// buttons, lowest bit first.
+    /// The releases `start` and `ReleaseAll` share (matrix R1): every held
+    /// key, the modifiers that are not among them, then the held buttons,
+    /// lowest bit first. Held keys go first: QEMU's keyboard queue is short
+    /// and drops what does not fit while the guest is slow.
     fn push_start_releases(&self, calls: &mut Vec<Call>) {
-        calls.extend(MODIFIERS.iter().map(|c| Call::KeyRelease(*c)));
-        if let Some((held, mask)) = self.slot.held_state(self.gen) {
-            for code in held {
-                if !MODIFIERS.contains(&code) {
-                    push_release(calls, code);
-                }
-            }
-            push_button_releases(calls, mask & 7);
+        let (held, mask) = self.slot.held_state(self.gen).unwrap_or_default();
+        for code in &held {
+            push_release(calls, *code);
         }
+        let rest = MODIFIERS.iter().filter(|code| !held.contains(code));
+        calls.extend(rest.map(|code| Call::KeyRelease(*code)));
+        push_button_releases(calls, mask & 7);
     }
 
     /// One absolute pointer move (M1): scaled into the shown area, recorded,
@@ -231,9 +230,9 @@ impl Translator {
         calls.push(Call::Position { x, y, mask });
     }
 
-    /// Start of a connection: the first position (M9), the releases (the
-    /// eight modifiers, every held key that is not one of them, the held
-    /// buttons), then the record is cleared.
+    /// Start of a connection: the first position (M9), the releases
+    /// (the held keys, the other modifiers, the held buttons), then the
+    /// record is cleared.
     pub(crate) fn start(&mut self, mode: PointerMode, shown: Rect) -> Vec<Call> {
         if self.slot.current_gen() != self.gen {
             return Vec::new();
@@ -458,6 +457,13 @@ mod tests {
         MODIFIERS.iter().map(|c| Call::KeyRelease(*c)).collect()
     }
 
+    /// Ctrl and A were held: they go first, then the other modifiers.
+    fn ctrl_a_then_modifiers() -> Vec<Call> {
+        let mut calls = vec![Call::KeyRelease(0x1d), Call::KeyRelease(0x1e)];
+        calls.extend(modifier_releases().into_iter().filter(|c| *c != Call::KeyRelease(0x1d)));
+        calls
+    }
+
     /// One table row: label, held before, batch, expected calls, held after.
     type Case<'a> = (&'a str, Vec<u32>, Vec<RemoteInput>, Vec<Call>, Vec<u32>);
 
@@ -503,7 +509,7 @@ mod tests {
                 "ReleaseAll",
                 vec![0x1d, 0x1e],
                 vec![RemoteInput::ReleaseAll],
-                [modifier_releases(), vec![Call::KeyRelease(0x1e)]].concat(),
+                ctrl_a_then_modifiers(),
                 vec![],
             ),
         ];
@@ -794,8 +800,7 @@ mod tests {
                 y: 240,
                 mask: 0,
             }],
-            modifier_releases(),
-            vec![Call::KeyRelease(0x1e)],
+            ctrl_a_then_modifiers(),
         ]
         .concat();
         assert_eq!(calls, want, "Ctrl only once, A released");
