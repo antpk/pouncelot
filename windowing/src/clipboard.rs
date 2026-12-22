@@ -282,11 +282,14 @@ struct PasteSlot {
 
 /// The copy slot: keeps the text in flight and one `next` text outside the
 /// channel; a newer copy replaces `next`, and `next` goes out on the reply
-/// (K1).
+/// (K1). Text left in `next` when it cannot be sent is dropped, never
+/// written later (L1d).
 #[derive(Default)]
 struct CopySlot {
     worker: Option<SlotWorker>,
-    /// The newest copy not yet handed to a healthy worker.
+    /// The newest copy not yet handed to a worker. A worker stuck behind it
+    /// is replaced by [`ClipboardWorker::poll_reply`], and text still here
+    /// when the send cannot happen is dropped (L1d).
     next: Option<(ClipboardText, ClipboardToken)>,
     /// L1c: set when this slot's backend open failed. Further copies are
     /// refused without re-opening; the next modal open's pre-warm clears it.
@@ -364,8 +367,9 @@ impl ClipboardWorker {
     /// runs inside the thread, so the open itself is off the event loop; a
     /// failure comes back as a [`ClipboardReply::OpenFailed`] reply. A
     /// previous failed open does not block this retry: the L1c `open_failed`
-    /// flags are cleared here, so every modal open re-probes both slots. Any
-    /// queued `next` text is flushed. Called on every modal open, so a
+    /// flags are cleared here, so every modal open re-probes both slots.
+    /// Any `next` text left behind is dropped, not flushed (L1d): opening a
+    /// modal never writes old text. Called on every modal open, so a
     /// failed open is only retried then. A worker stuck in its open (or in
     /// a job) is replaced here, within the abandoned cap (L1a).
     pub fn prewarm_copy(&mut self) {
@@ -373,6 +377,9 @@ impl ClipboardWorker {
         // per-request retries only, never the next pre-warm.
         self.paste.open_failed = false;
         self.copy.open_failed = false;
+        // L1d: opening a modal never writes old text — a `next` left behind
+        // by a stuck worker is dropped here, not flushed onto a fresh one.
+        self.copy.next = None;
         self.reap_abandoned();
         if self.is_stuck(&self.copy.worker) && self.live_abandoned() < MAX_ABANDONED_WORKERS {
             self.abandon(ClipboardSlot::Copy);
@@ -380,7 +387,6 @@ impl ClipboardWorker {
         if self.copy.worker.is_none() {
             let _ = self.spawn(ClipboardSlot::Copy);
         }
-        self.copy_flush();
     }
 
     /// Request a paste. Returns `false` when the request was ignored (a paste
@@ -409,10 +415,9 @@ impl ClipboardWorker {
     /// Hand `text` to the clipboard (the payload of an egui copy/cut). The
     /// copy slot keeps the text in flight and one `next` text: a newer copy
     /// replaces `next`, and `next` goes out on the reply (K1). Returns
-    /// `false` when the copy open failed earlier in this modal session (L1c:
-    /// the text is dropped, not queued) or when no worker could be had and
-    /// the text stays queued — a later copy or the next modal's pre-warm
-    /// sends it.
+    /// `false` when the text was dropped instead of sent (L1d): the copy
+    /// open failed earlier in this modal session (L1c), the worker is stuck
+    /// at the abandoned cap, or no worker could be had and the send failed.
     pub fn request_set_text(&mut self, text: ClipboardText, token: ClipboardToken) -> bool {
         self.reap_abandoned();
         // L1c: the copy open failed and only the next modal open retries it;
@@ -427,12 +432,17 @@ impl ClipboardWorker {
 
     /// Send the queued `next` text when the copy worker can take a job
     /// (K1): at most one job in flight, a stuck worker replaced, a gone
-    /// thread restarted and sent again.
+    /// thread restarted and sent again. Text that cannot be sent now is
+    /// dropped, not kept for later (L1d).
     fn copy_flush(&mut self) -> bool {
         // A stuck worker is replaced; the newest text goes to a fresh one.
         // At the abandoned cap the stuck worker stays (bounded leak) and the
-        // text waits in `next` for the next opening.
-        if self.is_stuck(&self.copy.worker) && self.live_abandoned() < MAX_ABANDONED_WORKERS {
+        // text is dropped: it is never written later over newer text (L1d).
+        if self.is_stuck(&self.copy.worker) {
+            if self.live_abandoned() >= MAX_ABANDONED_WORKERS {
+                self.copy.next = None;
+                return false;
+            }
             self.abandon(ClipboardSlot::Copy);
         }
         let Some((text, token)) = self.copy.next.take() else {
@@ -451,12 +461,11 @@ impl ClipboardWorker {
             return true;
         }
         // No worker, or its thread is gone: start one and send again (K1) —
-        // once. Still gone or capped: keep the text queued rather than drop
-        // a cut's payload.
+        // once. A spawn refusal or a second failed send drops the text (L1d).
         let mut pending = (text, token);
         for attempt in 0..2 {
             if self.copy.worker.is_none() && !self.spawn(ClipboardSlot::Copy) {
-                self.copy.next = Some(pending);
+                // L1d: the text goes with `pending`, dropped — not put back.
                 return false;
             }
             // Move the text into this attempt; the `Err` arm puts it back.
@@ -481,7 +490,8 @@ impl ClipboardWorker {
                     self.copy.worker = None;
                     pending = (text, token);
                     if attempt == 1 {
-                        self.copy.next = Some(pending);
+                        // L1d: the second attempt failed too — the text is
+                        // dropped, not put back into `next`.
                         return false;
                     }
                 }
@@ -645,7 +655,11 @@ impl ClipboardWorker {
     /// Poll one reply without blocking, from either slot. Returns `None`
     /// when nothing arrived. The caller validates the token and acts on it.
     /// Side effects of the reply happen here: a `Set` reply flushes the
-    /// queued `next` text (K1), the first failed open warns once (plan D6),
+    /// queued `next` text (K1), and even with no reply a `next` stuck behind
+    /// a stuck copy worker is flushed here — the stuck worker is replaced and
+    /// `next` goes to a fresh one, so the copy is written promptly without
+    /// another key press or modal open (L1d). The first failed open warns
+    /// once (plan D6),
     /// and an `OpenFailed` reply sets the slot's `open_failed` flag (L1c):
     /// further requests for that slot are refused without re-opening until
     /// the next modal open's [`ClipboardWorker::prewarm_copy`] clears it.
@@ -685,6 +699,13 @@ impl ClipboardWorker {
                 }
                 ClipboardReply::Paste { .. } => {}
             }
+        } else if self.copy.next.is_some() && self.is_stuck(&self.copy.worker) {
+            // L1d: a copy waiting behind a stuck worker is sent by polling
+            // alone. `copy_flush` replaces the stuck worker (within the cap)
+            // and hands `next` to a fresh one; text it cannot send is
+            // dropped, not kept for later.
+            self.reap_abandoned();
+            self.copy_flush();
         }
         reply
     }
@@ -755,10 +776,22 @@ fn slot_thread(
                 token,
                 result: backend.get_text().map(ClipboardText::new),
             },
-            SlotJob::Set { text, token } => ClipboardReply::Set {
-                token,
-                result: backend.set_text(text.as_str()),
-            },
+            SlotJob::Set { text, token } => {
+                // L1d: a failed write is retried once with the same text;
+                // the second result is the one sent back.
+                let result = backend.set_text(text.as_str());
+                let result = if result.is_err() {
+                    // A worker cancelled meanwhile stops instead of writing
+                    // a second time.
+                    if cancelled.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    backend.set_text(text.as_str())
+                } else {
+                    result
+                };
+                ClipboardReply::Set { token, result }
+            }
         };
         // A dropped receiver just means the manager moved on; nothing to do.
         let _ = reply_tx.send(reply);
@@ -1679,6 +1712,318 @@ mod tests {
             other => panic!("expected a set reply, got {other:?}"),
         }
         assert!(worker.cut_ready(), "the cut is ready again after the reply");
+    }
+
+    /// A backend whose `set_text` blocks until released and then returns
+    /// without writing (L1d test a): models a hung copy write.
+    #[derive(Clone)]
+    struct HangingSetBackend {
+        unblock: Arc<Mutex<Option<Receiver<()>>>>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl ClipboardBackend for HangingSetBackend {
+        fn get_text(&mut self) -> Result<String, ClipboardError> {
+            Err(ClipboardError::NoText)
+        }
+
+        fn set_text(&mut self, _text: &str) -> Result<(), ClipboardError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            // Take the one-shot blocker without holding the lock across the
+            // wait, then block like a hung clipboard owner.
+            let blocker = self.unblock.lock().expect("hanging backend lock").take();
+            if let Some(rx) = blocker {
+                let _ = rx.recv();
+            }
+            // Released: the write never lands.
+            Ok(())
+        }
+    }
+
+    /// A backend whose `set_text` blocks on its first call (writing nothing),
+    /// then writes through to the shared fake (L1d test c).
+    #[derive(Clone)]
+    struct BlockThenWriteBackend {
+        unblock: Arc<Mutex<Option<Receiver<()>>>>,
+        started: Arc<AtomicUsize>,
+        target: FakeClipboard,
+    }
+
+    impl ClipboardBackend for BlockThenWriteBackend {
+        fn get_text(&mut self) -> Result<String, ClipboardError> {
+            self.target.get_text()
+        }
+
+        fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let blocker = self.unblock.lock().expect("block-then-write lock").take();
+            if let Some(rx) = blocker {
+                let _ = rx.recv();
+                // The hung write never lands.
+                return Ok(());
+            }
+            self.target.set_text(text)
+        }
+    }
+
+    /// A backend whose `set_text` fails its first `fails_left` calls, then
+    /// writes through to the shared fake; `calls` counts every attempt
+    /// (L1d retry tests).
+    #[derive(Clone)]
+    struct FailFirstSetBackend {
+        fails_left: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+        target: FakeClipboard,
+    }
+
+    impl ClipboardBackend for FailFirstSetBackend {
+        fn get_text(&mut self) -> Result<String, ClipboardError> {
+            self.target.get_text()
+        }
+
+        fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fails_left.load(Ordering::SeqCst) {
+                return Err(ClipboardError::Unavailable("test: write refused".into()));
+            }
+            self.target.set_text(text)
+        }
+    }
+
+    #[test]
+    fn a_copy_waiting_behind_a_hung_write_is_sent_by_polling() {
+        // L1d: the first set_text hangs; the second copy waits in `next`.
+        // Polling alone must get it written by a fresh worker — no further
+        // key press or modal open. Releasing the hung worker at the end
+        // must not change the text.
+        let (tx, rx) = mpsc::channel::<()>();
+        let fake = FakeClipboard::new(None, None);
+        let hanging = HangingSetBackend {
+            unblock: Arc::new(Mutex::new(Some(rx))),
+            started: Arc::new(AtomicUsize::new(0)),
+        };
+        let started = hanging.started.clone();
+        let calls = AtomicUsize::new(0);
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            let hanging = hanging.clone();
+            Arc::new(move || {
+                // The first worker hangs in its write; later ones write
+                // through to the fake.
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Box::new(hanging.clone()))
+                } else {
+                    Ok(Box::new(fake.clone()))
+                }
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(50));
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        // The first copy hangs inside set_text.
+        assert!(worker.request_set_text(ClipboardText::new("first".to_string()), token(1)));
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1, "the first write started");
+        // The second copy waits in `next` behind the hung write.
+        assert!(worker.request_set_text(ClipboardText::new("second".to_string()), token(2)));
+        assert!(worker.copy.next.is_some(), "the second copy waits in next");
+        // Let the hung worker pass the stuck threshold.
+        thread::sleep(Duration::from_millis(80));
+        // Polling alone must now write the second text.
+        let mut contents = None;
+        for _ in 0..200 {
+            worker.poll_reply();
+            contents = fake.state().lock().unwrap().contents.clone();
+            if contents.as_deref() == Some("second") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            contents.as_deref(),
+            Some("second"),
+            "polling alone must send the copy waiting in next"
+        );
+        // Release the hung write: it never lands, and the text stays.
+        drop(tx);
+        thread::sleep(Duration::from_millis(50));
+        for _ in 0..50 {
+            worker.poll_reply();
+        }
+        assert_eq!(
+            fake.state().lock().unwrap().contents.as_deref(),
+            Some("second"),
+            "the released hung write must not change the text"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_once_and_the_second_result_wins() {
+        // L1d: set_text fails once, then works — the reply is Ok and the
+        // text is written; set_text ran twice.
+        let fake = FakeClipboard::new(None, None);
+        let backend = FailFirstSetBackend {
+            fails_left: Arc::new(AtomicUsize::new(1)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            target: fake.clone(),
+        };
+        let calls = backend.calls.clone();
+        let factory: BackendFactory = {
+            let backend = backend.clone();
+            Arc::new(move || Ok(Box::new(backend.clone())))
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        assert!(worker.request_set_text(ClipboardText::new("landed".to_string()), token(1)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected an Ok set reply, got {other:?}"),
+        }
+        assert_eq!(fake.state().lock().unwrap().contents.as_deref(), Some("landed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "set_text ran twice: fail, then write");
+    }
+
+    #[test]
+    fn an_always_failing_write_reports_err_after_exactly_two_attempts() {
+        // L1d: a set_text that always fails reports Err after exactly two
+        // calls; the text never lands.
+        let fake = FakeClipboard::new(None, None);
+        let backend = FailFirstSetBackend {
+            fails_left: Arc::new(AtomicUsize::new(usize::MAX)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            target: fake.clone(),
+        };
+        let calls = backend.calls.clone();
+        let factory: BackendFactory = {
+            let backend = backend.clone();
+            Arc::new(move || Ok(Box::new(backend.clone())))
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        assert!(worker.request_set_text(ClipboardText::new("lost".to_string()), token(1)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result: Err(_), .. }) => {}
+            other => panic!("expected an Err set reply, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly two attempts");
+        assert!(fake.state().lock().unwrap().contents.is_none(), "the text never landed");
+    }
+
+    #[test]
+    fn while_one_copy_is_in_flight_only_the_newest_next_is_written() {
+        // L1d: while one copy is in flight, three more arrive; only the
+        // last of the three is written after the in-flight one ends.
+        let (tx, rx) = mpsc::channel::<()>();
+        let fake = FakeClipboard::new(None, None);
+        let backend = BlockThenWriteBackend {
+            unblock: Arc::new(Mutex::new(Some(rx))),
+            started: Arc::new(AtomicUsize::new(0)),
+            target: fake.clone(),
+        };
+        let started = backend.started.clone();
+        let factory: BackendFactory = {
+            let backend = backend.clone();
+            Arc::new(move || Ok(Box::new(backend.clone())))
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        // The first copy hangs inside set_text.
+        assert!(worker.request_set_text(ClipboardText::new("first".to_string()), token(1)));
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1, "the first write started");
+        // Three more arrive while it is in flight: each replaces `next`.
+        assert!(worker.request_set_text(ClipboardText::new("second".to_string()), token(2)));
+        assert!(worker.request_set_text(ClipboardText::new("third".to_string()), token(3)));
+        assert!(worker.request_set_text(ClipboardText::new("fourth".to_string()), token(4)));
+        assert!(worker.copy.next.is_some(), "a copy still waits in next");
+        assert!(fake.state().lock().unwrap().contents.is_none(), "nothing has landed yet");
+        // Release the hung write: its reply flushes `next` — only the last
+        // of the three is sent.
+        drop(tx);
+        let mut contents = None;
+        for _ in 0..200 {
+            if let Some(reply) = worker.poll_reply() {
+                assert!(matches!(reply, ClipboardReply::Set { .. }), "unexpected reply: {reply:?}");
+            }
+            contents = fake.state().lock().unwrap().contents.clone();
+            if contents.as_deref() == Some("fourth") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            contents.as_deref(),
+            Some("fourth"),
+            "only the last of the three may be written after the in-flight one"
+        );
+    }
+
+    #[test]
+    fn prewarm_does_not_write_a_text_left_in_next() {
+        // L1d: opening a modal never writes old text — a `next` left behind
+        // by a stuck worker is dropped, not flushed onto a fresh one.
+        let (tx, rx) = mpsc::channel::<()>();
+        let fake = FakeClipboard::new(None, None);
+        let hanging = HangingSetBackend {
+            unblock: Arc::new(Mutex::new(Some(rx))),
+            started: Arc::new(AtomicUsize::new(0)),
+        };
+        let started = hanging.started.clone();
+        let calls = AtomicUsize::new(0);
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            let hanging = hanging.clone();
+            Arc::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Box::new(hanging.clone()))
+                } else {
+                    Ok(Box::new(fake.clone()))
+                }
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(50));
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        // The first copy hangs in its write; the second waits in `next`.
+        assert!(worker.request_set_text(ClipboardText::new("first".to_string()), token(1)));
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.request_set_text(ClipboardText::new("stale".to_string()), token(2)));
+        assert!(worker.copy.next.is_some(), "the copy waits in next behind the hung write");
+        thread::sleep(Duration::from_millis(80));
+        // Opening a modal must drop the leftover text, not flush it.
+        worker.prewarm_copy();
+        assert!(worker.copy.next.is_none(), "prewarm drops the leftover text");
+        // Nothing writes it: the clipboard stays empty, poll or no poll.
+        for _ in 0..50 {
+            worker.poll_reply();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fake.state().lock().unwrap().contents.is_none(), "the leftover text must never be written");
+        // Releasing the hung write changes nothing either.
+        drop(tx);
+        thread::sleep(Duration::from_millis(50));
+        for _ in 0..50 {
+            worker.poll_reply();
+        }
+        assert!(fake.state().lock().unwrap().contents.is_none(), "releasing the hung write changes nothing");
     }
 
     #[test]

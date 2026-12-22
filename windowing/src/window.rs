@@ -1284,7 +1284,7 @@ impl WindowManager {
                 // A cut's text is already gone from the field, so it reaches
                 // the clipboard even if the context moved on: no token check.
                 if let Err(e) = result {
-                    debug!("Clipboard copy/cut failed: {e}");
+                    warn!("Clipboard copy/cut failed: {e}");
                 }
                 false
             }
