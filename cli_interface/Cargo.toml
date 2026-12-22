@@ -30,6 +30,9 @@ gamestream_client = { path = "../gamestream_client" }
 # VNC network feeds (story 9.2): the driver, provider and error handle
 # the capture thread wires in main.rs / vnc_feed.rs.
 vnc_client = { path = "../vnc_client" }
+# SPICE network feeds (story 10): the driver, provider and error handle
+# the capture thread wires in main.rs (task 2b).
+spice_client = { path = "../spice_client" }
 # Network-feed wiring (story 3): the IDR-recovery closure calls
 # LiRequestIdrFrame directly; IdleProvider implements core_pipeline's
 # VideoCaptureProvider, whose signature names ffmpeg::Error and PoolBuffer.

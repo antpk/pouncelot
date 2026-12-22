@@ -14,6 +14,7 @@
 
 use device_manager::{Password, SecretError};
 use pouncelot_config::{ConfigDevice, SecretStoreKind, SourceKind, VncLoginKind};
+use spice_client::SpiceError;
 use vnc_client::{VncError, VncErrorHandle, VncLogin};
 use windowing::NetworkFeedStatus;
 
@@ -22,6 +23,7 @@ use windowing::NetworkFeedStatus;
 const REASON_CONNECTION_LOST: &str = "the connection was lost";
 const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
+const REASON_UNSUPPORTED: &str = "the server uses something Pouncelot cannot show";
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
@@ -152,6 +154,65 @@ pub fn session_end_action(err: Option<&VncError>) -> DriverFeedAction {
         }
         Some(VncError::Protocol(_)) => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
             reason: REASON_PROTOCOL.to_string(),
+        }),
+    }
+}
+
+/// Decide what to do after a SPICE session ended (story 10, task 2a).
+///
+/// `err` is the driver's last error, read through the error handle taken
+/// before the provider was boxed, like [`session_end_action`] for VNC.
+/// `None` means the connection was lost without a recorded error — a
+/// server that stopped or a dropped network — which is retried with
+/// backoff and counted for the quick-loss rule (plan row S11).
+///
+/// The match is exhaustive on purpose — no catch-all — so a new
+/// [`SpiceError`] variant fails to compile here instead of being
+/// silently classified.
+#[allow(dead_code)] // used by task 2b
+pub fn spice_session_end_action(err: Option<&SpiceError>) -> DriverFeedAction {
+    match err {
+        // The connection died without a recorded error, or the driver
+        // says it was lost: a lost or reset link is the normal case —
+        // retry with backoff, counted for S11.
+        None | Some(SpiceError::ConnectionLost { .. }) => {
+            DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                reason: REASON_CONNECTION_LOST.to_string(),
+            })
+        }
+        // The host may come back: retry with backoff (row S2).
+        Some(SpiceError::CannotReachHost { .. }) => {
+            DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable)
+        }
+        // The glitch may pass: retry with the driver's reason (row S7).
+        Some(SpiceError::Protocol(_)) => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+            reason: REASON_PROTOCOL.to_string(),
+        }),
+        // Login failures: the user must fix the credentials — retrying
+        // cannot help and would hammer a host that just said "no".
+        Some(SpiceError::PasswordRequired { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+        }
+        Some(SpiceError::LoginRefused { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::LoginRefused)
+        }
+        // Plan T2-T4 (rows S5, S6): the user points the source at a CA
+        // file — retrying without one would fail identically.
+        Some(SpiceError::UntrustedCertificate { .. }) | Some(SpiceError::CaFile { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted)
+        }
+        // Plan T5 (row S10): the user must set the TLS port.
+        Some(SpiceError::EncryptionRequired { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::EncryptionRequired)
+        }
+        // Plan P9 (row S12): the user has to shrink the server's desktop.
+        Some(SpiceError::ScreenTooLarge) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: REASON_SCREEN_TOO_LARGE.to_string(),
+        }),
+        // Plan P7, P11 (row S12): a codec or pixel format the driver does
+        // not know — retrying cannot make it supported.
+        Some(SpiceError::Unsupported(_)) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: REASON_UNSUPPORTED.to_string(),
         }),
     }
 }
@@ -394,6 +455,95 @@ mod tests {
     }
 
     // ---- session_end_action: which errors park, which retry (C1) ----
+
+    // ---- spice_session_end_action: the plan's error table (task 2a) ----
+
+    #[test]
+    fn spice_session_end_action_table() {
+        // One row per SpiceError variant and None: the action and status
+        // the plan's error table fixes. A new variant breaks the
+        // exhaustive match in spice_session_end_action instead of
+        // slipping through this table unnoticed.
+        let host = "desktop";
+        let table: [(Option<SpiceError>, DriverFeedAction); 11] = [
+            // No recorded error, or a lost connection: retry, counted
+            // for S11.
+            (
+                None,
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_CONNECTION_LOST.to_string(),
+                }),
+            ),
+            (
+                Some(SpiceError::ConnectionLost { host: host.into() }),
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_CONNECTION_LOST.to_string(),
+                }),
+            ),
+            // The host may come back (row S2).
+            (
+                Some(SpiceError::CannotReachHost {
+                    host: host.into(),
+                    reason: "connection refused".into(),
+                }),
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+            ),
+            // The glitch may pass (row S7).
+            (
+                Some(SpiceError::Protocol("no answer".into())),
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_PROTOCOL.to_string(),
+                }),
+            ),
+            // Login failures: the user must act.
+            (
+                Some(SpiceError::PasswordRequired { host: host.into() }),
+                DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded),
+            ),
+            (
+                Some(SpiceError::LoginRefused {
+                    host: host.into(),
+                    reason: "password mismatch".into(),
+                }),
+                DriverFeedAction::Park(NetworkFeedStatus::LoginRefused),
+            ),
+            // Certificate problems (rows S5, S6): the user points at a
+            // CA file.
+            (
+                Some(SpiceError::UntrustedCertificate { host: host.into() }),
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+            ),
+            (
+                Some(SpiceError::CaFile {
+                    path: "/etc/ssl/ca.pem".into(),
+                    reason: "cannot be read".into(),
+                }),
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+            ),
+            // Encryption demanded, no TLS port set (row S10).
+            (
+                Some(SpiceError::EncryptionRequired { host: host.into() }),
+                DriverFeedAction::Park(NetworkFeedStatus::EncryptionRequired),
+            ),
+            // Screen and content problems (row S12).
+            (
+                Some(SpiceError::ScreenTooLarge),
+                DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_SCREEN_TOO_LARGE.to_string(),
+                }),
+            ),
+            (
+                Some(SpiceError::Unsupported("codec H.264 in AV1".into())),
+                DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_UNSUPPORTED.to_string(),
+                }),
+            ),
+        ];
+        for (err, expected) in table {
+            let label = format!("{err:?}");
+            assert_eq!(spice_session_end_action(err.as_ref()), expected, "{label}");
+        }
+    }
 
     #[test]
     fn no_error_retries() {
