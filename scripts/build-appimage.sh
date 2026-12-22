@@ -73,6 +73,10 @@ echo "📁 Creating AppDir structure..."
 mkdir -p AppDir/usr/bin
 mkdir -p AppDir/usr/share/applications
 mkdir -p AppDir/usr/share/icons/hicolor/scalable/apps
+# The SPICE library's GLib and GStreamer must not load host-system plugins
+# inside the AppImage: appimage_env points them at this empty folder. An
+# empty folder survives appimagetool — squashfs keeps it.
+mkdir -p AppDir/usr/lib/pouncelot-no-plugins
 
 # Copy binary directly (no intermediate staging dir)
 cp "target/release/${BINARY_NAME}" AppDir/usr/bin/
