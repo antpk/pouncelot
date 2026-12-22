@@ -105,6 +105,14 @@ pub enum RemoteInput {
     ReleaseAll,
 }
 
+/// Private PC scancode (SPICE): Pause is two codes at once; the driver expands it, so the
+/// held record keeps one entry.
+pub const PAUSE: u32 = 0x1_0000;
+
+/// PC set 1 codes of the eight modifiers (SPICE), released at the start of
+/// every connection.
+pub const MODIFIERS: [u32; 8] = [0x2a, 0x36, 0x1d, 0x11d, 0x38, 0x138, 0x15b, 0x15c];
+
 /// Collapse a drained batch in place: adjacent [`RemoteInput::Motion`]
 /// messages become one with their sums (saturating), adjacent
 /// [`RemoteInput::Pointer`] messages keep the last one; everything else and

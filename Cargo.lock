@@ -4318,6 +4318,7 @@ dependencies = [
  "log",
  "openssl",
  "pouncelot-types",
+ "remote_input",
  "spice-client-glib",
  "tempfile",
  "thiserror 2.0.18",

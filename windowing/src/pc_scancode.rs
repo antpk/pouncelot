@@ -14,16 +14,11 @@
 //! and up, media keys, the legacy `Meta` — maps to `None` (row K5): the
 //! caller sends nothing.
 //!
-//! Task 3's `RemoteSink` reads this; nothing does yet.
+//! `RemoteSink` reads this.
 
 use winit::keyboard::KeyCode;
 
-/// Private code: Pause is two codes at once; the driver expands it, so the
-/// held record keeps one entry.
-pub const PAUSE: u32 = 0x1_0000;
-
-/// Released at the start of every connection.
-pub const MODIFIERS: [u32; 8] = [0x2a, 0x36, 0x1d, 0x11d, 0x38, 0x138, 0x15b, 0x15c];
+pub use remote_input::{MODIFIERS, PAUSE};
 
 /// The PC set 1 make code for `code`, in the library's form: the plain
 /// make code, or the make code plus 0x100 for the keys whose set 1 code

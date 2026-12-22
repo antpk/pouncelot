@@ -19,6 +19,8 @@ device_manager = { path = "../device_manager" }
 # Reading the CA file with the same library spice-gtk uses: it falls back to
 # the system's certificates when OpenSSL cannot read the file (plan T4).
 openssl = "0.10"
+# The keyboard and mouse path shared with vnc_client (story 10.5).
+remote_input = { path = "../remote_input" }
 # Same versions as vnc_client uses (plan task 3f).
 crossbeam = "0.8"
 # VideoCaptureProvider trait and RgbaOutcome (story 9.1).

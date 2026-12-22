@@ -325,7 +325,7 @@ impl RemoteSink {
         }
         if mask_changed {
             let rfb = hid_mask_to_rfb(buttons);
-            match self.send(RemoteInput::Buttons { rfb_mask: rfb, pointer: None }) {
+            match self.send(RemoteInput::Buttons { rfb_mask: rfb, pointer: self.last_position }) {
                 Ok(()) => {
                     self.last_mask = buttons;
                 }
@@ -1222,6 +1222,24 @@ mod tests {
                 RemoteInput::Key { code: 0x1e, down: true },
             ]
         );
+    }
+
+    /// A move refused above half full rides the next click, as with VNC, so
+    /// the click lands where the user's pointer is.
+    #[test]
+    fn spice_a_refused_move_rides_the_next_click() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        while !sink.above_half_full() {
+            sink.send(RemoteInput::Wheel { notches: 1 }).expect("room");
+        }
+        assert_eq!(sink.mouse_move_absolute(5, 6, 800, 600), Ok(false));
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        let mut last = None;
+        while let Ok(msg) = rx.try_recv() {
+            last = Some(msg);
+        }
+        let pointer = Some(PointerPos { x: 5, y: 6, ref_w: 800, ref_h: 600 });
+        assert_eq!(last, Some(RemoteInput::Buttons { rfb_mask: 0x01, pointer }));
     }
 
     /// Row M1: client mouse mode — positions are sent, relative motion is
