@@ -3172,10 +3172,14 @@ impl WindowManager {
     /// second switch request while one is pending must not overwrite the
     /// memory with the `None` erasure the capture thread publishes before
     /// it can fail — the remembered status survives until the rejection
-    /// consumes it or the next request replaces it with a real status.
+    /// consumes it or the next request replaces it with a real status. Until
+    /// that erasure arrives the status on screen still belongs to the feed
+    /// in the memory, not to `active_feed`, so the memory stays as it is.
     fn remember_status_for_switch(&mut self) {
-        if self.pending_switch_status.is_some() && self.network_status.is_none() {
-            return;
+        if let Some(memory) = &self.pending_switch_status {
+            if !memory.erased || self.network_status.is_none() {
+                return;
+            }
         }
         self.pending_switch_status = Some(PendingSwitchStatus {
             feed: self.active_feed,
@@ -3187,12 +3191,12 @@ impl WindowManager {
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
-        // R2: remember the status this switch leaves behind before the
-        // command goes out — if the capture thread rejects the switch, the
-        // window puts it back instead of landing on a still-parked feed
-        // with the status erased.
-        self.remember_status_for_switch();
         if device_index != self.active_feed {
+            // R2: remember the status this switch leaves behind before the
+            // command goes out — if the capture thread rejects the switch,
+            // the window puts it back instead of landing on a still-parked
+            // feed with the status erased.
+            self.remember_status_for_switch();
             self.change_feed_state(device_index);
             // Flash feed ID in overlay (display as 1-based number) — only for
             // a user's switch: a rejected switch restores state via
@@ -8019,6 +8023,51 @@ mod tests {
             Some(&NetworkFeedStatus::PasswordNeeded),
             "A's latest status before the erasure must survive, not the request-time one"
         );
+    }
+
+    /// Two switches before the first erasure is processed: the status still
+    /// belongs to A, whichever feed the window ends up on.
+    #[test]
+    fn two_quick_switches_keep_the_status_with_its_own_feed() {
+        for (kept, expected) in [(1, None), (0, Some(NetworkFeedStatus::PasswordNeeded))] {
+            let (mut wm, _sink) = wm_with_fake_sink();
+            wm.kvm_active = false;
+            let mut cfg = two_source_config();
+            cfg.devices
+                .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
+            wm.set_app_config(two_source_config());
+            wm.apply_saved_config(&cfg);
+            wm.set_device_names(vec!["A".into(), "B".into(), "C".into()]);
+            wm.overlay = Some(crate::overlay::Overlay::default());
+            let (tx, _rx) = crossbeam::channel::unbounded();
+            wm.set_feed_switch_tx(tx);
+            wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded)); // A parked
+
+            wm.switch_feed(2);
+            wm.switch_feed(3); // before B's erasure
+            wm.set_network_status(None);
+            wm.set_network_status(None);
+
+            assert!(wm.on_switch_rejected(kept, wm.switch_seq, wm.capture_epoch));
+            assert_eq!(
+                wm.overlay.as_ref().unwrap().network_feed_status(),
+                expected.as_ref(),
+                "back on row {kept}"
+            );
+        }
+    }
+
+    /// Selecting the active feed again switches nothing, so there is nothing
+    /// to remember.
+    #[test]
+    fn selecting_the_active_feed_remembers_no_status() {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.set_device_names(vec!["A".into(), "B".into()]);
+        wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        wm.switch_feed(1);
+        assert!(wm.pending_switch_status.is_none());
     }
 
     /// Review fix (L3): once the erasure has arrived, later pushes belong to

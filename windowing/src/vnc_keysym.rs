@@ -289,10 +289,16 @@ pub fn keysym_for_press(
         return Some(keysym);
     }
     match key_text {
-        // A dead key and a cancelled or multi-character compose carry no
-        // single character: nothing goes out, never the US-table character
-        // (rows V1 and V3).
-        KeyText::Dead | KeyText::NoCharacter => None,
+        // A dead key carries no character: nothing goes out, never the
+        // US-table character (row V1).
+        KeyText::Dead => None,
+        // winit has no name for some keys that are not printing keys: a
+        // layout that makes Alt or Super a Meta key (`altwin:meta_alt`)
+        // reports them as unidentified. Those still ride the table; printing
+        // keys and the keypad (0xff80..=0xffbd) send nothing (row V3).
+        KeyText::NoCharacter => {
+            table.filter(|keysym| *keysym > 0xff && !(0xff80..=0xffbd).contains(keysym))
+        }
         // AltGr is ISO_Level3_Shift, never Alt_R (row V4).
         KeyText::AltGraph => Some(ISO_LEVEL3_SHIFT),
         // Every other named key (Enter, Alt, …) rides the physical key's
@@ -370,6 +376,25 @@ mod tests {
         // Shortcuts on a non-Latin layout keep the Latin key.
         assert_eq!(keysym_for_press(KeyC, Some(KeyText::Char('с')), false, true), Some(0x63));
         assert_eq!(keysym_for_press(KeyC, Some(KeyText::Char('c')), false, true), Some(0x63));
+    }
+
+    /// Alt or Super set up as Meta (`altwin:meta_alt`, `altwin:meta_win`):
+    /// winit reports the key as unidentified, and it must still go out. A
+    /// printing or keypad key without a character still sends nothing (V3).
+    #[test]
+    fn a_modifier_winit_cannot_name_is_still_sent() {
+        for (code, native, keysym) in [
+            (KeyCode::AltLeft, 0xffe7, 0xffe9),
+            (KeyCode::AltRight, 0xffe8, 0xffea),
+            (KeyCode::SuperLeft, 0xffe7, 0xffeb),
+        ] {
+            let key = Key::Unidentified(NativeKey::Xkb(native));
+            assert_eq!(press_keysym(&key, None, code, true, false), Some(keysym), "{code:?}");
+        }
+        let unknown = Key::Unidentified(NativeKey::Unidentified);
+        for code in [KeyCode::KeyA, KeyCode::Space, KeyCode::Numpad4, KeyCode::NumpadDecimal] {
+            assert_eq!(press_keysym(&unknown, None, code, false, false), None, "{code:?}");
+        }
     }
 
     /// Row V6: right Alt on a US layout — winit reports `Named(Alt)`, which
