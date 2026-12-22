@@ -12,6 +12,9 @@
 //! before it is touched. The GLib session wiring comes with task 2.
 
 pub mod glib_thread;
+// Task 3e wires pacing into the session; nothing uses it until then.
+#[allow(dead_code)]
+mod pacing;
 pub mod picture;
 pub mod pointer;
 pub mod target;
