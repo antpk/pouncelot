@@ -11,7 +11,7 @@ Each item: write the test first and see it fail, then fix.
   - Tests in `fake_server.rs`: `VERSION_APPLE` with `[30]` and `[30, 2]`, login none, give `PasswordRequired`; a greeting sent in two parts; password login against 3.8 `[30]` parks; password login against a server that says 889 and then speaks real 3.3 (u32 2) still logs in.
 - [x] **R2. A rejected feed switch erases the status** (`windowing/src/window.rs`).
   `create_capture_for_feed` publishes status `None` before it can fail, and the window goes back to a feed that is still parked, now with no pill, no request and no F12 shortcut. Remember the status in the window when a switch is requested and put it back when the switch is rejected. A second switch request while one is pending must not overwrite the remembered value with `None`. Forget it once a switch succeeds. A status that arrives after the rejection wins.
-- [ ] **R3. The request in the way, and the dead end behind it** (`overlay.rs`, `window.rs`, `vnc_editor.rs`).
+- [x] **R3. The request in the way, and the dead end behind it** (`overlay.rs`, `window.rs`, `vnc_editor.rs`).
   - Do not draw the centred request while the settings panel or welcome page is open (it shines through the translucent panel), nor while the error overlay shows its own centred text.
   - Login "No password": the password field is greyed out with no reason. Show a line under it: "Choose a login above to use a password".
 - [ ] **R4. F12 can select the wrong row** (`window.rs`, `active_source_row`). A disabled source with the same name and no id, listed first, wins over the id match. Two passes: by id if the active source has one; only then by name, an enabled row first. Test with that exact list, and one where the names differ but the ids match.

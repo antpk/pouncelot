@@ -420,6 +420,12 @@ pub struct Overlay {
     settings_key_hint: String,
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
+    /// True while a modal screen — the settings panel or the welcome page —
+    /// is open (R3). The overlay paints under them (its layers vs the
+    /// panel's Foreground area), and a centred request would shine through
+    /// the translucent panel: the password request stays hidden while this
+    /// is set. Pushed by the window from `sync_top_bar`.
+    modal_open: bool,
     /// Centred capture-problem line (ticket 10): why the active source could
     /// not start ("… is in use in another Pouncelot window", "Can't open
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
@@ -471,6 +477,7 @@ impl Default for Overlay {
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
             no_sources: false,
+            modal_open: false,
             capture_problem: None,
             notice: None,
             bar_pinned: false,
@@ -699,6 +706,20 @@ impl Overlay {
     /// Whether the "No sources" hint is showing.
     pub fn no_sources(&self) -> bool {
         self.no_sources
+    }
+
+    /// R3: whether a modal screen (settings panel or welcome page) is open —
+    /// the centred password request must not shine through it.
+    pub fn set_modal_open(&mut self, modal_open: bool) {
+        if self.modal_open != modal_open {
+            self.modal_open = modal_open;
+            self.state_generation += 1;
+        }
+    }
+
+    /// Whether a modal screen (settings panel or welcome page) is open.
+    pub fn modal_open(&self) -> bool {
+        self.modal_open
     }
 
     /// The hint text for the centred "No sources" message.
@@ -1017,6 +1038,12 @@ impl Overlay {
     /// applies the centre priority (no sources, then capture problem).
     fn render_password_request(&self, p: &egui::Painter, viewport: Rect) {
         if !self.waiting_for_password() {
+            return;
+        }
+        // R3: the settings panel and welcome page paint over the overlay —
+        // the request would shine through their translucent background. The
+        // error overlay has its own centred text; the two must not compete.
+        if self.modal_open || self.error_visible() {
             return;
         }
         let text = self.password_request_text();
@@ -2425,6 +2452,46 @@ mod tests {
         assert!(!overlay.waiting_for_password());
         overlay.set_network_status(None);
         assert!(!overlay.waiting_for_password());
+    }
+
+    // --- R3: the centred request must not shine through a modal ---------
+
+    /// The control: with the password status and nothing else, the request
+    /// IS drawn — so the hidden-below tests can't pass vacuously.
+    #[test]
+    fn password_request_drawn_while_waiting() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        assert!(
+            joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the centred request must show while the feed waits"
+        );
+    }
+
+    #[test]
+    fn password_request_hidden_while_a_modal_is_open() {
+        // R3: the settings panel and welcome page paint over the overlay;
+        // a centred request would shine through the translucent panel.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_modal_open(true);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the request must not shine through the open modal"
+        );
+    }
+
+    #[test]
+    fn password_request_hidden_while_the_error_overlay_shows() {
+        // R3: the error overlay has its own centred text — the request must
+        // not compete with it.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        overlay.set_error_state(ErrorState::Disconnected);
+        assert!(
+            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
+            "the request must not show while the error overlay is up"
+        );
     }
 
     #[test]

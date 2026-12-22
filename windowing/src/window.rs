@@ -1460,6 +1460,9 @@ impl WindowManager {
     /// render; every setter compares first, so nothing allocates unless
     /// something changed.
     fn sync_top_bar(&mut self) {
+        // Computed before the overlay borrow below: `modal_open` reads
+        // `self`, and `overlay` borrows `self.overlay` mutably.
+        let modal_open = self.modal_open();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -1475,6 +1478,10 @@ impl WindowManager {
         // would be hidden anyway; keep it off while the page is open and
         // switch it back on once the page is skipped or dismissed.
         overlay.set_no_sources(self.device_count == 0 && !self.welcome.is_open());
+        // R3: the centred password request must not shine through the
+        // translucent settings panel or welcome page — the overlay learns
+        // it here, the same way it learns the welcome state for no_sources.
+        overlay.set_modal_open(modal_open);
         overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
@@ -5514,6 +5521,36 @@ mod tests {
         assert!(
             wm.overlay.as_ref().map_or(false, |o| o.no_sources()),
             "welcome page skipped: the hint is shown again"
+        );
+    }
+
+    /// R3: the overlay must know a modal screen is open — the centred
+    /// password request must not shine through the translucent settings
+    /// panel or welcome page. `sync_top_bar` passes it the same way it
+    /// passes the welcome state for the "No sources" hint.
+    #[test]
+    fn sync_top_bar_passes_the_modal_state_to_the_overlay() {
+        let mut wm = wm_with_devices(2);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(!wm.overlay.as_ref().map_or(true, |o| o.modal_open()));
+
+        wm.show_welcome();
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.modal_open()),
+            "welcome page open: the overlay must know"
+        );
+
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        wm.sync_top_bar();
+        assert!(!wm.overlay.as_ref().map_or(true, |o| o.modal_open()));
+
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.modal_open()),
+            "settings panel open: the overlay must know"
         );
     }
 

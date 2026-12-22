@@ -809,6 +809,17 @@ fn render_password_section(
         }
     });
 
+    // R3: with login "No password" the field and Save above are disabled
+    // and gave no reason — say why, right under the field.
+    if !storage_offered {
+        ui.add_space(4.0 * s);
+        ui.label(
+            egui::RichText::new("Choose a login above to use a password")
+                .size(16.0 * s)
+                .color(OVERLAY_TEXT_DIM),
+        );
+    }
+
     ui.add_space(4.0 * s);
     match editor.state() {
         PasswordState::Idle => {
@@ -1402,6 +1413,72 @@ mod tests {
         assert!(password_storage_offered(&dev));
         dev.vnc.as_mut().expect("vnc").login = VncLoginKind::Apple;
         assert!(password_storage_offered(&dev));
+    }
+
+    // --- R3: the greyed-out field must say why ---------------------------
+
+    /// Renders the password section headlessly and collects every text shape.
+    fn rendered_password_texts(dev: &mut ConfigDevice) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 900.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut editor = VncEditor::default();
+        let mut store = SecretStoreKind::default();
+        let output = ctx.run_ui(raw, move |ui| {
+            ui.vertical(|ui| {
+                render_password_section(ui, 1.0, dev, &mut store, &mut editor);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_shapes(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// Walks the shape tree collecting text galleys (the overlay test's
+    /// `collect_shape`, local to this file).
+    fn collect_text_shapes(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_shapes(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_greyed_password_field_explains_why() {
+        // R3: with login "No password" the field and Save are disabled and
+        // gave no reason — the section says "Choose a login above to use a
+        // password" under the field.
+        let mut dev = vnc_device("mac.local");
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::None;
+        let texts = rendered_password_texts(&mut dev);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Choose a login above to use a password")),
+            "the greyed-out field must say why: {texts:?}"
+        );
+
+        dev.vnc.as_mut().expect("vnc").login = VncLoginKind::Password;
+        let texts = rendered_password_texts(&mut dev);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Choose a login above to use a password")),
+            "the line is only for the login-less source: {texts:?}"
+        );
     }
 
     #[test]
