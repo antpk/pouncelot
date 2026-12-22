@@ -127,7 +127,7 @@ Task 3 (`lib.rs`, `session.rs`: target, errors, provider, session wiring, pacing
 - [x] 3b. `pacing.rs`: when a frame may go out, with the time as an argument. P4, P5, P6.
 - [x] 3c. `surface.rs`: reading the library's primary surface and pointer shape through the raw struct, the only `unsafe` in the crate. P7, C5.
 - [x] 3d-1. `events.rs`: channel events to errors. L3, L4, T2, T3, T5, E1-E3.
-- [ ] 3d-2. `session.rs`: opening, the 15 s and 10 s limits, teardown. No picture yet. Tests: E1, E2 with a shortened limit, a silent plain listener dropped at 0, 1, 5 and 50 ms.
+- [x] 3d-2. `session.rs`: opening, the 15 s and 10 s limits, teardown. No picture yet. Tests: E1, E2 with a shortened limit, a silent plain listener dropped at 0, 1, 5 and 50 ms.
 - [ ] 3d-3. More session tests on local listeners: the same drops over TLS, several sessions at once, `port` and `tls_port` both set (the plain listener sees no connection), a server that closes at once.
 - [ ] 3e. `session.rs`: display and cursor signals into the picture, pointer and pacing, frames out. P1-P4, P8, P9, C1-C6.
 - [ ] 3f. `lib.rs`: `SpiceProvider`, `SpiceErrorHandle`, `Drop` within 300 ms; captured log output never holds the password.

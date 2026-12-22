@@ -24,6 +24,9 @@ pub mod glib_thread;
 mod pacing;
 pub mod picture;
 pub mod pointer;
+// Task 3f wires the session into the provider; nothing uses it until then.
+#[allow(dead_code)]
+mod session;
 // The only module with `unsafe`; task 3e wires it into the session, so
 // nothing uses it until then.
 #[allow(unsafe_code, dead_code)]

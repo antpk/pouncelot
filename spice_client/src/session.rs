@@ -1,0 +1,589 @@
+//! The session: opening, the answer limits and the teardown (plan task
+//! 3d-2). Everything here runs on the `spice-glib` thread, reached with
+//! [`crate::glib_thread::run`]; the caller holds only a [`SessionHandle`]
+//! and dropping it ends the session.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use glib::object::ObjectExt as _;
+use glib::ControlFlow;
+use glib::Priority;
+use glib::SourceId;
+use spice_client_glib::prelude::{ChannelExt, SocketExt};
+use spice_client_glib::{
+    Channel, ChannelEvent, CursorChannel, DisplayChannel, MainChannel, Session, SessionMigration,
+};
+
+use crate::events::{session_error, Context};
+use crate::glib_thread::GlibThreadError;
+use crate::target::{SpiceError, SpiceTarget};
+
+/// The call the session ends with, once, on the `spice-glib` thread.
+type OnEnd = Box<dyn FnOnce(SpiceError) + Send>;
+
+/// How long the server may stay silent before the session ends.
+///
+/// `main` waits for the main channel to open, `display` for the display
+/// channel after the main one. The library's own connect timeout is 10 s
+/// and must win over the default here.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Until the main channel opens.
+    pub main: Duration,
+    /// Until the display channel opens after the main one.
+    pub display: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            main: Duration::from_secs(15),
+            display: Duration::from_secs(10),
+        }
+    }
+}
+
+/// The caller's hold on one running session. Dropping it ends the
+/// session: the drop only queues the teardown on the `spice-glib` thread
+/// and returns at once.
+pub(crate) struct SessionHandle {
+    id: u64,
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        let id = self.id;
+        // The thread may be gone by then; then there is nothing to end.
+        let _ = crate::glib_thread::run(move || close(id));
+    }
+}
+
+/// Where the ids of the sessions come from, taken in [`open`].
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// One session's state, on the `spice-glib` thread only. The entry in
+/// [`SESSIONS`] holds the only long-lived strong `Rc`: signal closures
+/// and timers capture a weak reference or the id only, never an `Rc`,
+/// the session or a channel, because the library emits signals inside
+/// the calls made here.
+struct Inner {
+    id: u64,
+    session: Session,
+    host: String,
+    password_given: bool,
+    tls: bool,
+    limits: Limits,
+    closed: Cell<bool>,
+    main_open: Cell<bool>,
+    display_open: Cell<bool>,
+    /// Set by every channel event, even after close: the teardown reads
+    /// it to see whether a call into the library was still answered.
+    event_seen: Cell<bool>,
+    channels: RefCell<Vec<Channel>>,
+    timer: RefCell<Option<SourceId>>,
+    on_end: RefCell<Option<OnEnd>>,
+}
+
+thread_local! {
+    /// The running sessions, keyed by id; only the `spice-glib` thread
+    /// touches this. Never hold a borrow of it, or of a `RefCell` in
+    /// `Inner`, across a call into the library: clone the `Rc` or the
+    /// `Vec` out first.
+    static SESSIONS: RefCell<HashMap<u64, Rc<Inner>>> = RefCell::new(HashMap::new());
+}
+
+/// Start one session and return its handle. `ca` holds the CA bytes the
+/// caller read from the target's `ca_file`; `on_end` runs at most once,
+/// on the `spice-glib` thread, when the session ends by itself — never
+/// after the handle was dropped.
+pub(crate) fn open(
+    target: SpiceTarget,
+    ca: Option<Vec<u8>>,
+    limits: Limits,
+    on_end: impl FnOnce(SpiceError) + Send + 'static,
+) -> Result<SessionHandle, GlibThreadError> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    crate::glib_thread::run(move || {
+        start_session(id, target, ca, limits, Box::new(on_end));
+    })?;
+    Ok(SessionHandle { id })
+}
+
+/// The start, on the `spice-glib` thread: set the session up, put it in
+/// [`SESSIONS`], connect the signals, arm the first limit, then connect.
+fn start_session(
+    id: u64,
+    target: SpiceTarget,
+    ca: Option<Vec<u8>>,
+    limits: Limits,
+    on_end: OnEnd,
+) {
+    let host = target.host.clone();
+    let session = Session::new();
+    session.set_host(Some(&host));
+    let tls = target.tls_port.is_some();
+    if let Some(port) = target.tls_port {
+        // With TLS every channel goes through it; the plain port stays
+        // unset then (plan Decisions).
+        session.set_tls_port(Some(&port.to_string()));
+        session.set_secure_channels(&["all"]);
+    } else if let Some(port) = target.port {
+        session.set_port(Some(&port.to_string()));
+    }
+    let password_given = target.password.is_some();
+    if let Some(password) = &target.password {
+        session.set_password(Some(password.expose()));
+    }
+    if let Some(bytes) = &ca {
+        session.set_ca(Some(&glib::ByteArray::from(bytes)));
+    }
+    session.set_enable_audio(false);
+    session.set_enable_usbredir(false);
+    session.set_enable_smartcard(false);
+    session.set_gl_scanout(false);
+
+    let inner = Rc::new(Inner {
+        id,
+        session,
+        host,
+        password_given,
+        tls,
+        limits,
+        closed: Cell::new(false),
+        main_open: Cell::new(false),
+        display_open: Cell::new(false),
+        event_seen: Cell::new(false),
+        channels: RefCell::new(Vec::new()),
+        timer: RefCell::new(None),
+        on_end: RefCell::new(Some(on_end)),
+    });
+    SESSIONS.with(|sessions| sessions.borrow_mut().insert(id, Rc::clone(&inner)));
+
+    let weak = Rc::downgrade(&inner);
+    let migration_weak = weak.clone();
+    inner.session.connect_channel_new(move |_, channel| {
+        if let Some(inner) = weak.upgrade() {
+            new_channel(&inner, channel);
+        }
+    });
+    inner.session.connect_migration_state_notify(move |session| {
+        if session.migration_state() != SessionMigration::None {
+            if let Some(inner) = migration_weak.upgrade() {
+                end(&inner, SpiceError::ConnectionLost { host: inner.host.clone() });
+            }
+        }
+    });
+
+    arm_timer(&inner, limits.main, "no answer from a SPICE server");
+    if !inner.session.connect() {
+        end(
+            &inner,
+            SpiceError::Protocol("the SPICE session could not start".to_string()),
+        );
+    }
+}
+
+/// The `channel-new` handler: keep the main channel and display and
+/// cursor channel 0, connect the events of the kept ones, and ignore
+/// every other channel without connecting it.
+fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
+    if inner.closed.get() {
+        return;
+    }
+    let id = ChannelExt::channel_id(channel);
+    let keep = channel.is::<MainChannel>()
+        || (channel.is::<DisplayChannel>() && id == 0)
+        || (channel.is::<CursorChannel>() && id == 0);
+    if !keep {
+        return;
+    }
+    inner.channels.borrow_mut().push(channel.clone());
+    let weak = Rc::downgrade(inner);
+    ChannelExt::connect_channel_event(channel, move |channel, event| {
+        if let Some(inner) = weak.upgrade() {
+            channel_event(&inner, channel, event);
+        }
+    });
+    if !channel.is::<MainChannel>() {
+        // The session connects the main channel itself.
+        ChannelExt::connect(channel);
+    }
+}
+
+/// The `channel-event` handler of a kept channel (plan rows L3, L4,
+/// P12, C1): the Opened events drive the answer limits, the cursor
+/// channel never ends the session, and every other event goes through
+/// [`session_error`].
+fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
+    inner.event_seen.set(true);
+    if inner.closed.get() {
+        return;
+    }
+    if event == ChannelEvent::Opened {
+        if channel.is::<MainChannel>() {
+            inner.main_open.set(true);
+            if !inner.display_open.get() {
+                arm_timer(inner, inner.limits.display, "the server opened no display");
+            }
+        } else if channel.is::<DisplayChannel>() {
+            inner.display_open.set(true);
+            cancel_timer(inner);
+        }
+        return;
+    }
+    if channel.is::<CursorChannel>() {
+        // The picture goes on without a pointer; one warn line is all.
+        if matches!(
+            event,
+            ChannelEvent::Closed
+                | ChannelEvent::ErrorConnect
+                | ChannelEvent::ErrorTls
+                | ChannelEvent::ErrorLink
+                | ChannelEvent::ErrorAuth
+                | ChannelEvent::ErrorIo
+        ) {
+            log::warn!("the cursor channel reported {event:?}; the picture goes on without a pointer");
+        }
+        return;
+    }
+    let context = Context {
+        host: &inner.host,
+        was_open: inner.main_open.get(),
+        password_given: inner.password_given,
+        tls: inner.tls,
+        reason: ChannelExt::error(channel).map(|error| error.message().to_string()),
+    };
+    if let Some(error) = session_error(event, context) {
+        end(inner, error);
+    }
+}
+
+/// How long the teardown waits before it looks at the channels again: a
+/// channel is finished when a disconnect call no longer answers with an
+/// event.
+const TEARDOWN_RETRY: Duration = Duration::from_millis(50);
+
+/// Put the answer timer for `after` in place, replacing any running
+/// one; when it fires the session ends with `text`.
+fn arm_timer(inner: &Rc<Inner>, after: Duration, text: &'static str) {
+    cancel_timer(inner);
+    let id = inner.id;
+    let source = glib::timeout_add_local_once(after, move || {
+        // A timer that has fired must clear its own slot first, because
+        // removing a finished source aborts.
+        SESSIONS.with(|sessions| {
+            if let Some(inner) = sessions.borrow().get(&id) {
+                *inner.timer.borrow_mut() = None;
+            }
+        });
+        if let Some(inner) = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned()) {
+            end(&inner, SpiceError::Protocol(text.to_string()));
+        }
+    });
+    SESSIONS.with(|sessions| {
+        if let Some(inner) = sessions.borrow().get(&id) {
+            *inner.timer.borrow_mut() = Some(source);
+        }
+    });
+}
+
+/// Take the running timer out and cancel it. A slot already cleared by
+/// a fired timer is left alone.
+fn cancel_timer(inner: &Rc<Inner>) {
+    if let Some(source) = inner.timer.borrow_mut().take() {
+        source.remove();
+    }
+}
+
+/// End the session with `error`: call `on_end` once, then tear it down.
+fn end(inner: &Rc<Inner>, error: SpiceError) {
+    if inner.closed.get() {
+        return;
+    }
+    if let Some(on_end) = inner.on_end.borrow_mut().take() {
+        on_end(error);
+    }
+    begin_close(inner);
+}
+
+/// The drop path: `on_end` is dropped without a call — the session ends
+/// by the caller's hand, not by itself.
+fn close(id: u64) {
+    let Some(inner) = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned()) else {
+        return;
+    };
+    *inner.on_end.borrow_mut() = None;
+    begin_close(&inner);
+}
+
+/// Mark the session closed, stop the timer and schedule the teardown on
+/// the next idle. Never tear down directly: this can run inside a
+/// signal of the same channel.
+fn begin_close(inner: &Rc<Inner>) {
+    if inner.closed.get() {
+        return;
+    }
+    inner.closed.set(true);
+    cancel_timer(inner);
+    let id = inner.id;
+    glib::idle_add_local_full(Priority::DEFAULT, move || {
+        step(id);
+        ControlFlow::Break
+    });
+}
+
+/// The teardown. `session.disconnect()` alone leaks, because a TCP
+/// connect or TLS handshake in flight cannot be cancelled, so every kept
+/// channel first gets its socket shut down and a `Closed` disconnect; a
+/// channel that still answers with an event is checked again after
+/// [`TEARDOWN_RETRY`]. Only when all are finished the session goes and
+/// the entry leaves [`SESSIONS`]; after that every `Rc` is gone and the
+/// library frees the rest.
+fn step(id: u64) {
+    let Some(inner) = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned()) else {
+        return;
+    };
+    let channels = inner.channels.borrow().clone();
+    let mut unfinished = false;
+    for channel in &channels {
+        inner.event_seen.set(false);
+        if let Some(socket) = ChannelExt::socket(channel) {
+            let _ = socket.shutdown(true, true);
+        }
+        ChannelExt::disconnect(channel, ChannelEvent::Closed);
+        if inner.event_seen.get() {
+            unfinished = true;
+        }
+    }
+    if unfinished {
+        glib::timeout_add_local_once(TEARDOWN_RETRY, move || step(id));
+        return;
+    }
+    inner.channels.borrow_mut().clear();
+    inner.session.disconnect();
+    SESSIONS.with(|sessions| sessions.borrow_mut().remove(&id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Instant;
+
+    /// Every wait in these tests is at most this long.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A target on 127.0.0.1 with only the plain port set.
+    fn target(port: u16) -> SpiceTarget {
+        SpiceTarget {
+            host: "127.0.0.1".to_string(),
+            port: Some(port),
+            tls_port: None,
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        }
+    }
+
+    /// What a silent listener saw: a connection arrived, or it closed.
+    #[derive(Debug)]
+    enum Note {
+        Accepted,
+        Closed,
+    }
+
+    /// A listener on 127.0.0.1:0 that accepts connections, never answers
+    /// and reports every close. It stays owned by the returned thread.
+    fn silent_listener(notes: Sender<Note>) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(stream) => stream,
+                    Err(_) => return,
+                };
+                let _ = notes.send(Note::Accepted);
+                let mut buffer = [0u8; 256];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => {
+                            let _ = notes.send(Note::Closed);
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+        (port, thread)
+    }
+
+    /// Run `check` on the spice-glib thread and wait for its answer.
+    fn on_thread<T: Send + 'static>(check: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        crate::glib_thread::run(move || {
+            let _ = tx.send(check());
+        })
+        .expect("the thread runs");
+        rx.recv_timeout(WAIT).expect("the thread answered in time")
+    }
+
+    /// Whether the session entry is gone from the thread's map.
+    fn entry_gone(id: u64) -> bool {
+        on_thread(move || SESSIONS.with(|sessions| !sessions.borrow().contains_key(&id)))
+    }
+
+    /// Poll `check` until it is true or `within` passes.
+    fn eventually(mut check: impl FnMut() -> bool, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        check()
+    }
+
+    /// A weak reference to the session of `id`, taken while the session
+    /// runs and before any close.
+    fn session_weak_ref(id: u64) -> glib::SendWeakRef<Session> {
+        on_thread(move || {
+            let weak = SESSIONS.with(|sessions| {
+                sessions.borrow().get(&id).map(|inner| {
+                    let weak = glib::WeakRef::new();
+                    weak.set(Some(&inner.session));
+                    weak
+                })
+            });
+            weak.map(glib::SendWeakRef::from).expect("the session exists")
+        })
+    }
+
+    #[test]
+    fn a_closed_port_reaches_with_its_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let (tx, rx) = mpsc::channel();
+        let handle = open(target(port), None, Limits::default(), move |error| {
+            let _ = tx.send(error);
+        })
+        .expect("the session opens");
+        let error = rx.recv_timeout(WAIT).expect("the session ended");
+        match error {
+            SpiceError::CannotReachHost { host, reason } => {
+                assert_eq!(host, "127.0.0.1");
+                assert!(!reason.is_empty(), "the error carries no reason");
+            }
+            other => panic!("expected CannotReachHost, got {other:?}"),
+        }
+        drop(handle);
+    }
+
+    #[test]
+    fn a_silent_server_ends_with_a_protocol_error() {
+        let (notes_tx, notes_rx) = mpsc::channel();
+        let (port, _listener) = silent_listener(notes_tx);
+        let (tx, rx) = mpsc::channel();
+        let limits = Limits {
+            main: Duration::from_millis(200),
+            display: Duration::from_secs(10),
+        };
+        let handle = open(target(port), None, limits, move |error| {
+            let _ = tx.send(error);
+        })
+        .expect("the session opens");
+        let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
+        assert!(
+            matches!(error, SpiceError::Protocol(ref text) if text == "no answer from a SPICE server"),
+            "expected the answer protocol error, got {error:?}"
+        );
+        // The teardown closes the connection the listener sees.
+        let _ = notes_rx.recv_timeout(WAIT).expect("the listener saw a connection");
+        assert!(
+            matches!(notes_rx.recv_timeout(Duration::from_secs(1)), Ok(Note::Closed)),
+            "the connection stayed open"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn a_drop_while_connecting_never_calls_on_end() {
+        for delay_ms in [0u64, 1, 5, 50] {
+            let (notes_tx, notes_rx) = mpsc::channel();
+            let (port, _listener) = silent_listener(notes_tx);
+            let (tx, rx) = mpsc::channel();
+            let handle = open(target(port), None, Limits::default(), move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
+            let id = handle.id;
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            drop(handle);
+            // The session ends by the drop, not by itself: on_end never
+            // runs, not even when the connection was still being made.
+            assert!(
+                rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                "on_end ran after the drop at {delay_ms} ms"
+            );
+            // The teardown finishes within 1 s and the entry is gone.
+            assert!(
+                eventually(|| entry_gone(id), Duration::from_secs(1)),
+                "the entry stayed in the session map after {delay_ms} ms"
+            );
+            // Every accepted connection is closed within 1 s; the 0 ms
+            // case may have no connection at all.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut open = 0;
+            while Instant::now() < deadline {
+                match notes_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Note::Accepted) => open += 1,
+                    Ok(Note::Closed) => open -= 1,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert_eq!(open, 0, "a connection stayed open after {delay_ms} ms");
+        }
+    }
+
+    #[test]
+    fn the_session_is_freed_after_a_drop_while_connecting() {
+        let (notes_tx, _notes_rx) = mpsc::channel();
+        let (port, _listener) = silent_listener(notes_tx);
+        let (tx, rx) = mpsc::channel();
+        let handle = open(target(port), None, Limits::default(), move |error| {
+            let _ = tx.send(error);
+        })
+        .expect("the session opens");
+        let id = handle.id;
+        // The weak ref is taken while the session runs, before the drop.
+        let weak = session_weak_ref(id);
+        drop(handle);
+        assert!(
+            eventually(|| entry_gone(id), Duration::from_secs(1)),
+            "the entry stayed in the session map"
+        );
+        // The session object itself is freed: the weak ref goes dead.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut alive = true;
+        while Instant::now() < deadline {
+            let w = weak.clone();
+            alive = on_thread(move || w.upgrade().is_some());
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive, "the session object survived its teardown");
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+}
