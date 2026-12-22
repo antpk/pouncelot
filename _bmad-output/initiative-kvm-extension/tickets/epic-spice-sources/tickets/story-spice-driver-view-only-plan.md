@@ -3,8 +3,8 @@ title: 'SPICE driver, view only'
 type: feature
 ticket: 4
 created: '2026-12-22'
-status: ready
-baseline_revision: ''
+status: in-progress
+baseline_revision: 482d632ac4962a52d4639b99f91dae6f278b41c0
 route: full
 route_source: pinned
 risk: high
@@ -116,7 +116,7 @@ Probed with a silent server, plain and TLS, dropped after 0, 1, 5, 50 and 500 ms
 - [x] 0. Build image stage, `scripts/build-spice-gtk.sh`, licence notice, test guest (done by the orchestrator).
 Task 1 is pure code without GLib; the `glib` and `spice-client-glib` dependencies come with task 2. Each part is about 150-200 lines with tests.
 
-- [ ] 1a. Crate skeleton (root `Cargo.toml` members, `spice_client/Cargo.toml`, `lib.rs`) and `picture.rs`: the kept RGBA screen, size and buffer checks, `update(rect, format, stride, bytes)`. P2, P7, P9.
+- [x] 1a. Crate skeleton (root `Cargo.toml` members, `spice_client/Cargo.toml`, `lib.rs`) and `picture.rs`: the kept RGBA screen, size and buffer checks, `update(rect, format, stride, bytes)`. P2, P7, P9.
 - [ ] 1b. `picture.rs`: which part of the surface is shown. P8.
 - [ ] 1c. `pointer.rs`: shape, position, hidden, blending into a copy. C1-C5.
 
