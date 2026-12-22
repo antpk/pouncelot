@@ -25,7 +25,7 @@ L1a-L1d all change `windowing/src/clipboard.rs` and are sent one at a time. No `
 - [ ] **L4. A wrong login type says so.**
   A Mac that needs the Apple login, and a host without a VNC password login, both show "Login refused — check the password". For those two `ArdLoginFailed` reasons only, park with a status that reads "This Mac needs the Apple login" and "This host has no VNC password login". Other `ArdLoginFailed` errors, such as a refused Apple login, stay as they are. Do not compare message strings across crates: use a field or a separate `VncError` variant. F12 and a saved change restart the feed exactly as for `LoginRefused`.
 
-- [ ] **L5. Test the real Mac case** (`vnc_client`).
+- [x] **L5. Test the real Mac case** (`vnc_client`).
   Fake server with an Apple greeting that answers RFB 3.3 with security type 30 as a u32, password login: expect the "needs the Apple login" error, not a retry. The test must fail when the `ConnectError` arm is removed.
 
 Not changed: a peer that sends a few bytes and closes waits for the handshake timeout; it is bounded.

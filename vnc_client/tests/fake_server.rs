@@ -1620,6 +1620,48 @@ fn password_login_against_apple_only_host_parks_with_a_clear_reason() {
     }
 }
 
+/// L5: a real Mac without a VNC password greets `RFB 003.889` and then
+/// answers a 3.3 client with security type 30 as a u32. The library ends
+/// in its `ConnectError`; the driver must park the feed with the "this
+/// Mac needs the Apple Screen Sharing login" reason — not retry, and not
+/// a bare refusal.
+#[test]
+fn password_login_against_a_mac_without_a_vnc_password_needs_apple_login() {
+    let script = Script {
+        version: VERSION_APPLE,
+        security_types: vec![30],
+        rfb33_security: true,
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let password = Password::new("s3cret-pw");
+    let mut provider = VncProvider::connect(server.target(VncLogin::Password(password)));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => panic!("a parked session must not produce frames"),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a parked session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the parked session never ended");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the parking error must be recorded");
+    match &error {
+        vnc_client::VncError::ArdLoginFailed { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            // The text of driver.rs's MAC_NEEDS_APPLE_LOGIN_REASON, a
+            // private constant the test cannot name.
+            assert_eq!(reason, "this Mac needs the Apple Screen Sharing login");
+        }
+        other => panic!("expected the Apple-login parking error, got {other:?}"),
+    }
+}
+
 /// Plan R1: a Mac that says `RFB 003.889` but then speaks the real 3.3
 /// handshake with classic VNC auth (the u32 2) — a Mac with a VNC password
 /// set. A password login must still log in: the Apple peek must not skip
