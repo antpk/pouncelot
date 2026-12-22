@@ -296,6 +296,8 @@ async fn run_session(
     // `login` moves the target. The `Arc` is shared with the window side, so
     // the clone is a refcount bump, not a copy of any state.
     let input = target.input.clone();
+    // An Apple login means a Mac, which names its modifiers differently.
+    let apple = matches!(target.login, VncLogin::Apple { .. });
     // Clones for the failure path: the session moves the originals into
     // `stream_session`, and a session that failed before (or inside) it must
     // still report through the channel.
@@ -395,7 +397,7 @@ async fn run_session(
         None => (None, 0, None, None),
     };
 
-    match stream_session(client, tx, rx, stop, max_fps, slot, gen, input_rx).await {
+    match stream_session(client, tx, rx, stop, max_fps, slot, gen, input_rx, apple).await {
         Ok(()) => {
             debug!("VNC driver for {host}:{port} ended cleanly");
         }
@@ -641,6 +643,19 @@ fn is_library_internal_error(reason: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Alt becomes Meta (Option on a Mac) for press and release alike; every
+    /// other key, Super (Command) included, is untouched.
+    #[test]
+    fn alt_becomes_option_for_a_mac() {
+        for (from, to) in [(0xffe9, 0xffe7), (0xffea, 0xffe8), (0xffeb, 0xffeb), (0x61, 0x61)] {
+            for down in [true, false] {
+                let mut message = VncInput::Key { keysym: from, down };
+                alt_to_option(&mut message);
+                assert_eq!(message, VncInput::Key { keysym: to, down });
+            }
+        }
+    }
+
     /// Story 9.5 review H: the known library-internal `General` strings map
     /// to `Protocol`; a server refusal reason stays a login refusal.
     #[test]
@@ -751,6 +766,7 @@ async fn stream_session(
     slot: Option<Arc<VncInputSlot>>,
     gen: u64,
     mut input_rx: Option<mpsc::Receiver<VncInput>>,
+    apple: bool,
 ) -> Result<(), VncError> {
     let mut screen = ScreenImage::new();
     // Story 9.5 review F: do not emit a frame until the first pixel
@@ -950,6 +966,9 @@ async fn stream_session(
                         // (plan P8) tracks what is actually queued.
                         if let Some(slot) = slot.as_deref() {
                             slot.note_received(gen, batch.len());
+                        }
+                        if apple {
+                            batch.iter_mut().for_each(alt_to_option);
                         }
                         if let Err(e) = send_input_batch(
                             &client,
@@ -1235,6 +1254,20 @@ fn coalesce_input(batch: Vec<VncInput>) -> Vec<VncInput> {
         }
     }
     out
+}
+
+/// Name the Alt keys the way a Mac expects. Measured on macOS 15.8: its VNC
+/// server takes both Super and Alt as Command, and only Meta as Option. Alt
+/// sits where Option does, so it becomes Meta; Super stays Command. Done
+/// before the key is recorded as held, so its release matches.
+fn alt_to_option(message: &mut VncInput) {
+    if let VncInput::Key { keysym, .. } = message {
+        *keysym = match *keysym {
+            0xffe9 => 0xffe7, // Alt_L -> Meta_L
+            0xffea => 0xffe8, // Alt_R -> Meta_R
+            other => other,
+        };
+    }
 }
 
 /// Send one batch of window input messages (story 9.3 task 3). Adjacent

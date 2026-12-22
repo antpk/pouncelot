@@ -50,6 +50,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/proposal-connection-s
 | E09-REQ-11 | Type | KVM on, online; press and release `KeyA` | Server receives KeyEvent(0x61, down) then (0x61, up) | — |
 | E09-REQ-11 | Modifier | Shift down, `KeyA`, Shift up | Shift_L down, 0x41 down/up, Shift_L up (the shifted character, RFC 6143 §7.5.4); a release names the keysym its press sent | — |
 | E09-REQ-11 | Auto-repeat | `key_down(KeyA)` twice without `key_up` | One KeyEvent down on the wire; the guard resets on each new connection | — |
+| E09-REQ-11 | Alt on a Mac | Alt pressed, `apple` login | Meta_L/R sent (Option on macOS); other logins get Alt_L/R | — |
 | E09-REQ-11 | Unmapped key | A `KeyCode` with no keysym | Nothing sent; `Ok(false)` | — |
 | E09-REQ-11 | Pointer | `mouse_move_absolute(x, y, w, h)`, remote screen 1920x1080 | PointerEvent at x·1920/w, y·1080/h clamped to the screen, current mask; `w` or `h` 0 → ignored | — |
 | E09-REQ-11 | Buttons | `send_mouse_report` with left, then right, then middle | RFB masks 1, 4, 2 at the last pointer position | — |
@@ -295,6 +296,7 @@ the flake; if it recurs, capture the failing test's panic message.
 
 ## Plan Change Log
 
+- **C2 (2026-12-22, measured on the owner's Mac over VNC):** macOS takes Super and Alt both as Command and only Meta as Option, so Alt is sent as Meta for `apple` logins. Cmd+Shift+3/4 reach macOS correctly (key 21, Shift+Cmd, taken as a system shortcut); no screenshot appears because that Mac's `/usr/sbin/screencapture` is killed at launch by a code-signature check, which is not a Pouncelot fault.
 - **C1 (2026-12-21, owner test on the Mac):** Shift+number typed the number. The plan wrongly said the server applies Shift; macOS types the keysym it is sent. Printing keys now send the character the user's own layout produced (my-desktop is set to a UK layout), with the US table, Shift applied, as the fallback.
 
 ## Review Triage Log
