@@ -3,7 +3,7 @@ title: 'Watch any SPICE server'
 type: feature
 ticket: 2
 created: '2026-12-22'
-status: draft
+status: ready
 baseline_revision: ''
 route: full
 route_source: pinned
@@ -54,6 +54,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 | S6 | CA file missing or unreadable | | "Certificate not trusted — check the CA file", parked; the editor shows the path problem | Log names the path |
 | S7 | Not a SPICE server | | "Stream failed: the host sent an invalid protocol response", retried | — |
 | S8 | Server stops and starts | | Reconnects by itself; backoff resets after the first picture | — |
+| S10 | Server demands encryption | Only the plain port is set | "Server requires encryption — set the TLS port", parked | — |
 | S9 | Screen changes size | | Picture follows | — |
 | A1 | AppImage | Clean container | Starts and shows the test server; licence files present | — |
 | A2 | Host plugins | AppImage on a host with its own GIO modules and GStreamer plugins | They are not loaded into the process | — |
@@ -74,10 +75,10 @@ Line numbers from `feat/spice-sources`; grep, they move.
 ## Tasks & Acceptance
 
 - [ ] 1. **Config** (`pouncelot-config`, `device_manager`) and every `match` the compiler reports: SPICE acts as VNC does (network source, no local audio, full-colour path) with a see-only KVM target. `network_source_key()` replaces `vnc_source_key()` and covers both. F1, F2 and `same_endpoint`, with tests.
-- [ ] 2. **Capture thread** (`main.rs`, `vnc_feed.rs` renamed to `driver_feed.rs`): one enum for the driver error handle (VNC or SPICE), `driver_session_live` and `driver_streaming_published` instead of the `vnc_*` pair, one start and one reconnect function that branch on kind only to build the provider. S1-S8 decisions with tests; new status `CertificateNotTrusted`. The renames are one commit without behaviour change, SPICE the next.
+- [ ] 2. **Capture thread** (`main.rs`, `vnc_feed.rs` renamed to `driver_feed.rs`): one enum for the driver error handle (VNC or SPICE), `driver_session_live` and `driver_streaming_published` instead of the `vnc_*` pair, one start and one reconnect function that branch on kind only to build the provider. S1-S8 decisions with tests; new statuses `CertificateNotTrusted` and `EncryptionRequired`. The renames are one commit without behaviour change, SPICE the next.
 - [ ] 3. **Settings and welcome page**: chooser tab, `spice_editor.rs`, shared password section, SPICE in the welcome page's kind choice. F3-F6. The editor shows "Not encrypted" or "Encrypted (TLS)". Its CA path check runs on a worker, never on the event loop.
 - [ ] 4. **End to end** (`cli_interface/src/spice_e2e.rs`, `#[ignore]`, QEMU and the guest in `spice_client/tests/guest`): S1, S3-S5, S8 through the real capture path.
-- [ ] 5. **AppImage**: at the very start of `main`, before any thread, when `APPDIR` is set, point `GIO_MODULE_DIR`, `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_PATH_1_0` at a folder in the AppImage that has none, and `GST_REGISTRY_1_0` at a file in the cache folder from `app_paths`. A2 with a test on the pure function that picks the values. A1 by the orchestrator.
+- [ ] 5. **AppImage**: at the very start of `main`, before any thread, when `APPDIR` is set, point `GIO_MODULE_DIR`, `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_PATH_1_0` at a folder in the AppImage that has none, and `GST_REGISTRY_1_0` at a file in the Pouncelot cache folder (new `cache_dir()` in `app_paths.rs`, `XDG_CACHE_HOME` respected), so the user's own GStreamer registry is never rewritten. A2 with a test on the pure function that picks the values. A1 by the orchestrator.
 
 **Acceptance:** all tests pass; `make ci-local` passes in the new image; the AppImage shows a QEMU SPICE server from a clean container.
 

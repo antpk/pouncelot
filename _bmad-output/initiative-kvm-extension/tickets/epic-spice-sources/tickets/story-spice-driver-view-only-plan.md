@@ -70,7 +70,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 | T2 | Other CA, or none for a private CA | | `UntrustedCertificate`; its text also names the other cause, a port that does not speak TLS | — |
 | T3 | Certificate for another name | | `UntrustedCertificate` | — |
 | T4 | CA file missing, not a certificate, path not UTF-8 | | `CaFile` naming the path, before connecting | — |
-| T5 | Server demands encryption, no TLS port set | `ErrorConnect` without an error object | — | `Protocol`: "the server requires encryption; set the TLS port" |
+| T5 | Server demands encryption, no TLS port set | `ErrorConnect` without an error object | — | `EncryptionRequired`: "the server requires encryption; set the TLS port" |
 | E1 | Refused, no route, unknown name | | `CannotReachHost` with the reason | — |
 | E2 | Not a SPICE server, or silent | Main channel not open after 15 s (the library's own connect timeout is 10 s and must win), or a link error | `Protocol`, "no answer from a SPICE server" | — |
 | E3 | Connection lost later | Main or display channel closes or fails; another client took over | The session ends; `ConnectionLost`. The first error wins: `Closed` follows an error | — |
