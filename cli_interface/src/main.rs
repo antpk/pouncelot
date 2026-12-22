@@ -2146,7 +2146,8 @@ fn spawn_capture_thread(
                             errors = 0;
                             info!("Capture reinitialized for feed {} after reconnect", current_feed);
                         } else {
-                            reconnect_parked = true;
+                            // As above: only a real give-up parks.
+                            reconnect_parked = feed_switch_rx.is_empty();
                         }
                         continue;
                     }
@@ -2214,7 +2215,8 @@ fn spawn_capture_thread(
                             vnc_streaming_published = false;
                             info!("Capture reinitialized for feed {} after reconnect", current_feed);
                         } else {
-                            reconnect_parked = true;
+                            // As above: only a real give-up parks.
+                            reconnect_parked = feed_switch_rx.is_empty();
                         }
                         continue;
                     }
