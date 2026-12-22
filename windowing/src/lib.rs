@@ -31,6 +31,7 @@ pub mod password_editor;
 pub mod ca_check;
 pub mod spice_editor;
 pub mod vnc_keysym;
+pub mod pc_scancode;
 pub mod config_save;
 pub mod config_watch;
 pub mod new_window;

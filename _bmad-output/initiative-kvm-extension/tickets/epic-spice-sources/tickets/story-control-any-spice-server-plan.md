@@ -100,7 +100,7 @@ Written before 10.2 is built; grep, names may have moved.
 
 - [x] 1a. Crate `remote_input` (root members; tokio with `sync` only): move the file, rename `Vnc*` to `RemoteInput`, `InputSlot`, `InputRegistry`; `Key.keysym` becomes `code`. No behaviour change, all VNC tests pass.
 - [x] 1b. `Motion { dx, dy }` (coalesced by adding; the VNC driver ignores it) and the pointer mode in the slot (`Absolute` by default, `set_pointer_mode(gen, ..)`, ignored when stale), with tests.
-- [ ] 2. `windowing/src/pc_scancode.rs`: K1-K5, table tests, no two keys with one code (`KeyCode::Meta` unmapped; Pause's private code apart).
+- [x] 2. `windowing/src/pc_scancode.rs`: K1-K5, table tests, no two keys with one code (`KeyCode::Meta` unmapped; Pause's private code apart).
 - [ ] 3. `RemoteSink` (from `vnc_sink.rs`) with `Protocol`: K6, M1-M3, M6, M7, R3, R5 through the real trait methods for SPICE; the VNC tests unchanged. One report sends motion, then buttons, then wheel, and remembers what was accepted, so a retry after `Err(Full)` repeats nothing. The last absolute position is remembered in both modes.
 - [ ] 4a. `spice_client/src/input.rs`: a pure translator from messages to a list of library calls. Unit tests: K1, K4, M1-M3, M6-M9, R1, R4, stale connection numbers, held record.
 - [ ] 4b. Channel wiring in the opening order, a future on the GLib context instead of polling, `note_received` for every message (without it moves are refused for good after 32). I1, I4.
