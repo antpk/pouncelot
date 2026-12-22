@@ -91,6 +91,8 @@ struct Inner {
     /// Set by every channel event, even after close: the teardown reads
     /// it to see whether a call into the library was still answered.
     event_seen: Cell<bool>,
+    /// The pointer channel's one warning was given (plan C6).
+    cursor_warned: Cell<bool>,
     channels: RefCell<Vec<Channel>>,
     timer: RefCell<Option<SourceId>>,
     /// The one pace timer and the instant it was armed for (plan P5);
@@ -151,7 +153,7 @@ fn start_session(
     } else if let Some(port) = target.port {
         session.set_port(Some(&port.to_string()));
     }
-    let password_given = target.password.is_some();
+    let password_given = target.password.as_ref().is_some_and(|p| !p.expose().is_empty());
     if let Some(password) = &target.password {
         session.set_password(Some(password.expose()));
     }
@@ -174,6 +176,7 @@ fn start_session(
         main_open: Cell::new(false),
         display_open: Cell::new(false),
         event_seen: Cell::new(false),
+        cursor_warned: Cell::new(false),
         channels: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
         pace: RefCell::new(None),
@@ -221,8 +224,16 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     if !keep {
         return;
     }
+    // A server can announce the same channel any number of times.
+    let known = inner.channels.borrow().iter().any(|c| c.type_() == channel.type_());
+    if known {
+        return;
+    }
     inner.channels.borrow_mut().push(channel.clone());
     let weak = Rc::downgrade(inner);
+    if let Some(main) = channel.downcast_ref::<MainChannel>() {
+        refuse_migration(&weak, main);
+    }
     if let Some(display) = channel.downcast_ref::<DisplayChannel>() {
         connect_display(&weak, display);
     }
@@ -238,6 +249,27 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
         // The session connects the main channel itself.
         ChannelExt::connect(channel);
     }
+}
+
+/// End the session when the server wants to move it to another host.
+///
+/// The library makes a second session for that host, with our password and
+/// without our "TLS only", and connects it right after this signal. Without
+/// ports that connection is never made. This runs after a close too: the
+/// main channel cannot end before the attempt has.
+fn refuse_migration(weak: &Weak<Inner>, main: &MainChannel) {
+    let weak = weak.clone();
+    main.connect_migration_started(move |_, target| {
+        if let Some(target) = target.downcast_ref::<Session>() {
+            target.set_password(None);
+            target.set_port(None);
+            target.set_tls_port(None);
+        }
+        if let Some(inner) = weak.upgrade() {
+            log::warn!("the SPICE server wanted to move the session to another host; it is ended");
+            end(&inner, SpiceError::ConnectionLost { host: inner.host.clone() });
+        }
+    });
 }
 
 /// Connect the display signals of the kept display channel (plan P1,
@@ -530,7 +562,8 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
                 | ChannelEvent::ErrorLink
                 | ChannelEvent::ErrorAuth
                 | ChannelEvent::ErrorIo
-        ) {
+        ) && !inner.cursor_warned.replace(true)
+        {
             log::warn!("the cursor channel reported {event:?}; the picture goes on without a pointer");
         }
         return;
@@ -585,44 +618,47 @@ fn cancel_timer(inner: &Rc<Inner>) {
     }
 }
 
-/// End the session with `error`: call `on_end` once, then tear it down.
+/// End the session with `error`: close it, then call `on_end` once.
 fn end(inner: &Rc<Inner>, error: SpiceError) {
-    if inner.closed.get() {
+    if !mark_closed(inner) {
         return;
     }
-    // Taken out first: an `if let` on the borrow would hold it during the call.
-    let on_end = inner.on_end.borrow_mut().take();
-    if let Some(on_end) = on_end {
-        on_end(error);
-    }
-    begin_close(inner);
-}
-
-/// The drop path: `on_end` is dropped without a call — the session ends
-/// by the caller's hand, not by itself.
-fn close(id: u64) {
-    let Some(inner) = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned()) else {
-        return;
-    };
-    *inner.on_end.borrow_mut() = None;
-    begin_close(&inner);
-}
-
-/// Mark the session closed, stop the timer and schedule the teardown on
-/// the next idle. Never tear down directly: this can run inside a
-/// signal of the same channel.
-fn begin_close(inner: &Rc<Inner>) {
-    if inner.closed.get() {
-        return;
-    }
-    inner.closed.set(true);
-    cancel_timer(inner);
-    cancel_pace_timer(inner);
+    // Never tear down here: this can run inside a signal of a channel.
     let id = inner.id;
     glib::idle_add_local_full(Priority::DEFAULT, move || {
         step(id);
         ControlFlow::Break
     });
+    // Taken out first: an `if let` on the borrow would hold it during the call.
+    let on_end = inner.on_end.borrow_mut().take();
+    if let Some(on_end) = on_end {
+        on_end(error);
+    }
+}
+
+/// The drop path: `on_end` is dropped without a call, because the caller
+/// ended the session. It runs from the main loop, never inside a signal, so
+/// the teardown starts at once: a session opened right after the drop must
+/// not reach the server before this one has left it.
+fn close(id: u64) {
+    let Some(inner) = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned()) else {
+        return;
+    };
+    if mark_closed(&inner) {
+        *inner.on_end.borrow_mut() = None;
+        step(id);
+    }
+}
+
+/// Mark the session closed and stop its timers. `false` when it was closed
+/// already.
+fn mark_closed(inner: &Rc<Inner>) -> bool {
+    if inner.closed.replace(true) {
+        return false;
+    }
+    cancel_timer(inner);
+    cancel_pace_timer(inner);
+    true
 }
 
 /// The teardown. `session.disconnect()` alone leaks, because a TCP
@@ -1076,6 +1112,7 @@ mod tests {
             main_open: Cell::new(false),
             display_open: Cell::new(false),
             event_seen: Cell::new(false),
+            cursor_warned: Cell::new(false),
             channels: RefCell::new(Vec::new()),
             timer: RefCell::new(None),
             pace: RefCell::new(None),
@@ -1232,9 +1269,9 @@ mod tests {
         });
     }
 
-    /// After `begin_close` pump sends nothing and the timer is gone.
+    /// After a close pump sends nothing and the timer is gone.
     #[test]
-    fn after_begin_close_pump_sends_nothing_and_the_timer_is_gone() {
+    fn after_a_close_pump_sends_nothing_and_the_timer_is_gone() {
         on_thread(move || {
             let (inner, frames) = test_inner(10);
             let bytes = vec![90u8; 8 * 6 * 4];
@@ -1258,10 +1295,10 @@ mod tests {
                 .expect("invalidate");
             pump(&inner);
             assert!(inner.pace.borrow().is_some(), "the pace timer was not armed");
-            begin_close(&inner);
+            mark_closed(&inner);
             assert!(
                 inner.pace.borrow().is_none(),
-                "begin_close left the pace timer running"
+                "the close left the pace timer running"
             );
             // pump after the close sends nothing, and the cancelled
             // timer never fires. No source is pending, so the sleep

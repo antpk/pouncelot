@@ -10,7 +10,7 @@
 //! Run with: `cargo test -p spice_client --test qemu -- --ignored`
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
-use spice_client::{SpiceProvider, SpiceTarget};
+use spice_client::{SpiceError, SpiceProvider, SpiceTarget};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -472,4 +472,51 @@ fn p3_resize() {
         &[0x00, 0xFF, 0x00],
         "the filled pixel at (10, 10) is not 00FF00"
     );
+}
+/// A server that moves the session elsewhere ends it, and the other host
+/// never hears from us: the library would give it the password (E3).
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn e3_a_migration_ends_the_session_and_connects_nowhere() {
+    let guest = Guest::start();
+    let mut provider = guest.connect();
+    assert!(!frames_for(&mut provider, Duration::from_secs(1)).is_empty());
+    let other = TcpListener::bind("127.0.0.1:0").expect("bind the other host");
+    let port = other.local_addr().expect("local addr").port();
+    other.set_nonblocking(true).expect("nonblocking");
+    writeln!(
+        guest.qmp.get_ref(),
+        r#"{{"execute":"client_migrate_info","arguments":{{"protocol":"spice","hostname":"127.0.0.1","port":{port}}}}}"#
+    )
+    .expect("ask QEMU to move its client");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !provider.is_end_of_stream() {
+        assert!(Instant::now() < deadline, "the session went on");
+        let _ = provider.next_frame_rgba();
+    }
+    assert!(
+        matches!(provider.last_error(), Some(SpiceError::ConnectionLost { .. })),
+        "unexpected end: {:?}",
+        provider.last_error()
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(other.accept().is_err(), "the other host saw a connection");
+    // The first session is really gone: the server takes a new one.
+    drop(provider);
+    let mut again = guest.connect();
+    assert!(!frames_for(&mut again, Duration::from_secs(1)).is_empty());
+}
+
+/// D2: a new session right after a drop, several times in a row.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn d2_dropping_and_connecting_again_works_every_time() {
+    let guest = Guest::start();
+    let mut provider = guest.connect();
+    for round in 0..5 {
+        let frames = frames_for(&mut provider, Duration::from_millis(700));
+        assert!(!frames.is_empty(), "no picture in round {round}");
+        drop(provider);
+        provider = guest.connect();
+    }
 }

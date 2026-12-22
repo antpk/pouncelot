@@ -16,9 +16,9 @@ spice-client-glib = "0.8"
 log = "0.4"
 # Passwords are held as device_manager's Password (plan task 3a).
 device_manager = { path = "../device_manager" }
-# Reading the CA file as PEM (plan task 3a); the "std" feature provides
-# the pem module. The version already in Cargo.lock stays.
-rustls-pki-types = { version = "1", features = ["std"] }
+# Reading the CA file with the same library spice-gtk uses: it falls back to
+# the system's certificates when OpenSSL cannot read the file (plan T4).
+openssl = "0.10"
 # Same versions as vnc_client uses (plan task 3f).
 crossbeam = "0.8"
 # VideoCaptureProvider trait and RgbaOutcome (story 9.1).

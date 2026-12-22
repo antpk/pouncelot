@@ -29,11 +29,14 @@ pub(crate) fn session_error(event: ChannelEvent, context: Context<'_>) -> Option
             reason: "the server did not accept the password".to_string(),
         },
         ChannelEvent::ErrorAuth => SpiceError::PasswordRequired { host },
+        // No reason means the server asked for encryption (row T5), for all
+        // channels or, with the main one already open, for this one.
+        ChannelEvent::ErrorConnect if context.reason.is_none() && !context.tls => {
+            SpiceError::EncryptionRequired { host }
+        }
         _ if context.was_open => SpiceError::ConnectionLost { host },
         ChannelEvent::ErrorConnect => match context.reason {
             Some(reason) => SpiceError::CannotReachHost { host, reason },
-            // Without a reason the server asked for encryption (row T5).
-            None if !context.tls => SpiceError::EncryptionRequired { host },
             None => SpiceError::CannotReachHost { host, reason: "no reason given".to_string() },
         },
         _ => no_answer(),
@@ -69,6 +72,7 @@ mod tests {
         assert!(matches!(error(ErrorAuth, false, true, false, Option::None), Some(SpiceError::LoginRefused { .. })));
         assert!(matches!(error(ErrorAuth, false, false, false, Option::None), Some(SpiceError::PasswordRequired { .. })));
         assert!(matches!(error(ErrorTls, false, false, true, Option::None), Some(SpiceError::UntrustedCertificate { .. })));
+        assert!(matches!(error(ErrorConnect, true, false, false, Option::None), Some(SpiceError::EncryptionRequired { .. })));
         for end in [Closed, ErrorConnect, ErrorLink, ErrorIo] {
             let lost = SpiceError::ConnectionLost { host: host() };
             assert_eq!(error(end, true, true, false, Some("gone")), Some(lost), "{end:?}");

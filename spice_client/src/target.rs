@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use device_manager::Password;
-use rustls_pki_types::{pem::PemObject, CertificateDer};
+use openssl::x509::X509;
 
 use crate::picture::PictureError;
 
@@ -154,6 +154,14 @@ impl SpiceTarget {
                 });
             }
         }
+        // Without this the session would run unencrypted and never look at
+        // the file.
+        if let (Some(path), None) = (&self.ca_file, self.tls_port) {
+            return Err(SpiceError::CaFile {
+                path: path.to_string_lossy().into_owned(),
+                reason: "it is only used with a TLS port, and none is set".to_string(),
+            });
+        }
         let ca_bytes = match &self.ca_file {
             Some(path) => Some(read_ca_file(path)?),
             None => None,
@@ -179,28 +187,32 @@ fn read_ca_file(path: &Path) -> Result<Vec<u8>, SpiceError> {
         path: path_text.to_string(),
         reason: error.to_string(),
     })?;
-    let mut certificates = 0;
-    for certificate in CertificateDer::pem_slice_iter(&bytes) {
-        certificate.map_err(|error| SpiceError::CaFile {
-            path: path_text.to_string(),
-            reason: error.to_string(),
-        })?;
-        certificates += 1;
+    let fail = |reason: &str| SpiceError::CaFile {
+        path: path_text.to_string(),
+        reason: reason.to_string(),
+    };
+    // The library trusts the system's certificates when it cannot read one
+    // entry, so every certificate must parse, and it gets only those: other
+    // blocks in the file cannot break its own reading.
+    let certificates =
+        X509::stack_from_pem(&bytes).map_err(|_| fail("it holds a damaged certificate"))?;
+    if certificates.is_empty() {
+        return Err(fail("no certificate found"));
     }
-    if certificates == 0 {
-        return Err(SpiceError::CaFile {
-            path: path_text.to_string(),
-            reason: "no certificate found".to_string(),
-        });
+    let mut pem = Vec::new();
+    for certificate in certificates {
+        pem.extend(
+            certificate
+                .to_pem()
+                .map_err(|_| fail("it holds a damaged certificate"))?,
+        );
     }
-    Ok(bytes)
+    Ok(pem)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
     use tempfile::NamedTempFile;
 
     /// A target with only the host and the plain port set.
@@ -230,9 +242,20 @@ mod tests {
         file
     }
 
-    /// A PEM file holding one certificate. The DER is not checked, so any
-    /// base64 body works.
-    const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nQUJDREVG\n-----END CERTIFICATE-----\n";
+    /// A PEM file holding one certificate (self-signed, "pouncelot test").
+    const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBaDCCAQ6gAwIBAgIUXjxrA4vHx0H3VhbRi85GdlXugBYwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOcG91bmNlbG90IHRlc3QwIBcNMjYxMjIyMTU0NjA0WhgPMjEy\n\
+NjExMjgxNTQ2MDRaMBkxFzAVBgNVBAMMDnBvdW5jZWxvdCB0ZXN0MFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEzAgIoNiki+Vtj59xtWLgERoichRsCsikCn6R0gAR\n\
++rvYxZ6dgbcxHW6gQKseSN4RIq45hrEi1zFhJ7B/XLo426MyMDAwHQYDVR0OBBYE\n\
+FC4NXB6nQ7pBxsQ5bdKgz4doPI1hMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0E\n\
+AwIDSAAwRQIgBuDDH5h60CaUxiLIu6TPxhEzztOCCruS7oKy18PAhPYCIQCJPJO2\n\
+zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
+-----END CERTIFICATE-----\n";
+
+    /// A certificate frame around something else.
+    const DAMAGED_PEM: &str = "-----BEGIN CERTIFICATE-----\nQUJDREVG\n-----END CERTIFICATE-----\n";
 
     /// A PEM file holding a private key and no certificate.
     const KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nQUJDREVG\n-----END PRIVATE KEY-----\n";
@@ -303,14 +326,18 @@ mod tests {
     #[test]
     fn check_ca_file() {
         // Table-driven: (file text, expected error reason).
+        let good_then_damaged = format!("{CERT_PEM}{DAMAGED_PEM}");
         let cases: Vec<(&str, &str)> = vec![
             ("", "no certificate found"),
             ("just some text\n", "no certificate found"),
             (KEY_PEM, "no certificate found"),
+            (DAMAGED_PEM, "it holds a damaged certificate"),
+            (&good_then_damaged, "it holds a damaged certificate"),
         ];
         for (text, reason) in cases {
             let file = write_file(text);
             let mut t = target();
+            t.tls_port = Some(5901);
             t.ca_file = Some(file.path().to_path_buf());
             assert_eq!(
                 t.check(),
@@ -326,7 +353,8 @@ mod tests {
         let missing = std::env::temp_dir().join("pouncelot-spice-missing-ca.pem");
         let _ = std::fs::remove_file(&missing);
         let mut t = target();
-        t.ca_file = Some(missing.clone());
+        t.tls_port = Some(5901);
+            t.ca_file = Some(missing.clone());
         match t.check() {
             Err(SpiceError::CaFile { path, reason }) => {
                 assert_eq!(path, missing.to_string_lossy());
@@ -335,11 +363,20 @@ mod tests {
             other => panic!("expected CaFile, got {other:?}"),
         }
 
-        // A valid certificate: the bytes come back unchanged.
-        let file = write_file(CERT_PEM);
+        // A valid certificate comes back; the text and the key around it,
+        // which the library could stumble over, do not.
+        let file = write_file(&format!("a note\n{KEY_PEM}{CERT_PEM}"));
         let mut t = target();
-        t.ca_file = Some(file.path().to_path_buf());
+        t.tls_port = Some(5901);
+            t.ca_file = Some(file.path().to_path_buf());
         assert_eq!(t.check(), Ok(Some(CERT_PEM.as_bytes().to_vec())));
+    }
+
+    #[test]
+    fn a_ca_file_without_a_tls_port_is_refused() {
+        let mut t = target();
+        t.ca_file = Some(PathBuf::from("/ca.pem"));
+        assert!(matches!(t.check(), Err(SpiceError::CaFile { .. })));
     }
 
     #[cfg(unix)]
@@ -348,11 +385,13 @@ mod tests {
         // A file whose name holds invalid UTF-8 bytes: CaFile names the
         // lossy path (plan T4).
         let dir = tempfile::tempdir().expect("temp dir");
-        let name = OsString::from_vec(b"bad\xff\xfe-ca.pem".to_vec());
+        use std::os::unix::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_vec(b"bad\xff\xfe-ca.pem".to_vec());
         let path = dir.path().join(name);
         std::fs::write(&path, CERT_PEM).expect("write");
         let mut t = target();
-        t.ca_file = Some(path.clone());
+        t.tls_port = Some(5901);
+            t.ca_file = Some(path.clone());
         match t.check() {
             Err(SpiceError::CaFile { path: named, reason }) => {
                 assert!(named.contains("bad"), "lossy path: {named}");
