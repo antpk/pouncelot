@@ -185,6 +185,11 @@ pub struct ClipboardToken {
     pub source: usize,
     /// The egui widget that had focus when the request was made.
     pub focused: Option<egui::Id>,
+    /// K3: raised whenever the settings panel's source list or selection
+    /// changes, or the welcome page's card rows change — removing, moving,
+    /// duplicating or undoing a row must not leave a paste in flight
+    /// landing in another source under the same row number.
+    pub generation: u64,
 }
 
 /// Work handed to a slot thread. A slot carries at most one job at a time;
@@ -959,6 +964,7 @@ mod tests {
             section: Section::Sources,
             source: 0,
             focused: None,
+            generation: 0,
         }
     }
 

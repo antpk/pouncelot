@@ -187,6 +187,10 @@ pub struct SettingsPanel {
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
+    /// K3: raised whenever the source list or the selection changes, so a
+    /// clipboard paste in flight is dropped instead of landing in another
+    /// source under the same row number. Part of the clipboard token.
+    sources_generation: u64,
 }
 
 /// UI state of the Sources section (the model lives in `sources_list`).
@@ -302,6 +306,11 @@ impl SettingsPanel {
     /// Selected source row.
     pub fn selected_source(&self) -> usize {
         self.sources.selected
+    }
+
+    /// K3: the source-list/selection counter for the clipboard paste token.
+    pub fn sources_generation(&self) -> u64 {
+        self.sources_generation
     }
 
     /// Replace the GameStream backend of the Remote PC editor (tests inject
@@ -569,6 +578,8 @@ impl SettingsPanel {
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         self.editor_ui = Default::default();
         self.vnc.reset();
+        // K3: the whole list was replaced — a paste in flight must not land.
+        self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
         let by_ids: Vec<String> = self
             .working
@@ -618,6 +629,9 @@ impl SettingsPanel {
         self.remote.reset();
         self.vnc.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
+        // K3: the list reverted to the original — a paste in flight must not
+        // land in whatever row number the edit had moved things to.
+        self.sources_generation = self.sources_generation.wrapping_add(1);
     }
 
     /// Story 9.2 review C: remove the passwords saved under ids assigned
@@ -1191,6 +1205,9 @@ impl SettingsPanel {
                 // Showing another source closes the add chooser.
                 self.sources.adding = None;
                 edited = false;
+                // K3: the selection moved — a paste in flight belongs to the
+                // row it was asked in.
+                self.sources_generation = self.sources_generation.wrapping_add(1);
             }
             SourcesAction::ToggleEnabled(i) => {
                 edited = sources_list::toggle_enabled(devices, i).is_some();
@@ -1355,6 +1372,10 @@ impl SettingsPanel {
         self.editor_ui = Default::default();
         self.remote.reset();
         self.vnc.reset();
+        // K3: the list changed — a paste in flight must not land in another
+        // source (removing, moving, duplicating or undoing a row shifts the
+        // rows under it).
+        self.sources_generation = self.sources_generation.wrapping_add(1);
         self.mark_edited();
     }
 
@@ -2119,6 +2140,73 @@ mod tests {
         assert!(!panel.is_dirty());
         assert_eq!(panel.working().window.screenshot_directory.as_deref(), Some("/shots"));
         assert_eq!(panel.screenshot_dir_text, "/shots");
+    }
+
+    #[test]
+    fn sources_generation_raises_on_list_and_selection_changes() {
+        // K3: the counter behind the clipboard paste token moves whenever
+        // the source list or the selection changes — removing, moving,
+        // duplicating or undoing a row must not leave a paste in flight
+        // landing in another source under the same row number.
+        let mut base = AppConfig::default();
+        base.devices.push(
+            crate::source_editor::new_remote_source("host-a", 47989, &[]).expect("valid host"),
+        );
+        base.devices.push(
+            crate::source_editor::new_remote_source("host-b", 47989, &["host-a".to_string()])
+                .expect("valid host"),
+        );
+        let mut panel = SettingsPanel::default();
+        panel.open(&base, Section::Sources);
+
+        let g = panel.sources_generation();
+        // Selecting a row moves the selection: the generation rises.
+        panel.select_source(1);
+        assert_eq!(panel.selected_source(), 1);
+        assert!(panel.sources_generation() > g, "a selection change raises the generation");
+        let mut g = panel.sources_generation();
+
+        // Duplicating changes the list.
+        panel.apply_sources_action(SourcesAction::Duplicate);
+        assert_eq!(panel.working().devices.len(), 3);
+        assert!(panel.sources_generation() > g, "duplicating raises the generation");
+        g = panel.sources_generation();
+
+        // Removing the first source shifts every row up.
+        panel.select_source(0);
+        panel.apply_sources_action(SourcesAction::AskRemove);
+        panel.apply_sources_action(SourcesAction::ConfirmRemove);
+        assert_eq!(panel.working().devices.len(), 2);
+        assert!(panel.sources_generation() > g, "removing raises the generation");
+        g = panel.sources_generation();
+
+        // Undo brings the list back — and raises the generation again.
+        panel.apply_sources_action(SourcesAction::UndoRemove);
+        assert_eq!(panel.working().devices.len(), 3);
+        assert!(panel.sources_generation() > g, "undo raises the generation");
+        g = panel.sources_generation();
+
+        // Moving a row raises it too.
+        panel.apply_sources_action(SourcesAction::MoveDown);
+        assert!(panel.sources_generation() > g, "moving raises the generation");
+
+        // A reload working (a save landed, or an external config was adopted)
+        // replaces the whole list.
+        let g = panel.sources_generation();
+        panel.reload_working(&base);
+        assert!(panel.sources_generation() > g, "reload raises the generation");
+
+        // Discarding edits reverts the list.
+        panel.working_mut().input.cursor_dot = false;
+        panel.mark_edited();
+        let g = panel.sources_generation();
+        panel.discard_edits();
+        assert!(panel.sources_generation() > g, "discard raises the generation");
+
+        // The add chooser opening alone changes nothing.
+        let g = panel.sources_generation();
+        panel.apply_sources_action(SourcesAction::Add);
+        assert_eq!(panel.sources_generation(), g, "opening the chooser raises nothing");
     }
 
     #[test]

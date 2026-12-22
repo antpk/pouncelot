@@ -176,6 +176,11 @@ pub struct WelcomeScreen {
     /// True once icon loading has been attempted, so a decode failure is
     /// not retried on every frame.
     icon_attempted: bool,
+    /// K3: raised whenever the card rows change (a discovery sync adds,
+    /// removes or reorders rows, a remote is added or removed), so a
+    /// clipboard paste in flight is dropped instead of landing in another
+    /// row's field. Part of the clipboard token.
+    rows_generation: u64,
 }
 
 impl Default for WelcomeScreen {
@@ -193,6 +198,7 @@ impl Default for WelcomeScreen {
             saving: false,
             icon: None,
             icon_attempted: false,
+            rows_generation: 0,
         }
     }
 }
@@ -218,6 +224,11 @@ impl WelcomeScreen {
     /// Restart device discovery (the "Refresh" button).
     pub fn refresh(&mut self) {
         self.picker.refresh(Vec::new());
+    }
+
+    /// K3: the card-rows counter for the clipboard paste token.
+    pub fn rows_generation(&self) -> u64 {
+        self.rows_generation
     }
 
     /// True while device discovery is running.
@@ -257,7 +268,18 @@ impl WelcomeScreen {
                 name,
             });
         }
+        // K3: rows added, removed or reordered — a paste in flight must not
+        // land in another row's field. A rebuild that keeps the same rows
+        // in the same order changes nothing structural.
+        let structure_changed = rebuilt.len() != self.rows.len()
+            || rebuilt
+                .iter()
+                .zip(self.rows.iter())
+                .any(|(a, b)| a.by_id != b.by_id);
         self.rows = rebuilt;
+        if structure_changed {
+            self.rows_generation = self.rows_generation.wrapping_add(1);
+        }
     }
 
     /// Turn the host buffer into a remote entry. Returns false (and keeps
@@ -273,6 +295,8 @@ impl WelcomeScreen {
             port: self.port_buf,
         });
         self.host_buf.clear();
+        // K3: a new row — a paste in flight belongs to the rows it asked in.
+        self.rows_generation = self.rows_generation.wrapping_add(1);
         true
     }
 
@@ -280,6 +304,8 @@ impl WelcomeScreen {
     pub fn remove_remote(&mut self, index: usize) {
         if index < self.remotes.len() {
             self.remotes.remove(index);
+            // K3: a row went away — the rows under it shifted up.
+            self.rows_generation = self.rows_generation.wrapping_add(1);
         }
     }
 

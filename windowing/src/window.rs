@@ -741,6 +741,9 @@ impl WindowManager {
         };
         self.welcome.set_saving();
         self.welcome_save_rx = Some(crate::config_save::spawn_save(job));
+        // K3: the save started — a paste in flight must not land while the
+        // screen switches into its saving state.
+        self.modal_session += 1;
         info!("Welcome screen: writing the first config");
     }
 
@@ -769,6 +772,9 @@ impl WindowManager {
                     crate::config_save::SaveOutcome::Saved { .. } => {
                         info!("Welcome screen: config written; restarting into it");
                         self.welcome.on_save_result(Ok(()));
+                        // K3: the app restarts into the new config —
+                        // invalidate any paste still in flight.
+                        self.modal_session += 1;
                         self.restart_now();
                     }
                     crate::config_save::SaveOutcome::Conflict => {
@@ -1202,6 +1208,10 @@ impl WindowManager {
             section: self.settings_panel.section(),
             source: self.settings_panel.selected_source(),
             focused: self.focused_egui_id,
+            // K3: the panel's list/selection counter plus the welcome page's
+            // card-rows counter — only one screen is ever open, so the sum
+            // moves whenever either's rows move.
+            generation: self.settings_panel.sources_generation() + self.welcome.rows_generation(),
         }
     }
 
@@ -3857,6 +3867,8 @@ impl WindowAppHandler {
                             section: self.wm.settings_panel.section(),
                             source: self.wm.settings_panel.selected_source(),
                             focused: self.wm.focused_egui_id,
+                            generation: self.wm.settings_panel.sources_generation()
+                                + self.wm.welcome.rows_generation(),
                         };
                         self.wm.clipboard.request_set_text(
                             ClipboardText::new(text.clone()),
@@ -8466,6 +8478,104 @@ mod tests {
         wm.consumed_chord_key = Some(KeyCode::KeyV);
         wm.clear_chord_memory();
         assert_eq!(wm.consumed_chord_key, None);
+    }
+
+    // ---- Paste-token invalidation (review K3) ----
+
+    #[test]
+    fn token_moves_when_the_source_list_changes_under_the_selection() {
+        // K3: the wrong-source paste scenario — row 0 is selected and a paste
+        // is asked for; the list is then replaced under it and the selection
+        // stays row 0. The token must differ even though section, source and
+        // focus are unchanged.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(two_source_config());
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.select_source(0);
+        let token_before = wm.clipboard_token();
+        assert_eq!(token_before.source, 0);
+
+        // The list shrinks to one source; the selection clamps to row 0.
+        let mut single = two_source_config();
+        single.devices.truncate(1);
+        wm.settings_panel.reload_working(&single);
+        let token_after = wm.clipboard_token();
+        assert_eq!(token_after.source, token_before.source, "the row number is the same");
+        assert_eq!(token_after.modal_session, token_before.modal_session);
+        assert_ne!(token_after, token_before, "the generation moved");
+
+        // Even selecting the row that is already selected raises the counter
+        // — over-invalidating is the safe direction.
+        let g = wm.settings_panel.sources_generation();
+        wm.settings_panel.select_source(0);
+        assert!(
+            wm.settings_panel.sources_generation() > g,
+            "a same-row select still raises the generation"
+        );
+    }
+
+    #[test]
+    fn welcome_token_moves_when_the_card_rows_change() {
+        // K3: the welcome card rows belong to the paste token — a discovery
+        // sync that changes the rows must move the token; an identical
+        // rebuild must not.
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.show_welcome();
+        let token_before = wm.clipboard_token();
+        let card = || device_manager::CaptureCandidate {
+            by_id: "card-a".to_string(),
+            display_name: "Card A".to_string(),
+            video_node: Some("/dev/video0".to_string()),
+            connected: true,
+            configured_as: None,
+        };
+        wm.welcome.sync_rows(&[card()]);
+        let token_after = wm.clipboard_token();
+        assert_ne!(token_after, token_before, "a row appeared: the token moved");
+        wm.welcome.sync_rows(&[card()]);
+        assert_eq!(wm.clipboard_token(), token_after, "an identical rebuild does not move it");
+    }
+
+    #[test]
+    fn welcome_save_bumps_the_modal_session() {
+        // K3: starting the welcome save and its success move the modal
+        // session, so a paste in flight cannot land after the screen
+        // switches state.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.set_app_config(pouncelot_config::AppConfig::default());
+        wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
+        wm.show_welcome();
+        let session_at_open = wm.modal_session;
+        wm.welcome.remotes.push(crate::welcome::WelcomeRemote {
+            kind: crate::welcome::WelcomeRemoteKind::GameStream,
+            host: "192.168.1.20".to_string(),
+            port: 47989,
+        });
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
+        assert!(wm.welcome.is_saving());
+        assert_eq!(
+            wm.modal_session,
+            session_at_open + 1,
+            "starting the save bumps the session"
+        );
+        for _ in 0..500 {
+            wm.poll_welcome();
+            if wm.welcome_save_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wm.welcome_save_rx.is_none(), "save worker reported");
+        assert_eq!(
+            wm.modal_session,
+            session_at_open + 2,
+            "the successful save bumps the session again"
+        );
     }
 
     #[test]
