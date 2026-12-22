@@ -1025,7 +1025,7 @@ fn welcome_screen_reaches_pixels() {
             name: "Elgato Cam Link 4K".to_string(),
         },
     ];
-    welcome.remotes = vec![windowing::welcome::WelcomeRemote { host: "192.168.1.20".to_string(), port: 47989 }];
+    welcome.remotes = vec![windowing::welcome::WelcomeRemote { kind: windowing::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989 }];
 
     let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
         let _ = welcome.render(ctx);
