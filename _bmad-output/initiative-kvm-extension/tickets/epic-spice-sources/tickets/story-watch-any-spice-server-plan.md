@@ -41,19 +41,26 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 | ID | Scenario | Input / State | Expected | Error handling |
 |----|----------|---------------|----------|----------------|
 | F1 | Config | `spice: { host, port, tls_port, ca_file, login: none or password }` | Loads; round trip keeps it | Unknown key: error naming the source |
-| F2 | Bad config | No host; neither port nor TLS port; a port of 0; `ca_file` without `tls_port`; `spice` next to another kind | Validation error with the field path | — |
+| F2 | Bad config | No host; neither port nor TLS port; a port of 0; `ca_file` without `tls_port`, or not an absolute path; `spice` next to another kind | Validation error with the field path. Both ports are optional and neither gets a default on load | — |
 | F3 | Add in Settings | Add source > SPICE, host, port (5900 offered) | Source in the list and in `config.yaml` | Blank host refused |
 | F4 | Add on the welcome page | Kind SPICE | As VNC there, default port 5900 | — |
-| F5 | Edit | Port, TLS port, CA file, login, password | Saved; a change of endpoint, TLS, CA file or login restarts the feed | — |
+| F5 | Edit | Port and TLS port, each with a checkbox; CA file, login, password | Saved; a change of endpoint, TLS, CA file or login restarts the feed. The last enabled port cannot be switched off; switching TLS off clears the CA file, so the editor never makes a config that cannot be saved | — |
+| F7 | TLS port only | | Used for the connection, the availability probe, the feed list and the log. With both set, the TLS port is the one used everywhere | — |
 | F6 | Remove | Source with a password | Password removed on save, as VNC | — |
 | S1 | Select | Server reachable | "Connecting…", then the picture, then "Streaming" once | — |
 | S2 | Unreachable | | "Host unreachable"; retries with backoff; switching away works at once | — |
-| S3 | No password saved, or none set and the server wants one | | `PasswordNeeded`, parked; saving the password retries | — |
+| S3a | Login `password`, none saved | | `PasswordNeeded`, parked; saving the password retries | — |
+| S3b | Login `none`, server wants a password | | `PasswordNeeded`, parked; connects once login is `password` and a password is saved, in either order | — |
 | S4 | Wrong password | | "Login refused — check the password", parked | — |
 | S5 | Untrusted certificate | Other CA, none for a private CA, wrong name | "Certificate not trusted — check the CA file", parked | Log says what failed |
 | S6 | CA file missing or unreadable | | "Certificate not trusted — check the CA file", parked; the editor shows the path problem | Log names the path |
 | S7 | Not a SPICE server | | "Stream failed: the host sent an invalid protocol response", retried | — |
-| S8 | Server stops and starts | | Reconnects by itself; backoff resets after the first picture | — |
+| S8 | Server stops and starts | | "Connection lost", reconnects by itself. The backoff resets after 10 s of live session, not at the first picture (VNC keeps its own rule) | — |
+| S11 | Another viewer takes the screen | Session lost within 10 s of its first picture, 3 times in a row | Parked: "Connection keeps closing — another viewer may be using this screen". A SPICE server drops its first client when a second connects, so retrying for ever would make two viewers fight | — |
+| S12 | Screen too large, or a pixel format we cannot show | | Parked, each with its own text | — |
+| S13 | No picture | Connected 10 s, no frame | "Connected — the machine is not showing a picture"; the session is kept | — |
+| S14 | Select a parked source again | S3-S6, S10-S12 | Tried again: a CA file may have been replaced at the same path | — |
+| K1 | KVM on a SPICE source | With or without an enabled `kvm` block | See-only target, no serial port opened; the editor says "View only for now" instead of the checkbox; not in the KVM overview; the block is kept on save | — |
 | S10 | Server demands encryption | Only the plain port is set | "Server requires encryption — set the TLS port", parked | — |
 | S9 | Screen changes size | | Picture follows | — |
 | A1 | AppImage | Clean container | Starts and shows the test server; licence files present | — |
@@ -70,16 +77,27 @@ Line numbers from `feat/spice-sources`; grep, they move.
 - `cli_interface/src/main.rs` — `create_capture_for_feed` `:296`, `try_start_vnc` `:683`, `reconnect_vnc_feed` `:977`, thread state `:1327-1350`, apply `:1605-1650`, switch gate `:1670-1735`, password retry `:1739`, reconnect gate `:1891-1955`, first frame `:1982`, end of stream `:2143-2201`, audio `:2699`, `:2778`.
 - `cli_interface/src/vnc_feed.rs` — the decisions; most take `is_vnc` and are right for any driver source.
 - `windowing/src` — `live_apply.rs` (`:128`, `:157`, `:278`, `:512`, `:635`, `:653`), `source_editor.rs` (`:344`, `:363`, `:425`), `settings_panel.rs` (`:103`, `:165`, `:1074`, `:1337`, `:1673`, `:1705`, `:1733`, `:1765`, `:1910`), `vnc_editor.rs` (`render_password_section`), `sources_list.rs`, `kvm_manager.rs` (`:459`, `:553`), `feed_menu.rs` (`:42`, `:125`, `:179`, `:248`, `:273`, `:582`), `welcome.rs`.
+- **Places the compiler does not report**, because they use `matches!` or a catch-all: `main.rs` end of stream (`:2140`; the generic arm at `:2208` ends the capture thread), liveness (`:1609`, `:1685`, `:1753`, `:1895`), Streaming (`:1992`); `feed_menu.rs:251` and `:271`; `settings_panel.rs:1733` (passwords of discarded new sources); `vnc_editor.rs:728` (storage choice with login `none`).
+- The secret store is keyed by the source's random id, so a VNC and a SPICE source on one address cannot collide there. `vnc_source_key()` names input slots only: leave it alone until 10.5.
+- Existing tests use `spice:` as the *unknown* kind (`pouncelot-config/src/lib.rs:2418`, `device_manager/src/config.rs:657`): switch them to `rdp:`, and update every "supports by_id, gamestream or vnc" message.
 - `spice_client` — `SpiceTarget`, `SpiceProvider`, `SpiceErrorHandle`, `SpiceError`.
 
 ## Tasks & Acceptance
 
-- [ ] 1. **Config** (`pouncelot-config`, `device_manager`) and every `match` the compiler reports: SPICE acts as VNC does (network source, no local audio, full-colour path) with a see-only KVM target. `network_source_key()` replaces `vnc_source_key()` and covers both. F1, F2 and `same_endpoint`, with tests.
-- [ ] 2. **Capture thread** (`main.rs`, `vnc_feed.rs` renamed to `driver_feed.rs`): one enum for the driver error handle (VNC or SPICE), `driver_session_live` and `driver_streaming_published` instead of the `vnc_*` pair, one start and one reconnect function that branch on kind only to build the provider. S1-S8 decisions with tests; new statuses `CertificateNotTrusted` and `EncryptionRequired`. The renames are one commit without behaviour change, SPICE the next.
-- [ ] 3. **Settings and welcome page**: chooser tab, `spice_editor.rs`, shared password section, SPICE in the welcome page's kind choice. F3-F6. The editor shows "Not encrypted" or "Encrypted (TLS)". Its CA path check runs on a worker, never on the event loop.
-- [ ] 4. **End to end** (`cli_interface/src/spice_e2e.rs`, `#[ignore]`, QEMU and the guest in `spice_client/tests/guest`): S1, S3-S5, S8 through the real capture path.
-- [ ] 5. **AppImage**: at the very start of `main`, before any thread, when `APPDIR` is set, point `GIO_MODULE_DIR`, `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_PATH_1_0` at a folder in the AppImage that has none, and `GST_REGISTRY_1_0` at a file in the Pouncelot cache folder (new `cache_dir()` in `app_paths.rs`, `XDG_CACHE_HOME` respected), so the user's own GStreamer registry is never rewritten. A2 with a test on the pure function that picks the values. A1 by the orchestrator.
+- [ ] 1. **Config** (`pouncelot-config`, `device_manager`) and every `match` the compiler reports. Until task 2, `create_capture_for_feed` gives a SPICE source an idle, parked capture with the status "not supported yet", and auto-reconnect stays off for it. F1, F2, K1, and `same_endpoint` (host and both ports; a VNC and a SPICE source on one address are not the same endpoint), with tests.
+- [ ] 2a. Rename `vnc_feed.rs` to `driver_feed.rs` and the `vnc_*` session state to `driver_*`. No behaviour change, VNC tests green.
+- [ ] 2b. `is_driver_source(kind)`, an exhaustive `match`, replaces every `matches!` listed above in `main.rs`; one enum for the driver error handle. Still VNC only.
+- [ ] 2c. Pure decisions with tests: exhaustive `spice_session_end_action(Option<&SpiceError>)` with one test for each variant; S8 and S11 as a function that takes the time as an argument; new statuses `CertificateNotTrusted`, `EncryptionRequired`, `ScreenBusy`, `NoPicture` and their texts.
+- [ ] 2d. Start and reconnect SPICE in the capture thread. S1-S14; S2 and S7 against local TCP listeners, not ignored.
+- [ ] 3a. Move the password section and its state (`reset`, `poll`, `take_saved_ids`, `session_password_ids`, `job_running`) out of `VncEditor` into a shared module. No behaviour change.
+- [ ] 3b. `spice_editor.rs` and the chooser tab: F3, F5-F7, S3b in both orders. Shows "Not encrypted" or "Encrypted (TLS)". Feed menu availability and `settings_panel.rs:1733` with tests.
+- [ ] 3c. CA path check on a worker; replies for another source or an older path are dropped.
+- [ ] 3d. Welcome page: F4.
+- [ ] 4. **End to end** (`cli_interface/src/spice_e2e.rs`, `#[ignore]`, QEMU and the guest in `spice_client/tests/guest`): S1, S3-S6, S8-S11 and switching away while connecting, through the real capture path. The task report quotes the command and its output, since `make ci-local` skips ignored tests.
+- [ ] 5. **AppImage**: before `env_logger::init()` and before any thread, only when the running program lies inside `APPDIR` (it can be inherited from another AppImage): set `GIO_MODULE_DIR`, `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_PATH_1_0` to `usr/lib/pouncelot-no-plugins`, an empty folder `build-appimage.sh` creates; remove `GIO_EXTRA_MODULES`; `GST_REGISTRY_1_0` to a file in the Pouncelot cache folder (new `cache_dir()` in `app_paths.rs`, `XDG_CACHE_HOME` respected, else a private temp folder), so the user's own GStreamer registry is never rewritten. Always overwrite, since new windows inherit the values. Tests on the pure function that picks the values. A1, and A2 through `/proc/<pid>/maps`, by the orchestrator.
 
 **Acceptance:** all tests pass; `make ci-local` passes in the new image; the AppImage shows a QEMU SPICE server from a clean container.
 
 ## Change Log
+
+- 2026-12-22: Opus plan review folded in (F2, F5, F7, S3, S8, S11-S14, K1, places the compiler misses, smaller tasks, stricter environment rules). `network_source_key()` dropped from this story.
