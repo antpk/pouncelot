@@ -760,7 +760,7 @@ fn try_start_vnc(
         // brings this generation online, and drains the window's input
         // from here (plan P12). A source with no registry key (no id and
         // no vnc block — defensive only) stays view-only.
-        input: match device.vnc_source_key() {
+        input: match device.input_slot_key() {
             Some(key) => {
                 let slot = vnc_registry.slot_for(&key);
                 let gen = slot.begin_connection();
@@ -3313,7 +3313,7 @@ fn main() {
     // VNC input registry (story 9.3): one slot per VNC source, shared
     // between the capture thread (the driver side) and the window's
     // KvmManager (the sink side). Both compute a source's key with
-    // ConfigDevice::vnc_source_key so they land on the same slot.
+    // ConfigDevice::input_slot_key so they land on the same slot.
     let vnc_registry = Arc::new(InputRegistry::new());
 
     // Spawn capture thread — it will send frames through the latest-frame

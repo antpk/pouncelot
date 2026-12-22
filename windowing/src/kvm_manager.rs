@@ -433,6 +433,10 @@ enum TargetKind {
     /// slot keyed by `key` (the source's stable id, else `host:port`).
     /// Two targets with the same key share one slot.
     Vnc { key: String },
+    /// SPICE network input (story 10.5 task 5a): the sink queues into the
+    /// registry slot keyed by `key` (the source's `spice:`-prefixed key).
+    /// Same sharing rule as [`TargetKind::Vnc`].
+    Spice { key: String },
     /// CH9329 over this serial port at this baud rate.
     Serial { port: String, baud: u32 },
 }
@@ -458,14 +462,22 @@ impl TargetKind {
             // kind Vnc, so `host:port` is the fallback.
             SourceKind::Vnc(_) => {
                 if kvm.is_some_and(|k| k.enabled) {
-                    Self::Vnc { key: device.vnc_source_key().unwrap_or_default() }
+                    Self::Vnc { key: device.input_slot_key().unwrap_or_default() }
                 } else {
                     Self::SeeOnly
                 }
             }
-            // SPICE is view only until story 10.5 — see-only even with an
-            // enabled kvm block.
-            SourceKind::Spice(_) => Self::SeeOnly,
+            // SPICE targets forward input over the SPICE input slot
+            // (story 10.5) when KVM is enabled; see-only otherwise. The
+            // key is total for SPICE devices — the `spice` block is what
+            // makes the kind Spice, so the host:port fallback exists.
+            SourceKind::Spice(_) => {
+                if kvm.is_some_and(|k| k.enabled) {
+                    Self::Spice { key: device.input_slot_key().unwrap_or_default() }
+                } else {
+                    Self::SeeOnly
+                }
+            }
         }
     }
 
@@ -476,6 +488,15 @@ impl TargetKind {
             Self::SeeOnly
         } else {
             target.kind.clone()
+        }
+    }
+
+    /// The registry slot key when this kind owns one (VNC or SPICE);
+    /// `None` for see-only, GameStream and serial targets.
+    fn slot_key(&self) -> Option<&str> {
+        match self {
+            Self::Vnc { key } | Self::Spice { key } => Some(key),
+            Self::SeeOnly | Self::GameStream | Self::Serial { .. } => None,
         }
     }
 }
@@ -491,9 +512,9 @@ pub struct KvmManager {
     /// Currently active target feed index.
     active_feed: Option<usize>,
     /// The source-key → slot map shared with the capture thread (story
-    /// 9.3 task 6): VNC sinks are built on registry slots, and reconcile
-    /// drops the entries of removed VNC targets so a removed slot is
-    /// never handed to a new target.
+    /// 9.3 task 6): VNC and SPICE sinks are built on registry slots, and
+    /// reconcile drops the entries of removed network targets so a removed
+    /// slot is never handed to a new target.
     registry: Arc<InputRegistry>,
 }
 
@@ -539,9 +560,9 @@ impl KvmManager {
     }
 
     /// Build the target for one device: a serial worker for a KVM-enabled
-    /// capture card, a GameStream sink for a KVM-enabled network feed, a
-    /// VNC sink on the registry's slot for a KVM-enabled VNC feed, a
-    /// see-only placeholder otherwise. Sends nothing to any device.
+    /// capture card, a GameStream sink for a KVM-enabled GameStream feed, a
+    /// VNC or SPICE sink on the registry's slot for a KVM-enabled network
+    /// feed, a see-only placeholder otherwise. Sends nothing to any device.
     fn build_target(
         device: &ConfigDevice,
         idx: usize,
@@ -549,35 +570,15 @@ impl KvmManager {
         registry: &InputRegistry,
     ) -> TargetKvmState {
         match device.kind() {
-            // VNC targets forward input over the VNC input slot (story
-            // 9.3): the sink queues into the slot's current connection,
-            // which the capture thread replaces on every reconnect. No
-            // serial worker is opened and `kvm.serial_port` is ignored.
+            // VNC and SPICE targets forward input over their network input
+            // slot (stories 9.3 and 10.5): the sink queues into the slot's
+            // current connection, which the capture thread replaces on every
+            // reconnect. No serial worker is opened and `kvm.serial_port` is
+            // ignored.
             SourceKind::Vnc(_) => {
-                if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
-                    warn!(
-                        "Target '{}' is a VNC feed — ignoring kvm.serial_port",
-                        device.name
-                    );
-                }
                 if device.kvm.as_ref().is_some_and(|k| k.enabled) {
-                    let key = device.vnc_source_key().unwrap_or_default();
-                    let slot = registry.slot_for(&key);
-                    info!(
-                        "Target '{}' KVM: VNC network input (source key '{}')",
-                        device.name, key
-                    );
-                    let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
-                    TargetKvmState::new(
-                        String::new(),
-                        0,
-                        Box::new(RemoteSink::new(slot, Protocol::Vnc)),
-                        error_rx,
-                        true,
-                        // VNC input has no serial port to claim.
-                        None,
-                        TargetKind::Vnc { key },
-                    )
+                    let key = device.input_slot_key().unwrap_or_default();
+                    Self::build_network_target(device, Protocol::Vnc, "VNC", key, registry)
                 } else {
                     TargetKvmState::disabled(&device.name)
                 }
@@ -620,9 +621,14 @@ impl KvmManager {
                     TargetKvmState::disabled(&device.name)
                 }
             }
-            // SPICE is view only until story 10.5 — no input path and no
-            // serial port is ever opened.
-            SourceKind::Spice(_) => TargetKvmState::disabled(&device.name),
+            SourceKind::Spice(_) => {
+                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
+                    let key = device.input_slot_key().unwrap_or_default();
+                    Self::build_network_target(device, Protocol::Spice, "SPICE", key, registry)
+                } else {
+                    TargetKvmState::disabled(&device.name)
+                }
+            }
             SourceKind::Capture => match device.kvm.as_ref() {
                 Some(kvm) if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) => {
                     let target = TargetKvmState::new_from_config_with(device, idx, factory);
@@ -647,6 +653,45 @@ impl KvmManager {
                 }
             },
         }
+    }
+
+    /// Build one network input target (VNC or SPICE): a [`RemoteSink`] on
+    /// the registry slot for `key`. No serial worker is opened, and a
+    /// `serial_port` in the kvm block is warned about and ignored. `label`
+    /// names the feed in the log lines. Only call this when KVM is enabled.
+    fn build_network_target(
+        device: &ConfigDevice,
+        protocol: Protocol,
+        label: &str,
+        key: String,
+        registry: &InputRegistry,
+    ) -> TargetKvmState {
+        if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
+            warn!(
+                "Target '{}' is a {} feed — ignoring kvm.serial_port",
+                device.name, label
+            );
+        }
+        let slot = registry.slot_for(&key);
+        info!(
+            "Target '{}' KVM: {} network input (source key '{}')",
+            device.name, label, key
+        );
+        let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
+        let kind = match protocol {
+            Protocol::Vnc => TargetKind::Vnc { key },
+            Protocol::Spice => TargetKind::Spice { key },
+        };
+        TargetKvmState::new(
+            String::new(),
+            0,
+            Box::new(RemoteSink::new(slot, protocol)),
+            error_rx,
+            true,
+            // Network input has no serial port to claim.
+            None,
+            kind,
+        )
     }
 
     /// Rebuild the target list for a new device list without touching
@@ -742,31 +787,28 @@ impl KvmManager {
                 None => targets.push(Self::build_target(device, idx, factory, &self.registry)),
             }
         }
-        // Story 9.3 review C3: the keys a NEW VNC target will claim. A
-        // removed target's registry entry is only dropped when no target in
-        // the new list reuses the key — a renamed source, or a second feed to
-        // the same host:port, must keep the live slot instead of orphaning it
-        // until restart.
-        let new_vnc_keys: Vec<String> = new
+        // Story 9.3 review C3 (extended to SPICE in story 10.5): the keys a
+        // NEW network input target will claim. A removed target's registry
+        // entry is only dropped when no target in the new list reuses the
+        // key — a renamed source, or a second feed to the same address, must
+        // keep the live slot instead of orphaning it until restart.
+        let new_slot_keys: Vec<String> = new
             .iter()
-            .filter_map(|d| match TargetKind::of_device(d) {
-                TargetKind::Vnc { key } => Some(key),
-                _ => None,
-            })
+            .filter_map(|d| TargetKind::of_device(d).slot_key().map(str::to_string))
             .collect();
         let removed: Vec<RemovedTarget> = pool
             .into_iter()
             .flatten()
             .filter(|(_, _, t)| t.enabled)
             .map(|(name, kind, t)| {
-                // A removed VNC target's registry entry goes with it: the
-                // slot is never handed to a new target. The old sink keeps
-                // its Arc, so the window's pending release-all still
+                // A removed VNC or SPICE target's registry entry goes with
+                // it: the slot is never handed to a new target. The old sink
+                // keeps its Arc, so the window's pending release-all still
                 // reaches the old connection (plan P1). Unless a new target
                 // reuses the key (story 9.3 review C3), in which case the
                 // entry must survive for the renamed / shared target.
-                if let TargetKind::Vnc { key } = &kind {
-                    if !new_vnc_keys.iter().any(|k| k == key) {
+                if let Some(key) = kind.slot_key() {
+                    if !new_slot_keys.iter().any(|k| k == key) {
                         self.registry.remove(key);
                     }
                 }
@@ -909,13 +951,14 @@ impl KvmManager {
         }
     }
 
-    /// Whether the currently active target is a VNC feed (story 9.3):
-    /// the window clears its input latch when a VNC feed reports
-    /// Streaming (E09-REQ-13); GameStream is unaffected (plan P7).
-    pub fn active_target_is_vnc(&self) -> bool {
+    /// Whether the currently active target is a network input feed (VNC or
+    /// SPICE, stories 9.3 and 10.5): the window clears its input latch when
+    /// such a feed reports Streaming (E09-REQ-13); GameStream is unaffected
+    /// (plan P7).
+    pub fn active_target_is_driver(&self) -> bool {
         self.active_feed
             .and_then(|idx| self.targets.get(idx))
-            .is_some_and(|t| matches!(t.kind, TargetKind::Vnc { .. }))
+            .is_some_and(|t| matches!(t.kind, TargetKind::Vnc { .. } | TargetKind::Spice { .. }))
     }
 
     /// Drop every target (and with it each worker's command sender), then wait
@@ -1081,6 +1124,19 @@ mod tests {
         let mut device = make_test_device(name, kvm_enabled);
         device.by_id.clear();
         device.vnc = Some(pouncelot_config::VncConfig { host: host.to_string(), port, ..Default::default() });
+        device
+    }
+
+    /// A SPICE-feed test device (192.0.2.60:5900) with the given kvm
+    /// block; its registry key is `spice:192.0.2.60:5900:`.
+    fn spice_dev(name: &str, kvm_enabled: bool) -> ConfigDevice {
+        let mut device = make_test_device(name, kvm_enabled);
+        device.by_id.clear();
+        device.spice = Some(pouncelot_config::SpiceConfig {
+            host: "192.0.2.60".to_string(),
+            port: Some(5900),
+            ..Default::default()
+        });
         device
     }
 
@@ -1659,25 +1715,40 @@ mod tests {
         assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::SeeOnly);
     }
 
-    // K1: SPICE is view only until story 10.5 — even with an enabled kvm
-    // block carrying a serial_port the target is SeeOnly and the worker
-    // factory is never called.
+    // Story 10.5 task 5a: KVM on gives the SPICE target a Spice kind and
+    // an enabled RemoteSink — never a serial worker; KVM off or no kvm
+    // block gives SeeOnly (matrix row I2).
     #[test]
-    fn spice_targets_are_see_only_and_never_spawn_a_worker() {
-        let mut d = make_test_device("Farm", true);
-        d.by_id.clear();
-        d.spice = Some(pouncelot_config::SpiceConfig {
-            host: "192.0.2.60".to_string(),
-            port: Some(5900),
-            ..Default::default()
-        });
+    fn spice_targets_get_a_spice_kind_with_kvm_and_see_only_without() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let mut d = spice_dev("Farm", true);
         d.kvm.as_mut().unwrap().serial_port = Some("/dev/ttyUSBZ".to_string());
-        assert_eq!(TargetKind::of_device(&d), TargetKind::SeeOnly);
-        let m = KvmManager::new_with_factory(&[d], test_registry(), &|_p, _b, _i| {
-            panic!("a SPICE target must never open a serial worker");
+        let registry = test_registry();
+        let m = KvmManager::new_with_factory(&[d.clone()], Arc::clone(&registry), &factory);
+
+        let expected = TargetKind::Spice { key: "spice:192.0.2.60:5900:".to_string() };
+        assert_eq!(TargetKind::of_device(&d), expected);
+        assert_eq!(TargetKind::of_state(&m.targets[0]), expected);
+        assert!(m.targets[0].enabled);
+        assert!(
+            m.targets[0].sender.as_any().downcast_ref::<RemoteSink>().is_some(),
+            "the target carries a RemoteSink"
+        );
+        assert!(rec.nothing_sent(), "a SPICE target must never open a serial worker");
+
+        // Row I2: KVM off, and no kvm block at all, give SeeOnly.
+        let mut off = spice_dev("Farm", false);
+        off.kvm = Some(KvmConfig { enabled: false, ..Default::default() });
+        assert_eq!(TargetKind::of_device(&off), TargetKind::SeeOnly);
+        let no_block = spice_dev("Farm", false);
+        assert!(no_block.kvm.is_none());
+        assert_eq!(TargetKind::of_device(&no_block), TargetKind::SeeOnly);
+        let m2 = KvmManager::new_with_factory(&[off], test_registry(), &|_p, _b, _i| {
+            panic!("a SPICE target without KVM must never open a serial worker");
         });
-        assert!(!m.targets[0].enabled);
-        assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::SeeOnly);
+        assert!(!m2.targets[0].enabled);
+        assert_eq!(TargetKind::of_state(&m2.targets[0]), TargetKind::SeeOnly);
     }
 
     #[test]
@@ -1766,6 +1837,79 @@ mod tests {
         assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
         match rx.try_recv().expect("the press on the live slot") {
             remote_input::RemoteInput::Key { code: keysym, down: true } => assert_eq!(keysym, 0x61),
+            other => panic!("expected a Key press, got {other:?}"),
+        }
+    }
+
+    // Story 10.5 task 5a: a removed SPICE target's registry entry goes
+    // with it, and its sink still reaches the old slot (mirror of the VNC
+    // test above).
+    #[test]
+    fn reconcile_removes_a_spice_targets_registry_entry() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let registry = test_registry();
+        let d = spice_dev("Farm", true);
+        let mut m = KvmManager::new_with_factory(std::slice::from_ref(&d), Arc::clone(&registry), &factory);
+
+        let key = "spice:192.0.2.60:5900:";
+        let old_slot = registry.slot_for(key);
+        let gen = old_slot.begin_connection();
+        let mut rx = old_slot.go_online(gen).expect("online");
+
+        // Reconcile the SPICE target away: nothing reuses its key, so the
+        // entry is dropped.
+        let mut removed = m.reconcile_with_factory(std::slice::from_ref(&d), &[], None, &factory);
+        assert_eq!(removed.len(), 1, "the removed SPICE target is handed back for release_all");
+        assert!(rec.nothing_sent(), "a SPICE target must never open a serial worker");
+
+        // The removed target's sink still reaches the OLD slot, speaking
+        // the SPICE scancode for 'a' (0x1e).
+        assert_eq!(removed[0].sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
+        match rx.try_recv().expect("the press on the old slot") {
+            remote_input::RemoteInput::Key { code, down: true } => assert_eq!(code, 0x1e),
+            other => panic!("expected a Key press, got {other:?}"),
+        }
+
+        // A later `slot_for` for the same key builds a FRESH slot.
+        let fresh = registry.slot_for(key);
+        assert!(!Arc::ptr_eq(&fresh, &old_slot));
+    }
+
+    // Story 10.5 task 5a: renaming a SPICE source keeps its registry
+    // entry — the new target reuses the key (mirror of the VNC test).
+    #[test]
+    fn reconcile_keeps_a_spice_slot_across_a_rename() {
+        let rec = Recorder::new();
+        let factory = rec.factory();
+        let registry = test_registry();
+        let d = spice_dev("Farm", true);
+        let mut m = KvmManager::new_with_factory(std::slice::from_ref(&d), Arc::clone(&registry), &factory);
+
+        let key = "spice:192.0.2.60:5900:";
+        let old_slot = registry.slot_for(key);
+        let gen = old_slot.begin_connection();
+        let mut rx = old_slot.go_online(gen).expect("online");
+
+        // Same host and ports (same key), new name.
+        let renamed = spice_dev("Farm2", true);
+        let removed = m.reconcile_with_factory(std::slice::from_ref(&d), std::slice::from_ref(&renamed), None, &factory);
+        assert_eq!(removed.len(), 1, "the old-name target is handed back for release_all");
+        assert!(rec.nothing_sent(), "a SPICE target must never open a serial worker");
+
+        // The registry entry SURVIVES: a later `slot_for` hands back the
+        // same live slot, not a fresh one.
+        let slot = registry.slot_for(key);
+        assert!(
+            Arc::ptr_eq(&slot, &old_slot),
+            "the live slot survives the rename (story 9.3 review C3)"
+        );
+
+        // The renamed target's sink is on the live slot.
+        let mut sink = m.targets[0].sender.clone_sink();
+        assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
+        match rx.try_recv().expect("the press on the live slot") {
+            remote_input::RemoteInput::Key { code, down: true } => assert_eq!(code, 0x1e),
             other => panic!("expected a Key press, got {other:?}"),
         }
     }

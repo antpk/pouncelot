@@ -404,20 +404,39 @@ impl ConfigDevice {
         }
     }
 
-    /// The stable key of this source in the VNC input registry (story
-    /// 9.3): the device's stable id when it has one, otherwise
-    /// `host:port` from the `vnc` block. Both sides of a VNC source —
-    /// the window's `KvmManager` and the capture thread — compute the
-    /// key through this function so they land on the same registry
-    /// slot. `None` when the device is not a VNC feed (no id and no
-    /// `vnc` block to fall back on).
-    pub fn vnc_source_key(&self) -> Option<String> {
-        if let Some(id) = self.id.as_deref().filter(|s| !s.is_empty()) {
-            return Some(id.to_string());
+    /// The stable key of this source in the input registry (story 9.3,
+    /// extended by story 10.5 task 5a). VNC keeps its old key byte for
+    /// byte: the device's stable id when it has one, otherwise
+    /// `host:port` from the `vnc` block. SPICE keys carry a `spice:`
+    /// prefix — `spice:<id>` with an id, otherwise
+    /// `spice:<host>:<port>:<tls_port>` with a missing port as an empty
+    /// string — so a SPICE and a VNC source on the same address land on
+    /// different slots (matrix row I3). Other kinds keep the bare id
+    /// and give `None` without one. Both sides of a source — the
+    /// window's `KvmManager` and the capture thread — compute the key
+    /// through this function so they land on the same registry slot.
+    pub fn input_slot_key(&self) -> Option<String> {
+        let id = self.id.as_deref().filter(|s| !s.is_empty());
+        match self.kind() {
+            SourceKind::Vnc(_) => match id {
+                Some(id) => Some(id.to_string()),
+                None => self.vnc.as_ref().map(|v| format!("{}:{}", v.host, v.port)),
+            },
+            SourceKind::Spice(_) => match id {
+                Some(id) => Some(format!("spice:{id}")),
+                None => {
+                    let spice = self.spice.as_ref()?;
+                    Some(format!(
+                        "spice:{}:{}:{}",
+                        spice.host.trim(),
+                        spice.port.map_or(String::new(), |p| p.to_string()),
+                        spice.tls_port.map_or(String::new(), |p| p.to_string())
+                    ))
+                }
+            },
+            // Capture and GameStream keep the bare id; None without one.
+            _ => id.map(str::to_string),
         }
-        self.vnc
-            .as_ref()
-            .map(|v| format!("{}:{}", v.host, v.port))
     }
 
     pub fn to_target_spec(&self) -> TargetSpec {
@@ -2848,6 +2867,49 @@ kvm:
         };
         feed.vnc = Some(vnc.clone());
         assert_eq!(feed.kind(), SourceKind::Vnc(&vnc));
+    }
+
+    /// Story 10.5 task 5a: the input registry key table. VNC keys stay
+    /// byte for byte the story 9.3 ones; SPICE keys carry a `spice:`
+    /// prefix, so same-address VNC and SPICE sources get different slots
+    /// (matrix row I3).
+    #[test]
+    fn input_slot_key_table() {
+        fn vnc_dev(id: Option<&str>) -> ConfigDevice {
+            let mut d = test_device("v", "");
+            d.id = id.map(str::to_string);
+            d.vnc = Some(VncConfig { host: "10.0.0.9".to_string(), port: 5900, ..Default::default() });
+            d
+        }
+        fn spice_dev(id: Option<&str>, port: Option<u16>, tls: Option<u16>) -> ConfigDevice {
+            let mut d = test_device("s", "");
+            d.id = id.map(str::to_string);
+            d.spice = Some(SpiceConfig { host: "10.0.0.9".to_string(), port, tls_port: tls, ..Default::default() });
+            d
+        }
+
+        // (what, device, expected key)
+        let rows: Vec<(&str, ConfigDevice, Option<String>)> = vec![
+            // VNC: the id wins, else `host:port` — unchanged from story 9.3.
+            ("vnc with id", vnc_dev(Some("abc123")), Some("abc123".to_string())),
+            ("vnc without id", vnc_dev(None), Some("10.0.0.9:5900".to_string())),
+            // SPICE: prefixed id, else host:port:tls_port.
+            ("spice with id", spice_dev(Some("abc123"), None, None), Some("spice:abc123".to_string())),
+            ("spice both ports", spice_dev(None, Some(5900), Some(5901)), Some("spice:10.0.0.9:5900:5901".to_string())),
+            // A missing port is an empty string.
+            ("spice tls port only", spice_dev(None, None, Some(5901)), Some("spice:10.0.0.9::5901".to_string())),
+            // Other kinds: the bare id, None without one.
+            ("capture without id", test_device("c", ""), None),
+        ];
+        for (what, device, expected) in &rows {
+            assert_eq!(&device.input_slot_key(), expected, "{what}");
+        }
+
+        // Row I3: a VNC and a SPICE source on the same address, no ids,
+        // get different keys — so different registry slots.
+        let i3_vnc = vnc_dev(None);
+        let i3_spice = spice_dev(None, Some(5900), None);
+        assert_ne!(i3_vnc.input_slot_key(), i3_spice.input_slot_key());
     }
 
     #[test]

@@ -2722,10 +2722,10 @@ impl WindowManager {
             self.list_sections_dirty = true;
         }
         if is_streaming {
-            let active_is_vnc = self
+            let active_is_driver = self
                 .kvm_manager
                 .as_ref()
-                .is_some_and(|manager| manager.active_target_is_vnc());
+                .is_some_and(|manager| manager.active_target_is_driver());
             // Story 9.3 review C8: a SetNetworkStatus carries no source, so
             // a Streaming queued while VNC feed A was active can land after
             // the user switched to feed B — while B is still connecting. Only
@@ -2736,7 +2736,7 @@ impl WindowManager {
                 .get_kvm_sink()
                 .and_then(|sink| sink.queue_load())
                 .is_some();
-            if active_is_vnc && active_sink_online {
+            if active_is_driver && active_sink_online {
                 self.kvm_target_unavailable = false;
                 self.pending_release_all = false;
                 self.pending_key_release = false;
@@ -7369,7 +7369,7 @@ mod tests {
         // VNC: Streaming clears the latch and the mouse state — but only
         // when the active VNC sink is online (story 9.3 review C8).
         let key = vnc_device
-            .vnc_source_key()
+            .input_slot_key()
             .expect("the VNC device has a source key");
         let registry = Arc::new(InputRegistry::new());
         let mut manager = KvmManager::new(&[vnc_device], Arc::clone(&registry));
