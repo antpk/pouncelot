@@ -137,7 +137,7 @@ Task 4, `spice_client/tests/qemu.rs`, `#[ignore]`, each test with its own QEMU o
 
 - [x] 4a. The harness (start, wait for the guest, QMP, guest commands, kill on every exit path) and P1, P3, P5.
 - [x] 4b. P6 and P11 with `animate`, C1 with QMP moves, D1 while connected, E3 when QEMU is killed.
-- [ ] 4c. Passwords and TLS: L1-L4, T1-T3, T5; D2 with two QEMUs.
+- [x] 4c. Passwords and TLS: L1-L4, T1-T3, T5; D2 with two QEMUs.
 
 **Acceptance:** all tests pass, the QEMU ones too; clippy has no errors; `make check` in the project image passes.
 
