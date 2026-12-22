@@ -635,6 +635,8 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
             | ChannelEvent::ErrorLink
             | ChannelEvent::ErrorAuth
             | ChannelEvent::ErrorIo => {
+                // Read-only would block the mouse mode request below.
+                inner.session.set_read_only(false);
                 input_off(inner, &format!("the inputs channel reported {event:?}"));
             }
             _ => {}
@@ -713,12 +715,16 @@ fn inputs_opened(inner: &Rc<Inner>) {
     let Some(input) = inner.input.as_ref() else {
         return;
     };
+    // No borrow is held during any of these library calls.
+    inner.session.set_read_only(false);
     if input.state.get() != InputState::Waiting {
-        // The channel went offline before the idle ran.
+        // The inputs went off before the idle ran, and the mouse mode
+        // request of `input_off` was blocked by read-only until now.
+        if let Some(main) = find_main_channel(inner) {
+            main.request_mouse_mode(MOUSE_MODE_SERVER);
+        }
         return;
     }
-    // No borrow is held during either library call.
-    inner.session.set_read_only(false);
     if let Some(main) = find_main_channel(inner) {
         main.request_mouse_mode(MOUSE_MODE_CLIENT);
     }
