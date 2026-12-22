@@ -522,17 +522,13 @@ async fn login(
                 handshake_and_login(stream, None, async move { Ok((*secret).clone()) }).await;
             match result {
                 Ok(client) => Ok(client),
-                Err(e) if apple && means_ard_login_needed(&e) => Err(VncError::ArdLoginFailed {
-                    host,
-                    reason: MAC_NEEDS_APPLE_LOGIN_REASON.to_string(),
-                }),
+                Err(e) if apple && means_ard_login_needed(&e) => {
+                    Err(VncError::PasswordLoginUnavailable { host, apple: true })
+                }
                 Err(VncLibraryError::General(reason))
                     if reason == SECURITY_TYPE_UNIMPLEMENTED =>
                 {
-                    Err(VncError::ArdLoginFailed {
-                        host,
-                        reason: NO_VNC_PASSWORD_LOGIN_REASON.to_string(),
-                    })
+                    Err(VncError::PasswordLoginUnavailable { host, apple: false })
                 }
                 Err(e) => Err(map_connect_error(e, &host)),
             }
@@ -631,16 +627,6 @@ const APPLE_RFB_VERSION: &[u8; 12] = b"RFB 003.889\n";
 /// so the handshake deadline and the stop watcher keep firing while the
 /// greeting dribbles in.
 const GREETING_PEEK_INTERVAL: Duration = Duration::from_millis(10);
-
-/// Why a password source parks on an Apple-only host (plan R1): the Mac
-/// wants the Apple Screen Sharing login, so the fix is to change the
-/// source's login kind, not to retry or to type a VNC password.
-const MAC_NEEDS_APPLE_LOGIN_REASON: &str = "this Mac needs the Apple Screen Sharing login";
-
-/// Why a password source parks on a non-Apple host that offers no VNC
-/// password login (plan R1): only the Apple login (or another method
-/// this client has) is on offer, so there is no VNC password to type.
-const NO_VNC_PASSWORD_LOGIN_REASON: &str = "the host does not offer a VNC password login";
 
 /// Peek the server's 12-byte RFB greeting without consuming it and say
 /// whether it is Apple's `RFB 003.889` (plan R1).

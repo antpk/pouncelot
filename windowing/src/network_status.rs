@@ -36,6 +36,12 @@ pub enum NetworkFeedStatus {
     /// capture thread does not retry this state — the user must fix the
     /// credentials (story 9.4 stores them in the secret store).
     LoginRefused,
+    /// The host offers no VNC password login (plan L4): a password
+    /// source can never log in here, so retrying or typing a VNC password
+    /// cannot help — the user must change the source's login kind. The
+    /// capture thread does not retry this state. `apple` is true when
+    /// the host is a Mac that wants the Apple Screen Sharing login.
+    PasswordLoginUnavailable { apple: bool },
     /// The host wants a password but this source has none saved (plan
     /// E1/E2): a "No password" login whose host demands one, or a host
     /// that only offers an Apple login. The capture thread does not retry
@@ -64,6 +70,13 @@ impl NetworkFeedStatus {
             Self::HostUnreachable => "Host unreachable".to_string(),
             Self::StreamFailed { reason } => format!("Stream failed: {reason}"),
             Self::LoginRefused => "Login refused — check the password".to_string(),
+            Self::PasswordLoginUnavailable { apple } => {
+                if *apple {
+                    "This Mac needs the Apple login".to_string()
+                } else {
+                    "This host has no VNC password login".to_string()
+                }
+            }
             Self::PasswordNeeded => "Waiting for a password".to_string(),
             Self::Reconnecting {
                 attempt,
@@ -112,6 +125,20 @@ mod tests {
         assert_eq!(
             NetworkFeedStatus::LoginRefused.display(),
             "Login refused — check the password"
+        );
+    }
+
+    #[test]
+    fn password_login_unavailable_displays() {
+        // Plan L4: the wrong-login-type states name the fix instead of
+        // "check the password" — there is no password to check.
+        assert_eq!(
+            NetworkFeedStatus::PasswordLoginUnavailable { apple: true }.display(),
+            "This Mac needs the Apple login"
+        );
+        assert_eq!(
+            NetworkFeedStatus::PasswordLoginUnavailable { apple: false }.display(),
+            "This host has no VNC password login"
         );
     }
 

@@ -22,7 +22,7 @@ L1a-L1d all change `windowing/src/clipboard.rs` and are sent one at a time. No `
 - [x] **L3. A remembered status never reaches another source** (`pending_switch_status`).
   Clear it in `apply_sources`. While a switch is pending, a real status that arrives before the first `None` updates the memory; after that `None`, statuses belong to the new feed and must not. Tests: the removed-source case (A waiting, switch to B, remove A, switch to C rejected: no status on B), and Connecting then PasswordNeeded before the rejection gives PasswordNeeded.
 
-- [ ] **L4. A wrong login type says so.**
+- [x] **L4. A wrong login type says so.**
   A Mac that needs the Apple login, and a host without a VNC password login, both show "Login refused — check the password". For those two `ArdLoginFailed` reasons only, park with a status that reads "This Mac needs the Apple login" and "This host has no VNC password login". Other `ArdLoginFailed` errors, such as a refused Apple login, stay as they are. Do not compare message strings across crates: use a field or a separate `VncError` variant. F12 and a saved change restart the feed exactly as for `LoginRefused`.
 
 - [x] **L5. Test the real Mac case** (`vnc_client`).

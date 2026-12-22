@@ -257,7 +257,8 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         // Hard failures that need the user to act: red like the others.
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
-        | NetworkFeedStatus::LoginRefused => Color32::from_rgb(255, 90, 90),
+        | NetworkFeedStatus::LoginRefused
+        | NetworkFeedStatus::PasswordLoginUnavailable { .. } => Color32::from_rgb(255, 90, 90),
     }
 }
 
@@ -2375,7 +2376,7 @@ mod tests {
 
     #[test]
     fn network_status_renders_each_state() {
-        let states: [(NetworkFeedStatus, &str); 5] = [
+        let states: [(NetworkFeedStatus, &str); 6] = [
             (NetworkFeedStatus::Connecting, "Connecting…"),
             (
                 NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
@@ -2390,6 +2391,12 @@ mod tests {
             // password", which would send the user looking for a credential
             // that does not exist.
             (NetworkFeedStatus::PasswordNeeded, "Waiting for a password"),
+            // Plan L4: the wrong-login-type states name the fix instead of
+            // "check the password".
+            (
+                NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
+                "This host has no VNC password login",
+            ),
         ];
         for (status, expected) in states {
             let mut overlay = Overlay::default();
@@ -2447,6 +2454,12 @@ mod tests {
         overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
         assert!(overlay.waiting_for_password());
         overlay.set_network_status(Some(NetworkFeedStatus::LoginRefused));
+        assert!(!overlay.waiting_for_password());
+        // Plan L4: the wrong-login-type states behave like a refusal here —
+        // no password is going to fix them, so the request never shows.
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordLoginUnavailable {
+            apple: false,
+        }));
         assert!(!overlay.waiting_for_password());
         overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
         assert!(!overlay.waiting_for_password());

@@ -78,6 +78,12 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
         Some(VncError::LoginRefused { .. }) | Some(VncError::ArdLoginFailed { .. }) => {
             VncFeedAction::Park(NetworkFeedStatus::LoginRefused)
         }
+        // Plan L4: the host offers no VNC password login — retrying cannot
+        // help and a VNC password is not the fix; park with the status
+        // that names what the host wants instead.
+        Some(VncError::PasswordLoginUnavailable { apple, .. }) => {
+            VncFeedAction::Park(NetworkFeedStatus::PasswordLoginUnavailable { apple: *apple })
+        }
         // Plan E1/E2: the host wants a password this source has none of.
         // Parking with the request state: the overlay asks for the password
         // (centred, built from the settings key hint) and a password save
@@ -329,6 +335,24 @@ mod tests {
             let action = session_end_action(Some(&err));
             assert!(action.parks(), "{err:?} must park");
             assert_eq!(action.status(), &NetworkFeedStatus::LoginRefused);
+        }
+    }
+
+    #[test]
+    fn password_login_unavailable_parks_with_the_matching_status() {
+        // Plan L4: the wrong-login-type error parks (retrying cannot fix
+        // it) with the status that names the fix, carrying the same
+        // `apple` flag — not "check the password".
+        for apple in [true, false] {
+            let action = session_end_action(Some(&VncError::PasswordLoginUnavailable {
+                host: "mac".into(),
+                apple,
+            }));
+            assert!(action.parks(), "apple={apple} must park");
+            assert_eq!(
+                action.status(),
+                &NetworkFeedStatus::PasswordLoginUnavailable { apple }
+            );
         }
     }
 

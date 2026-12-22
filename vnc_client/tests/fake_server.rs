@@ -1612,9 +1612,9 @@ fn password_login_against_apple_only_host_parks_with_a_clear_reason() {
     }
     let error = provider.last_error().expect("the parking error must be recorded");
     match &error {
-        vnc_client::VncError::ArdLoginFailed { host, reason } => {
+        vnc_client::VncError::PasswordLoginUnavailable { host, apple } => {
             assert_eq!(host, "127.0.0.1");
-            assert_eq!(reason, "the host does not offer a VNC password login");
+            assert!(!*apple, "a standard host is not the Apple-login Mac");
         }
         other => panic!("expected the no-VNC-password parking error, got {other:?}"),
     }
@@ -1622,9 +1622,9 @@ fn password_login_against_apple_only_host_parks_with_a_clear_reason() {
 
 /// L5: a real Mac without a VNC password greets `RFB 003.889` and then
 /// answers a 3.3 client with security type 30 as a u32. The library ends
-/// in its `ConnectError`; the driver must park the feed with the "this
-/// Mac needs the Apple Screen Sharing login" reason — not retry, and not
-/// a bare refusal.
+/// in its `ConnectError`; the driver must park the feed with the
+/// no-VNC-password-login error flagged Apple — not retry, and not a bare
+/// refusal.
 #[test]
 fn password_login_against_a_mac_without_a_vnc_password_needs_apple_login() {
     let script = Script {
@@ -1652,11 +1652,9 @@ fn password_login_against_a_mac_without_a_vnc_password_needs_apple_login() {
     }
     let error = provider.last_error().expect("the parking error must be recorded");
     match &error {
-        vnc_client::VncError::ArdLoginFailed { host, reason } => {
+        vnc_client::VncError::PasswordLoginUnavailable { host, apple } => {
             assert_eq!(host, "127.0.0.1");
-            // The text of driver.rs's MAC_NEEDS_APPLE_LOGIN_REASON, a
-            // private constant the test cannot name.
-            assert_eq!(reason, "this Mac needs the Apple Screen Sharing login");
+            assert!(*apple, "the Apple greeting must be judged Apple");
         }
         other => panic!("expected the Apple-login parking error, got {other:?}"),
     }

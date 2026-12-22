@@ -136,6 +136,17 @@ pub enum VncError {
         /// The ARD failure reason.
         reason: String,
     },
+    /// The host offers no VNC password login (plan L4): a password
+    /// source can never log in here, so retrying or typing a VNC password
+    /// cannot help — the fix is to change the source's login kind.
+    #[error("the VNC server at {host} does not offer a VNC password login")]
+    PasswordLoginUnavailable {
+        /// The host that offers no VNC password login.
+        host: String,
+        /// True when the host is a Mac that wants the Apple Screen
+        /// Sharing login.
+        apple: bool,
+    },
     /// The server asked for a password and this source has none saved
     /// (plan E1/E2): the source is configured for a "No password" login,
     /// but the host wants one — VNC auth was demanded, or the host only
