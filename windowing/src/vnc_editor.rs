@@ -1024,12 +1024,12 @@ mod tests {
     /// poll until the state leaves `in_flight` (bounded — a hang fails the
     /// test instead of spinning forever).
     fn settle(editor: &mut VncEditor) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             editor.poll();
             if !editor.is_busy() {
                 return;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         panic!("password worker did not finish");
     }
@@ -1106,12 +1106,12 @@ mod tests {
         // The save finishes: the flag clears (the late event is dropped by
         // the generation bump, but the worker clears the flag regardless).
         drop(gate);
-        for _ in 0..200 {
+        for _ in 0..1000 {
             editor.poll();
             if !editor.job_running() {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
             !editor.job_running(),
@@ -1331,11 +1331,11 @@ mod tests {
         editor.reset();
         // Wait for the abandoned worker to finish (it cannot be
         // interrupted) before asserting on what it did.
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if !backend.saved().is_empty() {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(editor.state(), &PasswordState::Idle);
         assert!(editor.password_text().is_empty());
@@ -1355,12 +1355,12 @@ mod tests {
         // worker has not sent yet). Wait for BOTH store sweeps: the worker
         // records keyring then file before it reports, so breaking on the
         // first entry races the second one (story 9.2 review pass).
-        for _ in 0..200 {
+        for _ in 0..1000 {
             jobs.poll();
             if fake.removed().len() >= 2 {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
             fake.removed(),
@@ -1377,12 +1377,12 @@ mod tests {
         let mut jobs = jobs_with(Arc::clone(&fake));
         jobs.start_remove("id-1");
         jobs.start_remove("id-2");
-        for _ in 0..200 {
+        for _ in 0..1000 {
             jobs.poll();
             if fake.removed().len() >= 4 {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         let removed = fake.removed();
         assert_eq!(removed.len(), 4, "both jobs swept both stores");

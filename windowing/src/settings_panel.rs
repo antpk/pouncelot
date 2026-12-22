@@ -2570,12 +2570,12 @@ mod tests {
         // The removal runs on a worker thread; wait for it to report.
         // Both store sweeps are recorded before the job reports, so wait
         // for both entries — breaking on the first races the second.
-        for _ in 0..200 {
+        for _ in 0..1000 {
             panel.secret_jobs.poll();
             if fake.removes.lock().expect("removes").len() >= 2 {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let removed = fake.removes.lock().expect("removes").clone();
         assert_eq!(
@@ -2639,13 +2639,19 @@ mod tests {
     /// Wait until the removal worker recorded both store sweeps for `id`
     /// (the sweep is one worker doing keyring then file, then reporting).
     fn wait_for_both_removals(panel: &mut SettingsPanel, fake: &RecordingBackend, id: &str) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             panel.secret_jobs.poll();
-            let removes = fake.removes.lock().expect("removes");
-            if removes.len() >= 2 && removes.iter().all(|(_, rid)| rid == id) {
+            // The guard must not outlive the check: the worker blocks on
+            // this very mutex, and holding it across the sleep starves it
+            // (it loses every unlock/relock race) until the loop gives up.
+            let done = {
+                let removes = fake.removes.lock().expect("removes");
+                removes.len() >= 2 && removes.iter().all(|(_, rid)| rid == id)
+            };
+            if done {
                 return;
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("the removal worker did not finish");
     }
