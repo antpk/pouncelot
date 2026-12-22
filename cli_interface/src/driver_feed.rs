@@ -82,6 +82,20 @@ pub fn is_driver_feed(device: Option<&ConfigDevice>) -> bool {
     device.is_some_and(|d| is_driver_source(d.kind()))
 }
 
+/// [`is_driver_feed`] narrowed to SPICE: the capture thread's SPICE
+/// session timeline ([`crate::spice_session`], task 2b-3) runs for
+/// these feeds only. The match is exhaustive on purpose, like
+/// [`is_driver_source`].
+pub fn is_spice_feed(device: Option<&ConfigDevice>) -> bool {
+    match device {
+        Some(device) => match device.kind() {
+            SourceKind::Spice(_) => true,
+            SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+        },
+        None => false,
+    }
+}
+
 /// The error handle of a driver session, stored in the capture thread's
 /// `driver_error` slot (plan Change Log C1): it is taken before the
 /// provider is boxed into the capture, so it outlives the provider and
@@ -113,6 +127,15 @@ impl DriverErrorHandle {
         match self {
             Self::Vnc(handle) => session_end_action(handle.last_error().as_ref()),
             Self::Spice(handle) => spice_session_end_action(handle.last_error().as_ref()),
+        }
+    }
+
+    /// Whether the session's display channel opened (S13): SPICE tracks
+    /// it on the error handle; VNC does not — always false.
+    pub fn is_connected(&self) -> bool {
+        match self {
+            Self::Spice(handle) => handle.is_connected(),
+            Self::Vnc(_) => false,
         }
     }
 }
@@ -514,6 +537,23 @@ mod tests {
         device.vnc = None;
         device.gamestream = Some(GameStreamConfig::default());
         assert!(!is_driver_feed(Some(&device)), "GameStream is not");
+    }
+
+    #[test]
+    fn is_spice_feed_table() {
+        // Table-driven over every kind: only a SPICE source is a SPICE
+        // feed. A new SourceKind variant breaks is_spice_feed's
+        // exhaustive match instead of slipping through this table.
+        let mut capture = ConfigDevice::with_defaults("cam", "");
+        capture.gamestream = Some(GameStreamConfig::default());
+        assert!(!is_spice_feed(None), "None is no feed");
+        assert!(!is_spice_feed(Some(&capture)), "GameStream is not SPICE");
+        capture.gamestream = None;
+        capture.vnc = Some(VncConfig::default());
+        assert!(!is_spice_feed(Some(&capture)), "VNC is not SPICE");
+        capture.vnc = None;
+        capture.spice = Some(SpiceConfig::default());
+        assert!(is_spice_feed(Some(&capture)), "SPICE is");
     }
 
     // ---- session_end_action: which errors park, which retry (C1) ----

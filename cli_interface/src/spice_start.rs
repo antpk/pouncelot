@@ -1,8 +1,10 @@
-//! Start-path tests for SPICE sources (story 10, task 2b-2): rows S2,
-//! S3a, S6 and S7 — against local TCP listeners or with no server at
-//! all, through the real capture path: `create_capture_for_feed` →
-//! `VideoCapture` → `capture_and_split_planes` — the same calls the
-//! capture thread makes.
+//! Start-path tests for SPICE sources (story 10, tasks 2b-2 and
+//! 2b-3): rows S2, S3a, S6 and S7 — against local TCP listeners or
+//! with no server at all, through the real capture path:
+//! `create_capture_for_feed` → `VideoCapture` →
+//! `capture_and_split_planes` — the same calls the capture thread
+//! makes. The last test also drives a real session loss through the
+//! 2b-3 state machine.
 //!
 //! The config is written as YAML and parsed through device_manager's
 //! loader (like vnc_e2e), so the tests also cover the parse-and-validate
@@ -238,5 +240,56 @@ mod tests {
             DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
             "a missing CA file never becomes trusted by retrying: {action:?}"
         );
+    }
+
+    /// Task 2b-3: a real session loss — the listener accepts the
+    /// connection and closes it right away — driven through the real
+    /// capture path and the state machine's `ended()`. A loss before a
+    /// first frame never counts and never parks (S11 counts only
+    /// losses of a session that reached a picture), so three real
+    /// losses in a row pass through unchanged: a server that restarts
+    /// keeps retrying. The loss WITH a first frame — the park path —
+    /// needs a real SPICE server; task 4's QEMU tests cover it.
+    #[test]
+    fn a_frameless_session_loss_never_parks() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        // Accept every connection and close it right away.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stream.is_err() {
+                    return;
+                }
+            }
+        });
+        let config = spice_config(&format!(
+            "    spice:\n      host: 127.0.0.1\n      port: {port}\n      login: none\n"
+        ));
+        let mut spice_session = crate::spice_session::SpiceSession::default();
+        for attempt in 1..=3 {
+            let mut started = start(&config);
+            wait_end_of_stream(
+                &mut started.capture,
+                "a listener that closes must end the session",
+            );
+            let action = started
+                .driver_error
+                .expect("the handle was taken at start")
+                .session_end_action();
+            match &action {
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => assert!(
+                    reason.as_str() == REASON_CONNECTION_LOST || reason.as_str() == REASON_PROTOCOL,
+                    "the retry must be a lost connection or a protocol failure, got: {reason}"
+                ),
+                other => panic!("a frameless loss must retry, not park: {other:?}"),
+            }
+            // The state machine passes a frameless loss through
+            // unchanged — it never counts and never parks (S11).
+            assert_eq!(
+                spice_session.ended(Instant::now(), action.clone()),
+                action,
+                "loss {attempt} before a first frame must pass through unchanged"
+            );
+        }
     }
 }

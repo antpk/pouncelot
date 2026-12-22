@@ -9,9 +9,6 @@
 //! clears everything but the quick-loss count, so there is no separate
 //! "started" method — the next session begins on its first event.
 
-// Used by task 2b (the capture thread's SPICE wiring).
-#![allow(dead_code)]
-
 use std::time::{Duration, Instant};
 
 use crate::driver_feed::{is_lost_connection_retry, DriverFeedAction};

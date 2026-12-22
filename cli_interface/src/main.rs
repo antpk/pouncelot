@@ -72,6 +72,7 @@ use driver_feed::{
     missing_password_action, session_end_action, store_failed_action, DriverErrorHandle,
     DriverFeedAction,
 };
+use spice_session::{SessionNews, SpiceSession};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use gamestream_client::{GameStreamProvider, SessionEvent};
@@ -1507,6 +1508,12 @@ fn spawn_capture_thread(
         // success, false on VNC end of stream, failed start, Recreate/Idle
         // and switching away; cleared with driver_error on the same paths.
         let mut driver_session_live = false;
+        // Story 10 task 2b-3: the SPICE session timeline (S8, S11, S13) —
+        // one per capture thread, fed by the Frame, NoFrameYet and
+        // EndOfStream arms. Declared before 'run so it lives across the
+        // loop's restarts: a reselect resets it, a session end clears
+        // everything but the quick-loss count.
+        let mut spice_session = SpiceSession::default();
         // Story 9.2 review D: whether the CURRENT VNC session already
         // published its Streaming status. The status stays Connecting /
         // Reconnecting until the first frame arrives; the Frame arm then
@@ -1799,6 +1806,9 @@ fn spawn_capture_thread(
                                 // Story 9.2 review A: the old capture (and any
                                 // VNC session in it) goes away with this apply.
                                 driver_session_live = false;
+                                // Story 10 (S14): the source was edited or
+                                // re-picked — the SPICE timeline starts fresh.
+                                spice_session.reselected();
                                 // Tear down the old session's stream audio now,
                                 // before the startup path registers the new
                                 // feed's placeholder under the same name.
@@ -1814,6 +1824,9 @@ fn spawn_capture_thread(
                                 driver_error = None;
                                 // Story 9.2 review A: no capture, no VNC session.
                                 driver_session_live = false;
+                                // Story 10 (S14): the sources went away — the
+                                // SPICE timeline starts fresh with the next one.
+                                spice_session.reselected();
                                 publish_network_status(&redraw_proxy_holder, None);
                                 publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
                                 #[cfg(feature = "audio")]
@@ -1898,6 +1911,9 @@ fn spawn_capture_thread(
                                 // will. A rejected switch keeps the old
                                 // capture (and its flag) untouched.
                                 driver_streaming_published = false;
+                                // Story 10 (S14): the user chose this source
+                                // again — the SPICE timeline starts fresh.
+                                spice_session.reselected();
                             }
                         }
                     }
@@ -1951,6 +1967,9 @@ fn spawn_capture_thread(
                         driver_error = None;
                         reconnect_parked = false;
                         reconnect_backoff.reset();
+                        // Story 10 (S14): the saved password restarts the
+                        // feed — the SPICE timeline starts fresh.
+                        spice_session.reselected();
                         if !live {
                             info!(
                                 "VNC password saved for feed {} — un-parking and retrying",
@@ -2146,18 +2165,26 @@ fn spawn_capture_thread(
                         // 11 cumulative (not consecutive) errors.
                         errors = 0;
 
-                        // Story 9.2: a frame from the VNC feed proves the
-                        // session actually works — reset the reconnect
-                        // backoff so the next failure starts from the
-                        // shortest delay again. (The reconnect helpers do
+                        // Story 9.2: a frame from the driver feed proves the
+                        // session actually works. VNC resets the reconnect
+                        // backoff at every frame; SPICE (story 10, S8) resets
+                        // it once the session SETTLES — 10 s of live session —
+                        // not at the first picture. (The reconnect helpers do
                         // NOT reset on provider creation: a provider that
                         // dies before its first frame must keep the
                         // backoff growing.) Story 9.2 review D: the first
                         // frame also publishes Streaming (once per session)
                         // — the status stays Connecting / Reconnecting until
                         // a real frame proves the session works.
-                        if driver_feed::is_driver_feed(app_config.devices.get(current_feed)) {
-                            reconnect_backoff.reset();
+                        let feed_device = app_config.devices.get(current_feed);
+                        if driver_feed::is_driver_feed(feed_device) {
+                            if driver_feed::is_spice_feed(feed_device) {
+                                if spice_session.frame(std::time::Instant::now()) == SessionNews::Settled {
+                                    reconnect_backoff.reset();
+                                }
+                            } else {
+                                reconnect_backoff.reset();
+                            }
                             if driver_feed::take_first_frame_publish(&mut driver_streaming_published) {
                                 publish_network_status(
                                     &redraw_proxy_holder,
@@ -2243,6 +2270,28 @@ fn spawn_capture_thread(
                             "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
                             capture_count, send_count
                         );
+                        // Story 10 (S13, S8): a SPICE feed with no frame yet —
+                        // feed the session timeline while the session runs;
+                        // the error handle says whether the display channel
+                        // opened. Settled resets the backoff; NoPicture is
+                        // published once and the session is kept — the first
+                        // frame afterwards publishes Streaming as before.
+                        if driver_session_live
+                            && driver_feed::is_spice_feed(app_config.devices.get(current_feed))
+                        {
+                            let connected =
+                                driver_error.as_ref().is_some_and(|h| h.is_connected());
+                            match spice_session.idle(std::time::Instant::now(), connected) {
+                                SessionNews::Settled => reconnect_backoff.reset(),
+                                SessionNews::NoPicture => {
+                                    publish_network_status(
+                                        &redraw_proxy_holder,
+                                        Some(NetworkFeedStatus::NoPicture),
+                                    );
+                                }
+                                SessionNews::Nothing => {}
+                            }
+                        }
                         // Real V4L2 devices already block ~1s inside dqbuf before
                         // reporting no frame; this short sleep only prevents a busy
                         // spin on sources that return no frame immediately.
@@ -2313,10 +2362,18 @@ fn spawn_capture_thread(
                         // screen size park, everything else retries with
                         // the same backoff as GameStream (story 9.2).
                         let handle = driver_error.take();
-                        let action = match handle.as_ref() {
+                        let mut action = match handle.as_ref() {
                             Some(h) => h.session_end_action(),
                             None => session_end_action(None),
                         };
+                        // Story 10 (S11, S8): for a SPICE feed the session
+                        // timeline decides the end — three quick losses park
+                        // (ScreenBusy); everything else passes through. Runs
+                        // before the log line and the status publish, so a
+                        // park parks like every other Park.
+                        if driver_feed::is_spice_feed(app_config.devices.get(current_feed)) {
+                            action = spice_session.ended(std::time::Instant::now(), action);
+                        }
                         warn!(
                             "Feed {}: session ended ({}) — {}",
                             current_feed,
