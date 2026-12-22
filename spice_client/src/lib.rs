@@ -15,24 +15,19 @@
 // every size and pointer before it makes a slice.
 #![deny(unsafe_code)]
 
-// Task 3d uses it.
-#[allow(dead_code)]
 mod events;
 pub mod glib_thread;
-// Task 3e wires pacing into the session; nothing uses it until then.
-#[allow(dead_code)]
 mod pacing;
 pub mod picture;
 pub mod pointer;
-// Task 3e-2 wires the session's signals into the screen; nothing uses
-// it until then.
+// Task 3e-3 wires the pointer methods in; until then nothing uses them.
 #[allow(dead_code)]
 mod screen;
 // Task 3f wires the session into the provider; nothing uses it until then.
 #[allow(dead_code)]
 mod session;
-// The only module with `unsafe`; task 3e wires it into the session, so
-// nothing uses it until then.
+// The only module with `unsafe`; task 3e-3 wires `set_pointer_shape`
+// in, so nothing uses it until then.
 #[allow(unsafe_code, dead_code)]
 mod surface;
 pub mod target;

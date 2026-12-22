@@ -5,25 +5,33 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glib::object::ObjectExt as _;
 use glib::ControlFlow;
 use glib::Priority;
 use glib::SourceId;
-use spice_client_glib::prelude::{ChannelExt, SocketExt};
+use spice_client_glib::prelude::{Cast, ChannelExt, SocketExt};
 use spice_client_glib::{
     Channel, ChannelEvent, CursorChannel, DisplayChannel, MainChannel, Session, SessionMigration,
 };
 
 use crate::events::{session_error, Context};
 use crate::glib_thread::GlibThreadError;
+use crate::pacing::Pace;
+use crate::picture::{Monitor, Rect};
+use crate::screen::{Frame, Screen};
+use crate::surface::with_primary;
 use crate::target::{SpiceError, SpiceTarget};
 
 /// The call the session ends with, once, on the `spice-glib` thread.
 type OnEnd = Box<dyn FnOnce(SpiceError) + Send>;
+
+/// The call that carries one frame out, on the `spice-glib` thread,
+/// never after a close.
+type OnFrame = Box<dyn Fn(Frame) + Send>;
 
 /// How long the server may stay silent before the session ends.
 ///
@@ -85,6 +93,12 @@ struct Inner {
     event_seen: Cell<bool>,
     channels: RefCell<Vec<Channel>>,
     timer: RefCell<Option<SourceId>>,
+    /// The one pace timer and the instant it was armed for (plan P5);
+    /// `None` while no timer runs.
+    pace: RefCell<Option<(Instant, SourceId)>>,
+    /// The picture, pointer and pacing of this session (plan 3e-1).
+    screen: RefCell<Screen>,
+    on_frame: OnFrame,
     on_end: RefCell<Option<OnEnd>>,
 }
 
@@ -97,18 +111,20 @@ thread_local! {
 }
 
 /// Start one session and return its handle. `ca` holds the CA bytes the
-/// caller read from the target's `ca_file`; `on_end` runs at most once,
-/// on the `spice-glib` thread, when the session ends by itself — never
-/// after the handle was dropped.
+/// caller read from the target's `ca_file`; `on_frame` runs on the
+/// `spice-glib` thread for every frame that goes out, never after a
+/// close; `on_end` runs at most once, on the `spice-glib` thread, when
+/// the session ends by itself — never after the handle was dropped.
 pub(crate) fn open(
     target: SpiceTarget,
     ca: Option<Vec<u8>>,
     limits: Limits,
+    on_frame: impl Fn(Frame) + Send + 'static,
     on_end: impl FnOnce(SpiceError) + Send + 'static,
 ) -> Result<SessionHandle, GlibThreadError> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     crate::glib_thread::run(move || {
-        start_session(id, target, ca, limits, Box::new(on_end));
+        start_session(id, target, ca, limits, Box::new(on_frame), Box::new(on_end));
     })?;
     Ok(SessionHandle { id })
 }
@@ -120,6 +136,7 @@ fn start_session(
     target: SpiceTarget,
     ca: Option<Vec<u8>>,
     limits: Limits,
+    on_frame: OnFrame,
     on_end: OnEnd,
 ) {
     let host = target.host.clone();
@@ -159,6 +176,9 @@ fn start_session(
         event_seen: Cell::new(false),
         channels: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
+        pace: RefCell::new(None),
+        screen: RefCell::new(Screen::new(target.max_fps)),
+        on_frame,
         on_end: RefCell::new(Some(on_end)),
     });
     SESSIONS.with(|sessions| sessions.borrow_mut().insert(id, Rc::clone(&inner)));
@@ -203,6 +223,9 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     }
     inner.channels.borrow_mut().push(channel.clone());
     let weak = Rc::downgrade(inner);
+    if let Some(display) = channel.downcast_ref::<DisplayChannel>() {
+        connect_display(&weak, display);
+    }
     ChannelExt::connect_channel_event(channel, move |channel, event| {
         if let Some(inner) = weak.upgrade() {
             channel_event(&inner, channel, event);
@@ -211,6 +234,186 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     if !channel.is::<MainChannel>() {
         // The session connects the main channel itself.
         ChannelExt::connect(channel);
+    }
+}
+
+/// Connect the display signals of the kept display channel (plan P1,
+/// P9, P12): the primary create and destroy, the mark, the invalidate
+/// rectangles and the monitor layout. Every closure holds only a weak
+/// reference, upgrades it and returns when the session is closed; an
+/// `Err` from the screen ends the session.
+fn connect_display(weak: &Weak<Inner>, display: &DisplayChannel) {
+    let create_weak = weak.clone();
+    display.connect_display_primary_create(move |display| {
+        let Some(inner) = create_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        // The monitors are a library call: they go first, never under
+        // the screen borrow.
+        let monitors = monitors(display);
+        match with_primary(display, |result| match result {
+            Ok(surface) => inner
+                .screen
+                .borrow_mut()
+                .created(Instant::now(), &surface, &monitors),
+            Err(error) => Err(error),
+        }) {
+            Some(Ok(())) => pump(&inner),
+            Some(Err(error)) => end(&inner, error),
+            // No primary: nothing to do.
+            None => {}
+        }
+    });
+    let destroy_weak = weak.clone();
+    display.connect_display_primary_destroy(move |_| {
+        let Some(inner) = destroy_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        inner.screen.borrow_mut().destroyed();
+        pump(&inner);
+    });
+    let mark_weak = weak.clone();
+    display.connect_display_mark(move |_, mark| {
+        let Some(inner) = mark_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        inner.screen.borrow_mut().marked(mark != 0);
+        pump(&inner);
+    });
+    let invalidate_weak = weak.clone();
+    display.connect_display_invalidate(move |display, x, y, width, height| {
+        let Some(inner) = invalidate_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        match with_primary(display, |result| match result {
+            Ok(surface) => inner.screen.borrow_mut().invalidated(
+                Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                &surface,
+            ),
+            Err(error) => Err(error),
+        }) {
+            Some(Ok(())) => pump(&inner),
+            Some(Err(error)) => end(&inner, error),
+            None => {}
+        }
+    });
+    let monitors_weak = weak.clone();
+    display.connect_monitors_notify(move |display| {
+        let Some(inner) = monitors_weak.upgrade() else {
+            return;
+        };
+        if inner.closed.get() {
+            return;
+        }
+        let monitors = monitors(display);
+        inner.screen.borrow_mut().monitors(&monitors);
+        pump(&inner);
+    });
+}
+
+/// The monitors of `display` in the picture's own type. An entry whose
+/// coordinates or sizes do not fit `u32` is left out.
+fn monitors(display: &DisplayChannel) -> Vec<Monitor> {
+    let Some(configs) = display.monitors() else {
+        return Vec::new();
+    };
+    configs
+        .iter()
+        .filter_map(|config| {
+            let (x, y, width, height) = config.geometry();
+            Some(Monitor {
+                id: config.id(),
+                surface_id: config.surface_id(),
+                x: u32::try_from(x).ok()?,
+                y: u32::try_from(y).ok()?,
+                width: u32::try_from(width).ok()?,
+                height: u32::try_from(height).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// What the pacing says after a display event (plan P5, P6): a frame
+/// goes out when one is owed, the one pace timer runs while a frame
+/// waits, and no timer runs when the screen is idle.
+fn pump(inner: &Rc<Inner>) {
+    if inner.closed.get() {
+        return;
+    }
+    let now = Instant::now();
+    let pace = inner.screen.borrow_mut().next(now);
+    match pace {
+        Pace::Idle => cancel_pace_timer(inner),
+        Pace::Wait(at) => {
+            let running = inner.pace.borrow().as_ref().map(|(instant, _)| *instant);
+            if running == Some(at) {
+                // The timer for this instant already runs.
+                return;
+            }
+            cancel_pace_timer(inner);
+            arm_pace_timer(inner, at, now);
+        }
+        Pace::Send => {
+            cancel_pace_timer(inner);
+            let frame = inner.screen.borrow_mut().take_frame(now);
+            if let Some(frame) = frame {
+                (inner.on_frame)(frame);
+            }
+        }
+    }
+}
+
+/// Put the one pace timer for `at` in place: it fires after the time
+/// left, rounded up to whole milliseconds, and pumps the screen then.
+fn arm_pace_timer(inner: &Rc<Inner>, at: Instant, now: Instant) {
+    let millis = at
+        .saturating_duration_since(now)
+        .as_nanos()
+        .div_ceil(1_000_000);
+    let delay = Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX));
+    let weak = Rc::downgrade(inner);
+    let source = glib::timeout_add_local_once(delay, move || {
+        // A fired timer clears its own slot first, because removing a
+        // finished source aborts; a slot a newer timer took is left
+        // alone.
+        if let Some(inner) = weak.upgrade() {
+            let mine = inner
+                .pace
+                .borrow()
+                .as_ref()
+                .is_some_and(|(instant, _)| *instant == at);
+            if mine {
+                *inner.pace.borrow_mut() = None;
+            }
+            pump(&inner);
+        }
+    });
+    *inner.pace.borrow_mut() = Some((at, source));
+}
+
+/// Take the running pace timer out and cancel it. A slot already
+/// cleared by a fired timer is left alone.
+fn cancel_pace_timer(inner: &Rc<Inner>) {
+    let source = inner.pace.borrow_mut().take();
+    if let Some((_, source)) = source {
+        source.remove();
     }
 }
 
@@ -232,6 +435,7 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
         } else if channel.is::<DisplayChannel>() {
             inner.display_open.set(true);
             cancel_timer(inner);
+            log::debug!("the display channel is open");
         }
         return;
     }
@@ -332,6 +536,7 @@ fn begin_close(inner: &Rc<Inner>) {
     }
     inner.closed.set(true);
     cancel_timer(inner);
+    cancel_pace_timer(inner);
     let id = inner.id;
     glib::idle_add_local_full(Priority::DEFAULT, move || {
         step(id);
@@ -374,6 +579,7 @@ fn step(id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::Surface;
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -504,7 +710,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), move |error| {
+        let handle = open(target(port), None, Limits::default(), |_frame| {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -528,7 +734,7 @@ mod tests {
             main: Duration::from_millis(200),
             display: Duration::from_secs(10),
         };
-        let handle = open(target(port), None, limits, move |error| {
+        let handle = open(target(port), None, limits, |_frame| {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -550,7 +756,7 @@ mod tests {
     /// and every accepted connection is closed within 1 s.
     fn drop_while_connecting(target: SpiceTarget, notes_rx: Receiver<Note>, delay_ms: u64) {
         let (tx, rx) = mpsc::channel();
-        let handle = open(target, None, Limits::default(), move |error| {
+        let handle = open(target, None, Limits::default(), |_frame| {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -619,7 +825,7 @@ mod tests {
             let (notes_tx, _notes_rx) = mpsc::channel();
             let (port, _listener) = silent_listener(notes_tx);
             let report = tx.clone();
-            let handle = open(target(port), None, limits, move |error| {
+            let handle = open(target(port), None, limits, |_frame| {}, move |error| {
                 let _ = report.send((number, error));
             })
             .expect("the session opens");
@@ -678,7 +884,7 @@ mod tests {
             ca_file: None,
             max_fps: 30,
         };
-        let handle = open(both, None, Limits::default(), move |error| {
+        let handle = open(both, None, Limits::default(), |_frame| {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -715,7 +921,7 @@ mod tests {
     fn a_server_that_closes_at_once_ends_with_protocol() {
         let (port, _listener) = closing_listener();
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), move |error| {
+        let handle = open(target(port), None, Limits::default(), |_frame| {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -746,7 +952,7 @@ mod tests {
         let (notes_tx, _notes_rx) = mpsc::channel();
         let (port, _listener) = silent_listener(notes_tx);
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), move |error| {
+        let handle = open(target(port), None, Limits::default(), |_frame| {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -771,5 +977,218 @@ mod tests {
         }
         assert!(!alive, "the session object survived its teardown");
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    /// An `Inner` for the pacing tests: a session that is never
+    /// connected, and the frames it would send collected in a channel.
+    /// It is not put in `SESSIONS`; the test keeps the `Rc` alive.
+    fn test_inner(max_fps: u32) -> (Rc<Inner>, Receiver<Frame>) {
+        let (tx, rx) = mpsc::channel();
+        let inner = Rc::new(Inner {
+            id: u64::MAX,
+            session: Session::new(),
+            host: "test".to_string(),
+            password_given: false,
+            tls: false,
+            limits: Limits::default(),
+            closed: Cell::new(false),
+            main_open: Cell::new(false),
+            display_open: Cell::new(false),
+            event_seen: Cell::new(false),
+            channels: RefCell::new(Vec::new()),
+            timer: RefCell::new(None),
+            pace: RefCell::new(None),
+            screen: RefCell::new(Screen::new(max_fps)),
+            on_frame: Box::new(move |frame| {
+                let _ = tx.send(frame);
+            }),
+            on_end: RefCell::new(None),
+        });
+        (inner, rx)
+    }
+
+    /// A tightly packed Argb8888 surface of `width * height`.
+    fn test_surface(width: u32, height: u32, bytes: &[u8]) -> Surface<'_> {
+        Surface {
+            width,
+            height,
+            format: crate::picture::SurfaceFormat::Argb8888,
+            stride: width as usize * 4,
+            marked: true,
+            bytes,
+        }
+    }
+
+    /// The whole-surface rect of `width * height`.
+    fn test_full(width: u32, height: u32) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: width as i32,
+            height: height as i32,
+        }
+    }
+
+    // The test inners that must outlive their `on_thread` closure,
+    // keyed by id: the timer test waits for frames on the test thread
+    // while the `spice-glib` thread keeps the `Rc` alive. They are not
+    // in `SESSIONS`; only these tests touch the map.
+    thread_local! {
+        static TEST_INNERS: RefCell<HashMap<u64, Rc<Inner>>> = RefCell::new(HashMap::new());
+    }
+
+    /// The keys the kept test inners go in under.
+    static TEST_INNER_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// Keep the test inner alive past the closure; the key comes back
+    /// for [`drop_test_inner`].
+    fn keep_test_inner(inner: &Rc<Inner>) -> u64 {
+        let id = TEST_INNER_ID.fetch_add(1, Ordering::Relaxed);
+        TEST_INNERS.with(|inners| inners.borrow_mut().insert(id, Rc::clone(inner)));
+        id
+    }
+
+    /// Take the kept test inner out again and drop it.
+    fn drop_test_inner(id: u64) {
+        TEST_INNERS.with(|inners| inners.borrow_mut().remove(&id));
+    }
+
+    /// A Send pace calls `on_frame` once with the right size and
+    /// leaves no timer: a still screen has no timer (plan P5).
+    #[test]
+    fn a_send_pace_sends_one_frame_and_leaves_no_timer() {
+        on_thread(move || {
+            let (inner, frames) = test_inner(30);
+            let bytes = vec![0u8; 8 * 6 * 4];
+            let surf = test_surface(8, 6, &bytes);
+            inner
+                .screen
+                .borrow_mut()
+                .created(Instant::now(), &surf, &[])
+                .expect("create");
+            inner.screen.borrow_mut().marked(true);
+            inner
+                .screen
+                .borrow_mut()
+                .invalidated(test_full(8, 6), &surf)
+                .expect("invalidate");
+            pump(&inner);
+            let frame = frames.recv_timeout(Duration::from_millis(100)).expect("a frame went out");
+            assert_eq!((frame.width, frame.height), (8, 6));
+            assert_eq!(frame.rgba.len(), 8 * 6 * 4);
+            // A still screen owes nothing: no pace timer runs.
+            pump(&inner);
+            assert!(frames.try_recv().is_err(), "a still screen sent twice");
+            assert!(inner.pace.borrow().is_none(), "a still screen kept a timer");
+            // And nothing comes later either. No timer runs, so the
+            // sleep cannot wake anything on this thread.
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(frames.try_recv().is_err());
+        });
+    }
+
+    /// Two changes within one frame interval at 10 fps: the second
+    /// frame comes about 100 ms later by the timer, once, and then
+    /// the slot is empty.
+    #[test]
+    fn two_changes_in_one_interval_wait_for_the_pace_timer() {
+        // Both changes and both pumps happen in one closure on the
+        // `spice-glib` thread; the inner stays alive in the thread's
+        // map while the test thread waits for the timer's frame.
+        let (frames, key) = on_thread(move || {
+            let (inner, frames) = test_inner(10);
+            let key = keep_test_inner(&inner);
+            let bytes = vec![0u8; 8 * 6 * 4];
+            let surf = test_surface(8, 6, &bytes);
+            let now = Instant::now();
+            inner.screen.borrow_mut().created(now, &surf, &[]).expect("create");
+            inner.screen.borrow_mut().marked(true);
+            inner
+                .screen
+                .borrow_mut()
+                .invalidated(test_full(8, 6), &surf)
+                .expect("invalidate");
+            pump(&inner);
+            let first = frames.recv_timeout(Duration::from_millis(100)).expect("the first frame");
+            assert_eq!((first.width, first.height), (8, 6));
+            // The second change lands within the interval: it waits
+            // for the pace timer and no frame goes out at once.
+            inner
+                .screen
+                .borrow_mut()
+                .invalidated(test_full(8, 6), &surf)
+                .expect("invalidate");
+            pump(&inner);
+            assert!(
+                frames.try_recv().is_err(),
+                "a frame went out inside the interval"
+            );
+            assert!(
+                inner.pace.borrow().is_some(),
+                "the second change armed no pace timer"
+            );
+            (frames, key)
+        });
+        // The second frame comes by the timer, not at once.
+        let armed = Instant::now();
+        let second = frames.recv_timeout(WAIT).expect("the second frame");
+        assert_eq!((second.width, second.height), (8, 6));
+        let elapsed = armed.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "the second frame came after {elapsed:?}, not by the ~100 ms timer"
+        );
+        // Once: nothing more comes.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(frames.try_recv().is_err(), "a third frame went out");
+        // The slot is empty again, and the inner goes.
+        on_thread(move || {
+            let inner = TEST_INNERS
+                .with(|inners| inners.borrow().get(&key).cloned())
+                .expect("the test inner");
+            assert!(inner.pace.borrow().is_none(), "the pace timer stayed armed");
+            drop_test_inner(key);
+        });
+    }
+
+    /// After `begin_close` pump sends nothing and the timer is gone.
+    #[test]
+    fn after_begin_close_pump_sends_nothing_and_the_timer_is_gone() {
+        on_thread(move || {
+            let (inner, frames) = test_inner(10);
+            let bytes = vec![0u8; 8 * 6 * 4];
+            let surf = test_surface(8, 6, &bytes);
+            let now = Instant::now();
+            inner.screen.borrow_mut().created(now, &surf, &[]).expect("create");
+            inner.screen.borrow_mut().marked(true);
+            inner
+                .screen
+                .borrow_mut()
+                .invalidated(test_full(8, 6), &surf)
+                .expect("invalidate");
+            pump(&inner);
+            let _first = frames.recv_timeout(Duration::from_millis(100)).expect("the first frame");
+            // A second change arms the pace timer, then the session
+            // closes: the timer goes with it.
+            inner
+                .screen
+                .borrow_mut()
+                .invalidated(test_full(8, 6), &surf)
+                .expect("invalidate");
+            pump(&inner);
+            assert!(inner.pace.borrow().is_some(), "the pace timer was not armed");
+            begin_close(&inner);
+            assert!(
+                inner.pace.borrow().is_none(),
+                "begin_close left the pace timer running"
+            );
+            // pump after the close sends nothing, and the cancelled
+            // timer never fires. No source is pending, so the sleep
+            // cannot wake anything on this thread.
+            pump(&inner);
+            assert!(frames.try_recv().is_err());
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(frames.try_recv().is_err(), "a frame came after the close");
+        });
     }
 }
