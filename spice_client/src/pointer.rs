@@ -10,7 +10,7 @@
 use crate::picture::Rect;
 
 /// The largest accepted side of a pointer shape, in pixels (plan C5).
-const MAX_SIDE: i32 = 512;
+pub(crate) const MAX_SIDE: i32 = 512;
 
 /// One pointer shape the server sent: tightly packed RGBA, top row first.
 #[derive(Debug, Clone)]

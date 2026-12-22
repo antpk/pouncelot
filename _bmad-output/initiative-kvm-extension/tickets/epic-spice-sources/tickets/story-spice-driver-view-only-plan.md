@@ -125,7 +125,7 @@ Task 3 (`lib.rs`, `session.rs`: target, errors, provider, session wiring, pacing
 
 - [x] 3a. `target.rs`: `SpiceTarget`, `SpiceError`, and the checks before connecting. The CA file is read once and parsed with `rustls-pki-types`, at least one certificate. L5, T4.
 - [x] 3b. `pacing.rs`: when a frame may go out, with the time as an argument. P4, P5, P6.
-- [ ] 3c. `surface.rs`: reading the library's primary surface and pointer shape through the raw struct, the only `unsafe` in the crate. P7, C5.
+- [x] 3c. `surface.rs`: reading the library's primary surface and pointer shape through the raw struct, the only `unsafe` in the crate. P7, C5.
 - [ ] 3d. `session.rs`: connecting, channel events to errors, the 15 s and 10 s limits, teardown. No picture yet. Tests on local TCP listeners: E1, E2 with a shortened limit, D1 (silent listener, plain and TLS, dropped at 0, 1, 5 and 50 ms: weak references dead, listener sees the close); with `port` and `tls_port` both set the plain listener sees no connection.
 - [ ] 3e. `session.rs`: display and cursor signals into the picture, pointer and pacing, frames out. P1-P4, P8, P9, C1-C6.
 - [ ] 3f. `lib.rs`: `SpiceProvider`, `SpiceErrorHandle`, `Drop` within 300 ms; captured log output never holds the password.

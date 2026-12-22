@@ -11,10 +11,18 @@
 //! the screen as RGBA8 and checks every size and buffer the server sends
 //! before it is touched. The GLib session wiring comes with task 2.
 
+// The library's raw structs are read only in `surface`, which checks
+// every size and pointer before it makes a slice.
+#![deny(unsafe_code)]
+
 pub mod glib_thread;
 // Task 3e wires pacing into the session; nothing uses it until then.
 #[allow(dead_code)]
 mod pacing;
 pub mod picture;
 pub mod pointer;
+// The only module with `unsafe`; task 3e wires it into the session, so
+// nothing uses it until then.
+#[allow(unsafe_code, dead_code)]
+mod surface;
 pub mod target;

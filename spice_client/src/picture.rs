@@ -10,9 +10,9 @@
 //! is an error, never a panic (release builds abort on panic).
 
 /// The largest accepted side of a screen, in pixels (plan P9).
-const MAX_SIDE: u32 = 8192;
+pub(crate) const MAX_SIDE: u32 = 8192;
 /// The largest accepted pixel count of a screen (plan P9).
-const MAX_PIXELS: u64 = 8_294_400;
+pub(crate) const MAX_PIXELS: u64 = 8_294_400;
 
 /// The pixel format of a SPICE display surface (plan P7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
