@@ -300,10 +300,6 @@ pub struct ClipboardWorker {
     abandoned: Vec<(ClipboardSlot, JoinHandle<()>)>,
     warned_abandoned: bool,
     warned_unavailable: bool,
-    /// K4: the last copy-worker open failed. The cut chord is consumed until
-    /// the next modal opens (which pre-warms and clears the flag), so the
-    /// failure is not re-probed for every key press.
-    copy_open_failed: bool,
     stuck_threshold: Duration,
 }
 
@@ -316,7 +312,6 @@ impl ClipboardWorker {
             abandoned: Vec::new(),
             warned_abandoned: false,
             warned_unavailable: false,
-            copy_open_failed: false,
             stuck_threshold: STUCK_THRESHOLD,
         }
     }
@@ -343,11 +338,20 @@ impl ClipboardWorker {
         self.paste.worker.is_some() || self.copy.worker.is_some()
     }
 
-    /// K4: whether a cut cannot use the clipboard right now — the last
-    /// copy-worker open failed, or the abandoned cap is reached. While the
-    /// first open is still running the clipboard counts as usable.
-    pub fn copy_unusable(&self) -> bool {
-        self.copy_open_failed || self.live_abandoned() >= MAX_ABANDONED_WORKERS
+    /// K4/L1b: whether a cut may push `Event::Cut` right now. True only
+    /// when the copy worker has opened (the factory returned Ok), has no
+    /// job in flight, its thread is still alive, and no newer text waits in
+    /// `next`. While the first open is still running — and after it failed,
+    /// which retires the worker — this is false, so the cut chord is
+    /// consumed and the field keeps its text instead of losing it.
+    pub fn cut_ready(&self) -> bool {
+        if self.copy.next.is_some() {
+            return false;
+        }
+        self.copy
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.opened.load(Ordering::SeqCst) && !w.job_sent && !w.join.is_finished())
     }
 
     /// K4: start the copy worker when a modal opens (plan K4). The factory
@@ -358,7 +362,6 @@ impl ClipboardWorker {
     /// a job) is replaced here, within the abandoned cap (L1a).
     pub fn prewarm_copy(&mut self) {
         self.reap_abandoned();
-        self.copy_open_failed = false;
         if self.is_stuck(&self.copy.worker) && self.live_abandoned() < MAX_ABANDONED_WORKERS {
             self.abandon(ClipboardSlot::Copy);
         }
@@ -613,9 +616,10 @@ impl ClipboardWorker {
     /// Poll one reply without blocking, from either slot. Returns `None`
     /// when nothing arrived. The caller validates the token and acts on it.
     /// Side effects of the reply happen here: a `Set` reply flushes the
-    /// queued `next` text (K1), a failed copy open marks the clipboard
-    /// unusable until the next modal opens (K4), and the first failed open
-    /// warns once (plan D6).
+    /// queued `next` text (K1), and the first failed open warns once
+    /// (plan D6). A failed copy open needs no flag: the worker is retired
+    /// here, so [`ClipboardWorker::cut_ready`] stays false until the next
+    /// pre-warm opens a fresh one (L1b).
     pub fn poll_reply(&mut self) -> Option<ClipboardReply> {
         let reply = match Self::poll_slot(&mut self.paste.worker) {
             Some(reply) => Some(reply),
@@ -635,11 +639,6 @@ impl ClipboardWorker {
                         self.warned_unavailable = true;
                     } else {
                         debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
-                    }
-                    if *slot == ClipboardSlot::Copy {
-                        // K4: consume the cut chord until the next modal
-                        // opens (which pre-warms and clears the flag).
-                        self.copy_open_failed = true;
                     }
                 }
                 ClipboardReply::Paste { .. } => {}
@@ -1351,31 +1350,33 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_opens_the_copy_slot_and_marks_failures() {
-        // K4: the modal open pre-warms the copy worker; a failed open comes
-        // back as a reply and marks the clipboard unusable until the next
-        // pre-warm retries.
+    fn prewarm_opens_the_copy_slot_and_a_failed_open_keeps_cut_unready() {
+        // K4/L1b: the modal open pre-warms the copy worker; a failed open
+        // comes back as a reply and retires the worker. A cut is ready only
+        // when the worker has opened and is idle, so while the open runs —
+        // and after it failed — the cut chord stays consumed.
         let factory: BackendFactory =
             Arc::new(|| Err(ClipboardError::Unavailable("no display".to_string())));
         let mut worker = ClipboardWorker::new(factory);
-        assert!(!worker.copy_unusable());
+        assert!(!worker.cut_ready(), "no worker yet: a cut is not ready");
         worker.prewarm_copy();
+        assert!(!worker.cut_ready(), "the cut stays consumed while the open runs");
         match poll_until(&mut worker, 200) {
             Some(ClipboardReply::OpenFailed { slot, .. }) => {
                 assert_eq!(slot, ClipboardSlot::Copy);
             }
             other => panic!("expected an OpenFailed reply, got {other:?}"),
         }
-        assert!(worker.copy_unusable(), "the failed open must consume the cut chord");
-        // The next modal open pre-warms again: the flag clears, the open is
-        // retried (and fails again here).
+        assert!(!worker.cut_ready(), "the failed open must keep the cut chord consumed");
+        // The next modal open pre-warms again: the open is retried (and
+        // fails again here); the cut stays consumed while it runs.
         worker.prewarm_copy();
-        assert!(!worker.copy_unusable(), "pre-warm clears the flag while the open runs");
+        assert!(!worker.cut_ready(), "the cut stays consumed while the re-probe open runs");
         match poll_until(&mut worker, 200) {
             Some(ClipboardReply::OpenFailed { .. }) => {}
             other => panic!("expected an OpenFailed reply, got {other:?}"),
         }
-        assert!(worker.copy_unusable());
+        assert!(!worker.cut_ready());
     }
 
     #[test]
@@ -1475,6 +1476,61 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         worker.reap_abandoned();
         assert_eq!(worker.live_abandoned(), 0, "the released thread finishes");
+    }
+
+    /// A backend whose `set_text` blocks on a one-shot receiver, so a copy
+    /// stays in flight until the test releases it (L1b).
+    #[derive(Clone)]
+    struct BlockingSetBackend {
+        unblock: Arc<Mutex<Option<Receiver<()>>>>,
+    }
+
+    impl ClipboardBackend for BlockingSetBackend {
+        fn get_text(&mut self) -> Result<String, ClipboardError> {
+            Err(ClipboardError::NoText)
+        }
+
+        fn set_text(&mut self, _text: &str) -> Result<(), ClipboardError> {
+            // Take the one-shot blocker without holding the lock across the
+            // wait, then block like a slow clipboard owner.
+            let blocker = self.unblock.lock().expect("blocking backend lock").take();
+            if let Some(rx) = blocker {
+                let _ = rx.recv();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_running_set_text_keeps_cut_unready_until_the_reply_lands() {
+        // L1b: while a set_text is still running the copy worker has a job
+        // in flight, so cut_ready() is false and the cut chord is consumed;
+        // once the reply is polled the worker is idle again and the cut is
+        // ready.
+        let (tx, rx) = mpsc::channel::<()>();
+        let backend = BlockingSetBackend {
+            unblock: Arc::new(Mutex::new(Some(rx))),
+        };
+        let factory: BackendFactory = Arc::new(move || Ok(Box::new(backend.clone())));
+        let mut worker = ClipboardWorker::new(factory);
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        assert!(worker.cut_ready(), "an opened idle worker is ready for a cut");
+        assert!(worker.request_set_text(ClipboardText::new("cut".to_string()), token(1)));
+        assert!(!worker.cut_ready(), "a set_text still running keeps the cut unready");
+        // The worker blocks in set_text: no reply arrives while it runs.
+        for _ in 0..50 {
+            worker.poll_reply();
+            assert!(!worker.cut_ready(), "the copy is still in flight");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Release the blocker: the Set reply lands and the worker is idle.
+        drop(tx);
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a set reply, got {other:?}"),
+        }
+        assert!(worker.cut_ready(), "the cut is ready again after the reply");
     }
 
     #[test]

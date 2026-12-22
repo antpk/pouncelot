@@ -1168,16 +1168,18 @@ impl WindowManager {
                         self.pending_egui_events.push(egui::Event::Copy);
                     }
                     ClipboardChord::Cut => {
-                        // K4: egui deletes the selection before the text
-                        // reaches the clipboard. When the clipboard cannot
-                        // be used — the last open failed, or the abandoned
-                        // cap is reached — the cut would lose the text, so
-                        // the chord is consumed without Event::Cut. The
-                        // next modal open re-probes (pre-warm).
-                        if self.clipboard.copy_unusable() {
-                            debug!("Clipboard: cut chord consumed — the clipboard is unusable");
-                        } else {
+                        // K4/L1b: egui deletes the selection before the
+                        // text reaches the clipboard. A cut is only safe
+                        // when the copy worker has opened and is idle
+                        // (`cut_ready`); while the first open is still
+                        // running — or after it failed — the chord is
+                        // consumed without Event::Cut, so the field keeps
+                        // its text. The next modal open re-probes
+                        // (pre-warm).
+                        if self.clipboard.cut_ready() {
                             self.pending_egui_events.push(egui::Event::Cut);
+                        } else {
+                            debug!("Clipboard: cut chord consumed — the clipboard is not ready for a cut");
                         }
                     }
                 }
@@ -1287,9 +1289,10 @@ impl WindowManager {
                 false
             }
             ClipboardReply::OpenFailed { slot, error } => {
-                // K1/K4: the worker could not open the clipboard. The
-                // warn-once log and the cut-chord flag live in the worker
-                // (poll_reply); here the reply only needs a trace.
+                // K1: the worker could not open the clipboard. The warn-once
+                // log lives in the worker (poll_reply); here the reply only
+                // needs a trace. A cut stays consumed until the next
+                // pre-warm opens a fresh worker (L1b).
                 debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
                 false
             }
@@ -8435,6 +8438,9 @@ mod tests {
         // Shift released first; repeats and the release are swallowed.
         let mut wm = wm_with_fake_clipboard();
         wm.open_settings_panel(Section::Display);
+        // L1b: the cut chord only lands while the copy worker is opened
+        // and idle; wait for the pre-warm before pressing.
+        assert!(wait_cut_ready(&mut wm), "the pre-warmed worker is ready for a cut");
         wm.pending_egui_events.clear();
         let shift = crate::input::ModifiersState::new(true, false, false, false);
         let plain = crate::input::ModifiersState::new(false, false, false, false);
@@ -8612,11 +8618,12 @@ mod tests {
 
     #[test]
     fn cut_is_consumed_when_the_clipboard_cannot_open() {
-        // K4: egui deletes the selection before the cut text reaches the
-        // clipboard. When the open failed, the cut chord is consumed
-        // without Event::Cut — the text stays selected. The next modal
-        // open re-probes; while that open runs the clipboard counts as
-        // usable, so the cut works again.
+        // K4/L1b: egui deletes the selection before the cut text reaches
+        // the clipboard. A cut is only pushed when the copy worker has
+        // opened and is idle (`cut_ready`); while the first open runs —
+        // and after it failed — the cut chord is consumed without
+        // Event::Cut, so the field keeps its text. The next modal open
+        // re-probes; once that open completes the cut works again.
         use std::sync::atomic::{AtomicUsize, Ordering};
         let opens = Arc::new(AtomicUsize::new(0));
         let factory: crate::clipboard::BackendFactory = {
@@ -8637,26 +8644,31 @@ mod tests {
         wm.kvm_active = false;
         wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
         wm.clipboard.prewarm_copy();
-        // The failed open comes back as a reply; poll it in.
+        // Wait for the first failed open: count the factory calls and poll
+        // until the OpenFailed reply has retired the worker — cut_ready()
+        // is false both while the open runs and after it failed.
         for _ in 0..500 {
             wm.poll_clipboard();
-            if wm.clipboard.copy_unusable() {
+            if opens.load(Ordering::SeqCst) >= 1 && !wm.clipboard.has_live_worker() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(wm.clipboard.copy_unusable(), "the failed open is known");
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "the first open ran");
+        assert!(!wm.clipboard.has_live_worker(), "the failed open retires the worker");
+        assert!(!wm.clipboard.cut_ready(), "the failed open keeps the cut chord consumed");
 
         // Opening a modal re-probes — and fails again (the second open).
         wm.open_settings_panel(Section::Display);
         for _ in 0..500 {
             wm.poll_clipboard();
-            if wm.clipboard.copy_unusable() {
+            if opens.load(Ordering::SeqCst) >= 2 && !wm.clipboard.has_live_worker() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(wm.clipboard.copy_unusable());
+        assert_eq!(opens.load(Ordering::SeqCst), 2, "the re-probe open ran");
+        assert!(!wm.clipboard.cut_ready(), "the second failed open keeps the cut chord consumed");
 
         // The cut chord is consumed: no Event::Cut, so egui keeps the
         // selection. Its release closes the cycle.
@@ -8682,15 +8694,16 @@ mod tests {
         assert!(wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Copy)));
         wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None);
 
-        // Closing and reopening re-probes: the third open succeeds, the
-        // flag clears, and while the open runs the clipboard counts as
-        // usable — the cut chord works again.
+        // Closing and reopening re-probes: the third open succeeds. The
+        // cut chord only works again once that open has completed — wait
+        // for `cut_ready()` instead of assuming the cut lands while the
+        // open still runs.
         let close_action = wm.settings_panel.request_close();
         wm.apply_panel_action(close_action);
         wm.open_settings_panel(Section::Display);
         assert!(
-            !wm.clipboard.copy_unusable(),
-            "the reopen re-probes; usable while the open runs"
+            wait_cut_ready(&mut wm),
+            "once the third open completes the cut is ready again"
         );
         wm.pending_egui_events.clear();
         wm.input_manager_mut().update_modifiers(shift);
@@ -8732,6 +8745,20 @@ mod tests {
             Some(&winit::keyboard::Key::Character(logical.into())),
             Some(logical),
         )
+    }
+
+    /// Poll the clipboard worker until a cut is ready (bounded wait): the
+    /// cut chord needs an opened, idle copy worker with nothing queued
+    /// (L1b).
+    fn wait_cut_ready(wm: &mut WindowManager) -> bool {
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            if wm.clipboard.cut_ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wm.clipboard.cut_ready()
     }
 
     /// Poll until a paste event lands (bounded wait).
@@ -8889,10 +8916,57 @@ mod tests {
         ));
 
         wm.pending_egui_events.clear();
+        // L1b: the cut chord only lands while the copy worker is opened
+        // and idle; the panel open pre-warmed it — wait for that, then cut.
+        assert!(wait_cut_ready(&mut wm), "the pre-warmed worker is ready for a cut");
         assert!(chord_press(&mut wm, KeyCode::KeyX, "x"), "the chord consumed the press");
         assert!(
             wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
             "Ctrl+X pushes Event::Cut"
+        );
+    }
+
+    #[test]
+    fn cut_during_a_blocked_open_is_consumed_and_works_after_it() {
+        // L1b: while the copy worker's open is blocked the cut chord is
+        // consumed — no Event::Cut, so the field keeps its text. Once the
+        // open completes and `cut_ready()` turns true, the next Ctrl+X
+        // pushes Event::Cut.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // The closure must be Send + Sync: hold the receiver in a Mutex.
+        let rx = std::sync::Mutex::new(Some(rx));
+        let factory: crate::clipboard::BackendFactory = Arc::new(move || {
+            // The open blocks until the test releases it.
+            let blocker = rx.lock().expect("factory lock").take();
+            if let Some(rx) = blocker {
+                let _ = rx.recv();
+            }
+            Ok(Box::new(crate::clipboard::FakeClipboard::empty()))
+        });
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        wm.open_settings_panel(Section::Sources);
+        // The open is blocked: the cut chord is consumed, no Event::Cut.
+        wm.pending_egui_events.clear();
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let x = winit::keyboard::Key::Character("x".into());
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyX), Some(&x), Some("x")));
+        assert!(
+            !wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "a cut during the blocked open is consumed: {:?}",
+            wm.pending_egui_events
+        );
+        // Release the factory; once the worker has opened, the cut works.
+        drop(tx);
+        assert!(wait_cut_ready(&mut wm), "the open completed: the cut is ready");
+        wm.pending_egui_events.clear();
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyX), Some(&x), Some("x")));
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "after the open the cut chord pushes Event::Cut"
         );
     }
 
