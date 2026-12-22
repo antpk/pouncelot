@@ -296,6 +296,11 @@ impl Translator {
                     self.slot.clear_held_keys(self.gen);
                 }
                 RemoteInput::ReleaseAll => {
+                    // A button release sends the library's position with it.
+                    let mask = self.held_mask();
+                    if mask != 0 {
+                        self.place(&mut calls, mode, shown, mask);
+                    }
                     self.push_start_releases(&mut calls);
                     self.slot.clear_held(self.gen);
                 }
@@ -576,6 +581,11 @@ mod tests {
         t.placed = false;
         let calls =
             t.translate(vec![RemoteInput::Wheel { notches: 1 }], PointerMode::Absolute, SHOWN_M1);
+        assert!(matches!(calls[0], Call::Position { mask: 1, .. }), "{calls:?}");
+        // So must one placed before everything is released, or the library
+        // would send the pointer to 0,0 with the button.
+        t.placed = false;
+        let calls = t.translate(vec![RemoteInput::ReleaseAll], PointerMode::Absolute, SHOWN_M1);
         assert!(matches!(calls[0], Call::Position { mask: 1, .. }), "{calls:?}");
     }
 
