@@ -435,7 +435,7 @@ impl ConfigDevice {
                 }
             },
             // Capture and GameStream keep the bare id; None without one.
-            _ => id.map(str::to_string),
+            SourceKind::Capture | SourceKind::GameStream(_) => id.map(str::to_string),
         }
     }
 
