@@ -11,5 +11,6 @@
 //! the screen as RGBA8 and checks every size and buffer the server sends
 //! before it is touched. The GLib session wiring comes with task 2.
 
+pub mod glib_thread;
 pub mod picture;
 pub mod pointer;

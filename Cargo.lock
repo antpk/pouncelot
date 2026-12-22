@@ -4184,6 +4184,8 @@ dependencies = [
 name = "spice_client"
 version = "0.1.0"
 dependencies = [
+ "glib",
+ "log",
  "thiserror 2.0.18",
 ]
 

@@ -8,3 +8,6 @@ description = "SPICE source driver (epic 10, ticket 4): kept RGBA screen picture
 [dependencies]
 # Same version as vnc_client uses.
 thiserror = "2.0"
+# The SPICE library needs GLib's default main context (plan task 2).
+glib = "0.22"
+log = "0.4"
