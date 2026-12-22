@@ -135,7 +135,7 @@ Task 3 (`lib.rs`, `session.rs`: target, errors, provider, session wiring, pacing
 - [x] 3f. `lib.rs`: `SpiceProvider`, `SpiceErrorHandle`, `Drop` within 300 ms; captured log output never holds the password.
 Task 4, `spice_client/tests/qemu.rs`, `#[ignore]`, each test with its own QEMU on free ports, killed on every exit path; certificates from the `openssl` command in a temp folder. The guest takes commands on its second serial port (`fill`, `animate`, `resize`, see `init.c`). P1 against a QMP `screendump` with `streaming-video=off,jpeg-wan-compression=never,zlib-glz-wan-compression=never`; P3 with `resize`; P5: first frame, 1 s without any, then `fill` gives one; P6 and P11 with `animate`, P11 with `streaming-video=all`; C1 by QMP `input-send-event`, magenta at the new place and the ramp back at the old; L1-L4; T1-T3, T5; E3; D1; D2 with two QEMUs, since a SPICE server drops its first client when a second connects.
 
-- [ ] 4a. The harness (start, wait for the guest, QMP, guest commands, kill on every exit path) and P1, P3, P5.
+- [x] 4a. The harness (start, wait for the guest, QMP, guest commands, kill on every exit path) and P1, P3, P5.
 - [ ] 4b. P6 and P11 with `animate`, C1 with QMP moves, D1 while connected, E3 when QEMU is killed.
 - [ ] 4c. Passwords and TLS: L1-L4, T1-T3, T5; D2 with two QEMUs.
 
@@ -149,3 +149,4 @@ Task 4, `spice_client/tests/qemu.rs`, `#[ignore]`, each test with its own QEMU o
 ## Change Log
 
 - 2026-12-22: plan reviews by Helium and Opus folded in (matrix P3, P4, P8, P11, P12, C1, C2, C5, L5, T2, T4, T5, E2, E3, D1; the library rules; tests). This was before any building and before the owner had seen the plan, so the intent block was still a draft; C2 changes what the ticket author expected and is listed for the owner.
+- 2026-12-22: P4 made stricter so that P3 holds. The first QEMU test showed that QEMU sends an invalidate while the new surface is still black, 24 ms before the picture. An invalidate now makes a surface ready only when the shown area has a pixel that is not black; a screen that stays black is shown after the 100 ms.

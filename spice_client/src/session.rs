@@ -1140,7 +1140,7 @@ mod tests {
     fn a_send_pace_sends_one_frame_and_leaves_no_timer() {
         on_thread(move || {
             let (inner, frames) = test_inner(30);
-            let bytes = vec![0u8; 8 * 6 * 4];
+            let bytes = vec![90u8; 8 * 6 * 4];
             let surf = test_surface(8, 6, &bytes);
             inner
                 .screen
@@ -1179,7 +1179,7 @@ mod tests {
         let (frames, key) = on_thread(move || {
             let (inner, frames) = test_inner(10);
             let key = keep_test_inner(&inner);
-            let bytes = vec![0u8; 8 * 6 * 4];
+            let bytes = vec![90u8; 8 * 6 * 4];
             let surf = test_surface(8, 6, &bytes);
             let now = Instant::now();
             inner.screen.borrow_mut().created(now, &surf, &[]).expect("create");
@@ -1237,7 +1237,7 @@ mod tests {
     fn after_begin_close_pump_sends_nothing_and_the_timer_is_gone() {
         on_thread(move || {
             let (inner, frames) = test_inner(10);
-            let bytes = vec![0u8; 8 * 6 * 4];
+            let bytes = vec![90u8; 8 * 6 * 4];
             let surf = test_surface(8, 6, &bytes);
             let now = Instant::now();
             inner.screen.borrow_mut().created(now, &surf, &[]).expect("create");
@@ -1283,7 +1283,7 @@ mod tests {
     fn emitted_cursor_signals_reach_the_screen_and_the_pacing() {
         on_thread(move || {
             let (inner, frames) = test_inner(10);
-            let bytes = vec![0u8; 8 * 6 * 4];
+            let bytes = vec![90u8; 8 * 6 * 4];
             let surf = test_surface(8, 6, &bytes);
             inner.screen.borrow_mut().created(Instant::now(), &surf, &[]).expect("create");
             inner.screen.borrow_mut().marked(true);

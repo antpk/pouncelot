@@ -258,6 +258,23 @@ impl Picture {
         }
     }
 
+    /// Whether any pixel of the shown area is not black.
+    pub fn has_content(&self) -> bool {
+        let shown = self.shown;
+        let stride = self.width as usize * 4;
+        let left = shown.x as usize * 4;
+        // `shown` is always inside the picture, as in `shown_rgba`.
+        self.rgba
+            .chunks_exact(stride)
+            .skip(shown.y as usize)
+            .take(shown.height as usize)
+            .any(|row| {
+                row[left..left + shown.width as usize * 4]
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[..3] != [0, 0, 0])
+            })
+    }
+
     /// A tightly packed RGBA copy of the shown area (plan P8).
     ///
     /// When the whole surface is shown this is one plain copy of the buffer;

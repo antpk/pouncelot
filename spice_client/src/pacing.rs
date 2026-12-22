@@ -87,11 +87,16 @@ impl Pacer {
     /// An invalidate rectangle arrived. `visible` says whether it touches
     /// the shown area (plan P8): an invisible one still counts towards
     /// being ready, but owes no frame of its own.
-    pub(crate) fn invalidated(&mut self, visible: bool) {
-        self.invalidated = true;
+    pub(crate) fn invalidated(&mut self, visible: bool, content: bool) {
+        self.invalidated |= content;
         if visible {
             self.dirty = true;
         }
+    }
+
+    /// Whether the surface still has to show that it is ready (plan P4).
+    pub(crate) fn waits_for_content(&self) -> bool {
+        !self.ready
     }
 
     /// The shown picture changed where it is stale: the pointer moved
@@ -154,7 +159,7 @@ mod tests {
         let mut pacer = Pacer::new(30);
         let now = t0();
         pacer.surface_created(now);
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         // An invalidate is not enough while the surface is unmarked.
         assert_eq!(pacer.next(now), Pace::Idle);
         assert_eq!(pacer.next(now + Duration::from_secs(5)), Pace::Idle);
@@ -171,7 +176,7 @@ mod tests {
         pacer.set_marked(true);
         // 10 ms after the create: no invalidate yet, so the frame waits.
         assert_eq!(pacer.next(now), Pace::Wait(now + READY_DELAY));
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         // The invalidate makes the surface ready at once.
         assert_eq!(pacer.next(now), Pace::Send);
         pacer.sent(now);
@@ -196,7 +201,7 @@ mod tests {
         let now = t0();
         pacer.surface_created(now);
         pacer.set_marked(true);
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         assert_eq!(pacer.next(now), Pace::Send);
         pacer.sent(now);
         // Plan P3: destroy, then create the new surface. The mark stays.
@@ -219,7 +224,7 @@ mod tests {
         assert_eq!(pacer.next(now), Pace::Idle);
         // Even a marked, invalidated, dirty state sends nothing.
         pacer.set_marked(true);
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         pacer.changed();
         assert_eq!(pacer.next(now), Pace::Idle);
     }
@@ -230,7 +235,7 @@ mod tests {
         let now = t0();
         pacer.surface_created(now);
         pacer.set_marked(true);
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         assert_eq!(pacer.next(now), Pace::Send);
         pacer.sent(now);
         // Plan P5: nothing changes for a second — no frame, no timer.
@@ -246,7 +251,7 @@ mod tests {
         let now = t0();
         pacer.surface_created(now);
         pacer.set_marked(true);
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         let mut sent = 0;
         if pacer.next(now) == Pace::Send {
             pacer.sent(now);
@@ -284,15 +289,15 @@ mod tests {
         pacer.surface_created(now);
         pacer.set_marked(true);
         // The first frame goes out and clears dirty.
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         assert_eq!(pacer.next(now), Pace::Send);
         pacer.sent(now);
         // Plan P8: an invalidate wholly outside the shown area owes no
         // frame — but it still counts towards being ready.
-        pacer.invalidated(false);
+        pacer.invalidated(false, true);
         assert_eq!(pacer.next(now), Pace::Idle);
         // A visible change sends again after the interval.
-        pacer.invalidated(true);
+        pacer.invalidated(true, true);
         let later = now + Duration::from_millis(100);
         assert_eq!(pacer.next(later), Pace::Send);
     }
@@ -305,7 +310,7 @@ mod tests {
         let mut slow = Pacer::new(0);
         slow.surface_created(now);
         slow.set_marked(true);
-        slow.invalidated(true);
+        slow.invalidated(true, true);
         assert_eq!(slow.next(now), Pace::Send);
         slow.sent(now);
         slow.changed();
@@ -318,7 +323,7 @@ mod tests {
         let mut fast = Pacer::new(1000);
         fast.surface_created(now);
         fast.set_marked(true);
-        fast.invalidated(true);
+        fast.invalidated(true, true);
         assert_eq!(fast.next(now), Pace::Send);
         fast.sent(now);
         fast.changed();
@@ -343,5 +348,22 @@ mod tests {
         assert_eq!(pacer.next(now), Pace::Wait(now + READY_DELAY));
         assert_eq!(pacer.next(now + Duration::from_millis(99)), Pace::Wait(now + READY_DELAY));
         assert_eq!(pacer.next(now + READY_DELAY), Pace::Send);
+    }
+
+    #[test]
+    fn an_invalidate_without_content_does_not_make_the_surface_ready() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(30);
+        pacer.surface_created(now);
+        pacer.set_marked(true);
+        pacer.invalidated(true, false);
+        assert_eq!(pacer.next(now), Pace::Wait(now + READY_DELAY));
+        pacer.invalidated(true, true);
+        assert_eq!(pacer.next(now), Pace::Send);
+        // A screen that stays black is shown after the delay.
+        pacer.surface_created(now);
+        pacer.invalidated(true, false);
+        let later = now + READY_DELAY;
+        assert_eq!(pacer.next(later), Pace::Send);
     }
 }

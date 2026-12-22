@@ -106,7 +106,11 @@ impl Screen {
             ));
         }
         let visible = picture.update(rect, surface.format, surface.stride, surface.bytes)?;
-        self.pacer.invalidated(visible);
+        // Right after a mode change the server announces the new surface
+        // while it is still black (seen with QEMU): that is no content yet,
+        // and showing it would flash (plan P3).
+        let content = !self.pacer.waits_for_content() || picture.has_content();
+        self.pacer.invalidated(visible, content);
         Ok(())
     }
 
@@ -296,6 +300,11 @@ mod tests {
         screen.created(resized, &surf_new, &[]).expect("create");
         // Plan P4: the marked new surface waits for the ready delay
         // (100 ms) or an invalidate.
+        assert_eq!(screen.next(resized), Pace::Wait(resized + Duration::from_millis(100)));
+        // The server's first invalidate comes while it is still black.
+        let black = color_surface(10, 4, 0, 0, 0);
+        screen.created(resized, &surface(10, 4, true, &black), &[]).expect("create");
+        screen.invalidated(full(10, 4), &surface(10, 4, true, &black)).expect("invalidate");
         assert_eq!(screen.next(resized), Pace::Wait(resized + Duration::from_millis(100)));
         screen.invalidated(full(10, 4), &surf_new).expect("invalidate");
         assert_eq!(screen.next(resized), Pace::Send);
