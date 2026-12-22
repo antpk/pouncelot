@@ -14,7 +14,8 @@ use glib::object::ObjectExt as _;
 use glib::ControlFlow;
 use glib::Priority;
 use glib::SourceId;
-use remote_input::{ConnectionGuard, InputSlot, PointerMode};
+use remote_input::{ConnectionGuard, InputSlot, PointerMode, RemoteInput};
+use tokio::sync::mpsc::Receiver;
 use spice_client_glib::prelude::{Cast, ChannelExt, SocketExt};
 use spice_client_glib::{
     Channel, ChannelEvent, CursorChannel, DisplayChannel, InputsChannel, MainChannel, Session,
@@ -202,7 +203,6 @@ fn start_session(
         guard: RefCell::new(Some(guard)),
         translator: RefCell::new(Translator::new(Arc::clone(&slot), gen)),
         channel: RefCell::new(None),
-        rx: RefCell::new(None),
         state: Cell::new(InputState::Waiting),
     });
 
@@ -759,11 +759,64 @@ fn try_go_online(inner: &Rc<Inner>) {
     match input.slot.go_online(input.gen) {
         None => input_off(inner, "the input generation is stale"),
         Some(rx) => {
-            *input.rx.borrow_mut() = Some(rx);
             input.state.set(InputState::Online);
             log::debug!("the SPICE input is online");
+            // The drain task takes the receiver from here on (4b-1b).
+            drain_inputs(rx, Arc::clone(&input.slot), input.gen, Rc::downgrade(inner));
         }
     }
+}
+
+/// The drain task (story 10.5, task 4b-1b): every message the slot
+/// carries goes through the translator to the inputs channel, until
+/// the slot ends — its sender drops, so `recv` ends by itself — or
+/// the session closes. The future holds the receiver, the slot's arc
+/// and the generation, and a weak session reference; it upgrades that
+/// to an `Rc` only inside one step and never holds it across an await.
+fn drain_inputs(
+    mut rx: Receiver<RemoteInput>,
+    slot: Arc<InputSlot>,
+    gen: u64,
+    weak: Weak<Inner>,
+) {
+    glib::spawn_future_local(async move {
+        while let Some(first) = rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(msg) = rx.try_recv() {
+                batch.push(msg);
+            }
+            // Always, before anything else: without the note the
+            // slot's queue never drains and the window's pointer moves
+            // are refused for good once it is above half full (plan P8).
+            slot.note_received(gen, batch.len());
+            let Some(inner) = weak.upgrade() else {
+                break;
+            };
+            if inner.closed.get() {
+                break;
+            }
+            let Some(input) = inner.input.as_ref() else {
+                break;
+            };
+            if input.state.get() != InputState::Online {
+                break;
+            }
+            // No borrow is held during a call into the library; a
+            // missing mouse mode or picture skips the batch and the
+            // drain goes on.
+            let Some(main) = find_main_channel(&inner) else {
+                continue;
+            };
+            let Some(mode) = pointer_mode_of(main.mouse_mode()) else {
+                continue;
+ };
+            let Some(shown) = inner.screen.borrow().shown() else {
+                continue;
+            };
+            let calls = input.translator.borrow_mut().translate(batch, mode, shown);
+            apply(&inner, &calls);
+        }
+    });
 }
 
 /// One [`InputsChannel`] call for every [`Call`] (story 10.5, task 4b).

@@ -13,7 +13,6 @@ use remote_input::{
     coalesce, ConnectionGuard, InputSlot, PointerMode, RemoteInput, MODIFIERS, PAUSE,
 };
 use spice_client_glib::InputsChannel;
-use tokio::sync::mpsc::Receiver;
 
 use crate::picture::Rect;
 
@@ -23,8 +22,6 @@ const PAUSE_CODES: [u32; 2] = [0x21d, 0x45];
 
 /// One call on the inputs channel. `mask` is the button state after the
 /// call, SPICE order: left 1, middle 2, right 4.
-// The press variants are built by the drain task (4b-1b).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     KeyPress(u32),
@@ -50,8 +47,6 @@ pub(crate) enum Call {
 }
 
 /// Push the press calls for one held code; `PAUSE` is two.
-// Built by the drain task (4b-1b).
-#[allow(dead_code)]
 fn push_press(calls: &mut Vec<Call>, code: u32) {
     let codes = if code == PAUSE { &PAUSE_CODES[..] } else { std::slice::from_ref(&code) };
     for c in codes {
@@ -91,8 +86,6 @@ fn push_button_releases(calls: &mut Vec<Call>, mask: u8) {
 /// Push the button calls that take `old` to `new` (matrix M6): releases
 /// for the bits that went away, then presses for the new ones, lowest bit
 /// first, each carrying the mask after its own change.
-// Built by the drain task (4b-1b).
-#[allow(dead_code)]
 fn push_mask_change(calls: &mut Vec<Call>, old: u8, new: u8) {
     let mut rest = old;
     for bit in [1_u8, 2, 4] {
@@ -117,8 +110,6 @@ fn push_mask_change(calls: &mut Vec<Call>, old: u8, new: u8) {
 }
 
 /// A window-relative position and the window size it is relative to.
-// Built by the drain task (4b-1b).
-#[allow(dead_code)]
 struct WindowPos {
     x: u16,
     y: u16,
@@ -128,8 +119,6 @@ struct WindowPos {
 
 /// `shown.lo + min(v * shown.size / ref, shown.size - 1)` in i64 (matrix
 /// M1); `None` when the reference is 0 or the shown size degenerate.
-// Built by the drain task (4b-1b).
-#[allow(dead_code)]
 fn scale_axis(value: i64, ref_size: u16, shown_lo: i32, shown_size: i32) -> Option<i64> {
     if ref_size == 0 || shown_size <= 0 {
         return None;
@@ -148,8 +137,6 @@ pub(crate) struct Translator {
     placed: bool,
 }
 
-// The drain task (4b-1b) and the closing sequence (4d) use the rest.
-#[allow(dead_code)]
 impl Translator {
     pub(crate) fn new(slot: Arc<InputSlot>, gen: u64) -> Self {
         Self {
@@ -350,6 +337,8 @@ impl Translator {
 
     /// The stop-path releases: every held key, then the held buttons. The
     /// record is not cleared — a reconnect releases it again at `start`.
+    /// Unused until the closing sequence of task 4d.
+    #[allow(dead_code)]
     pub(crate) fn finish(&self) -> Vec<Call> {
         if self.slot.current_gen() != self.gen {
             return Vec::new();
@@ -389,8 +378,6 @@ pub(crate) struct InputSide {
     pub(crate) translator: RefCell<Translator>,
     /// The inputs channel, kept from `channel-new` on.
     pub(crate) channel: RefCell<Option<InputsChannel>>,
-    /// The receiver `go_online` made; the drain task takes it.
-    pub(crate) rx: RefCell<Option<Receiver<RemoteInput>>>,
     pub(crate) state: Cell<InputState>,
 }
 

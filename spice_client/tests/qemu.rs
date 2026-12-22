@@ -876,3 +876,130 @@ fn i1_input_comes_online_and_ends_with_the_provider() {
         }
     }
 }
+
+/// K1: a key sent through the slot reaches the guest (story 10.5,
+/// task 4b-1b): the drain task carries it to the inputs channel, and
+/// the guest logs the evdev code — 0x1e is 30, the code of `a`.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn k1_a_key_reaches_the_guest() {
+    let guest = Guest::start();
+    let (mut provider, slot, gen) = guest.connect_with_input();
+
+    // Go online as i1 does: frames keep the session going.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() {
+        assert!(Instant::now() < deadline, "the slot never came online");
+        let _ = provider.next_frame_rgba();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.pointer_mode() != PointerMode::Absolute {
+        assert!(
+            Instant::now() < deadline,
+            "the pointer mode never became absolute"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    slot.try_send(gen, RemoteInput::Key { code: 0x1e, down: true })
+        .expect("the online slot takes the press");
+    wait_for_serial(&guest, "KEY 30 1", Duration::from_secs(5));
+    slot.try_send(gen, RemoteInput::Key { code: 0x1e, down: false })
+        .expect("the online slot takes the release");
+    wait_for_serial(&guest, "KEY 30 0", Duration::from_secs(5));
+}
+
+/// Many moves: 200 pointer messages, one every 5 ms, are all accepted
+/// by the slot, and the last position reaches the guest (story 10.5,
+/// task 4b-1b). Without `note_received` in the drain task the slot's
+/// queue never drains: it stays above the half-full mark where the
+/// window's moves are refused, and once the channel is full the sends
+/// are refused too. The guest's last absolute events are exactly the
+/// scaled last position, so the final move really landed.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn many_moves() {
+    let guest = Guest::start();
+    let (mut provider, slot, gen) = guest.connect_with_input();
+
+    // The first picture, taken right after connecting the way c1 takes
+    // it, before the online wait below eats it. Its size is the guest's
+    // screen size, the reference the moves are relative to.
+    let first = frames_for(&mut provider, Duration::from_secs(2));
+    assert!(!first.is_empty(), "no first picture within 2 s");
+    let (w, h, _) = first[first.len() - 1];
+
+    // Go online as i1 does: frames keep the session going.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() {
+        assert!(Instant::now() < deadline, "the slot never came online");
+        let _ = provider.next_frame_rgba();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.pointer_mode() != PointerMode::Absolute {
+        assert!(
+            Instant::now() < deadline,
+            "the pointer mode never became absolute"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 200 moves, one every 5 ms: all accepted, and the queue stays
+    // below the half-full mark the window's moves are refused at.
+    let span_w = (w - 24) as u16;
+    let span_h = (h - 24) as u16;
+    let (mut lx, mut ly) = (0u16, 0u16);
+    for i in 0..200u16 {
+        lx = 12 + (i * 37) % span_w;
+        ly = 12 + (i * 53) % span_h;
+        slot.try_send(
+            gen,
+            RemoteInput::Pointer {
+                x: lx,
+                y: ly,
+                ref_w: w as u16,
+                ref_h: h as u16,
+            },
+        )
+        .unwrap_or_else(|err| panic!("move {i} at ({lx}, {ly}) was refused: {err:?}"));
+        let (queued, _) = slot.queue_load(gen).expect("the slot is still online");
+        assert!(
+            queued < 32,
+            "move {i}: the queue holds {queued} — the drain is not noting what it took"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The last position reaches the guest. The SPICE server scales a
+    // window pixel into the tablet's absolute range as
+    // pixel * 32767 / size (truncated; 32767 is the tablet's maximum),
+    // so the guest's last absolute events must be exactly that scaled
+    // value of the last position sent.
+    let (ex, ey) = (
+        i64::from(lx) * 32767 / i64::from(w),
+        i64::from(ly) * 32767 / i64::from(h),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&guest.serial).unwrap_or_default();
+        let last_abs = |axis: &str| {
+            let prefix = format!("ABS {axis} ");
+            log.lines()
+                .rev()
+                .find_map(|line| line.strip_prefix(&prefix).and_then(|v| v.trim().parse::<i64>().ok()))
+        };
+        let (vx, vy) = (last_abs("0"), last_abs("1"));
+        // The last move is unique in the sweep, so waiting for the
+        // guest's newest absolute events to be exactly the scaled last
+        // position also waits for that move to land; no earlier move
+        // carries these values.
+        if (vx, vy) == (Some(ex), Some(ey)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the guest's pointer never reached the last position ({ex}, {ey}); last ABS values {vx:?}, {vy:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
