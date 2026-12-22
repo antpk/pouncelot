@@ -2,7 +2,7 @@
 
 Each item: test first, see it fail, then fix.
 
-- [ ] **K1. Rework `ClipboardWorker`** (`windowing/src/clipboard.rs`). Faults today: the clipboard is opened on the event-loop thread (INV-1); a cut waiting behind a hung read is lost, and may be written much later over newer text; three slow reads switch the clipboard off for good; the first reply clears the state of a second job.
+- [x] **K1. Rework `ClipboardWorker`** (`windowing/src/clipboard.rs`). Faults today: the clipboard is opened on the event-loop thread (INV-1); a cut waiting behind a hung read is lost, and may be written much later over newer text; three slow reads switch the clipboard off for good; the first reply clears the state of a second job.
   - Two independent slots, `paste` and `copy`, each with its own thread, channels and **at most one job in flight**. The factory runs inside the thread, before its first job. A failure to open is sent back as a reply.
   - Paste slot: a request while one is in flight is ignored (D7); after `STUCK_THRESHOLD` it replaces the worker.
   - Copy slot: keep the text in flight and one `next` text (a newer copy replaces it). On the reply send `next`. On a new copy after `STUCK_THRESHOLD`, replace the worker and send the newest text. If the thread is gone, start a new one and send again.

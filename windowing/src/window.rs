@@ -1214,6 +1214,13 @@ impl WindowManager {
                 }
                 false
             }
+            ClipboardReply::OpenFailed { slot, error } => {
+                // K1/K4: the worker could not open the clipboard. The
+                // warn-once log and the cut-chord flag live in the worker
+                // (poll_reply); here the reply only needs a trace.
+                debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
+                false
+            }
         }
     }
 

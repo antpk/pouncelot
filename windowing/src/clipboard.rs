@@ -14,15 +14,25 @@
 //!   [`ClipboardText`] redacts its `Debug`, and nothing here ever logs the
 //!   text itself.
 //!
-//! A Wayland read has no timeout, so a worker blocked in one can leak. The
-//! worker replaces a request that has been in flight for longer than
-//! [`ClipboardWorker::stuck_threshold`] and keeps at most
-//! [`MAX_ABANDONED_WORKERS`] such leaked threads before refusing new requests
-//! with a single warning.
+//! The worker has two independent slots ([`ClipboardSlot`]): **paste** reads
+//! and **copy** writes, each with its own thread, channels and at most one
+//! job in flight, so a cut is never left waiting behind a hung read. The
+//! backend factory runs inside the thread, before its first job: a slow or
+//! failed open never touches the event loop, and a failure comes back as a
+//! [`ClipboardReply::OpenFailed`].
+//!
+//! A Wayland read has no timeout, so a worker blocked in one can leak. A slot
+//! request in flight for longer than [`ClipboardWorker::stuck_threshold`]
+//! replaces the worker: the abandoned thread gets a cancelled flag — checked
+//! before each job runs, so it never writes over newer text — its
+//! [`JoinHandle`] is kept until the thread finishes, and only the still-stuck
+//! threads count against [`MAX_ABANDONED_WORKERS`]; once they finish the cap
+//! opens again.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use log::{debug, warn};
@@ -37,7 +47,8 @@ pub const STUCK_THRESHOLD: Duration = Duration::from_secs(5);
 
 /// How many worker threads may be leaked by stuck clipboard reads before new
 /// requests are refused (plan D4). Wayland reads have no timeout, so an
-/// abandoned thread can stay blocked forever; this bounds the leak.
+/// abandoned thread can stay blocked forever; this bounds the leak. Only
+/// threads that are still stuck count — finished ones are reaped (K1).
 pub const MAX_ABANDONED_WORKERS: usize = 3;
 
 /// Clipboard text whose `Debug` never shows the content (INV-3: it may be a
@@ -140,7 +151,9 @@ impl ClipboardBackend for SystemClipboard {
 }
 
 /// Builds a fresh backend for a new worker thread. Production wraps
-/// [`SystemClipboard`]; tests inject a fake.
+/// [`SystemClipboard`]; tests inject a fake. The factory runs inside the
+/// worker thread, before its first job (K1), so it must not assume anything
+/// about the calling thread.
 pub type BackendFactory =
     Arc<dyn Fn() -> Result<Box<dyn ClipboardBackend>, ClipboardError> + Send + Sync>;
 
@@ -149,12 +162,536 @@ pub fn system_backend_factory() -> BackendFactory {
     Arc::new(|| Ok(Box::new(SystemClipboard::new()?)))
 }
 
+/// The two independent worker slots (K1): `Paste` reads, `Copy` writes. Each
+/// has its own thread, channels and at most one job in flight, so a cut is
+/// never left waiting behind a hung read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardSlot {
+    Paste,
+    Copy,
+}
+
+/// Identifies the context a clipboard request was made in, so a late reply
+/// can be dropped when that context has moved on (plan D5). Every field is
+/// public and free of secrets, so `Debug` is safe here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardToken {
+    /// Bumped every time a modal (settings panel or welcome page) opens or
+    /// closes; a close-and-reopen invalidates in-flight requests.
+    pub modal_session: u64,
+    /// The settings section open when the request was made.
+    pub section: Section,
+    /// The selected source row when the request was made.
+    pub source: usize,
+    /// The egui widget that had focus when the request was made.
+    pub focused: Option<egui::Id>,
+}
+
+/// Work handed to a slot thread. A slot carries at most one job at a time;
+/// the copy slot keeps its next text outside the channel (K1).
+#[derive(Debug)]
+enum SlotJob {
+    /// Read the clipboard and reply with its text.
+    Paste(ClipboardToken),
+    /// Put `text` on the clipboard (the result of an egui copy/cut).
+    Set { text: ClipboardText, token: ClipboardToken },
+}
+
+/// A worker's answer. The paste payload redacts its `Debug` (INV-3).
+#[derive(Debug)]
+pub enum ClipboardReply {
+    /// A paste read finished (successfully or not).
+    Paste {
+        token: ClipboardToken,
+        result: Result<ClipboardText, ClipboardError>,
+    },
+    /// A set-text finished (successfully or not).
+    Set {
+        token: ClipboardToken,
+        result: Result<(), ClipboardError>,
+    },
+    /// The slot's backend factory failed to open the clipboard before any
+    /// job ran (K1: a failure to open is sent back as a reply). The thread
+    /// exits after sending this.
+    OpenFailed {
+        slot: ClipboardSlot,
+        error: ClipboardError,
+    },
+}
+
+impl ClipboardReply {
+    /// Which slot the reply came from.
+    pub fn slot(&self) -> ClipboardSlot {
+        match self {
+            ClipboardReply::Paste { .. } => ClipboardSlot::Paste,
+            ClipboardReply::Set { .. } => ClipboardSlot::Copy,
+            ClipboardReply::OpenFailed { slot, .. } => *slot,
+        }
+    }
+}
+
+/// One slot's thread: its channels, the join handle and the cancelled flag.
+struct SlotWorker {
+    job_tx: Sender<SlotJob>,
+    reply_rx: Receiver<ClipboardReply>,
+    join: JoinHandle<()>,
+    /// Set when the worker is abandoned (K1). The thread checks it before
+    /// each job runs, so an abandoned worker never writes over newer text.
+    cancelled: Arc<AtomicBool>,
+    /// When the current in-flight thing began: the worker's open (set at
+    /// spawn) or its sent job (reset at send). `None` when idle — a reply
+    /// arrived and no job is queued. Drives stuck detection.
+    in_flight_since: Option<Instant>,
+    /// True once a job has been sent to this worker. A pre-warm open that is
+    /// still running does not count as a job in flight: a copy still goes
+    /// out and queues behind the open.
+    job_sent: bool,
+}
+
+/// The paste slot: at most one read in flight; a repeat while one is ignored
+/// (D7), a stuck one is replaced after the threshold (D4).
+#[derive(Default)]
+struct PasteSlot {
+    worker: Option<SlotWorker>,
+}
+
+/// The copy slot: keeps the text in flight and one `next` text outside the
+/// channel; a newer copy replaces `next`, and `next` goes out on the reply
+/// (K1).
+#[derive(Default)]
+struct CopySlot {
+    worker: Option<SlotWorker>,
+    /// The newest copy not yet handed to a healthy worker.
+    next: Option<(ClipboardText, ClipboardToken)>,
+}
+
+/// Owns the clipboard worker threads. `WindowManager` keeps it for the whole
+/// run, so a copy outlives the panel that started it. The event loop only
+/// calls the `try_send`/`try_recv` methods here (INV-1).
+pub struct ClipboardWorker {
+    factory: BackendFactory,
+    paste: PasteSlot,
+    copy: CopySlot,
+    /// Abandoned (stuck) workers. Their join handles are kept and the
+    /// finished ones dropped; only the still-stuck threads count against
+    /// [`MAX_ABANDONED_WORKERS`] (K1).
+    abandoned: Vec<(ClipboardSlot, JoinHandle<()>)>,
+    warned_abandoned: bool,
+    warned_unavailable: bool,
+    /// K4: the last copy-worker open failed. The cut chord is consumed until
+    /// the next modal opens (which pre-warms and clears the flag), so the
+    /// failure is not re-probed for every key press.
+    copy_open_failed: bool,
+    stuck_threshold: Duration,
+}
+
+impl ClipboardWorker {
+    pub fn new(factory: BackendFactory) -> Self {
+        Self {
+            factory,
+            paste: PasteSlot::default(),
+            copy: CopySlot::default(),
+            abandoned: Vec::new(),
+            warned_abandoned: false,
+            warned_unavailable: false,
+            copy_open_failed: false,
+            stuck_threshold: STUCK_THRESHOLD,
+        }
+    }
+
+    /// Shorten the stuck threshold (tests only; production keeps 5 s).
+    #[cfg(test)]
+    pub fn with_stuck_threshold(mut self, d: Duration) -> Self {
+        self.stuck_threshold = d;
+        self
+    }
+
+    /// Whether a paste read is currently in flight (plan D7: repeats while a
+    /// paste is in flight are ignored).
+    pub fn paste_in_flight(&self) -> bool {
+        self.paste
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.job_sent && w.in_flight_since.is_some())
+    }
+
+    /// Whether any worker exists right now (used by tests and by the
+    /// refused-request path).
+    pub fn has_live_worker(&self) -> bool {
+        self.paste.worker.is_some() || self.copy.worker.is_some()
+    }
+
+    /// K4: whether a cut cannot use the clipboard right now — the last
+    /// copy-worker open failed, or the abandoned cap is reached. While the
+    /// first open is still running the clipboard counts as usable.
+    pub fn copy_unusable(&self) -> bool {
+        self.copy_open_failed || self.live_abandoned() >= MAX_ABANDONED_WORKERS
+    }
+
+    /// K4: start the copy worker when a modal opens (plan K4). The factory
+    /// runs inside the thread, so the open itself is off the event loop; a
+    /// failure comes back as a [`ClipboardReply::OpenFailed`] reply. Any
+    /// queued `next` text is flushed. Called on every modal open, so a
+    /// failed open is only retried then.
+    pub fn prewarm_copy(&mut self) {
+        self.reap_abandoned();
+        self.copy_open_failed = false;
+        if self.copy.worker.is_none() {
+            let _ = self.spawn(ClipboardSlot::Copy);
+        }
+        self.copy_flush();
+    }
+
+    /// Request a paste. Returns `false` when the request was ignored (a paste
+    /// is already in flight, D7) or refused (the abandoned-worker cap, D4,
+    /// or the thread could not be started).
+    pub fn request_paste(&mut self, token: ClipboardToken) -> bool {
+        self.reap_abandoned();
+        // D7: a repeat while a paste is in flight is ignored, but only while
+        // the worker is still healthy; a stuck worker is replaced instead.
+        if self.paste_in_flight() {
+            if !self.is_stuck(&self.paste.worker) {
+                debug!("Clipboard: paste repeat ignored (one already in flight)");
+                return false;
+            }
+            // D4: the worker is stuck; replace it — but only while the cap
+            // allows a new worker. At the cap the stuck worker stays and the
+            // request is refused (the leak stays bounded).
+            if self.live_abandoned() >= MAX_ABANDONED_WORKERS {
+                return false;
+            }
+            self.abandon(ClipboardSlot::Paste);
+        }
+        self.paste_send(token)
+    }
+
+    /// Hand `text` to the clipboard (the payload of an egui copy/cut). The
+    /// copy slot keeps the text in flight and one `next` text: a newer copy
+    /// replaces `next`, and `next` goes out on the reply (K1). Returns
+    /// `false` only when no worker could be had and the text stays queued —
+    /// a later copy or the next modal's pre-warm sends it.
+    pub fn request_set_text(&mut self, text: ClipboardText, token: ClipboardToken) -> bool {
+        self.reap_abandoned();
+        // K1: the newest copy wins; it replaces any `next` still waiting.
+        self.copy.next = Some((text, token));
+        self.copy_flush()
+    }
+
+    /// Send the queued `next` text when the copy worker can take a job
+    /// (K1): at most one job in flight, a stuck worker replaced, a gone
+    /// thread restarted and sent again.
+    fn copy_flush(&mut self) -> bool {
+        // A stuck worker is replaced; the newest text goes to a fresh one.
+        // At the abandoned cap the stuck worker stays (bounded leak) and the
+        // text waits in `next` for the next opening.
+        if self.is_stuck(&self.copy.worker) && self.live_abandoned() < MAX_ABANDONED_WORKERS {
+            self.abandon(ClipboardSlot::Copy);
+        }
+        let Some((text, token)) = self.copy.next.take() else {
+            return true; // nothing queued
+        };
+        // At most one job in flight: keep `next` until the reply arrives. A
+        // pre-warm open still running does not block the send — the job
+        // queues behind it (the thread runs jobs after its open).
+        if self
+            .copy
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.job_sent && w.in_flight_since.is_some())
+        {
+            self.copy.next = Some((text, token));
+            return true;
+        }
+        // No worker, or its thread is gone: start one and send again (K1) —
+        // once. Still gone or capped: keep the text queued rather than drop
+        // a cut's payload.
+        let mut pending = (text, token);
+        for attempt in 0..2 {
+            if self.copy.worker.is_none() && !self.spawn(ClipboardSlot::Copy) {
+                self.copy.next = Some(pending);
+                return false;
+            }
+            // Move the text into this attempt; the `Err` arm puts it back.
+            let (text, token) = pending;
+            let sent = {
+                let worker = self.copy.worker.as_mut().expect("worker spawned above");
+                worker.job_tx.send(SlotJob::Set { text, token })
+            };
+            match sent {
+                Ok(()) => {
+                    if let Some(worker) = self.copy.worker.as_mut() {
+                        worker.job_sent = true;
+                        worker.in_flight_since = Some(Instant::now());
+                    }
+                    return true;
+                }
+                // `SendError` carries the job back: the thread is gone.
+                Err(mpsc::SendError(job)) => {
+                    let SlotJob::Set { text, token } = job else {
+                        unreachable!("the copy slot only sends Set jobs")
+                    };
+                    self.copy.worker = None;
+                    pending = (text, token);
+                    if attempt == 1 {
+                        self.copy.next = Some(pending);
+                        return false;
+                    }
+                }
+            }
+        }
+        unreachable!("the loop returns on every path")
+    }
+
+    /// Send a paste job, spawning a worker when there is none.
+    fn paste_send(&mut self, token: ClipboardToken) -> bool {
+        if self.paste.worker.is_none() && !self.spawn(ClipboardSlot::Paste) {
+            return false;
+        }
+        if self.paste_dispatch(&token) {
+            return true;
+        }
+        // The thread is gone before taking the job: start a new one and send
+        // again — once (K1).
+        self.paste.worker = None;
+        if !self.spawn(ClipboardSlot::Paste) {
+            return false;
+        }
+        self.paste_dispatch(&token)
+    }
+
+    /// Hand one paste job to the existing worker.
+    fn paste_dispatch(&mut self, token: &ClipboardToken) -> bool {
+        let sent = {
+            let worker = self.paste.worker.as_mut().expect("worker spawned above");
+            worker.job_tx.send(SlotJob::Paste(token.clone())).is_ok()
+        };
+        if sent {
+            if let Some(worker) = self.paste.worker.as_mut() {
+                worker.job_sent = true;
+                worker.in_flight_since = Some(Instant::now());
+            }
+        }
+        sent
+    }
+
+    /// Whether the worker has had something in flight for longer than the
+    /// stuck threshold (plan D4). A pre-warm open counts: an open that never
+    /// returns is replaced like a stuck job.
+    fn is_stuck(&self, worker: &Option<SlotWorker>) -> bool {
+        worker.as_ref().is_some_and(|w| {
+            w.in_flight_since
+                .is_some_and(|t| t.elapsed() >= self.stuck_threshold)
+        })
+    }
+
+    /// Drop finished abandoned workers; only the threads that are still
+    /// stuck count against the cap, so it opens again once they end (K1).
+    fn reap_abandoned(&mut self) {
+        let before = self.abandoned.len();
+        self.abandoned.retain(|(_, join)| !join.is_finished());
+        if self.abandoned.len() < MAX_ABANDONED_WORKERS && self.abandoned.len() < before {
+            // The cap opened again: a later refusal warns once more.
+            self.warned_abandoned = false;
+        }
+    }
+
+    fn live_abandoned(&self) -> usize {
+        self.abandoned
+            .iter()
+            .filter(|(_, join)| !join.is_finished())
+            .count()
+    }
+
+    /// Abandon a slot's worker: set its cancelled flag (the thread checks it
+    /// before each job runs, K1), drop its channels and keep the join handle
+    /// until the thread finishes. The stuck worker's in-flight work is gone;
+    /// the copy slot's newest `next` (if any) goes to the fresh worker.
+    fn abandon(&mut self, slot: ClipboardSlot) {
+        let worker = match slot {
+            ClipboardSlot::Paste => self.paste.worker.take(),
+            ClipboardSlot::Copy => self.copy.worker.take(),
+        };
+        if let Some(worker) = worker {
+            worker.cancelled.store(true, Ordering::SeqCst);
+            self.abandoned.push((slot, worker.join));
+            debug!(
+                "Clipboard: replacing a {:?} worker stuck in a read (abandoned {})",
+                slot,
+                self.live_abandoned()
+            );
+        }
+    }
+
+    /// Spawn a fresh worker thread for `slot`. The factory runs inside the
+    /// thread (K1), so nothing blocking happens here. Returns `false` (with
+    /// a single warning) when the abandoned cap is reached or the thread
+    /// could not be started.
+    fn spawn(&mut self, slot: ClipboardSlot) -> bool {
+        if self.live_abandoned() >= MAX_ABANDONED_WORKERS {
+            if !self.warned_abandoned {
+                warn!(
+                    "Clipboard: {} worker threads are stuck in reads; further clipboard requests are refused",
+                    MAX_ABANDONED_WORKERS
+                );
+                self.warned_abandoned = true;
+            }
+            return false;
+        }
+        let (job_tx, job_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let factory = Arc::clone(&self.factory);
+        let cancelled_thread = Arc::clone(&cancelled);
+        let name = match slot {
+            ClipboardSlot::Paste => "clipboard-paste",
+            ClipboardSlot::Copy => "clipboard-copy",
+        };
+        // `thread::spawn` panics on failure; the builder's error is handled
+        // instead (K1).
+        let join = match thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || slot_thread(slot, factory, job_rx, reply_tx, cancelled_thread))
+        {
+            Ok(join) => join,
+            Err(e) => {
+                warn!("Clipboard: could not start the {name} worker thread: {e}");
+                return false;
+            }
+        };
+        let worker = SlotWorker {
+            job_tx,
+            reply_rx,
+            join,
+            cancelled,
+            // The open is in flight from now: an open that never returns is
+            // replaced like a stuck job (K1).
+            in_flight_since: Some(Instant::now()),
+            job_sent: false,
+        };
+        match slot {
+            ClipboardSlot::Paste => self.paste.worker = Some(worker),
+            ClipboardSlot::Copy => self.copy.worker = Some(worker),
+        }
+        true
+    }
+
+    /// Poll one reply without blocking, from either slot. Returns `None`
+    /// when nothing arrived. The caller validates the token and acts on it.
+    /// Side effects of the reply happen here: a `Set` reply flushes the
+    /// queued `next` text (K1), a failed copy open marks the clipboard
+    /// unusable until the next modal opens (K4), and the first failed open
+    /// warns once (plan D6).
+    pub fn poll_reply(&mut self) -> Option<ClipboardReply> {
+        let reply = match Self::poll_slot(&mut self.paste.worker) {
+            Some(reply) => Some(reply),
+            None => Self::poll_slot(&mut self.copy.worker),
+        };
+        if let Some(reply) = &reply {
+            match reply {
+                ClipboardReply::Set { .. } => {
+                    // K1: the copy worker is idle again — send `next`.
+                    self.copy_flush();
+                }
+                ClipboardReply::OpenFailed { slot, error } => {
+                    if !self.warned_unavailable {
+                        warn!(
+                            "Clipboard: the {slot:?} worker could not open the clipboard: {error}"
+                        );
+                        self.warned_unavailable = true;
+                    } else {
+                        debug!("Clipboard: the {slot:?} worker could not open the clipboard: {error}");
+                    }
+                    if *slot == ClipboardSlot::Copy {
+                        // K4: consume the cut chord until the next modal
+                        // opens (which pre-warms and clears the flag).
+                        self.copy_open_failed = true;
+                    }
+                }
+                ClipboardReply::Paste { .. } => {}
+            }
+        }
+        reply
+    }
+
+    /// Poll one slot. A worker whose thread died without answering is
+    /// forgotten, so the next request spawns a fresh one; an `OpenFailed`
+    /// reply likewise retires its worker (the thread exits after sending).
+    fn poll_slot(worker_opt: &mut Option<SlotWorker>) -> Option<ClipboardReply> {
+        let mut retire = false;
+        let reply = {
+            let worker = worker_opt.as_mut()?;
+            match worker.reply_rx.try_recv() {
+                Ok(reply) => {
+                    worker.in_flight_since = None;
+                    worker.job_sent = false;
+                    if matches!(reply, ClipboardReply::OpenFailed { .. }) {
+                        // The thread exits after this; retire it.
+                        retire = true;
+                    }
+                    Some(reply)
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    // The worker thread exited without answering: forget it
+                    // so the next request spawns a fresh one.
+                    retire = true;
+                    None
+                }
+            }
+        };
+        if retire {
+            *worker_opt = None;
+        }
+        reply
+    }
+}
+
+/// The slot thread body: open the backend (the factory runs here, K1), then
+/// serve jobs until the manager drops its sender. A cancelled worker stops
+/// before running any job it picks up.
+fn slot_thread(
+    slot: ClipboardSlot,
+    factory: BackendFactory,
+    job_rx: Receiver<SlotJob>,
+    reply_tx: Sender<ClipboardReply>,
+    cancelled: Arc<AtomicBool>,
+) {
+    let mut backend = match factory() {
+        Ok(backend) => backend,
+        Err(e) => {
+            // K1: a failure to open is sent back as a reply; the thread exits.
+            let _ = reply_tx.send(ClipboardReply::OpenFailed { slot, error: e });
+            return;
+        }
+    };
+    while let Ok(job) = job_rx.recv() {
+        // A cancelled worker does not run jobs it picked up after being
+        // abandoned (K1): it must never write over newer text.
+        if cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        let reply = match job {
+            SlotJob::Paste(token) => ClipboardReply::Paste {
+                token,
+                result: backend.get_text().map(ClipboardText::new),
+            },
+            SlotJob::Set { text, token } => ClipboardReply::Set {
+                token,
+                result: backend.set_text(text.as_str()),
+            },
+        };
+        // A dropped receiver just means the manager moved on; nothing to do.
+        let _ = reply_tx.send(reply);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fake backend (tests only)
 // ---------------------------------------------------------------------------
 
 /// Shared state behind a [`FakeClipboard`] so a test can read what a worker
 /// wrote and steer later reads.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FakeState {
     /// The clipboard's text; `None` means "holds no text".
@@ -168,11 +705,13 @@ pub struct FakeState {
 
 /// A [`ClipboardBackend`] for tests. Cloning shares the same [`FakeState`],
 /// so a factory can hand every worker a view of one clipboard.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct FakeClipboard {
     state: Arc<Mutex<FakeState>>,
 }
 
+#[cfg(test)]
 impl FakeClipboard {
     /// A fake holding `contents`, with an optional one-shot "stuck" receiver
     /// that blocks the next read.
@@ -197,6 +736,7 @@ impl FakeClipboard {
     }
 }
 
+#[cfg(test)]
 impl ClipboardBackend for FakeClipboard {
     fn get_text(&mut self) -> Result<String, ClipboardError> {
         // Take the one-shot blocker without holding the lock across the wait.
@@ -219,261 +759,6 @@ impl ClipboardBackend for FakeClipboard {
     fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         self.state.lock().expect("fake clipboard lock").contents = Some(text.to_string());
         Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Token, jobs, replies
-// ---------------------------------------------------------------------------
-
-/// Identifies the context a clipboard request was made in, so a late reply
-/// can be dropped when that context has moved on (plan D5). Every field is
-/// public and free of secrets, so `Debug` is safe here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipboardToken {
-    /// Bumped every time a modal (settings panel or welcome page) opens or
-    /// closes; a close-and-reopen invalidates in-flight requests.
-    pub modal_session: u64,
-    /// The settings section open when the request was made.
-    pub section: Section,
-    /// The selected source row when the request was made.
-    pub source: usize,
-    /// The egui widget that had focus when the request was made.
-    pub focused: Option<egui::Id>,
-}
-
-/// Work handed to a worker thread.
-#[derive(Debug)]
-pub enum ClipboardJob {
-    /// Read the clipboard and reply with its text.
-    Paste(ClipboardToken),
-    /// Put `text` on the clipboard (the result of an egui copy/cut).
-    SetText { text: ClipboardText, token: ClipboardToken },
-}
-
-/// A worker's answer. The paste payload redacts its `Debug` (INV-3).
-#[derive(Debug)]
-pub enum ClipboardReply {
-    /// A paste read finished (successfully or not).
-    Paste {
-        token: ClipboardToken,
-        result: Result<ClipboardText, ClipboardError>,
-    },
-    /// A set-text finished (successfully or not).
-    Set {
-        token: ClipboardToken,
-        result: Result<(), ClipboardError>,
-    },
-}
-
-// ---------------------------------------------------------------------------
-// The worker manager owned by WindowManager
-// ---------------------------------------------------------------------------
-
-struct CurrentWorker {
-    req_tx: Sender<ClipboardJob>,
-    reply_rx: Receiver<ClipboardReply>,
-    /// When the in-flight job was sent, for stuck detection. `None` when the
-    /// worker is idle.
-    in_flight_since: Option<Instant>,
-    /// The kind of the in-flight job, so a repeat paste can be ignored (D7).
-    in_flight_paste: bool,
-}
-
-/// Owns the clipboard worker thread(s). `WindowManager` keeps it for the whole
-/// run, so a copy outlives the panel that started it. The event loop only
-/// calls the `try_send`/`try_recv` methods here (INV-1).
-pub struct ClipboardWorker {
-    factory: BackendFactory,
-    current: Option<CurrentWorker>,
-    /// Leaked (stuck) worker threads so far; caps at `MAX_ABANDONED_WORKERS`.
-    abandoned: usize,
-    warned_abandoned: bool,
-    warned_unavailable: bool,
-    stuck_threshold: Duration,
-}
-
-impl ClipboardWorker {
-    pub fn new(factory: BackendFactory) -> Self {
-        Self {
-            factory,
-            current: None,
-            abandoned: 0,
-            warned_abandoned: false,
-            warned_unavailable: false,
-            stuck_threshold: STUCK_THRESHOLD,
-        }
-    }
-
-    /// Shorten the stuck threshold (tests only; production keeps 5 s).
-    #[cfg(test)]
-    pub fn with_stuck_threshold(mut self, d: Duration) -> Self {
-        self.stuck_threshold = d;
-        self
-    }
-
-    /// Whether a paste read is currently in flight (plan D7: repeats while a
-    /// paste is in flight are ignored).
-    pub fn paste_in_flight(&self) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|w| w.in_flight_since.is_some() && w.in_flight_paste)
-    }
-
-    /// Whether the worker can accept a request right now (used by tests and
-    /// by the refused-request path).
-    pub fn has_live_worker(&self) -> bool {
-        self.current.is_some()
-    }
-
-    /// Request a paste. Returns `false` when the request was ignored (a paste
-    /// is already in flight, D7) or refused (the abandoned-worker cap, D4).
-    pub fn request_paste(&mut self, token: ClipboardToken) -> bool {
-        // D7: a repeat while a paste is in flight is ignored, but only while
-        // the worker is still healthy; a stuck worker is replaced instead.
-        if self.paste_in_flight() && !self.current_is_stuck() {
-            debug!("Clipboard: paste repeat ignored (one already in flight)");
-            return false;
-        }
-        self.dispatch(ClipboardJob::Paste(token))
-    }
-
-    /// Hand `text` to the clipboard (the payload of an egui copy/cut). Returns
-    /// `false` only when refused by the abandoned-worker cap; a copy that
-    /// cannot reach a healthy worker starts a fresh one and is re-sent, so cut
-    /// text is not lost (plan D4).
-    pub fn request_set_text(&mut self, text: ClipboardText, token: ClipboardToken) -> bool {
-        self.dispatch(ClipboardJob::SetText { text, token })
-    }
-
-    /// Send `job`, replacing a stuck worker first and spawning one when
-    /// there is none.
-    fn dispatch(&mut self, job: ClipboardJob) -> bool {
-        if self.current_is_stuck() {
-            self.abandon_current();
-        }
-        if self.current.is_none() && !self.spawn_worker() {
-            return false;
-        }
-        let is_paste = matches!(job, ClipboardJob::Paste(_));
-        let send_ok = {
-            let Some(worker) = self.current.as_mut() else {
-                return false;
-            };
-            worker.req_tx.send(job).is_ok()
-        };
-        if !send_ok {
-            // The worker died before taking the job: forget it so the next
-            // request spawns a fresh one.
-            self.current = None;
-            return false;
-        }
-        if let Some(worker) = self.current.as_mut() {
-            worker.in_flight_since = Some(Instant::now());
-            worker.in_flight_paste = is_paste;
-        }
-        true
-    }
-
-    /// Whether the current worker has a request in flight for longer than the
-    /// stuck threshold (plan D4).
-    fn current_is_stuck(&self) -> bool {
-        self.current.as_ref().is_some_and(|w| {
-            w.in_flight_since
-                .is_some_and(|t| t.elapsed() >= self.stuck_threshold)
-        })
-    }
-
-    /// Drop the current worker's channels, leaking its thread if it is stuck
-    /// in a read, and count it against the abandoned cap.
-    fn abandon_current(&mut self) {
-        if self.current.take().is_some() {
-            self.abandoned += 1;
-            debug!("Clipboard: replacing a worker stuck in a read (abandoned {})", self.abandoned);
-        }
-    }
-
-    /// Spawn a fresh worker thread with a new backend. Returns `false` (with a
-    /// single warning) when the abandoned cap is reached or the clipboard
-    /// cannot be opened.
-    fn spawn_worker(&mut self) -> bool {
-        if self.abandoned >= MAX_ABANDONED_WORKERS {
-            if !self.warned_abandoned {
-                warn!(
-                    "Clipboard: {} worker threads are stuck in reads; further clipboard requests are refused",
-                    MAX_ABANDONED_WORKERS
-                );
-                self.warned_abandoned = true;
-            }
-            return false;
-        }
-        let backend = match (self.factory)() {
-            Ok(backend) => backend,
-            Err(e) => {
-                // D6: no display server or no clipboard. One warning, no
-                // content, and the app carries on.
-                if !self.warned_unavailable {
-                    warn!("Clipboard unavailable: {e}");
-                    self.warned_unavailable = true;
-                }
-                return false;
-            }
-        };
-        let (req_tx, req_rx) = mpsc::channel();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        thread::spawn(move || worker_loop(backend, req_rx, reply_tx));
-        self.current = Some(CurrentWorker {
-            req_tx,
-            reply_rx,
-            in_flight_since: None,
-            in_flight_paste: false,
-        });
-        true
-    }
-
-    /// Poll one reply without blocking. Returns `None` when nothing arrived.
-    /// The caller validates the token and acts on it.
-    pub fn poll_reply(&mut self) -> Option<ClipboardReply> {
-        let worker = self.current.as_ref()?;
-        match worker.reply_rx.try_recv() {
-            Ok(reply) => {
-                if let Some(worker) = self.current.as_mut() {
-                    worker.in_flight_since = None;
-                    worker.in_flight_paste = false;
-                }
-                Some(reply)
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                // The worker thread exited without answering: forget it so the
-                // next request spawns a fresh one.
-                self.current = None;
-                None
-            }
-        }
-    }
-}
-
-/// The worker thread body: keep one backend open, serve jobs until the
-/// manager drops its sender.
-fn worker_loop(
-    mut backend: Box<dyn ClipboardBackend>,
-    req_rx: Receiver<ClipboardJob>,
-    reply_tx: Sender<ClipboardReply>,
-) {
-    while let Ok(job) = req_rx.recv() {
-        let reply = match job {
-            ClipboardJob::Paste(token) => ClipboardReply::Paste {
-                token,
-                result: backend.get_text().map(ClipboardText::new),
-            },
-            ClipboardJob::SetText { text, token } => ClipboardReply::Set {
-                token,
-                result: backend.set_text(text.as_str()),
-            },
-        };
-        // A dropped receiver just means the manager moved on; nothing to do.
-        let _ = reply_tx.send(reply);
     }
 }
 
@@ -518,6 +803,7 @@ pub fn classify_clipboard_chord(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn mods(ctrl: bool, shift: bool, alt: bool) -> ModifiersState {
         ModifiersState::new(shift, ctrl, alt, false)
@@ -603,6 +889,11 @@ mod tests {
         }
     }
 
+    /// A factory handing out clones of one fake.
+    fn fake_factory(fake: FakeClipboard) -> BackendFactory {
+        Arc::new(move || Ok(Box::new(fake.clone())))
+    }
+
     /// Drain replies until one arrives or `tries` polls pass.
     fn poll_until(worker: &mut ClipboardWorker, tries: usize) -> Option<ClipboardReply> {
         for _ in 0..tries {
@@ -617,11 +908,7 @@ mod tests {
     #[test]
     fn paste_round_trip_with_fake_backend() {
         let fake = FakeClipboard::new(Some("host.example".to_string()), None);
-        let factory: BackendFactory = {
-            let fake = fake.clone();
-            Arc::new(move || Ok(Box::new(fake.clone())))
-        };
-        let mut worker = ClipboardWorker::new(factory);
+        let mut worker = ClipboardWorker::new(fake_factory(fake));
         assert!(worker.request_paste(token(1)));
         match poll_until(&mut worker, 200) {
             Some(ClipboardReply::Paste { token: t, result }) => {
@@ -636,11 +923,7 @@ mod tests {
     fn empty_clipboard_pastes_nothing() {
         // D1: an empty or non-text clipboard does nothing.
         let fake = FakeClipboard::empty();
-        let factory: BackendFactory = {
-            let fake = fake.clone();
-            Arc::new(move || Ok(Box::new(fake.clone())))
-        };
-        let mut worker = ClipboardWorker::new(factory);
+        let mut worker = ClipboardWorker::new(fake_factory(fake));
         assert!(worker.request_paste(token(1)));
         match poll_until(&mut worker, 200) {
             Some(ClipboardReply::Paste { result, .. }) => {
@@ -654,11 +937,7 @@ mod tests {
     fn copy_puts_text_on_the_clipboard() {
         // D3: the copied text lands on the clipboard (cut removes in egui).
         let fake = FakeClipboard::new(None, None);
-        let factory: BackendFactory = {
-            let fake = fake.clone();
-            Arc::new(move || Ok(Box::new(fake.clone())))
-        };
-        let mut worker = ClipboardWorker::new(factory);
+        let mut worker = ClipboardWorker::new(fake_factory(fake.clone()));
         assert!(worker.request_set_text(ClipboardText::new("selected".to_string()), token(1)));
         match poll_until(&mut worker, 200) {
             Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
@@ -671,15 +950,168 @@ mod tests {
     fn repeat_paste_while_in_flight_is_ignored() {
         // D7: a held-down Ctrl+V does not queue a second read.
         let fake = FakeClipboard::new(Some("x".to_string()), None);
-        let factory: BackendFactory = {
-            let fake = fake.clone();
-            Arc::new(move || Ok(Box::new(fake.clone())))
-        };
-        let mut worker = ClipboardWorker::new(factory);
+        let mut worker = ClipboardWorker::new(fake_factory(fake));
         assert!(worker.request_paste(token(1)));
         assert!(worker.paste_in_flight());
         // A repeat while the first is in flight is ignored.
         assert!(!worker.request_paste(token(1)));
+    }
+
+    #[test]
+    fn factory_runs_on_another_thread() {
+        // K1: the factory runs inside the worker thread, before its first
+        // job — the event loop never opens the clipboard.
+        let factory_thread = Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&factory_thread);
+        let fake = FakeClipboard::new(Some("x".to_string()), None);
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            Arc::new(move || {
+                *recorded.lock().unwrap() = Some(thread::current().id());
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let main_thread = thread::current().id();
+        let mut worker = ClipboardWorker::new(factory);
+        assert!(worker.request_paste(token(1)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Paste { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a paste reply, got {other:?}"),
+        }
+        let ran_on = *factory_thread.lock().unwrap();
+        let ran_on = ran_on.expect("the factory ran");
+        assert_ne!(ran_on, main_thread, "the factory must not run on the caller's thread");
+    }
+
+    #[test]
+    fn cut_during_a_hung_paste_arrives() {
+        // K1: the copy slot is independent — a read stuck on a hung owner
+        // must not hold up a cut's write.
+        let (tx, rx) = mpsc::channel::<()>();
+        let stuck = FakeClipboard::new(Some("never".to_string()), Some(rx));
+        let normal = FakeClipboard::new(None, None);
+        let calls = AtomicUsize::new(0);
+        let factory: BackendFactory = {
+            let stuck = stuck.clone();
+            let normal = normal.clone();
+            Arc::new(move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(Box::new(stuck.clone()))
+                } else {
+                    Ok(Box::new(normal.clone()))
+                }
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        // The paste hangs in its read (its worker's open returned, the read
+        // itself blocks on the one-shot blocker).
+        assert!(worker.request_paste(token(1)));
+        thread::sleep(Duration::from_millis(50));
+        // The cut goes to its own slot and lands, even though the paste is
+        // still in flight.
+        assert!(worker.request_set_text(ClipboardText::new("cut-text".to_string()), token(2)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a set reply while the paste hangs, got {other:?}"),
+        }
+        assert_eq!(normal.state().lock().unwrap().contents.as_deref(), Some("cut-text"));
+        assert!(worker.paste_in_flight(), "the hung paste is still in flight");
+        drop(tx);
+    }
+
+    #[test]
+    fn cancelled_worker_does_not_write_after_release() {
+        // K1: the first open hangs; a copy replaces the stuck worker; when
+        // the hung thread is released it must not run its queued job and
+        // write over the newer text.
+        let (tx, rx) = mpsc::channel::<()>();
+        // The closure must be Send + Sync: hold the receiver in a Mutex.
+        let rx = Mutex::new(rx);
+        let fake = FakeClipboard::new(None, None);
+        let calls = AtomicUsize::new(0);
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            Arc::new(move || {
+                // The first open blocks until the test releases it; later
+                // opens return at once.
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = rx.lock().unwrap().recv();
+                }
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(40));
+        // The copy's worker hangs in its open.
+        assert!(worker.request_set_text(ClipboardText::new("stale".to_string()), token(1)));
+        thread::sleep(Duration::from_millis(80));
+        // The stuck worker is replaced; the newer text goes to a fresh one.
+        assert!(worker.request_set_text(ClipboardText::new("fresh".to_string()), token(2)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a set reply from the fresh worker, got {other:?}"),
+        }
+        assert_eq!(fake.state().lock().unwrap().contents.as_deref(), Some("fresh"));
+        // Release the hung open: the cancelled worker must not write "stale".
+        drop(tx);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            fake.state().lock().unwrap().contents.as_deref(),
+            Some("fresh"),
+            "a cancelled worker wrote over the newer text"
+        );
+    }
+
+    #[test]
+    fn newest_of_three_quick_copies_wins() {
+        // K1: the copy slot keeps one `next`; a newer copy replaces it, and
+        // the last text is the one on the clipboard. The first worker hangs
+        // in its open, so the first copy stays queued until the stuck worker
+        // is replaced; the second and third replace it in `next`.
+        let (btx, brx) = mpsc::channel::<()>();
+        // The closure must be Send + Sync: hold the receiver in a Mutex.
+        let brx = Mutex::new(brx);
+        let fake = FakeClipboard::new(None, None);
+        let calls = AtomicUsize::new(0);
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            Arc::new(move || {
+                // The first open hangs until the test releases it; the rest
+                // return at once.
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = brx.lock().unwrap().recv();
+                }
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(40));
+        // The first copy goes to the worker that hangs in its open.
+        assert!(worker.request_set_text(ClipboardText::new("first".to_string()), token(1)));
+        thread::sleep(Duration::from_millis(80));
+        // The second copy replaces the stuck worker's queued text.
+        assert!(worker.request_set_text(ClipboardText::new("second".to_string()), token(2)));
+        // The third replaces `second` in `next` while that write is in
+        // flight; the second's reply flushes it.
+        assert!(worker.request_set_text(ClipboardText::new("third".to_string()), token(3)));
+        // Drain until the clipboard holds the newest text: the second copy's
+        // write, then the third flushed by its reply.
+        let mut contents = None;
+        for _ in 0..200 {
+            if let Some(reply) = worker.poll_reply() {
+                assert!(matches!(reply, ClipboardReply::Set { .. }), "unexpected reply: {reply:?}");
+            }
+            contents = fake.state().lock().unwrap().contents.clone();
+            if contents.as_deref() == Some("third") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            contents.as_deref(),
+            Some("third"),
+            "the newest of three quick copies must win"
+        );
+        drop(btx);
     }
 
     #[test]
@@ -689,12 +1121,12 @@ mod tests {
         let (tx, rx) = mpsc::channel::<()>();
         let stuck = FakeClipboard::new(Some("never".to_string()), Some(rx));
         let normal = FakeClipboard::new(Some("recovered".to_string()), None);
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
         let factory: BackendFactory = {
             let stuck = stuck.clone();
             let normal = normal.clone();
             Arc::new(move || {
-                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let n = calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     Ok(Box::new(stuck.clone()))
                 } else {
@@ -715,42 +1147,105 @@ mod tests {
             }
             other => panic!("expected a paste reply from the fresh worker, got {other:?}"),
         }
-        assert_eq!(worker.abandoned, 1);
+        assert_eq!(worker.live_abandoned(), 1);
         // Let the abandoned thread finish once the sender drops.
         drop(tx);
     }
 
     #[test]
-    fn abandoned_cap_refuses_new_requests() {
-        // D4: at most MAX_ABANDONED_WORKERS leaked threads, then refuse.
-        let (_tx, rx) = mpsc::channel::<()>();
-        let stuck = FakeClipboard::new(Some("never".to_string()), Some(rx));
+    fn cap_counts_only_stuck_threads_and_opens_when_they_end() {
+        // K1: the cap counts only the still-stuck threads. Stick workers
+        // until the cap is reached, get a refusal, then release them: the
+        // cap opens again and a fresh request is accepted.
+        //
+        // Every open hangs on one shared blocker; the test holds the sender.
+        let (tx, rx) = mpsc::channel::<()>();
+        // The closure must be Send + Sync: hold the receiver in a Mutex.
+        let rx = Mutex::new(rx);
         let factory: BackendFactory = {
-            let stuck = stuck.clone();
-            Arc::new(move || Ok(Box::new(stuck.clone())))
+            Arc::new(move || {
+                // Every open hangs until the test releases the blocker.
+                let _ = rx.lock().unwrap().recv();
+                Ok(Box::new(FakeClipboard::new(Some("never".to_string()), None)))
+            })
         };
         let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(20));
-        // Drive MAX_ABANDONED_WORKERS abandons, then expect a refusal.
-        for i in 0..=MAX_ABANDONED_WORKERS {
+        // The first request sticks a worker; each later request abandons the
+        // previous stuck one and spawns a fresh one. After MAX requests
+        // MAX - 1 threads are abandoned and one is still in flight.
+        for i in 0..MAX_ABANDONED_WORKERS {
             thread::sleep(Duration::from_millis(40));
-            worker.request_paste(token(i as u64));
+            assert!(worker.request_paste(token(i as u64)));
         }
-        assert!(worker.abandoned >= MAX_ABANDONED_WORKERS);
-        // The next request is refused (no live worker to accept it).
+        assert_eq!(worker.live_abandoned(), MAX_ABANDONED_WORKERS - 1);
+        // The next request abandons the last in-flight worker (now at the
+        // cap) and is refused: the spawn inside finds the cap reached.
         thread::sleep(Duration::from_millis(40));
-        assert!(!worker.request_paste(token(99)));
+        assert!(
+            !worker.request_paste(token(99)),
+            "the cap must refuse while {MAX_ABANDONED_WORKERS} threads are stuck"
+        );
+        assert_eq!(worker.live_abandoned(), MAX_ABANDONED_WORKERS);
+        // Release every stuck thread; the cap opens again.
+        drop(tx);
+        thread::sleep(Duration::from_millis(150));
+        worker.reap_abandoned();
+        assert_eq!(worker.live_abandoned(), 0, "finished threads must be reaped");
+        // A fresh request is accepted again (the new worker's open hangs
+        // again, but the request itself was accepted — the cap is open).
+        assert!(worker.request_paste(token(100)), "the cap must open again");
     }
 
     #[test]
-    fn unavailable_backend_warns_once_and_does_nothing() {
-        // D6: arboard fails to open; paste does nothing, app unaffected.
+    fn unavailable_backend_reports_open_failed() {
+        // D6: arboard fails to open; the request is accepted (the open runs
+        // on the worker thread) and the failure comes back as a reply (K1).
         let factory: BackendFactory =
             Arc::new(|| Err(ClipboardError::Unavailable("no display".to_string())));
         let mut worker = ClipboardWorker::new(factory);
-        assert!(!worker.request_paste(token(1)));
-        assert!(!worker.has_live_worker());
-        // A second request is also refused (and must not panic).
-        assert!(!worker.request_paste(token(2)));
+        assert!(worker.request_paste(token(1)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { slot, error }) => {
+                assert_eq!(slot, ClipboardSlot::Paste);
+                assert_eq!(error, ClipboardError::Unavailable("no display".to_string()));
+            }
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+        assert!(!worker.has_live_worker(), "the failed worker is retired");
+        // A second request is also accepted-then-reported (and must not panic).
+        assert!(worker.request_paste(token(2)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { .. }) => {}
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prewarm_opens_the_copy_slot_and_marks_failures() {
+        // K4: the modal open pre-warms the copy worker; a failed open comes
+        // back as a reply and marks the clipboard unusable until the next
+        // pre-warm retries.
+        let factory: BackendFactory =
+            Arc::new(|| Err(ClipboardError::Unavailable("no display".to_string())));
+        let mut worker = ClipboardWorker::new(factory);
+        assert!(!worker.copy_unusable());
+        worker.prewarm_copy();
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { slot, .. }) => {
+                assert_eq!(slot, ClipboardSlot::Copy);
+            }
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+        assert!(worker.copy_unusable(), "the failed open must consume the cut chord");
+        // The next modal open pre-warms again: the flag clears, the open is
+        // retried (and fails again here).
+        worker.prewarm_copy();
+        assert!(!worker.copy_unusable(), "pre-warm clears the flag while the open runs");
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { .. }) => {}
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+        assert!(worker.copy_unusable());
     }
 
     #[test]
