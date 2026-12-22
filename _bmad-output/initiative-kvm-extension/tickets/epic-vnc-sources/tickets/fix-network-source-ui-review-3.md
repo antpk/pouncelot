@@ -4,7 +4,7 @@ From the Opus and Helium reviews of `b1b0c0b`, checked against the code. L1 repl
 
 L1a-L1d all change `windowing/src/clipboard.rs` and are sent one at a time. No `expect` or `unreachable!` in the code they touch.
 
-- [ ] **L1a. A worker that opened and is idle is not stuck** (about 70 lines).
+- [x] **L1a. A worker that opened and is idle is not stuck** (about 70 lines).
   A good open sends no reply, so an idle worker counts as stuck after 5 s and is replaced. `SlotWorker` gets `opened: Arc<AtomicBool>`, set by the thread when the factory succeeds. `is_stuck` is false for a worker that has opened and has no job sent. `prewarm_copy` replaces a stuck worker (within the cap) before it decides whether to spawn. No new message type. Test: idle longer than the threshold, then copy: the factory ran once.
 
 - [ ] **L1b. A cut needs a ready worker** (about 80 lines, after L1a).

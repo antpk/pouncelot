@@ -254,13 +254,20 @@ struct SlotWorker {
     /// each job runs, so an abandoned worker never writes over newer text.
     cancelled: Arc<AtomicBool>,
     /// When the current in-flight thing began: the worker's open (set at
-    /// spawn) or its sent job (reset at send). `None` when idle — a reply
-    /// arrived and no job is queued. Drives stuck detection.
+    /// spawn) or its sent job (reset at send). `None` once a reply arrived
+    /// and no job is queued. A finished open sends no reply, so this stays
+    /// `Some` while an opened worker sits idle — `opened` and `job_sent`
+    /// tell stuck detection whether it is really in flight (L1a).
     in_flight_since: Option<Instant>,
     /// True once a job has been sent to this worker. A pre-warm open that is
     /// still running does not count as a job in flight: a copy still goes
     /// out and queues behind the open.
     job_sent: bool,
+    /// Set by the worker thread (SeqCst) right after its backend factory
+    /// returned Ok (L1a). A worker that has opened and has no job sent is
+    /// idle and healthy: a successful open sends no reply, so `in_flight_since`
+    /// alone would wrongly count it as stuck once the threshold passes.
+    opened: Arc<AtomicBool>,
 }
 
 /// The paste slot: at most one read in flight; a repeat while one is ignored
@@ -347,10 +354,14 @@ impl ClipboardWorker {
     /// runs inside the thread, so the open itself is off the event loop; a
     /// failure comes back as a [`ClipboardReply::OpenFailed`] reply. Any
     /// queued `next` text is flushed. Called on every modal open, so a
-    /// failed open is only retried then.
+    /// failed open is only retried then. A worker stuck in its open (or in
+    /// a job) is replaced here, within the abandoned cap (L1a).
     pub fn prewarm_copy(&mut self) {
         self.reap_abandoned();
         self.copy_open_failed = false;
+        if self.is_stuck(&self.copy.worker) && self.live_abandoned() < MAX_ABANDONED_WORKERS {
+            self.abandon(ClipboardSlot::Copy);
+        }
         if self.copy.worker.is_none() {
             let _ = self.spawn(ClipboardSlot::Copy);
         }
@@ -490,10 +501,15 @@ impl ClipboardWorker {
     }
 
     /// Whether the worker has had something in flight for longer than the
-    /// stuck threshold (plan D4). A pre-warm open counts: an open that never
-    /// returns is replaced like a stuck job.
+    /// stuck threshold (plan D4). An open that never returns counts: it is
+    /// replaced like a stuck job. A worker that has opened and has no job
+    /// sent is idle and healthy, never stuck (L1a) — a successful open sends
+    /// no reply, so `in_flight_since` alone would count it as stuck.
     fn is_stuck(&self, worker: &Option<SlotWorker>) -> bool {
         worker.as_ref().is_some_and(|w| {
+            if w.opened.load(Ordering::SeqCst) && !w.job_sent {
+                return false;
+            }
             w.in_flight_since
                 .is_some_and(|t| t.elapsed() >= self.stuck_threshold)
         })
@@ -555,8 +571,10 @@ impl ClipboardWorker {
         let (job_tx, job_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicBool::new(false));
         let factory = Arc::clone(&self.factory);
         let cancelled_thread = Arc::clone(&cancelled);
+        let opened_thread = Arc::clone(&opened);
         let name = match slot {
             ClipboardSlot::Paste => "clipboard-paste",
             ClipboardSlot::Copy => "clipboard-copy",
@@ -565,7 +583,7 @@ impl ClipboardWorker {
         // instead (K1).
         let join = match thread::Builder::new()
             .name(name.to_string())
-            .spawn(move || slot_thread(slot, factory, job_rx, reply_tx, cancelled_thread))
+            .spawn(move || slot_thread(slot, factory, job_rx, reply_tx, cancelled_thread, opened_thread))
         {
             Ok(join) => join,
             Err(e) => {
@@ -579,9 +597,11 @@ impl ClipboardWorker {
             join,
             cancelled,
             // The open is in flight from now: an open that never returns is
-            // replaced like a stuck job (K1).
+            // replaced like a stuck job (K1). The thread flips `opened` once
+            // the factory succeeds (L1a).
             in_flight_since: Some(Instant::now()),
             job_sent: false,
+            opened,
         };
         match slot {
             ClipboardSlot::Paste => self.paste.worker = Some(worker),
@@ -670,6 +690,7 @@ fn slot_thread(
     job_rx: Receiver<SlotJob>,
     reply_tx: Sender<ClipboardReply>,
     cancelled: Arc<AtomicBool>,
+    opened: Arc<AtomicBool>,
 ) {
     let mut backend = match factory() {
         Ok(backend) => backend,
@@ -679,6 +700,9 @@ fn slot_thread(
             return;
         }
     };
+    // L1a: the open succeeded and sends no reply, so mark it here before the
+    // job loop: stuck detection must not count this idle worker as stuck.
+    opened.store(true, Ordering::SeqCst);
     while let Ok(job) = job_rx.recv() {
         // A cancelled worker does not run jobs it picked up after being
         // abandoned (K1): it must never write over newer text.
@@ -992,6 +1016,23 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         None
+    }
+
+    /// Wait until the copy worker exists and its factory has returned Ok
+    /// (the thread flipped `opened`).
+    fn wait_copy_opened(worker: &ClipboardWorker) {
+        for _ in 0..200 {
+            let opened = worker
+                .copy
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.opened.load(Ordering::SeqCst));
+            if opened {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the copy worker never opened");
     }
 
     #[test]
@@ -1335,6 +1376,105 @@ mod tests {
             other => panic!("expected an OpenFailed reply, got {other:?}"),
         }
         assert!(worker.copy_unusable());
+    }
+
+    #[test]
+    fn idle_opened_worker_is_not_stuck() {
+        // L1a: a healthy idle worker (opened, no job sent) is not stuck once
+        // the threshold passes: the copy still goes to it, the factory ran
+        // once and nothing was abandoned.
+        let fake = FakeClipboard::new(None, None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(50));
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        // Sleep past the threshold: without the `opened` check this worker
+        // would count as stuck and be thrown away.
+        thread::sleep(Duration::from_millis(120));
+        assert!(worker.request_set_text(ClipboardText::new("kept".to_string()), token(1)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a set reply, got {other:?}"),
+        }
+        assert_eq!(fake.state().lock().unwrap().contents.as_deref(), Some("kept"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the factory must run once");
+        assert_eq!(worker.live_abandoned(), 0, "nothing may be abandoned");
+    }
+
+    #[test]
+    fn second_prewarm_keeps_the_idle_opened_worker() {
+        // L1a: a second modal open keeps the healthy idle worker — the
+        // factory ran once and nothing was abandoned.
+        let fake = FakeClipboard::new(None, None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(50));
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        thread::sleep(Duration::from_millis(120));
+        worker.prewarm_copy();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the same worker is kept");
+        assert_eq!(worker.live_abandoned(), 0, "nothing may be abandoned");
+        assert!(worker.has_live_worker());
+    }
+
+    #[test]
+    fn prewarm_replaces_a_worker_stuck_in_its_open() {
+        // L1a: an open that never returns is stuck; the next modal open
+        // replaces it (within the cap) and the copy lands on a fresh worker.
+        let (tx, rx) = mpsc::channel::<()>();
+        // The closure must be Send + Sync: hold the receiver in a Mutex.
+        let rx = Mutex::new(rx);
+        let fake = FakeClipboard::new(None, None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                // The first open hangs until the test releases it; later
+                // opens return at once.
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = rx.lock().unwrap().recv();
+                }
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory).with_stuck_threshold(Duration::from_millis(50));
+        // The first pre-warm's worker hangs in its open.
+        worker.prewarm_copy();
+        thread::sleep(Duration::from_millis(120));
+        // The second pre-warm replaces the stuck worker; a fresh one opens.
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a fresh worker must be started");
+        assert_eq!(worker.live_abandoned(), 1, "the stuck open is abandoned");
+        // The copy lands on the fresh worker.
+        assert!(worker.request_set_text(ClipboardText::new("fresh".to_string()), token(1)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a set reply from the fresh worker, got {other:?}"),
+        }
+        assert_eq!(fake.state().lock().unwrap().contents.as_deref(), Some("fresh"));
+        // Release the hung open; the abandoned thread finishes and is reaped.
+        drop(tx);
+        thread::sleep(Duration::from_millis(50));
+        worker.reap_abandoned();
+        assert_eq!(worker.live_abandoned(), 0, "the released thread finishes");
     }
 
     #[test]
