@@ -56,7 +56,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-vnc-sour
 
 ## Tasks & Acceptance
 
-- [ ] 1. `KeyText { Char(char), Dead, NoCharacter, AltGraph, Named(NamedKey) }` and a pure `key_text(&Key, Option<&str>, KeyCode) -> KeyText` in `input_sink.rs`; the window uses it. `key_down` without text keeps the US table. V1-V3 with tests built from winit `Key` values.
+- [x] 1. `KeyText { Char(char), Dead, NoCharacter, AltGraph, Named(NamedKey) }` and a pure `key_text(&Key, Option<&str>, KeyCode) -> KeyText` in `input_sink.rs`; the window uses it. `key_down` without text keeps the US table. V1-V3 with tests built from winit `Key` values.
 - [ ] 2. `keysym_for_press` takes it: V4, V6-V12. Correct the module notes.
 - [ ] 3. Driver: with an `apple` login, 0xfe03 is dropped before it is recorded as held, press and release. V5, plus a fake-server test of the `apple` wiring: Alt_L goes out and comes up as Meta_L.
 

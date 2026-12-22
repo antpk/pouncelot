@@ -38,7 +38,7 @@ use vnc_client::input::{PointerPos, VncInput, VncInputSendError, VncInputSlot};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::input_sink::{InputSink, SinkError};
+use crate::input_sink::{InputSink, KeyText, SinkError};
 use crate::vnc_keysym::keysym_for_press;
 
 /// The left and right Shift bits of the HID modifier byte; the other bits
@@ -157,19 +157,11 @@ impl VncSink {
             None => false,
         }
     }
-}
 
-impl InputSink for VncSink {
-    /// Press: unmapped key → nothing sent (`Ok(false)`); offline →
-    /// `Err(Disconnected)` so the window latches (E09-REQ-13); refused
-    /// `Full` → dropped (`Ok(false)`, a press is never retried).
-    fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError> {
-        self.key_down_with_text(key_code, modifiers, None)
-    }
-
-    /// The press itself, see [`VncSink::key_down`]. `text` is the character
-    /// the local layout produced, which is what VNC servers type.
-    fn key_down_with_text(
+    /// The press itself with no character information: the US-table keysym
+    /// for `key_code` under `modifiers`. Shared by [`VncSink::key_down`] and
+    /// the [`KeyText`] path in the [`InputSink`] impl below.
+    fn send_press(
         &mut self,
         key_code: KeyCode,
         modifiers: u8,
@@ -206,6 +198,44 @@ impl InputSink for VncSink {
                 debug!("VNC input: offline — press refused");
                 Err(SinkError::Disconnected)
             }
+        }
+    }
+}
+
+impl InputSink for VncSink {
+    /// Press: unmapped key → nothing sent (`Ok(false)`); offline →
+    /// `Err(Disconnected)` so the window latches (E09-REQ-13); refused
+    /// `Full` → dropped (`Ok(false)`, a press is never retried).
+    ///
+    /// No [`KeyText`]: keeps the US-table keysym for the physical key (the
+    /// fix-vnc-key-characters plan: "`key_down` without text keeps the US
+    /// table"). The window always goes through
+    /// [`InputSink::key_down_with_key_text`]; this is the fallback.
+    fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError> {
+        self.send_press(key_code, modifiers, None)
+    }
+
+    /// The press with what winit reported ([`KeyText`]). A dead key and a
+    /// cancelled or multi-character compose carry no single character, so
+    /// nothing goes out — never the US-table character for the physical key
+    /// (rows V1 and V3). Everything else reduces to the character it carries
+    /// for now; the full keysym decision (AltGr, named keys, keypad) lands
+    /// with `keysym_for_press` in the next task.
+    fn key_down_with_key_text(
+        &mut self,
+        key_code: KeyCode,
+        modifiers: u8,
+        key_text: KeyText,
+    ) -> Result<bool, SinkError> {
+        match key_text {
+            KeyText::Dead | KeyText::NoCharacter => {
+                debug!("VNC input: key {:?} carries no character — nothing sent", key_code);
+                Ok(false)
+            }
+            KeyText::Char(ch) => self.send_press(key_code, modifiers, Some(ch)),
+            // AltGr and the other named keys still ride the US table here;
+            // task 2 gives them their own keysym handling.
+            KeyText::AltGraph | KeyText::Named(_) => self.send_press(key_code, modifiers, None),
         }
     }
 
@@ -515,7 +545,7 @@ mod tests {
         assert_eq!(sink.key_up(KeyCode::ShiftLeft, 0), Ok(true));
         assert_eq!(sink.key_up(KeyCode::Digit1, 0), Ok(true));
         // UK Shift+3.
-        assert_eq!(sink.key_down_with_text(KeyCode::Digit3, 0x02, Some('£')), Ok(true));
+        assert_eq!(sink.key_down_with_key_text(KeyCode::Digit3, 0x02, KeyText::Char('£')), Ok(true));
         assert_eq!(sink.key_up(KeyCode::Digit3, 0), Ok(true));
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let key = |keysym, down| VncInput::Key { keysym, down };
