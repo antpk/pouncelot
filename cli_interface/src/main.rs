@@ -1514,6 +1514,9 @@ fn spawn_capture_thread(
         // loop's restarts: a reselect resets it, a session end clears
         // everything but the quick-loss count.
         let mut spice_session = SpiceSession::default();
+        // A password was saved while the driver session runs; see
+        // driver_feed::after_password_saved. Cleared with that session.
+        let mut password_saved_while_live = false;
         // Story 9.2 review D: whether the CURRENT VNC session already
         // published its Streaming status. The status stays Connecting /
         // Reconnecting until the first frame arrives; the Frame arm then
@@ -1774,21 +1777,15 @@ fn spawn_capture_thread(
                                 // The running pipeline is still the right one —
                                 // only its index moved. Touch nothing else.
                                 current_feed = i;
-                                // A reconnect interrupted by this apply resumes:
-                                // an unpaired host parks itself again after its
-                                // next failed attempt. Gate the un-park on the
-                                // feed's own liveness (story 9.2 review A): for
-                                // VNC that is the thread's flag — the session
-                                // slot is always None for VNC, and un-parking on
-                                // it would retry a refused login the gates had
-                                // parked. A live session keeps its state.
-                                let feed_is_driver =
-                                    driver_feed::is_driver_feed(app_config.devices.get(i));
-                                if !driver_feed::session_is_live(
-                                    feed_is_driver,
-                                    network_feed.is_some(),
-                                    driver_session_live,
-                                ) {
+                                // GameStream only: an unpaired host may be
+                                // paired by now. A driver feed is parked on
+                                // purpose (login, certificate, another
+                                // viewer), and an unrelated change must not
+                                // start it; an interrupted retry is not
+                                // parked and goes on by itself.
+                                if !driver_feed::is_driver_feed(app_config.devices.get(i))
+                                    && network_feed.is_none()
+                                {
                                     reconnect_parked = use_mock_capture();
                                 }
                             }
@@ -1809,6 +1806,7 @@ fn spawn_capture_thread(
                                 // Story 10 (S14): the source was edited or
                                 // re-picked — the SPICE timeline starts fresh.
                                 spice_session.reselected();
+                                password_saved_while_live = false;
                                 // Tear down the old session's stream audio now,
                                 // before the startup path registers the new
                                 // feed's placeholder under the same name.
@@ -1827,6 +1825,7 @@ fn spawn_capture_thread(
                                 // Story 10 (S14): the sources went away — the
                                 // SPICE timeline starts fresh with the next one.
                                 spice_session.reselected();
+                                password_saved_while_live = false;
                                 publish_network_status(&redraw_proxy_holder, None);
                                 publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
                                 #[cfg(feature = "audio")]
@@ -1914,6 +1913,7 @@ fn spawn_capture_thread(
                                 // Story 10 (S14): the user chose this source
                                 // again — the SPICE timeline starts fresh.
                                 spice_session.reselected();
+                                password_saved_while_live = false;
                             }
                         }
                     }
@@ -1952,27 +1952,23 @@ fn spawn_capture_thread(
                         // takes effect on its next start); the gate only
                         // restarts dead or parked feeds.
                         //
-                        // The stale error handle is dropped unconditionally:
-                        // the next provider start overwrites it anyway, and
-                        // clearing it also covers the race where this signal
-                        // overtakes the parked session's own EndOfStream —
-                        // the error then classifies as a plain connection
-                        // loss, which retries instead of parking (so the
-                        // signal is never lost to that race).
+                        // A live session keeps its error handle and its
+                        // timeline. It may be failing its login right now,
+                        // with the old password: the flag turns that park
+                        // into a retry.
                         let live = driver_feed::session_is_live(
                             feed_is_driver,
                             network_feed.is_some(),
                             driver_session_live,
                         );
-                        driver_error = None;
                         reconnect_parked = false;
                         reconnect_backoff.reset();
-                        // Story 10 (S14): the saved password restarts the
-                        // feed — the SPICE timeline starts fresh.
-                        spice_session.reselected();
+                        password_saved_while_live = live;
                         if !live {
+                            driver_error = None;
+                            spice_session.reselected();
                             info!(
-                                "VNC password saved for feed {} — un-parking and retrying",
+                                "Password saved for feed {} — un-parking and retrying",
                                 current_feed
                             );
                         }
@@ -2284,6 +2280,8 @@ fn spawn_capture_thread(
                             match spice_session.idle(std::time::Instant::now(), connected) {
                                 SessionNews::Settled => reconnect_backoff.reset(),
                                 SessionNews::NoPicture => {
+                                    // 10 s of live session, as Settled (S8).
+                                    reconnect_backoff.reset();
                                     publish_network_status(
                                         &redraw_proxy_holder,
                                         Some(NetworkFeedStatus::NoPicture),
@@ -2366,6 +2364,9 @@ fn spawn_capture_thread(
                             Some(h) => h.session_end_action(),
                             None => session_end_action(None),
                         };
+                        if std::mem::take(&mut password_saved_while_live) {
+                            action = driver_feed::after_password_saved(action);
+                        }
                         // Story 10 (S11, S8): for a SPICE feed the session
                         // timeline decides the end — three quick losses park
                         // (ScreenBusy); everything else passes through. Runs

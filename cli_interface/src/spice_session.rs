@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loss_after_the_settle_window_and_parks_leave_the_count() {
+    fn a_slow_loss_and_a_park_clear_the_count() {
         // A loss SETTLED_AFTER or more after the first frame is not a
         // quick loss; a Park clears the count.
         let t0 = base();
@@ -316,8 +316,13 @@ mod tests {
         session.ended(t0 + Duration::from_secs(2), lost()); // quick loss 1
         session.frame(t0);
         assert_eq!(session.ended(t0 + Duration::from_secs(15), lost()), lost(), "a slow loss retries, unchanged");
-        session.frame(t0);
-        session.ended(t0 + Duration::from_secs(2), lost()); // quick loss 2
+        for loss in 1..=2 {
+            session.frame(t0);
+            assert_eq!(
+                session.ended(t0 + Duration::from_secs(2), lost()), lost(),
+                "the slow loss cleared the count: this is quick loss {loss} again"
+            );
+        }
         session.ended(t0 + Duration::from_secs(1), DriverFeedAction::Park(NetworkFeedStatus::LoginRefused));
         session.frame(t0);
         assert_eq!(

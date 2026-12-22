@@ -24,7 +24,7 @@ mod tests {
     use vnc_client::input::VncInputRegistry;
 
     use crate::driver_feed::{
-        DriverErrorHandle, DriverFeedAction, REASON_CONNECTION_LOST, REASON_PROTOCOL,
+        DriverErrorHandle, DriverFeedAction, REASON_PROTOCOL,
     };
     use windowing::NetworkFeedStatus;
 
@@ -177,10 +177,9 @@ mod tests {
             .expect("the handle was taken at start")
             .session_end_action();
         match action {
-            DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => assert!(
-                reason == REASON_CONNECTION_LOST || reason == REASON_PROTOCOL,
-                "the retry must be a lost connection or a protocol failure, got: {reason}"
-            ),
+            DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => {
+                assert_eq!(reason, REASON_PROTOCOL)
+            }
             other => panic!("a non-SPICE listener must retry, not park: {other:?}"),
         }
     }
@@ -242,16 +241,11 @@ mod tests {
         );
     }
 
-    /// Task 2b-3: a real session loss — the listener accepts the
-    /// connection and closes it right away — driven through the real
-    /// capture path and the state machine's `ended()`. A loss before a
-    /// first frame never counts and never parks (S11 counts only
-    /// losses of a session that reached a picture), so three real
-    /// losses in a row pass through unchanged: a server that restarts
-    /// keeps retrying. The loss WITH a first frame — the park path —
-    /// needs a real SPICE server; task 4's QEMU tests cover it.
+    /// A listener that accepts and closes at once, three times through the
+    /// real capture path: a server that only just starts up is retried, and
+    /// never parked as "another viewer" (S11).
     #[test]
-    fn a_frameless_session_loss_never_parks() {
+    fn a_server_that_closes_at_once_never_parks() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("local addr").port();
         // Accept every connection and close it right away.
@@ -277,10 +271,9 @@ mod tests {
                 .expect("the handle was taken at start")
                 .session_end_action();
             match &action {
-                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => assert!(
-                    reason.as_str() == REASON_CONNECTION_LOST || reason.as_str() == REASON_PROTOCOL,
-                    "the retry must be a lost connection or a protocol failure, got: {reason}"
-                ),
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => {
+                    assert_eq!(reason, REASON_PROTOCOL)
+                }
                 other => panic!("a frameless loss must retry, not park: {other:?}"),
             }
             // The state machine passes a frameless loss through

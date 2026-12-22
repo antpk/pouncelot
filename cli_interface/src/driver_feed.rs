@@ -479,6 +479,19 @@ pub fn password_saved_restarts(is_driver: bool, device_id: Option<&str>, saved_i
     }
 }
 
+/// The end of a session that was still running when a new password was saved
+/// for its source: it logged in with the old one, or with none. A park for
+/// the login is out of date then, so it becomes one retry; every other
+/// action stays.
+pub fn after_password_saved(action: DriverFeedAction) -> DriverFeedAction {
+    match action {
+        DriverFeedAction::Park(
+            NetworkFeedStatus::PasswordNeeded | NetworkFeedStatus::LoginRefused,
+        ) => session_end_action(None),
+        other => other,
+    }
+}
+
 /// Story 9.2 review D: the VNC status gate for the capture loop's Frame
 /// arm. Returns true exactly once per session — the first frame — so the
 /// Streaming status is published once the session actually produced a
@@ -1126,5 +1139,25 @@ mod tests {
         assert!(load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn()).is_err());
         let stores = store_script(Err("no provider".into()), Ok(None));
         assert!(load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn()).is_err());
+    }
+
+    #[test]
+    fn a_saved_password_turns_only_login_parks_into_a_retry() {
+        let lost = session_end_action(None);
+        for (action, expected) in [
+            (DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded), lost.clone()),
+            (DriverFeedAction::Park(NetworkFeedStatus::LoginRefused), lost.clone()),
+            (lost.clone(), lost),
+            (
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+            ),
+            (
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+            ),
+        ] {
+            assert_eq!(after_password_saved(action.clone()), expected, "{action:?}");
+        }
     }
 }
