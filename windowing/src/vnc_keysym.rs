@@ -265,16 +265,16 @@ fn keypad_keysym(code: KeyCode, key_text: KeyText) -> Option<u32> {
     }
 }
 
-/// The letter `ch` in the case Shift gives it. Characters without another
-/// case, or whose other case is not one Latin-1 character (`ß`, `ÿ`), stay.
+/// The letter a shortcut means, whatever Caps Lock does to its case. Without
+/// Shift that is the small letter. With Shift an ASCII letter is a capital;
+/// any other character stays as reported, because Shift can give a different
+/// letter there (Italian `è` and `é`).
 fn letter_with_shift(ch: char, shift: bool) -> char {
-    let other = if shift {
-        ch.to_uppercase().to_string()
-    } else {
-        ch.to_lowercase().to_string()
-    };
-    let mut chars = other.chars();
-    match (chars.next(), chars.next()) {
+    if shift {
+        return ch.to_ascii_uppercase();
+    }
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
         (Some(letter), None) if u32::from(letter) <= 0xff => letter,
         _ => ch,
     }
@@ -311,16 +311,15 @@ pub fn keysym_for_press(
             Some('\u{00b4}') => Some(u32::from('\'')),
             Some('\u{00a8}') => Some(u32::from('"')),
             Some(ch) if u32::from(ch) <= 0xff && !ch.is_control() => Some(u32::from(ch)),
-            _ => table,
+            Some(_) => table,
+            // Any key inside an unfinished Compose sequence.
+            None => None,
         },
         KeyText::Dead(_) => None,
-        // winit has no name for some keys that are not printing keys: a
-        // layout that makes Alt or Super a Meta key (`altwin:meta_alt`)
-        // reports them as unidentified. Those still ride the table; printing
-        // keys and the keypad (0xff80..=0xffbd) send nothing (row V3).
-        KeyText::NoCharacter => {
-            table.filter(|keysym| *keysym > 0xff && !(0xff80..=0xffbd).contains(keysym))
-        }
+        // A cancelled or multi-character compose, or a key winit cannot name
+        // (a level-5 shift, a disabled Caps Lock): nothing goes out, never
+        // what the physical key would be on a US keyboard (row V3).
+        KeyText::NoCharacter => None,
         // AltGr is ISO_Level3_Shift, never Alt_R (row V4).
         KeyText::AltGraph => Some(ISO_LEVEL3_SHIFT),
         // The Compose key works on this side only: sending the key it sits on
@@ -404,12 +403,14 @@ mod tests {
             (Some('\u{00a8}'), KeyCode::Quote, 0x22),
             (Some('`'), KeyCode::Backquote, 0x60),
             (Some('\u{02c7}'), KeyCode::Equal, 0x3d),
-            (None, KeyCode::Backquote, 0x60),
         ] {
             let key = Key::Dead(accent);
             assert_eq!(press_keysym(&key, None, code, false, true), Some(keysym), "{accent:?}");
             assert_eq!(press_keysym(&key, None, code, false, false), None, "{accent:?}");
         }
+        // Inside a Compose sequence winit reports a dead key without a
+        // character for any key: AZERTY Ctrl+A must not become Ctrl+Q.
+        assert_eq!(press_keysym(&Key::Dead(None), None, KeyCode::KeyQ, false, true), None);
     }
 
     /// Compose is a local key, whichever key it was put on.
@@ -433,21 +434,21 @@ mod tests {
     }
 
     /// Alt or Super set up as Meta (`altwin:meta_alt`, `altwin:meta_win`):
-    /// winit reports the key as unidentified, and it must still go out. A
-    /// printing or keypad key without a character still sends nothing (V3).
+    /// winit has no name for the key, and it must still go out. Other keys it
+    /// cannot name send nothing: the level-5 shift, a disabled Caps Lock.
     #[test]
-    fn a_modifier_winit_cannot_name_is_still_sent() {
+    fn only_meta_is_sent_among_the_keys_winit_cannot_name() {
         for (code, native, keysym) in [
-            (KeyCode::AltLeft, 0xffe7, 0xffe9),
-            (KeyCode::AltRight, 0xffe8, 0xffea),
-            (KeyCode::SuperLeft, 0xffe7, 0xffeb),
+            (KeyCode::AltLeft, 0xffe7, Some(0xffe9)),
+            (KeyCode::AltRight, 0xffe8, Some(0xffea)),
+            (KeyCode::SuperLeft, 0xffe7, Some(0xffeb)),
+            (KeyCode::ControlRight, 0xfe11, None),
+            (KeyCode::AltRight, 0xfe11, None),
+            (KeyCode::CapsLock, 0x00ff_ffff, None),
+            (KeyCode::KeyA, 0, None),
         ] {
             let key = Key::Unidentified(NativeKey::Xkb(native));
-            assert_eq!(press_keysym(&key, None, code, true, false), Some(keysym), "{code:?}");
-        }
-        let unknown = Key::Unidentified(NativeKey::Unidentified);
-        for code in [KeyCode::KeyA, KeyCode::Space, KeyCode::Numpad4, KeyCode::NumpadDecimal] {
-            assert_eq!(press_keysym(&unknown, None, code, false, false), None, "{code:?}");
+            assert_eq!(press_keysym(&key, None, code, true, false), keysym, "{code:?}");
         }
     }
 
@@ -473,8 +474,9 @@ mod tests {
         // Ctrl+Shift+C with Caps Lock on: 'c' with Shift → 'C'.
         let shift_c = Key::Character("c".into());
         assert_eq!(press_keysym(&shift_c, None, KeyCode::KeyC, true, true), Some(0x43));
-        // The same for letters outside ASCII; `ÿ` has no Latin-1 capital.
-        for (reported, shift, keysym) in [("Ö", false, 0xf6), ("ö", true, 0xd6), ("ß", true, 0xdf), ("ÿ", true, 0xff)] {
+        // Outside ASCII only the case without Shift is certain: Italian
+        // Shift+è is `é`, and stays that.
+        for (reported, shift, keysym) in [("Ö", false, 0xf6), ("Ö", true, 0xd6), ("é", true, 0xe9), ("ß", false, 0xdf)] {
             let key = Key::Character(reported.into());
             assert_eq!(press_keysym(&key, None, KeyCode::Semicolon, shift, true), Some(keysym), "{reported}");
         }

@@ -19,3 +19,5 @@ From Helium:
 Confirmed fine by both, apart from the items above: V1, V2, V4-V12 as written, L1a-L1d, L2, L4, L5; no keys left held, no blocking, no panic, no secrets in logs.
 
 **Left as they are, on purpose:** a space without text is still sent (dropping it could lose real spaces on platforms that report none), keypad 5 after a dead key still sends KP_Begin, and a dead key followed by Ctrl+A still sends Ctrl+á. In M6 only the copy path needed a change: a paste is refused while its worker has something in flight.
+
+**After the Opus review of these fixes:** M1 now covers only Meta_L and Meta_R (a level-5 shift or a disabled Caps Lock sends nothing again). M4 no longer capitalises non-ASCII letters with Shift. A dead key used in a shortcut resets winit's compose state. M2, M7 and L3 are replaced: the window no longer remembers a status, the capture thread publishes the running feed's status again after a rejected switch.

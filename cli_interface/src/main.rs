@@ -764,8 +764,16 @@ fn try_start_vnc(
     Ok(capture)
 }
 
+thread_local! {
+    /// The status the capture thread published last: what the running feed
+    /// shows. A switch attempt clears the status before it can fail, and a
+    /// rejected switch puts this back.
+    static LAST_NETWORK_STATUS: std::cell::RefCell<Option<NetworkFeedStatus>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Push a network feed status to the overlay via the event-loop proxy
-/// (story 5.1). The capture thread owns all network-feed I/O; the overlay
+/// (story 5.1). Only the capture thread calls this. The capture thread owns all network-feed I/O; the overlay
 /// only ever reads the latest status from its own field — no I/O and no
 /// allocation on the winit hot path (INV-1). Send failures mean the event
 /// loop is gone (app shutting down): nothing to do.
@@ -773,6 +781,7 @@ fn publish_network_status(
     proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
     status: Option<NetworkFeedStatus>,
 ) {
+    LAST_NETWORK_STATUS.with_borrow_mut(|last| last.clone_from(&status));
     // Poison-safe: a poisoned lock only means another thread panicked while
     // holding it; dropping the status is strictly better than unwinding.
     let holder = match proxy.lock() {
@@ -1098,6 +1107,7 @@ fn switch_capture_for_feed(
     #[cfg(feature = "telemetry")] telemetry_logger: &Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<(), SwitchRejection> {
     info!("Feed switch requested: {} → {}", *current_feed, idx);
+    let status_before = LAST_NETWORK_STATUS.with_borrow(Clone::clone);
     #[cfg(feature = "telemetry")]
     let telemetry_clone = telemetry_logger.clone();
     let mut park_reconnect = false;
@@ -1157,6 +1167,9 @@ fn switch_capture_for_feed(
             // cannot revert a newer switch — so it can restore its state;
             // the error itself becomes the overlay line in the caller.
             publish_switch_rejected(proxy, *current_feed, switch_seq, capture_epoch);
+            // The attempt cleared the status of the feed that still runs: a
+            // feed waiting for a password must go on asking for it.
+            publish_network_status(proxy, status_before);
             Err(SwitchRejection { reason: e, active: *current_feed, seq: switch_seq, epoch: capture_epoch })
         }
     }
@@ -4330,6 +4343,7 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
         core_pipeline::audio::AudioConfig::default(),
     )));
+    publish_network_status(&proxy, Some(NetworkFeedStatus::PasswordNeeded));
     let result = switch_capture_for_feed(
         &config,
         1,
@@ -4363,6 +4377,11 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     assert_eq!(rej.seq, 42);
     assert_eq!(rej.epoch, 7);
     assert_eq!(rej.active, 0);
+    // The old feed's status is published again after the attempt cleared it.
+    assert_eq!(
+        LAST_NETWORK_STATUS.with_borrow(Clone::clone),
+        Some(NetworkFeedStatus::PasswordNeeded)
+    );
     // The old feed keeps playing: same index, no claim taken, and the mock
     // capture was never replaced or stopped. (The SwitchRejected event the
     // failure path sends back to the window is a no-op with this None proxy;

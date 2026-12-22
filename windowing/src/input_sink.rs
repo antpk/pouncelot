@@ -14,7 +14,7 @@ use std::any::Any;
 use crossbeam_channel::{Sender, TrySendError};
 use input_forwarder::{CH9329Message, Command};
 use winit::event::MouseButton;
-use winit::keyboard::{Key, KeyCode, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, NativeKey};
 
 use crate::kvm_gesture::forward_keyboard_input;
 
@@ -93,6 +93,9 @@ pub fn key_text(key: &Key, text: Option<&str>, _code: KeyCode) -> KeyText {
             // out (V3).
             None => KeyText::NoCharacter,
         },
+        // Meta_L and Meta_R, which winit has no name for: Alt or Super on a
+        // layout with `altwin:meta_alt` or `altwin:meta_win`.
+        Key::Unidentified(NativeKey::Xkb(0xffe7 | 0xffe8)) => KeyText::Named(NamedKey::Meta),
         // An unidentified key with no single character (V3).
         Key::Unidentified(_) => match single_char(text) {
             Some(ch) => KeyText::Char(ch),
