@@ -2710,6 +2710,91 @@ fn modifier_wraps_the_key() {
     assert_eq!(guard.key_events, expected);
 }
 
+/// Row V5: AltGr on an `apple` login. The server is an ARD server
+/// (`RFB 003.889`, security type 30) that accepts the login. AltGr
+/// (`ISO_Level3_Shift`, 0xfe03) means nothing to the server — it gets the
+/// finished character — so its press and release never reach it; Alt goes
+/// out as Meta (Option on a Mac). The `€` between them passes through.
+#[test]
+fn altgr_is_dropped_and_alt_becomes_meta_on_an_apple_login() {
+    const ALT_GRAPH: u32 = 0xfe03;
+    const EURO: u32 = 0x0100_20ac;
+    const ALT_L: u32 = 0xffe9;
+    const META_L: u32 = 0xffe7;
+    let slot = Arc::new(VncInputSlot::new());
+    let gen = slot.begin_connection();
+    let server = FakeServer::start(Script {
+        version: VERSION_APPLE,
+        security_types: vec![30],
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    });
+    // An Apple login with the input wiring: the driver names its modifiers
+    // the way a Mac expects (keys_for_a_mac).
+    let mut provider = VncProvider::connect(VncTarget {
+        host: "127.0.0.1".to_string(),
+        port: server.port,
+        login: VncLogin::Apple {
+            user: "ant".to_string(),
+            password: Password::new("x"),
+        },
+        max_fps: 60,
+        input: Some((Arc::clone(&slot), gen)),
+    });
+    wait_online(&mut provider);
+
+    // AltGr down, '€' down and up, AltGr up, then Alt_L down and up.
+    send_and_wait(
+        &slot,
+        gen,
+        &server.state(),
+        &[
+            VncInput::Key {
+                keysym: ALT_GRAPH,
+                down: true,
+            },
+            VncInput::Key {
+                keysym: EURO,
+                down: true,
+            },
+            VncInput::Key {
+                keysym: EURO,
+                down: false,
+            },
+            VncInput::Key {
+                keysym: ALT_GRAPH,
+                down: false,
+            },
+            VncInput::Key {
+                keysym: ALT_L,
+                down: true,
+            },
+            VncInput::Key {
+                keysym: ALT_L,
+                down: false,
+            },
+        ],
+        fresh_start_releases().len() + 4,
+        0,
+    );
+
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    // The two AltGr messages are gone; Alt_L went out as Meta_L.
+    let mut expected = fresh_start_releases();
+    expected.push((EURO, true));
+    expected.push((EURO, false));
+    expected.push((META_L, true));
+    expected.push((META_L, false));
+    assert_eq!(guard.key_events, expected);
+}
+
 /// E09-REQ-11 "Pointer": an absolute move is scaled to the remote screen and
 /// sent with the current (empty) button mask. The 64x48 desktop scales a
 /// half-window position to (32, 24), and a position at the window edge clamps

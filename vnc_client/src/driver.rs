@@ -790,6 +790,31 @@ mod tests {
         }
     }
 
+    /// Row V5: for an Apple login the AltGr messages (0xfe03, press and
+    /// release) are dropped — the server gets the finished character — and
+    /// the character itself passes through untouched. An empty batch is
+    /// harmless.
+    #[test]
+    fn altgr_is_dropped_for_a_mac() {
+        let mut batch = vec![
+            VncInput::Key { keysym: 0xfe03, down: true },
+            VncInput::Key { keysym: 0x0100_20ac, down: true },
+            VncInput::Key { keysym: 0x0100_20ac, down: false },
+            VncInput::Key { keysym: 0xfe03, down: false },
+        ];
+        keys_for_a_mac(&mut batch);
+        assert_eq!(
+            batch,
+            vec![
+                VncInput::Key { keysym: 0x0100_20ac, down: true },
+                VncInput::Key { keysym: 0x0100_20ac, down: false },
+            ]
+        );
+        let mut empty: Vec<VncInput> = Vec::new();
+        keys_for_a_mac(&mut empty);
+        assert!(empty.is_empty());
+    }
+
     /// Story 9.5 review H: the known library-internal `General` strings map
     /// to `Protocol`; a server refusal reason stays a login refusal.
     #[test]
@@ -1102,7 +1127,7 @@ async fn stream_session(
                             slot.note_received(gen, batch.len());
                         }
                         if apple {
-                            batch.iter_mut().for_each(alt_to_option);
+                            keys_for_a_mac(&mut batch);
                         }
                         if let Err(e) = send_input_batch(
                             &client,
@@ -1402,6 +1427,16 @@ fn alt_to_option(message: &mut VncInput) {
             other => other,
         };
     }
+}
+
+/// The keys a Mac expects (matrix row V5). With an Apple login the server
+/// gets the finished character, so AltGr (`ISO_Level3_Shift`, 0xfe03) means
+/// nothing to it: its press and release are dropped before the batch is sent.
+/// Alt then becomes Meta (Option), as [`alt_to_option`] does. An empty batch is
+/// harmless.
+fn keys_for_a_mac(batch: &mut Vec<VncInput>) {
+    batch.retain(|msg| !matches!(msg, VncInput::Key { keysym: 0xfe03, .. }));
+    batch.iter_mut().for_each(alt_to_option);
 }
 
 /// Send one batch of window input messages (story 9.3 task 3). Adjacent
