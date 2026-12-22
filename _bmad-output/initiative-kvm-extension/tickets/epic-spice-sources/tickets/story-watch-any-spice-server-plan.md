@@ -113,7 +113,7 @@ Line numbers from `feat/spice-sources`; grep, they move.
 - [x] 2b-2. Start and reconnect SPICE in the capture thread. S1-S7, S9, S10, S12, S14; S2 and S7 against local TCP listeners, not ignored.
 - [x] 2b-3. The state machine of 2a in the capture thread: S8, S11, S13.
 - [x] 3a. Move the password section and its state (`reset`, `poll`, `take_saved_ids`, `session_password_ids`, `job_running`) out of `VncEditor` into a shared module. No behaviour change.
-- [ ] 3b. `spice_editor.rs` and the chooser tab: F3, F5-F7, S3b in both orders. Shows "Not encrypted" or "Encrypted (TLS)". Feed menu availability and `settings_panel.rs:1733` with tests.
+- [x] 3b. `spice_editor.rs` and the chooser tab: F3, F5-F7, S3b in both orders. Shows "Not encrypted" or "Encrypted (TLS)". Feed menu availability and `settings_panel.rs:1733` with tests.
 - [ ] 3c. CA path check on a worker; started only when the path changed, one at a time, replies for another source or an older path dropped. It checks that the file can be read and holds a certificate. Test with a missing file (S6).
 - [ ] 3d. Welcome page: F4.
 - [ ] 4. **End to end** (`cli_interface/src/spice_e2e.rs`, `#[ignore]`, QEMU and the guest in `spice_client/tests/guest`): S1, S3-S6, S8-S11 and switching away while connecting, through the real capture path. The task report quotes the command and its output, since `make ci-local` skips ignored tests.

@@ -7,7 +7,7 @@
 
 use pouncelot_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
-    TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
+    SpiceConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -433,6 +433,25 @@ pub fn new_vnc_source(host: &str, port: u16, existing: &[String]) -> Option<Conf
     device.vnc = Some(VncConfig {
         host: host.to_string(),
         port,
+        ..Default::default()
+    });
+    Some(device)
+}
+
+/// Build a new SPICE source (story 10, task 3b): trims the host, refuses
+/// an empty one, and mirrors [`new_vnc_source`] — a non-viable entry would
+/// fail config validation and block every other save. The TLS port and
+/// login start at their defaults; the user sets them in the editor.
+pub fn new_spice_source(host: &str, port: u16, existing: &[String]) -> Option<ConfigDevice> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(host, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.spice = Some(SpiceConfig {
+        host: host.to_string(),
+        port: Some(port),
         ..Default::default()
     });
     Some(device)
@@ -1468,6 +1487,27 @@ mod tests {
         assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
         assert!(vnc.user.is_empty());
         // KVM is off on a fresh VNC source (REQ-13).
+        assert!(!dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+    }
+
+    #[test]
+    fn new_spice_source_defaults_and_rejects_empty_host() {
+        // The host gate mirrors the VNC source: an empty host fails
+        // config validation and blocks every other save.
+        assert!(new_spice_source("", 5900, &[]).is_none());
+        assert!(new_spice_source("   ", 5900, &[]).is_none());
+        let dev = new_spice_source("  farm.local  ", 5901, &["farm.local".to_string()])
+            .expect("host");
+        // The host is trimmed; the name gets a " (2)" suffix because a
+        // source with that exact name already exists.
+        let spice = dev.spice.as_ref().expect("spice config");
+        assert_eq!(spice.host, "farm.local");
+        assert_eq!(spice.port, Some(5901));
+        assert_eq!(spice.tls_port, None);
+        assert_eq!(dev.name, "farm.local (2)");
+        // Login starts at the default: no password.
+        assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
+        // KVM is off on a fresh source (REQ-13).
         assert!(!dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
     }
 

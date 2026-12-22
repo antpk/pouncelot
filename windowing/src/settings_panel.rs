@@ -101,8 +101,20 @@ enum SourceEditorKind {
     Remote,
     /// VNC network feed (story 9.2, task 4).
     Vnc,
-    /// SPICE network feed (story 10) — config.yaml only for now.
+    /// SPICE network feed (story 10, task 3b).
     Spice,
+}
+
+/// Whether the editor for this kind renders the shared password section
+/// (VNC and SPICE do). Exhaustive on the kind, so a new source kind cannot
+/// be forgotten — review C tracks the passwords these kinds save.
+fn has_password_section(kind: SourceEditorKind) -> bool {
+    match kind {
+        SourceEditorKind::Card => false,
+        SourceEditorKind::Remote => false,
+        SourceEditorKind::Vnc => true,
+        SourceEditorKind::Spice => true,
+    }
 }
 
 /// Settings panel state.
@@ -1088,6 +1100,7 @@ pub enum AddChooserTab {
     CaptureCard,
     RemotePc,
     Vnc,
+    Spice,
 }
 
 /// State of the add-source chooser shown in the Sources detail pane: the
@@ -1106,6 +1119,10 @@ pub struct AddChooser {
     vnc_host: String,
     /// Port buffer of the VNC tab (starts at the standard VNC port).
     vnc_port: u16,
+    /// Host buffer of the SPICE tab.
+    spice_host: String,
+    /// Port buffer of the SPICE tab (starts at the standard SPICE port).
+    spice_port: u16,
 }
 
 impl Default for AddChooser {
@@ -1117,6 +1134,8 @@ impl Default for AddChooser {
             port: DEFAULT_REMOTE_PORT,
             vnc_host: String::new(),
             vnc_port: crate::vnc_editor::DEFAULT_VNC_PORT,
+            spice_host: String::new(),
+            spice_port: crate::spice_editor::DEFAULT_SPICE_PORT,
         }
     }
 }
@@ -1355,6 +1374,12 @@ impl SettingsPanel {
             }
             AddChooserTab::Vnc => {
                 match crate::source_editor::new_vnc_source(&chooser.vnc_host, chooser.vnc_port, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
+            AddChooserTab::Spice => {
+                match crate::source_editor::new_spice_source(&chooser.spice_host, chooser.spice_port, &existing) {
                     Some(device) => device,
                     None => return,
                 }
@@ -1757,14 +1782,15 @@ impl SettingsPanel {
             });
         // Story 9.2 review C: a password save that started under an id the
         // baseline config does not have — the id was assigned during this
-        // edit session (the VNC editor assigns it on the first save). If
+        // edit session (the VNC and SPICE editors assign it on the first
+        // save). If
         // the edits are discarded or closed without saving, the source (and
         // its id) disappears from the config and the stored password would
         // be orphaned; discard / close removes it through the same worker.
         // A save that never stored anything makes that removal a no-op. An
         // existing source's id is in the baseline — its overwrite is a
         // normal overwrite and is not tracked.
-        if editor_kind == SourceEditorKind::Vnc
+        if has_password_section(editor_kind)
             && self.password.bound() == Some(index)
             && matches!(self.password.state(), crate::password_editor::PasswordState::Saving)
         {
@@ -1797,6 +1823,7 @@ impl SettingsPanel {
                 (AddChooserTab::CaptureCard, "Capture card"),
                 (AddChooserTab::RemotePc, "Remote PC"),
                 (AddChooserTab::Vnc, "VNC"),
+                (AddChooserTab::Spice, "SPICE"),
             ] {
                 let active = self
                     .sources
@@ -1982,6 +2009,47 @@ impl SettingsPanel {
             }
         }
 
+        let on_spice_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::Spice);
+        if on_spice_tab {
+            // Same shape as the VNC tab; the port range starts at 1 — the
+            // VNC dialog's 6 is a mistake (plan, "Fixed names").
+            let mut spice_host = String::new();
+            let mut spice_port = crate::spice_editor::DEFAULT_SPICE_PORT;
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                spice_host = std::mem::take(&mut chooser.spice_host);
+                spice_port = chooser.spice_port;
+            }
+            egui::Grid::new("settings-add-spice")
+                .num_columns(2)
+                .spacing([12.0 * s, 8.0 * s])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Host").size(18.0 * s));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut spice_host)
+                            .id(egui::Id::new("settings-add-spice-host"))
+                            .hint_text("hostname or IP")
+                            .desired_width(320.0 * s),
+                    );
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Port").size(18.0 * s));
+                    ui.add(
+                        egui::DragValue::new(&mut spice_port)
+                            .range(1..=65535)
+                            .speed(1.0)
+                            .prefix(" "),
+                    );
+                    ui.end_row();
+                });
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                chooser.spice_host = spice_host;
+                chooser.spice_port = spice_port;
+            }
+        }
+
         // Add / Cancel.
         ui.add_space(8.0 * s);
         let can_add = match self.sources.adding.as_ref() {
@@ -1993,6 +2061,7 @@ impl SettingsPanel {
                 }),
                 AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
                 AddChooserTab::Vnc => !chooser.vnc_host.trim().is_empty(),
+                AddChooserTab::Spice => !chooser.spice_host.trim().is_empty(),
             },
             None => false,
         };
@@ -2698,6 +2767,45 @@ mod tests {
     }
 
     #[test]
+    fn discard_removes_password_saved_for_a_new_spice_source() {
+        // Story 9.2 review C, for SPICE (task 3b): a password saved under
+        // an id assigned during this edit session is orphaned by Discard —
+        // the source disappears from the config — so Discard removes it
+        // through the same worker as the VNC case.
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.secret_jobs = jobs_with(std::sync::Arc::clone(&fake));
+        // A SPICE source added through the chooser during this session.
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Spice));
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.spice_host = "Farm".to_string();
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        let index = panel.working().devices.len() - 1;
+        panel.select_source(index);
+        // The id a first password save assigns, tracked through the field
+        // the render capture writes (as the VNC test does).
+        panel.working_mut().devices[index].ensure_id();
+        let id = panel.working().devices[index].id.clone().expect("id assigned");
+        panel.session_password_ids.push(id.clone());
+        panel.discard_edits();
+        assert!(panel.session_password_ids.is_empty(), "the tracking stops at the flush");
+        wait_for_both_removals(&mut panel, &fake, &id);
+        let removed = fake.removes.lock().expect("removes").clone();
+        assert_eq!(
+            removed,
+            vec![
+                (pouncelot_config::SecretStoreKind::Keyring, id.clone()),
+                (pouncelot_config::SecretStoreKind::File, id),
+            ],
+            "the orphaned SPICE password is swept from both stores"
+        );
+    }
+
+    #[test]
     fn close_without_save_removes_session_passwords() {
         // Story 9.2 review C: closing without saving orphans the same
         // passwords — close removes them too.
@@ -2933,6 +3041,54 @@ mod tests {
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");
+    }
+
+    // Story 10, task 3b: the chooser grows a SPICE tab beside Capture
+    // card, Remote PC and VNC. Same contract as the VNC tab: an empty host
+    // is refused, the port starts at the standard SPICE port, and the
+    // added source validates.
+    #[test]
+    fn chooser_adds_a_spice_source_and_refuses_empty_host() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Spice));
+        // Empty host: Add does nothing, the chooser stays open.
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3);
+        // Type a host through the chooser state (the TextEdit writes here).
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.spice_host = "Farm".to_string();
+            // The port buffer starts at the standard SPICE port.
+            assert_eq!(chooser.spice_port, crate::spice_editor::DEFAULT_SPICE_PORT);
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 4);
+        let added = &panel.working().devices[3];
+        assert_eq!(added.name, "Farm");
+        assert!(added.by_id.is_empty());
+        assert!(added.enabled);
+        let spice = added.spice.as_ref().expect("spice block");
+        assert_eq!(spice.host, "Farm");
+        assert_eq!(spice.port, Some(crate::spice_editor::DEFAULT_SPICE_PORT));
+        assert_eq!(spice.tls_port, None);
+        // A fresh SPICE source starts at the login defaults and KVM off.
+        assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
+        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+        assert!(panel.errors().is_empty(), "a real host validates");
+    }
+
+    // Story 9.2 review C applies to every kind with a password section;
+    // the exhaustive table so a new kind cannot be forgotten.
+    #[test]
+    fn has_password_section_covers_every_editor_kind() {
+        assert!(!has_password_section(SourceEditorKind::Card));
+        assert!(!has_password_section(SourceEditorKind::Remote));
+        assert!(has_password_section(SourceEditorKind::Vnc));
+        assert!(has_password_section(SourceEditorKind::Spice));
     }
 
     #[test]
