@@ -316,10 +316,11 @@ pub struct WindowManager {
     /// Bumped every time a modal (settings panel or welcome page) opens or
     /// closes; a late clipboard reply from a closed modal is dropped.
     modal_session: u64,
-    /// K2: the physical key whose press was consumed as a clipboard chord;
-    /// its repeats and its release are swallowed whatever the modifiers are
-    /// by then. Cleared on modal close and on window focus loss.
-    consumed_chord_key: Option<winit::keyboard::KeyCode>,
+    /// K2/L2: the physical keys whose presses were consumed as clipboard
+    /// chords; each one's repeats and its release are swallowed whatever the
+    /// modifiers are by then, and several chords may be held at once
+    /// (Ctrl+V and Ctrl+C). Cleared on modal close and on window focus loss.
+    consumed_chord_keys: Vec<winit::keyboard::KeyCode>,
     /// The egui widget focused after the last `run_ui`; part of the clipboard
     /// paste token, so a paste only lands in the field that asked for it.
     focused_egui_id: Option<egui::Id>,
@@ -452,7 +453,7 @@ impl WindowManager {
             pending_egui_events: Vec::new(),
             clipboard: ClipboardWorker::new(system_backend_factory()),
             modal_session: 0,
-            consumed_chord_key: None,
+            consumed_chord_keys: Vec::new(),
             focused_egui_id: None,
             full_config: pouncelot_config::AppConfig::default(),
             running_config: pouncelot_config::AppConfig::default(),
@@ -706,7 +707,7 @@ impl WindowManager {
                 // A modal closing invalidates any in-flight clipboard reply.
                 self.modal_session += 1;
                 // K2: the chord memory does not outlive the modal.
-                self.consumed_chord_key = None;
+                self.consumed_chord_keys.clear();
             }
             crate::welcome::WelcomeAction::Start => self.begin_welcome_save(),
         }
@@ -910,7 +911,7 @@ impl WindowManager {
                 // A modal closing invalidates any in-flight clipboard reply.
                 self.modal_session += 1;
                 // K2: the chord memory does not outlive the modal.
-                self.consumed_chord_key = None;
+                self.consumed_chord_keys.clear();
                 info!("Settings panel closed");
             }
         }
@@ -1144,21 +1145,33 @@ impl WindowManager {
         //
         // A press consumed as a chord owns its repeats and its release,
         // whatever the modifiers are by then: egui never saw the press, so
-        // it must not see a raw "v" or delete either. A press that went to
-        // egui keeps its release.
-        let chord_key = code.is_some() && self.consumed_chord_key == code;
-        if (repeat || !pressed) && chord_key {
-            if !pressed {
-                // The release closes the chord cycle.
-                self.consumed_chord_key = None;
+        // it must not see a raw "v" or delete either. Only a fresh press can
+        // start a chord (L2); a repeat or a release of a remembered key is
+        // swallowed, and a release forgets the key. Every other repeat or
+        // release falls through to egui as an ordinary key — a release whose
+        // modifiers changed by then must not be mistaken for a chord. Several
+        // keys can be remembered at once, so Ctrl+V held and then Ctrl+C
+        // keeps both.
+        if repeat || !pressed {
+            if let Some(k) = code {
+                if self.consumed_chord_keys.contains(&k) {
+                    if !pressed {
+                        // The release closes the chord cycle for this key.
+                        self.consumed_chord_keys.retain(|other| *other != k);
+                    }
+                    return true;
+                }
             }
-            return true;
         }
-        if let Some(chord) = classify_clipboard_chord(logical, code, mods) {
-            if pressed && !repeat {
+        if pressed && !repeat {
+            if let Some(chord) = classify_clipboard_chord(logical, code, mods) {
                 // Remember the physical key: its repeats and release are
                 // ours even if the modifiers change before they arrive.
-                self.consumed_chord_key = code;
+                if let Some(k) = code {
+                    if !self.consumed_chord_keys.contains(&k) {
+                        self.consumed_chord_keys.push(k);
+                    }
+                }
                 match chord {
                     ClipboardChord::Paste => {
                         let token = self.clipboard_token();
@@ -1183,13 +1196,13 @@ impl WindowManager {
                         }
                     }
                 }
+                return true;
             }
-            return true;
-        }
-        // A fresh press that is not a chord: forget any earlier chord memory
-        // for this key, so its release reaches egui.
-        if chord_key && pressed && !repeat {
-            self.consumed_chord_key = None;
+            // A fresh press that is not a chord: forget any earlier chord
+            // memory for this key, so its release reaches egui.
+            if let Some(k) = code {
+                self.consumed_chord_keys.retain(|other| *other != k);
+            }
         }
         let egui_mods = egui::Modifiers {
             alt: mods.alt_key(),
@@ -1299,10 +1312,10 @@ impl WindowManager {
         }
     }
 
-    /// K2: drop the chord memory — a key whose press was consumed as a
-    /// clipboard chord must not keep swallowing events across a focus loss.
+    /// K2: drop the chord memory — keys whose presses were consumed as
+    /// clipboard chords must not keep swallowing events across a focus loss.
     pub fn clear_chord_memory(&mut self) {
-        self.consumed_chord_key = None;
+        self.consumed_chord_keys.clear();
     }
 
     /// Answer the panel's unsaved-changes prompt (also used by tests).
@@ -8507,15 +8520,94 @@ mod tests {
             .update_modifiers(crate::input::ModifiersState::new(false, true, false, false));
         let v = winit::keyboard::Key::Character("v".into());
         wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v"));
-        assert_eq!(wm.consumed_chord_key, Some(KeyCode::KeyV));
+        assert_eq!(wm.consumed_chord_keys, vec![KeyCode::KeyV]);
         let action = wm.settings_panel.request_close();
         wm.apply_panel_action(action);
         assert!(!wm.settings_panel_open());
-        assert_eq!(wm.consumed_chord_key, None, "modal close clears the chord memory");
+        assert!(
+            wm.consumed_chord_keys.is_empty(),
+            "modal close clears the chord memory"
+        );
         // Focus loss: the WindowManager method the Focused(false) arm calls.
-        wm.consumed_chord_key = Some(KeyCode::KeyV);
+        wm.consumed_chord_keys.push(KeyCode::KeyV);
         wm.clear_chord_memory();
-        assert_eq!(wm.consumed_chord_key, None);
+        assert!(wm.consumed_chord_keys.is_empty());
+    }
+
+    #[test]
+    fn a_chord_press_followed_by_a_modifiers_change_keeps_its_release() {
+        // L2: press V (plain, egui's), then Ctrl goes down, then V is
+        // released. The release must not be classified as a chord by the
+        // modifiers that arrived after the press: egui saw the V press, so
+        // it must see the V release, and nothing may be pasted.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let plain = crate::input::ModifiersState::new(false, false, false, false);
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let v = winit::keyboard::Key::Character("v".into());
+        // Plain V press: egui's (key event + text), no chord.
+        wm.input_manager_mut().update_modifiers(plain);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), Some("v")));
+        // Ctrl goes down while V is held.
+        wm.input_manager_mut().update_modifiers(ctrl);
+        // V release with Ctrl now held: egui's, not a chord.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(
+            wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: false, .. })),
+            "the release of a key egui saw must reach it: {:?}",
+            wm.pending_egui_events
+        );
+        // Nothing was pasted: no chord press ever happened.
+        assert!(
+            wm.consumed_chord_keys.is_empty(),
+            "a plain press must not be remembered as a chord: {:?}",
+            wm.consumed_chord_keys
+        );
+    }
+
+    #[test]
+    fn two_chords_held_at_once_both_keep_their_events() {
+        // L2: Ctrl+V held, then Ctrl+C pressed: both presses are chords and
+        // both are remembered. Releasing either order must swallow both
+        // releases; egui sees no raw V or C press or release.
+        let mut wm = wm_with_fake_clipboard();
+        wm.open_settings_panel(Section::Display);
+        wm.pending_egui_events.clear();
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let v = winit::keyboard::Key::Character("v".into());
+        let c = winit::keyboard::Key::Character("c".into());
+        wm.input_manager_mut().update_modifiers(ctrl);
+        // Ctrl+V press: chord, paste.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), None));
+        // Ctrl+C press while V is still held: chord, copy.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert_eq!(
+            wm.consumed_chord_keys,
+            vec![KeyCode::KeyV, KeyCode::KeyC],
+            "both held chords are remembered"
+        );
+        // Release in one order: V then C. Both swallowed.
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert!(wm.consumed_chord_keys.is_empty());
+        // The other order, from a fresh start: C then V. Both swallowed.
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::KeyV), Some(&v), None));
+        assert!(wm.consumed_chord_keys.is_empty());
+        // No raw V or C press or release reached egui; only the Copy event
+        // (from the C chords) may be there — never a Key or Text event.
+        assert!(
+            !wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))),
+            "no raw key or text reached egui: {:?}",
+            wm.pending_egui_events
+        );
     }
 
     // ---- Paste-token invalidation (review K3) ----

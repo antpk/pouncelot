@@ -16,7 +16,7 @@ L1a-L1d all change `windowing/src/clipboard.rs` and are sent one at a time. No `
 - [x] **L1d. The newest copy is written promptly or not at all** (about 120 lines, two commits).
   A copy queued behind a hung one is never sent, or is written much later over newer text. `poll_reply` replaces a stuck copy worker and sends `next` without another key press. `prewarm_copy` drops an old `next`. The worker thread tries a failed `set_text` once more itself; a second failure is logged once as a warning, without the text. Tests: a hung write with a newer copy waiting is resolved by polling alone; a `set_text` that fails once is written on the second try; of three copies made while one is in flight, only the last is written; an old `next` is not written when a modal opens. Second commit: no `expect` or `unreachable!` in the production part of the file.
 
-- [ ] **L2. A key egui saw keeps its release** (`route_panel_key`).
+- [x] **L2. A key egui saw keeps its release** (`route_panel_key`).
   Press V, press Ctrl, release V: the release is swallowed. Only a press can start a chord; a repeat or release is consumed only when its key is remembered. Remember more than one key, so that holding Ctrl+V and then pressing C keeps both. Tests for both cases.
 
 - [ ] **L3. A remembered status never reaches another source** (`pending_switch_status`).
