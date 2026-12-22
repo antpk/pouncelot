@@ -34,8 +34,9 @@ pub enum KeyText {
     /// the local layout produced — what VNC servers type.
     Char(char),
     /// A dead key (German `´`, `^`, …): the press composes nothing by itself,
-    /// so nothing goes out. The character arrives with the *next* key.
-    Dead,
+    /// so nothing goes out. The character arrives with the *next* key. It
+    /// holds the accent the key stands for, which a shortcut does send.
+    Dead(Option<char>),
     /// A printing key whose compose was cancelled or produced more than one
     /// character, or an unidentified key: winit gave no single character. The
     /// sink sends nothing — never the US-table character for the physical key
@@ -74,11 +75,13 @@ pub fn key_text(key: &Key, text: Option<&str>, _code: KeyCode) -> KeyText {
     match key {
         // A dead key sends nothing itself (V1); its character rides the next
         // key's `text`.
-        Key::Dead(_) => KeyText::Dead,
+        Key::Dead(accent) => KeyText::Dead(*accent),
         // AltGr is its own named key in winit; never let it fall through to
         // the Alt table entry (V4).
         Key::Named(NamedKey::AltGraph) => KeyText::AltGraph,
-        Key::Named(named) => match single_char(text) {
+        // A control character is not text: some platforms report "\x7f" for
+        // Delete, and the keypad needs to see the name.
+        Key::Named(named) => match single_char(text).filter(|ch| !ch.is_control()) {
             // Space after a dead key is still `Key::Named(Space)`, but winit
             // put the composed `^` in `text` (V2): send that character.
             Some(ch) => KeyText::Char(ch),
@@ -633,7 +636,7 @@ mod tests {
         // `Key::Dead(..)` with no text; the sink sends nothing for it (V1) and
         // the `é` rides the next key's text.
         let key = Key::Dead(Some('\u{00b4}'));
-        assert_eq!(key_text(&key, None, KeyCode::IntlBackslash), KeyText::Dead);
+        assert_eq!(key_text(&key, None, KeyCode::IntlBackslash), KeyText::Dead(Some('\u{00b4}')));
     }
 
     #[test]
