@@ -24,6 +24,10 @@ pub mod glib_thread;
 mod pacing;
 pub mod picture;
 pub mod pointer;
+// Task 3e-2 wires the session's signals into the screen; nothing uses
+// it until then.
+#[allow(dead_code)]
+mod screen;
 // Task 3f wires the session into the provider; nothing uses it until then.
 #[allow(dead_code)]
 mod session;

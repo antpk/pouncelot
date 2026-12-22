@@ -94,9 +94,9 @@ impl Pacer {
         }
     }
 
-    /// The pointer changed (plan C1-C5): the shown picture is stale
-    /// where the pointer was drawn.
-    pub(crate) fn pointer_changed(&mut self) {
+    /// The shown picture changed where it is stale: the pointer moved
+    /// or was reshaped (plan C1-C5), or the shown area moved (plan P8).
+    pub(crate) fn changed(&mut self) {
         self.dirty = true;
     }
 
@@ -220,7 +220,7 @@ mod tests {
         // Even a marked, invalidated, dirty state sends nothing.
         pacer.set_marked(true);
         pacer.invalidated(true);
-        pacer.pointer_changed();
+        pacer.changed();
         assert_eq!(pacer.next(now), Pace::Idle);
     }
 
@@ -254,7 +254,7 @@ mod tests {
         }
         // One change per millisecond across the first second.
         for tick in 1..=1000u32 {
-            pacer.pointer_changed();
+            pacer.changed();
             let when = now + Duration::from_millis(tick as u64);
             if pacer.next(when) == Pace::Send {
                 pacer.sent(when);
@@ -272,7 +272,7 @@ mod tests {
             Pace::Send => {}
             Pace::Idle => panic!("the last change was dropped"),
         }
-        pacer.pointer_changed();
+        pacer.changed();
         let after = now + Duration::from_millis(1100);
         assert_eq!(pacer.next(after), Pace::Send);
     }
@@ -308,7 +308,7 @@ mod tests {
         slow.invalidated(true);
         assert_eq!(slow.next(now), Pace::Send);
         slow.sent(now);
-        slow.pointer_changed();
+        slow.changed();
         assert_eq!(
             slow.next(now + Duration::from_millis(999)),
             Pace::Wait(now + Duration::from_secs(1))
@@ -321,7 +321,7 @@ mod tests {
         fast.invalidated(true);
         assert_eq!(fast.next(now), Pace::Send);
         fast.sent(now);
-        fast.pointer_changed();
+        fast.changed();
         assert_eq!(
             fast.next(now + Duration::from_nanos(8_333_332)),
             Pace::Wait(now + Duration::from_nanos(8_333_333))
@@ -334,7 +334,7 @@ mod tests {
         let mut pacer = Pacer::new(30);
         let now = t0();
         pacer.surface_created(now);
-        pacer.pointer_changed();
+        pacer.changed();
         // Unmarked: a pointer change sends nothing by itself.
         assert_eq!(pacer.next(now), Pace::Idle);
         pacer.set_marked(true);

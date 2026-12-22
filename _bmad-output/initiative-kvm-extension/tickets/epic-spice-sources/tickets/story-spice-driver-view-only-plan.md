@@ -129,7 +129,7 @@ Task 3 (`lib.rs`, `session.rs`: target, errors, provider, session wiring, pacing
 - [x] 3d-1. `events.rs`: channel events to errors. L3, L4, T2, T3, T5, E1-E3.
 - [x] 3d-2. `session.rs`: opening, the 15 s and 10 s limits, teardown. No picture yet. Tests: E1, E2 with a shortened limit, a silent plain listener dropped at 0, 1, 5 and 50 ms.
 - [x] 3d-3. More session tests on local listeners: the same drops over TLS, several sessions at once, `port` and `tls_port` both set (the plain listener sees no connection), a server that closes at once.
-- [ ] 3e-1. `screen.rs`: picture, pointer and pacing joined in one struct without GLib objects: surface created, destroyed, marked, invalidated, monitors, pointer; `next(now)` and `take_frame(now)`. P2-P4, P8, C1-C4.
+- [x] 3e-1. `screen.rs`: picture, pointer and pacing joined in one struct without GLib objects: surface created, destroyed, marked, invalidated, monitors, pointer; `next(now)` and `take_frame(now)`. P2-P4, P8, C1-C4.
 - [ ] 3e-2. `session.rs`: display signals into `screen.rs`, one pacing timer only while a frame is owed, frames out through a callback. P1, P5, P6, P9, P12.
 - [ ] 3e-3. `session.rs`: cursor signals, and server mouse mode asked for when the main channel opens. C1, C2, C4-C6.
 - [ ] 3f. `lib.rs`: `SpiceProvider`, `SpiceErrorHandle`, `Drop` within 300 ms; captured log output never holds the password.
