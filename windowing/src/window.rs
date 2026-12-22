@@ -7294,7 +7294,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_to_active_keeps_pending_releases_for_a_vnc_sink() {
+    fn toggle_to_active_keeps_pending_releases_for_a_remote_sink() {
         // Story 9.3 review C7: toggle_to_active used to clear the pending
         // release flags unconditionally. For a VNC sink — whose presses do
         // not replace state — a release that was refused is still owed, so
@@ -7418,7 +7418,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_keeps_the_latch_when_the_active_vnc_sink_is_offline() {
+    fn streaming_keeps_the_latch_when_the_active_remote_sink_is_offline() {
         // Story 9.3 review C8: a SetNetworkStatus carries no source, so a
         // Streaming queued while VNC feed A was active can land after the
         // user switched to feed B — while B is still connecting. The active

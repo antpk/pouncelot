@@ -1,7 +1,7 @@
 //! The input path of a remote source (VNC, SPICE; story 9.3): one [`InputSlot`] per
 //! source, held by both sides of the process.
 //!
-//! The window side (`VncSink`, story 9.3 task 4) and the capture side
+//! The window side (`RemoteSink`, story 9.3 task 4) and the capture side
 //! (`main.rs`, task 6) both hold the slot through an [`InputRegistry`]
 //! keyed by the source's stable key. The capture thread calls
 //! [`InputSlot::begin_connection`] before starting a driver — that bumps
@@ -161,7 +161,7 @@ pub struct PointerPos {
 
 /// Why a window-side [`InputSlot::try_send`] was refused.
 ///
-/// Task 4's `VncSink` maps these onto the matrix's outcomes: `Offline` is
+/// Task 4's `RemoteSink` maps these onto the matrix's outcomes: `Offline` is
 /// the `Disconnected` a press gets while the source is connecting, parked
 /// or stopped, and `Full` is the `SinkError::Full` a must-deliver call
 /// retries on. A pointer move refused `Full` is simply dropped so releases
@@ -211,7 +211,7 @@ struct SlotState {
 /// source: its generation, its live input sender, and what may be held on
 /// the remote server.
 ///
-/// Cheap to clone through an `Arc` (task 5 builds one [`VncSink`] on it;
+/// Cheap to clone through an `Arc` (task 5 builds one [`RemoteSink`] on it;
 /// task 6 hands the same arc to the capture thread).
 #[derive(Debug, Default)]
 pub struct InputSlot {
@@ -391,7 +391,7 @@ impl InputSlot {
     /// so a sender swap cannot race them (plan P3). `Err(Offline)` when
     /// `gen` is stale or no connection is online; `Err(Full)` when the live
     /// channel is saturated. This is the one path the window side uses to
-    /// reach the driver; task 4's `VncSink` wraps it.
+    /// reach the driver; task 4's `RemoteSink` wraps it.
     pub fn try_send(&self, gen: u64, msg: RemoteInput) -> Result<(), InputSendError> {
         let mut state = lock(&self.state);
         if state.gen != gen {

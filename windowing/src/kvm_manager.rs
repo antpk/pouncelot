@@ -18,7 +18,7 @@ use remote_input::InputRegistry;
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
 use crate::kvm_gesture::KvmState;
-use crate::vnc_sink::VncSink;
+use crate::remote_sink::RemoteSink;
 
 /// Creates the command/error channels for one target's CH9329 connection and
 /// starts the worker thread. Returns the channels plus whether the worker was
@@ -571,7 +571,7 @@ impl KvmManager {
                     TargetKvmState::new(
                         String::new(),
                         0,
-                        Box::new(VncSink::new(slot)),
+                        Box::new(RemoteSink::new(slot)),
                         error_rx,
                         true,
                         // VNC input has no serial port to claim.
@@ -1611,7 +1611,7 @@ mod tests {
     }
 
     // Story 9.3 task 5: a VNC feed with KVM enabled gets the Vnc kind and a
-    // VncSink on the registry slot; no CH9329 worker is opened and
+    // RemoteSink on the registry slot; no CH9329 worker is opened and
     // `kvm.serial_port` is ignored.
     #[test]
     fn vnc_targets_get_a_vnc_kind_and_a_sink() {
@@ -1629,8 +1629,8 @@ mod tests {
         assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::Vnc { key: "10.0.0.9:5901".to_string() });
         assert!(m.targets[0].enabled);
         assert!(
-            m.targets[0].sender.as_any().downcast_ref::<VncSink>().is_some(),
-            "the target carries a VncSink"
+            m.targets[0].sender.as_any().downcast_ref::<RemoteSink>().is_some(),
+            "the target carries a RemoteSink"
         );
         assert!(rec.nothing_sent(), "a VNC target must never open a serial worker");
 

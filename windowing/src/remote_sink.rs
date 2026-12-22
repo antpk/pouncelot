@@ -1,6 +1,6 @@
 //! [`InputSink`] for a VNC source (story 9.3, task 4).
 //!
-//! A `VncSink` is the window-side handle on one [`InputSlot`]: every
+//! A `RemoteSink` is the window-side handle on one [`InputSlot`]: every
 //! method translates a winit event into [`RemoteInput`] messages and pushes
 //! them with `try_send` — never blocking, never panicking. The capture-side
 //! driver drains the channel and sends the RFB requests; this file only
@@ -78,11 +78,11 @@ fn wheel_notches(wheel: i8) -> i8 {
 /// the generation on every operation and resets its per-connection state
 /// when a newer connection replaced the old one (the new connection releases
 /// everything at start, so a stale diff would swallow presses). Clones share
-/// the slot (that is what [`VncSink::same_channel`] compares), so a pending
+/// the slot (that is what [`RemoteSink::same_channel`] compares), so a pending
 /// release-all for an old target reaches the old connection even after the
 /// registry dropped its entry.
 #[derive(Clone)]
-pub struct VncSink {
+pub struct RemoteSink {
     slot: Arc<InputSlot>,
     /// The generation the sink last operated with; a newer one resets the
     /// per-connection state below (matrix row *Auto-repeat*: the guard
@@ -104,7 +104,7 @@ pub struct VncSink {
     last_position: Option<PointerPos>,
 }
 
-impl VncSink {
+impl RemoteSink {
     /// A sink on `slot`. No generation is passed: the capture thread owns
     /// the generation (it calls `begin_connection` per connection), and the
     /// sink follows the slot's current one.
@@ -160,7 +160,7 @@ impl VncSink {
 
     /// The press itself: [`keysym_for_press`] decides the keysym from what
     /// winit reported (`key_text`, `None` for no character information) and
-    /// the US table. Shared by [`VncSink::key_down`] and the [`KeyText`]
+    /// the US table. Shared by [`RemoteSink::key_down`] and the [`KeyText`]
     /// path in the [`InputSink`] impl below.
     fn send_press(
         &mut self,
@@ -203,7 +203,7 @@ impl VncSink {
     }
 }
 
-impl InputSink for VncSink {
+impl InputSink for RemoteSink {
     /// Press: unmapped key → nothing sent (`Ok(false)`); offline →
     /// `Err(Disconnected)` so the window latches (E09-REQ-13); refused
     /// `Full` → dropped (`Ok(false)`, a press is never retried).
@@ -456,7 +456,7 @@ impl InputSink for VncSink {
     fn same_channel(&self, other: &dyn InputSink) -> bool {
         other
             .as_any()
-            .downcast_ref::<VncSink>()
+            .downcast_ref::<RemoteSink>()
             .is_some_and(|o| Arc::ptr_eq(&self.slot, &o.slot))
     }
 
@@ -472,18 +472,18 @@ mod tests {
     use winit::keyboard::{Key, NamedKey};
 
     /// A sink wired to a live slot, plus the driver-side receiver.
-    fn live_sink() -> (VncSink, tokio::sync::mpsc::Receiver<RemoteInput>) {
+    fn live_sink() -> (RemoteSink, tokio::sync::mpsc::Receiver<RemoteInput>) {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let rx = slot.go_online(gen).expect("slot online");
-        (VncSink::new(slot), rx)
+        (RemoteSink::new(slot), rx)
     }
 
     /// A sink on a slot whose connection is down (no `go_online`).
-    fn offline_sink() -> VncSink {
+    fn offline_sink() -> RemoteSink {
         let slot = Arc::new(InputSlot::new());
         slot.begin_connection();
-        VncSink::new(slot)
+        RemoteSink::new(slot)
     }
 
     #[test]
@@ -663,7 +663,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot));
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         let _ = rx.try_recv(); // drain the press
@@ -755,7 +755,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink2 = VncSink::new(Arc::clone(&slot));
+        let mut sink2 = RemoteSink::new(Arc::clone(&slot));
         assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Ok(true));
         assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
         slot.end(gen); // the connection died with left still down
@@ -821,7 +821,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot));
 
         // Fill to exactly half (32 of 64): still allowed.
         for i in 0..32u16 {
@@ -862,7 +862,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot));
         assert_eq!(sink.queue_load(), Some((0, 64)));
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(sink.queue_load(), Some((1, 64)));
@@ -916,7 +916,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot));
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
@@ -956,12 +956,12 @@ mod tests {
     #[test]
     fn clone_shares_the_slot_and_same_channel_agrees() {
         let slot = Arc::new(InputSlot::new());
-        let sink = VncSink::new(Arc::clone(&slot));
+        let sink = RemoteSink::new(Arc::clone(&slot));
         let clone = sink.clone_sink();
         assert!(sink.same_channel(clone.as_ref()));
         // A different slot is a different channel.
         let other_slot = Arc::new(InputSlot::new());
-        let other = VncSink::new(other_slot);
+        let other = RemoteSink::new(other_slot);
         assert!(!sink.same_channel(&other));
     }
 
