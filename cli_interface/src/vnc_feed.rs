@@ -22,7 +22,7 @@ use windowing::NetworkFeedStatus;
 const REASON_CONNECTION_LOST: &str = "the connection was lost";
 const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
-const REASON_MISSING_PASSWORD: &str = "no password saved for this source";
+
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
@@ -79,6 +79,13 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
         Some(VncError::LoginRefused { .. }) | Some(VncError::ArdLoginFailed { .. }) => {
             VncFeedAction::Park(NetworkFeedStatus::LoginRefused)
         }
+        // Plan E1/E2: the host wants a password this source has none of.
+        // Parking with the request state: the overlay asks for the password
+        // (centred, built from the settings key hint) and a password save
+        // restarts the feed — retrying without one would fail identically.
+        Some(VncError::PasswordRequired { .. }) => {
+            VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+        }
         // A desktop size the driver refuses never becomes supported by
         // retrying; the user has to shrink the server's desktop.
         Some(VncError::ScreenTooLarge) => VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
@@ -95,16 +102,15 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
     }
 }
 
-/// Overlay status for a source whose password was never saved. The plan's
-/// design note asks for a "Login refused"-style message saying no password
-/// is saved; [`NetworkFeedStatus::LoginRefused`] cannot carry that text
-/// ("Login refused — check the password" would send the user looking for a
-/// password that does not exist), so the clear `StreamFailed` reason is
-/// used instead — the action still parks.
+/// Overlay status for a source whose password was never saved (plan E1).
+/// The same state the driver's [`VncError::PasswordRequired`] parks on
+/// (plan E2): the overlay pill reads "Waiting for a password" and the
+/// centred request — built from the settings key hint — says how to enter
+/// one. [`NetworkFeedStatus::LoginRefused`] cannot carry that text ("Login
+/// refused — check the password" would send the user looking for a
+/// password that does not exist).
 pub fn missing_password_action() -> VncFeedAction {
-    VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
-        reason: REASON_MISSING_PASSWORD.to_string(),
-    })
+    VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
 }
 
 /// Overlay status for a secret-store failure (keyring unavailable, locked,
@@ -366,15 +372,86 @@ mod tests {
     fn missing_password_parks_with_clear_reason() {
         let action = missing_password_action();
         assert!(action.parks());
-        // The reason says no password is SAVED — not "check the password",
-        // which would send the user looking for a credential that does
-        // not exist.
-        assert_eq!(
-            action.status(),
-            &NetworkFeedStatus::StreamFailed {
-                reason: REASON_MISSING_PASSWORD.to_string()
+        // Plan E1: the state says the password is MISSING — not "check the
+        // password" (LoginRefused), which would send the user looking for
+        // a credential that does not exist. The overlay pill reads "Waiting
+        // for a password" and the centred request says how to enter one.
+        assert_eq!(action.status(), &NetworkFeedStatus::PasswordNeeded);
+    }
+
+    /// Plan E2: the driver reports the host wants a password this source
+    /// has none of (`NoPassword`, or an Apple-login-only host) — the feed
+    /// parks with the same request state as a missing password, not with
+    /// a login refusal and not with an endless protocol-error retry.
+    #[test]
+    fn password_required_parks_with_password_needed() {
+        for reason in [
+            "the server requires a password, but none is configured",
+            "Security type apart from Vnc Auth has not been implemented",
+        ] {
+            let action = session_end_action(Some(&VncError::PasswordRequired {
+                host: "127.0.0.1".to_string(),
+                reason: reason.to_string(),
+            }));
+            assert!(action.parks(), "{reason:?} must park");
+            assert_eq!(
+                action.status(),
+                &NetworkFeedStatus::PasswordNeeded,
+                "{reason:?} must ask for the password"
+            );
+        }
+    }
+
+    /// Plan E5b, both orders. The login changes from "No password" to
+    /// "Password"; the password save and the config save land in either
+    /// order, and the feed only connects after the second one. A password
+    /// save alone (config still "No password") comes back to
+    /// PasswordNeeded — the retry reconnects without a password and the
+    /// host wants one again.
+    #[test]
+    fn e5b_password_and_config_saves_in_either_order() {
+        let wants_password = || {
+            VncError::PasswordRequired {
+                host: "127.0.0.1".to_string(),
+                reason: "the server requires a password".to_string(),
             }
-        );
+        };
+
+        // The starting state: login "No password", host wants one.
+        let parked = session_end_action(Some(&wants_password()));
+        assert_eq!(parked.status(), &NetworkFeedStatus::PasswordNeeded);
+
+        // Order A: the config save lands first (login -> "Password", no
+        // password stored yet). The restart parks on the missing password
+        // — the same request state. Then the password save un-parks and
+        // the login is ready, so the feed connects.
+        let after_config = missing_password_action();
+        assert_eq!(after_config.status(), &NetworkFeedStatus::PasswordNeeded);
+        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
+        assert!(matches!(
+            login_outcome(
+                VncLoginKind::Password,
+                "",
+                Ok(Some(Password::new("hunter2")))
+            ),
+            VncLoginOutcome::Ready(_)
+        ));
+
+        // Order B: the password save lands first (config still "No
+        // password"). The un-park reconnects without a password; the host
+        // wants one again, so the state comes back to PasswordNeeded. Only
+        // the config save then makes the login ready and the feed connects.
+        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
+        let back_to_waiting = session_end_action(Some(&wants_password()));
+        assert_eq!(back_to_waiting.status(), &NetworkFeedStatus::PasswordNeeded);
+        assert!(matches!(
+            login_outcome(
+                VncLoginKind::Password,
+                "",
+                Ok(Some(Password::new("hunter2")))
+            ),
+            VncLoginOutcome::Ready(_)
+        ));
     }
 
     #[test]

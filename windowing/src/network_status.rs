@@ -36,6 +36,12 @@ pub enum NetworkFeedStatus {
     /// capture thread does not retry this state — the user must fix the
     /// credentials (story 9.4 stores them in the secret store).
     LoginRefused,
+    /// The host wants a password but this source has none saved (plan
+    /// E1/E2): a "No password" login whose host demands one, or a host
+    /// that only offers an Apple login. The capture thread does not retry
+    /// — the overlay asks for the password (centred request, built from
+    /// the settings key hint) and a password save restarts the feed.
+    PasswordNeeded,
     /// A previous session died; the capture thread is waiting out the
     /// current backoff delay before the next attempt.
     Reconnecting {
@@ -58,6 +64,7 @@ impl NetworkFeedStatus {
             Self::HostUnreachable => "Host unreachable".to_string(),
             Self::StreamFailed { reason } => format!("Stream failed: {reason}"),
             Self::LoginRefused => "Login refused — check the password".to_string(),
+            Self::PasswordNeeded => "Waiting for a password".to_string(),
             Self::Reconnecting {
                 attempt,
                 retry_in_secs,
@@ -105,6 +112,17 @@ mod tests {
         assert_eq!(
             NetworkFeedStatus::LoginRefused.display(),
             "Login refused — check the password"
+        );
+    }
+
+    #[test]
+    fn password_needed_displays() {
+        // Plan E1/E2: the host wants a password this source has not got.
+        // The pill asks for one — not "check the password", which would
+        // send the user looking for a credential that does not exist.
+        assert_eq!(
+            NetworkFeedStatus::PasswordNeeded.display(),
+            "Waiting for a password"
         );
     }
 

@@ -1327,6 +1327,91 @@ fn vnc_password_refused_is_a_login_refusal() {
     );
 }
 
+/// Plan E1/E2: a "No password" source whose host demands VNC auth. The
+/// driver's no-password arm maps the library's `NoPassword` to
+/// `PasswordRequired` — the feed parks with a request for the password,
+/// not with a login refusal (nothing was refused) and not with an endless
+/// protocol-error retry.
+#[test]
+fn password_required_when_host_wants_vnc_auth_and_login_is_none() {
+    let script = Script {
+        security_types: vec![2],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => {
+                panic!("a session waiting for a password must not produce frames")
+            }
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a waiting session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the password request never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the password request must be recorded");
+    match &error {
+        vnc_client::VncError::PasswordRequired { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(reason, "the server requires a password, but none is configured");
+        }
+        other => panic!("expected a password request, got {other:?}"),
+    }
+}
+
+/// Plan E2: a host that offers only the Apple login (security type 30)
+/// on the standard RFB 3.8 handshake. The client cannot negotiate ARD
+/// without credentials, so vnc-rs's legacy security path fails with its
+/// `General("Security type apart from Vnc Auth has not been
+/// implemented")` — which the no-password arm maps to `PasswordRequired`,
+/// never to a protocol error. The global mapping stays for the other
+/// login types.
+///
+/// (An Apple `RFB 003.889` server with ARD credentials on offer is the
+/// `apple_login_failure_names_ard` case; without credentials the version
+/// would fall back to 3.3 and the handshake would break at the security
+/// list, which is a different failure this test deliberately avoids.)
+#[test]
+fn password_required_when_host_offers_only_apple_login() {
+    let script = Script {
+        security_types: vec![30],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => {
+                panic!("a session waiting for a password must not produce frames")
+            }
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a waiting session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the password request never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the password request must be recorded");
+    match &error {
+        vnc_client::VncError::PasswordRequired { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(reason, "Security type apart from Vnc Auth has not been implemented");
+        }
+        other => panic!("expected a password request, got {other:?}"),
+    }
+}
+
 /// E09-REQ-07 "Apple login" (failure mapping): the server is an ARD
 /// server (`RFB 003.889`, security type 30) that refuses; the error must
 /// name ARD and carry the server's reason — and never the password.

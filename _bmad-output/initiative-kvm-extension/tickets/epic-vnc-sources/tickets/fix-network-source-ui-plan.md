@@ -93,7 +93,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-vnc-sour
   - No GPU: run an egui context with overlay and panel, and assert the shape order in `full_output.shapes`: dim, then panel fill, then notice. This must fail on the old code.
   - GPU (`overlay_gpu_render.rs`): panel with and without a not-live status, settled with `backdate_network_animations`; the compared rectangle must contain bright text, and its bright-pixel counts must match.
   - The hint, through `WindowManager::sync_top_bar` with an overlay set: welcome open, then Skip.
-- [ ] **2. Password request** (`network_status.rs`, `overlay.rs`, `vnc_client` `VncError::PasswordRequired`, `vnc_feed.rs`, `window.rs`): E1-E5. Details:
+- [x] **2. Password request** (`network_status.rs`, `overlay.rs`, `vnc_client` `VncError::PasswordRequired`, `vnc_feed.rs`, `window.rs`): E1-E5. Details:
   - The centred request is drawn from the status and built from `settings_key_hint`, like `no_sources_text`; `capture_problem` wins if both are set.
   - The extra `General(..)` string is mapped only in the `VncLogin::None` arm of `login()` in `driver.rs`; the global mapping and its test stay.
   - E4: in `open_settings_panel`, only for `Section::Sources` and only in this status. Take `runtime_devices(&running_config)[active_feed]` (enabled sources only) and find it in `full_config.devices` (all sources) by id if both have one, else by name. Call `select_source` after `settings_panel.open`, which resets the selection. Do not use `saved_source_is_current`: it refuses a source without an id.

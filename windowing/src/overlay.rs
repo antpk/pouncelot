@@ -248,7 +248,12 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
         NetworkFeedStatus::Connecting => Color32::from_rgb(120, 180, 255),
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
-        NetworkFeedStatus::NotPaired { .. } => Color32::from_rgb(255, 140, 60),
+        // Plan E1/E2: the host wants a password this source has none of.
+        // Not a hard failure — nothing was refused, the credential is
+        // missing — so it shares the NotPaired "user must act" orange.
+        NetworkFeedStatus::NotPaired { .. } | NetworkFeedStatus::PasswordNeeded => {
+            Color32::from_rgb(255, 140, 60)
+        }
         // Hard failures that need the user to act: red like the others.
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
@@ -853,7 +858,8 @@ impl Overlay {
 
     /// Whether the activity spinner is drawn: the visible status is one that
     /// is still working toward a live stream (Connecting, Reconnecting).
-    /// Error states (NotPaired, HostUnreachable, StreamFailed) show none.
+    /// Error states (NotPaired, PasswordNeeded, HostUnreachable,
+    /// StreamFailed) show none — they wait for the user, not the network.
     fn spinner_visible(&self) -> bool {
         self.visible_network_status()
             .map(|s| {
@@ -890,6 +896,11 @@ impl Overlay {
             // Ticket 10: the centred capture-problem line. The "No sources"
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
+            // Plan E1/E2: the centred password request. Centre priority:
+            // no sources, then the capture problem, then this.
+            if self.capture_problem.is_none() {
+                self.render_password_request(&p, viewport);
+            }
         }
         // Ticket 11: the transient "Opening … in a new window" notice. Its own
         // layer in `Order::Tooltip` so it stays readable over an open panel.
@@ -979,6 +990,43 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+    }
+
+    /// The hint text for the centred password request (plan E1/E2), built
+    /// from the settings key hint like [`Overlay::no_sources_text`]: the
+    /// pill says "Waiting for a password", and this says how to enter one.
+    pub fn password_request_text(&self) -> String {
+        format!(
+            "This source needs a password \u{2014} press {} to enter it",
+            self.settings_key_hint
+        )
+    }
+
+    /// Whether the network status is the plan's "waiting for a password"
+    /// state (E1/E2): the host wants a password this source has none of.
+    pub fn waiting_for_password(&self) -> bool {
+        self.network_status
+            .as_ref()
+            .is_some_and(|s| matches!(s, NetworkFeedStatus::PasswordNeeded))
+    }
+
+    /// Centred panel asking for the password (plan E1/E2), drawn while the
+    /// network status is [`NetworkFeedStatus::PasswordNeeded`] — drawn FROM
+    /// the status, like the other centred panels, so it disappears on its
+    /// own when the feed reconnects or the status changes. The caller
+    /// applies the centre priority (no sources, then capture problem).
+    fn render_password_request(&self, p: &egui::Painter, viewport: Rect) {
+        if !self.waiting_for_password() {
+            return;
+        }
+        let text = self.password_request_text();
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let pad = 26.0 * s;
+        let center = viewport.center();
+        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
     /// Transient centred notice (ticket 11): drawn while younger than
@@ -2300,7 +2348,7 @@ mod tests {
 
     #[test]
     fn network_status_renders_each_state() {
-        let states: [(NetworkFeedStatus, &str); 4] = [
+        let states: [(NetworkFeedStatus, &str); 5] = [
             (NetworkFeedStatus::Connecting, "Connecting…"),
             (
                 NetworkFeedStatus::NotPaired { host: "10.0.0.9".to_string() },
@@ -2311,6 +2359,10 @@ mod tests {
                 NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 },
                 "Reconnecting in 2s (attempt 2)",
             ),
+            // Plan E1/E2: the pill asks for the password — not "check the
+            // password", which would send the user looking for a credential
+            // that does not exist.
+            (NetworkFeedStatus::PasswordNeeded, "Waiting for a password"),
         ];
         for (status, expected) in states {
             let mut overlay = Overlay::default();
@@ -2318,6 +2370,61 @@ mod tests {
             let texts = rendered_texts(&overlay);
             assert!(joined(&texts).contains(expected), "missing {expected:?}: {texts:?}");
         }
+    }
+
+    #[test]
+    fn password_needed_uses_the_not_paired_orange() {
+        // Plan E1/E2: the host wants a password this source has none of —
+        // not a hard failure (nothing was refused), so the pill shares the
+        // NotPaired "user must act" orange, not the red of a refusal.
+        assert_eq!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            network_status_color(&NetworkFeedStatus::NotPaired {
+                host: "10.0.0.9".to_string()
+            })
+        );
+        assert_eq!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            Color32::from_rgb(255, 140, 60)
+        );
+        assert_ne!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            network_status_color(&NetworkFeedStatus::LoginRefused)
+        );
+    }
+
+    #[test]
+    fn password_request_text_uses_the_settings_key_hint() {
+        // Plan E1/E2: the centred request says how to enter the password,
+        // built from the settings key hint like `no_sources_text`.
+        let overlay = Overlay::default();
+        assert_eq!(
+            overlay.password_request_text(),
+            "This source needs a password \u{2014} press F12 to enter it"
+        );
+        let mut overlay = Overlay::default();
+        overlay.set_settings_key_hint("Shift+F11");
+        assert_eq!(
+            overlay.password_request_text(),
+            "This source needs a password \u{2014} press Shift+F11 to enter it"
+        );
+    }
+
+    #[test]
+    fn waiting_for_password_tracks_the_status() {
+        // Plan E1/E2: the flag the window's E4 routing reads. Only the
+        // PasswordNeeded status sets it — Streaming, a refusal or no
+        // status at all leave it off.
+        let mut overlay = Overlay::default();
+        assert!(!overlay.waiting_for_password());
+        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+        assert!(overlay.waiting_for_password());
+        overlay.set_network_status(Some(NetworkFeedStatus::LoginRefused));
+        assert!(!overlay.waiting_for_password());
+        overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
+        assert!(!overlay.waiting_for_password());
+        overlay.set_network_status(None);
+        assert!(!overlay.waiting_for_password());
     }
 
     #[test]

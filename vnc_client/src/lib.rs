@@ -136,6 +136,21 @@ pub enum VncError {
         /// The ARD failure reason.
         reason: String,
     },
+    /// The server asked for a password and this source has none saved
+    /// (plan E1/E2): the source is configured for a "No password" login,
+    /// but the host wants one — VNC auth was demanded, or the host only
+    /// offers an Apple login this client cannot complete without ARD
+    /// credentials. Distinct from [`VncError::LoginRefused`]: nothing was
+    /// refused, the credential is simply missing. The feed parks and the
+    /// overlay asks for the password; saving one restarts the feed.
+    #[error("the VNC server at {host} is waiting for a password — none is saved for this source ({reason})")]
+    PasswordRequired {
+        /// The host that asked for a password.
+        host: String,
+        /// What the server asked for: VNC auth, or a security type the
+        /// client cannot negotiate without Apple credentials.
+        reason: String,
+    },
     /// The server's desktop size is not supported: zero, wider or taller
     /// than 8192, or more than 8,294,400 pixels (e.g. 7680x4320).
     #[error("the VNC server's screen size is not supported — it is zero, wider or taller than 8192, or more than 8,294,400 pixels; shrink the server's desktop resolution")]

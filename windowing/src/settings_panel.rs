@@ -1982,17 +1982,24 @@ impl SettingsPanel {
 
 /// Whether this key press opens the settings panel: it matches the
 /// configured key and KVM forwarding is off (with KVM on the key belongs to
-/// the target, like F2/F3). Pure so it can be tested without a window.
+/// the target, like F2/F3). Exception (plan E4): while the VNC feed waits
+/// for a password (`password_wait`), the key opens the panel even with KVM
+/// on — the key would otherwise go to an offline sink. Pure so it can be
+/// tested without a window.
 pub fn settings_key_opens(
     key: Option<ParsedKey>,
     code: Option<KeyCode>,
     mods: ModifiersState,
     kvm_active: bool,
+    password_wait: bool,
 ) -> bool {
     let (Some(key), Some(code)) = (key, code) else {
         return false;
     };
-    if kvm_active || key.code != code {
+    if key.code != code {
+        return false;
+    }
+    if kvm_active && !password_wait {
         return false;
     }
     match key.required_modifier {
@@ -3053,18 +3060,22 @@ mod tests {
     #[test]
     fn settings_key_opens_only_with_kvm_off() {
         let key = parse_key_name("F12");
-        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), false));
-        assert!(!settings_key_opens(key, Some(KeyCode::F12), no_mods(), true));
-        assert!(!settings_key_opens(key, Some(KeyCode::F11), no_mods(), false));
-        assert!(!settings_key_opens(None, Some(KeyCode::F12), no_mods(), false));
-        assert!(!settings_key_opens(key, None, no_mods(), false));
+        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), false, false));
+        assert!(!settings_key_opens(key, Some(KeyCode::F12), no_mods(), true, false));
+        // Plan E4: while the feed waits for a password the key opens the
+        // panel even with KVM on — otherwise it would go to an offline sink.
+        assert!(settings_key_opens(key, Some(KeyCode::F12), no_mods(), true, true));
+        assert!(!settings_key_opens(key, Some(KeyCode::F11), no_mods(), false, false));
+        assert!(!settings_key_opens(None, Some(KeyCode::F12), no_mods(), false, false));
+        assert!(!settings_key_opens(key, None, no_mods(), false, false));
         let shifted = parse_key_name("Shift+F11");
         assert_eq!(shifted.and_then(|k| k.required_modifier), Some(Modifier::Shift));
-        assert!(!settings_key_opens(shifted, Some(KeyCode::F11), no_mods(), false));
+        assert!(!settings_key_opens(shifted, Some(KeyCode::F11), no_mods(), false, false));
         assert!(settings_key_opens(
             shifted,
             Some(KeyCode::F11),
             ModifiersState::new(true, false, false, false),
+            false,
             false
         ));
     }

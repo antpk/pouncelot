@@ -769,10 +769,48 @@ impl WindowManager {
             self.reset_kvm_mouse_state();
         }
         self.settings_panel.open(&self.full_config, section);
+        // Plan E4: while a VNC feed waits for a password, the panel opens
+        // with that source selected — the user came to enter the password,
+        // not to browse. `open` resets the selection to the first row, so
+        // this runs after it; an already open panel keeps its selection
+        // (the early return above). Not found in the config: the first
+        // row, as today.
+        if section == Section::Sources && self.overlay_waiting_for_password() {
+            if let Some(row) = self.active_source_row() {
+                self.settings_panel.select_source(row);
+            }
+        }
         self.refresh_panel_presence();
         self.cursor_visible = true;
         self.apply_cursor_visibility();
         info!("Settings panel opened on {:?} (resume KVM on close: {})", section, self.panel_resume_kvm);
+    }
+
+    /// Whether the overlay shows the "waiting for a password" state
+    /// (plan E1/E2): the active VNC feed parked because the host wants a
+    /// password this source has none of.
+    fn overlay_waiting_for_password(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.waiting_for_password())
+    }
+
+    /// The `full_config.devices` row of the active source, for the panel's
+    /// selection (plan E4). The active feed indexes the runtime (enabled)
+    /// list; the panel lists every source, disabled ones included, so the
+    /// active device is looked up there — by id when both sides carry one,
+    /// by name otherwise (`saved_source_is_current` is deliberately not
+    /// used: it refuses a source without an id). `None` when the runtime
+    /// list is empty or the active device is not in the config.
+    fn active_source_row(&self) -> Option<usize> {
+        let runtime = crate::live_apply::runtime_devices(&self.running_config);
+        let active = runtime.get(self.active_feed)?;
+        self.full_config.devices.iter().position(|device| {
+            match (&device.id, &active.id) {
+                (Some(saved_id), Some(running_id)) => saved_id == running_id,
+                _ => device.name == active.name,
+            }
+        })
     }
 
     /// React to what the panel returned. `Closed` restores the KVM state
@@ -4014,6 +4052,10 @@ impl WindowAppHandler {
                 code,
                 self.wm.input_manager.modifiers(),
                 self.wm.kvm_active_state(),
+                // Plan E4: while the feed waits for a password the key
+                // opens the panel even with KVM on — the key would
+                // otherwise go to the offline sink.
+                self.wm.overlay_waiting_for_password(),
             ) {
                 self.wm.open_settings_panel(Section::Sources);
                 self.frame_dirty = true;
@@ -5071,7 +5113,7 @@ mod tests {
         active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
         cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
         overlay_redraw_due, window_title, AppConfig, Ch9329Sink, KvmManager, KvmState,
-        SinkError, WindowConfig, WindowManager,
+        NetworkFeedStatus, SinkError, WindowConfig, WindowManager,
     };
 
     use crate::config::Edge;
@@ -8617,6 +8659,147 @@ mod tests {
         assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
         assert!(wm.apply_list_action(ListAction::Pick));
         assert!(wm.settings_panel_open());
+    }
+
+    // ---- Plan E4: open settings while a feed waits for a password ----
+
+    /// A WindowManager whose overlay carries `status`, with `cfg` as both
+    /// the running and the full config, and KVM `kvm_active`.
+    fn wm_with_status(
+        cfg: pouncelot_config::AppConfig,
+        status: NetworkFeedStatus,
+        kvm_active: bool,
+    ) -> WindowManager {
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = kvm_active;
+        wm.set_app_config(cfg);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.set_network_status(Some(status));
+        wm
+    }
+
+    /// Two sources, the first disabled: the runtime (enabled) list is
+    /// ["Waiting"], so active feed 0 is the second row of the full config.
+    fn cfg_with_disabled_source_before() -> pouncelot_config::AppConfig {
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("Old", "/dev/v4l/by-id/old"),
+            pouncelot_config::ConfigDevice::with_defaults("Waiting", "/dev/v4l/by-id/wait"),
+        ];
+        cfg.devices[0].enabled = false;
+        cfg.devices[1].id = Some("wait-1".to_string());
+        cfg
+    }
+
+    #[test]
+    fn open_settings_panel_selects_the_waiting_source() {
+        // Plan E4: the user came to enter the password, so the panel opens
+        // on the source that needs it — found by id, with a disabled
+        // source before it in the list.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 1);
+    }
+
+    #[test]
+    fn open_settings_panel_selects_the_waiting_source_without_ids() {
+        // Plan E4: old configs carry no ids — the lookup falls back to
+        // the name (`saved_source_is_current` would refuse an idless
+        // source, so it is deliberately not used).
+        let mut cfg = cfg_with_disabled_source_before();
+        cfg.devices[1].id = None;
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 1);
+    }
+
+    #[test]
+    fn open_settings_panel_keeps_the_first_source_when_not_found() {
+        // Plan E4: the active source is not among the panel's rows — the
+        // first source, as today.
+        let mut cfg = pouncelot_config::AppConfig::default();
+        cfg.devices = vec![
+            pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
+            pouncelot_config::ConfigDevice::with_defaults("B", "/dev/v4l/by-id/b"),
+        ];
+        let mut wm = wm_with_status(cfg, NetworkFeedStatus::PasswordNeeded, false);
+        // The runtime list diverged from the config: the active device is
+        // not in the full config.
+        wm.running_config.devices[0].name = "Ghost".to_string();
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn open_settings_panel_does_not_select_in_another_status() {
+        // Plan E4: only while the feed waits for a password. A refused
+        // login keeps today's behaviour: the first source.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::LoginRefused,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn open_settings_panel_does_not_select_another_section() {
+        // Plan E4: only the Sources section carries the selection.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Advanced);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn open_settings_panel_keeps_the_selection_when_already_open() {
+        // Plan E4: an already open panel keeps its selection — re-opening
+        // (F12 again) must not yank the row out from under the user.
+        let mut wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            false,
+        );
+        wm.active_feed = 0;
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 1);
+        wm.settings_panel.select_source(0);
+        wm.open_settings_panel(crate::settings_panel::Section::Sources);
+        assert_eq!(wm.settings_panel.selected_source(), 0);
+    }
+
+    #[test]
+    fn settings_key_opens_with_kvm_on_while_waiting_for_a_password() {
+        // Plan E4: with KVM forwarding on the settings key belongs to the
+        // target — except while the feed waits for a password, where the
+        // key would go to an offline sink. The routing decision is
+        // `settings_key_opens` (tested in settings_panel.rs); this checks
+        // the flag the window feeds it.
+        let wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::PasswordNeeded,
+            true,
+        );
+        assert!(wm.overlay_waiting_for_password());
+        let wm = wm_with_status(
+            cfg_with_disabled_source_before(),
+            NetworkFeedStatus::LoginRefused,
+            true,
+        );
+        assert!(!wm.overlay_waiting_for_password());
     }
 }
 

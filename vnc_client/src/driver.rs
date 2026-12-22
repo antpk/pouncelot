@@ -455,15 +455,34 @@ async fn login(
             // connector's type parameter (vnc-rs gives `F` no default); it
             // is only ever awaited when the server demands VNC auth despite
             // our having no password, and then it refuses rather than send
-            // an empty password — the server's refusal becomes "login
-            // refused" with NoPassword's reason.
-            handshake_and_login(
-                stream,
-                &host,
-                None,
-                async { Err(VncLibraryError::NoPassword) },
-            )
-            .await
+            // an empty password.
+            let result = handshake_and_login(stream, None, async {
+                Err(VncLibraryError::NoPassword)
+            })
+            .await;
+            match result {
+                Ok(client) => Ok(client),
+                // Plan E1/E2: the host wants a password this source does
+                // not have — VNC auth was demanded, or the host offers only
+                // an Apple login the client cannot negotiate without ARD
+                // credentials. Either way the fix is the same: save a
+                // password. Ask for one (PasswordNeeded) instead of
+                // reporting a login refusal (E3, wrong password) or looping
+                // on an "invalid protocol response" retry. The extra
+                // `General` string is mapped HERE only — the global mapping
+                // in `map_connect_error` and its test stay for the other
+                // login types.
+                Err(VncLibraryError::NoPassword) => Err(VncError::PasswordRequired {
+                    host,
+                    reason: NO_PASSWORD_REASON.to_string(),
+                }),
+                Err(VncLibraryError::General(reason))
+                    if reason == SECURITY_TYPE_UNIMPLEMENTED =>
+                {
+                    Err(VncError::PasswordRequired { host, reason })
+                }
+                Err(e) => Err(map_connect_error(e, &host)),
+            }
         }
         VncLogin::Password(password) => {
             // The one place the secret leaves the type. vnc-rs takes the
@@ -474,10 +493,9 @@ async fn login(
             // `Deref` (story 9.5 review P, INV-3). Never logged, never in an
             // error.
             let secret = Zeroizing::new(password.expose().to_string());
-            handshake_and_login(stream, &host, None, async move {
-                Ok((*secret).clone())
-            })
-            .await
+            handshake_and_login(stream, None, async move { Ok((*secret).clone()) })
+                .await
+                .map_err(|e| map_connect_error(e, &host))
         }
         VncLogin::Apple { user, password } => {
             // ARD carries its own crypto; the auth future is the fallback
@@ -490,11 +508,11 @@ async fn login(
             let secret = Zeroizing::new(password.expose().to_string());
             handshake_and_login(
                 stream,
-                &host,
                 Some((user, (*secret).clone())),
                 async move { Ok((*secret).clone()) },
             )
             .await
+            .map_err(|e| map_connect_error(e, &host))
         }
     }
 }
@@ -503,13 +521,13 @@ async fn login(
 /// login, and return the client. `ard` carries Apple Remote Desktop
 /// credentials when the target is a macOS server; `auth` is the password
 /// future for VNC-auth servers (see [`login`] for what each login type
-/// passes).
+/// passes). The library error is returned raw: each login type maps it
+/// itself (the no-password arm remaps before [`map_connect_error`]).
 async fn handshake_and_login<F>(
     stream: TcpStream,
-    host: &str,
     ard: Option<(String, String)>,
     auth: F,
-) -> Result<vnc::VncClient, VncError>
+) -> Result<vnc::VncClient, VncLibraryError>
 where
     F: std::future::Future<Output = Result<String, VncLibraryError>>
         + Send
@@ -546,8 +564,20 @@ where
         state.finish()
     }
     .await;
-    result.map_err(|e| map_connect_error(e, host))
+    result
 }
+
+/// The reason given when the server demands a password and the source has
+/// none configured: shared by the global [`map_connect_error`] mapping and
+/// the no-password arm of [`login`] (plan E1/E2).
+const NO_PASSWORD_REASON: &str = "the server requires a password, but none is configured";
+
+/// vnc-rs' `General` reason when the host offers no security type this
+/// client can use without ARD credentials — e.g. an Apple-login-only
+/// host. In the no-password arm of [`login`] it means "the host wants a
+/// password", never a protocol error (plan E2).
+const SECURITY_TYPE_UNIMPLEMENTED: &str =
+    "Security type apart from Vnc Auth has not been implemented";
 
 /// Map a vnc-rs error from the connect/login phase onto `VncError`.
 ///
@@ -564,8 +594,7 @@ fn map_connect_error(err: VncLibraryError, host: &str) -> VncError {
         },
         VncLibraryError::NoPassword => VncError::LoginRefused {
             host: host.to_string(),
-            reason: "the server requires a password, but none is configured"
-                .to_string(),
+            reason: NO_PASSWORD_REASON.to_string(),
         },
         // Row H (story 9.5): vnc-rs reuses `General` for both the server's
         // refusal reason and its own internal failures. The known
