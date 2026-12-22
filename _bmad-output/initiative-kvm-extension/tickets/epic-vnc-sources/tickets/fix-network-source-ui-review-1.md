@@ -2,7 +2,7 @@
 
 Each item: write the test first and see it fail, then fix.
 
-- [ ] **R1. A real Mac never gets the password request** (`vnc_client/src/driver.rs`, `login`).
+- [x] **R1. A real Mac never gets the password request** (`vnc_client/src/driver.rs`, `login`).
   A Mac greets with `RFB 003.889`. Without ARD credentials vnc-rs answers 3.3, where an Apple login cannot be offered, so the handshake ends in `ConnectError`, an IO error, a timeout or a `General` reason. Today that is an endless retry or "Login refused".
   - Add `is_apple_server(&TcpStream) -> io::Result<bool>`: `peek` 12 bytes, repeat every 10 ms while fewer have arrived, false when 0 bytes (closed). Nothing is consumed. It runs inside the existing handshake timeout and stop watcher; check that it does.
   - `VncLogin::None`: Apple greeting gives `PasswordRequired` at once, without a handshake. A failed peek carries on into the normal handshake.

@@ -140,6 +140,16 @@ struct Script {
     /// answer. The driver must keep one request outstanding instead of
     /// flooding the server while it waits.
     reply_delay: Duration,
+    /// Speak the real RFB 3.3 security step (plan R1): the chosen type
+    /// goes out as a single big-endian u32 — the shape an `RFB 003.889`
+    /// host uses once the client falls back to 3.3 — and the client
+    /// sends no selection byte back. Without this the offer is the
+    /// 3.7/3.8 `u8 count + type bytes` list.
+    rfb33_security: bool,
+    /// Send the greeting as two writes with this gap between them (plan
+    /// R1): a driver that peeks the greeting must not judge it until all
+    /// 12 bytes have arrived.
+    greeting_split: Option<Duration>,
 }
 
 impl Script {
@@ -156,6 +166,8 @@ impl Script {
             gate_updates: false,
             silent: false,
             reply_delay: Duration::ZERO,
+            rfb33_security: false,
+            greeting_split: None,
         }
     }
 }
@@ -385,26 +397,54 @@ fn run_connection(
     }
 
     // --- version exchange ---
-    stream.write_all(script.version)?;
+    // Plan R1: a split greeting goes out as two writes with a gap, so a
+    // driver peeking the first 12 bytes sees a short read at first.
+    match script.greeting_split {
+        Some(gap) => {
+            stream.write_all(&script.version[..8])?;
+            std::thread::sleep(gap);
+            stream.write_all(&script.version[8..])?;
+        }
+        None => {
+            stream.write_all(script.version)?;
+        }
+    }
     let mut client_version = [0u8; 12];
     read_full(stream, &mut client_version)?;
 
     // --- security types offered ---
-    let mut offer = vec![u8::try_from(script.security_types.len()).expect("few types")];
-    offer.extend_from_slice(&script.security_types);
-    stream.write_all(&offer)?;
-    let selection = read_u8(stream)?;
+    // Plan R1: with `rfb33_security` the server speaks the real RFB 3.3
+    // step — one big-endian u32 choosing the type, and the client sends
+    // no selection byte back. Otherwise the 3.7/3.8 list (u8 count +
+    // type bytes) and the client picks one.
+    let selection = if script.rfb33_security {
+        let chosen = *script
+            .security_types
+            .first()
+            .expect("rfb33_security needs one security type");
+        write_u32(stream, u32::from(chosen))?;
+        chosen
+    } else {
+        let mut offer = vec![u8::try_from(script.security_types.len()).expect("few types")];
+        offer.extend_from_slice(&script.security_types);
+        stream.write_all(&offer)?;
+        read_u8(stream)?
+    };
 
     // --- authentication ---
     match selection {
         1 => {
-            // None: RFB 3.8 still carries a security result word.
-            if !script.auth_accept {
-                write_u32(stream, 1)?;
-                write_reason(stream, script.auth_reason)?;
-                return Ok(());
+            // None: RFB 3.8 still carries a security result word. The
+            // 3.3 step has none — the server goes straight on to the
+            // client init (plan R1).
+            if !script.rfb33_security {
+                if !script.auth_accept {
+                    write_u32(stream, 1)?;
+                    write_reason(stream, script.auth_reason)?;
+                    return Ok(());
+                }
+                write_u32(stream, 0)?;
             }
-            write_u32(stream, 0)?;
         }
         2 => {
             // VNC auth: challenge, client response, result word.
@@ -1410,6 +1450,211 @@ fn password_required_when_host_offers_only_apple_login() {
         }
         other => panic!("expected a password request, got {other:?}"),
     }
+}
+
+/// Plan R1: a real Mac greets with `RFB 003.889`. Without ARD
+/// credentials vnc-rs falls back to the 3.3 handshake, where the Apple
+/// login cannot be offered, so the handshake would end in `ConnectError`,
+/// an IO error, a timeout or the unimplemented-security-type string — an
+/// endless retry or "Login refused" today. The driver peeks the greeting
+/// (nothing consumed) and, on an Apple greeting with a "No password"
+/// login, asks for a password at once — without a handshake at all.
+#[test]
+fn apple_greeting_with_login_none_asks_for_a_password_without_a_handshake() {
+    let script = Script {
+        version: VERSION_APPLE,
+        security_types: vec![30],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => {
+                panic!("a session waiting for a password must not produce frames")
+            }
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a waiting session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the password request never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the password request must be recorded");
+    match &error {
+        vnc_client::VncError::PasswordRequired { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(reason, "the server requires a password, but none is configured");
+        }
+        other => panic!("expected a password request, got {other:?}"),
+    }
+    // No handshake happened: the peek answered before any RFB message was
+    // exchanged, so the server never reached ServerInit.
+    let state = server.state();
+    assert!(
+        !state.lock().expect("state lock").handshake_done,
+        "the password request must come without a handshake"
+    );
+}
+
+/// Plan R1: the Apple greeting carries both security types — ARD (30) and
+/// classic VNC auth (2). A "No password" login can complete neither (the
+/// ARD login needs ARD credentials), so the answer is still the
+/// password request, at once and without a handshake.
+#[test]
+fn apple_greeting_with_ard_and_vnc_auth_login_none_asks_for_a_password() {
+    let script = Script {
+        version: VERSION_APPLE,
+        security_types: vec![30, 2],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => {
+                panic!("a session waiting for a password must not produce frames")
+            }
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a waiting session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the password request never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the password request must be recorded");
+    match &error {
+        vnc_client::VncError::PasswordRequired { host, .. } => {
+            assert_eq!(host, "127.0.0.1");
+        }
+        other => panic!("expected a password request, got {other:?}"),
+    }
+}
+
+/// Plan R1: the Apple greeting arrives in two parts. A driver that peeks
+/// it must not judge the greeting until all 12 bytes have arrived — a
+/// short read is "not yet", never "not Apple" (judging it early would
+/// fall into the 3.3 handshake and end in a protocol error).
+#[test]
+fn split_apple_greeting_is_not_judged_half_arrived() {
+    let script = Script {
+        version: VERSION_APPLE,
+        security_types: vec![30],
+        // Long enough that the driver's first peek (and several retries)
+        // happen while only the first part has arrived.
+        greeting_split: Some(Duration::from_millis(100)),
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => {
+                panic!("a session waiting for a password must not produce frames")
+            }
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a waiting session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the password request never arrived");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the password request must be recorded");
+    match &error {
+        vnc_client::VncError::PasswordRequired { host, .. } => {
+            assert_eq!(host, "127.0.0.1");
+        }
+        other => panic!(
+            "a half-arrived Apple greeting must still be judged Apple, got {other:?}"
+        ),
+    }
+}
+
+/// Plan R1: a password login against a standard 3.8 host that offers only
+/// the Apple login (security type 30). vnc-rs ends in its
+/// unimplemented-security-type string; on a non-Apple host that alone
+/// parks the feed with a clear reason instead of retrying forever or
+/// showing a bare "Login refused".
+#[test]
+fn password_login_against_apple_only_host_parks_with_a_clear_reason() {
+    let script = Script {
+        security_types: vec![30],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let password = Password::new("s3cret-pw");
+    let mut provider = VncProvider::connect(server.target(VncLogin::Password(password)));
+
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        match provider.next_frame_rgba() {
+            RgbaOutcome::Frame(..) => panic!("a parked session must not produce frames"),
+            RgbaOutcome::NoFrame => {}
+            other => panic!("unexpected outcome on a parked session: {other:?}"),
+        }
+        if provider.is_end_of_stream() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the parked session never ended");
+        std::thread::sleep(FRAME_POLL);
+    }
+    let error = provider.last_error().expect("the parking error must be recorded");
+    match &error {
+        vnc_client::VncError::ArdLoginFailed { host, reason } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(reason, "the host does not offer a VNC password login");
+        }
+        other => panic!("expected the no-VNC-password parking error, got {other:?}"),
+    }
+}
+
+/// Plan R1: a Mac that says `RFB 003.889` but then speaks the real 3.3
+/// handshake with classic VNC auth (the u32 2) — a Mac with a VNC password
+/// set. A password login must still log in: the Apple peek must not skip
+/// the handshake.
+#[test]
+fn password_login_against_a_mac_that_speaks_33_still_logs_in() {
+    let script = Script {
+        version: VERSION_APPLE,
+        security_types: vec![2],
+        rfb33_security: true,
+        updates: vec![Update::Raw {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 48,
+            pixels: pattern(64, 48),
+        }],
+        ..Script::new()
+    };
+    let server = FakeServer::start(script);
+    let password = Password::new("s3cret-pw");
+    let mut provider = VncProvider::connect(server.target(VncLogin::Password(password)));
+
+    let expected = expected_frame(64, 48, &pattern(64, 48));
+    wait_for_exact_frame(&mut provider, &expected)
+        .expect("a Mac speaking real 3.3 VNC auth must still log in");
+    assert!(provider.last_error().is_none());
+
+    // The server really received a 16-byte auth response, and the
+    // handshake ran to ServerInit.
+    let state = server.state();
+    let guard = state.lock().expect("state lock");
+    let response = guard.auth_response.as_ref().expect("auth response");
+    assert_eq!(response.len(), 16);
+    assert!(guard.handshake_done);
 }
 
 /// E09-REQ-07 "Apple login" (failure mapping): the server is an ARD

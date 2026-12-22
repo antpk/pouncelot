@@ -451,6 +451,22 @@ async fn login(
     let host = target.host.clone();
     match target.login {
         VncLogin::None => {
+            // Plan R1: a Mac greets with `RFB 003.889`. Without ARD
+            // credentials vnc-rs falls back to the 3.3 handshake, where
+            // the Apple login cannot be offered, so a real Mac would end
+            // this in `ConnectError`, an IO error, a timeout or the
+            // unimplemented-security-type string — an endless retry or
+            // "Login refused" today. Peek the greeting first (nothing
+            // consumed): on an Apple greeting this login has nothing it
+            // can complete, so ask for a password at once, without a
+            // handshake. A failed peek carries on into the normal
+            // handshake.
+            if is_apple_server(&stream).await.unwrap_or(false) {
+                return Err(VncError::PasswordRequired {
+                    host,
+                    reason: NO_PASSWORD_REASON.to_string(),
+                });
+            }
             // No credentials. The auth future is still required to pin the
             // connector's type parameter (vnc-rs gives `F` no default); it
             // is only ever awaited when the server demands VNC auth despite
@@ -493,9 +509,33 @@ async fn login(
             // `Deref` (story 9.5 review P, INV-3). Never logged, never in an
             // error.
             let secret = Zeroizing::new(password.expose().to_string());
-            handshake_and_login(stream, None, async move { Ok((*secret).clone()) })
-                .await
-                .map_err(|e| map_connect_error(e, &host))
+            // Plan R1: an Apple greeting does not skip the handshake — a
+            // Mac can carry a classic VNC password too (type 2 as a u32
+            // in the 3.3 fallback). But the failures that mean "this Mac
+            // wants the Apple Screen Sharing login" park with a clear
+            // reason instead of retrying forever; on any other host only
+            // the unimplemented-security-type string parks. IO errors keep
+            // retrying: a restarting Mac must not park the feed. A failed
+            // peek carries on as a non-Apple host.
+            let apple = is_apple_server(&stream).await.unwrap_or(false);
+            let result =
+                handshake_and_login(stream, None, async move { Ok((*secret).clone()) }).await;
+            match result {
+                Ok(client) => Ok(client),
+                Err(e) if apple && means_ard_login_needed(&e) => Err(VncError::ArdLoginFailed {
+                    host,
+                    reason: MAC_NEEDS_APPLE_LOGIN_REASON.to_string(),
+                }),
+                Err(VncLibraryError::General(reason))
+                    if reason == SECURITY_TYPE_UNIMPLEMENTED =>
+                {
+                    Err(VncError::ArdLoginFailed {
+                        host,
+                        reason: NO_VNC_PASSWORD_LOGIN_REASON.to_string(),
+                    })
+                }
+                Err(e) => Err(map_connect_error(e, &host)),
+            }
         }
         VncLogin::Apple { user, password } => {
             // ARD carries its own crypto; the auth future is the fallback
@@ -578,6 +618,92 @@ const NO_PASSWORD_REASON: &str = "the server requires a password, but none is co
 /// password", never a protocol error (plan E2).
 const SECURITY_TYPE_UNIMPLEMENTED: &str =
     "Security type apart from Vnc Auth has not been implemented";
+
+/// Apple's non-standard RFB version string (plan R1). A server that
+/// greets with it — a Mac's Screen Sharing — offers the ARD login, which
+/// this client cannot complete without ARD credentials: vnc-rs falls
+/// back to the 3.3 handshake, where the Apple login cannot even be
+/// offered.
+const APPLE_RFB_VERSION: &[u8; 12] = b"RFB 003.889\n";
+
+/// How long [`is_apple_server`] waits between peeks while fewer than 12
+/// greeting bytes have arrived (plan R1). The wait yields to the runtime,
+/// so the handshake deadline and the stop watcher keep firing while the
+/// greeting dribbles in.
+const GREETING_PEEK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Why a password source parks on an Apple-only host (plan R1): the Mac
+/// wants the Apple Screen Sharing login, so the fix is to change the
+/// source's login kind, not to retry or to type a VNC password.
+const MAC_NEEDS_APPLE_LOGIN_REASON: &str = "this Mac needs the Apple Screen Sharing login";
+
+/// Why a password source parks on a non-Apple host that offers no VNC
+/// password login (plan R1): only the Apple login (or another method
+/// this client has) is on offer, so there is no VNC password to type.
+const NO_VNC_PASSWORD_LOGIN_REASON: &str = "the host does not offer a VNC password login";
+
+/// Peek the server's 12-byte RFB greeting without consuming it and say
+/// whether it is Apple's `RFB 003.889` (plan R1).
+///
+/// The stream is the one tokio registered with its driver, so it is
+/// non-blocking: `recv(MSG_PEEK)` returns EAGAIN while nothing has
+/// arrived instead of blocking the thread, and the loop waits
+/// [`GREETING_PEEK_INTERVAL`] between attempts. Every wait yields, so
+/// this runs inside the handshake timeout and the stop watcher of
+/// [`run_session`] — a silent server ends the session there, not here.
+/// 0 bytes means the peer closed: false, and the normal handshake
+/// reports the close. Nothing is consumed — the handshake reads the
+/// greeting itself.
+async fn is_apple_server(stream: &TcpStream) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut buf = [0u8; 12];
+    loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_PEEK) };
+        if n == 0 {
+            // The peer closed without sending a greeting.
+            return Ok(false);
+        }
+        if n > 0 && usize::try_from(n).is_ok_and(|got| got >= buf.len()) {
+            return Ok(&buf == APPLE_RFB_VERSION);
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                debug!("could not peek the VNC greeting: {err}");
+                return Err(err);
+            }
+            // Nothing has arrived yet (or a signal interrupted the call).
+        }
+        // Fewer than a full greeting has arrived: wait and peek again. The
+        // wait yields to the runtime, so the handshake timeout and the
+        // stop watcher keep working (plan R1).
+        tokio::time::sleep(GREETING_PEEK_INTERVAL).await;
+    }
+}
+
+/// The library errors that mean "this host wants the Apple Screen Sharing
+/// login" for a password source that met an Apple greeting (plan R1):
+///
+/// - `ConnectError` — in the 3.3 fallback the security word said a type
+///   this client refuses (an ARD-only Mac says 30, which 3.3 rejects);
+/// - `ArdNotOffered` — ARD was not on offer and no legacy method could
+///   complete;
+/// - the unimplemented-security-type string — the host offers only types
+///   this client will not use without ARD credentials.
+///
+/// IO errors are deliberately absent: a restarting Mac must not park the
+/// feed, it must retry.
+fn means_ard_login_needed(err: &VncLibraryError) -> bool {
+    match err {
+        VncLibraryError::ConnectError | VncLibraryError::ArdNotOffered => true,
+        VncLibraryError::General(reason) => reason == SECURITY_TYPE_UNIMPLEMENTED,
+        _ => false,
+    }
+}
 
 /// Map a vnc-rs error from the connect/login phase onto `VncError`.
 ///
