@@ -4,8 +4,8 @@ From the Opus and Helium reviews of `b1b0c0b`, checked against the code. L1 repl
 
 L1a-L1d all change `windowing/src/clipboard.rs` and are sent one at a time. No `expect` or `unreachable!` in the code they touch.
 
-- [ ] **L1a. The worker reports that it opened** (about 100 lines).
-  A good open sends no reply, so an idle worker counts as stuck after 5 s and is replaced. Send `Opened { slot }` when the factory succeeds. With no job sent, that clears `in_flight_since`; with a job queued behind the open, its in-flight time starts at `Opened` and `job_sent` stays true. `prewarm_copy` replaces a stuck worker before it decides whether to spawn. Test: idle longer than the threshold, then copy: the factory ran once.
+- [ ] **L1a. A worker that opened and is idle is not stuck** (about 70 lines).
+  A good open sends no reply, so an idle worker counts as stuck after 5 s and is replaced. `SlotWorker` gets `opened: Arc<AtomicBool>`, set by the thread when the factory succeeds. `is_stuck` is false for a worker that has opened and has no job sent. `prewarm_copy` replaces a stuck worker (within the cap) before it decides whether to spawn. No new message type. Test: idle longer than the threshold, then copy: the factory ran once.
 
 - [ ] **L1b. A cut needs a ready worker** (about 80 lines, after L1a).
   A cut during an open that then fails loses the text. Replace `copy_unusable()` with `cut_ready()`: the copy worker has opened, has no job in flight and no queued `next`. Otherwise the chord is consumed and the field keeps its text. Test: a cut during a blocked open gives no `Event::Cut`; after the open, a cut works.
