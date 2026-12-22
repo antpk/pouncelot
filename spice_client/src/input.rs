@@ -1,8 +1,8 @@
 //! Pure translator from window input messages to SPICE library calls
 //! (story 10.5, task 4a). No GLib, no channel, no thread: task 4b drains
 //! the slot's receiver, hands the batch here, and sends the returned calls
-//! to the SPICE client on the GLib thread. Buttons and wheel follow in the
-//! next step of this task; this step covers keys and the pointer.
+//! to the SPICE client on the GLib thread. Covers keys, the pointer (both
+//! modes), buttons and the wheel.
 
 use std::sync::Arc;
 
@@ -16,8 +16,6 @@ const PAUSE_CODES: [u32; 2] = [0x21d, 0x45];
 
 /// One call on the inputs channel. `mask` is the button state after the
 /// call, SPICE order: left 1, middle 2, right 4.
-// The button variants are constructed by the buttons step.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     KeyPress(u32),
@@ -55,6 +53,53 @@ fn push_release(calls: &mut Vec<Call>, code: u32) {
     let codes = if code == PAUSE { &PAUSE_CODES[..] } else { std::slice::from_ref(&code) };
     for c in codes {
         calls.push(Call::KeyRelease(*c));
+    }
+}
+
+/// The SPICE button number of one RFB mask bit: bit 1 is button 1,
+/// bit 2 is button 2, bit 4 is button 3 (matrix M6).
+fn button_of_bit(bit: u8) -> i32 {
+    bit.trailing_zeros() as i32 + 1
+}
+
+/// Push the releases for every set bit of `mask`, lowest bit first; each
+/// release carries the mask after its own change.
+fn push_button_releases(calls: &mut Vec<Call>, mask: u8) {
+    let mut rest = mask;
+    for bit in [1_u8, 2, 4] {
+        if rest & bit != 0 {
+            rest &= !bit;
+            calls.push(Call::ButtonRelease {
+                button: button_of_bit(bit),
+                mask: rest,
+            });
+        }
+    }
+}
+
+/// Push the button calls that take `old` to `new` (matrix M6): releases
+/// for the bits that went away, then presses for the new ones, lowest bit
+/// first, each carrying the mask after its own change.
+fn push_mask_change(calls: &mut Vec<Call>, old: u8, new: u8) {
+    let mut rest = old;
+    for bit in [1_u8, 2, 4] {
+        if old & bit != 0 && new & bit == 0 {
+            rest &= !bit;
+            calls.push(Call::ButtonRelease {
+                button: button_of_bit(bit),
+                mask: rest,
+            });
+        }
+    }
+    let mut rest = old & new;
+    for bit in [1_u8, 2, 4] {
+        if new & bit != 0 && old & bit == 0 {
+            rest |= bit;
+            calls.push(Call::ButtonPress {
+                button: button_of_bit(bit),
+                mask: rest,
+            });
+        }
     }
 }
 
@@ -100,16 +145,18 @@ impl Translator {
         self.slot.held_state(self.gen).map_or(0, |(_, mask)| mask)
     }
 
-    /// The key releases `start` and `ReleaseAll` share: the eight modifiers,
-    /// then every held key that is not one of them.
-    fn push_key_releases(&self, calls: &mut Vec<Call>) {
+    /// The releases `start` and `ReleaseAll` share (matrix R1): the eight
+    /// modifiers, every held key that is not one of them, then the held
+    /// buttons, lowest bit first.
+    fn push_start_releases(&self, calls: &mut Vec<Call>) {
         calls.extend(MODIFIERS.iter().map(|c| Call::KeyRelease(*c)));
-        if let Some((held, _)) = self.slot.held_state(self.gen) {
+        if let Some((held, mask)) = self.slot.held_state(self.gen) {
             for code in held {
                 if !MODIFIERS.contains(&code) {
                     push_release(calls, code);
                 }
             }
+            push_button_releases(calls, mask & 7);
         }
     }
 
@@ -179,21 +226,20 @@ impl Translator {
     }
 
     /// Start of a connection: the first position (M9), the releases (the
-    /// eight modifiers, then every held key that is not one of them), then
-    /// the record is cleared.
+    /// eight modifiers, every held key that is not one of them, the held
+    /// buttons), then the record is cleared.
     pub(crate) fn start(&mut self, mode: PointerMode, shown: Rect) -> Vec<Call> {
         if self.slot.current_gen() != self.gen {
             return Vec::new();
         }
         let mut calls = Vec::new();
         self.place(&mut calls, mode, shown);
-        self.push_key_releases(&mut calls);
+        self.push_start_releases(&mut calls);
         self.slot.clear_held(self.gen);
         calls
     }
 
-    /// Translate one drained batch. Buttons and Wheel are ignored until
-    /// the buttons step.
+    /// Translate one drained batch.
     pub(crate) fn translate(
         &mut self,
         mut batch: Vec<RemoteInput>,
@@ -238,28 +284,63 @@ impl Translator {
                     self.slot.clear_held_keys(self.gen);
                 }
                 RemoteInput::ReleaseAll => {
-                    self.push_key_releases(&mut calls);
+                    self.push_start_releases(&mut calls);
                     self.slot.clear_held(self.gen);
                 }
-                // Buttons, Wheel, and motion in Absolute mode: ignored
-                // until the buttons step.
+                // A click may carry its refused move's position (plan P8):
+                // handle it exactly like a Pointer message first, so the
+                // click lands at the new position (M8).
+                RemoteInput::Buttons { rfb_mask, pointer } => {
+                    if let Some(pos) = pointer {
+                        let pos = WindowPos {
+                            x: pos.x,
+                            y: pos.y,
+                            ref_w: pos.ref_w,
+                            ref_h: pos.ref_h,
+                        };
+                        self.push_pointer(&mut calls, pos, mode, shown);
+                    }
+                    self.place(&mut calls, mode, shown);
+                    // Compare the held mask with the new one (M6): the
+                    // record changes before the sends go out (plan P3).
+                    let old = self.held_mask() & 7;
+                    let new = rfb_mask & 7;
+                    self.slot.record_mask(self.gen, new);
+                    push_mask_change(&mut calls, old, new);
+                }
+                // RFB has no wheel message (M7): button 4 up, 5 down, at
+                // most 10 notches a report, both carrying the held mask.
+                RemoteInput::Wheel { notches } => {
+                    if notches == 0 {
+                        continue;
+                    }
+                    self.place(&mut calls, mode, shown);
+                    let button = if notches > 0 { 4 } else { 5 };
+                    let mask = self.held_mask();
+                    for _ in 0..notches.unsigned_abs().min(10) {
+                        calls.push(Call::ButtonPress { button, mask });
+                        calls.push(Call::ButtonRelease { button, mask });
+                    }
+                }
+                // Motion in Absolute mode: ignored (M2).
                 _ => {}
             }
         }
         calls
     }
 
-    /// The stop-path releases: every held key. The record is not cleared —
-    /// a reconnect releases it again at `start`.
+    /// The stop-path releases: every held key, then the held buttons. The
+    /// record is not cleared — a reconnect releases it again at `start`.
     pub(crate) fn finish(&self) -> Vec<Call> {
         if self.slot.current_gen() != self.gen {
             return Vec::new();
         }
         let mut calls = Vec::new();
-        if let Some((held, _)) = self.slot.held_state(self.gen) {
+        if let Some((held, mask)) = self.slot.held_state(self.gen) {
             for code in held {
                 push_release(&mut calls, code);
             }
+            push_button_releases(&mut calls, mask & 7);
         }
         calls
     }
@@ -290,6 +371,13 @@ mod tests {
 
     fn pointer(x: u16, y: u16, ref_w: u16, ref_h: u16) -> RemoteInput {
         RemoteInput::Pointer { x, y, ref_w, ref_h }
+    }
+
+    fn buttons(rfb_mask: u8) -> RemoteInput {
+        RemoteInput::Buttons {
+            rfb_mask,
+            pointer: None,
+        }
     }
 
     /// A slot at a fresh generation with `held` keys recorded as held.
@@ -373,23 +461,6 @@ mod tests {
                 [modifier_releases(), vec![Call::KeyRelease(0x1e)]].concat(),
                 vec![],
             ),
-            (
-                "buttons ignored",
-                vec![],
-                vec![RemoteInput::Buttons {
-                    rfb_mask: 1,
-                    pointer: None,
-                }],
-                vec![],
-                vec![],
-            ),
-            (
-                "wheel ignored",
-                vec![],
-                vec![RemoteInput::Wheel { notches: 2 }],
-                vec![],
-                vec![],
-            ),
         ];
         for (label, held, batch, want_calls, want_held) in cases {
             let (slot, gen) = slot_with_held(held);
@@ -442,6 +513,111 @@ mod tests {
         assert_eq!(slot.last_pointer(gen), None, "no position recorded");
     }
 
+    /// M3: the server changes pointer mode mid-connection — a held button
+    /// stays held in every mask the switch produces.
+    #[test]
+    fn m3_mode_change_keeps_a_held_button() {
+        let (slot, gen) = slot_with_held(&[]);
+        slot.record_mask(gen, 1);
+        let mut t = Translator::new(Arc::clone(&slot), gen);
+        // Relative: motion carries the mask; positions are ignored.
+        let calls = t.translate(
+            vec![RemoteInput::Motion { dx: 2, dy: 0 }, pointer(400, 300, 800, 600)],
+            PointerMode::Relative,
+            SHOWN_M1,
+        );
+        assert_eq!(calls, vec![Call::Motion { dx: 2, dy: 0, mask: 1 }]);
+        // Absolute after the switch: the position carries the same mask.
+        let calls = t.translate(vec![pointer(400, 300, 800, 600)], PointerMode::Absolute, SHOWN_M1);
+        assert_eq!(calls, vec![Call::Position { x: 500, y: 300, mask: 1 }]);
+    }
+
+    /// M6: left, right and middle are SPICE buttons 1, 3 and 2; a second
+    /// message presses only the new bit, carrying the mask after its
+    /// change, and the record ends at the last mask.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn m6_button_mapping() {
+        let cases: &[(&str, Vec<RemoteInput>, Vec<Call>, u8)] = &[
+            ("left", vec![buttons(1)], vec![Call::ButtonPress { button: 1, mask: 1 }], 1),
+            ("right", vec![buttons(4)], vec![Call::ButtonPress { button: 3, mask: 4 }], 4),
+            ("middle", vec![buttons(2)], vec![Call::ButtonPress { button: 2, mask: 2 }], 2),
+            (
+                "left then left+right",
+                vec![buttons(1), buttons(5)],
+                vec![
+                    Call::ButtonPress { button: 1, mask: 1 },
+                    Call::ButtonPress { button: 3, mask: 5 },
+                ],
+                5,
+            ),
+        ];
+        for (label, batch, want, want_mask) in cases {
+            let (slot, gen) = slot_with_held(&[]);
+            let mut t = Translator::new(Arc::clone(&slot), gen);
+            t.start(PointerMode::Absolute, SHOWN);
+            let calls = t.translate(batch.clone(), PointerMode::Absolute, SHOWN);
+            assert_eq!(&calls, want, "{label}");
+            assert_eq!(slot.held_state(gen).expect("gen current").1, *want_mask, "{label}");
+        }
+    }
+
+    /// M7: the wheel is button 4 (up) or 5 (down), pressed and released
+    /// per notch with the held mask; at most 10 notches a report; zero
+    /// sends nothing — not even the first position.
+    #[test]
+    fn m7_wheel() {
+        let place = || vec![Call::Position { x: 320, y: 240, mask: 0 }];
+        let notch = |button: i32| {
+            vec![
+                Call::ButtonPress { button, mask: 0 },
+                Call::ButtonRelease { button, mask: 0 },
+            ]
+        };
+        let ten: Vec<Call> = (0..10).flat_map(|_| notch(4)).collect();
+        let cases: &[(&str, i8, Vec<Call>)] = &[
+            ("zero", 0, vec![]),
+            ("two up", 2, [place(), notch(4), notch(4)].concat()),
+            ("one down", -1, [place(), notch(5)].concat()),
+            ("30 clamps to 10", 30, [place(), ten].concat()),
+        ];
+        for (label, notches, want) in cases {
+            let (slot, gen) = slot_with_held(&[]);
+            let calls = translate_in(
+                &slot,
+                gen,
+                vec![RemoteInput::Wheel { notches: *notches }],
+                PointerMode::Absolute,
+                SHOWN,
+            );
+            assert_eq!(&calls, want, "{label}");
+        }
+    }
+
+    /// M8: a click that carries its refused move's position sends the
+    /// position first, so the click lands at the new position.
+    #[test]
+    fn m8_buttons_carry_their_position() {
+        let (slot, gen) = slot_with_held(&[]);
+        let msg = RemoteInput::Buttons {
+            rfb_mask: 1,
+            pointer: Some(remote_input::PointerPos {
+                x: 400,
+                y: 300,
+                ref_w: 800,
+                ref_h: 600,
+            }),
+        };
+        let calls = translate_in(&slot, gen, vec![msg], PointerMode::Absolute, SHOWN_M1);
+        assert_eq!(
+            calls,
+            vec![
+                Call::Position { x: 500, y: 300, mask: 0 },
+                Call::ButtonPress { button: 1, mask: 1 },
+            ]
+        );
+    }
+
     /// M9: the first pointer or button call of a connection sends a
     /// position first — the last known one, clamped into the shown area, or
     /// the centre when none was recorded — and never again.
@@ -476,6 +652,68 @@ mod tests {
         assert!(!t.placed, "Relative resets placed");
     }
 
+    /// M9 through Buttons: a first Buttons message without start having
+    /// placed sends the position first — the last known one, clamped into
+    /// the shown area, or the centre — and not a second time.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn m9_buttons_place_first() {
+        let cases: &[(Option<(u16, u16)>, i32, i32)] = &[
+            (Some((1000, 1000)), 639, 479),
+            (None, 320, 240),
+        ];
+        for (recorded, want_x, want_y) in cases {
+            let (slot, gen) = slot_with_held(&[]);
+            if let Some((x, y)) = recorded {
+                slot.record_pointer(gen, *x, *y);
+            }
+            // Two identical button messages: the second must add nothing.
+            let calls =
+                translate_in(&slot, gen, vec![buttons(1), buttons(1)], PointerMode::Absolute, SHOWN);
+            assert_eq!(
+                calls,
+                vec![
+                    Call::Position { x: *want_x, y: *want_y, mask: 0 },
+                    Call::ButtonPress { button: 1, mask: 1 },
+                ],
+                "placed once, not repeated"
+            );
+        }
+    }
+
+    /// R1 for buttons: left held, a newer connection, then start — the
+    /// first position carries mask 0, the releases include the held
+    /// button's release, and the record is cleared.
+    #[test]
+    fn r1_buttons_reconnect_releases() {
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        slot.record_mask(gen, 1);
+
+        let gen2 = slot.begin_connection();
+        let calls = Translator::new(Arc::clone(&slot), gen2).start(PointerMode::Absolute, SHOWN);
+        assert_eq!(
+            calls,
+            [
+                vec![Call::Position { x: 320, y: 240, mask: 0 }],
+                modifier_releases(),
+                vec![Call::ButtonRelease { button: 1, mask: 0 }],
+            ]
+            .concat()
+        );
+        assert_eq!(slot.held_state(gen2).expect("gen current").1, 0, "record cleared");
+    }
+
+    /// A Position during a drag carries the held mask, so the move does not
+    /// lift the button.
+    #[test]
+    fn drag_position_carries_the_held_mask() {
+        let (slot, gen) = slot_with_held(&[]);
+        slot.record_mask(gen, 1);
+        let calls = translate_in(&slot, gen, vec![pointer(400, 300, 800, 600)], PointerMode::Absolute, SHOWN_M1);
+        assert_eq!(calls, vec![Call::Position { x: 500, y: 300, mask: 1 }]);
+    }
+
     #[test]
     fn start_releases_modifiers_and_held() {
         // R1 for keys: Ctrl and A held, a newer connection, then start —
@@ -500,6 +738,7 @@ mod tests {
     #[test]
     fn finish_releases_and_keeps_record() {
         let (slot, gen) = slot_with_held(&[0x1e, PAUSE]);
+        slot.record_mask(gen, 2);
         let calls = Translator::new(Arc::clone(&slot), gen).finish();
         assert_eq!(
             calls,
@@ -507,6 +746,7 @@ mod tests {
                 Call::KeyRelease(0x1e),
                 Call::KeyRelease(0x21d),
                 Call::KeyRelease(0x45),
+                Call::ButtonRelease { button: 2, mask: 0 },
             ]
         );
         assert_eq!(held_after(&slot, gen), vec![0x1e, PAUSE], "record kept");
