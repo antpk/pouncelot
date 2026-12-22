@@ -679,6 +679,8 @@ impl WindowManager {
         self.welcome.open();
         // A modal opening invalidates any in-flight clipboard reply (D5).
         self.modal_session += 1;
+        // K4: pre-warm the copy worker (see open_settings_panel).
+        self.clipboard.prewarm_copy();
     }
 
     /// Whether the first-run welcome screen is showing.
@@ -821,6 +823,11 @@ impl WindowManager {
         self.settings_panel.open(&self.full_config, section);
         // A modal opening invalidates any in-flight clipboard reply (D5).
         self.modal_session += 1;
+        // K4: pre-warm the copy worker so a cut finds an opened clipboard
+        // when the user presses Ctrl+X. The open runs inside the worker
+        // thread (INV-1); a failed open is only re-probed on the next modal
+        // open, so arboard's warnings do not repeat per key press.
+        self.clipboard.prewarm_copy();
         // Plan E4: while a VNC feed waits for a password, the panel opens
         // with that source selected — the user came to enter the password,
         // not to browse. `open` resets the selection to the first row, so
@@ -1161,7 +1168,17 @@ impl WindowManager {
                         self.pending_egui_events.push(egui::Event::Copy);
                     }
                     ClipboardChord::Cut => {
-                        self.pending_egui_events.push(egui::Event::Cut);
+                        // K4: egui deletes the selection before the text
+                        // reaches the clipboard. When the clipboard cannot
+                        // be used — the last open failed, or the abandoned
+                        // cap is reached — the cut would lose the text, so
+                        // the chord is consumed without Event::Cut. The
+                        // next modal open re-probes (pre-warm).
+                        if self.clipboard.copy_unusable() {
+                            debug!("Clipboard: cut chord consumed — the clipboard is unusable");
+                        } else {
+                            self.pending_egui_events.push(egui::Event::Cut);
+                        }
                     }
                 }
             }
@@ -8575,6 +8592,97 @@ mod tests {
             wm.modal_session,
             session_at_open + 2,
             "the successful save bumps the session again"
+        );
+    }
+
+    #[test]
+    fn cut_is_consumed_when_the_clipboard_cannot_open() {
+        // K4: egui deletes the selection before the cut text reaches the
+        // clipboard. When the open failed, the cut chord is consumed
+        // without Event::Cut — the text stays selected. The next modal
+        // open re-probes; while that open runs the clipboard counts as
+        // usable, so the cut works again.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let opens = Arc::new(AtomicUsize::new(0));
+        let factory: crate::clipboard::BackendFactory = {
+            let opens = Arc::clone(&opens);
+            Arc::new(move || {
+                // The first two opens fail (the manual pre-warm and the
+                // first panel open); the third succeeds.
+                if opens.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(crate::clipboard::ClipboardError::Unavailable(
+                        "no clipboard".to_string(),
+                    ))
+                } else {
+                    Ok(Box::new(crate::clipboard::FakeClipboard::empty()))
+                }
+            })
+        };
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        wm.clipboard.prewarm_copy();
+        // The failed open comes back as a reply; poll it in.
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            if wm.clipboard.copy_unusable() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wm.clipboard.copy_unusable(), "the failed open is known");
+
+        // Opening a modal re-probes — and fails again (the second open).
+        wm.open_settings_panel(Section::Display);
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            if wm.clipboard.copy_unusable() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wm.clipboard.copy_unusable());
+
+        // The cut chord is consumed: no Event::Cut, so egui keeps the
+        // selection. Its release closes the cycle.
+        wm.pending_egui_events.clear();
+        let shift = crate::input::ModifiersState::new(true, false, false, false);
+        let del = winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete);
+        wm.input_manager_mut().update_modifiers(shift);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Delete), Some(&del), None));
+        assert!(wm.route_panel_key(false, false, Some(KeyCode::Delete), Some(&del), None));
+        assert!(
+            !wm.pending_egui_events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Cut)),
+            "the cut chord is consumed without Event::Cut: {:?}",
+            wm.pending_egui_events
+        );
+
+        // The copy chord still passes (a copy deletes nothing).
+        let ctrl = crate::input::ModifiersState::new(false, true, false, false);
+        let c = winit::keyboard::Key::Character("c".into());
+        wm.input_manager_mut().update_modifiers(ctrl);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyC), Some(&c), Some("c")));
+        assert!(wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        wm.route_panel_key(false, false, Some(KeyCode::KeyC), Some(&c), None);
+
+        // Closing and reopening re-probes: the third open succeeds, the
+        // flag clears, and while the open runs the clipboard counts as
+        // usable — the cut chord works again.
+        let close_action = wm.settings_panel.request_close();
+        wm.apply_panel_action(close_action);
+        wm.open_settings_panel(Section::Display);
+        assert!(
+            !wm.clipboard.copy_unusable(),
+            "the reopen re-probes; usable while the open runs"
+        );
+        wm.pending_egui_events.clear();
+        wm.input_manager_mut().update_modifiers(shift);
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::Delete), Some(&del), None));
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "after the re-probe the cut chord works again"
         );
     }
 
