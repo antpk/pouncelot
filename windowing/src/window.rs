@@ -23,6 +23,10 @@ use crate::feed_menu::{
     ListKind, ListMenu, ListSection, MenuKeys, Pick,
 };
 use crate::config::{Edge, InputConfig as AppConfig, WindowConfig};
+use crate::clipboard::{
+    classify_clipboard_chord, system_backend_factory, ClipboardChord, ClipboardReply, ClipboardText,
+    ClipboardToken, ClipboardWorker,
+};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
@@ -291,6 +295,16 @@ pub struct WindowManager {
     /// Input events queued for egui (pointer buttons, list scrolling);
     /// drained into raw_input at render, so the Vec's capacity is reused.
     pending_egui_events: Vec<egui::Event>,
+    /// Clipboard worker (plan task 4): owns the worker thread so no `arboard`
+    /// call ever runs on the winit thread. Kept for the whole run, so a copy
+    /// outlives the panel that started it.
+    clipboard: ClipboardWorker,
+    /// Bumped every time a modal (settings panel or welcome page) opens or
+    /// closes; a late clipboard reply from a closed modal is dropped.
+    modal_session: u64,
+    /// The egui widget focused after the last `run_ui`; part of the clipboard
+    /// paste token, so a paste only lands in the field that asked for it.
+    focused_egui_id: Option<egui::Id>,
     /// Full app config, cloned at startup; seeds the settings panel's
     /// working copy. Nothing on the render path reads it.
     full_config: pouncelot_config::AppConfig,
@@ -416,6 +430,9 @@ impl WindowManager {
             settings_key_hint,
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
+            clipboard: ClipboardWorker::new(system_backend_factory()),
+            modal_session: 0,
+            focused_egui_id: None,
             full_config: pouncelot_config::AppConfig::default(),
             running_config: pouncelot_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
@@ -639,6 +656,8 @@ impl WindowManager {
     /// Show the first-run welcome screen (started without a config file).
     pub fn show_welcome(&mut self) {
         self.welcome.open();
+        // A modal opening invalidates any in-flight clipboard reply (D5).
+        self.modal_session += 1;
     }
 
     /// Whether the first-run welcome screen is showing.
@@ -661,6 +680,8 @@ impl WindowManager {
             crate::welcome::WelcomeAction::Skip => {
                 info!("Welcome screen skipped; running without a config file");
                 self.welcome.close();
+                // A modal closing invalidates any in-flight clipboard reply.
+                self.modal_session += 1;
             }
             crate::welcome::WelcomeAction::Start => self.begin_welcome_save(),
         }
@@ -769,6 +790,8 @@ impl WindowManager {
             self.reset_kvm_mouse_state();
         }
         self.settings_panel.open(&self.full_config, section);
+        // A modal opening invalidates any in-flight clipboard reply (D5).
+        self.modal_session += 1;
         // Plan E4: while a VNC feed waits for a password, the panel opens
         // with that source selected — the user came to enter the password,
         // not to browse. `open` resets the selection to the first row, so
@@ -827,6 +850,8 @@ impl WindowManager {
                     self.panel_resume_kvm = false;
                     self.set_kvm_state(KvmState::Active);
                 }
+                // A modal closing invalidates any in-flight clipboard reply.
+                self.modal_session += 1;
                 info!("Settings panel closed");
             }
         }
@@ -1050,6 +1075,29 @@ impl WindowManager {
             // Releases and repeats of Esc / Ctrl+S are ours too.
             return false;
         }
+        // Clipboard chords (plan D1-D3, D7): Ctrl+V / Shift+Insert paste,
+        // Ctrl+C / Ctrl+Insert copy, Ctrl+X / Shift+Delete cut; Alt disarms
+        // them. The chord is consumed on press, repeat and release alike so
+        // egui never sees the raw key (which would type "v" or delete); only
+        // the press acts. Copy/Cut hand egui the event and it emits the text
+        // back through the platform output; Paste asks the worker for it.
+        if let Some(chord) = classify_clipboard_chord(code, mods) {
+            if pressed && !repeat {
+                match chord {
+                    ClipboardChord::Paste => {
+                        let token = self.clipboard_token();
+                        self.clipboard.request_paste(token);
+                    }
+                    ClipboardChord::Copy => {
+                        self.pending_egui_events.push(egui::Event::Copy);
+                    }
+                    ClipboardChord::Cut => {
+                        self.pending_egui_events.push(egui::Event::Cut);
+                    }
+                }
+            }
+            return true;
+        }
         let egui_mods = egui::Modifiers {
             alt: mods.alt_key(),
             ctrl: mods.control_key(),
@@ -1075,6 +1123,61 @@ impl WindowManager {
             }
         }
         true
+    }
+
+    /// The clipboard paste token for the current context (plan D5): modal
+    /// session, open section, selected source and the focused widget. A reply
+    /// whose token no longer matches is dropped.
+    fn clipboard_token(&self) -> ClipboardToken {
+        ClipboardToken {
+            modal_session: self.modal_session,
+            section: self.settings_panel.section(),
+            source: self.settings_panel.selected_source(),
+            focused: self.focused_egui_id,
+        }
+    }
+
+    /// Pick up a clipboard worker reply without blocking (plan task 4). A
+    /// paste whose token still matches pushes `Event::Paste` for the next
+    /// frame; a stale token (modal closed/reopened, focus or selection moved)
+    /// is dropped. Copy/Cut replies need no redraw. Returns true when a frame
+    /// must be redrawn to deliver the paste.
+    fn poll_clipboard(&mut self) -> bool {
+        let Some(reply) = self.clipboard.poll_reply() else {
+            return false;
+        };
+        match reply {
+            ClipboardReply::Paste { token, result } => {
+                if token != self.clipboard_token() {
+                    debug!("Clipboard: dropped a paste reply whose context moved on");
+                    return false;
+                }
+                match result {
+                    Ok(text) => {
+                        // D2: a trailing CR/LF from the source must not be
+                        // pasted. D1: an empty clipboard does nothing.
+                        let sanitized = ClipboardText::sanitize_paste(text.as_str());
+                        if sanitized.is_empty() {
+                            return false;
+                        }
+                        self.pending_egui_events.push(egui::Event::Paste(sanitized));
+                        true
+                    }
+                    Err(e) => {
+                        debug!("Clipboard paste failed: {e}");
+                        false
+                    }
+                }
+            }
+            ClipboardReply::Set { result, .. } => {
+                // A cut's text is already gone from the field, so it reaches
+                // the clipboard even if the context moved on: no token check.
+                if let Err(e) = result {
+                    debug!("Clipboard copy/cut failed: {e}");
+                }
+                false
+            }
+        }
     }
 
     /// Answer the panel's unsaved-changes prompt (also used by tests).
@@ -3618,6 +3721,29 @@ impl WindowAppHandler {
                 });
                 self.wm.bar_hits = bar_hits;
 
+                // Plan task 4: remember which widget egui focused so the paste
+                // token can tell "same field" from "focus moved"; then hand any
+                // text egui wants copied (Ctrl+C / Ctrl+X) to the clipboard
+                // worker instead of the platform clipboard.
+                self.wm.focused_egui_id = self.egui_ctx.memory(|m| m.focused());
+                for command in &full_output.platform_output.commands {
+                    if let egui::OutputCommand::CopyText(text) = command {
+                        // Build the token inline: `clipboard_token()` borrows
+                        // all of `self.wm`, which the renderer borrow above
+                        // already holds mutably; the fields are disjoint.
+                        let token = ClipboardToken {
+                            modal_session: self.wm.modal_session,
+                            section: self.wm.settings_panel.section(),
+                            source: self.wm.settings_panel.selected_source(),
+                            focused: self.wm.focused_egui_id,
+                        };
+                        self.wm.clipboard.request_set_text(
+                            ClipboardText::new(text.clone()),
+                            token,
+                        );
+                    }
+                }
+
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
 
@@ -4719,6 +4845,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         }
         // First-run welcome screen: picker refresh and its save worker.
         if self.wm.poll_welcome() {
+            self.frame_dirty = true;
+        }
+        // Clipboard worker reply (plan task 4): a paste is queued for the next
+        // frame; try_recv only, so a stuck read never blocks the loop.
+        if self.wm.poll_clipboard() {
             self.frame_dirty = true;
         }
 

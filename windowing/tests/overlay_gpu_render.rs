@@ -1064,3 +1064,147 @@ fn welcome_screen_reaches_pixels() {
     }
     assert!(teal > 300, "welcome icon is not drawn ({teal})");
 }
+
+/// Acceptance / plan A1: the settings panel over a settled failed feed. The
+/// failed feed dims the picture, but the panel and its text must stay bright
+/// (the dim lands under the panel, not on it). Writes
+/// `settings-over-failed.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn settings_panel_over_a_failed_feed() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping failed-feed panel GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Gaming PC (VNC)", Some("HEVC"));
+    overlay.update_osd_info("Gaming PC (VNC)", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+    overlay.set_network_status(Some(NetworkFeedStatus::StreamFailed {
+        reason: "the host's screen size is not supported".to_string(),
+    }));
+    // Settle the dim fade so the picture is measured at full strength.
+    overlay.backdate_network_animations(Duration::from_secs(1));
+
+    let mut config = pouncelot_config::AppConfig::default();
+    let mut pc = pouncelot_config::ConfigDevice::with_defaults("Gaming PC (VNC)", "");
+    pc.vnc = Some(pouncelot_config::VncConfig::default());
+    config.devices = vec![pc];
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::Sources);
+    panel.select_source(0);
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-over-failed.png"), &data, W2, H2);
+    }
+
+    // The panel is drawn above the dim: its text stays bright (plan A1).
+    let mut bright = 0;
+    for y in 200..880 {
+        for x in 400..1520 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "panel text is not drawn over the failed feed ({bright})");
+}
+
+/// Plan E1/E2: the centred password request while a feed waits for a
+/// password. Writes `password-needed.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn password_request_is_centred() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping password request GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Gaming PC (VNC)", Some("HEVC"));
+    overlay.update_osd_info("Gaming PC (VNC)", 1920, 1080, true);
+    overlay.set_bar_pinned(true);
+    overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+    overlay.backdate_network_animations(Duration::from_secs(1));
+
+    let data = render_scene(&device, &queue, &overlay, None, W2, H2);
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("password-needed.png"), &data, W2, H2);
+    }
+
+    // The centred request's text reaches pixels around the screen centre.
+    let mut bright = 0;
+    for y in 480..600 {
+        for x in 500..1420 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 100, "the centred password request is not drawn ({bright})");
+}
+
+/// Plan C1-C3: the welcome page with VNC chosen in the add-remote row and one
+/// VNC remote added. Writes `welcome-vnc.png` when `OVERLAY_SNAPSHOT_DIR` is
+/// set.
+#[test]
+fn welcome_page_with_vnc() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping welcome VNC GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let overlay = Overlay::default();
+    let mut welcome = windowing::welcome::WelcomeScreen::default();
+    welcome.open();
+    welcome.rows = vec![windowing::welcome::WelcomeRow {
+        by_id: "/dev/v4l/by-id/usb-MACROSILICON_USB3.0_Video-video-index0".to_string(),
+        display_name: "MACROSILICON USB3.0 Video".to_string(),
+        connected: true,
+        ticked: true,
+        name: "MACROSILICON USB3.0 Video".to_string(),
+    }];
+    welcome.set_remote_kind(windowing::welcome::WelcomeRemoteKind::Vnc);
+    welcome.remotes = vec![windowing::welcome::WelcomeRemote {
+        kind: windowing::welcome::WelcomeRemoteKind::Vnc,
+        host: "192.168.1.50".to_string(),
+        port: 5900,
+    }];
+
+    let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
+        let _ = welcome.render(ctx);
+    });
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("welcome-vnc.png"), &data, W2, H2);
+    }
+
+    let mut bright = 0;
+    for y in 240..840 {
+        for x in 520..1400 {
+            let i = ((y * W2 + x) * 4) as usize;
+            if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                bright += 1;
+            }
+        }
+    }
+    assert!(bright > 300, "welcome VNC text is not drawn ({bright})");
+}

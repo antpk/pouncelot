@@ -22,7 +22,6 @@ use windowing::NetworkFeedStatus;
 const REASON_CONNECTION_LOST: &str = "the connection was lost";
 const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
-
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
