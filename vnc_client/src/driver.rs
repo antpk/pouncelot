@@ -645,43 +645,22 @@ const NO_VNC_PASSWORD_LOGIN_REASON: &str = "the host does not offer a VNC passwo
 /// Peek the server's 12-byte RFB greeting without consuming it and say
 /// whether it is Apple's `RFB 003.889` (plan R1).
 ///
-/// The stream is the one tokio registered with its driver, so it is
-/// non-blocking: `recv(MSG_PEEK)` returns EAGAIN while nothing has
-/// arrived instead of blocking the thread, and the loop waits
-/// [`GREETING_PEEK_INTERVAL`] between attempts. Every wait yields, so
-/// this runs inside the handshake timeout and the stop watcher of
-/// [`run_session`] — a silent server ends the session there, not here.
-/// 0 bytes means the peer closed: false, and the normal handshake
-/// reports the close. Nothing is consumed — the handshake reads the
-/// greeting itself.
+/// `peek` returns as soon as any byte is there, so a greeting that arrives
+/// in parts needs the loop; it waits [`GREETING_PEEK_INTERVAL`] between
+/// attempts. Every wait yields, so this runs inside the handshake timeout
+/// and the stop watcher of [`run_session`] — a silent server ends the
+/// session there, not here. 0 bytes means the peer closed: false, and the
+/// normal handshake reports the close. Nothing is consumed — the handshake
+/// reads the greeting itself.
 async fn is_apple_server(stream: &TcpStream) -> std::io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    let fd = stream.as_raw_fd();
     let mut buf = [0u8; 12];
     loop {
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_PEEK) };
-        if n == 0 {
+        match stream.peek(&mut buf).await? {
             // The peer closed without sending a greeting.
-            return Ok(false);
+            0 => return Ok(false),
+            n if n >= buf.len() => return Ok(&buf == APPLE_RFB_VERSION),
+            _ => tokio::time::sleep(GREETING_PEEK_INTERVAL).await,
         }
-        if n > 0 && usize::try_from(n).is_ok_and(|got| got >= buf.len()) {
-            return Ok(&buf == APPLE_RFB_VERSION);
-        }
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if !matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-            ) {
-                debug!("could not peek the VNC greeting: {err}");
-                return Err(err);
-            }
-            // Nothing has arrived yet (or a signal interrupted the call).
-        }
-        // Fewer than a full greeting has arrived: wait and peek again. The
-        // wait yields to the runtime, so the handshake timeout and the
-        // stop watcher keep working (plan R1).
-        tokio::time::sleep(GREETING_PEEK_INTERVAL).await;
     }
 }
 

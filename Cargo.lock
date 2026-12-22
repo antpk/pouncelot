@@ -4792,7 +4792,6 @@ dependencies = [
  "device_manager",
  "ffmpeg-next",
  "flate2",
- "libc",
  "log",
  "pouncelot-types",
  "thiserror 2.0.18",

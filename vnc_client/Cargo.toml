@@ -29,11 +29,6 @@ log = "0.4"
 # library its own (story 9.5 review P; vnc-rs takes `String`, so a copy is
 # unavoidable, but ours must not linger — INV-3).
 zeroize = "1"
-# Raw MSG_PEEK on the connection fd to sniff the server's RFB greeting
-# without consuming it (plan R1: an Apple greeting parks a "No password"
-# source at once). Already in the tree (core_pipeline and device_manager
-# use it), so this only adds a direct edge.
-libc = "0.2"
 # Password (story 9.4) inside the login types of VncTarget.
 device_manager = { path = "../device_manager" }
 # VideoCaptureProvider trait and RgbaOutcome (story 9.1). core_pipeline must
