@@ -19,8 +19,6 @@ static START: OnceLock<Result<(), GlibThreadError>> = OnceLock::new();
 /// Send `work` to the `spice-glib` thread and return at once. The first
 /// call starts the thread and waits until it owns GLib's default main
 /// context; later calls only queue the work.
-// Task 3 wires this into the session; nothing calls it until then.
-#[allow(dead_code)]
 pub fn run(work: impl FnOnce() + Send + 'static) -> Result<(), GlibThreadError> {
     if let Err(error) = START.get_or_init(start_thread) {
         return Err(error.clone());

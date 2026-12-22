@@ -19,6 +19,13 @@ device_manager = { path = "../device_manager" }
 # Reading the CA file as PEM (plan task 3a); the "std" feature provides
 # the pem module. The version already in Cargo.lock stays.
 rustls-pki-types = { version = "1", features = ["std"] }
+# Same versions as vnc_client uses (plan task 3f).
+crossbeam = "0.8"
+# VideoCaptureProvider trait and RgbaOutcome (story 9.1).
+core_pipeline = { path = "../core_pipeline" }
+# PoolBuffer — the trait's next_frame return type.
+pouncelot-types = { path = "../pouncelot-types" }
+ffmpeg-next = "9.1"
 
 [dev-dependencies]
 tempfile = "3"

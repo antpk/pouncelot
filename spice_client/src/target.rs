@@ -16,8 +16,6 @@ use rustls_pki_types::{pem::PemObject, CertificateDer};
 use crate::picture::PictureError;
 
 /// The largest SPICE password, in bytes (plan L5).
-// Task 3d calls `check` when a session starts; nothing uses it until then.
-#[allow(dead_code)]
 const MAX_PASSWORD_BYTES: usize = 60;
 
 /// Where to connect and how: one SPICE source (plan, Decisions).
@@ -137,8 +135,6 @@ impl SpiceTarget {
     /// set: the session hands them to the library, because the library
     /// silently falls back to the system certificates when it cannot load
     /// the file itself.
-    // Task 3d calls this before connecting; nothing uses it until then.
-    #[allow(dead_code)]
     pub(crate) fn check(&self) -> Result<Option<Vec<u8>>, SpiceError> {
         if self.port.is_none() && self.tls_port.is_none() {
             return Err(SpiceError::Protocol("no port is set".to_string()));
@@ -169,8 +165,6 @@ impl SpiceTarget {
 /// Read the CA file once and check it holds at least one PEM certificate
 /// (plan T4). The path must be valid UTF-8 to go into errors and logs;
 /// the lossy form names it when it is not.
-// `check` calls this; nothing else does until task 3d.
-#[allow(dead_code)]
 fn read_ca_file(path: &Path) -> Result<Vec<u8>, SpiceError> {
     let path_text = match path.to_str() {
         Some(text) => text,

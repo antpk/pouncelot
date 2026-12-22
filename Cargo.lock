@@ -4249,9 +4249,13 @@ dependencies = [
 name = "spice_client"
 version = "0.1.0"
 dependencies = [
+ "core_pipeline",
+ "crossbeam",
  "device_manager",
+ "ffmpeg-next",
  "glib",
  "log",
+ "pouncelot-types",
  "rustls-pki-types",
  "spice-client-glib",
  "tempfile",
