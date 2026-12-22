@@ -177,6 +177,10 @@ pub struct SettingsPanel {
     /// Password section state (story 9.2, task 4): the field buffer,
     /// the save/remove worker channel and the session status.
     password: crate::password_editor::PasswordEditor,
+    /// CA file check for the SPICE editor (story 10, task 3c): the verdict
+    /// shown under the CA field. The file itself is checked on a worker
+    /// thread, never on the event loop (INV-1).
+    ca: crate::ca_check::CaChecker,
     /// Fire-and-forget password removals for removed sources
     /// (E09-REQ-05). Lives outside [`crate::password_editor::PasswordEditor`] so a
     /// removal survives the editor reset that a source-list edit triggers.
@@ -394,6 +398,7 @@ impl SettingsPanel {
         self.session_password_ids.clear();
         self.remote.reset();
         self.password.reset();
+        self.ca.reset();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -495,6 +500,7 @@ impl SettingsPanel {
         // Abandon in-flight probes/pairing: nothing may act while closed.
         self.remote.reset();
         self.password.reset();
+        self.ca.reset();
         self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;
@@ -592,6 +598,7 @@ impl SettingsPanel {
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         self.editor_ui = Default::default();
         self.password.reset();
+        self.ca.reset();
         // K3: the whole list was replaced — a paste in flight must not land.
         self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
@@ -642,6 +649,7 @@ impl SettingsPanel {
         self.editor_ui = Default::default();
         self.remote.reset();
         self.password.reset();
+        self.ca.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         // K3: the list reverted to the original — a paste in flight must not
         // land in whatever row number the edit had moved things to.
@@ -739,6 +747,8 @@ impl SettingsPanel {
         // Apply pending VNC password results and removed-source password
         // jobs off the render path (INV-1: the workers never block here).
         self.password.poll();
+        // Apply pending SPICE CA file check results (task 3c, INV-1).
+        self.ca.poll();
         // Story 9.2 review P: a save that just succeeded queues its source
         // id for the owner to relay to the capture thread (un-park + retry).
         self.password_saved_ids.extend(self.password.take_saved_ids());
@@ -1399,6 +1409,7 @@ impl SettingsPanel {
         self.editor_ui = Default::default();
         self.remote.reset();
         self.password.reset();
+        self.ca.reset();
         // K3: the list changed — a paste in flight must not land in another
         // source (removing, moving, duplicating or undoing a row shifts the
         // rows under it).
@@ -1731,6 +1742,7 @@ impl SettingsPanel {
             streaming_by_id,
             remote,
             password,
+            ca,
             ..
         } = self;
         let dev = &mut working.devices[index];
@@ -1769,6 +1781,7 @@ impl SettingsPanel {
                             dev,
                             &mut working.secrets.store,
                             password,
+                            ca,
                         );
                     }
                 }

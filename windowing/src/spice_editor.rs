@@ -12,6 +12,7 @@ use std::time::Duration;
 use egui::Color32;
 use pouncelot_config::{ConfigDevice, SecretStoreKind, SpiceConfig, SpiceLoginKind};
 
+use crate::ca_check::{CaCheck, CaChecker};
 use crate::overlay::OVERLAY_TEXT_DIM;
 use crate::password_editor::{render_password_section, PasswordEditor};
 
@@ -23,6 +24,7 @@ pub const DEFAULT_SPICE_PORT: u16 = 5900;
 pub const DEFAULT_SPICE_TLS_PORT: u16 = 5901;
 
 const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
+const ERROR_COLOR: Color32 = Color32::from_rgb(240, 80, 80);
 
 /// F7: with a TLS port set the connection is encrypted or it fails.
 const ENCRYPTED_TEXT: &str = "Encrypted (TLS)";
@@ -100,7 +102,9 @@ pub fn encryption_text(cfg: &SpiceConfig) -> &'static str {
 
 /// Render the SPICE editor for source `index`. Returns true when the user
 /// changed the config (host, ports, CA file, login, the store choice, or a
-/// first-time id assignment).
+/// first-time id assignment). `ca` is the panel's CA file checker (task 3c):
+/// it is asked about the shown CA file every frame and the file itself is
+/// checked on a worker thread (INV-1).
 pub fn render_spice_editor(
     ui: &mut egui::Ui,
     s: f32,
@@ -108,10 +112,14 @@ pub fn render_spice_editor(
     dev: &mut ConfigDevice,
     store: &mut SecretStoreKind,
     editor: &mut PasswordEditor,
+    ca: &mut CaChecker,
 ) -> bool {
     let mut changed = false;
     editor.sync_for(index);
-    if editor.is_busy() {
+    // S6: ask about the CA file the editor shows; the checker starts a
+    // worker only when the path changed (never on the event loop itself).
+    ca.want(index, dev.spice.as_ref().and_then(|spice| spice.ca_file.as_deref()));
+    if editor.is_busy() || ca.is_busy() {
         // Results arrive on a channel; repaint so they show without input.
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
@@ -203,6 +211,26 @@ pub fn render_spice_editor(
                     {
                         spice.ca_file = ca_file_from_text(&ca_text);
                         changed = true;
+                    }
+                    ui.end_row();
+
+                    // S6: the worker's verdict on the path, under the field.
+                    match ca.state() {
+                        CaCheck::Checking => {
+                            ui.label(
+                                egui::RichText::new("Checking the file…")
+                                    .size(16.0 * s)
+                                    .color(OVERLAY_TEXT_DIM),
+                            );
+                        }
+                        CaCheck::Bad(reason) => {
+                            ui.label(
+                                egui::RichText::new(format!("CA file: {reason}"))
+                                    .size(16.0 * s)
+                                    .color(ERROR_COLOR),
+                            );
+                        }
+                        CaCheck::Unchecked | CaCheck::Ok => {}
                     }
                     ui.end_row();
                 }
@@ -350,10 +378,11 @@ mod tests {
             ..Default::default()
         };
         let mut editor = PasswordEditor::default();
+        let mut ca = CaChecker::default();
         let mut store = SecretStoreKind::default();
         let output = ctx.run_ui(raw, move |ui| {
             ui.vertical(|ui| {
-                let _ = render_spice_editor(ui, 1.0, 0, dev, &mut store, &mut editor);
+                let _ = render_spice_editor(ui, 1.0, 0, dev, &mut store, &mut editor, &mut ca);
             });
         });
         let mut texts = Vec::new();
