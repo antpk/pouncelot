@@ -340,8 +340,9 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
         match dev.kind() {
             SourceKind::Capture => {}
             // Network feeds never use a serial port: GameStream input goes
-            // over the stream, VNC input goes over the connection.
-            SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
+            // over the stream, VNC input over the connection, SPICE is
+            // view only until story 10.5.
+            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
             continue;
@@ -360,7 +361,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             }
             match other.kind() {
                 SourceKind::Capture => {}
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
                 continue;
@@ -1055,6 +1056,8 @@ enum KvmBlockKind {
     Stream,
     /// VNC feed: input goes over the VNC connection (story 9.3).
     Vnc,
+    /// SPICE feed: view only until story 10.5 — no KVM UI at all.
+    ViewOnly,
 }
 
 /// Render the KVM forwarding block for one source. Returns true when the
@@ -1072,7 +1075,17 @@ pub fn render_kvm_block(
         SourceKind::Capture => KvmBlockKind::Serial,
         SourceKind::GameStream(_) => KvmBlockKind::Stream,
         SourceKind::Vnc(_) => KvmBlockKind::Vnc,
+        SourceKind::Spice(_) => KvmBlockKind::ViewOnly,
     };
+
+    // SPICE is view only until story 10.5: no checkbox, and the source's
+    // kvm block is never changed.
+    if kvm_kind == KvmBlockKind::ViewOnly {
+        ui.label(
+            egui::RichText::new("View only for now").size(15.0 * s).color(overlay_text_dim()),
+        );
+        return false;
+    }
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
     let kvm_response = ui.checkbox(
@@ -1298,6 +1311,12 @@ fn render_kvm_overview_inner(
         .iter()
         .filter(|dev| dev.enabled)
         .filter_map(|dev| {
+            // SPICE is view only until story 10.5 — left out whatever
+            // its kvm block says.
+            match dev.kind() {
+                SourceKind::Spice(_) => return None,
+                SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_) => {}
+            }
             let kvm = dev.kvm.as_ref()?;
             if !kvm.enabled {
                 return None;
@@ -1307,6 +1326,8 @@ fn render_kvm_overview_inner(
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
                 // VNC input goes over the connection (story 9.3).
                 SourceKind::Vnc(_) => "network".to_string(),
+                // Filtered out above; never reached.
+                SourceKind::Spice(_) => "network".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()

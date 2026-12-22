@@ -392,6 +392,26 @@ fn create_capture_for_feed(
         // stopped below, freezing the last frame). Setup-time failures
         // are credential problems only; publish the status and fall back
         // to an idle capture, exactly like the GameStream branch.
+        // Story 10: SPICE sources are not capturable yet — publish the
+        // "not supported" status and hand back an idle capture; auto-reconnect
+        // stays parked because retrying cannot fix it. Replaced by task 2b.
+        SourceKind::Spice(_) => {
+            stop_session_if_any(network_feed);
+            publish_app_list(proxy, false, Vec::new(), None);
+            publish_network_status(proxy, Some(NetworkFeedStatus::StreamFailed {
+                reason: "SPICE sources are not supported yet".to_string(),
+            }));
+            *driver_error = None;
+            *park_reconnect = true;
+            *driver_session_live = false;
+            return Ok(ClaimedCapture {
+                capture: idle_capture(
+                    app_config.pipeline.fps,
+                    #[cfg(feature = "telemetry")] telemetry_logger,
+                ),
+                claim: None,
+            });
+        }
         SourceKind::Vnc(_) => {
             // Stop a live GameStream session from the previous feed first
             // (same as the mock and V4L2 paths): switching away must drop
@@ -608,6 +628,13 @@ fn try_start_gamestream(
             // here (VNC starts through try_start_vnc).
             return Err(NetworkFeedError::Identity(format!(
                 "device '{}' is a VNC feed — not a GameStream feed",
+                device.name
+            )));
+        }
+        SourceKind::Spice(_) => {
+            // Defensive: SPICE sources never open a session yet (task 2b).
+            return Err(NetworkFeedError::Identity(format!(
+                "device '{}' is a SPICE feed — not a GameStream feed",
                 device.name
             )));
         }
@@ -888,6 +915,9 @@ fn reconnect_network_feed(
         // Defensive: VNC feeds reconnect through reconnect_vnc_feed —
         // the capture loop routes by kind.
         SourceKind::Vnc(_) => return None,
+        // SPICE sources never open a session yet (task 2b), so there is
+        // nothing to reconnect.
+        SourceKind::Spice(_) => return None,
     }
 
     loop {
@@ -1142,9 +1172,9 @@ fn switch_capture_for_feed(
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
                     match device.kind() {
-                        // GameStream and VNC network feeds have no local
-                        // audio path — play silence under the video.
-                        SourceKind::GameStream(_) | SourceKind::Vnc(_) => {
+                        // GameStream, VNC and SPICE network feeds have no
+                        // local audio path — play silence under the video.
+                        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => {
                             network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                         }
                         SourceKind::Capture => {
@@ -1497,9 +1527,9 @@ fn spawn_capture_thread(
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
                     match device.kind() {
-                        // GameStream and VNC network feeds have no local
-                        // audio path — play silence under the video.
-                        SourceKind::GameStream(_) | SourceKind::Vnc(_) => {
+                        // GameStream, VNC and SPICE network feeds have no
+                        // local audio path — play silence under the video.
+                        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => {
                             network_feed::activate_network_audio_placeholder(&mut audio, device_name);
                         }
                         SourceKind::Capture => {
@@ -1684,7 +1714,7 @@ fn spawn_capture_thread(
                         let feed_is_network = match app_config.devices.get(new_feed) {
                             Some(d) => match d.kind() {
                                 SourceKind::Capture => false,
-                                SourceKind::GameStream(_) | SourceKind::Vnc(_) => true,
+                                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
                             },
                             None => false,
                         };
@@ -1821,6 +1851,8 @@ fn spawn_capture_thread(
                             SourceKind::GameStream(_) => true,
                             // VNC feeds have no app list to switch in.
                             SourceKind::Vnc(_) => false,
+                            // SPICE feeds have no app list to switch in.
+                            SourceKind::Spice(_) => false,
                         },
                         None => false,
                     };
@@ -1898,7 +1930,7 @@ fn spawn_capture_thread(
                 let feed_is_network = match app_config.devices.get(current_feed) {
                     Some(d) => match d.kind() {
                         SourceKind::Capture => false,
-                        SourceKind::GameStream(_) | SourceKind::Vnc(_) => true,
+                        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
                     },
                     None => false,
                 };
@@ -2706,12 +2738,12 @@ fn main() {
         };
 
         for device in &config.devices {
-            // Network feeds (GameStream and VNC) have no local audio path —
-            // skip them. GameStream stream audio is registered at runtime by
-            // the capture thread (network_feed::sync_network_audio) once
-            // connected; VNC audio arrives with its driver.
+            // Network feeds (GameStream, VNC and SPICE) have no local audio
+            // path — skip them. GameStream stream audio is registered at
+            // runtime by the capture thread (network_feed::sync_network_audio)
+            // once connected; VNC audio arrives with its driver.
             match device.kind() {
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => {
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => {
                     debug!(
                         "Skipping audio pre-mapping for network feed '{}' (stream audio starts when it connects)",
                         device.name
@@ -2785,11 +2817,11 @@ fn main() {
         // device-level setting, then the per-device map), so a device skipped
         // there is skipped here too.
         for device in &config.devices {
-            // Network feeds (GameStream and VNC) were skipped in the mapping
-            // loop above; their stream audio is registered at runtime by the
-            // capture thread.
+            // Network feeds (GameStream, VNC and SPICE) were skipped in the
+            // mapping loop above; their stream audio is registered at runtime
+            // by the capture thread.
             match device.kind() {
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => continue,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
                 SourceKind::Capture => {}
             }
             if !config.audio_enabled_for(device) {

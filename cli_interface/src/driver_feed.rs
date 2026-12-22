@@ -66,7 +66,7 @@ impl DriverFeedAction {
 /// silently classified.
 pub fn is_driver_source(kind: SourceKind<'_>) -> bool {
     match kind {
-        SourceKind::Vnc(_) => true,
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
         SourceKind::Capture | SourceKind::GameStream(_) => false,
     }
 }
@@ -351,7 +351,7 @@ pub fn take_first_frame_publish(published: &mut bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pouncelot_config::{ConfigDevice, GameStreamConfig, VncConfig};
+    use pouncelot_config::{ConfigDevice, GameStreamConfig, SpiceConfig, VncConfig};
 
     fn err_login_refused() -> VncError {
         VncError::LoginRefused {
@@ -369,10 +369,12 @@ mod tests {
         // instead of slipping through this table unnoticed.
         let gs = GameStreamConfig::default();
         let vnc = VncConfig::default();
+        let spice = SpiceConfig::default();
         for (kind, expected) in [
             (SourceKind::Capture, false),
             (SourceKind::GameStream(&gs), false),
             (SourceKind::Vnc(&vnc), true),
+            (SourceKind::Spice(&spice), true),
         ] {
             assert_eq!(is_driver_source(kind), expected, "{kind:?}");
         }

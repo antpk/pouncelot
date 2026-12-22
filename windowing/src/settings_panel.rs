@@ -101,6 +101,8 @@ enum SourceEditorKind {
     Remote,
     /// VNC network feed (story 9.2, task 4).
     Vnc,
+    /// SPICE network feed (story 10) — config.yaml only for now.
+    Spice,
 }
 
 /// Settings panel state.
@@ -1685,13 +1687,14 @@ impl SettingsPanel {
             .find(|(i, _)| *i == index)
             .map(|(_, message)| message.clone());
         // Which editor this source gets: the card editor, the GameStream
-        // remote editor, or the VNC editor (story 9.2, task 4). Exhaustive
-        // on SourceKind so a new source kind cannot silently fall into the
-        // wrong editor.
+        // remote editor, the VNC editor (story 9.2, task 4), or the SPICE
+        // placeholder (story 10). Exhaustive on SourceKind so a new source
+        // kind cannot silently fall into the wrong editor.
         let editor_kind = match self.working.devices[index].kind() {
             SourceKind::Capture => SourceEditorKind::Card,
             SourceKind::GameStream(_) => SourceEditorKind::Remote,
             SourceKind::Vnc(_) => SourceEditorKind::Vnc,
+            SourceKind::Spice(_) => SourceEditorKind::Spice,
         };
         let avail_height = ui.available_height();
         let mut changed = false;
@@ -1731,6 +1734,15 @@ impl SettingsPanel {
                             dev,
                             &mut working.secrets.store,
                             vnc,
+                        );
+                    }
+                    // Story 10: SPICE sources are edited in config.yaml
+                    // only for now; task 3b replaces this placeholder.
+                    SourceEditorKind::Spice => {
+                        ui.label(
+                            egui::RichText::new("SPICE sources are edited in config.yaml for now")
+                                .size(20.0 * s)
+                                .color(OVERLAY_TEXT_DIM),
                         );
                     }
                 }

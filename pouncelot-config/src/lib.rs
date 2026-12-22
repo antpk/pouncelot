@@ -233,6 +233,8 @@ pub enum SourceKind<'a> {
     GameStream(&'a GameStreamConfig),
     /// A network feed configured by a `vnc` block (story 9.2).
     Vnc(&'a VncConfig),
+    /// A network feed configured by a `spice` block (story 10).
+    Spice(&'a SpiceConfig),
 }
 
 /// Format unrecognised device keys for error messages, e.g.

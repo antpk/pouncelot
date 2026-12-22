@@ -463,6 +463,9 @@ impl TargetKind {
                     Self::SeeOnly
                 }
             }
+            // SPICE is view only until story 10.5 — see-only even with an
+            // enabled kvm block.
+            SourceKind::Spice(_) => Self::SeeOnly,
         }
     }
 
@@ -617,6 +620,9 @@ impl KvmManager {
                     TargetKvmState::disabled(&device.name)
                 }
             }
+            // SPICE is view only until story 10.5 — no input path and no
+            // serial port is ever opened.
+            SourceKind::Spice(_) => TargetKvmState::disabled(&device.name),
             SourceKind::Capture => match device.kvm.as_ref() {
                 Some(kvm) if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) => {
                     let target = TargetKvmState::new_from_config_with(device, idx, factory);

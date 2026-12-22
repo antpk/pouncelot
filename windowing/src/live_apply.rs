@@ -125,7 +125,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             };
             let is_capture = match d.kind() {
                 SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
             };
             if is_capture && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
@@ -154,7 +154,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 fn serial_kvm(d: &ConfigDevice) -> bool {
     let is_capture = match d.kind() {
         SourceKind::Capture => true,
-        SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
     };
     is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
@@ -275,7 +275,7 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // across later saves instead of vanishing after one.
             let dev_is_capture = match dev.kind() {
                 SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
             };
             if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
@@ -479,7 +479,7 @@ pub struct SourceDiff {
     /// Names only in `old` (and not a rename).
     pub removed: Vec<String>,
     /// `(old name, new name)` pairs recognised as the same source: same
-    /// non-empty `by_id`, or same GameStream/VNC host and port.
+    /// non-empty `by_id`, or same GameStream/VNC/SPICE host and port.
     pub renamed: Vec<(String, String)>,
     /// Surviving sources (kept or renamed) appear in a different order.
     pub reordered: bool,
@@ -512,13 +512,22 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
         (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
             !va.host.is_empty() && va.host == vb.host && va.port == vb.port
         }
+        // Two SPICE sources: same non-empty host and both ports.
+        (SourceKind::Spice(sa), SourceKind::Spice(sb)) => {
+            !sa.host.is_empty()
+                && sa.host == sb.host
+                && sa.port == sb.port
+                && sa.tls_port == sb.tls_port
+        }
         // Different kinds are never the same source.
         (SourceKind::Capture, SourceKind::GameStream(_))
         | (SourceKind::GameStream(_), SourceKind::Capture)
         | (SourceKind::Capture, SourceKind::Vnc(_))
         | (SourceKind::Vnc(_), SourceKind::Capture)
         | (SourceKind::GameStream(_), SourceKind::Vnc(_))
-        | (SourceKind::Vnc(_), SourceKind::GameStream(_)) => false,
+        | (SourceKind::Vnc(_), SourceKind::GameStream(_))
+        | (SourceKind::Spice(_), SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_))
+        | (SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_), SourceKind::Spice(_)) => false,
     }
 }
 
@@ -625,14 +634,14 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
 }
 
 /// Matrix and range the renderer should use for `device`: GameStream feeds
-/// are always decoded to limited-range BT.709, VNC feeds arrive as RGB and
-/// bypass the YUV path (the neutral network default keeps the match
-/// exhaustive), capture cards use the configured values.
+/// are always decoded to limited-range BT.709, VNC and SPICE feeds arrive
+/// as RGB and bypass the YUV path (the neutral network default keeps the
+/// match exhaustive), capture cards use the configured values.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
     match device.kind() {
         SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
         SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
-        SourceKind::Vnc(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
     }
 }
 
@@ -653,6 +662,12 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
         SourceKind::Vnc(vnc) => FeedKind::Vnc {
             host: vnc.host.clone(),
             port: vnc.port,
+        },
+        // A SPICE source has no session yet; the probe/list port is the TLS
+        // port when set, else the plain one.
+        SourceKind::Spice(spice) => FeedKind::Spice {
+            host: spice.host.clone(),
+            port: spice.endpoint_port().unwrap_or(0),
         },
     };
     FeedInfo { name: device.name.clone(), kind }

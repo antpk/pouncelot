@@ -23,6 +23,8 @@ pub enum SourceTag {
     Remote,
     /// Network VNC host (`vnc`).
     Vnc,
+    /// Network SPICE host (`spice`).
+    Spice,
 }
 
 impl SourceTag {
@@ -31,6 +33,7 @@ impl SourceTag {
             SourceTag::Card => "Card",
             SourceTag::Remote => "Remote",
             SourceTag::Vnc => "VNC",
+            SourceTag::Spice => "SPICE",
         }
     }
 }
@@ -40,6 +43,7 @@ pub fn tag(device: &ConfigDevice) -> SourceTag {
         SourceKind::GameStream(_) => SourceTag::Remote,
         SourceKind::Capture => SourceTag::Card,
         SourceKind::Vnc(_) => SourceTag::Vnc,
+        SourceKind::Spice(_) => SourceTag::Spice,
     }
 }
 
