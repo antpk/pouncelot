@@ -38,6 +38,14 @@
 
 use winit::keyboard::KeyCode;
 
+use crate::input_sink::KeyText;
+
+/// The X11 keysym for ISO_Level3_Shift (AltGr). winit reports AltGr as
+/// `NamedKey::AltGraph`, not a `KeyCode`, so the table cannot produce it;
+/// [`keysym_for_press`] names it from the reported [`KeyText`] instead
+/// (matrix row V4).
+pub const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+
 /// The X11 keysym for `code` on a US layout, or `None` when this table does
 /// not map it.
 pub fn keysym_for_key_code(code: KeyCode) -> Option<u32> {
@@ -225,57 +233,157 @@ pub fn keysym_with_shift(code: KeyCode, shift: bool) -> Option<u32> {
     Some(shifted)
 }
 
-/// The keysym for a key press: the character the local layout produced for a
-/// printing key, else the US table. `text` is that character with Shift
-/// applied; `shortcut` is whether Ctrl, Alt or Super is held.
+/// The keysym for one key press. `key_text` is what winit reported for the
+/// press (the window builds it with `input_sink::key_text`), or `None` when
+/// the caller has no character information — then the US table decides.
+/// `shift` is whether Shift is held and `shortcut` whether Ctrl, Alt or
+/// Super is held (matrix rows V4, V6-V9, V12).
 pub fn keysym_for_press(
     code: KeyCode,
-    text: Option<char>,
+    key_text: Option<KeyText>,
     shift: bool,
     shortcut: bool,
 ) -> Option<u32> {
     let table = keysym_with_shift(code, shift);
-    // Function, navigation, keypad and modifier keys are named by the table;
-    // only keys it treats as printing (or does not know) use the character.
-    if table.is_some_and(|keysym| keysym > 0xff) {
+    let Some(key_text) = key_text else {
+        // No character information: the US table, with Shift.
         return table;
-    }
-    match text {
-        // On a non-Latin layout a shortcut still means the Latin key.
-        Some(ch) if shortcut && !ch.is_ascii() && table.is_some() => table,
-        Some(ch) if !ch.is_control() => {
-            let point = u32::from(ch);
-            // X11: Latin-1 keysyms equal the code point; the rest of Unicode
-            // is offset by 0x0100_0000.
-            Some(if point <= 0xff { point } else { 0x0100_0000 + point })
+    };
+    match key_text {
+        // A dead key and a cancelled or multi-character compose carry no
+        // single character: nothing goes out, never the US-table character
+        // (rows V1 and V3).
+        KeyText::Dead | KeyText::NoCharacter => None,
+        // AltGr is ISO_Level3_Shift, never Alt_R (row V4).
+        KeyText::AltGraph => Some(ISO_LEVEL3_SHIFT),
+        // Every other named key (Enter, Alt, …) rides the physical key's
+        // table entry (row V6).
+        KeyText::Named(_) => table,
+        KeyText::Char(ch) => {
+            // Function, navigation, keypad and modifier keys are named by the
+            // table; only keys it treats as printing use the character.
+            if table.is_some_and(|keysym| keysym > 0xff) {
+                return table;
+            }
+            // A shortcut on a non-Latin layout still means the Latin key
+            // (row V9, Russian Ctrl+С). Latin-1 characters (at or below
+            // U+00FF) are not this case — they are sent as themselves
+            // (row V8).
+            if shortcut && u32::from(ch) > 0xff && table.is_some() {
+                return table;
+            }
+            // Caps Lock and a shortcut (row V7): with Caps Lock on, Ctrl+C
+            // reports 'C' and Ctrl+Shift+C reports 'c', so the case follows
+            // `shift`, not the case of the character winit reported.
+            if shortcut && ch.is_ascii_alphabetic() {
+                let letter = if shift {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                };
+                return Some(u32::from(letter));
+            }
+            // Plain typing: the character itself. X11: Latin-1 keysyms equal
+            // the code point; the rest of Unicode is offset by 0x0100_0000.
+            if !ch.is_control() {
+                let point = u32::from(ch);
+                return Some(if point <= 0xff { point } else { 0x0100_0000 + point });
+            }
+            table
         }
-        _ => table,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_sink::key_text;
+    use winit::keyboard::{Key, NamedKey};
+
+    /// The whole chain a press rides: the window builds the [`KeyText`] from
+    /// what winit reported, then the sink decides the keysym from it.
+    fn press_keysym(
+        key: &Key,
+        text: Option<&str>,
+        code: KeyCode,
+        shift: bool,
+        shortcut: bool,
+    ) -> Option<u32> {
+        keysym_for_press(code, Some(key_text(key, text, code)), shift, shortcut)
+    }
 
     /// The local layout's character wins for printing keys (UK examples).
     #[test]
     fn the_local_layout_picks_the_glyph() {
         use KeyCode::*;
-        assert_eq!(keysym_for_press(Digit2, Some('"'), true, false), Some(0x22));
-        assert_eq!(keysym_for_press(Digit3, Some('£'), true, false), Some(0xa3));
-        assert_eq!(keysym_for_press(Quote, Some('@'), true, false), Some(0x40));
-        assert_eq!(keysym_for_press(Backslash, Some('#'), false, false), Some(0x23));
-        assert_eq!(keysym_for_press(KeyA, Some('A'), true, false), Some(0x41));
-        assert_eq!(keysym_for_press(Digit4, Some('€'), false, false), Some(0x0100_20ac));
+        assert_eq!(keysym_for_press(Digit2, Some(KeyText::Char('"')), true, false), Some(0x22));
+        assert_eq!(keysym_for_press(Digit3, Some(KeyText::Char('£')), true, false), Some(0xa3));
+        assert_eq!(keysym_for_press(Quote, Some(KeyText::Char('@')), true, false), Some(0x40));
+        assert_eq!(keysym_for_press(Backslash, Some(KeyText::Char('#')), false, false), Some(0x23));
+        assert_eq!(keysym_for_press(KeyA, Some(KeyText::Char('A')), true, false), Some(0x41));
+        assert_eq!(keysym_for_press(Digit4, Some(KeyText::Char('€')), false, false), Some(0x0100_20ac));
         // No character: the US table, with Shift.
         assert_eq!(keysym_for_press(Digit1, None, true, false), Some(0x21));
         assert_eq!(keysym_for_press(Space, None, false, false), Some(0x20));
         // Keys the table names are not replaced by a character.
-        assert_eq!(keysym_for_press(Numpad1, Some('1'), false, false), Some(0xffb1));
-        assert_eq!(keysym_for_press(Enter, Some('\r'), false, false), Some(0xff0d));
+        assert_eq!(keysym_for_press(Numpad1, Some(KeyText::Char('1')), false, false), Some(0xffb1));
+        assert_eq!(keysym_for_press(Enter, Some(KeyText::Char('\r')), false, false), Some(0xff0d));
         // Shortcuts on a non-Latin layout keep the Latin key.
-        assert_eq!(keysym_for_press(KeyC, Some('с'), false, true), Some(0x63));
-        assert_eq!(keysym_for_press(KeyC, Some('c'), false, true), Some(0x63));
+        assert_eq!(keysym_for_press(KeyC, Some(KeyText::Char('с')), false, true), Some(0x63));
+        assert_eq!(keysym_for_press(KeyC, Some(KeyText::Char('c')), false, true), Some(0x63));
+    }
+
+    /// Row V6: right Alt on a US layout — winit reports `Named(Alt)`, which
+    /// rides the physical key's table entry: Alt_R (Option on a Mac).
+    #[test]
+    fn v6_right_alt_on_a_us_layout_sends_alt_r() {
+        let alt = Key::Named(NamedKey::Alt);
+        assert_eq!(press_keysym(&alt, None, KeyCode::AltRight, false, false), Some(0xffea));
+        // The table has no shifted variant for modifiers: Shift changes it
+        // not.
+        assert_eq!(press_keysym(&alt, None, KeyCode::AltRight, true, false), Some(0xffea));
+    }
+
+    /// Row V7: Caps Lock and a shortcut. With Caps Lock on, Ctrl+C reports
+    /// 'C' and Ctrl+Shift+C reports 'c' — the case follows `shift`, not the
+    /// character winit reported.
+    #[test]
+    fn v7_caps_lock_and_a_shortcut_use_shift_for_the_letter_case() {
+        // Caps Lock on, Ctrl+C: 'C' with no Shift → 'c'.
+        let caps_c = Key::Character("C".into());
+        assert_eq!(press_keysym(&caps_c, None, KeyCode::KeyC, false, true), Some(0x63));
+        // Ctrl+Shift+C with Caps Lock on: 'c' with Shift → 'C'.
+        let shift_c = Key::Character("c".into());
+        assert_eq!(press_keysym(&shift_c, None, KeyCode::KeyC, true, true), Some(0x43));
+    }
+
+    /// Row V8: a shortcut with a Latin-1 character sends the character —
+    /// German Ctrl+ö and UK Super+Shift+3 are at or below U+00FF, so they
+    /// are not the V9 fallback.
+    #[test]
+    fn v8_shortcut_with_a_latin1_character_sends_it() {
+        let o_diaeresis = Key::Character("ö".into());
+        assert_eq!(press_keysym(&o_diaeresis, None, KeyCode::Semicolon, false, true), Some(0xf6));
+        let pound = Key::Character("£".into());
+        assert_eq!(press_keysym(&pound, None, KeyCode::Digit3, true, true), Some(0xa3));
+    }
+
+    /// Row V9: a shortcut on a non-Latin layout still means the Latin key —
+    /// Russian Ctrl+С sends the US table's 'c'.
+    #[test]
+    fn v9_shortcut_on_a_non_latin_layout_keeps_the_latin_key() {
+        let cyr_c = Key::Character("с".into());
+        assert_eq!(press_keysym(&cyr_c, None, KeyCode::KeyC, false, true), Some(0x63));
+    }
+
+    /// Row V12: plain typing sends the character it carries — UK Shift+2 is
+    /// '"', and Caps Lock without a shortcut types 'A' as itself.
+    #[test]
+    fn v12_plain_typing_is_the_character_it_carries() {
+        let quote = Key::Character("\"".into());
+        assert_eq!(press_keysym(&quote, None, KeyCode::Digit2, true, false), Some(0x22));
+        let caps_a = Key::Character("A".into());
+        assert_eq!(press_keysym(&caps_a, None, KeyCode::KeyA, false, false), Some(0x41));
     }
 
     /// Shift selects the US shifted glyph for every printing key and leaves

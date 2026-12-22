@@ -158,18 +158,19 @@ impl VncSink {
         }
     }
 
-    /// The press itself with no character information: the US-table keysym
-    /// for `key_code` under `modifiers`. Shared by [`VncSink::key_down`] and
-    /// the [`KeyText`] path in the [`InputSink`] impl below.
+    /// The press itself: [`keysym_for_press`] decides the keysym from what
+    /// winit reported (`key_text`, `None` for no character information) and
+    /// the US table. Shared by [`VncSink::key_down`] and the [`KeyText`]
+    /// path in the [`InputSink`] impl below.
     fn send_press(
         &mut self,
         key_code: KeyCode,
         modifiers: u8,
-        text: Option<char>,
+        key_text: Option<KeyText>,
     ) -> Result<bool, SinkError> {
         let shift = modifiers & HID_SHIFT_MASK != 0;
         let shortcut = modifiers & !HID_SHIFT_MASK != 0;
-        let Some(keysym) = keysym_for_press(key_code, text, shift, shortcut) else {
+        let Some(keysym) = keysym_for_press(key_code, key_text, shift, shortcut) else {
             debug!("VNC input: unmapped key {:?} — nothing sent", key_code);
             return Ok(false);
         };
@@ -215,28 +216,19 @@ impl InputSink for VncSink {
         self.send_press(key_code, modifiers, None)
     }
 
-    /// The press with what winit reported ([`KeyText`]). A dead key and a
-    /// cancelled or multi-character compose carry no single character, so
-    /// nothing goes out — never the US-table character for the physical key
-    /// (rows V1 and V3). Everything else reduces to the character it carries
-    /// for now; the full keysym decision (AltGr, named keys, keypad) lands
-    /// with `keysym_for_press` in the next task.
+    /// The press with what winit reported ([`KeyText`]); [`keysym_for_press`]
+    /// decides from it: a dead key and a cancelled or multi-character
+    /// compose carry no single character, so nothing goes out — never the
+    /// US-table character for the physical key (rows V1 and V3); AltGr names
+    /// ISO_Level3_Shift (V4); every other named key rides the table (V6);
+    /// a character decides the keysym by row (V7-V9, V12).
     fn key_down_with_key_text(
         &mut self,
         key_code: KeyCode,
         modifiers: u8,
         key_text: KeyText,
     ) -> Result<bool, SinkError> {
-        match key_text {
-            KeyText::Dead | KeyText::NoCharacter => {
-                debug!("VNC input: key {:?} carries no character — nothing sent", key_code);
-                Ok(false)
-            }
-            KeyText::Char(ch) => self.send_press(key_code, modifiers, Some(ch)),
-            // AltGr and the other named keys still ride the US table here;
-            // task 2 gives them their own keysym handling.
-            KeyText::AltGraph | KeyText::Named(_) => self.send_press(key_code, modifiers, None),
-        }
+        self.send_press(key_code, modifiers, Some(key_text))
     }
 
     /// Release one key: offline → `Ok(true)` (the next connection releases
@@ -476,6 +468,8 @@ impl InputSink for VncSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_sink::key_text;
+    use winit::keyboard::{Key, NamedKey};
 
     /// A sink wired to a live slot, plus the driver-side receiver.
     fn live_sink() -> (VncSink, tokio::sync::mpsc::Receiver<VncInput>) {
@@ -560,6 +554,78 @@ mod tests {
                 key(0xa3, false),
             ]
         );
+    }
+
+    /// Matrix row V4: German AltGr+Q. AltGr is ISO_Level3_Shift (0xfe03)
+    /// down and up — never Alt_R — with the character `@` riding between
+    /// them. winit tracks only Shift, Ctrl, Alt and Logo as modifier bits,
+    /// so AltGr arrives with modifiers 0. Built from real winit `Key`
+    /// values through `key_text`, as the window builds them.
+    #[test]
+    fn v4_altgr_sends_iso_level3_shift_around_the_character() {
+        let (mut sink, mut rx) = live_sink();
+        // AltGr down on AltRight.
+        let alt_graph = Key::Named(NamedKey::AltGraph);
+        assert_eq!(
+            sink.key_down_with_key_text(
+                KeyCode::AltRight,
+                0,
+                key_text(&alt_graph, None, KeyCode::AltRight),
+            ),
+            Ok(true)
+        );
+        // '@' on KeyQ while AltGr is held.
+        let at = Key::Character("@".into());
+        assert_eq!(
+            sink.key_down_with_key_text(KeyCode::KeyQ, 0, key_text(&at, Some("@"), KeyCode::KeyQ)),
+            Ok(true)
+        );
+        // The character up, then AltGr up.
+        assert_eq!(sink.key_up(KeyCode::KeyQ, 0), Ok(true));
+        assert_eq!(sink.key_up(KeyCode::AltRight, 0), Ok(true));
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let key = |keysym, down| VncInput::Key { keysym, down };
+        assert_eq!(
+            got,
+            vec![
+                key(0xfe03, true),  // ISO_Level3_Shift down
+                key(0x40, true),    // @ down
+                key(0x40, false),   // @ up
+                key(0xfe03, false), // ISO_Level3_Shift up
+            ]
+        );
+    }
+
+    /// Matrix rows V1 and V3: a dead key and a cancelled or multi-character
+    /// compose carry no single character — nothing goes out, never the
+    /// US-table character for the physical key, and the release sends
+    /// nothing either (the press owed no keysym). Built from real winit
+    /// `Key` values through `key_text`.
+    #[test]
+    fn v1_and_v3_dead_and_no_character_send_nothing() {
+        let (mut sink, mut rx) = live_sink();
+        // V1: the German dead `´` press (winit: `Key::Dead`).
+        let dead = Key::Dead(Some('\u{00b4}'));
+        assert_eq!(
+            sink.key_down_with_key_text(
+                KeyCode::IntlBackslash,
+                0,
+                key_text(&dead, None, KeyCode::IntlBackslash),
+            ),
+            Ok(false)
+        );
+        // V3: a cancelled or multi-character compose (winit gives no single
+        // character).
+        let multi = Key::Character("ab".into());
+        assert_eq!(
+            sink.key_down_with_key_text(KeyCode::KeyA, 0, key_text(&multi, Some("ab"), KeyCode::KeyA)),
+            Ok(false)
+        );
+        assert!(rx.try_recv().is_err(), "a dead key or a no-character compose must not queue anything");
+        // The releases of keys whose press sent nothing send nothing.
+        assert_eq!(sink.key_up(KeyCode::IntlBackslash, 0), Ok(true));
+        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
