@@ -1232,6 +1232,20 @@ impl WindowManager {
         }
     }
 
+    /// Hand the text egui wants copied (the Ctrl+C / Ctrl+X output) to the
+    /// clipboard worker. K5: a small function taking egui's output commands
+    /// so tests drive it without a window or a render pass. The token marks
+    /// each request, so a Set reply that arrives after the context moved on
+    /// still lands — a cut's text is already gone from the field.
+    fn apply_copy_commands(&mut self, commands: &[egui::OutputCommand]) {
+        for command in commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                let token = self.clipboard_token();
+                self.clipboard.request_set_text(ClipboardText::new(text.clone()), token);
+            }
+        }
+    }
+
     /// Pick up a clipboard worker reply without blocking (plan task 4). A
     /// paste whose token still matches pushes `Event::Paste` for the next
     /// frame; a stale token (modal closed/reopened, focus or selection moved)
@@ -3668,6 +3682,11 @@ impl WindowAppHandler {
             if dot_shown { self.wm.cursor_dot.alpha_at(Instant::now(), kvm_active_at_draw) } else { 0.0 };
         let dot_live_at_draw = dot_alpha_at_draw > 0.0;
 
+        // K5: the copy/cut text egui emitted this frame. The worker call
+        // happens after the renderer borrow below ends — a method on
+        // `self.wm` would conflict with it.
+        let mut copy_commands: Vec<egui::OutputCommand> = Vec::new();
+
         if let (Some(window), Some(renderer)) = (&self.wm.window, &mut self.wm.renderer) {
             let size = window.inner_size();
             if size.width == 0 || size.height == 0 { return; }
@@ -3874,25 +3893,17 @@ impl WindowAppHandler {
                 // text egui wants copied (Ctrl+C / Ctrl+X) to the clipboard
                 // worker instead of the platform clipboard.
                 self.wm.focused_egui_id = self.egui_ctx.memory(|m| m.focused());
-                for command in &full_output.platform_output.commands {
-                    if let egui::OutputCommand::CopyText(text) = command {
-                        // Build the token inline: `clipboard_token()` borrows
-                        // all of `self.wm`, which the renderer borrow above
-                        // already holds mutably; the fields are disjoint.
-                        let token = ClipboardToken {
-                            modal_session: self.wm.modal_session,
-                            section: self.wm.settings_panel.section(),
-                            source: self.wm.settings_panel.selected_source(),
-                            focused: self.wm.focused_egui_id,
-                            generation: self.wm.settings_panel.sources_generation()
-                                + self.wm.welcome.rows_generation(),
-                        };
-                        self.wm.clipboard.request_set_text(
-                            ClipboardText::new(text.clone()),
-                            token,
-                        );
-                    }
-                }
+                // Plan task 4 / K5: collect the copy/cut text egui emitted;
+                // it reaches the worker through apply_copy_commands after
+                // this frame's renderer borrow ends.
+                copy_commands.extend(
+                    full_output
+                        .platform_output
+                        .commands
+                        .iter()
+                        .filter(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+                        .cloned(),
+                );
 
                 // Phase 3: Render encoding timing
                 let t_encode = std::time::Instant::now();
@@ -4099,6 +4110,10 @@ impl WindowAppHandler {
                 recorder(Stage::PipelineEnd, frame_id, std::time::Instant::now());
             }
         }
+
+        // K5: the copy/cut text goes to the clipboard worker through the
+        // small function tests drive directly.
+        self.wm.apply_copy_commands(&copy_commands);
 
         if panel_was_open {
             // The panel is modal: this frame's click was its own.
@@ -8683,6 +8698,312 @@ mod tests {
         assert!(
             wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
             "after the re-probe the cut chord works again"
+        );
+    }
+
+    // ---- Clipboard through the window (review K5) ----
+
+    /// A WindowManager whose clipboard is a fake whose state the test can
+    /// read and steer. `unblock`: a one-shot receiver that blocks the next
+    /// read, like a stuck clipboard owner (D4).
+    fn wm_with_spy_clipboard(
+        contents: Option<String>,
+        unblock: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (WindowManager, Arc<std::sync::Mutex<crate::clipboard::FakeState>>) {
+        let fake = crate::clipboard::FakeClipboard::new(contents, unblock);
+        let state = fake.state();
+        let factory: crate::clipboard::BackendFactory =
+            Arc::new(move || Ok(Box::new(fake.clone())));
+        let (mut wm, _sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
+        (wm, state)
+    }
+
+    /// A Ctrl+<key> chord through route_panel_key, the way
+    /// handle_keyboard_input calls it for a fresh press.
+    fn chord_press(wm: &mut WindowManager, code: KeyCode, logical: &str) -> bool {
+        let mods = crate::input::ModifiersState::new(false, true, false, false);
+        wm.input_manager_mut().update_modifiers(mods);
+        wm.route_panel_key(
+            true,
+            false,
+            Some(code),
+            Some(&winit::keyboard::Key::Character(logical.into())),
+            Some(logical),
+        )
+    }
+
+    /// Poll until a paste event lands (bounded wait).
+    fn wait_for_paste(wm: &mut WindowManager) -> bool {
+        for _ in 0..500 {
+            if wm.poll_clipboard() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    /// Poll the worker for a while, then report whether a paste event ever
+    /// landed (the drop tests need the replies consumed, not just awaited).
+    fn poll_for_a_while(wm: &mut WindowManager) {
+        for _ in 0..500 {
+            wm.poll_clipboard();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn has_paste_event(wm: &WindowManager) -> bool {
+        wm.pending_egui_events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_)))
+    }
+
+    #[test]
+    fn paste_arrives_trimmed() {
+        // D1/D2 through the window: a Ctrl+V chord drives route_panel_key ->
+        // the paste slot -> poll_clipboard, and the event egui receives has
+        // the trailing CR/LF removed.
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host\r\n".to_string()), None);
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        assert!(wait_for_paste(&mut wm), "the paste reply landed");
+        let pasted = wm.pending_egui_events.iter().find_map(|e| match e {
+            egui::Event::Paste(c) => Some(c.to_string()),
+            _ => None,
+        });
+        assert_eq!(pasted.as_deref(), Some("host"), "the paste event carries the trimmed text");
+    }
+
+    #[test]
+    fn empty_clipboard_gives_no_paste_event() {
+        // D1 through the window: an empty clipboard gives no event.
+        let (mut wm, _state) = wm_with_spy_clipboard(None, None);
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        // The NoText reply is consumed; wait for the worker to be done by
+        // giving it time, then assert nothing was pushed.
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "an empty clipboard pastes nothing");
+    }
+
+    #[test]
+    fn paste_dropped_after_close() {
+        // D5 through the window: the panel closed while the paste was in
+        // flight — the reply must not land.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        // Close while the read is stuck.
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        // Release the stuck read; the reply arrives with the old token.
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "a paste after close is dropped");
+    }
+
+    #[test]
+    fn paste_dropped_after_close_and_reopen() {
+        // D5 through the window: closed and reopened — the session moved
+        // twice; the reply is dropped even though a panel is open again.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        wm.open_settings_panel(Section::Sources);
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "a paste after close and reopen is dropped");
+    }
+
+    #[test]
+    fn paste_dropped_after_focus_change() {
+        // D5 through the window: the focused widget changed while the paste
+        // was in flight.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.open_settings_panel(Section::Sources);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        // egui focus moved to another widget (the render pass updates this
+        // every frame from egui's memory).
+        wm.focused_egui_id = Some(egui::Id::new("another-field"));
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(!has_paste_event(&wm), "a paste after a focus change is dropped");
+    }
+
+    #[test]
+    fn paste_dropped_after_the_selected_source_is_removed() {
+        // D5 + K3 through the window: row 0 is selected and a paste is
+        // asked for; the source is removed — the working copy no longer
+        // holds it — and the selection stays row 0. The reply must not
+        // land; only the generation tells the two lists apart. (The panel's
+        // own remove action is private to the panel module; replacing the
+        // working copy here is what the remove does to it.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), Some(rx));
+        wm.set_app_config(two_source_config());
+        wm.open_settings_panel(Section::Sources);
+        wm.settings_panel.select_source(0);
+        assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
+        let mut single = two_source_config();
+        single.devices.truncate(1);
+        wm.settings_panel.reload_working(&single);
+        assert_eq!(wm.settings_panel.selected_source(), 0, "the row number is the same");
+        drop(tx);
+        poll_for_a_while(&mut wm);
+        assert!(
+            !has_paste_event(&wm),
+            "a paste whose source was removed is dropped"
+        );
+    }
+
+    #[test]
+    fn copy_and_cut_chords_give_events_and_consume_the_key() {
+        // D3 through the window: the copy and cut chords push their egui
+        // events and consume the key — the caller does not forward it, so
+        // no key event reaches egui.
+        let (mut wm, _state) = wm_with_spy_clipboard(Some("host".to_string()), None);
+        wm.open_settings_panel(Section::Sources);
+        wm.pending_egui_events.clear();
+
+        assert!(chord_press(&mut wm, KeyCode::KeyC, "c"), "the chord consumed the press");
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Copy)),
+            "Ctrl+C pushes Event::Copy"
+        );
+        // The release of the consumed chord is ours too.
+        let mods = crate::input::ModifiersState::new(false, true, false, false);
+        wm.input_manager_mut().update_modifiers(mods);
+        assert!(wm.route_panel_key(
+            false,
+            false,
+            Some(KeyCode::KeyC),
+            Some(&winit::keyboard::Key::Character("c".into())),
+            None
+        ));
+
+        wm.pending_egui_events.clear();
+        assert!(chord_press(&mut wm, KeyCode::KeyX, "x"), "the chord consumed the press");
+        assert!(
+            wm.pending_egui_events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            "Ctrl+X pushes Event::Cut"
+        );
+    }
+
+    #[test]
+    fn copy_text_output_reaches_the_clipboard_worker() {
+        // K5: the extracted function — egui's CopyText output commands go
+        // to the clipboard worker; the fake receives the text.
+        let (mut wm, state) = wm_with_spy_clipboard(Some("old".to_string()), None);
+        wm.apply_copy_commands(&[egui::OutputCommand::CopyText("secret".to_string())]);
+        for _ in 0..500 {
+            if state.lock().expect("fake lock").contents.as_deref() == Some("secret") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            state.lock().expect("fake lock").contents.as_deref(),
+            Some("secret"),
+            "the CopyText command reached the clipboard"
+        );
+        // Drain the Set reply so nothing lingers.
+        wm.poll_clipboard();
+    }
+
+    #[test]
+    fn masked_password_field_copies_nothing() {
+        // D3 through a real egui pass: a masked field never emits a
+        // CopyText command, even when the app pushes Event::Copy (what
+        // route_panel_key does for Ctrl+C) — egui's copy_if_not_password
+        // guard. The plain field next to it does copy, proving the event
+        // reaches the widget.
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 160.0));
+        let mut plain = "plain-text".to_string();
+        let mut masked = "hunter2".to_string();
+        let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let mut t = 0.0f64;
+        // Macros, not closures: the frames borrow `plain`, `masked`,
+        // `rects` and `t` mutably, and nested closures over them do not
+        // compile. Each expansion runs one egui frame.
+        macro_rules! frame {
+            ($events:expr) => {{
+                t += 0.1;
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: $events,
+                    ..Default::default()
+                };
+                ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui.ctx(), |ui| {
+                        let r1 = egui::TextEdit::singleline(&mut plain)
+                            .id(egui::Id::new("plain"))
+                            .show(ui);
+                        let r2 = egui::TextEdit::singleline(&mut masked)
+                            .id(egui::Id::new("masked"))
+                            .password(true)
+                            .show(ui);
+                        rects = (r1.response.rect, r2.response.rect);
+                    });
+                })
+            }};
+        }
+        // Click to focus, Ctrl+A to select all, then the app's Ctrl+C chord
+        // (Event::Copy) — and the output commands of that last frame.
+        macro_rules! focus_select_copy {
+            ($center:expr) => {{
+                frame!(vec![egui::Event::PointerMoved($center)]);
+                frame!(vec![egui::Event::PointerButton {
+                    pos: $center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                frame!(vec![egui::Event::PointerButton {
+                    pos: $center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                frame!(vec![]);
+                frame!(vec![egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        command: true,
+                        ..egui::Modifiers::NONE
+                    },
+                }]);
+                frame!(vec![egui::Event::Copy]).platform_output.commands
+            }};
+        }
+
+        frame!(vec![]);
+        let masked_center = rects.1.center();
+        let masked_cmds = focus_select_copy!(masked_center);
+        assert!(
+            !masked_cmds
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+            "a masked field copies nothing: {masked_cmds:?}"
+        );
+        let plain_center = rects.0.center();
+        let plain_cmds = focus_select_copy!(plain_center);
+        assert!(
+            plain_cmds
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "plain-text")),
+            "the plain field next to it does copy: {plain_cmds:?}"
         );
     }
 
