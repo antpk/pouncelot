@@ -2282,6 +2282,7 @@ fn spawn_capture_thread(
                                 SessionNews::NoPicture => {
                                     // 10 s of live session, as Settled (S8).
                                     reconnect_backoff.reset();
+                                    info!("Feed {}: connected, but the machine shows no picture", current_feed);
                                     publish_network_status(
                                         &redraw_proxy_holder,
                                         Some(NetworkFeedStatus::NoPicture),
