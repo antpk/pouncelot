@@ -145,43 +145,43 @@ pub fn render_spice_editor(
                 // while the port is on. The checkbox is disabled when
                 // switching it off would leave no port at all (F5).
                 ui.label(egui::RichText::new("Port").size(20.0 * s));
-                ui.push_id("spice-editor-port-check", |ui| {
+                ui.push_id("spice-editor-port-check", |ui| ui.horizontal(|ui| {
                     let mut on = spice.port.is_some();
                     let enabled = spice.port.is_none() || spice.tls_port.is_some();
                     if ui.add_enabled(enabled, egui::Checkbox::without_text(&mut on)).changed() {
                         set_port_enabled(spice, on);
                         changed = true;
                     }
-                });
-                if let Some(mut port) = spice.port {
-                    if ui
-                        .add(egui::DragValue::new(&mut port).range(1..=65535).speed(1.0))
-                        .changed()
-                    {
-                        spice.port = Some(port);
-                        changed = true;
+                    if let Some(mut port) = spice.port {
+                        if ui
+                            .add(egui::DragValue::new(&mut port).range(1..=65535).speed(1.0))
+                            .changed()
+                        {
+                            spice.port = Some(port);
+                            changed = true;
+                        }
                     }
-                }
+                }));
                 ui.end_row();
 
                 ui.label(egui::RichText::new("TLS port").size(20.0 * s));
-                ui.push_id("spice-editor-tls-check", |ui| {
+                ui.push_id("spice-editor-tls-check", |ui| ui.horizontal(|ui| {
                     let mut on = spice.tls_port.is_some();
                     let enabled = spice.tls_port.is_none() || spice.port.is_some();
                     if ui.add_enabled(enabled, egui::Checkbox::without_text(&mut on)).changed() {
                         set_tls_enabled(spice, on);
                         changed = true;
                     }
-                });
-                if let Some(mut tls_port) = spice.tls_port {
-                    if ui
-                        .add(egui::DragValue::new(&mut tls_port).range(1..=65535).speed(1.0))
-                        .changed()
-                    {
-                        spice.tls_port = Some(tls_port);
-                        changed = true;
+                    if let Some(mut tls_port) = spice.tls_port {
+                        if ui
+                            .add(egui::DragValue::new(&mut tls_port).range(1..=65535).speed(1.0))
+                            .changed()
+                        {
+                            spice.tls_port = Some(tls_port);
+                            changed = true;
+                        }
                     }
-                }
+                }));
                 ui.end_row();
 
                 // The CA file only matters with a TLS port (F5).
