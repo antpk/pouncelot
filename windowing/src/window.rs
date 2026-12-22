@@ -1314,7 +1314,10 @@ impl WindowManager {
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
         overlay.set_settings_key_hint(&self.settings_key_hint);
-        overlay.set_no_sources(self.device_count == 0);
+        // The welcome page paints over the overlay, so its "No sources" hint
+        // would be hidden anyway; keep it off while the page is open and
+        // switch it back on once the page is skipped or dismissed.
+        overlay.set_no_sources(self.device_count == 0 && !self.welcome.is_open());
         overlay.set_bar_pinned(self.list_menu.is_open());
     }
 
@@ -5261,6 +5264,35 @@ mod tests {
         wm.overlay = Some(crate::overlay::Overlay::default());
         wm.sync_top_bar();
         assert!(!wm.overlay.as_ref().map_or(true, |o| o.no_sources()));
+    }
+
+    /// Task 1 (B1/B2): while the first-run welcome page is open the "No
+    /// sources — press …" hint must not be switched on (the welcome Area
+    /// paints over the overlay, so the hint would be hidden anyway and
+    /// only confuse the state); once it is skipped, the hint returns.
+    #[test]
+    fn no_sources_hint_is_suppressed_while_welcome_is_open() {
+        let mut wm = wm_with_devices(0);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.no_sources()),
+            "no sources and no welcome page: the hint is shown"
+        );
+
+        wm.show_welcome();
+        wm.sync_top_bar();
+        assert!(
+            !wm.overlay.as_ref().map_or(true, |o| o.no_sources()),
+            "welcome page open: the hint must stay off"
+        );
+
+        wm.apply_welcome_action(crate::welcome::WelcomeAction::Skip);
+        wm.sync_top_bar();
+        assert!(
+            wm.overlay.as_ref().map_or(false, |o| o.no_sources()),
+            "welcome page skipped: the hint is shown again"
+        );
     }
 
     #[test]

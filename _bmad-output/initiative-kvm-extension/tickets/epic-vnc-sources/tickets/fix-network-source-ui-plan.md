@@ -89,7 +89,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-vnc-sour
 
 ## Tasks & Acceptance
 
-- [ ] **1. Layers and hint** (`overlay.rs`, `window.rs`): A1-A5, B1-B2. Tests:
+- [x] **1. Layers and hint** (`overlay.rs`, `window.rs`): A1-A5, B1-B2. Tests:
   - No GPU: run an egui context with overlay and panel, and assert the shape order in `full_output.shapes`: dim, then panel fill, then notice. This must fail on the old code.
   - GPU (`overlay_gpu_render.rs`): panel with and without a not-live status, settled with `backdate_network_animations`; the compared rectangle must contain bright text, and its bright-pixel counts must match.
   - The hint, through `WindowManager::sync_top_bar` with an overlay set: welcome open, then Skip.

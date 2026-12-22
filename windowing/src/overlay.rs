@@ -1,8 +1,14 @@
 /// egui-based visual overlay for feed flash, error state, and telemetry.
 ///
-/// All overlay visuals are painted through egui Areas in `Order::Foreground`;
-/// the caller is responsible for tessellating the resulting `FullOutput`
-/// shapes and presenting them on the video surface.
+/// Overlay visuals are painted through layer painters in `Order::Middle`, so
+/// they sit under the egui Areas (settings panel, welcome page, feed and app
+/// lists) that live in `Order::Foreground` — egui paints non-Area layers after
+/// every Area of the same Order, so painting the overlay in `Foreground` would
+/// put its full-screen not-live dim on top of an open panel. The transient
+/// notice is the exception: it gets its own layer in `Order::Tooltip` so it
+/// stays readable over an open panel. The caller is responsible for
+/// tessellating the resulting `FullOutput` shapes and presenting them on the
+/// video surface.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -870,8 +876,12 @@ impl Overlay {
 
         // A layer painter (not an egui::Area): Areas get an invisible sizing
         // pass on first show and a fade-in, which would hide or delay
-        // short-lived indicators.
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
+        // short-lived indicators. `Order::Middle` keeps the whole overlay —
+        // the full-screen not-live dim included — under the egui Areas
+        // (settings panel, welcome page, lists) in `Order::Foreground`;
+        // egui paints non-Area layers after every Area of the same Order, so
+        // a `Foreground` layer would cover an open panel.
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
         self.render_error_overlay(&p, viewport);
         if self.no_sources {
@@ -881,8 +891,9 @@ impl Overlay {
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
         }
-        // Ticket 11: the transient "Opening … in a new window" notice.
-        self.render_notice(&p, viewport);
+        // Ticket 11: the transient "Opening … in a new window" notice. Its own
+        // layer in `Order::Tooltip` so it stays readable over an open panel.
+        self.render_notice(ctx, viewport);
         self.render_instability_border(&p, viewport);
         self.render_feed_flash(&p, viewport);
         self.render_pulse(&p, viewport);
@@ -971,14 +982,17 @@ impl Overlay {
     }
 
     /// Transient centred notice (ticket 11): drawn while younger than
-    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call.
-    fn render_notice(&self, p: &egui::Painter, viewport: Rect) {
+    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call. Painted on its
+    /// own `Order::Tooltip` layer so it stays readable over an open settings
+    /// panel or welcome page (the overlay itself paints under them).
+    fn render_notice(&self, ctx: &egui::Context, viewport: Rect) {
         if !self.notice_visible_at(Instant::now()) {
             return;
         }
         let Some((text, _)) = self.notice.as_ref() else {
             return;
         };
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
         let s = ui_scale(viewport);
         let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
         let pad = 26.0 * s;
@@ -1279,7 +1293,10 @@ impl Overlay {
         let edge_color = edge_indicator_color();
         let line_thickness = 2.0;
 
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edge-indicators")));
+        // `Order::Middle` with the overlay: under the egui Areas in
+        // `Order::Foreground` (settings panel, welcome page, lists), so an
+        // open panel is not covered by the edge zone lines.
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("edge-indicators")));
         let rect = viewport;
 
         if active_edges.contains(&crate::input::Edge::Top) {
@@ -1784,6 +1801,76 @@ mod tests {
         // A newer notice replaces the current one.
         overlay.show_notice("Second notice");
         assert_eq!(overlay.notice(), Some("Second notice"));
+    }
+
+    /// Task 1 (A1, A3): the not-live dim must land under an open settings
+    /// panel, and the transient notice must land over it. egui drains the
+    /// non-Area layers of an Order after every Area of that Order
+    /// (`layers.rs`, `GraphicLayers::drain`), so while the overlay painted
+    /// in `Order::Foreground` the whole overlay — dim included — covered
+    /// the panel. The shape order in the frame output must be: dim, then
+    /// panel fill, then notice. Fails on the old layering.
+    #[test]
+    fn overlay_dims_under_the_panel_and_notices_over_it() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        // Settle the dim fade so the frame is measured at the full dim.
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        overlay.show_notice("Settings updated from another window");
+        let mut panel = crate::settings_panel::SettingsPanel::default();
+        panel.open(
+            &pouncelot_config::AppConfig::default(),
+            crate::settings_panel::Section::Display,
+        );
+
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for pass in 0..3 {
+            // An egui Area spends its first frame measuring itself; take the
+            // last pass, like the GPU render tests.
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                time: Some(pass as f64),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                overlay.render(ui.ctx());
+                let _ = panel.render(ui.ctx());
+            });
+            shapes = out.shapes;
+        }
+
+        // Identify the three layers by what they paint. Every alpha in the
+        // scene is distinct: backdrop 90, dim 140, overlay panels 170, top
+        // bar 215, panel fill 235.
+        fn contains(shape: &Shape, pred: &dyn Fn(&Shape) -> bool) -> bool {
+            match shape {
+                Shape::Vec(list) => list.iter().any(|s| contains(s, pred)),
+                s => pred(s),
+            }
+        }
+        let is_dim = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == NOT_LIVE_DIM);
+        let is_panel_fill =
+            |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == Color32::from_black_alpha(235));
+        let is_notice = |s: &Shape| {
+            matches!(s, Shape::Text(t) if t.galley.text().contains("Settings updated from another window"))
+        };
+        let dim_at = shapes
+            .iter()
+            .position(|c| contains(&c.shape, &is_dim))
+            .expect("dim drawn");
+        let panel_at = shapes
+            .iter()
+            .position(|c| contains(&c.shape, &is_panel_fill))
+            .expect("panel fill drawn");
+        let notice_at = shapes
+            .iter()
+            .position(|c| contains(&c.shape, &is_notice))
+            .expect("notice drawn");
+        assert!(
+            dim_at < panel_at && panel_at < notice_at,
+            "shape order must be dim ({dim_at}), panel fill ({panel_at}), notice ({notice_at})"
+        );
     }
 
     #[test]

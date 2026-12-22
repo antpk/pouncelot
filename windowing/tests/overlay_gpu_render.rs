@@ -448,6 +448,82 @@ fn settings_panel_reaches_pixels() {
     assert!(cyan > 100, "cyan selection outline is not drawn ({cyan})");
 }
 
+/// Task 1 (A1): with the settings panel open over a not-live feed, the
+/// not-live dim must land under the panel, not on top of it: the panel's
+/// text stays as bright as with no status at all. On the old layering the
+/// dim covered the panel and its text pixels dropped below the bright
+/// threshold, so the two counts differed.
+#[test]
+fn panel_text_is_not_dimmed_by_a_not_live_status() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping dim-under-panel GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+
+    let base_overlay = || {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("my-server", Some("HEVC"));
+        overlay.update_osd_info("my-server", 1920, 1080, true);
+        overlay.set_bar_pinned(true);
+        overlay
+    };
+
+    let clean_overlay = base_overlay();
+    let mut dim_overlay = base_overlay();
+    dim_overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+    // Settle the dim fade so it is measured at full strength.
+    dim_overlay.backdate_network_animations(Duration::from_secs(1));
+
+    let config = pouncelot_config::AppConfig::default();
+    let mut clean_panel = windowing::settings_panel::SettingsPanel::default();
+    let mut dim_panel = windowing::settings_panel::SettingsPanel::default();
+    clean_panel.open(&config, windowing::settings_panel::Section::Display);
+    dim_panel.open(&config, windowing::settings_panel::Section::Display);
+
+    let clean = render_scene_with(&device, &queue, &clean_overlay, None, W2, H2, &mut |ctx| {
+        let _ = clean_panel.render(ctx);
+    });
+    let dimmed = render_scene_with(&device, &queue, &dim_overlay, None, W2, H2, &mut |ctx| {
+        let _ = dim_panel.render(ctx);
+    });
+
+    // The compared rectangle must contain the panel's text. Counted with
+    // this render's own stride: the shared `bright_pixels` helper is
+    // hard-wired to the 1280x720 frame.
+    let count_bright = |data: &[u8]| -> usize {
+        let mut n = 0usize;
+        for y in 200..880 {
+            for x in 400..1520 {
+                let i = ((y * W2 + x) * 4) as usize;
+                if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let bright_clean = count_bright(&clean);
+    let bright_dimmed = count_bright(&dimmed);
+    assert!(
+        bright_clean > 300,
+        "panel text is not drawn ({bright_clean})"
+    );
+    // ... and the dim must not change its brightness: the dim paints under
+    // the panel, so the counts stay equal. The panel fill is slightly
+    // see-through (A1: the background under it may differ by a few levels),
+    // so a handful of anti-aliased text-edge pixels straddle the threshold
+    // differently; the counts must still match closely. On the old layering
+    // the dim covered the panel and the dimmed render lost essentially all
+    // of its bright text pixels, far beyond any tolerance.
+    let tolerance = (bright_clean / 50).max(16); // ~2% of the text pixels
+    assert!(
+        bright_clean.abs_diff(bright_dimmed) <= tolerance,
+        "the not-live dim changed the panel's brightness: {bright_clean} vs {bright_dimmed}"
+    );
+}
+
 /// Live apply (ticket 8): the settings panel footer after a save that applied
 /// everything ("Applied", no Restart button) and after one that left a
 /// restart pending ("Saved · Restart needed for: ..." plus the Restart now
