@@ -275,6 +275,9 @@ struct SlotWorker {
 #[derive(Default)]
 struct PasteSlot {
     worker: Option<SlotWorker>,
+    /// L1c: set when this slot's backend open failed. Further requests are
+    /// refused without re-opening; the next modal open's pre-warm clears it.
+    open_failed: bool,
 }
 
 /// The copy slot: keeps the text in flight and one `next` text outside the
@@ -285,6 +288,9 @@ struct CopySlot {
     worker: Option<SlotWorker>,
     /// The newest copy not yet handed to a healthy worker.
     next: Option<(ClipboardText, ClipboardToken)>,
+    /// L1c: set when this slot's backend open failed. Further copies are
+    /// refused without re-opening; the next modal open's pre-warm clears it.
+    open_failed: bool,
 }
 
 /// Owns the clipboard worker threads. `WindowManager` keeps it for the whole
@@ -356,11 +362,17 @@ impl ClipboardWorker {
 
     /// K4: start the copy worker when a modal opens (plan K4). The factory
     /// runs inside the thread, so the open itself is off the event loop; a
-    /// failure comes back as a [`ClipboardReply::OpenFailed`] reply. Any
+    /// failure comes back as a [`ClipboardReply::OpenFailed`] reply. A
+    /// previous failed open does not block this retry: the L1c `open_failed`
+    /// flags are cleared here, so every modal open re-probes both slots. Any
     /// queued `next` text is flushed. Called on every modal open, so a
     /// failed open is only retried then. A worker stuck in its open (or in
     /// a job) is replaced here, within the abandoned cap (L1a).
     pub fn prewarm_copy(&mut self) {
+        // L1c: every modal open re-probes; a previous failed open blocks
+        // per-request retries only, never the next pre-warm.
+        self.paste.open_failed = false;
+        self.copy.open_failed = false;
         self.reap_abandoned();
         if self.is_stuck(&self.copy.worker) && self.live_abandoned() < MAX_ABANDONED_WORKERS {
             self.abandon(ClipboardSlot::Copy);
@@ -397,10 +409,17 @@ impl ClipboardWorker {
     /// Hand `text` to the clipboard (the payload of an egui copy/cut). The
     /// copy slot keeps the text in flight and one `next` text: a newer copy
     /// replaces `next`, and `next` goes out on the reply (K1). Returns
-    /// `false` only when no worker could be had and the text stays queued —
-    /// a later copy or the next modal's pre-warm sends it.
+    /// `false` when the copy open failed earlier in this modal session (L1c:
+    /// the text is dropped, not queued) or when no worker could be had and
+    /// the text stays queued — a later copy or the next modal's pre-warm
+    /// sends it.
     pub fn request_set_text(&mut self, text: ClipboardText, token: ClipboardToken) -> bool {
         self.reap_abandoned();
+        // L1c: the copy open failed and only the next modal open retries it;
+        // do not queue the text for a worker that will never come.
+        if self.copy.open_failed {
+            return false;
+        }
         // K1: the newest copy wins; it replaces any `next` still waiting.
         self.copy.next = Some((text, token));
         self.copy_flush()
@@ -561,6 +580,16 @@ impl ClipboardWorker {
     /// a single warning) when the abandoned cap is reached or the thread
     /// could not be started.
     fn spawn(&mut self, slot: ClipboardSlot) -> bool {
+        // L1c: a slot whose open failed is not re-opened per request; only
+        // the next modal open's pre-warm clears the flag. No log line: the
+        // failure was already warned about when the reply arrived.
+        let failed = match slot {
+            ClipboardSlot::Paste => self.paste.open_failed,
+            ClipboardSlot::Copy => self.copy.open_failed,
+        };
+        if failed {
+            return false;
+        }
         if self.live_abandoned() >= MAX_ABANDONED_WORKERS {
             if !self.warned_abandoned {
                 warn!(
@@ -616,10 +645,13 @@ impl ClipboardWorker {
     /// Poll one reply without blocking, from either slot. Returns `None`
     /// when nothing arrived. The caller validates the token and acts on it.
     /// Side effects of the reply happen here: a `Set` reply flushes the
-    /// queued `next` text (K1), and the first failed open warns once
-    /// (plan D6). A failed copy open needs no flag: the worker is retired
-    /// here, so [`ClipboardWorker::cut_ready`] stays false until the next
-    /// pre-warm opens a fresh one (L1b).
+    /// queued `next` text (K1), the first failed open warns once (plan D6),
+    /// and an `OpenFailed` reply sets the slot's `open_failed` flag (L1c):
+    /// further requests for that slot are refused without re-opening until
+    /// the next modal open's [`ClipboardWorker::prewarm_copy`] clears it.
+    /// The failed copy slot's queued `next` is dropped here, before anything
+    /// could flush it onto a fresh worker, so [`ClipboardWorker::cut_ready`]
+    /// stays false until the next pre-warm opens a fresh one (L1b).
     pub fn poll_reply(&mut self) -> Option<ClipboardReply> {
         let reply = match Self::poll_slot(&mut self.paste.worker) {
             Some(reply) => Some(reply),
@@ -632,6 +664,16 @@ impl ClipboardWorker {
                     self.copy_flush();
                 }
                 ClipboardReply::OpenFailed { slot, error } => {
+                    // L1c: mark the slot failed before anything could flush
+                    // `next` onto a fresh worker; the next modal open's
+                    // pre-warm clears the flags and re-probes.
+                    match slot {
+                        ClipboardSlot::Paste => self.paste.open_failed = true,
+                        ClipboardSlot::Copy => {
+                            self.copy.open_failed = true;
+                            self.copy.next = None;
+                        }
+                    }
                     if !self.warned_unavailable {
                         warn!(
                             "Clipboard: the {slot:?} worker could not open the clipboard: {error}"
@@ -1341,12 +1383,118 @@ mod tests {
             other => panic!("expected an OpenFailed reply, got {other:?}"),
         }
         assert!(!worker.has_live_worker(), "the failed worker is retired");
-        // A second request is also accepted-then-reported (and must not panic).
-        assert!(worker.request_paste(token(2)));
+        // L1c: a failed open is not retried per request — the next modal
+        // open's pre-warm is what re-probes the slot.
+        assert!(
+            !worker.request_paste(token(2)),
+            "a failed open must not be retried per request"
+        );
+        worker.prewarm_copy();
+        // After the pre-warm the slot is probed again: the request is
+        // accepted and the (still failing) open is reported again.
+        assert!(worker.request_paste(token(3)));
         match poll_until(&mut worker, 200) {
             Some(ClipboardReply::OpenFailed { .. }) => {}
             other => panic!("expected an OpenFailed reply, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn failed_open_is_not_retried_until_the_next_prewarm() {
+        // L1c: after a slot's open failed, every further copy and paste is
+        // refused without re-opening — arboard's own warnings must not
+        // repeat per keypress. Only the next modal open's pre-warm re-probes.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: BackendFactory = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ClipboardError::Unavailable("no display".to_string()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        // One modal open and one paste request: two opens, both fail.
+        worker.prewarm_copy();
+        assert!(worker.request_paste(token(1)));
+        for _ in 0..2 {
+            match poll_until(&mut worker, 200) {
+                Some(ClipboardReply::OpenFailed { .. }) => {}
+                other => panic!("expected an OpenFailed reply, got {other:?}"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one open per slot");
+        // Three copies and three pastes: all refused, and no re-open happens.
+        for i in 0..3 {
+            assert!(
+                !worker.request_set_text(ClipboardText::new("t".to_string()), token(i)),
+                "a copy after a failed open must be refused"
+            );
+            for _ in 0..5 {
+                worker.poll_reply();
+            }
+            assert!(
+                !worker.request_paste(token(i)),
+                "a paste after a failed open must be refused"
+            );
+            for _ in 0..5 {
+                worker.poll_reply();
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no re-open after the failure");
+        assert!(worker.copy.next.is_none(), "the refused copy text is not queued");
+        // The next modal open re-probes: a third factory call happens.
+        worker.prewarm_copy();
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { .. }) => {}
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the pre-warm re-probes the copy slot");
+        // A paste after the re-probe makes a fourth call: the pre-warm
+        // cleared the paste slot's flag too.
+        assert!(worker.request_paste(token(9)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { .. }) => {}
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "the paste slot re-probes after the pre-warm");
+    }
+
+    #[test]
+    fn failed_open_is_retried_by_the_next_prewarm() {
+        // L1c: a factory that fails once and then works — after the failure
+        // the next modal open re-probes, and the copy lands on the fake.
+        let fake = FakeClipboard::new(None, None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: BackendFactory = {
+            let fake = fake.clone();
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ClipboardError::Unavailable("no display".to_string()));
+                }
+                Ok(Box::new(fake.clone()))
+            })
+        };
+        let mut worker = ClipboardWorker::new(factory);
+        worker.prewarm_copy();
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::OpenFailed { slot, .. }) => {
+                assert_eq!(slot, ClipboardSlot::Copy);
+            }
+            other => panic!("expected an OpenFailed reply, got {other:?}"),
+        }
+        // A copy right after the failure is refused: no re-open per request.
+        assert!(!worker.request_set_text(ClipboardText::new("dropped".to_string()), token(1)));
+        // The next modal open re-probes: the copy now lands on the fake.
+        worker.prewarm_copy();
+        wait_copy_opened(&worker);
+        assert!(worker.request_set_text(ClipboardText::new("landed".to_string()), token(2)));
+        match poll_until(&mut worker, 200) {
+            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
+            other => panic!("expected a set reply, got {other:?}"),
+        }
+        assert_eq!(fake.state().lock().unwrap().contents.as_deref(), Some("landed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one failed open, one successful");
     }
 
     #[test]
