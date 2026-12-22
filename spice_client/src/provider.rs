@@ -8,6 +8,7 @@
 //! provider drops its [`SessionHandle`], which ends the session and
 //! returns at once, so no `Drop` impl is needed here.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,10 +62,12 @@ fn push(tx: &Sender<Message>, rx: &Receiver<Message>, message: Message) {
 /// [`SpiceProvider`] itself, as `VncErrorHandle` is for VNC.
 ///
 /// The handle and the provider read the same shared slot, which the
-/// session writes as soon as it fails.
+/// session writes as soon as it fails, and the same flag that says
+/// whether the session connected.
 #[derive(Debug, Clone)]
 pub struct SpiceErrorHandle {
     error: Arc<Mutex<Option<SpiceError>>>,
+    connected: Arc<AtomicBool>,
 }
 
 impl SpiceErrorHandle {
@@ -72,6 +75,12 @@ impl SpiceErrorHandle {
     /// the password (INV-3).
     pub fn last_error(&self) -> Option<SpiceError> {
         self.error.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Whether the display channel is open: the session connected. It
+    /// stays true after the session ended.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 }
 
@@ -93,6 +102,8 @@ pub struct SpiceProvider {
     /// as it ends with one, so the error stays reachable through
     /// [`SpiceProvider::error_handle`] after this provider is boxed.
     error: Arc<Mutex<Option<SpiceError>>>,
+    /// Set once the display channel opens; shared with the error handle.
+    connected: Arc<AtomicBool>,
     end_of_stream: bool,
     /// The session's hold on its running session. Dropped with the
     /// provider, which ends the session at once; the underscore keeps it
@@ -109,6 +120,7 @@ impl SpiceProvider {
     pub fn connect(target: SpiceTarget) -> Self {
         let (tx, rx) = bounded(1);
         let error = Arc::new(Mutex::new(None));
+        let connected = Arc::new(AtomicBool::new(false));
         match target.check() {
             Err(spice_error) => {
                 record(&error, &spice_error);
@@ -116,6 +128,7 @@ impl SpiceProvider {
                 Self {
                     rx,
                     error,
+                    connected,
                     end_of_stream: false,
                     _session: None,
                 }
@@ -127,11 +140,13 @@ impl SpiceProvider {
                 let on_end_tx = tx.clone();
                 let on_end_rx = rx.clone();
                 let on_end_error = Arc::clone(&error);
+                let on_connected = Arc::clone(&connected);
                 let opened = session::open(
                     target,
                     ca,
                     Limits::default(),
                     move |frame| push(&on_frame_tx, &on_frame_rx, Message::Frame(frame)),
+                    move || on_connected.store(true, Ordering::Relaxed),
                     move |spice_error| {
                         // Slot first, so the error is readable even
                         // before the message is received.
@@ -143,6 +158,7 @@ impl SpiceProvider {
                     Ok(handle) => Self {
                         rx,
                         error,
+                        connected,
                         end_of_stream: false,
                         _session: Some(handle),
                     },
@@ -153,6 +169,7 @@ impl SpiceProvider {
                         Self {
                             rx,
                             error,
+                            connected,
                             end_of_stream: false,
                             _session: None,
                         }
@@ -174,6 +191,7 @@ impl SpiceProvider {
     pub fn error_handle(&self) -> SpiceErrorHandle {
         SpiceErrorHandle {
             error: Arc::clone(&self.error),
+            connected: Arc::clone(&self.connected),
         }
     }
 }
@@ -313,6 +331,7 @@ mod tests {
             Some(SpiceError::Protocol(_))
         ));
         assert!(matches!(handle.last_error(), Some(SpiceError::Protocol(_))));
+        assert!(!handle.is_connected(), "a failed check never connected");
     }
 
     #[test]
@@ -328,6 +347,10 @@ mod tests {
             provider.last_error(),
             Some(SpiceError::CannotReachHost { .. })
         ));
+        assert!(
+            !provider.error_handle().is_connected(),
+            "a closed port never connected"
+        );
     }
 
     #[test]

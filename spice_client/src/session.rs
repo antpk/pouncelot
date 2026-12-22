@@ -33,6 +33,10 @@ type OnEnd = Box<dyn FnOnce(SpiceError) + Send>;
 /// never after a close.
 type OnFrame = Box<dyn Fn(Frame) + Send>;
 
+/// The call that reports the session connected: the display channel
+/// opened, on the `spice-glib` thread, once per session.
+type OnConnected = Box<dyn Fn() + Send>;
+
 /// How long the server may stay silent before the session ends.
 ///
 /// `main` waits for the main channel to open, `display` for the display
@@ -101,6 +105,7 @@ struct Inner {
     /// The picture, pointer and pacing of this session (plan 3e-1).
     screen: RefCell<Screen>,
     on_frame: OnFrame,
+    on_connected: OnConnected,
     on_end: RefCell<Option<OnEnd>>,
 }
 
@@ -115,18 +120,29 @@ thread_local! {
 /// Start one session and return its handle. `ca` holds the CA bytes the
 /// caller read from the target's `ca_file`; `on_frame` runs on the
 /// `spice-glib` thread for every frame that goes out, never after a
-/// close; `on_end` runs at most once, on the `spice-glib` thread, when
-/// the session ends by itself — never after the handle was dropped.
+/// close; `on_connected` runs once on the `spice-glib` thread when the
+/// display channel opens; `on_end` runs at most once, on the
+/// `spice-glib` thread, when the session ends by itself — never after
+/// the handle was dropped.
 pub(crate) fn open(
     target: SpiceTarget,
     ca: Option<Vec<u8>>,
     limits: Limits,
     on_frame: impl Fn(Frame) + Send + 'static,
+    on_connected: impl Fn() + Send + 'static,
     on_end: impl FnOnce(SpiceError) + Send + 'static,
 ) -> Result<SessionHandle, GlibThreadError> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     crate::glib_thread::run(move || {
-        start_session(id, target, ca, limits, Box::new(on_frame), Box::new(on_end));
+        start_session(
+            id,
+            target,
+            ca,
+            limits,
+            Box::new(on_frame),
+            Box::new(on_connected),
+            Box::new(on_end),
+        );
     })?;
     Ok(SessionHandle { id })
 }
@@ -139,6 +155,7 @@ fn start_session(
     ca: Option<Vec<u8>>,
     limits: Limits,
     on_frame: OnFrame,
+    on_connected: OnConnected,
     on_end: OnEnd,
 ) {
     let host = target.host.clone();
@@ -182,6 +199,7 @@ fn start_session(
         pace: RefCell::new(None),
         screen: RefCell::new(Screen::new(target.max_fps)),
         on_frame,
+        on_connected,
         on_end: RefCell::new(Some(on_end)),
     });
     SESSIONS.with(|sessions| sessions.borrow_mut().insert(id, Rc::clone(&inner)));
@@ -547,6 +565,9 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
             }
         } else if channel.is::<DisplayChannel>() {
             inner.display_open.set(true);
+            // The capture thread learns the session connected here.
+            // No borrow is held during this call.
+            (inner.on_connected)();
             cancel_timer(inner);
             log::debug!("the display channel is open");
         }
@@ -827,7 +848,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), |_frame| {}, move |error| {
+        let handle = open(target(port), None, Limits::default(), |_frame| {}, || {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -851,10 +872,11 @@ mod tests {
             main: Duration::from_millis(200),
             display: Duration::from_secs(10),
         };
-        let handle = open(target(port), None, limits, |_frame| {}, move |error| {
-            let _ = tx.send(error);
-        })
-        .expect("the session opens");
+        let handle =
+            open(target(port), None, limits, |_frame| {}, || {}, move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
         let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
         assert!(
             matches!(error, SpiceError::Protocol(ref text) if text == "no answer from a SPICE server"),
@@ -873,10 +895,11 @@ mod tests {
     /// and every accepted connection is closed within 1 s.
     fn drop_while_connecting(target: SpiceTarget, notes_rx: Receiver<Note>, delay_ms: u64) {
         let (tx, rx) = mpsc::channel();
-        let handle = open(target, None, Limits::default(), |_frame| {}, move |error| {
-            let _ = tx.send(error);
-        })
-        .expect("the session opens");
+        let handle =
+            open(target, None, Limits::default(), |_frame| {}, || {}, move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
         let id = handle.id;
         std::thread::sleep(Duration::from_millis(delay_ms));
         drop(handle);
@@ -942,9 +965,16 @@ mod tests {
             let (notes_tx, _notes_rx) = mpsc::channel();
             let (port, _listener) = silent_listener(notes_tx);
             let report = tx.clone();
-            let handle = open(target(port), None, limits, |_frame| {}, move |error| {
-                let _ = report.send((number, error));
-            })
+            let handle = open(
+                target(port),
+                None,
+                limits,
+                |_frame| {},
+                || {},
+                move |error| {
+                    let _ = report.send((number, error));
+                },
+            )
             .expect("the session opens");
             ids.push(handle.id);
             handles.push(handle);
@@ -1001,10 +1031,11 @@ mod tests {
             ca_file: None,
             max_fps: 30,
         };
-        let handle = open(both, None, Limits::default(), |_frame| {}, move |error| {
-            let _ = tx.send(error);
-        })
-        .expect("the session opens");
+        let handle =
+            open(both, None, Limits::default(), |_frame| {}, || {}, move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
         let id = handle.id;
         // The TLS listener sees the connection within 1 s.
         assert!(
@@ -1038,10 +1069,11 @@ mod tests {
     fn a_server_that_closes_at_once_ends_with_protocol() {
         let (port, _listener) = closing_listener();
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), |_frame| {}, move |error| {
-            let _ = tx.send(error);
-        })
-        .expect("the session opens");
+        let handle =
+            open(target(port), None, Limits::default(), |_frame| {}, || {}, move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
         let id = handle.id;
         let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
         assert!(
@@ -1069,10 +1101,11 @@ mod tests {
         let (notes_tx, _notes_rx) = mpsc::channel();
         let (port, _listener) = silent_listener(notes_tx);
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), |_frame| {}, move |error| {
-            let _ = tx.send(error);
-        })
-        .expect("the session opens");
+        let handle =
+            open(target(port), None, Limits::default(), |_frame| {}, || {}, move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
         let id = handle.id;
         // The weak ref is taken while the session runs, before the drop.
         let weak = session_weak_ref(id);
@@ -1120,6 +1153,7 @@ mod tests {
             on_frame: Box::new(move |frame| {
                 let _ = tx.send(frame);
             }),
+            on_connected: Box::new(|| {}),
             on_end: RefCell::new(None),
         });
         (inner, rx)

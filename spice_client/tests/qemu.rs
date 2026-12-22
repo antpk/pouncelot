@@ -456,11 +456,20 @@ fn wait_for_serial(guest: &Guest, needle: &str, within: Duration) {
 fn p1_first_picture_matches() {
     let mut guest = Guest::start();
     let mut provider = guest.connect();
+    let handle = provider.error_handle();
+    assert!(
+        !handle.is_connected(),
+        "the handle said connected before the display channel opened"
+    );
     let frames = frames_for(&mut provider, Duration::from_secs(2));
     assert!(
         (1..=3).contains(&frames.len()),
         "expected 1..=3 frames in 2 s, got {}",
         frames.len()
+    );
+    assert!(
+        handle.is_connected(),
+        "a frame arrived but the handle said not connected"
     );
     let shot = guest.screenshot();
     assert_same(frames.last().expect("at least one frame"), &shot, true);
