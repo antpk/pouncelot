@@ -294,7 +294,8 @@ fn arm_timer(inner: &Rc<Inner>, after: Duration, text: &'static str) {
 /// Take the running timer out and cancel it. A slot already cleared by
 /// a fired timer is left alone.
 fn cancel_timer(inner: &Rc<Inner>) {
-    if let Some(source) = inner.timer.borrow_mut().take() {
+    let source = inner.timer.borrow_mut().take();
+    if let Some(source) = source {
         source.remove();
     }
 }
@@ -304,7 +305,9 @@ fn end(inner: &Rc<Inner>, error: SpiceError) {
     if inner.closed.get() {
         return;
     }
-    if let Some(on_end) = inner.on_end.borrow_mut().take() {
+    // Taken out first: an `if let` on the borrow would hold it during the call.
+    let on_end = inner.on_end.borrow_mut().take();
+    if let Some(on_end) = on_end {
         on_end(error);
     }
     begin_close(inner);
