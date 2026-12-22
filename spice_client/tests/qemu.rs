@@ -1115,3 +1115,179 @@ fn m4_pointer_is_drawn_where_the_user_s_pointer_is() {
     let shot = guest.screenshot();
     assert_same(&last, &shot, true);
 }
+
+/// R2 (story 10.5, task 4d): nothing stays pressed when the user
+/// switches away or quits — held keys and buttons are released before
+/// the connection closes, and the drop waits for that, 300 ms at most.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn r2_held_keys_and_buttons_are_released_before_the_close() {
+    let guest = Guest::start();
+    let (mut provider, slot, gen) = guest.connect_with_input();
+
+    // Go online as i1 does: frames keep the session going.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() {
+        assert!(Instant::now() < deadline, "the slot never came online");
+        let _ = provider.next_frame_rgba();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.pointer_mode() != PointerMode::Absolute {
+        assert!(
+            Instant::now() < deadline,
+            "the pointer mode never became absolute"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The guest's tablet can appear seconds after READY, and button
+    // events before its registration are lost, so wait until the guest
+    // has logged the tablet before pressing anything.
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+
+    // Hold Ctrl and A, and the left button.
+    slot.try_send(gen, RemoteInput::Key { code: 0x1d, down: true })
+        .expect("the online slot takes the Ctrl press");
+    slot.try_send(gen, RemoteInput::Key { code: 0x1e, down: true })
+        .expect("the online slot takes the A press");
+    slot.try_send(
+        gen,
+        RemoteInput::Buttons {
+            rfb_mask: 1,
+            pointer: None,
+        },
+    )
+    .expect("the online slot takes the button press");
+    wait_for_serial(&guest, "KEY 29 1", Duration::from_secs(5));
+    wait_for_serial(&guest, "KEY 30 1", Duration::from_secs(5));
+    wait_for_serial(&guest, "KEY 272 1", Duration::from_secs(5));
+
+    // The drop waits for the releases to be flushed (matrix R2: 300 ms
+    // at most) and then returns.
+    let start = Instant::now();
+    drop(provider);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "dropping the provider took {elapsed:?}, not under 400 ms"
+    );
+
+    // The releases reach the guest before the connection closes.
+    wait_for_serial(&guest, "KEY 29 0", Duration::from_secs(2));
+    wait_for_serial(&guest, "KEY 30 0", Duration::from_secs(2));
+    wait_for_serial(&guest, "KEY 272 0", Duration::from_secs(2));
+}
+
+/// The child of [`r2_exit_the_releases_arrive_when_the_process_ends_at_once`]:
+/// that test runs this same binary with `QEMU_R2_PORT` and
+/// `QEMU_R2_SERIAL` set. The child presses Ctrl, waits until the guest
+/// logs the press, drops the provider — whose drop waits for the release
+/// flush — and ends the process at once. Without the environment it does
+/// nothing, so a plain test run passes.
+#[test]
+#[ignore = "the r2_exit test runs it as a child process"]
+fn r2_exit_child() {
+    let Ok(port) = std::env::var("QEMU_R2_PORT") else {
+        return;
+    };
+    let Ok(serial) = std::env::var("QEMU_R2_SERIAL") else {
+        return;
+    };
+    let port: u16 = port.parse().expect("the port number");
+    let slot = Arc::new(InputSlot::new());
+    let gen = slot.begin_connection();
+    let mut provider = SpiceProvider::connect_with_input(
+        SpiceTarget {
+            host: "127.0.0.1".to_string(),
+            port: Some(port),
+            tls_port: None,
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        },
+        Some((Arc::clone(&slot), gen)),
+    );
+
+    // Go online as i1 does: frames keep the session going.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() {
+        assert!(Instant::now() < deadline, "the slot never came online");
+        let _ = provider.next_frame_rgba();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slot.pointer_mode() != PointerMode::Absolute {
+        assert!(
+            Instant::now() < deadline,
+            "the pointer mode never became absolute"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    slot.try_send(gen, RemoteInput::Key { code: 0x1d, down: true })
+        .expect("the online slot takes the press");
+    // The press must reach the guest before the drop, or there would be
+    // nothing to release.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pressed = std::fs::read_to_string(&serial)
+            .map(|log| log.lines().any(|line| line.contains("KEY 29 1")))
+            .unwrap_or(false);
+        if pressed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the guest never logged the press"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The drop waits for the release flush (300 ms at most), then the
+    // process ends at once — the point of matrix R2.
+    drop(provider);
+    std::process::exit(0);
+}
+
+/// R2 (story 10.5, task 4d): the releases arrive even when the process
+/// ends right after the drop: a child of this binary presses Ctrl, drops
+/// the provider and calls `std::process::exit(0)`; the guest log still
+/// shows the release.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn r2_exit_the_releases_arrive_when_the_process_ends_at_once() {
+    let guest = Guest::start();
+    let exe = std::env::current_exe().expect("the test binary");
+    let mut child = Command::new(exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "r2_exit_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("QEMU_R2_PORT", guest.spice_port.to_string())
+        .env("QEMU_R2_SERIAL", guest.serial.display().to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the child test process");
+    // The child presses, drops and exits; its drop waits for the flush.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("check the child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child test process never ended"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        status.success(),
+        "the child test process failed: {status:?}"
+    );
+    // The release of the Ctrl press reaches the guest after the child
+    // has already ended.
+    wait_for_serial(&guest, "KEY 29 0", Duration::from_secs(2));
+}

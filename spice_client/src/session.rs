@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,16 +70,29 @@ impl Default for Limits {
 
 /// The caller's hold on one running session. Dropping it ends the
 /// session: the drop only queues the teardown on the `spice-glib` thread
-/// and returns at once.
+/// and returns at once — a session opened with input waits there for
+/// its release flush, 300 ms at most (matrix R2).
 pub(crate) struct SessionHandle {
     id: u64,
+    /// True when the session was opened with input: its drop waits for
+    /// the release flush before it returns.
+    wait: bool,
 }
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
         let id = self.id;
+        let (done_tx, done_rx) = mpsc::channel();
         // The thread may be gone by then; then there is nothing to end.
-        let _ = crate::glib_thread::run(move || close(id));
+        if crate::glib_thread::run(move || close(id, done_tx)).is_err() {
+            return;
+        }
+        if !self.wait {
+            return;
+        }
+        // The result does not matter: the teardown was queued either
+        // way, and the wait is bounded by the flush (matrix R2).
+        let _ = done_rx.recv_timeout(Duration::from_millis(300));
     }
 }
 
@@ -148,6 +162,7 @@ pub(crate) fn open(
     on_end: impl FnOnce(SpiceError) + Send + 'static,
 ) -> Result<SessionHandle, GlibThreadError> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let wait = input.is_some();
     crate::glib_thread::run(move || {
         start_session(
             id,
@@ -160,7 +175,7 @@ pub(crate) fn open(
             Box::new(on_end),
         );
     })?;
-    Ok(SessionHandle { id })
+    Ok(SessionHandle { id, wait })
 }
 
 /// The start, on the `spice-glib` thread: set the session up, put it in
@@ -1035,15 +1050,61 @@ fn end(inner: &Rc<Inner>, error: SpiceError) {
 /// The drop path: `on_end` is dropped without a call, because the caller
 /// ended the session. It runs from the main loop, never inside a signal, so
 /// the teardown starts at once: a session opened right after the drop must
-/// not reach the server before this one has left it.
-fn close(id: u64) {
+/// not reach the server before this one has left it. `done` answers the
+/// drop once the releases of a session opened with input are flushed and
+/// the teardown started (matrix R2); it is dropped on every path, so the
+/// waiting drop never waits for nothing.
+fn close(id: u64, done: mpsc::Sender<()>) {
     let Some(inner) = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned()) else {
+        drop(done);
         return;
     };
-    if mark_closed(&inner) {
-        *inner.on_end.borrow_mut() = None;
-        step(id);
+    if inner.closed.get() {
+        drop(done);
+        return;
     }
+    // The releases of the held keys and buttons go out before the
+    // channel closes (matrix R2): the library only queues the input
+    // calls and throws the queue away when the channel closes. `finish`
+    // reads the held record, so it runs before `mark_closed` drops the
+    // guard — a stale number gives nothing.
+    let calls = match inner.input.as_ref() {
+        Some(input) if input.state.get() == InputState::Online => {
+            input.translator.borrow().finish()
+        }
+        _ => Vec::new(),
+    };
+    if !mark_closed(&inner) {
+        drop(done);
+        return;
+    }
+    *inner.on_end.borrow_mut() = None;
+    if calls.is_empty() {
+        step(id);
+        drop(done);
+        return;
+    }
+    // The releases go straight on the channel: `apply` does not return
+    // early because the session is closed.
+    apply(&inner, &calls);
+    let channel = inner
+        .input
+        .as_ref()
+        .and_then(|input| input.channel.borrow().clone());
+    let Some(channel) = channel else {
+        step(id);
+        drop(done);
+        return;
+    };
+    // Everything above happened in this turn of the main loop. The
+    // flush waits at most 200 ms, then the teardown and the answer to
+    // the drop follow, whatever the flush's outcome (matrix R2).
+    glib::spawn_future_local(async move {
+        let _ = glib::future_with_timeout(Duration::from_millis(200), channel.flush_future())
+            .await;
+        step(id);
+        drop(done);
+    });
 }
 
 /// Mark the session closed and stop its timers. `false` when it was closed
@@ -1331,6 +1392,52 @@ mod tests {
             let (port, _listener) = silent_listener(notes_tx);
             drop_while_connecting(tls_target(port), notes_rx, delay_ms);
         }
+    }
+
+    /// Matrix R2 (story 10.5, task 4d): the drop of a view-only handle
+    /// only queues the teardown and does not wait at all.
+    #[test]
+    fn a_view_only_drop_does_not_wait() {
+        let (notes_tx, _notes_rx) = mpsc::channel();
+        let (port, _listener) = silent_listener(notes_tx);
+        let handle = open(target(port), None, Limits::default(), None, |_frame| {}, || {}, |_| {})
+            .expect("the session opens");
+        let start = Instant::now();
+        drop(handle);
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "a view-only drop took {:?}, it must not wait",
+            start.elapsed()
+        );
+    }
+
+    /// Matrix R2 (story 10.5, task 4d): the drop of a handle with input
+    /// waits for the flush answer; against a silent listener nothing is
+    /// held, so the answer comes at once and the drop stays under 400 ms.
+    #[test]
+    fn an_input_drop_against_a_silent_listener_returns_within_400_ms() {
+        let (notes_tx, _notes_rx) = mpsc::channel();
+        let (port, _listener) = silent_listener(notes_tx);
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        let guard = ConnectionGuard::new(Arc::clone(&slot), gen);
+        let handle = open(
+            target(port),
+            None,
+            Limits::default(),
+            Some((slot, gen, guard)),
+            |_frame| {},
+            || {},
+            |_| {},
+        )
+        .expect("the session opens");
+        let start = Instant::now();
+        drop(handle);
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "an input drop took {:?}, not under 400 ms",
+            start.elapsed()
+        );
     }
 
     /// Four sessions at once to four silent listeners: the two kept

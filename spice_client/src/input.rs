@@ -335,10 +335,9 @@ impl Translator {
         calls
     }
 
-    /// The stop-path releases: every held key, then the held buttons. The
-    /// record is not cleared — a reconnect releases it again at `start`.
-    /// Unused until the closing sequence of task 4d.
-    #[allow(dead_code)]
+    /// The stop-path releases: every held key, then the held buttons.
+    /// The record is not cleared — a reconnect releases it again at
+    /// `start`. Used by the closing sequence of task 4d.
     pub(crate) fn finish(&self) -> Vec<Call> {
         if self.slot.current_gen() != self.gen {
             return Vec::new();
