@@ -64,6 +64,8 @@ mod spice_session;
 mod vnc_e2e;
 #[cfg(test)]
 mod spice_start;
+#[cfg(test)]
+mod spice_e2e;
 
 use spice_client::{SpiceProvider, SpiceTarget};
 use vnc_client::input::VncInputRegistry;

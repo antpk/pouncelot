@@ -13,7 +13,7 @@
 //! of seconds is a hang.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::io::Write;
     use std::net::TcpListener;
@@ -38,7 +38,7 @@ mod tests {
     /// so the tests also cover parse-and-validate. `yaml_spice` is the
     /// indented `spice:` block, e.g.
     /// `"    spice:\n      host: 127.0.0.1\n      port: 5930\n"`.
-    fn spice_config(yaml_spice: &str) -> device_manager::AppConfig {
+    pub(crate) fn spice_config(yaml_spice: &str) -> device_manager::AppConfig {
         let yaml = format!("devices:\n  - name: Fake SPICE\n{yaml_spice}\n");
         let config_file = tempfile::NamedTempFile::new().expect("temp config file");
         std::fs::write(config_file.path(), &yaml).expect("write temp config");
@@ -53,17 +53,17 @@ mod tests {
     /// What starting a feed through the real capture path produced: the
     /// capture, the error handle and the three gate flags the capture
     /// loop reads.
-    struct Started {
-        capture: core_pipeline::VideoCapture,
-        driver_error: Option<DriverErrorHandle>,
-        park_reconnect: bool,
-        session_live: bool,
+    pub(crate) struct Started {
+        pub(crate) capture: core_pipeline::VideoCapture,
+        pub(crate) driver_error: Option<DriverErrorHandle>,
+        pub(crate) park_reconnect: bool,
+        pub(crate) session_live: bool,
     }
 
     /// Start feed 0 of `config` through `create_capture_for_feed` — the
     /// same call the capture thread makes. A None proxy is the
     /// poison-free "no window" case: publishing is a no-op.
-    fn start(config: &device_manager::AppConfig) -> Started {
+    pub(crate) fn start(config: &device_manager::AppConfig) -> Started {
         let proxy = Arc::new(Mutex::new(None));
         let (status_tx, _status_rx) = crossbeam::channel::unbounded();
         let mut network_feed = None;
@@ -103,7 +103,10 @@ mod tests {
     /// Poll the same call the capture loop makes until the session ends:
     /// the driver reports a failure asynchronously, so the stream ends
     /// with `EndOfStream` — within the deadline.
-    fn wait_end_of_stream(capture: &mut core_pipeline::VideoCapture, what: &str) {
+    pub(crate) fn wait_end_of_stream(
+        capture: &mut core_pipeline::VideoCapture,
+        what: &str,
+    ) {
         let deadline = Instant::now() + DEADLINE;
         loop {
             match core_pipeline::capture_and_split_planes(capture) {
