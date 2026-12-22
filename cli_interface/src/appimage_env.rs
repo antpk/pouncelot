@@ -83,12 +83,10 @@ fn cache_folder() -> Option<PathBuf> {
         return Some(cache);
     }
     let dir = std::env::temp_dir().join(format!("pouncelot-{}", std::process::id()));
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => Some(dir),
-        // AlreadyExists: a former run with this pid left its folder; use it.
-        Err(ref err) if err.kind() == std::io::ErrorKind::AlreadyExists => Some(dir),
-        Err(_) => None,
-    }
+    // Fails when the folder is already there: in a shared temp dir another
+    // user may have put it, with a registry of their own plugins inside.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    Some(dir)
 }
 
 #[cfg(test)]
