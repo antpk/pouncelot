@@ -68,6 +68,8 @@ fn qmp_send(qmp: &mut BufReader<TcpStream>, json: &str) -> String {
 struct Guest {
     child: Child,
     spice_port: u16,
+    /// The SPICE Unix socket the guest listens on, when it booted on one.
+    spice_socket: Option<PathBuf>,
     qmp: BufReader<TcpStream>,
     commands: TcpStream,
     dir: TempDir,
@@ -99,9 +101,22 @@ impl Guest {
         Guest::start_with_devices(spice_options, &["qemu-xhci", "usb-tablet"])
     }
 
+    /// Boot the guest with SPICE on a Unix socket in its temp dir and the
+    /// given `-device` values (plan task 3b).
+    #[cfg(unix)]
+    fn start_on_socket(devices: &[&str]) -> Guest {
+        Guest::start_inner(DEFAULT_SPICE_OPTIONS, devices, true)
+    }
+
     /// Boot the guest with the given `-device` values in place of the
     /// usual xhci and tablet (story 10.5, task 6a).
     fn start_with_devices(spice_options: &str, devices: &[&str]) -> Guest {
+        Guest::start_inner(spice_options, devices, false)
+    }
+
+    /// The shared boot. `unix_socket` puts the text between `-spice ` and
+    /// the options on a Unix socket in the temp dir instead of a port.
+    fn start_inner(spice_options: &str, devices: &[&str], unix_socket: bool) -> Guest {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let kernel = manifest.join("tests/guest/out/vmlinuz");
         let initrd = manifest.join("tests/guest/out/initrd");
@@ -158,10 +173,17 @@ impl Guest {
         for device in devices {
             cmd.arg("-device").arg(*device);
         }
+        let socket = dir.path().join("spice.sock");
+        // The text between `-spice ` and the options: a Unix socket or a port.
+        let spice_prefix = if unix_socket {
+            format!("unix=on,addr={},", socket.display())
+        } else {
+            format!("port={spice_port},addr=127.0.0.1,")
+        };
         let mut child = cmd
             .args([
                 "-spice",
-                format!("port={spice_port},addr=127.0.0.1,{spice_options}").as_str(),
+                format!("{spice_prefix}{spice_options}").as_str(),
                 "-qmp",
                 format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off").as_str(),
             ])
@@ -204,6 +226,7 @@ impl Guest {
         Guest {
             child,
             spice_port,
+            spice_socket: unix_socket.then_some(socket),
             qmp,
             commands: connect(cmd_port, Duration::from_secs(10)),
             dir,
@@ -272,14 +295,22 @@ impl Guest {
     fn connect(&self) -> SpiceProvider {
         SpiceProvider::connect(SpiceTarget {
             host: "127.0.0.1".to_string(),
-            endpoint: Endpoint::Tcp {
-                port: Some(self.spice_port),
-                tls_port: None,
-            },
+            endpoint: self.endpoint(),
             password: None,
             ca_file: None,
             max_fps: 30,
         })
+    }
+
+    /// The guest's SPICE endpoint: its Unix socket, or its TCP port.
+    fn endpoint(&self) -> Endpoint {
+        match &self.spice_socket {
+            Some(path) => Endpoint::Unix(path.clone()),
+            None => Endpoint::Tcp {
+                port: Some(self.spice_port),
+                tls_port: None,
+            },
+        }
     }
 
     /// A [`SpiceProvider`] with an input slot against this guest (story
@@ -287,7 +318,16 @@ impl Guest {
     fn connect_with_input(&self) -> (SpiceProvider, Arc<InputSlot>, u64) {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
-        let provider = self.connect_with_slot(self.spice_port, Arc::clone(&slot), gen);
+        let provider = SpiceProvider::connect_with_input(
+            SpiceTarget {
+                host: "127.0.0.1".to_string(),
+                endpoint: self.endpoint(),
+                password: None,
+                ca_file: None,
+                max_fps: 30,
+            },
+            Some((Arc::clone(&slot), gen)),
+        );
         (provider, slot, gen)
     }
 
@@ -1704,4 +1744,99 @@ fn m3_the_mode_follows_a_removed_and_added_tablet() {
     let lines = input_lines(&guest, from);
     assert!(lines.len() == 2 && lines[0].starts_with("ABS 0 81"), "{lines:?}");
     send_and_expect(&guest, &slot, gen, &[(&[buttons(1), buttons(0)], &["KEY 272 1", "KEY 272 0"])]);
+}
+
+/// A relay from a second Unix socket to `target`, for u2 (task 3b).
+/// The accept and copy threads end with the test process, as [`Relay`]'s.
+#[cfg(unix)]
+struct UnixRelay {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl UnixRelay {
+    fn start(target: PathBuf) -> Self {
+        let path = target.with_file_name("relay.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the relay");
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                let Ok(server) = std::os::unix::net::UnixStream::connect(&target) else { continue };
+                // SPICE opens one connection per channel; the duped fds
+                // keep each pair alive until one side ends.
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let mut from = from.try_clone().expect("clone");
+                    let mut to = to.try_clone().expect("clone");
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                    });
+                }
+            }
+        });
+        Self { path }
+    }
+}
+
+/// U1 (plan task 3b): a SPICE session over a Unix socket against real
+/// QEMU streams frames, brings an input slot online as Absolute, carries
+/// a key and a pointer position, and ends with the guest.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+#[cfg(unix)]
+fn u1_a_socket_session_streams_input_and_ends_with_the_guest() {
+    let mut guest = Guest::start_on_socket(TABLET);
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+    let (mut provider, slot, gen) = guest.connect_with_input();
+    assert!(!frames_for(&mut provider, Duration::from_secs(2)).is_empty());
+
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+    send_and_expect(&guest, &slot, gen, &[(
+        &[RemoteInput::Key { code: 0x1e, down: true }, RemoteInput::Key { code: 0x1e, down: false }],
+        &["KEY 30 1", "KEY 30 0"],
+    )]);
+
+    // A pointer position arrives as absolute axes; the exact values
+    // depend on the shown size, so any ABS line counts.
+    let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+    slot.try_send(gen, RemoteInput::Pointer { x: 256, y: 192, ref_w: 1024, ref_h: 768 }).expect("sent");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while input_lines(&guest, from).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let lines = input_lines(&guest, from);
+    assert!(lines.iter().any(|l| l.starts_with("ABS ")), "no absolute position: {lines:?}");
+
+    guest.child.kill().expect("kill qemu");
+    let _ = guest.child.wait();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !provider.is_end_of_stream() {
+        assert!(Instant::now() < deadline, "the session went on after qemu died");
+        let _ = provider.next_frame_rgba();
+    }
+    assert!(
+        matches!(provider.last_error(), Some(SpiceError::ConnectionLost { .. }))
+            || provider.last_error().is_none(),
+        "unexpected end: {:?}",
+        provider.last_error()
+    );
+}
+
+/// U2 (plan task 3b): the same guest through a relay from a second
+/// Unix socket to the QEMU socket: a frame arrives.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+#[cfg(unix)]
+fn u2_a_unix_relay_forwards_frames() {
+    let guest = Guest::start_on_socket(TABLET);
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+    let relay = UnixRelay::start(guest.spice_socket.clone().expect("the guest has a socket"));
+    let mut provider = SpiceProvider::connect(SpiceTarget {
+        host: "guest".to_string(),
+        endpoint: Endpoint::Unix(relay.path.clone()),
+        password: None,
+        ca_file: None,
+        max_fps: 30,
+    });
+    assert!(!frames_for(&mut provider, Duration::from_secs(2)).is_empty());
 }
