@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 
+#[cfg(target_os = "linux")]
 mod appimage_env;
 mod network_feed;
 mod driver_feed;
@@ -2876,6 +2877,7 @@ fn main() {
     // Keep the SPICE library's GLib and GStreamer off host-system plugins
     // inside the AppImage. First statement: it changes the environment, and
     // that is only safe before the logger and any thread exist.
+    #[cfg(target_os = "linux")]
     appimage_env::apply();
 
     // Initialize logging, dropping the records that carry a console

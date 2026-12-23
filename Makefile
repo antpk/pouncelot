@@ -13,7 +13,7 @@ define ensure_volume
 endef
 
 .PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes submodules \
-	native-check native-test native-build native-release
+	native-check native-test native-build native-release check-windows check-macos
 
 # Native (host) builds — for hosts with rustup and the system FFmpeg 9.x
 # (libavcodec.so.63). System pkg-config and the default linker path find it;
@@ -39,6 +39,21 @@ native-build: submodules
 
 native-release: submodules
 	$(NATIVE_ENV) cargo build --release
+
+# Other systems, checked from Linux without installing system packages; needs
+# `rustup target add` for the targets named here. check-windows compiles and
+# links every program, tests included; the first run downloads about 250 MB of
+# libraries (scripts/fetch-windows-libs.sh). check-macos covers only the
+# crates without C libraries: the others need Apple's SDK.
+check-windows: submodules
+	CARGO_TARGET_DIR=target/windows CARGO_PROFILE_DEV_DEBUG=0 \
+		scripts/cargo-windows.sh test --locked --workspace --no-run
+
+check-macos:
+	for target in x86_64-apple-darwin aarch64-apple-darwin; do \
+		CARGO_TARGET_DIR=target/macos cargo check --locked --target $$target \
+			-p pouncelot-config -p remote_input -p input_forwarder -p device_manager || exit 1; \
+	done
 
 build:
 	podman build -t pouncelot-build .

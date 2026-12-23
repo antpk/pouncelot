@@ -70,6 +70,24 @@ Yes.
 | Windows, `-msvc` | Needs Microsoft's SDK and libraries we would build ourselves | as above |
 | macOS, either processor | Only crates without C code can be checked. The rest compiles C against Apple's SDK, which is licensed for Apple hardware | A Mac, over SSH, or a GitHub macOS runner |
 
+### Result of story 1.1 (2026-12-23): yes, everything links
+
+`make check-windows` compiles and links the whole workspace, `pouncelot.exe` and all test programs included. No code of our own failed to compile; every problem was in finding libraries. Nothing has been run on Windows yet. A full build takes about a minute on this workstation. `make check-macos` passes for `pouncelot-config`, `remote_input`, `input_forwarder` and `device_manager`. A deliberate Linux-only call in `device_manager` fails both.
+
+What each build script needed (`scripts/cargo-windows.sh` and `scripts/windows-tools/`):
+
+| What | Problem | Answer |
+|---|---|---|
+| MSYS2 packages | 188 with all dependencies | 146 pinned with checksums in `scripts/windows-libs.lock`, without GTK, Vala, Graphviz and the compilers. 250 MB to download, 1.3 GB unpacked |
+| pkg-config | The `.pc` files name `/clang64` | The fetch script rewrites them |
+| ffmpeg-sys-next | Its check program for this computer picks up Windows' C headers | A folder with only FFmpeg's headers, named in FFmpeg's `.pc` files |
+| bindgen | `windows.h` pulls in clang's AMX headers; the type written for them does not compile | Their include guards are defined beforehand |
+| clang | This computer has no Windows compiler runtime | A resource folder that pairs clang's headers with MSYS2's runtime, under both names of the target |
+| cmake crate | Uses `cc` when there is a toolchain file, and retries forever when the resource compiler differs from its own guess | The toolchain file names the compilers, and the wrappers carry the usual mingw names |
+| moonlight_sys | Linked `pthread` and `m` | `ws2_32` and `winmm` on Windows |
+
+The programs need 141 of the DLLs, 174 MB (`scripts/windows-dlls.sh` lists them). A smaller FFmpeg would cut most of that; epic 2 decides.
+
 GitHub runners: the repository is private, so minutes come from the account's monthly allowance. Third-party price lists give about $0.010 a minute for Windows and $0.062 for macOS; check GitHub's own page before relying on this. GitHub retires its last Intel macOS runner (`macos-15-intel`) in autumn 2027.
 
 ## Reviews

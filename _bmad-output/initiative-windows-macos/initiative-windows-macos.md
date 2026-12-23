@@ -54,6 +54,8 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 - **D5 — Signing (later, epics 2 and 3):** without paid certificates, Windows and macOS warn on first start. Recommended: unsigned while only the owner uses it.
 - **D6 — What comes first:** epic 1 here, or story 1 of epic 11 (one interface for RDP and the other sources)? Both change the start code in `cli_interface`, so not at the same time. Recommended: epic 1 here first, since it is smaller and epic 11 is then written portable from the start.
 
+Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: the owner looks into renting a Mac. D4 and D5 are open.
+
 ## Design choices
 
 - **Windows toolchain: `x86_64-pc-windows-gnullvm` with MSYS2 CLANG64 libraries.** All the C libraries exist there in the versions we already use, both sides use the same C runtime, and clang and lld build it from Linux. Not `-gnu`: its C runtime differs from MSYS2's. Not MSVC: no ready GLib and spice-gtk set. Story 1.1 proves it.
@@ -77,3 +79,4 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 
 - 2026-12-23: created. Research: `research-platform-readiness.md`. The order "network sources first" was checked, not assumed.
 - 2026-12-23: revised after two reviews: Windows toolchain changed to gnullvm, epic 1 split into smaller tickets with corrected order, secrets fail closed on Windows until story 2.10.
+- 2026-12-23: stories 1.1, 1.13, 1.14 (all but the AppImage) and 1.16 done: the whole workspace links for Windows. Result in the research file.

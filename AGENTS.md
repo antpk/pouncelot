@@ -23,6 +23,7 @@ Pouncelot (called Project X until December 2026): Linux capture utility — V4L2
 - On my-workstation (this workstation) both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release` rather than plain `cargo` — the targets write to `target/host/` so native and container output never mix. Both link the system FFmpeg 9.x (`ffmpeg-next` 9.1); the AUR `ffmpeg7.1` side install is no longer needed.
 - Run `make build` once first; the other targets run in the `pouncelot-build` image (Arch Linux base, matching SteamOS and its FFmpeg 9.x).
 - Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
+- After touching code that is specific to one system, or a dependency, run `make check-windows` (links everything for Windows, about a minute) and `make check-macos`; both run on this workstation and install nothing.
 - Run tests single-threaded — windowing state is shared (`make test` does this). Tests that open windows need Xvfb (`DISPLAY=:99`) and `env_logger::init()`; `make test-windowing` runs only the windowing crate.
 - Real-camera tests: `make dev-test ARGS="<test>"` (mounts `/dev/video0`); never mock hardware.
 - GitHub CI runs `make ci-local` (clippy errors and all tests, in the project image) and builds the AppImage. Neither checks formatting or clippy warnings: both have a backlog, so never run `cargo fmt` over whole files as part of other work.

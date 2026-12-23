@@ -68,10 +68,15 @@ fn main() {
     probe_and_link("openssl");
     probe_and_link("expat");
 
-    // enet and moonlight-common-c spawn threads and use libm; link them so
-    // the final binary resolves pthread_create/maths symbols on all targets.
-    println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=m");
+    // enet and moonlight-common-c use sockets, timers, threads and maths; link
+    // the system libraries that have them so the final binary resolves them.
+    let system_libs: &[&str] = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => &["ws2_32", "winmm"],
+        _ => &["pthread", "m"],
+    };
+    for lib in system_libs {
+        println!("cargo:rustc-link-lib={lib}");
+    }
 
     generate_bindings(&header, &out_dir);
 }

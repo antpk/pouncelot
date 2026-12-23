@@ -12,7 +12,9 @@
 //! `config.yaml` and `state.yaml` are always under `$HOME/.config`, while the
 //! GameStream identity and the telemetry log follow `$XDG_CONFIG_HOME`.
 
-use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Once;
 
 use log::warn;
@@ -29,6 +31,7 @@ pub const APP_ID: &str = "pouncelot";
 pub const APP_NAME: &str = "Pouncelot";
 
 /// The folder name used while the app was called Project X.
+#[cfg(any(unix, test))]
 pub(crate) const OLD_APP_DIR: &str = "project-x";
 
 /// The default path for the device configuration file.

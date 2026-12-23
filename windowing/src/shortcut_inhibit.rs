@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use log::{debug, info, warn};
+use log::{debug, warn};
 use winit::window::Window;
 
 /// The compositor-facing half. Calls are made only on state changes.
@@ -113,7 +113,7 @@ fn platform_backend(window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, Str
             let backend = unsafe {
                 wayland::WaylandBackend::bind(display.display, surface.surface, window.clone())
             }?;
-            info!(
+            log::info!(
                 "Bound zwp_keyboard_shortcuts_inhibit_manager_v1 ({} seat(s))",
                 backend.seat_count()
             );

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# clang for Windows with the libraries in $WINDOWS_LIBS (set by cargo-windows.sh).
+# The -gcc and -g++ names are the ones build tools expect of a Windows compiler.
+set -euo pipefail
+compiler=clang
+[[ "$0" == *++ ]] && compiler=clang++
+exec "$compiler" --target=x86_64-w64-mingw32 --sysroot="$WINDOWS_LIBS" \
+    -resource-dir "$WINDOWS_LIBS/../clang-resources" \
+    -fuse-ld=lld -rtlib=compiler-rt -unwindlib=libunwind -stdlib=libc++ \
+    -Wno-unused-command-line-argument "$@"
