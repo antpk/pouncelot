@@ -146,6 +146,15 @@ input:
   # caught locally only while KVM forwarding is off. Needs an app restart.
   settings_key: "F12"
 
+  # How control (KVM forwarding) is started and stopped.
+  # Choices: hold_right_ctrl (default), hold_mouse_buttons, triple_right_ctrl.
+  kvm_gesture: hold_right_ctrl
+
+  # Seconds a hold gesture must be held before control toggles
+  # (0.3-5 seconds, default 1.0). Only the two hold gestures use it; the
+  # 3-press gesture uses the per-source toggle window instead.
+  kvm_hold_seconds: 1.0
+
   # Numeric key feed switching (0-9 keys)
   numeric_keys:
     enabled: true

@@ -483,6 +483,8 @@ mod tests {
             settings_key: "Shift+F11".to_string(),
             cursor_dot: false,
             cursor_dot_in_kvm: true,
+            kvm_gesture: pouncelot_config::KvmGesture::TripleRightCtrl,
+            kvm_hold_seconds: 2.5,
         };
         let runtime = InputConfig::from_app(app_config);
         assert_eq!(runtime.edge_detection.edge_width, 50);

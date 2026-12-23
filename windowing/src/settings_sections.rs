@@ -12,7 +12,10 @@
 //! does not move and the panel does not close. Esc cancels only the capture.
 
 use egui::{Color32, FontId, RichText, Vec2};
-use pouncelot_config::{normalize_key_binding, AppConfig, Edge, FieldError, InputConfig};
+use pouncelot_config::{
+    normalize_key_binding, AppConfig, Edge, FieldError, InputConfig, KVM_HOLD_SECONDS_RANGE,
+    KvmGesture,
+};
 use winit::keyboard::KeyCode;
 
 use crate::input::ModifiersState;
@@ -562,6 +565,15 @@ fn binding_row(
     ui.end_row();
 }
 
+/// The settings-panel label of a control gesture, as the combo shows it.
+pub fn kvm_gesture_label(g: KvmGesture) -> &'static str {
+    match g {
+        KvmGesture::HoldRightCtrl => "Hold Right Ctrl",
+        KvmGesture::HoldMouseButtons => "Hold both mouse buttons",
+        KvmGesture::TripleRightCtrl => "Press Right Ctrl 3 times",
+    }
+}
+
 /// Hotkeys, key mapping notes, edge detection and the pulse indicator.
 pub fn render_input(
     ui: &mut egui::Ui,
@@ -585,12 +597,47 @@ pub fn render_input(
             ui.label(text(s, "Number keys"));
             ui.label(RichText::new("1\u{2013}9, 0 map to sources 1\u{2013}10").size(21.0 * s).color(OVERLAY_TEXT_DIM));
             ui.end_row();
-            ui.label(text(s, "KVM toggle window"));
-            ui.label(
-                RichText::new("Set per source under Sources > KVM")
-                    .size(21.0 * s)
-                    .color(OVERLAY_TEXT_DIM),
-            );
+            ui.label(text(s, "Start / stop control"));
+            egui::ComboBox::from_id_salt("settings-kvm-gesture")
+                .selected_text(kvm_gesture_label(config.input.kvm_gesture))
+                .show_ui(ui, |ui| {
+                    for gesture in [
+                        KvmGesture::HoldRightCtrl,
+                        KvmGesture::HoldMouseButtons,
+                        KvmGesture::TripleRightCtrl,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut config.input.kvm_gesture,
+                                gesture,
+                                kvm_gesture_label(gesture),
+                            )
+                            .changed()
+                        {
+                            c = true;
+                        }
+                    }
+                });
+            ui.end_row();
+            if config.input.kvm_gesture == KvmGesture::TripleRightCtrl {
+                ui.label(text(s, "Press window"));
+                ui.label(
+                    RichText::new("Set per source under Sources > KVM")
+                        .size(21.0 * s)
+                        .color(OVERLAY_TEXT_DIM),
+                );
+            } else {
+                ui.label(text(s, "Hold time"));
+                c |= ui
+                    .add(
+                        egui::DragValue::new(&mut config.input.kvm_hold_seconds)
+                            .range(KVM_HOLD_SECONDS_RANGE)
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .suffix(" s"),
+                    )
+                    .changed();
+            }
             ui.end_row();
 
             let e = &mut config.input.edge_detection;
@@ -922,6 +969,19 @@ mod tests {
         assert!(!run_ui(|ui| render_audio(ui, 1.0, &mut config, &[])));
         assert!(!run_ui(|ui| render_advanced(ui, 1.0, &mut config, Some(std::path::Path::new("/x/config.yaml")), &[])));
         assert_eq!(serde_yaml_ng::to_string(&config).unwrap_or_default(), before);
+    }
+
+    #[test]
+    fn kvm_gesture_labels_are_the_combo_texts() {
+        assert_eq!(kvm_gesture_label(KvmGesture::HoldRightCtrl), "Hold Right Ctrl");
+        assert_eq!(
+            kvm_gesture_label(KvmGesture::HoldMouseButtons),
+            "Hold both mouse buttons"
+        );
+        assert_eq!(
+            kvm_gesture_label(KvmGesture::TripleRightCtrl),
+            "Press Right Ctrl 3 times"
+        );
     }
 
     #[test]

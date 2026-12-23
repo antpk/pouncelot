@@ -1161,7 +1161,7 @@ pub fn render_kvm_block(
                 .num_columns(2)
                 .spacing([12.0 * s, 6.0 * s])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Toggle gesture window").size(18.0 * s));
+                    ui.label(egui::RichText::new("Press window (3 x Right Ctrl)").size(18.0 * s));
                     if ui
                         .add(
                             egui::DragValue::new(&mut kvm.toggle_window)
@@ -1294,7 +1294,7 @@ pub fn render_kvm_block(
                 });
             ui.end_row();
 
-            ui.label(egui::RichText::new("Toggle gesture window").size(18.0 * s));
+            ui.label(egui::RichText::new("Press window (3 x Right Ctrl)").size(18.0 * s));
             if ui
                 .add(
                     egui::DragValue::new(&mut kvm.toggle_window)

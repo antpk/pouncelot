@@ -165,7 +165,10 @@ devices:
 
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
   # When kvm.enabled is true, CH9329 serial port opens at startup and
-  # triple-Ctrl gesture toggles input forwarding. Defaults:
+  # holding Right Ctrl for one second toggles input forwarding (the gesture
+  # and hold time live under `input.kvm_gesture` / `input.kvm_hold_seconds`).
+  # `toggle_window` is only used by the 3-press gesture
+  # (`input.kvm_gesture: triple_right_ctrl`). Defaults:
   #   baud_rate=9600, toggle_window=1.0s, default_mode="relative".
   # Omit the `kvm` block entirely or set enabled=false for see-only mode.
   - name: "KVM Target"
@@ -3329,6 +3332,8 @@ fn main() {
         },
         cursor_dot: config.input.cursor_dot,
         cursor_dot_in_kvm: config.input.cursor_dot_in_kvm,
+        kvm_gesture: config.input.kvm_gesture,
+        kvm_hold_seconds: config.input.kvm_hold_seconds,
     };
     let device_count = config.devices.len();
 

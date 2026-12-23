@@ -25,7 +25,8 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, GameStreamCodec, SourceKind, YuvColorMatrix, YuvColorRange,
+    AppConfig, ConfigDevice, GameStreamCodec, KVM_HOLD_SECONDS_RANGE, SourceKind, YuvColorMatrix,
+    YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -35,7 +36,8 @@ use crate::feed_menu::{FeedInfo, FeedKind};
 pub enum LiveChange {
     /// `input.feed_menu_key`, `app_menu_key` or `settings_key`.
     Hotkeys,
-    /// Numeric keys, cycling keys, edge detection, pulse confirmation.
+    /// Numeric keys, cycling keys, edge detection, pulse confirmation, and
+    /// the control gesture (`input.kvm_gesture`, `input.kvm_hold_seconds`).
     InputRouting,
     /// `input.cursor_dot`, `input.cursor_dot_in_kvm`.
     CursorDot,
@@ -244,6 +246,11 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
     ri.pulse_confirmation = ni.pulse_confirmation.clone();
     ri.cursor_dot = ni.cursor_dot;
     ri.cursor_dot_in_kvm = ni.cursor_dot_in_kvm;
+    ri.kvm_gesture = ni.kvm_gesture;
+    // Only a hold time inside the accepted range becomes the baseline.
+    if KVM_HOLD_SECONDS_RANGE.contains(&ni.kvm_hold_seconds) {
+        ri.kvm_hold_seconds = ni.kvm_hold_seconds;
+    }
 
     // ---- window: only the screenshot folder is read at use ----
     merged.window.screenshot_directory = new.window.screenshot_directory.clone();
@@ -346,8 +353,8 @@ fn live_changes(running: &AppConfig, merged: &AppConfig, sources_live: bool) -> 
     {
         live.push(LiveChange::Hotkeys);
     }
-    if (&r.numeric_keys, &r.cycling, &r.edge_detection, &r.pulse_confirmation)
-        != (&m.numeric_keys, &m.cycling, &m.edge_detection, &m.pulse_confirmation)
+    if (&r.numeric_keys, &r.cycling, &r.edge_detection, &r.pulse_confirmation, r.kvm_gesture, r.kvm_hold_seconds)
+        != (&m.numeric_keys, &m.cycling, &m.edge_detection, &m.pulse_confirmation, m.kvm_gesture, m.kvm_hold_seconds)
     {
         live.push(LiveChange::InputRouting);
     }
@@ -1024,6 +1031,29 @@ mod tests {
     }
 
     #[test]
+    fn kvm_gesture_and_hold_time_are_live() {
+        let mut new = base();
+        new.input.kvm_gesture = pouncelot_config::KvmGesture::HoldMouseButtons;
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::InputRouting]);
+        assert!(p.restart_reasons.is_empty());
+
+        let mut new = base();
+        new.input.kvm_hold_seconds = 2.5;
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::InputRouting]);
+        assert!(p.restart_reasons.is_empty());
+
+        // An out-of-range hold time is not taken over live; it stays pending
+        // (a restart reason), like every unclassified field.
+        let mut new = base();
+        new.input.kvm_hold_seconds = 9.0;
+        let merged = merge_live_with(&base(), &new, false);
+        assert_eq!(merged.input.kvm_hold_seconds, 1.0);
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
+    }
+
+    #[test]
     fn screenshot_directory_is_live_other_window_fields_restart() {
         let mut new = base();
         new.window.screenshot_directory = Some("/tmp/shots".into());
@@ -1452,6 +1482,7 @@ mod tests {
         let pouncelot_config::InputConfig {
             numeric_keys: _, cycling: _, edge_detection: _, pulse_confirmation: _,
             feed_menu_key: _, app_menu_key: _, settings_key: _, cursor_dot: _, cursor_dot_in_kvm: _,
+            kvm_gesture: _, kvm_hold_seconds: _,
         } = pouncelot_config::InputConfig::default();
     }
 
