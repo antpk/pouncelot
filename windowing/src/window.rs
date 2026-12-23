@@ -364,6 +364,8 @@ pub struct WindowManager {
     /// Until when a left press is the second click of a double click on the
     /// bar's "Control" (see [`Self::swallow_second_click`]).
     swallow_press_until: Option<Instant>,
+    /// Where that click was (physical pixels).
+    swallow_press_at: Option<(f32, f32)>,
     /// The next left release belongs to a press the source never got.
     swallow_release: bool,
     /// KVM forwarding was Active when the panel opened and must be restored
@@ -489,6 +491,7 @@ impl WindowManager {
             bar_press: BarPress::None,
             egui_buttons_down: [false; EGUI_BUTTONS.len()],
             swallow_press_until: None,
+            swallow_press_at: None,
             swallow_release: false,
             panel_resume_kvm: false,
         }
@@ -1370,12 +1373,12 @@ impl WindowManager {
         if !focused {
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
-            // The release of a press on the bar may go elsewhere: a later
-            // move must not start a drag.
+            // The release of a pressed button may go elsewhere: a later move
+            // must not start a drag, and a later release is no click.
             if matches!(self.bar_press, BarPress::Down(_)) {
                 self.bar_press = BarPress::None;
-                self.release_egui_buttons();
             }
+            self.release_egui_buttons();
         }
         self.sync_shortcut_inhibit();
     }
@@ -1891,7 +1894,13 @@ impl WindowManager {
             return false;
         }
         if pressed {
-            self.swallow_release = self.swallow_press_until.take().is_some_and(|until| now < until);
+            // Only during control, and only where the first click was.
+            let near = match (self.swallow_press_at, self.last_mouse_pos) {
+                (Some((ax, ay)), Some((x, y))) => (x - ax).hypot(y - ay) <= SECOND_CLICK_DISTANCE,
+                (at, pos) => at == pos,
+            };
+            let soon = self.swallow_press_until.take().is_some_and(|until| now < until);
+            self.swallow_release = soon && near && self.kvm_active_state();
             return self.swallow_release;
         }
         std::mem::take(&mut self.swallow_release)
@@ -4561,8 +4570,11 @@ impl WindowAppHandler {
                 if self.wm.can_control() {
                     // Pressed again before this frame: that release is not
                     // the source's.
-                    self.wm.swallow_release = self.wm.egui_buttons_down[egui::PointerButton::Primary as usize];
-                    self.wm.swallow_press_until = Some(Instant::now() + SECOND_CLICK_WINDOW);
+                    let pressed_again = self.wm.egui_buttons_down[egui::PointerButton::Primary as usize];
+                    self.wm.swallow_release = pressed_again;
+                    self.wm.swallow_press_until =
+                        (!pressed_again).then(|| Instant::now() + SECOND_CLICK_WINDOW);
+                    self.wm.swallow_press_at = self.wm.last_mouse_pos;
                     self.wm.set_kvm_state(KvmState::Active);
                 }
             }
@@ -4964,8 +4976,9 @@ impl WindowAppHandler {
                 // (updated by ModifiersChanged events above)
                 let modifiers = self.wm.input_manager.modifiers();
 
+                let hotkey = hotkey.unwrap_or(code);
                 // Check for Ctrl+S shortcut → screenshot
-                if code == winit::keyboard::KeyCode::KeyS && modifiers.control_key() {
+                if hotkey == winit::keyboard::KeyCode::KeyS && modifiers.control_key() {
                     let ts = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis())
@@ -4999,7 +5012,6 @@ impl WindowAppHandler {
                     Key::Character(ch) => Some(ch.as_str()),
                     _ => None,
                 };
-                let hotkey = hotkey.unwrap_or(code);
                 if let Some(input_event) = self.wm.input_manager_mut().process_key(hotkey, modifiers, text) {
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         match input_event {
@@ -5801,6 +5813,9 @@ const EGUI_BUTTONS: [egui::PointerButton; 3] =
 
 /// How soon after a click on "Control" a left press is its second click.
 const SECOND_CLICK_WINDOW: Duration = Duration::from_millis(300);
+
+/// And how near to it, in physical pixels.
+const SECOND_CLICK_DISTANCE: f32 = 16.0;
 
 /// How long the full screen key stays ignored after its last event when its
 /// release never arrives.
@@ -11633,6 +11648,44 @@ mod tests {
         let late = Instant::now() + Duration::from_millis(300);
         assert!(!app.wm.swallow_second_click(true, true, late));
         assert!(!app.wm.swallow_second_click(true, false, late));
+    }
+
+    #[test]
+    fn only_a_second_click_on_control_is_swallowed() {
+        let clicked = |down_again: bool| {
+            let mut app = app_with_bar();
+            app.wm.last_mouse_pos = Some((550.0, 30.0));
+            app.wm.egui_buttons_down[egui::PointerButton::Primary as usize] = down_again;
+            assert!(app.handle_bar_click(egui::pos2(550.0, 30.0)));
+            app.wm
+        };
+        let now = Instant::now();
+        // Already pressed again when control began: a third click is real.
+        let mut wm = clicked(true);
+        assert!(wm.swallow_second_click(true, false, now));
+        assert!(!wm.swallow_second_click(true, true, now));
+        // Elsewhere, or after control stopped, it is a click of its own.
+        let mut wm = clicked(false);
+        wm.last_mouse_pos = Some((550.0, 300.0));
+        assert!(!wm.swallow_second_click(true, true, now));
+        let mut wm = clicked(false);
+        wm.set_kvm_state(KvmState::Passive);
+        assert!(!wm.swallow_second_click(true, true, now));
+        assert!(!wm.swallow_second_click(true, false, now));
+    }
+
+    #[test]
+    fn losing_focus_forgets_a_press_anywhere() {
+        let ctx = egui::Context::default();
+        let mut wm = app_with_bar().wm;
+        wm.set_focused(true);
+        let quit = egui::pos2(950.0, 30.0);
+        button(&mut wm, true, quit);
+        wm.set_focused(false);
+        wm.set_focused(true);
+        button(&mut wm, false, quit);
+        assert_eq!(clicks(&mut wm, &ctx, 0.0), (false, false));
+        assert!(!ctx.input(|i| i.pointer.any_down()));
     }
 
     #[test]
