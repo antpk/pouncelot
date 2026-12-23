@@ -63,6 +63,19 @@ pub enum NetworkFeedStatus {
     /// Connected, but the machine is not showing a picture (story 10,
     /// row S13): the session is kept, the user checks the machine.
     NoPicture,
+    /// The VM is stopped. The capture thread asks again.
+    VmStopped,
+    /// The VM is paused. The capture thread asks again.
+    VmPaused,
+    /// Another viewer holds the console. The capture thread asks again.
+    ConsoleInUse,
+    /// The console keeps closing soon after its picture. The capture
+    /// thread parks.
+    ConsoleKeepsClosing,
+    /// The server has no such VM. The capture thread parks.
+    VmNotFound,
+    /// Incus refused access. The capture thread parks.
+    IncusRefused,
     /// A previous session died; the capture thread is waiting out the
     /// current backoff delay before the next attempt.
     Reconnecting {
@@ -103,6 +116,12 @@ impl NetworkFeedStatus {
                 "Connection keeps closing — another viewer may be using this screen".to_string()
             }
             Self::NoPicture => "Connected — the machine is not showing a picture".to_string(),
+            Self::VmStopped => "VM is stopped".to_string(),
+            Self::VmPaused => "VM is paused".to_string(),
+            Self::ConsoleInUse => "Console is in use by another viewer".to_string(),
+            Self::ConsoleKeepsClosing => "Console keeps closing".to_string(),
+            Self::VmNotFound => "VM not found".to_string(),
+            Self::IncusRefused => "Incus refused access".to_string(),
             Self::Reconnecting {
                 attempt,
                 retry_in_secs,
@@ -208,6 +227,21 @@ mod tests {
                 NetworkFeedStatus::NoPicture,
                 "Connected — the machine is not showing a picture",
             ),
+        ];
+        for (status, expected) in table {
+            assert_eq!(status.display(), expected, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn incus_statuses_display() {
+        let table: [(NetworkFeedStatus, &str); 6] = [
+            (NetworkFeedStatus::VmStopped, "VM is stopped"),
+            (NetworkFeedStatus::VmPaused, "VM is paused"),
+            (NetworkFeedStatus::ConsoleInUse, "Console is in use by another viewer"),
+            (NetworkFeedStatus::ConsoleKeepsClosing, "Console keeps closing"),
+            (NetworkFeedStatus::VmNotFound, "VM not found"),
+            (NetworkFeedStatus::IncusRefused, "Incus refused access"),
         ];
         for (status, expected) in table {
             assert_eq!(status.display(), expected, "{status:?}");

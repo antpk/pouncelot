@@ -248,9 +248,12 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
         // Story 10 row S13: connected but no picture — the session is
         // kept, so it shares the Connecting blue, not the failure red.
-        NetworkFeedStatus::Connecting | NetworkFeedStatus::NoPicture => {
-            Color32::from_rgb(120, 180, 255)
-        }
+        // The Incus states the capture thread asks again about wait too.
+        NetworkFeedStatus::Connecting
+        | NetworkFeedStatus::NoPicture
+        | NetworkFeedStatus::VmStopped
+        | NetworkFeedStatus::VmPaused
+        | NetworkFeedStatus::ConsoleInUse => Color32::from_rgb(120, 180, 255),
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
         // Plan E1/E2: the host wants a password this source has none of.
         // Not a hard failure — nothing was refused, the credential is
@@ -266,7 +269,10 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         | NetworkFeedStatus::PasswordLoginUnavailable { .. }
         | NetworkFeedStatus::CertificateNotTrusted
         | NetworkFeedStatus::EncryptionRequired
-        | NetworkFeedStatus::ScreenBusy => Color32::from_rgb(255, 90, 90),
+        | NetworkFeedStatus::ScreenBusy
+        | NetworkFeedStatus::ConsoleKeepsClosing
+        | NetworkFeedStatus::VmNotFound
+        | NetworkFeedStatus::IncusRefused => Color32::from_rgb(255, 90, 90),
     }
 }
 
@@ -2781,6 +2787,24 @@ mod tests {
             assert!(
                 rendered_circles(&overlay).is_empty(),
                 "{label} must not draw a spinner"
+            );
+        }
+    }
+
+    #[test]
+    fn incus_statuses_colour() {
+        for (status, like) in [
+            (NetworkFeedStatus::VmStopped, NetworkFeedStatus::NoPicture),
+            (NetworkFeedStatus::VmPaused, NetworkFeedStatus::NoPicture),
+            (NetworkFeedStatus::ConsoleInUse, NetworkFeedStatus::NoPicture),
+            (NetworkFeedStatus::ConsoleKeepsClosing, NetworkFeedStatus::ScreenBusy),
+            (NetworkFeedStatus::VmNotFound, NetworkFeedStatus::ScreenBusy),
+            (NetworkFeedStatus::IncusRefused, NetworkFeedStatus::ScreenBusy),
+        ] {
+            assert_eq!(
+                network_status_color(&status),
+                network_status_color(&like),
+                "{status:?}"
             );
         }
     }
