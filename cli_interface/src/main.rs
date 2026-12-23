@@ -2669,6 +2669,38 @@ fn run_pair(args: &[String]) -> i32 {
     }
 }
 
+/// True for a tungstenite target at a level below Info; targets below
+/// count with "::" (task 1d-3).
+fn quiet(target: &str, level: log::Level) -> bool {
+    let tungstenite = target == "tungstenite"
+        || target == "tokio_tungstenite"
+        || target.starts_with("tungstenite::")
+        || target.starts_with("tokio_tungstenite::");
+    tungstenite && matches!(level, log::Level::Debug | log::Level::Trace)
+}
+
+/// A logger that drops the records `quiet` flags, so a console secret
+/// never reaches the log whatever RUST_LOG says (task 1d-3).
+struct QuietLogger {
+    inner: env_logger::Logger,
+}
+
+impl log::Log for QuietLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        !quiet(metadata.target(), metadata.level()) && self.inner.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !quiet(record.target(), record.level()) {
+            self.inner.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
 /// Main entry point for the Pouncelot application.
 ///
 /// # Flow
@@ -2692,8 +2724,12 @@ fn main() {
     // that is only safe before the logger and any thread exist.
     appimage_env::apply();
 
-    // Initialize logging
-    env_logger::init();
+    // Initialize logging, dropping the records that carry a console
+    // secret whatever RUST_LOG says (task 1d-3).
+    let inner = env_logger::Builder::from_default_env().build();
+    if log::set_boxed_logger(Box::new(QuietLogger { inner })).is_ok() {
+        log::set_max_level(log::LevelFilter::Trace);
+    }
     info!("Pouncelot — GPU-Accelerated Frame Pipeline");
 
     let args: Vec<String> = std::env::args().collect();
@@ -3575,6 +3611,28 @@ fn main() {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn test_quiet_drops_tungstenite_below_info() {
+        // (target, level, quiet?) as a table; everything below a
+        // tungstenite target counts with "::".
+        let rows = [
+            ("tungstenite", log::Level::Trace, true),
+            ("tungstenite", log::Level::Debug, true),
+            ("tungstenite", log::Level::Info, false),
+            ("tungstenite", log::Level::Warn, false),
+            ("tungstenite", log::Level::Error, false),
+            ("tokio_tungstenite", log::Level::Trace, true),
+            ("tungstenite::handshake::client", log::Level::Trace, true),
+            ("tokio_tungstenite::client_async", log::Level::Debug, true),
+            ("tungstenite_other", log::Level::Trace, false),
+            ("tokio_tungstenite_x", log::Level::Trace, false),
+            ("other", log::Level::Trace, false),
+        ];
+        for (target, level, expected) in rows {
+            assert_eq!(quiet(target, level), expected, "for {target} at {level}");
+        }
+    }
 
     #[test]
     fn test_resolve_config_path_default() {
