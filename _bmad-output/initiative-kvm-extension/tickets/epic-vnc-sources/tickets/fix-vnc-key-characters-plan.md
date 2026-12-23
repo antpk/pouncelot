@@ -1,7 +1,7 @@
 ---
 title: 'VNC: accents, AltGr, Caps Lock and keypad send the right key'
 type: bugfix
-ticket: 3
+ticket: ''
 created: '2026-12-22'
 status: ready
 baseline_revision: ''
