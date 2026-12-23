@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use fake_incus::{DataMode, FakeIncus, FakeVm};
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use incus_client::tls::client_config;
 use tokio_tungstenite::{tungstenite::{Bytes, Message}, WebSocketStream};
 
@@ -283,6 +284,120 @@ async fn a_percent_encoded_name_finds_its_instance() {
         .await
         .expect("the console POST");
     assert_eq!(response.status(), 202);
+}
+
+#[tokio::test]
+async fn a_set_reply_answers_every_request_before_the_routing() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    fake.set_reply(Some((400, "{\"error\":\"Instance is not running\"}".to_owned())));
+    let client = client(&fake);
+    let response = client
+        .post(console_url(&fake, "test-vm"))
+        .body(CONSOLE_BODY)
+        .send()
+        .await
+        .expect("the console POST");
+    assert_eq!(response.status(), 400);
+    let body = answer_json(response).await;
+    assert_eq!(body["error"].as_str(), Some("Instance is not running"));
+    assert!(!fake.console_open());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_unix_mode_copies_bytes_and_ends_with_either_side() {
+    let dir = tempfile::tempdir().expect("the temp dir");
+    let path = dir.path().join("echo.sock");
+    let listener = tokio::net::UnixListener::bind(&path).expect("the echo socket");
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    // One echoing connection per phase: it ends when `enough` bytes
+    // went back or the peer left, then drops it and signals.
+    tokio::spawn(async move {
+        for enough in [1024 * 1024, usize::MAX] {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut written = 0usize;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                written += n;
+                if written >= enough {
+                    break;
+                }
+            }
+            drop(stream);
+            let _ = done_tx.send(());
+        }
+    });
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    open_console(&fake, &client, "test-vm").await;
+    let control = connect_ws(&fake, "op-1", "control-secret-1").await;
+    fake.set_data(DataMode::Unix(path));
+    let mut data = connect_ws(&fake, "op-1", "data-secret-1").await;
+
+    // 1 MiB there and back.
+    let chunk = vec![7u8; 64 * 1024];
+    for _ in 0..16 {
+        data.send(Message::Binary(Bytes::from(chunk.clone())))
+            .await
+            .expect("the send");
+    }
+    let mut got = Vec::new();
+    while got.len() < 1024 * 1024 {
+        let msg = tokio::time::timeout(Duration::from_secs(10), data.next())
+            .await
+            .expect("the echo in time")
+            .expect("a message arrives")
+            .expect("the message is well formed");
+        let Message::Binary(bytes) = msg else { panic!("the echo is binary") };
+        got.extend_from_slice(&bytes);
+    }
+    assert!(got.iter().all(|byte| *byte == 7));
+    // The echoing side ends its connection; the websocket ends too.
+    done_rx.recv().await.expect("the echoing side ends");
+    let end = tokio::time::timeout(Duration::from_secs(5), data.next())
+        .await
+        .expect("the websocket ends in time");
+    assert!(matches!(
+        end,
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+    // The other way: the websocket ends and the echoing side goes too.
+    let data = connect_ws(&fake, "op-1", "data-secret-1").await;
+    drop(data);
+    done_rx.recv().await.expect("the echoing side sees the end");
+    drop(control);
+}
+
+#[tokio::test]
+async fn the_record_mode_waits_and_keeps_the_order() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    open_console(&fake, &client, "test-vm").await;
+    let control = connect_ws(&fake, "op-1", "control-secret-1").await;
+    fake.set_data(DataMode::Record {
+        delay: Duration::from_millis(100),
+    });
+    let mut data = connect_ws(&fake, "op-1", "data-secret-1").await;
+    for text in ["one".as_bytes(), "two".as_bytes(), "three".as_bytes()] {
+        data.send(Message::Binary(Bytes::copy_from_slice(text)))
+            .await
+            .expect("the send");
+    }
+    // Each message waits its delay before it is recorded.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(fake.recorded().is_empty());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fake.recorded(), b"onetwothree");
+    drop(control);
+    drop(data);
 }
 
 #[tokio::test]

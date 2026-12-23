@@ -10,8 +10,10 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::HandshakeSignatureValid;
@@ -47,12 +49,18 @@ pub struct FakeVm {
 }
 
 /// What a data websocket does once it is open (story 1d).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataMode {
     /// Every binary message is sent back.
     Echo,
     /// The data websocket is refused with 403 instead of 101.
     Refuse,
+    /// Bytes are copied between the websocket and a Unix stream at
+    /// this path; a failed connection ends the websocket.
+    #[cfg(unix)]
+    Unix(PathBuf),
+    /// Each message is appended to `recorded()` after sleeping `delay`.
+    Record { delay: Duration },
 }
 
 /// One console operation the fake server has opened.
@@ -85,6 +93,8 @@ struct State {
     console_seq: u32,
     /// What the data websockets do.
     data_mode: DataMode,
+    /// The bytes the `Record` mode has appended, in order.
+    recorded: Vec<u8>,
     /// How many data websockets have been opened.
     data_opened: AtomicUsize,
     /// Set when the test ends a console through `close_control`.
@@ -130,6 +140,7 @@ impl FakeIncus {
             console: None,
             console_seq: 0,
             data_mode: DataMode::Echo,
+            recorded: Vec::new(),
             data_opened: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             control_notify: Arc::new(Notify::new()),
@@ -207,6 +218,11 @@ impl FakeIncus {
     /// Sets what the data websockets do; the default is [`DataMode::Echo`].
     pub fn set_data(&self, mode: DataMode) {
         lock(&self.state).data_mode = mode;
+    }
+
+    /// The bytes the `Record` data mode has appended so far.
+    pub fn recorded(&self) -> Vec<u8> {
+        lock(&self.state).recorded.clone()
     }
 }
 
@@ -324,14 +340,26 @@ async fn accept_loop(
     }
 }
 
-/// Reads one request, records it and routes it: the console POST and
-/// the websocket GET keep their connection (story 1d); everything else
-/// is answered once and closed.
+/// Reads one request, records it and routes it: a set reply or
+/// silence wins over every route; then the console POST and the
+/// websocket GET keep their connection (story 1d); everything else is
+/// answered once and closed.
 async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<Mutex<State>>) {
     let Some(Request { method, target, headers, body }) = read_request(&mut tls).await else {
         return;
     };
     lock(&state).requests.push((method.clone(), target.clone()));
+    let silent = lock(&state).silent;
+    let reply = lock(&state).reply.clone();
+    if silent {
+        // Never answer; keep the connection until the peer leaves.
+        drain(&mut tls).await;
+        return;
+    }
+    if let Some((status, body)) = reply {
+        let _ = write_simple(&mut tls, status, &body).await;
+        return;
+    }
     if method == "POST" && is_console_post(&target) {
         serve_console_post(tls, &state, &target, &body).await;
         return;
@@ -340,24 +368,15 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
         serve_websocket(tls, &state, &target, &headers).await;
         return;
     }
-    let answer = {
+    let (status, body) = {
         let state = lock(&state);
-        if state.silent {
-            None
-        } else if let Some((status, body)) = &state.reply {
-            Some((*status, body.clone()))
-        } else if method == "GET" && is_instance_list(&target) {
-            Some((200, instance_list(&state.vms)))
+        if method == "GET" && is_instance_list(&target) {
+            (200, instance_list(&state.vms))
         } else {
-            Some((404, NOT_FOUND.to_owned()))
+            (404, NOT_FOUND.to_owned())
         }
     };
-    let Some((status, body)) = answer else {
-        // Silent: never answer; keep the connection until the peer leaves.
-        drain(&mut tls).await;
-        return;
-    };
-    write_simple(&mut tls, status, &body).await;
+    let _ = write_simple(&mut tls, status, &body).await;
 }
 
 /// Writes one short answer with a body, then closes the connection.
@@ -671,7 +690,7 @@ async fn upgrade_and_serve(
     }
     let mut ws = WebSocketStream::from_raw_socket(tls, Role::Server, None).await;
     if data {
-        serve_data(&mut ws).await;
+        serve_data(ws, state).await;
     } else {
         serve_control(&mut ws, state, &console_id).await;
     }
@@ -707,14 +726,95 @@ async fn serve_control(
     }
 }
 
-/// The data websocket: every binary message is sent back.
-async fn serve_data(ws: &mut WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>) {
+/// The data websocket: it acts as the state's [`DataMode`] says.
+async fn serve_data(
+    mut ws: WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    state: &Arc<Mutex<State>>,
+) {
+    let mode = lock(state).data_mode.clone();
+    match mode {
+        DataMode::Echo => echo_data(&mut ws).await,
+        // Refuse is answered before the upgrade, so it never arrives.
+        DataMode::Refuse => {}
+        #[cfg(unix)]
+        DataMode::Unix(path) => unix_data(ws, path).await,
+        DataMode::Record { delay } => record_data(&mut ws, state, delay).await,
+    }
+}
+
+/// Echo mode: every binary message is sent back.
+async fn echo_data(ws: &mut WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>) {
     while let Some(msg) = ws.next().await {
         match msg {
             Ok(Message::Binary(bytes)) => {
                 if ws.send(Message::Binary(bytes)).await.is_err() {
                     break;
                 }
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Copies bytes between the websocket and a Unix stream at `path`;
+/// a failed connection ends the websocket. The two directions run as
+/// two tasks, so a slow peer in one never stalls the other.
+#[cfg(unix)]
+async fn unix_data(
+    ws: WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    path: PathBuf,
+) {
+    use tokio_tungstenite::tungstenite::Bytes;
+    let Ok(stream) = tokio::net::UnixStream::connect(&path).await else {
+        return;
+    };
+    let (mut stream_read, mut stream_write) = tokio::io::split(stream);
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let (ended_tx, mut ended_rx) = tokio::sync::oneshot::channel::<()>();
+    // Websocket to the unix stream; when it ends, it tells the other
+    // half so the unix side ends too.
+    let to_unix = tokio::spawn(async move {
+        while let Some(Ok(Message::Binary(bytes))) = ws_stream.next().await {
+            if stream_write.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        let _ = ended_tx.send(());
+    });
+    // The unix stream to the websocket.
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        tokio::select! {
+            read = stream_read.read(&mut buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let message = Message::Binary(Bytes::copy_from_slice(&buf[..n]));
+                    if ws_sink.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            },
+            // The websocket ended; the unix side ends with it.
+            _ = &mut ended_rx => break,
+        }
+    }
+    // This task ends the websocket; its half of the copy goes too.
+    to_unix.abort();
+}
+
+/// Record mode: each message is appended to the recorded bytes after
+/// sleeping `delay`; the order is the arrival order.
+async fn record_data(
+    ws: &mut WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    state: &Arc<Mutex<State>>,
+    delay: Duration,
+) {
+    while let Some(msg) = ws.next().await {
+        match msg {
+            Ok(Message::Binary(bytes)) => {
+                tokio::time::sleep(delay).await;
+                lock(state).recorded.extend_from_slice(&bytes);
             }
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => {}
