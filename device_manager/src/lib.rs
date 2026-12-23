@@ -5,6 +5,8 @@
 //! `/dev/v4l/by-id/` symlinks for robustness across reboots and cable swaps.
 
 pub mod app_paths;
+#[cfg(target_os = "linux")]
+mod carry_over;
 pub mod claims;
 pub mod config;
 pub mod device;
