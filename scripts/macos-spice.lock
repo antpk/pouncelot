@@ -1,0 +1,20 @@
+# What scripts/build-macos-spice.sh downloads for a Mac. File, SHA-256, address.
+# spice-gtk and spice-protocol are the ones of build-spice-gtk.sh: change them
+# together. The other checksums match those their makers or PyPI publish.
+# meson and packaging are the newest that run on the Python 3.9 Apple ships.
+glib-2.90.3.tar.xz 03210c169b2e5f122fd7e12070c7423f4fbf9139cecdeb9c6a11ef4d46773574 https://download.gnome.org/sources/glib/2.90
+gst-plugins-base-1.28.10.tar.xz b8794b37bf24ab961444a32e4584d80718ef46f6172b5894a1cff472703520ab https://gstreamer.freedesktop.org/src/gst-plugins-base
+gstreamer-1.28.10.tar.xz 041320e1889a998af84084546dbc4028d977727c4b9e247e67b6716dc0e597f8 https://gstreamer.freedesktop.org/src/gstreamer
+json-glib-1.10.8.tar.xz 55c5c141a564245b8f8fbe7698663c87a45a7333c2a2c56f06f811ab73b212dd https://download.gnome.org/sources/json-glib/1.10
+libjpeg-turbo-3.2.2.tar.gz 6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2
+lz4-1.11.1.tar.gz 683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7 https://github.com/lz4/lz4/releases/download/v1.11.1
+meson-1.9.2-py3-none-any.whl 1a284dc1912929098a6462401af58dc49ae3f324e94814a38a8f1020cee07cba https://files.pythonhosted.org/packages/d7/ab/115470e7c6dcce024e43e2e00986864c56e48c59554bb19f4b02ed72814c
+ninja-1.13.2-py3-none-macosx_10_9_universal2.whl fd82e26c0706ad4ab88e5fdd26f3fab0a987a90f810160f6c322e752c6af298b https://files.pythonhosted.org/packages/b5/b8/90a9518f2264637084d6199bc20c2f3fb97fefc4c474d277720150c3bd6d
+packaging-26.3-py3-none-any.whl d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527
+pcre2-10.50.tar.bz2 7fab184d17d8f24f52deb4eb3782af7484541913cbc75295c5d292b1cf9e1a1d https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50
+pixman-0.46.4.tar.xz a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239 https://www.cairographics.org/releases
+proxy-libintl-0.5.tar.gz f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303 https://github.com/frida-forks/proxy-libintl/archive/refs/tags/0.5
+pyparsing-3.3.4-py3-none-any.whl 908d480b884e4c8418067f47abf4c4a90ac920b2b4e9436d6ca18080337b2dac https://files.pythonhosted.org/packages/ec/8b/ce4d6756098c77d74e9a6d7c9c3f705d72c66f9e05f4af7a0305c6a2dbb3
+six-1.17.0-py2.py3-none-any.whl 4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e
+spice-gtk-0.43.tar.xz cee26e5b2d22909f35b40a94398d1e863ca3962ee46494ca97aab206abc3203b https://www.spice-space.org/download/gtk
+spice-protocol-0.14.5.tar.xz baf58449f6e89d19f475899ad5fb9196fdc46c03cc53233f4e39cf2978f9cff7 https://www.spice-space.org/download/releases

@@ -62,7 +62,7 @@ Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1:
 - **Windows toolchain: `x86_64-pc-windows-gnullvm` with MSYS2 CLANG64 libraries.** All the C libraries exist there in the versions we already use, both sides use the same C runtime, and clang and lld build it from Linux. Not `-gnu`: its C runtime differs from MSYS2's. Not MSVC: no ready GLib and spice-gtk set. Story 1.1 proves it.
 - **Gate, do not abstract.** Linux code keeps its files and gets a `cfg`. A small stub or a per-system function sits beside it only where a caller needs one. No new "platform" crate.
 - **One settings folder per system.** Linux keeps its paths. Windows uses `%LOCALAPPDATA%\Pouncelot`, which is never copied to a server; macOS uses `~/Library/Application Support/pouncelot`.
-- **SPICE stays a normal dependency** as long as every target has the library. On macOS it is left out until our own build of the library exists (story 3.4).
+- **SPICE stays a normal dependency** as long as every target has the library. On macOS that is our own static build (`scripts/build-macos-spice.sh`, story 3.4).
 
 ## Constraints
 

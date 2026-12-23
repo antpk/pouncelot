@@ -16,6 +16,7 @@ if [ "${1:-}" = --test ]; then
     test_home="$dev/app-home"
 fi
 
+spice="$("$here/build-macos-spice.sh" "$("$here/build-macos-libs.sh")")"
 "$here/cargo-macos.sh" build --locked --release -p cli_interface
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli_interface/Cargo.toml | head -1)"
 
@@ -25,6 +26,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/release/pouncelot" "$app/Contents/MacOS/pouncelot"
 cp LICENSE "$app/Contents/Resources/Pouncelot-LICENSE.txt"
 cp licenses/macos/NOTICE "$app/Contents/Resources/Libraries-NOTICE.txt"
+cp -R "$spice/share/licenses" "$app/Contents/Resources/Libraries-licences"
 
 icons="$(mktemp -d)/pouncelot.iconset"
 mkdir "$icons"
