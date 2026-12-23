@@ -96,6 +96,12 @@ fn one_folder() -> Option<PathBuf> {
         return None;
     }
     let override_dir = std::env::var_os("POUNCELOT_HOME").map(PathBuf::from);
+    if let Some(dir) = override_dir.as_ref().filter(|dir| !dir.is_absolute()) {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            warn!("POUNCELOT_HOME is ignored: {} is not a full path", dir.display());
+        });
+    }
     own_folder(system, override_dir, dirs::config_dir(), dirs::data_local_dir())
 }
 
@@ -165,7 +171,7 @@ pub fn fallback_dir() -> PathBuf {
 pub const NO_CONFIG_DIR: &str = if cfg!(target_os = "linux") {
     "could not determine the config directory (set $XDG_CONFIG_HOME)"
 } else {
-    "could not determine the config directory (set POUNCELOT_HOME)"
+    "could not determine the config directory (set POUNCELOT_HOME to a full path)"
 };
 
 /// The private password file of the file secret store (story 9.4). Follows
@@ -269,6 +275,7 @@ pub fn carry_over_settings() -> Result<(), std::convert::Infallible> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn default_paths_match_the_folder_name() {
         let home = dirs::home_dir().unwrap();
@@ -292,6 +299,7 @@ mod tests {
     }
 
     /// Only that the folder ends with the app name when there is one.
+    #[cfg(target_os = "linux")]
     #[test]
     fn cache_dir_ends_with_the_app_folder() {
         if let Some(cache) = cache_dir() {
@@ -301,6 +309,8 @@ mod tests {
 
     /// The folder choice for all three systems, on whatever system the tests
     /// run.
+    // The paths below are not absolute on Windows.
+    #[cfg(unix)]
     #[test]
     fn own_folder_follows_the_system() {
         // Fresh base folders for every call: `own_folder` takes them by value.

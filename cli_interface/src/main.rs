@@ -3576,7 +3576,10 @@ fn main() {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0);
-                                format!("{}/pouncelot-screenshot-{}.png", app_paths::fallback_dir().display(), ts)
+                                app_paths::fallback_dir()
+                                    .join(format!("pouncelot-screenshot-{ts}.png"))
+                                    .display()
+                                    .to_string()
                             };
                             info!("stdin: screenshot → {}", path);
                             if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
@@ -4753,6 +4756,8 @@ fn test_adaptive_pacing_accumulator_reset_on_overflow() {
 // happens, so these tests never touch real hardware.
 // ---------------------------------------------------------------------------
 
+// Linux only: elsewhere the lock would land in the real settings folder.
+#[cfg(target_os = "linux")]
 #[test]
 fn test_pre_held_claim_makes_startup_busy() {
     let claimed_path =
@@ -4795,6 +4800,8 @@ fn test_pre_held_claim_makes_startup_busy() {
     }
 }
 
+// Linux only: elsewhere the lock would land in the real settings folder.
+#[cfg(target_os = "linux")]
 #[test]
 fn test_switch_to_claimed_feed_keeps_old_feed() {
     let claimed_path =

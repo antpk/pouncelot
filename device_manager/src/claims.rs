@@ -346,6 +346,8 @@ mod tests {
 
     /// The public entry points work against the real claims dir with a path
     /// unique to this test run.
+    // Linux only: elsewhere the lock would land in the real settings folder.
+    #[cfg(target_os = "linux")]
     #[test]
     fn public_try_claim_round_trip() {
         let unique = format!("/dev/v4l/by-id/unit-test-{}-{}", std::process::id(), line!());

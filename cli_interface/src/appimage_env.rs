@@ -126,6 +126,7 @@ mod tests {
         assert_eq!(plugin_env(Path::new(EXE), Some(appdir), Path::new(CACHE)), Vec::new());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_right_appdir_sets_all_five_changes() {
         let expected = vec![

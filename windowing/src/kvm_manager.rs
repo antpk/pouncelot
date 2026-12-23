@@ -1177,6 +1177,8 @@ mod tests {
         assert!(manager.active_sender().is_none());
     }
 
+    // Linux only: elsewhere the lock would land in the real settings folder.
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_kvm_manager_with_disabled_device() {
         let devices = vec![make_test_device("device1", false)];
@@ -1268,6 +1270,8 @@ mod tests {
     // Ticket 10: a free path is claimed at once; a held path makes the wait
     // responsive — dropping the stop sender ends it within ~100 ms instead
     // of hanging the worker thread (join_workers must never block on it).
+    // Linux only: elsewhere the lock would land in the real settings folder.
+    #[cfg(target_os = "linux")]
     #[test]
     fn wait_for_claim_takes_free_path_and_stops_promptly_when_held() {
         let free = format!("/dev/v4l/by-id/kvm-claim-free-{}", std::process::id());

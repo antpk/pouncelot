@@ -429,6 +429,7 @@ mod tests {
         assert!(path.ends_with("config.yaml"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_default_config_dir() {
         let dir = default_config_dir();

@@ -6,9 +6,9 @@
 //! [`Access::Public`] 0644.
 //!
 //! Other systems are not supported yet, and refusing is deliberate: a
-//! readable password file is worse than none. Off Unix, every private-file
-//! operation fails with [`io::ErrorKind::Unsupported`] instead of writing
-//! something the system cannot keep private.
+//! readable password file is worse than none. Off Unix, writing or checking
+//! a private file fails with [`io::ErrorKind::Unsupported`]. Only
+//! [`create_private_dir`] works there, without making the folder private.
 
 use std::fs;
 use std::io::{self, Write};

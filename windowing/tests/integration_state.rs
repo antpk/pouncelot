@@ -118,6 +118,8 @@ fn e2e_malformed_state_falls_back_to_zero() {
 /// AC-4: State file in non-writable directory logs warning, continues with feed 0.
 /// Note: We can't easily test non-writable directories in tests,
 /// but we verify the graceful degradation path.
+// Linux only: on Windows this is an ordinary path on the current drive.
+#[cfg(target_os = "linux")]
 #[test]
 fn e2e_non_writable_state_uses_default() {
     // Use a path that will fail to write

@@ -724,6 +724,8 @@ mod tests {
     /// when the password-save signal arrives — the capture thread un-parks
     /// it and the reconnect path connects and streams. This is the
     /// owner's "no password saved" state fixed without an app restart.
+    // Saves to the private file, which only Unix has so far.
+    #[cfg(unix)]
     #[test]
     fn password_save_signal_restarts_a_feed_parked_on_a_missing_password() {
         // The file store resolves through $XDG_CONFIG_HOME: point it at a
@@ -797,6 +799,8 @@ mod tests {
     /// Story 9.2 review P: a feed parked on a refused login (wrong
     /// password) also retries after a new password is saved — the signal
     /// un-parks it and the reconnect connects with the new credentials.
+    // Saves to the private file, which only Unix has so far.
+    #[cfg(unix)]
     #[test]
     fn password_save_signal_retries_a_feed_parked_on_a_refused_login() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
@@ -905,6 +909,8 @@ mod tests {
     /// Replaces the pure `e5b_password_and_config_saves_in_either_order`
     /// unit test, which asserted the decision functions rather than the
     /// thread.
+    // Saves to the private file, which only Unix has so far.
+    #[cfg(unix)]
     #[test]
     fn e5b_config_and_password_saves_in_either_order_connect_only_after_the_second() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");

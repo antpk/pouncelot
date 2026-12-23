@@ -1443,6 +1443,8 @@ mod tests {
 
     // Ticket 10: the claims worker reports a held device as claimed and
     // exits promptly when its stop sender is dropped.
+    // Linux only: elsewhere the lock would land in the real settings folder.
+    #[cfg(target_os = "linux")]
     #[test]
     fn claims_worker_reports_held_devices_and_stops_on_sender_drop() {
         let unique = format!("/dev/v4l/by-id/claims-worker-test-{}-{}", std::process::id(), line!());

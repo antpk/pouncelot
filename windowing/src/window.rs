@@ -4555,7 +4555,10 @@ impl WindowAppHandler {
                         .unwrap_or_else(|| {
                             device_manager::app_paths::fallback_dir().display().to_string()
                         });
-                    let path = format!("{}/pouncelot-screenshot-{}.png", dir, ts);
+                    let path = std::path::Path::new(&dir)
+                        .join(format!("pouncelot-screenshot-{ts}.png"))
+                        .display()
+                        .to_string();
                     info!("Screenshot triggered (Ctrl+S) → {}", path);
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         let _ = proxy.send_event(WindowCommand::Screenshot(path));
