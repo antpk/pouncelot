@@ -175,4 +175,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: pouncelot-*
+          # Published by hand, once the files have been tried.
+          draft: true
           generate_release_notes: true
