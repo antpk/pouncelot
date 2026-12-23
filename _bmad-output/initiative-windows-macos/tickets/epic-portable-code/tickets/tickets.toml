@@ -1,0 +1,103 @@
+# Epic 1: Portable Code. Requirements and design: ../epic-portable-code.md
+# Each entry is one Qwen task unless it says otherwise.
+
+[[entry]]
+id = 1
+type = "spike"
+title = "Can we build for Windows from Linux?"
+description = "A separate image with MinGW, Rust 1.95's Windows target and MSYS2 UCRT64 libraries (pinned versions and checksums). Answer whether FFmpeg, OpenSSL, moonlight-common-c, Opus and spice-gtk are found, compiled against and linked, and list every real compile error. Adds the image file and `make check-windows`."
+verify = "A small program calling FFmpeg, OpenSSL and spice-gtk links for Windows; the list of compile errors is written into the research file; the normal pouncelot-build image is unchanged."
+covers = ["P1-REQ-01"]
+# needs the owner's answer to D2
+after = []
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Device claims without libc"
+description = "claims.rs uses std's file lock; the lock folder has a Windows and macOS location. About 80 lines, claims.rs and app_paths.rs."
+verify = "Existing claim tests pass; a new test holds a raw flock and sees Busy, and the other way round; Linux lock paths are unchanged."
+covers = ["P1-REQ-03"]
+invariants = ["INV-1"]
+after = []
+risk = "medium"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Settings paths and carry-over per system"
+description = "app_paths.rs: one settings folder off Linux; folder modes and carry-over only where they apply. About 100 lines, one file."
+verify = "Existing path and carry-over tests pass unchanged; new tests cover the path choice as a pure function for all three systems."
+covers = ["P1-REQ-05"]
+invariants = ["INV-1"]
+after = [2]
+risk = "low"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Private files on every system"
+description = "secret_store.rs and identity.rs keep their Unix mode checks on Unix and use the profile-folder rule on Windows. About 120 lines, two files."
+verify = "Existing mode tests pass; the rule for a folder outside the profile is tested as a pure function; no secret appears in any error."
+covers = ["P1-REQ-04"]
+invariants = ["INV-1", "INV-3"]
+after = [3]
+risk = "medium"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Neutral capture types in their own file"
+description = "Move the platform-neutral types and helpers out of v4l2_capture.rs into capture_types.rs, re-exported. A pure move, no behaviour change."
+verify = "make native-test passes; the diff shows moved lines only."
+covers = ["P1-REQ-02"]
+invariants = ["INV-1"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 6
+type = "story"
+title = "V4L2 only on Linux"
+description = "Gate the module, return a clear error elsewhere, and use neutral types and the mode query from cli_interface through that seam. About 120 lines, core_pipeline/lib.rs and cli_interface/main.rs."
+verify = "make native-test passes; make check-windows gets past core_pipeline; the error text is tested."
+covers = ["P1-REQ-02"]
+invariants = ["INV-1", "INV-4"]
+after = [1, 5]
+risk = "medium"
+
+[[entry]]
+id = 7
+type = "story"
+title = "moonlight_sys builds for Windows"
+description = "build.rs links ws2_32 and winmm on Windows, pthread and m elsewhere, and passes the target to CMake and bindgen. About 40 lines."
+verify = "make check-windows links gamestream_client's tests; the Linux link line is unchanged."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1"]
+after = [1]
+risk = "medium"
+
+[[entry]]
+id = 8
+type = "story"
+title = "Window and program start on every system"
+description = "Gate winit's Wayland name call, the signal thread and AppImage handling; use the system's temp folder off Linux; drop windowing's unused glib dependency; find the Incus settings without HOME. About 80 lines."
+verify = "make native-test passes; make check-windows compiles and links the whole workspace, tests included."
+covers = ["P1-REQ-01", "P1-REQ-06"]
+invariants = ["INV-1"]
+after = [1, 6, 7]
+risk = "low"
+
+[[entry]]
+id = 9
+type = "story"
+title = "The Windows check runs on pull requests"
+description = "A CI job builds the check image and runs make check-windows."
+verify = "Reviewed locally; the owner pushes and sees it run. A deliberate Windows-only compile error fails it locally."
+covers = ["P1-REQ-07"]
+# needs the owner's answer to D4
+after = [8]
+hitl = true
+risk = "low"

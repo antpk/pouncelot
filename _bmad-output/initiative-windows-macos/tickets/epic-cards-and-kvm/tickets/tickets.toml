@@ -1,0 +1,25 @@
+# Epic 4: Capture Cards and KVM. Requirements and design: ../epic-cards-and-kvm.md
+
+[[entry]]
+id = 1
+type = "spike"
+title = "Is FFmpeg's capture input good enough on Windows?"
+description = "Measure delay, dropped frames, formats and stable names with a real card, against Linux."
+verify = "Numbers from the owner's card on a real PC, and a choice between FFmpeg and Media Foundation."
+covers = ["P4-REQ-01", "P4-REQ-02"]
+after = ["2.1"]
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "CH9329 ports on Windows and macOS"
+description = "List serial ports through serialport on systems without /dev/serial/by-id."
+verify = "The owner picks the port and types; no configuration command is sent (checked in the log and the code)."
+covers = ["P4-REQ-04"]
+invariants = ["INV-1", "INV-2"]
+after = ["2.1"]
+hitl = true
+risk = "medium"
+# Stories for cards (Windows, macOS) and card sound are written after entry 1.
