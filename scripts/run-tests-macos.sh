@@ -20,10 +20,15 @@ run_one() {
     mkdir -p "$homes/$name"
     cd "$source/$folder" || exit 1
     POUNCELOT_HOME="$homes/$name" CARGO_MANIFEST_DIR="$source/$folder" \
-        perl -e 'alarm 300; exec @ARGV' "$1" --test-threads=1 >"$logs/$name" 2>&1
+        perl -e 'alarm 300; exec @ARGV' "$1" --test-threads=1 --nocapture >"$logs/$name" 2>&1
     code=$?
     echo "$name exit=$code $(grep '^test result' "$logs/$name" | tail -1)"
     grep -E '^    [a-z_0-9:]+$' "$logs/$name" | sort -u
+    # Drawing tests pass without drawing when there is no graphics device.
+    if grep -q 'no wgpu adapter' "$logs/$name"; then
+        echo "$name: drawing tests were skipped, no graphics device"
+        return 1
+    fi
     return "$code"
 }
 export -f run_one
