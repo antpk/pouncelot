@@ -33,6 +33,9 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rus
 secret-service = { version = "5.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+# Windows Credential Manager for the password store (P2-REQ-03). Without its
+# default "search", which only adds a listing nothing here uses.
+windows-native-keyring-store = { version = "1.1", default-features = false }
 # Access lists of the private files. Already in the tree in this version.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

@@ -1537,7 +1537,9 @@ pub struct FieldError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecretStoreKind {
-    /// The freedesktop Secret Service (the system keyring). The default.
+    /// The system's own store: the freedesktop Secret Service on Linux,
+    /// Credential Manager on Windows. The default, and `keyring` in the
+    /// config on every system.
     #[default]
     Keyring,
     /// A private file (`secrets.yaml` in the config directory, mode 0600)
