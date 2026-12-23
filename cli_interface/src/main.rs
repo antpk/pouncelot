@@ -60,9 +60,7 @@ use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 mod appimage_env;
 mod network_feed;
 mod driver_feed;
-#[allow(dead_code)] // used when the Incus source is wired in
 mod incus_feed;
-#[allow(dead_code)] // used when the Incus source is wired in
 mod incus_wait;
 mod spice_session;
 #[cfg(test)]
@@ -75,6 +73,10 @@ mod spice_e2e;
 use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
 use remote_input::InputRegistry;
 use vnc_client::{VncProvider, VncTarget};
+use incus_client::api::ApiError;
+use incus_client::bridge::Bridge;
+use incus_feed::{IncusProvider, OpenConsole, Screen};
+use incus_wait::ShortSessions;
 use driver_feed::{
     missing_password_action, session_end_action, store_failed_action, DriverErrorHandle,
     DriverFeedAction,
@@ -326,6 +328,45 @@ fn create_capture_for_feed(
     driver_session_live: &mut bool,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> Result<ClaimedCapture, String> {
+    create_capture_for_feed_in(
+        None,
+        app_config,
+        feed_index,
+        network_feed,
+        input_registry,
+        driver_error,
+        status_tx,
+        proxy,
+        app_overrides,
+        park_reconnect,
+        driver_session_live,
+        #[cfg(feature = "telemetry")]
+        telemetry_logger,
+    )
+}
+
+/// [`create_capture_for_feed`] with the Incus config folder given, so tests
+/// can point it elsewhere; `None` is the user's own.
+#[allow(unused_mut, clippy::too_many_arguments)]
+fn create_capture_for_feed_in(
+    incus_dir: Option<PathBuf>,
+    app_config: &device_manager::AppConfig,
+    feed_index: usize,
+    network_feed: &mut Option<NetworkFeed>,
+    input_registry: &InputRegistry,
+    driver_error: &mut Option<DriverErrorHandle>,
+    status_tx: &crossbeam::channel::Sender<SessionEvent>,
+    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    app_overrides: &std::collections::HashMap<String, String>,
+    park_reconnect: &mut bool,
+    // Story 9.2 review A: the capture thread's VNC session-liveness flag.
+    // Set true when this call installs a live VNC provider, false on every
+    // other successful install (and on a VNC start failure). The Err path
+    // leaves it untouched — the caller keeps the OLD capture there, so the
+    // old session (and the flag) stays as it was.
+    driver_session_live: &mut bool,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> Result<ClaimedCapture, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
     // The network status of the feed that runs now is cleared only once a
     // local capture is open: when this fails on a switch, that feed goes on,
@@ -411,6 +452,7 @@ fn create_capture_for_feed(
             stop_session_if_any(network_feed);
             publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
             match try_start_driver(
+                incus_dir,
                 app_config,
                 feed_index,
                 input_registry,
@@ -790,6 +832,49 @@ fn try_start_vnc(
     Ok(capture)
 }
 
+/// The capture source of an Incus VM. Everything that touches the config
+/// folder or the server happens in the opener, on the provider's thread.
+fn start_incus(
+    incus_dir: Option<PathBuf>,
+    incus: &pouncelot_config::SpiceIncusConfig,
+    max_fps: u32,
+    input: Option<(Arc<remote_input::InputSlot>, u64)>,
+) -> IncusProvider {
+    let (remote, project, instance) =
+        (incus.remote.clone(), incus.project.clone(), incus.instance.clone());
+    info!("Opening the console of Incus VM '{instance}' (server '{remote}', project '{project}')");
+    let vm = format!("{remote}/{project}/{instance}");
+    let host = format!("{instance} on {remote}");
+    let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
+        let dir = incus_dir
+            .clone()
+            .or_else(incus_client::files::default_config_dir)
+            .ok_or(ApiError::NotFound)?;
+        let remotes = incus_client::files::read_remotes(&dir).map_err(|error| {
+            warn!("{error}");
+            ApiError::NotFound
+        })?;
+        let found = remotes
+            .iter()
+            .find(|found| found.name == remote)
+            .filter(|found| matches!(found.access, incus_client::files::Access::Usable { .. }))
+            .ok_or(ApiError::NotFound)?;
+        let bridge = Bridge::open(&dir, found, &project, &instance)?;
+        Ok(Box::new(bridge))
+    };
+    let start_screen = move |socket: &Path| -> Box<dyn Screen> {
+        let target = SpiceTarget {
+            host,
+            endpoint: Endpoint::Unix(socket.to_path_buf()),
+            password: None,
+            ca_file: None,
+            max_fps,
+        };
+        Box::new(SpiceProvider::connect_with_input(target, input))
+    };
+    IncusProvider::start(vm, open, start_screen)
+}
+
 /// Start a SPICE feed for `device_index` (story 10): load the source's
 /// password from the secret store ON THIS THREAD (the keyring is an
 /// external call — never on the winit event loop), build the target and
@@ -807,6 +892,7 @@ fn try_start_vnc(
 /// ended. The password never enters a log line or a status (INV-3).
 #[allow(unused_mut)]
 fn try_start_spice(
+    incus_dir: Option<PathBuf>,
     app_config: &device_manager::AppConfig,
     device_index: usize,
     input_registry: &InputRegistry,
@@ -829,22 +915,15 @@ fn try_start_spice(
         }
     };
 
-    // An Incus source has no address to connect to; connecting to its
-    // server is not built yet.
-    if spice.incus.is_some() {
-        return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-            reason: "Incus sources cannot be connected yet".to_string(),
-        }));
-    }
-
     // The password lives in the secret store, keyed by the source's
     // stable id (story 9.4). A device without an id cannot have one
     // stored; a `none` login never touches the store at all. The
     // configured store is tried first and the other one second (story
     // 9.2 review E): the store choice does not move existing passwords,
     // so one may sit in either.
+    // An Incus source has no password of its own.
     let stored = match device.id.as_deref() {
-        Some(id) if spice.login == SpiceLoginKind::Password => driver_feed::load_password_fallback(
+        Some(id) if spice.incus.is_none() && spice.login == SpiceLoginKind::Password => driver_feed::load_password_fallback(
             app_config.secrets.store,
             id,
             |kind, id| {
@@ -853,26 +932,16 @@ fn try_start_spice(
         ),
         _ => Ok(None),
     };
-    let password = match driver_feed::spice_login_outcome(spice.login, stored) {
-        driver_feed::SpiceLoginOutcome::Ready(password) => password,
-        driver_feed::SpiceLoginOutcome::MissingPassword => return Err(missing_password_action()),
-        driver_feed::SpiceLoginOutcome::StoreFailed => return Err(store_failed_action()),
+    let password = if spice.incus.is_some() {
+        None
+    } else {
+        match driver_feed::spice_login_outcome(spice.login, stored) {
+            driver_feed::SpiceLoginOutcome::Ready(password) => password,
+            driver_feed::SpiceLoginOutcome::MissingPassword => return Err(missing_password_action()),
+            driver_feed::SpiceLoginOutcome::StoreFailed => return Err(store_failed_action()),
+        }
     };
 
-    let target = SpiceTarget {
-        host: spice.host.trim().to_string(),
-        // The config carries TCP ports only; a local socket reaches the
-        // driver through another route (plan task 3).
-        endpoint: Endpoint::Tcp {
-            port: spice.port,
-            tls_port: spice.tls_port,
-        },
-        password,
-        ca_file: spice.ca_file.clone(),
-        // Story 9.2 review R2, as VNC: pace the driver's frames at the
-        // rate Pouncelot displays at.
-        max_fps: app_config.pipeline.fps,
-    };
     // Story 10.5 task 5b (row I2): with KVM on, claim this source's input
     // slot and hand it to the driver; without KVM the session stays
     // view-only. A source with no registry key is defensive only.
@@ -888,15 +957,36 @@ fn try_start_spice(
     } else {
         None
     };
-    let provider = SpiceProvider::connect_with_input(target, input);
     // Plan Change Log C1: take the error handle BEFORE boxing — from
     // here on the provider belongs to the capture, and this handle is
     // the only way to read why a session ended.
-    *driver_error = Some(DriverErrorHandle::Spice(provider.error_handle()));
+    let provider: Box<dyn core_pipeline::VideoCaptureProvider> = if let Some(incus) = &spice.incus {
+        let provider = start_incus(incus_dir, incus, app_config.pipeline.fps, input);
+        *driver_error = Some(DriverErrorHandle::Incus(provider.handle()));
+        Box::new(provider)
+    } else {
+        let target = SpiceTarget {
+            host: spice.host.trim().to_string(),
+            // The config carries TCP ports only; a local socket reaches the
+            // driver through another route (plan task 3).
+            endpoint: Endpoint::Tcp {
+                port: spice.port,
+                tls_port: spice.tls_port,
+            },
+            password,
+            ca_file: spice.ca_file.clone(),
+            // Story 9.2 review R2, as VNC: pace the driver's frames at the
+            // rate Pouncelot displays at.
+            max_fps: app_config.pipeline.fps,
+        };
+        let provider = SpiceProvider::connect_with_input(target, input);
+        *driver_error = Some(DriverErrorHandle::Spice(provider.error_handle()));
+        Box::new(provider)
+    };
 
     let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
     let mut capture =
-        VideoCapture::new_with_provider(Box::new(provider), pool, app_config.pipeline.fps);
+        VideoCapture::new_with_provider(provider, pool, app_config.pipeline.fps);
     #[cfg(feature = "telemetry")]
     capture.set_logger(telemetry_logger);
     // SPICE has no app menu — clear any list a previous feed published.
@@ -922,6 +1012,7 @@ fn try_start_spice(
 /// GameStream feeds are not driver sources — reaching them here is a
 /// caller bug, reported as a parking stream failure.
 fn try_start_driver(
+    incus_dir: Option<PathBuf>,
     app_config: &device_manager::AppConfig,
     device_index: usize,
     input_registry: &InputRegistry,
@@ -945,6 +1036,7 @@ fn try_start_driver(
             telemetry_logger,
         ),
         SourceKind::Spice(_) => try_start_spice(
+            incus_dir,
             app_config,
             device_index,
             input_registry,
@@ -1220,6 +1312,7 @@ fn reconnect_driver_feed(
         }
 
         match try_start_driver(
+            None,
             app_config,
             current_feed,
             input_registry,
@@ -1550,6 +1643,10 @@ fn spawn_capture_thread(
         // loop's restarts: a reselect resets it, a session end clears
         // everything but the quick-loss count.
         let mut spice_session = SpiceSession::default();
+        // Incus feeds end by their own rule (O5).
+        let mut incus_sessions = ShortSessions::default();
+        // The waiting status last published for this session's Incus console.
+        let mut incus_waiting: Option<NetworkFeedStatus>;
         // A password was saved while the driver session runs; see
         // driver_feed::after_password_saved. Cleared with that session.
         let mut password_saved_while_live = false;
@@ -1650,6 +1747,7 @@ fn spawn_capture_thread(
                     // Story 9.2 review D: a fresh session has not published
                     // Streaming yet — the first frame will.
                     driver_streaming_published = false;
+                    incus_waiting = None;
                     pair
                 }
                 Err(e) => {
@@ -1842,6 +1940,7 @@ fn spawn_capture_thread(
                                 // Story 10 (S14): the source was edited or
                                 // re-picked — the SPICE timeline starts fresh.
                                 spice_session.reselected();
+                                incus_sessions.reselected();
                                 password_saved_while_live = false;
                                 // Tear down the old session's stream audio now,
                                 // before the startup path registers the new
@@ -1861,6 +1960,7 @@ fn spawn_capture_thread(
                                 // Story 10 (S14): the sources went away — the
                                 // SPICE timeline starts fresh with the next one.
                                 spice_session.reselected();
+                                incus_sessions.reselected();
                                 password_saved_while_live = false;
                                 publish_network_status(&redraw_proxy_holder, None);
                                 publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
@@ -1946,9 +2046,11 @@ fn spawn_capture_thread(
                                 // will. A rejected switch keeps the old
                                 // capture (and its flag) untouched.
                                 driver_streaming_published = false;
+                                incus_waiting = None;
                                 // Story 10 (S14): the user chose this source
                                 // again — the SPICE timeline starts fresh.
                                 spice_session.reselected();
+                                incus_sessions.reselected();
                                 password_saved_while_live = false;
                             }
                         }
@@ -2004,6 +2106,7 @@ fn spawn_capture_thread(
                         if !live {
                             driver_error = None;
                             spice_session.reselected();
+                            incus_sessions.reselected();
                             info!(
                                 "Password saved for feed {} — un-parking and retrying",
                                 current_feed
@@ -2170,6 +2273,7 @@ fn spawn_capture_thread(
                             if feed_is_driver {
                                 driver_session_live = true;
                                 driver_streaming_published = false;
+                                incus_waiting = None;
                             }
                             info!("Capture reinitialized for feed {} after reconnect", current_feed);
                         }
@@ -2309,6 +2413,17 @@ fn spawn_capture_thread(
                         // opened. Settled resets the backoff; NoPicture is
                         // published once and the session is kept — the first
                         // frame afterwards publishes Streaming as before.
+                        // An Incus source says what it waits for (O2, O4).
+                        if driver_session_live && !driver_streaming_published {
+                            let waiting = driver_error.as_ref().and_then(|h| h.waiting_status());
+                            if waiting != incus_waiting {
+                                publish_network_status(
+                                    &redraw_proxy_holder,
+                                    Some(waiting.clone().unwrap_or(NetworkFeedStatus::Connecting)),
+                                );
+                                incus_waiting = waiting;
+                            }
+                        }
                         if driver_session_live
                             && driver_feed::is_spice_feed(app_config.devices.get(current_feed))
                         {
@@ -2410,7 +2525,16 @@ fn spawn_capture_thread(
                         // (ScreenBusy); everything else passes through. Runs
                         // before the log line and the status publish, so a
                         // park parks like every other Park.
-                        if driver_feed::is_spice_feed(app_config.devices.get(current_feed)) {
+                        // An Incus feed counts short sessions instead (O5).
+                        if let Some(DriverErrorHandle::Incus(incus)) = &handle {
+                            let now = std::time::Instant::now();
+                            action = incus_sessions.ended(
+                                spice_session.since_first_picture(now),
+                                incus.waited(),
+                                action,
+                            );
+                            spice_session.reselected();
+                        } else if driver_feed::is_spice_feed(app_config.devices.get(current_feed)) {
                             action = spice_session.ended(std::time::Instant::now(), action);
                         }
                         warn!(
@@ -2437,6 +2561,7 @@ fn spawn_capture_thread(
                         // session publishes Streaming on its first frame.
                         driver_session_live = false;
                         driver_streaming_published = false;
+                        incus_waiting = None;
                         publish_network_status(&redraw_proxy_holder, Some(action.status().clone()));
                         if action.parks() {
                             reconnect_parked = true;
@@ -2462,6 +2587,7 @@ fn spawn_capture_thread(
                             // frame.
                             driver_session_live = true;
                             driver_streaming_published = false;
+                            incus_waiting = None;
                             info!("Capture reinitialized for feed {} after reconnect", current_feed);
                         } else {
                             // As above: only a real give-up parks.
@@ -3631,6 +3757,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// No server is needed: the name is not in the empty folder's list.
+    #[test]
+    fn an_incus_remote_that_is_not_listed_is_a_vm_not_found() {
+        use core_pipeline::VideoCaptureProvider;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let incus = pouncelot_config::SpiceIncusConfig {
+            remote: "nowhere".to_string(),
+            project: "default".to_string(),
+            instance: "vm".to_string(),
+        };
+        let mut provider =
+            super::start_incus(Some(dir.path().to_path_buf()), &incus, 30, None);
+        let handle = super::DriverErrorHandle::Incus(provider.handle());
+        for _ in 0..50 {
+            provider.next_frame_rgba();
+            if provider.is_end_of_stream() {
+                break;
+            }
+        }
+        assert!(provider.is_end_of_stream());
+        assert_eq!(
+            handle.session_end_action(),
+            super::DriverFeedAction::Park(windowing::NetworkFeedStatus::VmNotFound)
+        );
+    }
+
     use super::*;
     use std::env;
 

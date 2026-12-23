@@ -144,6 +144,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone)]
 pub struct IncusHandle(Arc<Mutex<State>>);
 
+impl std::fmt::Debug for IncusHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IncusHandle")
+    }
+}
+
 impl IncusHandle {
     /// What to show while waiting; `None` once the console is open.
     pub fn status(&self) -> Option<NetworkFeedStatus> {

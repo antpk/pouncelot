@@ -55,6 +55,11 @@ pub struct SpiceSession {
 }
 
 impl SpiceSession {
+    /// How long ago this session's first picture came; `None` without one.
+    pub fn since_first_picture(&self, now: Instant) -> Option<Duration> {
+        self.first_frame.map(|first| now.saturating_duration_since(first))
+    }
+
     /// A frame arrived at `now` (S8). Notes the first frame; returns
     /// [`SessionNews::Settled`] exactly once per session, on the first
     /// frame that comes SETTLED_AFTER or more after the first one — the
@@ -175,6 +180,17 @@ mod tests {
     }
 
     // ---- settling (S8) ----
+
+    #[test]
+    fn the_first_pictures_age_is_kept() {
+        let mut session = SpiceSession::default();
+        let start = base();
+        assert_eq!(session.since_first_picture(start), None);
+        session.frame(start);
+        session.frame(start + Duration::from_secs(2));
+        let age = session.since_first_picture(start + Duration::from_secs(3));
+        assert_eq!(age, Some(Duration::from_secs(3)));
+    }
 
     #[test]
     fn settles_once_with_frames() {

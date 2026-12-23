@@ -18,6 +18,8 @@ use spice_client::{SpiceError, SpiceErrorHandle};
 use vnc_client::{VncError, VncErrorHandle, VncLogin};
 use windowing::NetworkFeedStatus;
 
+use crate::incus_feed::IncusHandle;
+
 /// Short overlay reasons (INV: the full text goes to the log, the pill
 /// shows one line). None of them may ever contain a password.
 // pub(crate) for spice_session's tests, which build the same action.
@@ -108,6 +110,8 @@ pub enum DriverErrorHandle {
     /// A SPICE session: the driver's last error (never the password,
     /// INV-3).
     Spice(SpiceErrorHandle),
+    /// The SPICE screen of an Incus VM, its console opening included.
+    Incus(IncusHandle),
 }
 
 impl DriverErrorHandle {
@@ -117,6 +121,7 @@ impl DriverErrorHandle {
         match self {
             Self::Vnc(handle) => handle.last_error().map(|err| err.to_string()),
             Self::Spice(handle) => handle.last_error().map(|err| err.to_string()),
+            Self::Incus(handle) => handle.last_error_text(),
         }
     }
 
@@ -127,6 +132,7 @@ impl DriverErrorHandle {
         match self {
             Self::Vnc(handle) => session_end_action(handle.last_error().as_ref()),
             Self::Spice(handle) => spice_session_end_action(handle.last_error().as_ref()),
+            Self::Incus(handle) => handle.end_action(),
         }
     }
 
@@ -135,7 +141,17 @@ impl DriverErrorHandle {
     pub fn is_connected(&self) -> bool {
         match self {
             Self::Spice(handle) => handle.is_connected(),
+            Self::Incus(handle) => handle.is_connected(),
             Self::Vnc(_) => false,
+        }
+    }
+
+    /// What an Incus source shows while its console is not open yet;
+    /// `None` once it is, and for VNC and SPICE.
+    pub fn waiting_status(&self) -> Option<NetworkFeedStatus> {
+        match self {
+            Self::Incus(handle) => handle.status(),
+            Self::Vnc(_) | Self::Spice(_) => None,
         }
     }
 }
