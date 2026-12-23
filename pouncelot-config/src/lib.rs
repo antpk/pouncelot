@@ -410,7 +410,7 @@ impl ConfigDevice {
     /// `host:port` from the `vnc` block. SPICE keys carry a `spice:`
     /// prefix — `spice:<id>` with an id, otherwise
     /// `spice:<host>:<port>:<tls_port>` with a missing port as an empty
-    /// string — so a SPICE and a VNC source on the same address land on
+    /// string, or `spice:incus:<remote>/<project>/<instance>` — so a SPICE and a VNC source on the same address land on
     /// different slots (matrix row I3). Other kinds keep the bare id
     /// and give `None` without one. Both sides of a source — the
     /// window's `KvmManager` and the capture thread — compute the key
@@ -426,6 +426,12 @@ impl ConfigDevice {
                 Some(id) => Some(format!("spice:{id}")),
                 None => {
                     let spice = self.spice.as_ref()?;
+                    if let Some(incus) = &spice.incus {
+                        return Some(format!(
+                            "spice:incus:{}/{}/{}",
+                            incus.remote, incus.project, incus.instance
+                        ));
+                    }
                     Some(format!(
                         "spice:{}:{}:{}",
                         spice.host.trim(),
@@ -1346,7 +1352,7 @@ pub enum SpiceLoginKind {
 #[serde(default, deny_unknown_fields)]
 pub struct SpiceConfig {
     /// Hostname or IP address of the SPICE host (required).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
     /// TCP port of the plain SPICE server. Neither port gets a default
     /// on load; set `port`, `tls_port` or both.
@@ -1362,12 +1368,54 @@ pub struct SpiceConfig {
     /// Which login the host asks for.
     #[serde(default)]
     pub login: SpiceLoginKind,
+    /// A VM on an Incus server, instead of an address. Excludes `host`,
+    /// the ports, `ca_file` and `login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incus: Option<SpiceIncusConfig>,
+}
+
+/// An Incus instance whose SPICE console is the feed.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpiceIncusConfig {
+    /// Name of the server in the Incus client config.
+    #[serde(default)]
+    pub remote: String,
+    #[serde(default = "default_incus_project")]
+    pub project: String,
+    #[serde(default)]
+    pub instance: String,
+}
+
+fn default_incus_project() -> String {
+    "default".to_string()
+}
+
+impl SpiceIncusConfig {
+    fn check(&self, errors: &mut Vec<String>) {
+        let remote = self.remote.trim();
+        if remote.is_empty() {
+            errors.push("incus.remote must not be empty".to_string());
+        } else if remote.contains(['/', '\\']) || remote == "." || remote == ".." {
+            errors.push("incus.remote is not a server name".to_string());
+        }
+        if self.instance.trim().is_empty() {
+            errors.push("incus.instance must not be empty".to_string());
+        }
+        if self.project.trim().is_empty() {
+            errors.push("incus.project must not be empty".to_string());
+        }
+    }
 }
 
 impl SpiceConfig {
     /// The port used for connecting, the availability probe, the feed
     /// list and the log: the TLS port when set, else the plain port.
+    /// `None` for an Incus source.
     pub fn endpoint_port(&self) -> Option<u16> {
+        if self.incus.is_some() {
+            return None;
+        }
         self.tls_port.or(self.port)
     }
 
@@ -1375,6 +1423,21 @@ impl SpiceConfig {
     /// failures at once (story 10, F2).
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+
+        if let Some(incus) = &self.incus {
+            incus.check(&mut errors);
+            let set = [
+                ("host", !self.host.is_empty()),
+                ("port", self.port.is_some()),
+                ("tls_port", self.tls_port.is_some()),
+                ("ca_file", self.ca_file.is_some()),
+                ("login", self.login != SpiceLoginKind::None),
+            ];
+            for (field, _) in set.iter().filter(|(_, set)| *set) {
+                errors.push(format!("{field} cannot be used together with incus"));
+            }
+            return if errors.is_empty() { Ok(()) } else { Err(errors) };
+        }
 
         if self.host.trim().is_empty() {
             errors.push("host must not be empty".to_string());
@@ -2805,6 +2868,7 @@ kvm:
                     tls_port: Some(5901),
                     ca_file: Some("/tmp/ca.pem".into()),
                     login: SpiceLoginKind::Password,
+                    incus: None,
                 },
                 vec![],
             ),
@@ -2838,6 +2902,76 @@ kvm:
                 }
             }
         }
+    }
+
+    fn incus(remote: &str, project: &str, instance: &str) -> SpiceConfig {
+        SpiceConfig {
+            incus: Some(SpiceIncusConfig {
+                remote: remote.to_string(),
+                project: project.to_string(),
+                instance: instance.to_string(),
+            }),
+            ..SpiceConfig::default()
+        }
+    }
+
+    #[test]
+    fn spice_incus_yaml_round_trip_and_project_default() {
+        let rows = [
+            ("incus: { remote: lab, instance: vm1 }\n", incus("lab", "default", "vm1")),
+            ("incus: { remote: lab, project: p, instance: vm1 }\n", incus("lab", "p", "vm1")),
+        ];
+        for (yaml, expected) in rows {
+            let spice: SpiceConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            assert_eq!(spice, expected);
+            assert_eq!(spice.endpoint_port(), None);
+            let written = serde_yaml_ng::to_string(&spice).unwrap();
+            assert!(!written.contains("host"), "{written}");
+            assert_eq!(serde_yaml_ng::from_str::<SpiceConfig>(&written).unwrap(), spice);
+        }
+
+        let address: SpiceConfig = serde_yaml_ng::from_str("host: h\nport: 5900\n").unwrap();
+        let written = serde_yaml_ng::to_string(&address).unwrap();
+        assert!(!written.contains("incus"), "{written}");
+    }
+
+    #[test]
+    fn spice_incus_validate_table() {
+        let ok = incus("lab", "default", "vm1");
+        let excluded = |field: &str| format!("{field} cannot be used together with incus");
+        let remote_name = "incus.remote is not a server name".to_string();
+        let rows: Vec<(SpiceConfig, Vec<String>)> = vec![
+            (ok.clone(), vec![]),
+            (
+                incus(" ", "", " "),
+                ["remote", "instance", "project"]
+                    .map(|f| format!("incus.{f} must not be empty"))
+                    .to_vec(),
+            ),
+            (incus("a/b", "p", "v"), vec![remote_name.clone()]),
+            (incus("a\\b", "p", "v"), vec![remote_name.clone()]),
+            (incus(".", "p", "v"), vec![remote_name.clone()]),
+            (incus("..", "p", "v"), vec![remote_name]),
+            (SpiceConfig { host: "h".into(), ..ok.clone() }, vec![excluded("host")]),
+            (SpiceConfig { port: Some(0), ..ok.clone() }, vec![excluded("port")]),
+            (SpiceConfig { tls_port: Some(1), ..ok.clone() }, vec![excluded("tls_port")]),
+            (SpiceConfig { ca_file: Some("ca.pem".into()), ..ok.clone() }, vec![excluded("ca_file")]),
+            (SpiceConfig { login: SpiceLoginKind::Password, ..ok }, vec![excluded("login")]),
+        ];
+        for (config, expected) in rows {
+            assert_eq!(config.validate().err().unwrap_or_default(), expected, "{config:?}");
+        }
+
+        let mut device = test_device("Vm", "");
+        device.spice = Some(incus("", "default", "vm1"));
+        let mut app = AppConfig::default();
+        app.devices.push(device);
+        let errors = app.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].spice"
+                && e.message.contains("incus.remote")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -2888,8 +3022,16 @@ kvm:
             d
         }
 
+        fn incus_dev(id: Option<&str>) -> ConfigDevice {
+            let mut d = spice_dev(id, None, None);
+            d.spice = Some(incus("lab", "default", "vm1"));
+            d
+        }
+
         // (what, device, expected key)
         let rows: Vec<(&str, ConfigDevice, Option<String>)> = vec![
+            ("incus with id", incus_dev(Some("abc123")), Some("spice:abc123".to_string())),
+            ("incus without id", incus_dev(None), Some("spice:incus:lab/default/vm1".to_string())),
             // VNC: the id wins, else `host:port` — unchanged from story 9.3.
             ("vnc with id", vnc_dev(Some("abc123")), Some("abc123".to_string())),
             ("vnc without id", vnc_dev(None), Some("10.0.0.9:5900".to_string())),

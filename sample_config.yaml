@@ -103,6 +103,14 @@ devices:
   #     login: none            # none | password
   #   kvm: { enabled: true }   # keyboard and mouse go over the SPICE connection
 
+  # Example: a VM on an Incus server (no host, ports, ca_file or login).
+  # - name: "Incus VM"
+  #   spice:
+  #     incus:
+  #       remote: lab            # server name in the Incus client config
+  #       project: default       # optional
+  #       instance: vm1
+
   # Add more devices as needed...
 
 # ============================================================

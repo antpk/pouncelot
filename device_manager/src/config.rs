@@ -733,6 +733,21 @@ mod tests {
     }
 
     #[test]
+    fn load_config_accepts_incus_source_and_rejects_both_routes() {
+        let yaml = "devices:\n  - name: \"Vm\"\n    spice:\n      incus: { remote: lab, instance: vm1 }\n";
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = write_config(&dir, yaml);
+        load_config(&path).expect("an Incus spice device must load");
+
+        let path = write_config(&dir, &format!("{yaml}      host: \"192.0.2.60\"\n"));
+        let err = load_config(&path).expect_err("address and incus together must fail");
+        assert!(
+            err.to_string().contains("host cannot be used together with incus"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn load_config_accepts_spice_source_and_rejects_unknown_keys() {
         // F1: a device with a valid `spice:` block and no by_id, gamestream
         // or vnc loads as a SPICE feed.
