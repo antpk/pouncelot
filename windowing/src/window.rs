@@ -31,7 +31,7 @@ use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
 use crate::input_sink::{key_text, Ch9329Sink, InputSink, KeyText, SinkError};
-use crate::kvm_gesture::{CtrlGestureDetector, KvmState};
+use crate::kvm_gesture::{CtrlGestureDetector, HoldGesture, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, Overlay};
 use crate::renderer::Renderer;
@@ -40,6 +40,7 @@ use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
 use crate::DeviceStateRequest;
+use pouncelot_config::KvmGesture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceStatus {
@@ -254,13 +255,19 @@ pub struct WindowManager {
     pending_old_target_releases: Vec<Box<dyn InputSink>>,
     /// Set to true when the KVM target is disconnected; stops retrying pending commands.
     kvm_target_unavailable: bool,
-    /// Current KVM toggle state (passive ↔ active). Set by triple-Ctrl gesture.
+    /// Current KVM toggle state (passive ↔ active). Set by the configured
+    /// KVM gesture (a hold or the triple-Ctrl press).
     /// Legacy: deprecated, use kvm_manager for per-target state tracking.
     /// KVM toggle state — legacy backing field.
     #[allow(deprecated)]
     kvm_state: KvmState,
-    /// Triple-Ctrl gesture detector for toggling KVM state.
+    /// Triple-Ctrl gesture detector for toggling KVM state (the
+    /// TripleRightCtrl gesture only).
     gesture_detector: CtrlGestureDetector,
+    /// Hold-gesture detector (hold Right Ctrl / hold both mouse buttons),
+    /// configured from `input.kvm_gesture` and `input.kvm_hold_seconds`.
+    /// Polled from the event loop's ~16 ms wake-up.
+    hold_gesture: HoldGesture,
     /// Whether the Pouncelot window currently has focus.
     /// The toggle gesture only fires when this is true.
     focused: bool,
@@ -368,6 +375,8 @@ impl WindowManager {
         let app_menu_key_hint = input_config.app_menu_key.clone();
         let cursor_dot_enabled = input_config.cursor_dot;
         let cursor_dot_in_kvm = input_config.cursor_dot_in_kvm;
+        let kvm_gesture = input_config.kvm_gesture;
+        let kvm_hold_seconds = input_config.kvm_hold_seconds;
         Self {
             config,
             window: None,
@@ -424,6 +433,7 @@ impl WindowManager {
             kvm_target_unavailable: false,
             kvm_state: KvmState::Passive,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
+            hold_gesture: HoldGesture::new(kvm_gesture, kvm_hold_seconds),
             focused: false,
             shortcut_inhibit: ShortcutInhibit::default(),
             app_menu: AppMenuState::default(),
@@ -475,8 +485,9 @@ impl WindowManager {
 
     /// Re-read the input settings that apply without a restart: list and
     /// settings hotkeys (and their top-bar hints), numeric/cycling keys, edge
-    /// sensitivity and the cursor dot. Everything is read at use, so this
-    /// only replaces state; modifier and debounce state are kept.
+    /// sensitivity, the KVM hold gesture and the cursor dot. Everything is
+    /// read at use, so this only replaces state; modifier and debounce state
+    /// are kept.
     pub fn apply_input_config(&mut self, input: &pouncelot_config::InputConfig) {
         self.menu_keys = MenuKeys::from_names(&input.feed_menu_key, &input.app_menu_key);
         self.settings_key = crate::input::parse_key_name(&input.settings_key);
@@ -489,6 +500,11 @@ impl WindowManager {
         self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
         self.cursor_dot.enabled = input.cursor_dot;
         self.cursor_dot.enabled_in_kvm = input.cursor_dot_in_kvm;
+        // The hold gesture only reconfigures when one of its two values
+        // changed, so saving anything else does not cancel a running hold.
+        if !self.hold_gesture.matches(input.kvm_gesture, input.kvm_hold_seconds) {
+            self.hold_gesture.configure(input.kvm_gesture, input.kvm_hold_seconds);
+        }
         self.list_sections_dirty = true;
     }
 
@@ -1323,6 +1339,10 @@ impl WindowManager {
 
     fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+        if !focused {
+            // Focus loss ends any hold gesture entirely, button flags too.
+            self.hold_gesture.reset();
+        }
         self.sync_shortcut_inhibit();
     }
 
@@ -2686,6 +2706,58 @@ impl WindowManager {
     /// Get the current focus state.
     pub fn is_focused(&self) -> bool {
         self.focused
+    }
+
+    /// Whether control could be taken right now: with a KvmManager the
+    /// active target must be enabled; the legacy single-target path always
+    /// can. Split out so the hold-gesture tests drive the real gate.
+    fn can_control(&self) -> bool {
+        self.kvm_manager.as_ref().map_or(true, |m| m.active_target_enabled())
+    }
+
+    /// Whether a hold gesture may begin now: window focused, no list open,
+    /// and control available — KVM already Active counts, a hold then takes
+    /// control back. Split out so the tests drive the real gate.
+    fn hold_may_start(&self) -> bool {
+        self.focused && !self.list_open() && (self.kvm_active_state() || self.can_control())
+    }
+
+    /// Check the hold-gesture timer; called from `about_to_wait`, which the
+    /// event loop runs on every ~16 ms wake-up. A completed hold flips the
+    /// KVM state. With the mouse-button gesture, egui saw two presses whose
+    /// releases would now go to the target: far-away release events are
+    /// queued so no click counts. Returns true when a toggle happened.
+    fn poll_hold_gesture(&mut self, now: Instant) -> bool {
+        if !self.focused || self.list_open() {
+            // An open list cancels the hold (focus loss resets the detector
+            // in set_focused); nothing toggles while either is the case.
+            self.hold_gesture.cancel();
+            return false;
+        }
+        if self.hold_gesture.poll(now) {
+            let new_state = match self.get_kvm_state() {
+                KvmState::Passive => KvmState::Active,
+                KvmState::Active => KvmState::Passive,
+            };
+            let activated = new_state == KvmState::Active;
+            self.set_kvm_state(new_state);
+            if activated && self.hold_gesture.gesture() == KvmGesture::HoldMouseButtons {
+                // The two held buttons are now the target's: queue far-away
+                // releases so egui never counts a click at the real spot.
+                let far = egui::pos2(-10000.0, -10000.0);
+                self.pending_egui_events.push(egui::Event::PointerMoved(far));
+                for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+                    self.pending_egui_events.push(egui::Event::PointerButton {
+                        pos: far,
+                        button,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -4403,6 +4475,21 @@ impl WindowAppHandler {
             return;
         }
 
+        // Hold gesture (Right Ctrl / both mouse buttons): every key feeds the
+        // detector, before anything else claims the event. The key is NOT
+        // consumed — Right Ctrl goes on to the target like any other key.
+        let gesture_code = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let gesture_may_start = self.wm.hold_may_start();
+        self.wm.hold_gesture.on_key(
+            gesture_code,
+            event.state == winit::event::ElementState::Pressed,
+            gesture_may_start,
+            Instant::now(),
+        );
+
         // The settings hotkey (default F12): opens the panel with KVM off;
         // with KVM on the key belongs to the target like F2/F3. Split into
         // [`Self::settings_hotkey`] so the tests drive the real path —
@@ -4455,12 +4542,13 @@ impl WindowAppHandler {
         debug!("handle_keyboard_input: physical={:?} logical={} state={:?} repeat={} egui_wants_kb={}",
                event.physical_key, key_label, event.state, event.repeat, egui_wants_keyboard);
 
-        // Triple-Right-Ctrl gesture detection: check before the egui guard.
-        // Only Right Ctrl counts, so Left Ctrl stays free for ordinary
-        // shortcuts (Ctrl+C etc.) without accidentally toggling KVM.
-        // Only count on KeyDown (Pressed) — KeyUp events are ignored to avoid
-        // double-counting each physical press.
-        if self.wm.is_focused() {
+        // Triple-Right-Ctrl gesture detection — only the TripleRightCtrl
+        // gesture uses it (the hold gestures run through hold_gesture
+        // above): check before the egui guard. Only Right Ctrl counts, so
+        // Left Ctrl stays free for ordinary shortcuts (Ctrl+C etc.) without
+        // accidentally toggling KVM. Only count on KeyDown (Pressed) —
+        // KeyUp events are ignored to avoid double-counting each press.
+        if self.wm.hold_gesture.gesture() == KvmGesture::TripleRightCtrl && self.wm.is_focused() {
             if event.state == winit::event::ElementState::Pressed {
                 let is_ctrl = matches!(
                     event.physical_key,
@@ -4829,6 +4917,19 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             }
             // Forward mouse events for edge detection, cursor visibility, and egui.
             WindowEvent::CursorMoved { device_id: _, position } => {
+                // Hold gesture: moving the pointer more than a few pixels
+                // from where a mouse hold began cancels it. The threshold is
+                // in physical pixels, like the position itself.
+                let gesture_scale = self
+                    .wm
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                self.wm.hold_gesture.on_pointer_moved(
+                    (position.x as f32, position.y as f32),
+                    12.0 * gesture_scale,
+                );
                 // KVM cursor tracking and forwarding (only when active + window has focus).
                 // Cursor moves relative to the last position, forwarded to target system.
                 // Coalescing: accumulate the delta into pending fields, then flush in
@@ -4897,6 +4998,18 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
+                // Hold gesture (both mouse buttons): every button feeds the
+                // detector, before anything else claims the event. The event
+                // is NOT consumed — it still goes to KVM or egui below.
+                let gesture_may_start = self.wm.hold_may_start();
+                let gesture_pos = self.wm.last_mouse_pos;
+                self.wm.hold_gesture.on_mouse_button(
+                    *button,
+                    matches!(state, winit::event::ElementState::Pressed),
+                    gesture_pos,
+                    gesture_may_start,
+                    Instant::now(),
+                );
                 // KVM mouse button forwarding (always when active — regardless
                 // of focus). KVM consumes clicks on the target system; don't
                 // forward to egui. While a list is open the click belongs to
@@ -4964,6 +5077,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
+                // Scrolling ends any hold gesture; the event is not consumed.
+                self.wm.hold_gesture.on_wheel();
                 // KVM scroll wheel forwarding (when active — regardless of
                 // focus), except while a list is open: then the wheel
                 // scrolls the list.
@@ -5091,6 +5206,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // Clipboard worker reply (plan task 4): a paste is queued for the next
         // frame; try_recv only, so a stuck read never blocks the loop.
         if self.wm.poll_clipboard() {
+            self.frame_dirty = true;
+        }
+
+        // Hold-gesture timer: the loop wakes every ~16 ms, so the hold time
+        // is checked here. A completed hold toggles KVM and repaints (the
+        // toggle pulse overlay).
+        if self.wm.poll_hold_gesture(Instant::now()) {
             self.frame_dirty = true;
         }
 
@@ -5532,7 +5654,7 @@ mod tests {
     use crate::config::Edge;
     use std::collections::HashSet;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use winit::event::ElementState;
 
     #[test]
@@ -7279,7 +7401,9 @@ mod tests {
     use crate::input_sink::fake::{Call, RecordingSink};
     use crate::input_sink::KeyText;
     use crate::settings_panel::{ConfirmChoice, Section};
+    use pouncelot_config::KvmGesture;
     use remote_input::InputRegistry;
+    use winit::event::MouseButton;
     use winit::keyboard::KeyCode;
 
     fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
@@ -8324,6 +8448,191 @@ mod tests {
         let (mut wm, sink) = wm_with_fake_sink();
         wm.kvm_state = KvmState::Active;
         (wm, sink)
+    }
+
+    // ---- Hold-gesture KVM toggle (hold Right Ctrl / both mouse buttons) ----
+    //
+    // The real path minus the winit event: winit KeyEvent is crate-private,
+    // so the tests feed the detector directly and drive the toggle through
+    // poll_hold_gesture, which is exactly what about_to_wait calls.
+
+    /// One-second hold for the tests; the default gesture and time.
+    const HOLD: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn hold_right_ctrl_toggles_kvm_after_the_hold_time() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        let t = Instant::now();
+        wm.hold_gesture
+            .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
+        // A poll just short of the hold time does nothing.
+        assert!(!wm.poll_hold_gesture(t + HOLD - Duration::from_millis(100)));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        // At the hold time: Passive → Active, forwarding enabled on the sink.
+        assert!(wm.poll_hold_gesture(t + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Active);
+        assert!(sink.take().contains(&Call::SetForwarding(true)));
+        // No second toggle without a new press.
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Active);
+    }
+
+    #[test]
+    fn hold_right_ctrl_again_toggles_back_to_passive() {
+        let (mut wm, sink) = wm_kvm_active();
+        wm.focused = true;
+        let t = Instant::now();
+        wm.hold_gesture
+            .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
+        assert!(wm.poll_hold_gesture(t + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().contains(&Call::ReleaseAll));
+    }
+
+    #[test]
+    fn another_key_press_during_the_hold_does_not_toggle() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        let t = Instant::now();
+        wm.hold_gesture
+            .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
+        wm.hold_gesture
+            .on_key(Some(KeyCode::KeyA), true, wm.hold_may_start(), t);
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().is_empty());
+    }
+
+    #[test]
+    fn focus_loss_during_the_hold_does_not_toggle() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        let t = Instant::now();
+        wm.hold_gesture
+            .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
+        wm.set_focused(false);
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        wm.set_focused(true);
+        // Refocusing does not resurrect the cancelled hold.
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().is_empty());
+    }
+
+    #[test]
+    fn opening_the_settings_panel_during_the_hold_does_not_toggle() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        // KVM off, so closing the panel does not resume it to Active and
+        // confuse the assertion below.
+        wm.kvm_active = false;
+        wm.focused = true;
+        let t = Instant::now();
+        wm.hold_gesture
+            .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
+        wm.open_settings_panel(Section::Display);
+        sink.take();
+        // While the panel is open: cancelled, no toggle.
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        let action = wm.settings_panel.request_close();
+        wm.apply_panel_action(action);
+        assert!(!wm.settings_panel_open());
+        sink.take();
+        // After the panel closed: the hold stayed cancelled.
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().is_empty());
+    }
+
+    #[test]
+    fn hold_mouse_buttons_toggles_and_releases_the_egui_presses() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        let mut input = AppConfig::default();
+        input.kvm_gesture = KvmGesture::HoldMouseButtons;
+        wm.apply_input_config(&input);
+        let t = Instant::now();
+        let may = wm.hold_may_start();
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Left, true, Some((100.0, 100.0)), may, t);
+        // One button is not a hold.
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Right, true, Some((100.0, 100.0)), may, t);
+        assert!(wm.poll_hold_gesture(t + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Active);
+        assert!(sink.take().contains(&Call::SetForwarding(true)));
+        // The two egui presses get far-away releases: a move to (-10000,
+        // -10000), then Primary and Secondary released there.
+        let ev = &wm.pending_egui_events;
+        assert_eq!(ev.len(), 3, "exactly the move + two releases: {ev:?}");
+        assert!(matches!(
+            ev[0],
+            egui::Event::PointerMoved(p) if p == egui::pos2(-10000.0, -10000.0)
+        ));
+        for (i, button) in [egui::PointerButton::Primary, egui::PointerButton::Secondary]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(matches!(
+                ev[i + 1],
+                egui::Event::PointerButton { pos, button: b, pressed: false, .. }
+                    if pos == egui::pos2(-10000.0, -10000.0) && b == button
+            ));
+        }
+    }
+
+    #[test]
+    fn hold_mouse_buttons_one_released_early_does_not_toggle() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        let mut input = AppConfig::default();
+        input.kvm_gesture = KvmGesture::HoldMouseButtons;
+        wm.apply_input_config(&input);
+        let t = Instant::now();
+        let may = wm.hold_may_start();
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Left, true, Some((50.0, 50.0)), may, t);
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Right, true, Some((50.0, 50.0)), may, t);
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Left, false, None, may, t);
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().is_empty());
+        assert!(wm.pending_egui_events.is_empty());
+    }
+
+    #[test]
+    fn default_gesture_ignores_mouse_holds() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        assert_eq!(wm.hold_gesture.gesture(), KvmGesture::HoldRightCtrl);
+        let t = Instant::now();
+        let may = wm.hold_may_start();
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), may, t);
+        wm.hold_gesture
+            .on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), may, t);
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().is_empty());
+    }
+
+    #[test]
+    fn triple_right_ctrl_gesture_ignores_holds() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.focused = true;
+        let mut input = AppConfig::default();
+        input.kvm_gesture = KvmGesture::TripleRightCtrl;
+        wm.apply_input_config(&input);
+        let t = Instant::now();
+        wm.hold_gesture
+            .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
+        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+        assert!(sink.take().is_empty());
     }
 
     #[test]

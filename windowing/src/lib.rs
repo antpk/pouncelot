@@ -64,7 +64,7 @@ pub use overlay::{BarHits, Overlay, ErrorState, FeedbackColor, FeedbackEvent, Os
 pub use network_status::NetworkFeedStatus;
 pub use app_menu::{AppMenuItem, AppMenuState};
 pub use feed_menu::{FeedInfo, FeedKind, FeedStatusEvent};
-pub use kvm_gesture::{KvmState, CtrlGestureDetector};
+pub use kvm_gesture::{KvmState, CtrlGestureDetector, HoldGesture};
 
 // Device event telemetry
 #[derive(Debug, Clone, PartialEq, Eq)]

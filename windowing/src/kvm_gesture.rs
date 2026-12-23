@@ -1,15 +1,23 @@
-//! Triple-Ctrl gesture detection for KVM toggle control.
+//! KVM toggle-control gestures: hold Right Ctrl, hold both mouse buttons,
+//! or press Right Ctrl three times.
 //!
-//! Detects three separate Ctrl key-down events within a configurable time window,
-//! then toggles the KVM forwarding state (passive ↔ active).
+//! [`HoldGesture`] tracks the two hold gestures with caller-supplied
+//! timestamps — it never reads the clock, so tests drive it with synthetic
+//! times and the event loop supplies the real clock from its wake-up tick.
+//! [`CtrlGestureDetector`] tracks the triple-Ctrl press: three separate Ctrl
+//! key-down events within a configurable time window. Both toggle the KVM
+//! forwarding state (passive ↔ active) when their gesture completes.
 //!
-//! Both LeftCtrl and RightCtrl count toward the gesture. Auto-repeat events
-//! are ignored — only distinct key-down presses advance the counter.
+//! Auto-repeat events are ignored by both detectors — only distinct key-down
+//! presses advance the gesture.
 
 use std::time::{Duration, Instant};
 
 use input_forwarder::protocol::InputKey;
 use log::{debug, error, info, warn};
+use pouncelot_config::{KvmGesture, KVM_HOLD_SECONDS_RANGE};
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
 
 // ============================================================
 // KVM State
@@ -111,6 +119,194 @@ impl CtrlGestureDetector {
         }
 
         None
+    }
+}
+
+// ============================================================
+// Hold Gesture Detector
+// ============================================================
+
+/// The configured hold time, clamped: seconds outside
+/// [`KVM_HOLD_SECONDS_RANGE`] (or NaN) become 1.0.
+fn sanitize_hold_seconds(secs: f64) -> f64 {
+    if KVM_HOLD_SECONDS_RANGE.contains(&secs) {
+        secs
+    } else {
+        1.0
+    }
+}
+
+/// Hold-to-toggle gesture detector: hold Right Ctrl or both mouse buttons
+/// for the configured time, then toggle KVM state.
+///
+/// A pure detector: every method takes the caller's `Instant`, so tests
+/// drive it with synthetic timestamps. `TripleRightCtrl` needs no hold
+/// tracking ([`CtrlGestureDetector`] handles it) and is ignored here.
+pub struct HoldGesture {
+    gesture: KvmGesture,
+    hold: Duration,
+    started: Option<Instant>,
+    /// Pointer position (physical pixels) where a mouse hold began.
+    start_pos: Option<(f32, f32)>,
+    left_down: bool,
+    right_down: bool,
+}
+
+impl HoldGesture {
+    /// Create a detector for `gesture`. `hold_seconds` outside
+    /// [`KVM_HOLD_SECONDS_RANGE`] (or NaN) becomes 1.0.
+    pub fn new(gesture: KvmGesture, hold_seconds: f64) -> Self {
+        Self {
+            gesture,
+            hold: Duration::from_secs_f64(sanitize_hold_seconds(hold_seconds)),
+            started: None,
+            start_pos: None,
+            left_down: false,
+            right_down: false,
+        }
+    }
+
+    /// Switch gesture and hold time; any in-progress hold is cancelled.
+    pub fn configure(&mut self, gesture: KvmGesture, hold_seconds: f64) {
+        self.gesture = gesture;
+        self.hold = Duration::from_secs_f64(sanitize_hold_seconds(hold_seconds));
+        self.cancel();
+    }
+
+    /// Whether the detector already runs with `gesture` and `hold_seconds`
+    /// (after clamping). Saving a config that changes nothing else must not
+    /// reconfigure — that would cancel an in-progress hold.
+    pub fn matches(&self, gesture: KvmGesture, hold_seconds: f64) -> bool {
+        self.gesture == gesture
+            && self.hold == Duration::from_secs_f64(sanitize_hold_seconds(hold_seconds))
+    }
+
+    /// The configured gesture.
+    pub fn gesture(&self) -> KvmGesture {
+        self.gesture
+    }
+
+    /// Cancel an in-progress hold. The button flags stay: they mirror the
+    /// physical buttons, not the gesture.
+    pub fn cancel(&mut self) {
+        self.started = None;
+        self.start_pos = None;
+    }
+
+    /// Full stop (window focus loss): cancel and forget the button flags.
+    pub fn reset(&mut self) {
+        self.cancel();
+        self.left_down = false;
+        self.right_down = false;
+    }
+
+    /// Feed a key event. `may_start` is whether a gesture may begin right
+    /// now (window focused, no list open, control available).
+    pub fn on_key(&mut self, code: Option<KeyCode>, pressed: bool, may_start: bool, now: Instant) {
+        match self.gesture {
+            KvmGesture::HoldRightCtrl => {
+                if pressed {
+                    if code == Some(KeyCode::ControlRight) {
+                        if may_start {
+                            self.started = Some(now);
+                        }
+                    } else {
+                        // Any other key press interrupts the hold.
+                        self.cancel();
+                    }
+                } else if code == Some(KeyCode::ControlRight) {
+                    // Letting go of Right Ctrl ends the hold; releases of
+                    // other keys do nothing.
+                    self.cancel();
+                }
+            }
+            KvmGesture::HoldMouseButtons => {
+                if pressed {
+                    // Any key press interrupts the mouse hold.
+                    self.cancel();
+                }
+            }
+            KvmGesture::TripleRightCtrl => {}
+        }
+    }
+
+    /// Feed a mouse button event. The button flags update for every
+    /// gesture; the gesture logic only runs for the mouse hold.
+    pub fn on_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        pos: Option<(f32, f32)>,
+        may_start: bool,
+        now: Instant,
+    ) {
+        match button {
+            MouseButton::Left => self.left_down = pressed,
+            MouseButton::Right => self.right_down = pressed,
+            _ => {}
+        }
+        match self.gesture {
+            KvmGesture::HoldMouseButtons => {
+                if pressed {
+                    if matches!(button, MouseButton::Left | MouseButton::Right) {
+                        // The second button down completes the gesture.
+                        if self.left_down && self.right_down && may_start {
+                            self.started = Some(now);
+                            self.start_pos = pos;
+                        }
+                    } else {
+                        // Any other button press interrupts the hold.
+                        self.cancel();
+                    }
+                } else if matches!(button, MouseButton::Left | MouseButton::Right) {
+                    // Letting go of either button ends the hold.
+                    self.cancel();
+                }
+            }
+            KvmGesture::HoldRightCtrl => {
+                if pressed {
+                    // A mouse press interrupts the Ctrl hold.
+                    self.cancel();
+                }
+            }
+            KvmGesture::TripleRightCtrl => {}
+        }
+    }
+
+    /// Scrolling ends any hold.
+    pub fn on_wheel(&mut self) {
+        self.cancel();
+    }
+
+    /// Feed a pointer move (physical pixels). Only a running mouse hold
+    /// cares: moving farther than `max_distance` from where the hold began
+    /// cancels it; a hold that began without position info adopts this one.
+    pub fn on_pointer_moved(&mut self, pos: (f32, f32), max_distance: f32) {
+        if self.gesture != KvmGesture::HoldMouseButtons || self.started.is_none() {
+            return;
+        }
+        match self.start_pos {
+            Some((sx, sy)) => {
+                let dx = pos.0 - sx;
+                let dy = pos.1 - sy;
+                if (dx * dx + dy * dy).sqrt() > max_distance {
+                    self.cancel();
+                }
+            }
+            None => self.start_pos = Some(pos),
+        }
+    }
+
+    /// Check the hold time. Returns `true` ONCE when a hold reached its
+    /// time, and cancels — a new press is needed before it can fire again.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        if let Some(started) = self.started {
+            if now.saturating_duration_since(started) >= self.hold {
+                self.cancel();
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -263,6 +459,252 @@ fn keycode_to_input_key(code: &winit::keyboard::KeyCode) -> InputKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- HoldGesture ----
+
+    /// Base time for the synthetic clock; the detector never reads the real
+    /// one, so every test uses `base + Duration` offsets.
+    fn base() -> Instant {
+        Instant::now()
+    }
+
+    fn press_ctrl(d: &mut HoldGesture, may_start: bool, at: Instant) {
+        d.on_key(Some(KeyCode::ControlRight), true, may_start, at);
+    }
+
+    #[test]
+    fn hold_right_ctrl_fires_once_at_the_hold_time() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        // Just short of the hold time: nothing.
+        assert!(!d.poll(t + Duration::from_millis(999)));
+        // At the hold time: fires, once.
+        assert!(d.poll(t + Duration::from_secs(1)));
+        // No second fire without a new press.
+        assert!(!d.poll(t + Duration::from_secs(5)));
+        press_ctrl(&mut d, true, t + Duration::from_secs(6));
+        assert!(d.poll(t + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn hold_right_ctrl_needs_may_start() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, false, t);
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn hold_right_ctrl_release_cancels() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        d.on_key(Some(KeyCode::ControlRight), false, true, t + Duration::from_millis(500));
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn hold_right_ctrl_other_key_press_cancels() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        d.on_key(Some(KeyCode::KeyA), true, true, t + Duration::from_millis(100));
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn hold_right_ctrl_other_key_release_does_nothing() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        d.on_key(Some(KeyCode::KeyA), false, true, t + Duration::from_millis(100));
+        // The hold survived the unrelated release.
+        assert!(d.poll(t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn mouse_hold_fires_when_both_buttons_go_down() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((10.0, 10.0)), true, t);
+        // One button is not a hold.
+        assert!(!d.poll(t + Duration::from_secs(5)));
+        d.on_mouse_button(MouseButton::Right, true, Some((10.0, 10.0)), true, t);
+        assert!(d.poll(t + Duration::from_secs(1)));
+        assert!(!d.poll(t + Duration::from_secs(5)), "fires once");
+    }
+
+    #[test]
+    fn mouse_hold_release_early_cancels() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Left, false, None, true, t + Duration::from_millis(500));
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn mouse_hold_other_button_press_cancels() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Middle, true, None, true, t + Duration::from_millis(100));
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn mouse_hold_needs_may_start() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), false, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), false, t);
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn any_key_press_cancels_the_mouse_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.on_key(Some(KeyCode::ControlRight), true, true, t + Duration::from_millis(100));
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn mouse_press_cancels_the_ctrl_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        d.on_mouse_button(MouseButton::Left, true, None, true, t + Duration::from_millis(100));
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn wheel_cancels_any_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.on_wheel();
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn pointer_move_far_cancels_the_mouse_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((100.0, 100.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((100.0, 100.0)), true, t);
+        // A small move keeps the hold.
+        d.on_pointer_moved((105.0, 103.0), 12.0);
+        // Farther than max_distance cancels it.
+        d.on_pointer_moved((100.0 + 12.1, 100.0), 12.0);
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn pointer_move_near_keeps_the_mouse_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((100.0, 100.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((100.0, 100.0)), true, t);
+        d.on_pointer_moved((105.0, 108.0), 12.0);
+        assert!(d.poll(t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn pointer_move_adopts_a_missing_start_pos() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        // The hold began without position info (no CursorMoved yet).
+        d.on_mouse_button(MouseButton::Left, true, None, true, t);
+        d.on_mouse_button(MouseButton::Right, true, None, true, t);
+        // The first move adopts the position instead of cancelling.
+        d.on_pointer_moved((50.0, 50.0), 12.0);
+        assert!(d.poll(t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn pointer_move_is_ignored_for_a_ctrl_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        d.on_pointer_moved((1000.0, 1000.0), 12.0);
+        assert!(d.poll(t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn pointer_move_is_ignored_when_no_mouse_hold_runs() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        // Nothing pressed: moves change nothing.
+        d.on_pointer_moved((1000.0, 1000.0), 12.0);
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn cancel_keeps_the_button_flags_reset_clears_them() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.cancel();
+        assert!(d.left_down && d.right_down, "cancel keeps the physical button state");
+        assert!(d.started.is_none() && d.start_pos.is_none());
+        d.reset();
+        assert!(!d.left_down && !d.right_down, "reset forgets the button flags");
+    }
+
+    #[test]
+    fn configure_switches_gesture_and_cancels() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.configure(KvmGesture::HoldRightCtrl, 2.0);
+        assert!(!d.poll(t + Duration::from_secs(5)), "configure cancels the in-progress hold");
+        press_ctrl(&mut d, true, t + Duration::from_secs(6));
+        assert!(!d.poll(t + Duration::from_secs(7)), "the new hold time applies");
+        assert!(d.poll(t + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn hold_seconds_out_of_range_or_nan_become_one() {
+        assert_eq!(HoldGesture::new(KvmGesture::HoldRightCtrl, 0.0).hold, Duration::from_secs(1));
+        assert_eq!(HoldGesture::new(KvmGesture::HoldRightCtrl, 5.1).hold, Duration::from_secs(1));
+        assert_eq!(HoldGesture::new(KvmGesture::HoldMouseButtons, f64::NAN).hold, Duration::from_secs(1));
+        // The range endpoints are kept.
+        assert_eq!(HoldGesture::new(KvmGesture::HoldRightCtrl, 0.3).hold, Duration::from_secs_f64(0.3));
+        assert_eq!(HoldGesture::new(KvmGesture::HoldRightCtrl, 5.0).hold, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn matches_compares_gesture_and_clamped_seconds() {
+        let d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        assert!(d.matches(KvmGesture::HoldRightCtrl, 1.0));
+        assert!(!d.matches(KvmGesture::HoldMouseButtons, 1.0));
+        assert!(!d.matches(KvmGesture::HoldRightCtrl, 2.0));
+        // An out-of-range value clamps to 1.0 — it matches the running hold.
+        assert!(d.matches(KvmGesture::HoldRightCtrl, 99.0));
+        assert!(d.matches(KvmGesture::HoldRightCtrl, f64::NAN));
+    }
+
+    #[test]
+    fn triple_right_ctrl_ignores_holds() {
+        let mut d = HoldGesture::new(KvmGesture::TripleRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
+        d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
+        d.on_key(Some(KeyCode::ControlRight), true, true, t);
+        assert!(!d.poll(t + Duration::from_secs(5)));
+    }
+
+    // ---- CtrlGestureDetector ----
 
     #[test]
     fn test_single_press_does_not_toggle() {
