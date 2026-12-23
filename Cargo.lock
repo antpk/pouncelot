@@ -2951,6 +2951,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-open-gl",
 ]
 
 [[package]]
@@ -3174,6 +3175,15 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-open-gl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecc7fd7519a189d9ba9ed9de51af81e41d096aea1d08cca59fd9d8c65d8f585"
+dependencies = [
+ "objc2 0.6.4",
 ]
 
 [[package]]
@@ -5525,10 +5535,13 @@ dependencies = [
  "epaint",
  "futures",
  "gamestream_client",
+ "glow",
  "incus_client",
  "input_forwarder",
  "log",
  "notify",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "png",
  "pouncelot-config",
  "remote_input",

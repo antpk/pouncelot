@@ -39,6 +39,7 @@ use crate::settings_panel::{self, ConfirmChoice, PanelAction, PanelKey, Section,
 use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
+use crate::window_surface::Acquired;
 use crate::DeviceStateRequest;
 use pouncelot_config::KvmGesture;
 
@@ -3925,6 +3926,17 @@ impl WindowAppHandler {
         let instance = wgpu::Instance::new(desc);
         let window = Arc::new(window);
 
+        #[cfg(target_os = "macos")]
+        if crate::mac_gl::metal_is_missing() {
+            info!("This Mac has no Metal: drawing through OpenGL");
+            let renderer = Renderer::with_open_gl(
+                &window, width, height,
+                self.wm.yuv_color_range, self.wm.brightness_offset, self.wm.contrast,
+            )?;
+            self.window_is_ready(window, renderer);
+            return Ok(());
+        }
+
         let surface = instance.create_surface(window.clone())
         .map_err(|e| format!("Failed to create wgpu surface: {}", e))?;
 
@@ -3986,7 +3998,11 @@ impl WindowAppHandler {
             instance, surface, device, queue, adapter, width, height, format,
             self.wm.yuv_color_range, self.wm.brightness_offset, self.wm.contrast,
         );
+        self.window_is_ready(window, renderer);
+        Ok(())
+    }
 
+    fn window_is_ready(&mut self, window: Arc<winit::window::Window>, renderer: Renderer) {
         // The egui-wgpu renderer is created lazily in render(), on the actual
         // surface texture format (see `egui_renderer` field docs).
 
@@ -3998,7 +4014,6 @@ impl WindowAppHandler {
         self.wm.visible = true;
 
         info!("Renderer initialized successfully - window visible, surface configured");
-        Ok(())
     }
 
     fn render(&mut self) {
@@ -4080,24 +4095,24 @@ impl WindowAppHandler {
             // (wgpu 29 has no OutOfMemory variant; the closest recovery for a
             // surface in trouble is reconfigure + redraw below.)
             let mut reconfigure_after_present = false;
-            let surface_texture = match renderer.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t) => t,
+            let surface_texture = match renderer.surface.acquire() {
+                Acquired::Success(t) => t,
                 // Texture is usable, but surface config drifted (e.g. scale
                 // change). Present this frame, then reconfigure.
-                wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                Acquired::Suboptimal(t) => {
                     reconfigure_after_present = true;
                     t
                 }
                 // Nothing to draw this frame; a new frame or unocclusion
                 // will trigger another redraw.
-                wgpu::CurrentSurfaceTexture::Occluded => {
+                Acquired::Occluded => {
                     self.acquire_timeouts = 0;
                     return;
                 }
                 // Visible window, acquire timed out: frame_dirty stays set, so
                 // ask again — the overlay scheduler may already have consumed
                 // the one-shot trigger that led here (no video to retry for us).
-                wgpu::CurrentSurfaceTexture::Timeout => {
+                Acquired::Timeout => {
                     self.acquire_timeouts = self.acquire_timeouts.saturating_add(1);
                     if self.acquire_timeouts <= 3 {
                         window.request_redraw();
@@ -4106,7 +4121,7 @@ impl WindowAppHandler {
                 }
                 // Surface config is stale (compositor reconfiguration). The old
                 // code returned here, freezing video until a manual resize.
-                wgpu::CurrentSurfaceTexture::Outdated => {
+                Acquired::Outdated => {
                     warn!("Surface outdated — reconfiguring to {}x{}", size.width, size.height);
                     renderer.resize(size.width, size.height);
                     window.request_redraw();
@@ -4114,7 +4129,7 @@ impl WindowAppHandler {
                 }
                 // Surface is gone (device reset, Wayland session change).
                 // Reconfigure alone cannot fix a lost surface — recreate it.
-                wgpu::CurrentSurfaceTexture::Lost => {
+                Acquired::Lost => {
                     warn!("Surface lost — recreating");
                     renderer.recreate_surface(window);
                     window.request_redraw();
@@ -4122,13 +4137,13 @@ impl WindowAppHandler {
                 }
                 // Validation error was caught and reported via the error scope;
                 // ask for another frame and hope the condition cleared.
-                wgpu::CurrentSurfaceTexture::Validation => {
+                Acquired::Validation => {
                     error!("Surface validation error during acquire — requesting redraw");
                     window.request_redraw();
                     return;
                 }
             };
-            let output_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let output_view = surface_texture.texture().create_view(&wgpu::TextureViewDescriptor::default());
 
             // Check the surface format BEFORE run_ui: the surface texture was
             // acquired above, and if the format changed (compositor switch)
@@ -4138,7 +4153,7 @@ impl WindowAppHandler {
             // partial texture update). The fresh context with default fonts
             // mirrors WindowAppHandler::new so run_ui emits a full atlas
             // upload on the next frame.
-            let surface_format = surface_texture.texture.format();
+            let surface_format = surface_texture.texture().format();
             if self.egui_renderer.is_none() || self.egui_renderer_format != Some(surface_format) {
                 self.egui_renderer = Some(egui_wgpu::Renderer::new(
                     &renderer.device,
@@ -4424,7 +4439,7 @@ impl WindowAppHandler {
                     }
                 }
 
-                surface_texture.present();
+                renderer.surface.present(surface_texture);
                 let submit_elapsed = t_submit.elapsed();
 
                 // One place owns the overlay liveness/generation bookkeeping

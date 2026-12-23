@@ -12,6 +12,7 @@
 #![allow(deprecated)]
 
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 
 use glow::HasContext as _;
@@ -50,15 +51,15 @@ pub(crate) fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
 }
 
-/// One window drawn through OpenGL. It holds the context wgpu uses, so it must
-/// be dropped after every wgpu object made from its adapter.
+/// One window drawn through OpenGL. Its context is never released: wgpu uses
+/// it until its last object is gone, and OpenGL without one crashes.
 pub(crate) struct GlWindow {
     /// What wgpu draws on; the size of the window.
     target: Option<wgpu::Texture>,
     gl: glow::Context,
     /// Reads `target` while it is copied to the window.
     source: glow::Framebuffer,
-    context: Retained<NSOpenGLContext>,
+    context: ManuallyDrop<Retained<NSOpenGLContext>>,
     main_thread: MainThreadMarker,
 }
 
@@ -127,7 +128,7 @@ impl GlWindow {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         // SAFETY: the adapter was just made and is used nowhere else.
         let adapter = unsafe { instance.create_adapter_from_hal(exposed) };
-        let window = Self { target: None, gl, source, context, main_thread };
+        let window = Self { target: None, gl, source, context: ManuallyDrop::new(context), main_thread };
         Ok((window, instance, adapter))
     }
 
