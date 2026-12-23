@@ -66,6 +66,17 @@ pub trait PasswordBackend: std::fmt::Debug + Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StoreBackend;
 
+impl StoreBackend {
+    /// This crate's tests get no store at all, so none can reach the user's
+    /// passwords through a default editor or panel.
+    fn open(kind: SecretStoreKind) -> Result<device_manager::SecretStore, device_manager::SecretError> {
+        if cfg!(test) {
+            return Err(device_manager::SecretError::NoSystemStore);
+        }
+        device_manager::SecretStore::new(kind)
+    }
+}
+
 impl PasswordBackend for StoreBackend {
     fn save(
         &self,
@@ -73,7 +84,7 @@ impl PasswordBackend for StoreBackend {
         id: &str,
         password: &device_manager::Password,
     ) -> Result<(), device_manager::SecretError> {
-        device_manager::SecretStore::new(kind)?.save(id, password)
+        Self::open(kind)?.save(id, password)
     }
 
     fn remove(
@@ -81,7 +92,7 @@ impl PasswordBackend for StoreBackend {
         kind: SecretStoreKind,
         id: &str,
     ) -> Result<(), device_manager::SecretError> {
-        device_manager::SecretStore::new(kind)?.remove(id)
+        Self::open(kind)?.remove(id)
     }
 }
 
@@ -139,7 +150,11 @@ fn save_failure_state(kind: SecretStoreKind, err: &device_manager::SecretError) 
     use device_manager::SecretError as E;
     let keyring_trouble = matches!(
         err,
-        E::KeyringUnavailable { .. } | E::KeyringLocked | E::KeyringRefused | E::KeyringFailed { .. }
+        E::NoSystemStore
+            | E::KeyringUnavailable { .. }
+            | E::KeyringLocked
+            | E::KeyringRefused
+            | E::KeyringFailed { .. }
     );
     if kind == SecretStoreKind::Keyring && keyring_trouble {
         PasswordState::KeyringTrouble(err.to_string())
@@ -590,11 +605,17 @@ impl PasswordJobs {
 // Rendering
 // ============================================================
 
-fn store_label(kind: SecretStoreKind) -> &'static str {
+fn store_label(kind: SecretStoreKind) -> String {
     match kind {
-        SecretStoreKind::Keyring => "Keyring (default)",
-        SecretStoreKind::File => "Private file",
+        SecretStoreKind::Keyring => system_store_label(device_manager::SYSTEM_STORE_NAME),
+        SecretStoreKind::File => "Private file".to_string(),
     }
+}
+
+/// `name` as a menu entry: with a capital, marked as the default.
+fn system_store_label(name: &str) -> String {
+    let (first, rest) = name.split_at(name.chars().next().map_or(0, char::len_utf8));
+    format!("{}{rest} (default)", first.to_uppercase())
 }
 
 /// The password section: the store choice, the masked field (never
@@ -909,6 +930,17 @@ mod tests {
         panic!("password worker did not finish");
     }
 
+    /// The default editor must never reach the user's passwords from a test.
+    #[test]
+    fn tests_have_no_real_store() {
+        for kind in removal_stores() {
+            assert!(matches!(
+                StoreBackend.save(kind, "test-only", &Password::new("x")),
+                Err(SecretError::NoSystemStore)
+            ));
+        }
+    }
+
     // --- the pure classifiers -------------------------------------------
 
     #[test]
@@ -918,6 +950,11 @@ mod tests {
         assert!(matches!(
             trouble(E::KeyringUnavailable { reason: "no provider".into() }),
             PasswordState::KeyringTrouble(_)
+        ));
+        // No such store on this system: the private file is the way out.
+        assert!(matches!(
+            trouble(E::NoSystemStore),
+            PasswordState::KeyringTrouble(reason) if reason.contains("private file")
         ));
         assert!(matches!(trouble(E::KeyringLocked), PasswordState::KeyringTrouble(_)));
         assert!(matches!(trouble(E::KeyringRefused), PasswordState::KeyringTrouble(_)));
@@ -1282,7 +1319,15 @@ mod tests {
 
     #[test]
     fn store_labels_cover_every_kind() {
-        assert_eq!(store_label(SecretStoreKind::Keyring), "Keyring (default)");
+        assert_eq!(system_store_label("keyring"), "Keyring (default)");
+        assert_eq!(
+            system_store_label("Windows Credential Manager"),
+            "Windows Credential Manager (default)"
+        );
+        assert_eq!(
+            store_label(SecretStoreKind::Keyring),
+            if cfg!(windows) { "Windows Credential Manager (default)" } else { "Keyring (default)" }
+        );
         assert_eq!(store_label(SecretStoreKind::File), "Private file");
     }
 }
