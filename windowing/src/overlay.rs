@@ -1414,7 +1414,12 @@ impl Overlay {
 
         let name = self.osd_info.device_name.as_str();
         let has_resolution = self.osd_info.width > 0 && self.osd_info.height > 0;
-        let kvm_status = self.kvm_connection_status.as_deref();
+        // "Connected" only means that the source can be controlled: left out
+        // while the picture itself is still connecting, or has failed.
+        let kvm_status = self
+            .kvm_connection_status
+            .as_deref()
+            .filter(|status| *status != "Connected" || self.visible_network_status().is_none());
         if name.is_empty() && !has_resolution && kvm_status.is_none() && !self.bar_pinned {
             return BarHits::default();
         }
@@ -2130,6 +2135,23 @@ mod tests {
         overlay.show_osd();
         let (hits, _) = rendered_bar(&overlay);
         assert_eq!(hits.bar, Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 64.0))));
+    }
+
+    #[test]
+    fn top_bar_says_connected_only_while_the_picture_streams() {
+        let shown = |status, kvm: &str| {
+            let mut overlay = gamestream_bar();
+            overlay.set_kvm_connection_status(kvm.to_string());
+            overlay.set_network_status(status);
+            overlay.show_osd();
+            rendered_bar(&overlay).1.iter().any(|(text, _, _)| text == kvm)
+        };
+        let retrying = NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 1 };
+        assert!(shown(None, "Connected"), "a capture card has no network status");
+        assert!(shown(Some(NetworkFeedStatus::Streaming), "Connected"));
+        assert!(!shown(Some(retrying.clone()), "Connected"));
+        assert!(!shown(Some(NetworkFeedStatus::PasswordNeeded), "Connected"));
+        assert!(shown(Some(retrying), "See-only"), "other texts stay");
     }
 
     #[test]
