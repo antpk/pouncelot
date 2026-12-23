@@ -3,7 +3,7 @@ title: 'Control any SPICE server'
 type: feature
 ticket: 5
 created: '2026-12-22'
-status: ready
+status: done
 baseline_revision: ''
 route: full
 route_source: pinned
@@ -107,10 +107,11 @@ Written before 10.2 is built; grep, names may have moved.
 - [x] 4c. Pointer drawing: M4, M5.
 - [x] 4d. Closing order: R2, including a program that drops the provider and exits at once.
 - [x] 5. `kvm_manager.rs`, `window.rs`, `source_editor.rs`, `main.rs`: SPICE target kind; one `input_slot_key()` used on both sides, VNC's key unchanged, SPICE's with `spice:` in front; `active_target_is_vnc` covers SPICE too; I2, I3.
-- [ ] 6. Guest: load the PS/2 mouse module, close and forget removed inputs. Then `spice_client/tests/qemu.rs`, ignored, checked on the guest's serial log: K1, K2, M1, M2, M4-M9, R1, R2, R5, I5; M3 starts with a USB mouse and a tablet and removes and adds the tablet by QMP.
+- [x] 6. Guest: load the PS/2 mouse module, close and forget removed inputs. Then `spice_client/tests/qemu.rs`, ignored, checked on the guest's serial log: K1, K2, M1, M2, M4-M9, R1, R2, R5, I5; M3 starts with a USB mouse and a tablet and removes and adds the tablet by QMP.
 
 **Acceptance:** all tests pass, VNC's included; the guest log shows no key or button left down after R1, R2, R5.
 
 ## Change Log
 
 - 2026-12-22: Helium and Opus plan reviews folded in.
+- 2026-12-23: M3 in the QEMU tests holds no button while the tablet is removed: the guest's kernel releases a removed device's buttons itself. Held buttons over a mode change are covered by the unit tests of `input.rs`.

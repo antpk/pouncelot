@@ -1633,10 +1633,7 @@ fn i5_num_lock_survives_connect_and_reconnect() {
     let mut guest = Guest::start();
     wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
 
-    // Num Lock on in the guest; the tap is logged, then the log is marked
-    // after it so only what the connects add is counted. QEMU 11.2 lists a
-    // `send-key` QMP command but never replies to it, so the HMP `sendkey`
-    // through `human-monitor-command` toggles Num Lock instead.
+    // Num Lock on in the guest, then only later log lines count.
     guest.qmp(r#"{"execute":"human-monitor-command","arguments":{"command-line":"sendkey num_lock"}}"#);
     wait_for_serial(&guest, "KEY 69 1", Duration::from_secs(5));
     wait_for_serial(&guest, "KEY 69 0", Duration::from_secs(5));
@@ -1659,4 +1656,46 @@ fn i5_num_lock_survives_connect_and_reconnect() {
         .filter(|line| line.starts_with("KEY 69"))
         .collect();
     assert!(toggles.is_empty(), "Num Lock was toggled: {toggles:?}");
+}
+
+/// M3 (task 6b-2): the mode follows the guest's tablet while the connection
+/// stays open. No button is held: the guest's kernel releases a removed
+/// device's buttons itself.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn m3_the_mode_follows_a_removed_and_added_tablet() {
+    let (mut guest, mut provider, slot, gen) =
+        online_guest(&["qemu-xhci", "usb-tablet,id=tab"], "USB Tablet", PointerMode::Absolute);
+
+    guest.qmp(r#"{"execute":"device_del","arguments":{"id":"tab"}}"#);
+    wait_online(&mut provider, &slot, gen, PointerMode::Relative);
+    wait_for_serial(&guest, "INPUT GONE", Duration::from_secs(5));
+    send_and_expect(&guest, &slot, gen, &[
+        (&[RemoteInput::Motion { dx: 5, dy: 0 }], &["REL 0 5"]),
+        (&[RemoteInput::Pointer { x: 9, y: 9, ref_w: 100, ref_h: 100 }], &[]),
+        (&[buttons(1), buttons(0)], &["KEY 272 1", "KEY 272 0"]),
+    ]);
+
+    let tablets = |guest: &Guest| {
+        let log = std::fs::read(&guest.serial).expect("read the serial log");
+        String::from_utf8_lossy(&log).matches("USB Tablet").count()
+    };
+    let before = tablets(&guest);
+    guest.qmp(r#"{"execute":"device_add","arguments":{"driver":"usb-tablet","id":"tab"}}"#);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tablets(&guest) == before {
+        assert!(Instant::now() < deadline, "the guest did not find the new tablet");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+    send_and_expect(&guest, &slot, gen, &[(&[RemoteInput::Motion { dx: 5, dy: 0 }], &[])]);
+    let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+    slot.try_send(gen, RemoteInput::Pointer { x: 256, y: 192, ref_w: 1024, ref_h: 768 }).expect("sent");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while input_lines(&guest, from).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let lines = input_lines(&guest, from);
+    assert!(lines.len() == 2 && lines[0].starts_with("ABS 0 81"), "{lines:?}");
+    send_and_expect(&guest, &slot, gen, &[(&[buttons(1), buttons(0)], &["KEY 272 1", "KEY 272 0"])]);
 }
