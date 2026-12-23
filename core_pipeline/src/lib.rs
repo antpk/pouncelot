@@ -1493,28 +1493,20 @@ mod tests {
     }
 
     /// Off Linux every capture-card entry point must give exactly the one
-    /// clear error — no FFmpeg fallback, no partial success.
+    /// clear error: no FFmpeg fallback, no partial success.
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_non_linux_capture_entry_points_give_one_clear_error() {
-        assert_eq!(
-            VideoCapture::new_v4l2("/dev/video0").unwrap_err(),
-            NO_CAPTURE_CARDS
-        );
-        assert_eq!(
-            VideoCapture::new_v4l2_with_config(
-                "/dev/video0",
-                capture_types::TargetSpec { width: 1920, height: 1080, fps: 60 },
-                Default::default(),
-            )
-            .unwrap_err(),
-            NO_CAPTURE_CARDS
-        );
-        assert_eq!(
-            VideoCapture::new_auto("/dev/video0").unwrap_err(),
-            NO_CAPTURE_CARDS
-        );
-        assert_eq!(query_device_modes("/dev/video0").unwrap_err(), NO_CAPTURE_CARDS);
+        let path = "/dev/video0";
+        let target = capture_types::TargetSpec { width: 1920, height: 1080, fps: 60 };
+        for error in [
+            VideoCapture::new_v4l2(path).err(),
+            VideoCapture::new_v4l2_with_config(path, target, Default::default()).err(),
+            VideoCapture::new_auto(path).err(),
+            query_device_modes(path).err(),
+        ] {
+            assert_eq!(error.as_deref(), Some(NO_CAPTURE_CARDS));
+        }
     }
 
     /// A device path that does not exist must be an error on every system —
