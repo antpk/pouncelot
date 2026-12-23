@@ -117,3 +117,14 @@ covers = ["P2-REQ-03"]
 invariants = ["INV-3"]
 after = [9]
 risk = "high"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Hold a key to take control, and buttons for Control and Quit"
+description = "Asked for by the owner on 2026-12-23, for all systems and before 2. Holding Right Ctrl for one second (time configurable) replaces the triple press; both mouse buttons and the triple press stay as choices. The top bar gets Control and Quit. Design: story-hold-to-control-plan.md."
+verify = "Detector, config, live apply and bar tests; the owner tries all three gestures and both buttons on Linux and in the VM."
+covers = ["P2-REQ-02"]
+invariants = ["INV-1"]
+hitl = true
+risk = "medium"

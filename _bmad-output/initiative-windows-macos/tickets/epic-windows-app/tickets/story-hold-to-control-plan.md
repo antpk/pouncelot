@@ -1,0 +1,42 @@
+# Hold to control, and buttons for Control and Quit
+
+Owner's decision, 2026-12-23: Right Ctrl held for one second starts and stops
+control on every system. The time is a setting. Holding both mouse buttons and
+pressing Right Ctrl three times stay as choices.
+
+## Settings
+
+- `input.kvm_gesture`: `hold_right_ctrl` (default), `hold_mouse_buttons`, `triple_right_ctrl`.
+- `input.kvm_hold_seconds`: default 1.0, allowed 0.3 to 5.0. Used by the two hold gestures.
+- `kvm.toggle_window` stays per source and only matters for the triple press.
+- `InputConfig` refuses unknown fields, so an older Pouncelot could not read a
+  file holding the new ones. They are written only when they differ from the default.
+- Both apply without a restart.
+
+## Gesture rules
+
+- The time starts at a real key press, never at a repeat, and only with focus.
+- It fires while the key is still down. A new press is needed before it fires again.
+- Any other key, a mouse button or the wheel cancels a Right Ctrl hold, so
+  Ctrl+C, Ctrl+click and Ctrl+wheel stay normal.
+- The mouse hold starts when the second of left and right goes down. Releasing
+  either, any key, another button, the wheel or moving more than 12 points cancels it.
+- Losing focus, an open list, panel or welcome page, or a changed setting cancels both.
+- During control the source sees the key or buttons go down as usual. Stopping
+  control already sends "release everything", so nothing stays held there.
+- No thread and no timer: the window wakes every 16 ms and checks the time.
+
+## Top bar
+
+- Right end, from the right: Quit, Settings, Apps, Control.
+- Control shows only when the active source can be controlled. Its hint names the gesture.
+- The buttons work with control off, like Settings. During control the pointer
+  belongs to the source, so the "KVM ACTIVE" notice says how to stop.
+- Quit takes the same way out as Esc.
+
+## Pieces
+
+1. Config, validation, settings page, live apply (Qwen).
+2. Detector and window wiring (Qwen, alone).
+3. Top bar buttons and the notice (Qwen).
+4. Review by Helium and Opus, full tests on Linux and Windows, try-out.
