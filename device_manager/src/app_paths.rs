@@ -47,17 +47,72 @@ const SECRETS_FILE: &str = "secrets.yaml";
 // Folders and files
 // ============================================================
 
+/// The system whose settings folder [`own_folder`] picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum System {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+/// The one settings folder of `system`, or `None` when the system keeps its
+/// separate folders (Linux) or no base folder is known. `override_dir` wins
+/// when it is an absolute path; a relative or empty override is ignored.
+fn own_folder(
+    system: System,
+    override_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    local_data: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match system {
+        System::Linux => None,
+        System::MacOs => override_dir
+            .filter(|path| path.is_absolute())
+            .or_else(|| config.map(|base| base.join(APP_DIR))),
+        System::Windows => override_dir
+            .filter(|path| path.is_absolute())
+            // The local data folder, not the roaming one: the roaming one
+            // can be copied to a server. The name carries the capital P, as
+            // in [`APP_NAME`].
+            .or_else(|| local_data.map(|base| base.join("Pouncelot"))),
+    }
+}
+
+/// The one settings folder of this system, or `None` on Linux, which keeps
+/// its separate folders. `$POUNCELOT_HOME` moves the whole folder off Linux
+/// only, and the tests need it there, because the XDG variables do nothing.
+/// Windows gets the local data folder, because the roaming one can be copied
+/// to a server.
+fn one_folder() -> Option<PathBuf> {
+    let system = if cfg!(target_os = "windows") {
+        System::Windows
+    } else if cfg!(target_os = "macos") {
+        System::MacOs
+    } else {
+        // Anything that is neither Windows nor macOS counts as Linux.
+        System::Linux
+    };
+    if system == System::Linux {
+        return None;
+    }
+    let override_dir = std::env::var_os("POUNCELOT_HOME").map(PathBuf::from);
+    own_folder(system, override_dir, dirs::config_dir(), dirs::data_local_dir())
+}
+
 /// Base folder of `config.yaml` and `state.yaml`. Ignores `$XDG_CONFIG_HOME`.
 pub(crate) fn settings_base() -> PathBuf {
     match dirs::home_dir() {
         Some(home) => home.join(".config"),
+        #[cfg(target_os = "linux")]
         None => PathBuf::from("/etc"),
+        #[cfg(not(target_os = "linux"))]
+        None => std::env::temp_dir(),
     }
 }
 
 /// Get the default config directory path.
 pub fn default_config_dir() -> PathBuf {
-    settings_base().join(APP_DIR)
+    one_folder().unwrap_or_else(|| settings_base().join(APP_DIR))
 }
 
 /// Get the default config file path.
@@ -73,17 +128,26 @@ pub fn default_state_path() -> PathBuf {
 /// Folder of the GameStream client identity and the pinned host certificates.
 /// Follows `$XDG_CONFIG_HOME`; `None` when there is no config folder at all.
 pub fn gamestream_dir() -> Option<PathBuf> {
+    if let Some(folder) = one_folder() {
+        return Some(folder.join(GAMESTREAM_DIR));
+    }
     dirs::config_dir().map(|base| base.join(APP_DIR).join(GAMESTREAM_DIR))
 }
 
 /// The telemetry log. Follows `$XDG_CONFIG_HOME`.
 pub fn telemetry_path() -> Option<PathBuf> {
+    if let Some(folder) = one_folder() {
+        return Some(folder.join(TELEMETRY_FILE));
+    }
     dirs::config_dir().map(|base| base.join(APP_DIR).join(TELEMETRY_FILE))
 }
 
 /// The app's cache folder. Follows `$XDG_CACHE_HOME`; `None` when there is
 /// no cache folder at all.
 pub fn cache_dir() -> Option<PathBuf> {
+    if let Some(folder) = one_folder() {
+        return Some(folder.join("cache"));
+    }
     dirs::cache_dir().map(|base| base.join(APP_DIR))
 }
 
@@ -92,6 +156,9 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// deliberately not carried over: passwords are per-install and the user
 /// chooses the store.
 pub fn secrets_path() -> Option<PathBuf> {
+    if let Some(folder) = one_folder() {
+        return Some(folder.join(SECRETS_FILE));
+    }
     dirs::config_dir().map(|base| base.join(APP_DIR).join(SECRETS_FILE))
 }
 
@@ -104,8 +171,18 @@ pub fn secrets_path() -> Option<PathBuf> {
 /// Project X AppImage and Pouncelot open the same capture card or CH9329
 /// port. Move it once no old AppImage is in use.
 pub(crate) fn claims_dir() -> PathBuf {
-    let uid = unsafe { libc::getuid() };
-    claims_dir_for(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid)
+    if let Some(folder) = one_folder() {
+        return folder.join("claims");
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        claims_dir_for(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(APP_DIR).join("claims")
+    }
 }
 
 fn claims_dir_for(runtime_dir: Option<&str>, uid: u32) -> PathBuf {
@@ -202,6 +279,80 @@ mod tests {
         if let Some(cache) = cache_dir() {
             assert_eq!(cache.file_name().and_then(|name| name.to_str()), Some(APP_DIR));
         }
+    }
+
+    /// The folder choice for all three systems, on whatever system the tests
+    /// run.
+    #[test]
+    fn own_folder_follows_the_system() {
+        // Fresh base folders for every call: `own_folder` takes them by value.
+        let config = || Some(PathBuf::from("/base/config"));
+        let local_data = || Some(PathBuf::from("/base/local"));
+
+        // Linux keeps its separate folders, with or without an override.
+        for override_dir in [
+            None,
+            Some(PathBuf::from("/srv/pouncelot")),
+            Some(PathBuf::from("pouncelot")),
+        ] {
+            assert_eq!(own_folder(System::Linux, override_dir, config(), local_data()), None);
+        }
+        assert_eq!(own_folder(System::Linux, None, None, None), None);
+
+        // macOS: the config folder, unless an absolute override moves it.
+        assert_eq!(
+            own_folder(System::MacOs, None, config(), local_data()),
+            Some(PathBuf::from("/base/config/pouncelot"))
+        );
+        assert_eq!(
+            own_folder(System::MacOs, Some(PathBuf::from("/srv/pouncelot")), config(), local_data()),
+            Some(PathBuf::from("/srv/pouncelot"))
+        );
+        // A relative or empty override is ignored.
+        assert_eq!(
+            own_folder(System::MacOs, Some(PathBuf::from("pouncelot")), config(), local_data()),
+            Some(PathBuf::from("/base/config/pouncelot"))
+        );
+        assert_eq!(
+            own_folder(System::MacOs, Some(PathBuf::new()), config(), local_data()),
+            Some(PathBuf::from("/base/config/pouncelot"))
+        );
+        // No base folder and no override: nothing to join the name onto.
+        assert_eq!(own_folder(System::MacOs, None, None, local_data()), None);
+
+        // Windows: the local data folder, with the capital-P name.
+        assert_eq!(
+            own_folder(System::Windows, None, config(), local_data()),
+            Some(PathBuf::from("/base/local/Pouncelot"))
+        );
+        assert_eq!(
+            own_folder(System::Windows, Some(PathBuf::from("/srv/pouncelot")), config(), local_data()),
+            Some(PathBuf::from("/srv/pouncelot"))
+        );
+        assert_eq!(
+            own_folder(System::Windows, Some(PathBuf::from("pouncelot")), config(), local_data()),
+            Some(PathBuf::from("/base/local/Pouncelot"))
+        );
+        assert_eq!(
+            own_folder(System::Windows, Some(PathBuf::new()), config(), local_data()),
+            Some(PathBuf::from("/base/local/Pouncelot"))
+        );
+        // No local data folder: the config folder is not the Windows one.
+        assert_eq!(own_folder(System::Windows, None, config(), None), None);
+    }
+
+    /// Linux keeps its separate folders, whatever the environment says.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn one_folder_is_none_on_linux() {
+        let previous = std::env::var_os("POUNCELOT_HOME");
+        std::env::set_var("POUNCELOT_HOME", "/srv/pouncelot");
+        let result = one_folder();
+        match previous {
+            Some(value) => std::env::set_var("POUNCELOT_HOME", value),
+            None => std::env::remove_var("POUNCELOT_HOME"),
+        }
+        assert_eq!(result, None);
     }
 
     #[test]
