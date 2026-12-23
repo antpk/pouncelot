@@ -26,4 +26,6 @@ ssh "$host" 'cd pouncelot-dev/src && cat >../src.list && find . -type f | sed "s
     while IFS= read -r file; do rm -f "$file"; done' <"$list"
 
 printf -v arguments ' %q' "$@"
-ssh "$host" "cd pouncelot-dev/src && nice -n 10 caffeinate -i scripts/cargo-macos.sh$arguments"
+# caffeinate keeps the Mac awake for as long as cargo runs.
+ssh "$host" "cd pouncelot-dev/src && { caffeinate -i -w \$\$ >/dev/null 2>&1 & } &&
+    CARGO_PROFILE_DEV_DEBUG=0 exec nice -n 10 scripts/cargo-macos.sh$arguments"

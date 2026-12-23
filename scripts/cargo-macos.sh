@@ -22,4 +22,8 @@ export PKG_CONFIG_LIBDIR="$libs/lib/pkgconfig" PKG_CONFIG_PATH=
 export OPENSSL_DIR="$libs" OPENSSL_STATIC=1
 BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --show-sdk-path)"
 export BINDGEN_EXTRA_CLANG_ARGS
+if [ "${1:-}" = test ]; then
+    # Tests must stay away from the real settings.
+    export POUNCELOT_HOME="$POUNCELOT_DEV/test-home"
+fi
 exec cargo "$@"
