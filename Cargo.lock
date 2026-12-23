@@ -5495,6 +5495,7 @@ dependencies = [
  "futures",
  "gamestream_client",
  "glib",
+ "incus_client",
  "input_forwarder",
  "log",
  "notify",

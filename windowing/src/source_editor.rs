@@ -7,7 +7,7 @@
 
 use pouncelot_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
-    SpiceConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
+    SpiceConfig, SpiceIncusConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -453,6 +453,32 @@ pub fn new_spice_source(host: &str, port: u16, existing: &[String]) -> Option<Co
         port: Some(port),
         ..Default::default()
     });
+    Some(device)
+}
+
+/// Build a new SPICE source for a VM on an Incus server: no address and no
+/// login, with its stable id assigned. `None` when `remote` or `instance` is
+/// empty.
+pub fn new_incus_source(
+    remote: &str,
+    project: &str,
+    instance: &str,
+    existing: &[String],
+) -> Option<ConfigDevice> {
+    if remote.trim().is_empty() || instance.trim().is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(instance, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.spice = Some(SpiceConfig {
+        incus: Some(SpiceIncusConfig {
+            remote: remote.to_string(),
+            project: project.to_string(),
+            instance: instance.to_string(),
+        }),
+        ..Default::default()
+    });
+    device.ensure_id();
     Some(device)
 }
 

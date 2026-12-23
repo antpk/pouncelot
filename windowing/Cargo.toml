@@ -22,6 +22,7 @@ crossbeam-channel = "0.5"
 pouncelot-config = { path = "../pouncelot-config" }
 input_forwarder = { path = "../input_forwarder" }
 gamestream_client = { path = "../gamestream_client" }
+incus_client = { path = "../incus_client" }
 remote_input = { path = "../remote_input" }
 png = "0.17"
 serde_yaml_ng = "0.10"
