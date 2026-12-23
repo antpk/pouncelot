@@ -34,9 +34,21 @@ pressing Right Ctrl three times stay as choices.
   belongs to the source, so the "KVM ACTIVE" notice says how to stop.
 - Quit takes the same way out as Esc.
 
+## Notice after switching source
+
+Asked for by the owner on 2026-12-23. For about two seconds after a switch, and
+at the start, a small notice at the bottom right says what the source allows:
+
+- can be controlled: "Hold Right Ctrl for 1 s to control" (words follow the setting);
+- cannot be controlled: "View only".
+
+It must not cover the switch pulse in the same corner, must not take clicks,
+and gives way to an error or password message. It stays hidden during control.
+
 ## Pieces
 
 1. Config, validation, settings page, live apply (Qwen).
 2. Detector and window wiring (Qwen, alone).
 3. Top bar buttons and the notice (Qwen).
-4. Review by Helium and Opus, full tests on Linux and Windows, try-out.
+4. Notice after switching source (Qwen).
+5. Review by Helium and Opus, full tests on Linux and Windows, try-out.
