@@ -63,7 +63,11 @@ use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 #[cfg(target_os = "linux")]
 mod appimage_env;
 #[cfg(windows)]
-mod windows_start;
+#[path = "windows_start.rs"]
+mod app_start;
+#[cfg(target_os = "macos")]
+#[path = "mac_start.rs"]
+mod app_start;
 mod network_feed;
 mod driver_feed;
 mod incus_feed;
@@ -116,8 +120,8 @@ fn carry_over_settings_or_exit() {
 /// Say why Pouncelot cannot start, then exit.
 fn cannot_start(text: &str) -> ! {
     eprintln!("{text}");
-    #[cfg(windows)]
-    windows_start::show_error(text);
+    #[cfg(any(windows, target_os = "macos"))]
+    app_start::show_error(text);
     std::process::exit(1);
 }
 
@@ -2918,12 +2922,12 @@ fn main() {
 
     // Initialize logging, dropping the records that carry a console
     // secret whatever RUST_LOG says (task 1d-3).
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let inner = env_logger::Builder::from_default_env().build();
-    // Without a text window the log is a file, and there it says more than
+    // Without a terminal the log is a file, and there it says more than
     // errors unless RUST_LOG asks for something else.
-    #[cfg(windows)]
-    let inner = if windows_start::prepare(&std::env::args().collect::<Vec<_>>()) {
+    #[cfg(any(windows, target_os = "macos"))]
+    let inner = if app_start::prepare(&std::env::args().collect::<Vec<_>>()) {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build()
     } else {
         env_logger::Builder::from_default_env().build()
@@ -3801,8 +3805,8 @@ fn main() {
     if run_result.is_err() {
         // The event loop failed (reported above); shutdown completed, but
         // the run error still means a non-zero exit.
-        #[cfg(windows)]
-        windows_start::show_error("Pouncelot stopped because of a problem with its window. The log file says more.");
+        #[cfg(any(windows, target_os = "macos"))]
+        app_start::show_error("Pouncelot stopped because of a problem with its window. The log file says more.");
         std::process::exit(1);
     }
 

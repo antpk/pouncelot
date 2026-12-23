@@ -82,9 +82,58 @@ jobs:
           path: pouncelot-*-windows-x86_64.zip
           retention-days: 30
 
+  macos:
+    name: Mac app (Apple processors)
+    # By hand and for releases only: Mac minutes count ten times.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      POUNCELOT_DEV: ${{ github.workspace }}/.mac
+      POUNCELOT_JOBS: 3
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust
+        run: rustup toolchain install 1.95 --profile minimal && rustup default 1.95
+
+      - name: Keep the built libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.mac/libs
+          key: mac-libs-${{ runner.arch }}-${{ hashFiles('scripts/macos-libs.lock', 'scripts/build-macos-libs.sh') }}
+
+      - name: Run the tests
+        run: |
+          set -o pipefail
+          scripts/cargo-macos.sh test --locked --workspace --no-run 2>&1 | tee build.log
+          scripts/run-tests-macos.sh build.log
+
+      - name: Build Pouncelot.app
+        run: scripts/build-macos-app.sh
+
+      - name: Pack it, unpack it again and check it
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli_interface/Cargo.toml | head -1)"
+          zip="pouncelot-$version-macos-arm64.zip"
+          ditto -c -k --keepParent .mac/Pouncelot.app "$zip"
+          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
+          codesign --verify --strict "$RUNNER_TEMP/unpacked/Pouncelot.app"
+          "$RUNNER_TEMP/unpacked/Pouncelot.app/Contents/MacOS/pouncelot" --help | head -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pouncelot-macos
+          path: pouncelot-*-macos-arm64.zip
+          retention-days: 30
+
   release:
     name: Create GitHub Release
-    needs: [linux, windows]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

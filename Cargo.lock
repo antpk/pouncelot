@@ -697,6 +697,7 @@ dependencies = [
  "gamestream_client",
  "incus_client",
  "input_forwarder",
+ "libc",
  "log",
  "moonlight_sys",
  "pouncelot-config",

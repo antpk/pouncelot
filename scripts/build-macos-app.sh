@@ -24,6 +24,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/release/pouncelot" "$app/Contents/MacOS/pouncelot"
 cp LICENSE "$app/Contents/Resources/Pouncelot-LICENSE.txt"
+cp licenses/macos/NOTICE "$app/Contents/Resources/Libraries-NOTICE.txt"
 
 icons="$(mktemp -d)/pouncelot.iconset"
 mkdir "$icons"
@@ -32,24 +33,18 @@ for size in 16 32 128; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/pouncelot.icns"
 
-# An app has no terminal, so its log goes to a file.
-cat >"$app/Contents/MacOS/start" <<TEXT
-#!/bin/bash
-home="${test_home:-\$HOME/Library/Application Support/pouncelot}"
-${test_home:+export POUNCELOT_HOME="\$home"}
-mkdir -p "\$home"
-export RUST_LOG="\${RUST_LOG:-info}"
-exec "\$(dirname "\$0")/pouncelot" "\$@" 2>"\$home/pouncelot.log"
-TEXT
-chmod +x "$app/Contents/MacOS/start"
-
+environment=
+if [ -n "$test_home" ]; then
+    environment="<key>LSEnvironment</key><dict><key>POUNCELOT_HOME</key><string>$test_home</string></dict>"
+fi
 cat >"$app/Contents/Info.plist" <<TEXT
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>Pouncelot</string>
 <key>CFBundleIdentifier</key><string>io.github.pouncelot.Pouncelot</string>
-<key>CFBundleExecutable</key><string>start</string>
+<key>CFBundleExecutable</key><string>pouncelot</string>
+$environment
 <key>CFBundleIconFile</key><string>pouncelot</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
@@ -60,8 +55,8 @@ cat >"$app/Contents/Info.plist" <<TEXT
 </dict></plist>
 TEXT
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-codesign --force --sign - "$app/Contents/MacOS/pouncelot"
 codesign --force --sign - "$app"
 otool -L "$app/Contents/MacOS/pouncelot" | tail -n +2 | awk '{print $1}' |
     grep -vE '^(/usr/lib|/System)/' && { echo "needs a library that is not part of macOS" >&2; exit 1; }
+codesign --verify --strict "$app"
 echo "$app"
