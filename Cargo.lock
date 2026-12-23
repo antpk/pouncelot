@@ -196,6 +196,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "apple-native-keyring-store"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02e465454e78fda6f7cd9dab7eb47518ca28c59b1bc392ca865af61452741dd3"
+dependencies = [
+ "keyring-core",
+ "log",
+ "security-framework",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1045,6 +1056,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 name = "device_manager"
 version = "0.1.0"
 dependencies = [
+ "apple-native-keyring-store",
  "dirs",
  "keyring-core",
  "libc",
@@ -1052,6 +1064,7 @@ dependencies = [
  "pouncelot-config",
  "rand",
  "secret-service",
+ "security-framework",
  "serde",
  "serde_yaml_ng",
  "tempfile",
@@ -2938,6 +2951,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-open-gl",
 ]
 
 [[package]]
@@ -3161,6 +3175,15 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-open-gl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecc7fd7519a189d9ba9ed9de51af81e41d096aea1d08cca59fd9d8c65d8f585"
+dependencies = [
+ "objc2 0.6.4",
 ]
 
 [[package]]
@@ -5512,10 +5535,13 @@ dependencies = [
  "epaint",
  "futures",
  "gamestream_client",
+ "glow",
  "incus_client",
  "input_forwarder",
  "log",
  "notify",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "png",
  "pouncelot-config",
  "remote_input",

@@ -55,14 +55,14 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 - **D5 — Signing (later, epics 2 and 3):** without paid certificates, Windows and macOS warn on first start. Recommended: unsigned while only the owner uses it.
 - **D6 — What comes first:** epic 1 here, or story 1 of epic 11 (one interface for RDP and the other sources)? Both change the start code in `cli_interface`, so not at the same time. Recommended: epic 1 here first, since it is smaller and epic 11 is then written portable from the start.
 
-Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: the owner looks into renting a Mac. D4 and D5 are open.
+Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: Intel first, on the owner's Mac mini; renting an Apple Silicon Mac waits. Open: which Mac Pouncelot is for in the end. D4 and D5 are open.
 
 ## Design choices
 
 - **Windows toolchain: `x86_64-pc-windows-gnullvm` with MSYS2 CLANG64 libraries.** All the C libraries exist there in the versions we already use, both sides use the same C runtime, and clang and lld build it from Linux. Not `-gnu`: its C runtime differs from MSYS2's. Not MSVC: no ready GLib and spice-gtk set. Story 1.1 proves it.
 - **Gate, do not abstract.** Linux code keeps its files and gets a `cfg`. A small stub or a per-system function sits beside it only where a caller needs one. No new "platform" crate.
 - **One settings folder per system.** Linux keeps its paths. Windows uses `%LOCALAPPDATA%\Pouncelot`, which is never copied to a server; macOS uses `~/Library/Application Support/pouncelot`.
-- **SPICE stays a normal dependency** as long as every target has the library. It becomes an optional feature only if D1 chooses an Intel Mac.
+- **SPICE stays a normal dependency** as long as every target has the library. On macOS it is left out until our own build of the library exists (story 3.4).
 
 ## Constraints
 
@@ -83,3 +83,5 @@ Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1:
 - 2026-12-23: stories 1.1, 1.13, 1.14 (all but the AppImage) and 1.16 done: the whole workspace links for Windows. Result in the research file.
 - 2026-12-23: the app runs on Windows. Stories 2.9 and the private-file part of 2.10 done ahead of 2.1, because the tests asked for them; 2.1 still needs a real VNC machine.
 - 2026-12-23: checked by the owner: typing and mouse on the Mac from the Windows version, and a capture card with a changed format on my-desktop. Backlog: sound on Windows (needs a real PC). Windows zip built (story 2.8, without the check on a clean Windows). Epic 5 added.
+- 2026-12-23: epic 3 started on the mini. It has Apple's command line tools and 188 GB free, but no Metal, so the program can be built there and cannot draw its window (epic 3, Design).
+- 2026-12-23: story 3.1 done: the workspace builds on the mini and its tests pass there (1,746; one clipboard test depended on timing and was changed, not yet run again on the Mac). Stories 3.3 (Keychain), 3.5 (the app) and 3.6 (OpenGL) are written; no window has been opened yet. Building the test app takes about 18 minutes there. Waits for the owner's first start at the Mac's screen.

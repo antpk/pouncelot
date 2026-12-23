@@ -44,6 +44,14 @@ wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
+# mac_gl: Macs without Metal draw through the system's OpenGL. "angle" is what
+# builds wgpu's OpenGL part on a Mac; nothing of ANGLE itself is used.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "29", features = ["angle"] }
+glow = "0.17"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSOpenGL", "NSOpenGLView", "NSResponder", "NSView", "objc2-open-gl"] }
+
 [dev-dependencies]
 tempfile = "3"
 # The VNC sink's tests hold the driver-side receiver of the input slot, whose

@@ -9,6 +9,7 @@
 //! QEMU's screenshot does not contain.
 //!
 //! Run with: `cargo test -p spice_client --test qemu -- --ignored`
+#![cfg(not(target_os = "macos"))]
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use remote_input::{InputSendError, InputSlot, PointerMode, RemoteInput};

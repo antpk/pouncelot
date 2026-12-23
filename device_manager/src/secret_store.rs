@@ -3,7 +3,7 @@
 //! One password per source, keyed by the source's stable id
 //! ([`pouncelot_config::ConfigDevice::id`], assigned by `ensure_id()`), in
 //! either the system's own store (the default: the freedesktop Secret Service
-//! on Linux, Credential Manager on Windows) or a private file the user chose
+//! on Linux, Credential Manager on Windows, the login keychain on macOS) or a private file the user chose
 //! (`secrets: {store: file}` in `config.yaml`). "Keyring" in the names here
 //! means the system's own store, whichever it is.
 //!
@@ -47,11 +47,13 @@ const KEYRING_LABEL: &str = "Pouncelot source password";
 
 /// What the user knows this system's own password store as, for every text
 /// that names it. The config value stays `keyring` on all systems.
-pub const SYSTEM_STORE_NAME: &str = store_name_on(cfg!(windows));
+pub const SYSTEM_STORE_NAME: &str = store_name_on(cfg!(windows), cfg!(target_os = "macos"));
 
-const fn store_name_on(windows: bool) -> &'static str {
+const fn store_name_on(windows: bool, macos: bool) -> &'static str {
     if windows {
         "Windows Credential Manager"
+    } else if macos {
+        "Mac keychain"
     } else {
         "keyring"
     }
@@ -327,6 +329,9 @@ impl SecretStore {
         let target = credential_target(id);
         let modifiers = if cfg!(windows) {
             HashMap::from([("target", target.as_str()), ("persistence", "Local")])
+        } else if cfg!(target_os = "macos") {
+            // The keychain shows the service name and takes no label.
+            HashMap::new()
         } else {
             HashMap::from([("label", KEYRING_LABEL)])
         };
@@ -401,8 +406,16 @@ fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
     Ok(store)
 }
 
-/// No store of the system's own is supported here yet (macOS).
-#[cfg(not(any(target_os = "linux", windows)))]
+/// The login keychain. This only builds the client; a keychain that is locked
+/// says so on first use.
+#[cfg(target_os = "macos")]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    let store = apple_native_keyring_store::keychain::Store::new().map_err(classify)?;
+    Ok(store)
+}
+
+/// No store of the system's own is supported here.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
     Err(SecretError::NoSystemStore)
 }
@@ -472,7 +485,25 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The keychain's own answers, by their number in Apple's `SecBase.h`; what is
+/// not listed goes through [`classify_plain`].
+#[cfg(target_os = "macos")]
+fn classify_source(err: &keyring_core::Error) -> SecretError {
+    let source = match err {
+        keyring_core::Error::NoStorageAccess(e) | keyring_core::Error::PlatformFailure(e) => e,
+        other => return classify_plain(other),
+    };
+    match source.downcast_ref::<security_framework::base::Error>().map(|e| e.code()) {
+        // errSecInteractionNotAllowed: locked, and nobody can be asked to
+        // unlock it, for example over SSH.
+        Some(-25308) => SecretError::KeyringLocked,
+        // errSecUserCanceled, errSecAuthFailed.
+        Some(-128 | -25293) => SecretError::KeyringRefused,
+        _ => classify_plain(err),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use classify_plain as classify_source;
 
 /// The mapping for stores whose wrapped errors need no closer look. In
@@ -1069,9 +1100,10 @@ mod common_tests {
 
     #[test]
     fn texts_name_the_store_of_the_system() {
-        assert_eq!(store_name_on(false), "keyring");
-        assert_eq!(store_name_on(true), "Windows Credential Manager");
-        let name = if cfg!(windows) { "Windows Credential Manager" } else { "keyring" };
+        assert_eq!(store_name_on(false, false), "keyring");
+        assert_eq!(store_name_on(true, false), "Windows Credential Manager");
+        assert_eq!(store_name_on(false, true), "Mac keychain");
+        let name = SYSTEM_STORE_NAME;
         let reason = || "why".to_string();
         for (err, text) in [
             (
@@ -1213,5 +1245,44 @@ mod windows_tests {
             .expect_err("over the 2560 bytes of Credential Manager");
         assert!(matches!(err, SecretError::KeyringFailed { .. }));
         assert!(!format!("{err} {err:?}").contains("s3cret"));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use rand::RngCore;
+
+    /// Writes one entry to the real login keychain and removes it, so it runs
+    /// only when asked for, at the Mac's own screen: over SSH the keychain is
+    /// locked. Run with `-- --ignored keychain_round_trip`.
+    #[test]
+    #[ignore = "uses the real login keychain"]
+    fn keychain_round_trip() {
+        let store = SecretStore::new(SecretStoreKind::Keyring).expect("store");
+        let id = format!("test-only-{:016x}", rand::rng().next_u64());
+        assert!(store.load(&id).expect("load of a missing id").is_none());
+        let saved = store
+            .save(&id, &Password::new("first"))
+            .and_then(|()| store.save(&id, &Password::new("pässwörd-🐈")));
+        let loaded = store.load(&id);
+        let removed = store.remove(&id);
+        saved.expect("save");
+        assert!(loaded.expect("load") == Some(Password::new("pässwörd-🐈")));
+        removed.expect("remove");
+        assert!(store.load(&id).expect("load after remove").is_none());
+        store.remove(&id).expect("nothing left to remove");
+    }
+
+    #[test]
+    fn a_locked_keychain_and_a_refusal_are_told_apart() {
+        use keyring_core::Error as E;
+        let error = |code| {
+            classify(E::PlatformFailure(Box::new(security_framework::base::Error::from_code(code))))
+        };
+        assert!(matches!(error(-25308), SecretError::KeyringLocked));
+        assert!(matches!(error(-128), SecretError::KeyringRefused));
+        assert!(matches!(error(-25293), SecretError::KeyringRefused));
+        assert!(matches!(error(-50), SecretError::KeyringFailed { .. }));
     }
 }

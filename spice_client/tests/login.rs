@@ -5,6 +5,7 @@
 //! and talks SPICE to it through [`SpiceProvider`]. The QEMU itself lives
 //! in `support/server.rs`, shared with `cli_interface`'s `spice_e2e`. Run
 //! with: `cargo test -p spice_client --test login -- --ignored`
+#![cfg(not(target_os = "macos"))]
 
 #[path = "support/server.rs"]
 mod server;

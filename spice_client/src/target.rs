@@ -511,7 +511,8 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
         assert!(matches!(t.check(), Err(SpiceError::CaFile { .. })));
     }
 
-    #[cfg(unix)]
+    // macOS refuses such a file name.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn check_ca_file_non_utf8_path() {
         // A file whose name holds invalid UTF-8 bytes: CaFile names the

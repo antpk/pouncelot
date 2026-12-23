@@ -1326,7 +1326,7 @@ mod tests {
         );
         assert_eq!(
             store_label(SecretStoreKind::Keyring),
-            if cfg!(windows) { "Windows Credential Manager (default)" } else { "Keyring (default)" }
+            system_store_label(device_manager::SYSTEM_STORE_NAME)
         );
         assert_eq!(store_label(SecretStoreKind::File), "Private file");
     }
