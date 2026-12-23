@@ -30,3 +30,10 @@ title = "Capture Cards and KVM"
 description = "Capture cards and the CH9329 work on Windows and macOS."
 covers = ["R8"]
 after = [{ epic = 2, needs = "a running Windows app" }]
+
+[[epic]]
+id = 5
+slug = "epic-downloads"
+title = "Downloads built by GitHub"
+description = "GitHub Actions builds the Windows, Linux and Mac downloads, and the Linux one starts on common distributions."
+covers = ["R7"]
