@@ -242,6 +242,10 @@ pub struct WindowManager {
     /// wire. Accumulated (saturating) here and delivered after the button
     /// report goes out. Fixed-size — no allocation on the hot path.
     pending_wheel: i8,
+    /// Fractional wheel lines not yet sent as whole lines — touchpad and
+    /// fine-wheel smoothing for VNC and SPICE (driver) targets only.
+    /// Reset on KVM state change and feed switch.
+    wheel_steps: WheelSteps,
     /// ReleaseAll commands that could not be flushed to an OLD target during
     /// a feed switch (its channel was Full). Each entry is that old target's
     /// sender; retried every tick until delivered or the channel disconnects,
@@ -415,6 +419,7 @@ impl WindowManager {
             pending_button_len: 0,
             pre_click_motion: (0, 0),
             pending_wheel: 0,
+            wheel_steps: WheelSteps::default(),
             pending_old_target_releases: Vec::new(),
             kvm_target_unavailable: false,
             kvm_state: KvmState::Passive,
@@ -1717,6 +1722,10 @@ impl WindowManager {
             return;
         }
 
+        // A leftover wheel fraction belongs to the previous session: it
+        // must never bleed into the new one.
+        self.wheel_steps = WheelSteps::default();
+
         // Update kvm_manager first (per-target state)
         if let Some(ref mut manager) = self.kvm_manager {
             manager.set_kvm_state_for_active(new_state);
@@ -2066,6 +2075,36 @@ impl WindowManager {
         };
         if let Err(err) = sink.mouse_move_absolute(vx as u16, vy as u16, rw as u16, rh as u16) {
             debug!("Absolute mouse move to KVM target failed: {:?}", err);
+        }
+    }
+
+    /// Wheel value for the KVM branch of a MouseWheel event. A driver
+    /// target (VNC or SPICE) turns every 4 wheel units into a guest
+    /// notch, so touchpad pixel deltas are accumulated into whole wheel
+    /// lines first; capture cards and GameStream keep the legacy
+    /// per-event scaling. `scale` is the window scale factor for turning
+    /// physical pixels into logical ones.
+    fn kvm_wheel_value(&mut self, delta: &winit::event::MouseScrollDelta, scale: f64) -> i8 {
+        let lines = match delta {
+            winit::event::MouseScrollDelta::LineDelta(_, dy) => *dy as f64,
+            winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y / scale / PIXELS_PER_LINE,
+        };
+        let is_driver = self
+            .kvm_manager
+            .as_ref()
+            .is_some_and(|manager| manager.active_target_is_driver());
+        if is_driver {
+            return self.wheel_steps.units(lines);
+        }
+        match delta {
+            winit::event::MouseScrollDelta::LineDelta(_, dy) => {
+                // Scale line delta to CH9329 mouse report units
+                (*dy as i32 * 4).max(-127_i32).min(127) as i8
+            }
+            winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                // Pixel delta: scale by factor to approximate scroll magnitude
+                (pos.y as i32 * 4).max(-127_i32).min(127) as i8
+            }
         }
     }
 
@@ -2709,11 +2748,11 @@ impl WindowManager {
     /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
     /// value only — no I/O on the render path.
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
-        // E09-REQ-13 (story 9.3): a VNC feed reporting Streaming means its
-        // driver is live again — clear the input latch and the per-
-        // connection mouse state so input flows on the new connection.
-        // Only the ACTIVE target matters, and only the VNC path: the
-        // GameStream reconnect path has its own state machine and is
+        // E09-REQ-13 (story 9.3): a VNC or SPICE feed reporting Streaming
+        // means its driver is live again — clear the input latch and the
+        // per-connection mouse state so input flows on the new connection.
+        // Only the ACTIVE target matters, and only the VNC or SPICE path:
+        // the GameStream reconnect path has its own state machine and is
         // untouched (plan P7).
         let is_streaming = status == Some(NetworkFeedStatus::Streaming);
         if let Some(ref mut overlay) = self.overlay {
@@ -2727,11 +2766,12 @@ impl WindowManager {
                 .as_ref()
                 .is_some_and(|manager| manager.active_target_is_driver());
             // Story 9.3 review C8: a SetNetworkStatus carries no source, so
-            // a Streaming queued while VNC feed A was active can land after
-            // the user switched to feed B — while B is still connecting. Only
-            // clear the latch when the ACTIVE VNC sink already has a live
-            // input channel (queue_load answers Some); an offline sink means
-            // the Streaming is stale and B's owed releases must survive.
+            // a Streaming queued while VNC or SPICE feed A was active can
+            // land after the user switched to feed B — while B is still
+            // connecting. Only clear the latch when the ACTIVE VNC or SPICE
+            // sink already has a live input channel (queue_load answers
+            // Some); an offline sink means the Streaming is stale and B's
+            // owed releases must survive.
             let active_sink_online = self
                 .get_kvm_sink()
                 .and_then(|sink| sink.queue_load())
@@ -3189,6 +3229,8 @@ impl WindowManager {
         self.kvm_pending_mouse_dy = 0;
         self.kvm_last_mouse_pos = None;
         self.kvm_target_unavailable = false;
+        // The wheel fraction belongs to the previous target too.
+        self.wheel_steps = WheelSteps::default();
 
         self.active_feed = device_index;
         if let Some(saver) = &self.state_saver {
@@ -4894,16 +4936,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // focus), except while a list is open: then the wheel
                 // scrolls the list.
                 if self.wm.kvm_active_state() && !self.wm.list_open() {
-                    let wheel_val = match delta {
-                        winit::event::MouseScrollDelta::LineDelta(_, dy) => {
-                            // Scale line delta to CH9329 mouse report units
-                            (*dy as i32 * 4).max(-127_i32).min(127) as i8
-                        }
-                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
-                            // Pixel delta: scale by factor to approximate scroll magnitude
-                            (pos.y as i32 * 4).max(-127_i32).min(127) as i8
-                        }
-                    };
+                    let scale = self
+                        .wm
+                        .window
+                        .as_ref()
+                        .map(|w| w.scale_factor())
+                        .unwrap_or(1.0);
+                    let wheel_val = self.wm.kvm_wheel_value(delta, scale);
                     self.wm.send_kvm_wheel(wheel_val);
                     // KVM consumes the scroll — don't pass to egui
                     return;
@@ -5339,6 +5378,41 @@ fn next_mouse_report(pending_dx: i32, pending_dy: i32) -> Option<(i8, i8, i32, i
     Some((dx, dy, remainder_dx, remainder_dy))
 }
 
+/// Logical pixels per wheel line — what KWin and GTK report for one wheel
+/// step. A touchpad's small PixelDelta movements (about 15 px) map to one
+/// line, not to a burst of wheel notches.
+const PIXELS_PER_LINE: f64 = 15.0;
+
+/// Accumulates fractional wheel lines so fine wheels (touchpads) send
+/// whole wheel lines instead of one oversized report. A driver target
+/// (VNC or SPICE) turns every 4 wheel units into a guest notch; the
+/// leftover fraction waits here until it adds up to a line.
+#[derive(Default)]
+struct WheelSteps {
+    rest: f64,
+}
+
+impl WheelSteps {
+    /// Wheel units (whole lines × 4) accumulated from `lines` wheel lines,
+    /// keeping the fraction for the next call. Non-finite input is
+    /// ignored; a direction reversal drops the leftover fraction; more
+    /// than ten lines in one event are dropped, not kept.
+    fn units(&mut self, lines: f64) -> i8 {
+        if !lines.is_finite() {
+            return 0;
+        }
+        // A reversal abandons the leftover fraction: it belongs to the
+        // direction the user just left.
+        if self.rest * lines < 0.0 {
+            self.rest = 0.0;
+        }
+        self.rest += lines;
+        let whole = self.rest.trunc();
+        self.rest -= whole;
+        (whole.clamp(-10.0, 10.0) * 4.0) as i8
+    }
+}
+
 /// Whether a best-effort mouse report may be sent given the channel's current
 /// length and capacity. Must-deliver commands (key releases, ReleaseAll)
 /// need headroom, so motion is only sent while the channel is less than half
@@ -5414,7 +5488,7 @@ mod tests {
         active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
         cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
         overlay_redraw_due, window_title, AppConfig, Ch9329Sink, KvmManager, KvmState,
-        NetworkFeedStatus, SinkError, WindowAppHandler, WindowConfig, WindowManager,
+        NetworkFeedStatus, SinkError, WindowAppHandler, WindowConfig, WheelSteps, WindowManager,
     };
 
     use crate::config::Edge;
@@ -7483,6 +7557,162 @@ mod tests {
             Some((10, 20)),
             "the per-connection mouse state survives"
         );
+    }
+
+    #[test]
+    fn wheel_steps_accumulates_whole_lines() {
+        // Each row is one scenario: a sequence of `units` calls and the
+        // wheel units each must return; the fraction carries between the
+        // calls of a row. (Five 0.2 calls would be a float-rounding trap
+        // — they sum to 0.9999999999999999 — so the accumulation case
+        // uses 0.25 four times.)
+        let scenarios: &[&[(f64, i8)]] = &[
+            // One touchpad step (15 px) is one wheel line = 4 units.
+            &[(1.0, 4)],
+            // Fractions wait until four of them make a line.
+            &[(0.25, 0), (0.25, 0), (0.25, 0), (0.25, 4)],
+            // A direction reversal drops the leftover fraction.
+            &[(0.75, 0), (-0.5, 0), (-0.5, -4)],
+            // More than ten lines in one event: the excess is dropped.
+            &[(100.0, 40), (0.0, 0)],
+            // Non-finite input is ignored.
+            &[(f64::NAN, 0)],
+        ];
+        for scenario in scenarios {
+            let mut steps = WheelSteps::default();
+            for &(lines, expected) in *scenario {
+                assert_eq!(steps.units(lines), expected, "units({})", lines);
+            }
+        }
+    }
+
+    #[test]
+    fn kvm_wheel_value_scales_driver_targets_in_whole_lines() {
+        // VNC and SPICE targets turn every 4 wheel units into a guest
+        // notch, so a touchpad's 15 px step (one line) must not become
+        // 60 units — and the fraction must accumulate, not vanish.
+        let vnc_device = pouncelot_config::ConfigDevice {
+            name: "V".to_string(),
+            id: None,
+            enabled: true,
+            by_id: String::new(),
+            video_node: None,
+            yuv_color_range: device_manager::YuvColorRange::default(),
+            yuv_color_matrix: Default::default(),
+            brightness_offset: None,
+            contrast: None,
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+            audio_enabled: None,
+            audio_input_device: None,
+            controls: None,
+            kvm: Some(pouncelot_config::KvmConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            gamestream: None,
+            vnc: Some(pouncelot_config::VncConfig {
+                host: "h".to_string(),
+                port: 5900,
+                ..Default::default()
+            }),
+            spice: None,
+            unknown: Default::default(),
+        };
+        let mut spice_device = vnc_device.clone();
+        spice_device.vnc = None;
+        spice_device.spice = Some(pouncelot_config::SpiceConfig {
+            host: "h".to_string(),
+            ..Default::default()
+        });
+
+        let mut manager =
+            KvmManager::new(&[vnc_device, spice_device], Arc::new(InputRegistry::new()));
+        manager.switch_target(0).expect("the VNC target is valid");
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_manager(manager);
+
+        // One touchpad step (15 px at scale 1) is one line = 4 units.
+        let step = winit::event::MouseScrollDelta::PixelDelta(
+            winit::dpi::PhysicalPosition::new(0.0, 15.0),
+        );
+        assert_eq!(wm.kvm_wheel_value(&step, 1.0), 4);
+        // A 3 px nudge is a fraction: it waits for the next event.
+        let nudge = winit::event::MouseScrollDelta::PixelDelta(
+            winit::dpi::PhysicalPosition::new(0.0, 3.0),
+        );
+        assert_eq!(wm.kvm_wheel_value(&nudge, 1.0), 0);
+        // 12 px complete the line (3 + 12 = 15 px).
+        let rest = winit::event::MouseScrollDelta::PixelDelta(
+            winit::dpi::PhysicalPosition::new(0.0, 12.0),
+        );
+        assert_eq!(wm.kvm_wheel_value(&rest, 1.0), 4);
+        // A line delta of 1 is one line = 4 units.
+        let line = winit::event::MouseScrollDelta::LineDelta(0.0, 1.0);
+        assert_eq!(wm.kvm_wheel_value(&line, 1.0), 4);
+
+        // The SPICE target on feed 1 accumulates the same way.
+        wm.kvm_manager
+            .as_mut()
+            .expect("the manager is set")
+            .switch_target(1)
+            .expect("the SPICE target is valid");
+        assert_eq!(wm.kvm_wheel_value(&step, 1.0), 4);
+    }
+
+    #[test]
+    fn kvm_wheel_value_keeps_the_capture_card_formulas() {
+        // A capture card target (no VNC/SPICE driver) must keep the legacy
+        // per-event scaling byte for byte.
+        let card = pouncelot_config::ConfigDevice {
+            name: "C".to_string(),
+            id: None,
+            enabled: true,
+            by_id: String::new(),
+            video_node: None,
+            yuv_color_range: device_manager::YuvColorRange::default(),
+            yuv_color_matrix: Default::default(),
+            brightness_offset: None,
+            contrast: None,
+            preferred_format: None,
+            target_resolution: None,
+            target_fps: None,
+            audio_enabled: None,
+            audio_input_device: None,
+            controls: None,
+            kvm: None,
+            gamestream: None,
+            vnc: None,
+            spice: None,
+            unknown: Default::default(),
+        };
+        let mut manager = KvmManager::new(&[card], Arc::new(InputRegistry::new()));
+        manager.switch_target(0).expect("the only target is valid");
+        let mut wm = WindowManager::new(
+            WindowConfig::default(),
+            AppConfig::default(),
+            device_manager::YuvColorRange::default(),
+            0.0,
+            0.0,
+            1,
+        );
+        wm.set_kvm_manager(manager);
+
+        // PixelDelta 15 → 15 * 4 = 60, LineDelta 1 → 1 * 4 = 4.
+        let step = winit::event::MouseScrollDelta::PixelDelta(
+            winit::dpi::PhysicalPosition::new(0.0, 15.0),
+        );
+        assert_eq!(wm.kvm_wheel_value(&step, 1.0), 60);
+        let line = winit::event::MouseScrollDelta::LineDelta(0.0, 1.0);
+        assert_eq!(wm.kvm_wheel_value(&line, 1.0), 4);
     }
 
     #[test]
