@@ -1576,6 +1576,22 @@ fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Duration> {
     }
 }
 
+/// Wait until the window can receive messages, or the app is ending.
+///
+/// A source can fail at once, for example because its password is missing.
+/// Told before the window listens, that message is lost and the window stays
+/// black. The limit only keeps a window that never comes from blocking the
+/// capture thread.
+fn wait_for_window<T>(proxy_holder: &Mutex<Option<T>>, shutdown: &AtomicBool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy_holder.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && !shutdown.load(Ordering::Relaxed)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
 /// them through the crossbeam channel to the main thread.
 ///
@@ -1613,6 +1629,9 @@ fn spawn_capture_thread(
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // The tests run this thread without a window.
+        #[cfg(not(test))]
+        wait_for_window(&redraw_proxy_holder, &shutdown);
         // The runtime source list can be replaced live (Stage B2): keep the
         // config mutable so an ApplySources command updates it in place.
         let mut app_config = app_config;
@@ -4189,6 +4208,25 @@ mod tests {
             Some(Duration::from_millis(100)),
             "a source that reports no frame immediately keeps the 100 ms sleep"
         );
+    }
+
+    #[test]
+    fn wait_for_window_ends_with_the_window_or_the_app() {
+        let holder = Arc::new(Mutex::new(None));
+        let (done_tx, done_rx) = crossbeam::channel::bounded(1);
+        let thread_holder = Arc::clone(&holder);
+        let waiter = std::thread::spawn(move || {
+            super::wait_for_window(&thread_holder, &AtomicBool::new(false));
+            done_tx.send(()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err(), "no window yet");
+        *holder.lock().unwrap() = Some(());
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("the window is there");
+        waiter.join().unwrap();
+
+        let started = std::time::Instant::now();
+        super::wait_for_window::<()>(&Mutex::new(None), &AtomicBool::new(true));
+        assert!(started.elapsed() < Duration::from_secs(5), "ends with the app");
     }
 
     #[test]
