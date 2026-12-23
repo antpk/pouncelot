@@ -3646,7 +3646,10 @@ fn main() {
     // The signal handler wakes up the winit event loop via Shutdown command,
     // and sets the shutdown flag so the capture thread exits cleanly.
     // Register SIGINT/SIGTERM via signal-hook's background-thread approach.
+    // Windows has no such signals: there the app ends through its window.
+    #[cfg(unix)]
     let proxy_holder = windowing::SIGNAL_PROXY.clone();
+    #[cfg(unix)]
     std::thread::spawn(move || {
         let mut signals = signal_hook::iterator::Signals::new([
             signal_hook::consts::SIGTERM,

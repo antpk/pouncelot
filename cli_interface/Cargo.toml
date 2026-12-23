@@ -44,6 +44,9 @@ incus_client = { path = "../incus_client" }
 moonlight_sys = { path = "../moonlight_sys" }
 ffmpeg-next = "9.1"
 pouncelot-types = { path = "../pouncelot-types" }
+
+# SIGINT/SIGTERM handling; its iterator does not exist on Windows.
+[target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
 
 [dev-dependencies]
