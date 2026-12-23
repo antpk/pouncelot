@@ -677,6 +677,7 @@ dependencies = [
  "env_logger",
  "ffmpeg-next",
  "gamestream_client",
+ "incus_client",
  "input_forwarder",
  "log",
  "moonlight_sys",

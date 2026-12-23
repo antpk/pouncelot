@@ -60,6 +60,8 @@ use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 mod appimage_env;
 mod network_feed;
 mod driver_feed;
+#[allow(dead_code)] // used when the Incus source is wired in
+mod incus_wait;
 mod spice_session;
 #[cfg(test)]
 mod vnc_e2e;
