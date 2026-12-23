@@ -21,12 +21,13 @@ Pouncelot (called Project X until December 2026): Linux capture utility — V4L2
 
 - On my-desktop, never run `cargo` or `rustc` directly — its host linker sysroot is broken; use the Makefile's podman targets there.
 - On my-workstation (this workstation) both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release` rather than plain `cargo` — the targets write to `target/host/` so native and container output never mix. Both link the system FFmpeg 9.x (`ffmpeg-next` 9.1); the AUR `ffmpeg7.1` side install is no longer needed.
-- Run `make build` once first; the other targets run in the `pouncelot-build` image (Arch Linux base, matching SteamOS and its FFmpeg 9.x).
+- Run `make build` once first; the other targets run in the `pouncelot-build` image (Ubuntu 22.04 base, so that the AppImage also runs on older systems; FFmpeg 9.1 and spice-gtk are built from source in it) and write to `target/container/`.
 - Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
 - After touching code that is specific to one system, or a dependency, run `make check-windows` (links everything for Windows, about a minute) and `make check-macos`; both run on this workstation and install nothing. `scripts/test-windows.sh user@host` runs the tests on a Windows computer over SSH.
 - Run tests single-threaded — windowing state is shared (`make test` does this). Tests that open windows need Xvfb (`DISPLAY=:99`) and `env_logger::init()`; `make test-windowing` runs only the windowing crate.
 - Real-camera tests: `make dev-test ARGS="<test>"` (mounts `/dev/video0`); never mock hardware.
 - GitHub CI runs `make ci-local` (clippy errors and all tests, in the project image) and builds the AppImage. Neither checks formatting or clippy warnings: both have a backlog, so never run `cargo fmt` over whole files as part of other work.
+- Windows download: `make windows-zip` writes `pouncelot-*-windows-x86_64.zip`; GitHub's "Build downloads" builds it too, and can be started by hand for a branch.
 - AppImage: `make appimage` writes `pouncelot-*-x86_64.AppImage` at the repo root; remove it with `make clean-appimage`, which also deletes `target/`.
 
 ## Conventions that differ from defaults

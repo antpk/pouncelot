@@ -79,7 +79,8 @@ mkdir -p AppDir/usr/share/icons/hicolor/scalable/apps
 mkdir -p AppDir/usr/lib/pouncelot-no-plugins
 
 # Copy binary directly (no intermediate staging dir)
-cp "target/release/${BINARY_NAME}" AppDir/usr/bin/
+# The Dockerfile sets this target folder.
+cp "target/container/release/${BINARY_NAME}" AppDir/usr/bin/
 
 # Create .desktop file
 cat > AppDir/${BINARY_NAME}.desktop <<DESKTOP
@@ -103,7 +104,7 @@ for size in 16x16 22x22 24x24; do
 done
 
 # ── Step 3b: Licence texts ──────────────────────────────────────────
-# The SPICE library is LGPL: ship its licence, where its source is and how it
+# The SPICE library and FFmpeg are LGPL: ship their licences, where their source is and how it
 # was built. The texts come from the image that built the library.
 echo "📄 Adding the SPICE library's licence..."
 mkdir -p AppDir/usr/share/licenses/spice-gtk
@@ -113,6 +114,13 @@ if ! podman run --rm -v "$(pwd)":/app:Z -w /app pouncelot-build \
      /opt/spice-gtk/share/licenses/spice-gtk/COPYING.spice-common \
      AppDir/usr/share/licenses/spice-gtk/; then
   echo "❌ ERROR: the build image has no SPICE library — run: make build"
+  exit 1
+fi
+mkdir -p AppDir/usr/share/licenses/ffmpeg
+cp licenses/ffmpeg/NOTICE AppDir/usr/share/licenses/ffmpeg/
+if ! podman run --rm -v "$(pwd)":/app:Z -w /app pouncelot-build \
+  bash -c 'cp /opt/ffmpeg/share/licenses/ffmpeg/* AppDir/usr/share/licenses/ffmpeg/'; then
+  echo "❌ ERROR: the build image has no FFmpeg licence — run: make build"
   exit 1
 fi
 
@@ -131,6 +139,19 @@ if ! podman run --rm -v "$(pwd)":/app:Z -w /app -e APPIMAGE_EXTRACT_AND_RUN=1 \
   echo "❌ ERROR: linuxdeploy failed — dependency deployment incomplete"
   exit 1
 fi
+
+# ── Step 4a: Check that it still runs on older systems ──────────────
+# The AppImage uses the glibc of the computer it runs on. GLIBC_LIMIT is the
+# one of the Dockerfile's base image.
+GLIBC_LIMIT=2.35
+echo "🔎 Checking that nothing needs a glibc newer than ${GLIBC_LIMIT}..."
+while read -r file; do
+  need=$(objdump -T "$file" 2>/dev/null | sed -n 's/.*GLIBC_\(2\.[0-9]*\).*/\1/p' | sort -V | tail -1)
+  if [[ -n "$need" && "$(printf '%s\n' "$need" "$GLIBC_LIMIT" | sort -V | tail -1)" != "$GLIBC_LIMIT" ]]; then
+    echo "❌ ERROR: $file needs glibc $need"
+    exit 1
+  fi
+done < <(find AppDir/usr/bin AppDir/usr/lib -type f)
 
 # ── Step 4b: Pin the AppDir root icon ───────────────────────────────
 # linuxdeploy copies one of the installed icons to the AppDir root (and
