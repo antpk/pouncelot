@@ -1,20 +1,24 @@
 //! Exclusive device claims (epic 8 ticket 10): a capture card or KVM serial
 //! port is used by one Pouncelot copy at a time.
 //!
-//! A claim is an exclusive, non-blocking `flock` (`LOCK_EX | LOCK_NB`) on a
-//! lock file under `$XDG_RUNTIME_DIR/project-x/claims/` (fallback
-//! `/tmp/project-x-<uid>/claims/`). The lock belongs to the open file
-//! description, so it is released when the [`DeviceClaim`] is dropped and
-//! automatically when the holding process dies — no stale locks, no cleanup
-//! step. This process's pid is written into the lock file after locking so a
-//! [`ClaimError::Busy`] can report the holder.
+//! A claim is an exclusive, non-blocking file lock — std's
+//! [`File::try_lock`](std::fs::File::try_lock) — on a lock file under
+//! `$XDG_RUNTIME_DIR/project-x/claims/` (fallback
+//! `/tmp/project-x-<uid>/claims/`). On Linux std's file lock is
+//! `flock(LOCK_EX | LOCK_NB)`, the same lock this module used before, so
+//! copies of the app from before this change still see each other's claims.
+//! The lock belongs to the open file description, so it is released when the
+//! [`DeviceClaim`] is dropped and automatically when the holding process dies
+//! — no stale locks, no cleanup step. This process's pid is written into the
+//! lock file after locking so a [`ClaimError::Busy`] can report the holder;
+//! on Windows the locked file cannot be read by other processes, so the
+//! holder's pid may come back `None` there.
 //!
 //! An [`ClaimError::Io`] error (unwritable runtime dir, permissions, ...)
 //! never blocks capture or KVM: callers log it and carry on unclaimed.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::io::AsRawFd;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use log::{debug, warn};
@@ -52,16 +56,50 @@ impl DeviceClaim {
 
 impl Drop for DeviceClaim {
     fn drop(&mut self) {
-        // The flock is released when the fd closes; the explicit unlock makes
-        // the intent obvious and its result cannot matter here.
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        // The lock is released when the file closes; the explicit unlock
+        // makes the intent obvious and its result cannot matter here.
+        let _ = self.file.unlock();
         debug!("Released device claim for {}", self.path.display());
     }
 }
 
-/// Lock-file name for a device path: the path with '/' replaced by '_'.
+/// Lock-file name for a device path. On Linux this stays byte for byte the
+/// historical name — the path with '/' replaced by '_' — so lock files
+/// written by copies of the app from before the file-lock change are still
+/// found. Elsewhere the name must be safe on every Windows filesystem, so
+/// it percent-encodes everything outside `A-Z a-z 0-9 - . _`.
 fn lock_name(device_path: &str) -> String {
+    if cfg!(target_os = "linux") {
+        unix_lock_name(device_path)
+    } else {
+        portable_lock_name(device_path)
+    }
+}
+
+/// The historical Linux lock-file name: the path with '/' replaced by '_'.
+fn unix_lock_name(device_path: &str) -> String {
     format!("{}.lock", device_path.replace('/', "_"))
+}
+
+/// A lock-file name that is safe on every platform: "dev-" plus the path
+/// with each byte outside `A-Z a-z 0-9 - . _` written as `%` and two
+/// uppercase hex digits, then ".lock". Distinct paths never collide, and
+/// no character that Windows forbids in file names survives.
+fn portable_lock_name(device_path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut name = String::with_capacity(device_path.len() + 8);
+    name.push_str("dev-");
+    for &b in device_path.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_' {
+            name.push(b as char);
+        } else {
+            name.push('%');
+            name.push(HEX[(b >> 4) as usize] as char);
+            name.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    name.push_str(".lock");
+    name
 }
 
 /// Read the holder pid from a lock file, if the file is present and holds a
@@ -82,15 +120,14 @@ fn try_claim_in(dir: &Path, device_path: &str) -> Result<DeviceClaim, ClaimError
         .write(true)
         .open(&lock)
         .map_err(|e| ClaimError::Io(format!("open {}: {}", lock.display(), e)))?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        let would_block =
-            err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.kind() == io::ErrorKind::WouldBlock;
-        if would_block {
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
             return Err(ClaimError::Busy { pid: read_holder_pid(&lock) });
         }
-        return Err(ClaimError::Io(format!("flock {}: {}", lock.display(), err)));
+        Err(TryLockError::Error(e)) => {
+            return Err(ClaimError::Io(format!("flock {}: {}", lock.display(), e)));
+        }
     }
     // Sole holder now: record our pid so a later `Busy` can report it.
     // Best effort — a failure here does not invalidate the held lock.
@@ -108,9 +145,8 @@ fn try_claim_in(dir: &Path, device_path: &str) -> Result<DeviceClaim, ClaimError
 /// [`try_claim_in`], which truncated the lock file and wrote the
 /// *probing* process's pid into it — clobbering the holder's pid for a
 /// held device, and leaving the prober's pid behind for a free one. This
-/// probe only opens the lock file (creating it when missing), runs
-/// `flock(LOCK_EX | LOCK_NB)` and closes at once; the file content is
-/// never touched.
+/// probe only opens the lock file (creating it when missing), takes the
+/// non-blocking lock and closes at once; the file content is never touched.
 fn claimed_elsewhere_in(dir: &Path, device_path: &str) -> bool {
     if let Err(e) = fs::create_dir_all(dir) {
         debug!(
@@ -146,25 +182,24 @@ fn claimed_elsewhere_in(dir: &Path, device_path: &str) -> bool {
             return false;
         }
     };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        let would_block =
-            err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.kind() == io::ErrorKind::WouldBlock;
-        if would_block {
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
             // Someone holds the lock — report it, never touch the file.
             return true;
         }
-        debug!(
-            "claimed_elsewhere({}): flock {}: {} — assuming free",
-            device_path,
-            lock.display(),
-            err
-        );
-        return false;
+        Err(TryLockError::Error(e)) => {
+            debug!(
+                "claimed_elsewhere({}): flock {}: {} — assuming free",
+                device_path,
+                lock.display(),
+                e
+            );
+            return false;
+        }
     }
-    // Flock succeeded and nothing was written: the device was free; closing
-    // `file` at the end of this scope releases the probe lock.
+    // The lock succeeded and nothing was written: the device was free;
+    // closing `file` at the end of this scope releases the probe lock.
     false
 }
 
@@ -182,7 +217,7 @@ pub fn try_claim(device_path: &str) -> Result<DeviceClaim, ClaimError> {
 }
 
 /// Whether `device_path` is claimed by another process (or another copy of
-/// this one). Probes with `flock(LOCK_EX | LOCK_NB)` and closes at once, so
+/// this one). Probes with a non-blocking file lock and closes at once, so
 /// it never holds the device and never writes the lock file (the holder's
 /// pid on disk stays readable). Returns `false` on I/O errors — an unusable
 /// claims dir must not make every device look busy.
@@ -193,6 +228,9 @@ pub fn claimed_elsewhere(device_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    #[cfg(unix)]
+    use std::os::unix::io::AsRawFd;
 
     fn tmp_dir() -> tempfile::TempDir {
         tempfile::tempdir().expect("tempdir")
@@ -325,6 +363,67 @@ mod tests {
 
     #[test]
     fn lock_name_replaces_slashes() {
-        assert_eq!(lock_name("/dev/v4l/by-id/x"), "_dev_v4l_by-id_x.lock");
+        assert_eq!(unix_lock_name("/dev/v4l/by-id/x"), "_dev_v4l_by-id_x.lock");
+    }
+
+    /// On Linux `lock_name` must stay the historical name byte for byte, so
+    /// lock files written by older copies of the app are still found.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_name_on_linux_is_the_legacy_name() {
+        assert_eq!(lock_name("/dev/v4l/by-id/usb-x"), "_dev_v4l_by-id_usb-x.lock");
+    }
+
+    #[test]
+    fn portable_lock_name_is_safe_and_distinct() {
+        assert_eq!(portable_lock_name("COM3"), "dev-COM3.lock");
+        let encoded = portable_lock_name(r"\\?\usb#vid_1234&pid_5678#{guid}");
+        for bad in ['\\', '/', ':', '*', '?', '"', '<', '>', '|'] {
+            assert!(!encoded.contains(bad), "{bad:?} must not appear in {encoded}");
+        }
+        // Two paths that differ only in a character the encoding replaces
+        // must not collide.
+        assert_ne!(portable_lock_name("COM3"), portable_lock_name("COM:3"));
+    }
+
+    /// A raw `flock(LOCK_EX | LOCK_NB)` held by another file description is
+    /// exactly what std's `try_lock` contends with on Linux: both are
+    /// flock on the same inode.
+    #[cfg(unix)]
+    #[test]
+    fn raw_flock_makes_the_device_busy() {
+        let dir = tmp_dir();
+        let lock = dir.path().join(lock_name(CARD));
+        File::create(&lock).expect("create lock file");
+        let holder = OpenOptions::new().read(true).open(&lock).expect("open lock file");
+        let rc = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "raw flock must succeed on a free lock");
+        assert!(
+            matches!(try_claim_in(dir.path(), CARD), Err(ClaimError::Busy { .. })),
+            "std lock must contend with the raw flock"
+        );
+        assert!(claimed_elsewhere_in(dir.path(), CARD), "probe must see the raw flock");
+    }
+
+    /// std's lock on a claim is a real flock on Linux: a raw
+    /// `flock(LOCK_EX | LOCK_NB)` on a separately opened fd fails while the
+    /// claim is held and succeeds once it is dropped.
+    #[cfg(unix)]
+    #[test]
+    fn std_lock_is_a_real_flock() {
+        let dir = tmp_dir();
+        let held = try_claim_in(dir.path(), CARD).expect("claim");
+        let lock = dir.path().join(lock_name(CARD));
+        let other = OpenOptions::new().read(true).open(&lock).expect("open lock file");
+        let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(rc, 0, "raw flock must fail while the claim is held");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EWOULDBLOCK),
+            "contention must report EWOULDBLOCK"
+        );
+        drop(held);
+        let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "raw flock must succeed after the claim is dropped");
     }
 }
