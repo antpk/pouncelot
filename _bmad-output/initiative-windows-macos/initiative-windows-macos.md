@@ -55,7 +55,7 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 - **D5 — Signing (later, epics 2 and 3):** without paid certificates, Windows and macOS warn on first start. Recommended: unsigned while only the owner uses it.
 - **D6 — What comes first:** epic 1 here, or story 1 of epic 11 (one interface for RDP and the other sources)? Both change the start code in `cli_interface`, so not at the same time. Recommended: epic 1 here first, since it is smaller and epic 11 is then written portable from the start.
 
-Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: Intel first, on the owner's Mac mini; renting an Apple Silicon Mac waits. Open: which Mac Pouncelot is for in the end. D4 and D5 are open.
+Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: Intel first, on the owner's Mac mini; renting an Apple Silicon Mac waits. Pouncelot is for a newer Mac in the end (owner, 2026-12-23); the mini is for building and testing. D4 and D5 are open.
 
 ## Design choices
 
@@ -85,3 +85,4 @@ Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1:
 - 2026-12-23: checked by the owner: typing and mouse on the Mac from the Windows version, and a capture card with a changed format on my-desktop. Backlog: sound on Windows (needs a real PC). Windows zip built (story 2.8, without the check on a clean Windows). Epic 5 added.
 - 2026-12-23: epic 3 started on the mini. It has Apple's command line tools and 188 GB free, but no Metal, so the program can be built there and cannot draw its window (epic 3, Design).
 - 2026-12-23: story 3.1 done: the workspace builds on the mini and its tests pass there (1,746; one clipboard test depended on timing and was changed, not yet run again on the Mac). Stories 3.3 (Keychain), 3.5 (the app) and 3.6 (OpenGL) are written; no window has been opened yet. Building the test app takes about 18 minutes there. Waits for the owner's first start at the Mac's screen.
+- 2026-12-23: first start on the mini by the owner. VNC without and with a password worked against a small test server on the mini itself; the password came back from the Keychain after a restart. Drawn through OpenGL, about 27 of the server's 30 pictures a second, no errors or crash. Not tested yet: a VNC computer over the network (macOS asks for local network access), GameStream, sound, Metal, Apple Silicon.
