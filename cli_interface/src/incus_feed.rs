@@ -1,0 +1,589 @@
+//! The screen of an Incus VM as a capture source. A thread opens the
+//! console, waiting as `incus_wait` says, and the SPICE screen starts once
+//! the console is there.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use core_pipeline::{RawNv12Outcome, RgbaOutcome, VideoCaptureProvider};
+use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use ffmpeg_next as ffmpeg;
+use incus_client::api::ApiError;
+use incus_client::bridge::Bridge;
+use pouncelot_types::PoolBuffer;
+use spice_client::{SpiceErrorHandle, SpiceProvider};
+use windowing::NetworkFeedStatus;
+
+use crate::driver_feed::{spice_session_end_action, DriverFeedAction};
+use crate::incus_wait::{after_open_failed, error_action, Next};
+
+/// As long as `SpiceProvider` waits for a frame.
+const FRAME_WAIT: Duration = Duration::from_millis(100);
+
+/// When our own last console ended, and for which VM.
+static LAST_END: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// An open console of a VM; dropping it closes it.
+pub trait OpenConsole: Send {
+    fn socket_path(&self) -> &Path;
+    fn error(&self) -> Option<ApiError>;
+}
+
+impl OpenConsole for Bridge {
+    fn socket_path(&self) -> &Path {
+        Bridge::socket_path(self)
+    }
+
+    fn error(&self) -> Option<ApiError> {
+        Bridge::error(self)
+    }
+}
+
+/// The SPICE screen behind an open console.
+pub trait Screen: VideoCaptureProvider {
+    fn handle(&self) -> SpiceErrorHandle;
+}
+
+impl Screen for SpiceProvider {
+    fn handle(&self) -> SpiceErrorHandle {
+        self.error_handle()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    status: Option<NetworkFeedStatus>,
+    waited: bool,
+    open_error: Option<(ApiError, DriverFeedAction)>,
+    console_error: Option<ApiError>,
+    spice: Option<SpiceErrorHandle>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the capture thread reads about the source, also after the
+/// provider is gone.
+#[derive(Clone)]
+pub struct IncusHandle(Arc<Mutex<State>>);
+
+impl IncusHandle {
+    /// What to show while waiting; `None` once the console is open.
+    pub fn status(&self) -> Option<NetworkFeedStatus> {
+        lock(&self.0).status.clone()
+    }
+
+    /// Whether the VM or its console had to be waited for.
+    pub fn waited(&self) -> bool {
+        lock(&self.0).waited
+    }
+
+    pub fn is_connected(&self) -> bool {
+        let state = lock(&self.0);
+        state.spice.as_ref().is_some_and(SpiceErrorHandle::is_connected)
+    }
+
+    /// The opening error first, then the console's, then the SPICE driver's.
+    pub fn end_action(&self) -> DriverFeedAction {
+        let state = lock(&self.0);
+        if let Some((_, action)) = &state.open_error {
+            action.clone()
+        } else if let Some(error) = &state.console_error {
+            error_action(error)
+        } else {
+            let error = state.spice.as_ref().and_then(SpiceErrorHandle::last_error);
+            spice_session_end_action(error.as_ref())
+        }
+    }
+
+    /// The text of the error `end_action` decides on, for the log.
+    pub fn last_error_text(&self) -> Option<String> {
+        let state = lock(&self.0);
+        if let Some((error, _)) = &state.open_error {
+            Some(error.to_string())
+        } else if let Some(error) = &state.console_error {
+            Some(error.to_string())
+        } else {
+            let error = state.spice.as_ref().and_then(SpiceErrorHandle::last_error);
+            error.map(|error| error.to_string())
+        }
+    }
+}
+
+type StartScreen = Box<dyn FnOnce(&Path) -> Box<dyn Screen>>;
+
+/// The capture source of one Incus VM.
+pub struct IncusProvider {
+    vm: String,
+    handle: IncusHandle,
+    /// Dropping it ends the opening thread's sleep.
+    stop: Option<Sender<()>>,
+    opened: Receiver<Box<dyn OpenConsole>>,
+    start_screen: Option<StartScreen>,
+    screen: Option<Box<dyn Screen>>,
+    console: Option<Box<dyn OpenConsole>>,
+    failed: bool,
+}
+
+impl IncusProvider {
+    /// Starts opening the console of `vm` ("remote/project/instance") and
+    /// returns at once.
+    pub fn start<O, S>(vm: String, open: O, start_screen: S) -> Self
+    where
+        O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
+        S: FnOnce(&Path) -> Box<dyn Screen> + 'static,
+    {
+        Self::start_with(vm, open, start_screen, 1)
+    }
+
+    /// `speedup` divides the waits; only tests pass more than 1.
+    fn start_with<O, S>(vm: String, open: O, start_screen: S, speedup: u32) -> Self
+    where
+        O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
+        S: FnOnce(&Path) -> Box<dyn Screen> + 'static,
+    {
+        let handle = IncusHandle(Arc::new(Mutex::new(State {
+            status: Some(NetworkFeedStatus::Connecting),
+            ..State::default()
+        })));
+        let (stop, stopped) = bounded(1);
+        let (tx, opened) = bounded(1);
+        let opener = Opener {
+            vm: vm.clone(),
+            handle: handle.clone(),
+            speedup,
+        };
+        let spawned = thread::Builder::new()
+            .name("incus-open".to_owned())
+            .spawn(move || opener.run(open, &tx, &stopped));
+        // A failed spawn drops the sender, which ends the stream.
+        if let Err(error) = spawned {
+            log::error!("could not start the Incus opening thread: {error}");
+        }
+        Self {
+            vm,
+            handle,
+            stop: Some(stop),
+            opened,
+            start_screen: Some(Box::new(start_screen)),
+            screen: None,
+            console: None,
+            failed: false,
+        }
+    }
+
+    pub fn handle(&self) -> IncusHandle {
+        self.handle.clone()
+    }
+
+    /// Waits one frame's time for the console and starts the screen on it.
+    fn poll_console(&mut self) {
+        if self.screen.is_some() || self.failed {
+            return;
+        }
+        match self.opened.recv_timeout(FRAME_WAIT) {
+            Ok(console) => {
+                if let Some(start_screen) = self.start_screen.take() {
+                    let screen = start_screen(console.socket_path());
+                    let spice = screen.handle();
+                    lock(&self.handle.0).spice = Some(spice);
+                    self.screen = Some(screen);
+                    self.console = Some(console);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => self.failed = true,
+        }
+    }
+
+    fn keep_console_error(&self) {
+        if let Some(error) = self.console.as_ref().and_then(|console| console.error()) {
+            lock(&self.handle.0).console_error = Some(error);
+        }
+    }
+}
+
+impl VideoCaptureProvider for IncusProvider {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        match self.screen.as_mut() {
+            Some(screen) => screen.next_frame(),
+            None => Ok(None),
+        }
+    }
+
+    fn next_frame_raw_nv12(&mut self) -> RawNv12Outcome {
+        match self.screen.as_mut() {
+            Some(screen) => screen.next_frame_raw_nv12(),
+            None => RawNv12Outcome::Unavailable,
+        }
+    }
+
+    fn next_frame_rgba(&mut self) -> RgbaOutcome {
+        self.poll_console();
+        let Some(screen) = self.screen.as_mut() else {
+            return RgbaOutcome::NoFrame;
+        };
+        let outcome = screen.next_frame_rgba();
+        if screen.is_end_of_stream() {
+            self.keep_console_error();
+        }
+        outcome
+    }
+
+    fn is_end_of_stream(&self) -> bool {
+        match &self.screen {
+            Some(screen) => screen.is_end_of_stream(),
+            None => self.failed,
+        }
+    }
+
+    fn waits_for_frames(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for IncusProvider {
+    fn drop(&mut self) {
+        self.keep_console_error();
+        self.stop = None;
+        // The screen uses the console's socket, so it goes first.
+        self.screen = None;
+        if let Some(console) = self.console.take() {
+            drop(console);
+            *lock(&LAST_END) = Some((self.vm.clone(), Instant::now()));
+        }
+    }
+}
+
+/// What the "incus-open" thread needs besides the opener and channels.
+struct Opener {
+    vm: String,
+    handle: IncusHandle,
+    speedup: u32,
+}
+
+impl Opener {
+    fn run<O>(self, mut open: O, tx: &Sender<Box<dyn OpenConsole>>, stopped: &Receiver<()>)
+    where
+        O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError>,
+    {
+        loop {
+            let error = match open() {
+                Ok(console) => {
+                    lock(&self.handle.0).status = None;
+                    // With the provider gone, the console is closed here.
+                    let _ = tx.send(console);
+                    return;
+                }
+                Err(error) => error,
+            };
+            let since_own_end = lock(&LAST_END)
+                .as_ref()
+                .filter(|(vm, _)| *vm == self.vm)
+                .map(|(_, ended)| ended.elapsed());
+            match after_open_failed(&error, since_own_end) {
+                Next::Wait { status, delay } => {
+                    {
+                        let mut state = lock(&self.handle.0);
+                        state.status = Some(status);
+                        state.waited = true;
+                    }
+                    let woken = stopped.recv_timeout(delay / self.speedup);
+                    if woken != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                }
+                Next::End(action) => {
+                    let mut state = lock(&self.handle.0);
+                    state.status = Some(action.status().clone());
+                    state.open_error = Some((error, action));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spice_client::{Endpoint, SpiceTarget};
+    use std::path::PathBuf;
+
+    type Order = Arc<Mutex<Vec<&'static str>>>;
+
+    struct FakeConsole {
+        path: PathBuf,
+        error: Arc<Mutex<Option<ApiError>>>,
+        order: Order,
+    }
+
+    impl OpenConsole for FakeConsole {
+        fn socket_path(&self) -> &Path {
+            &self.path
+        }
+
+        fn error(&self) -> Option<ApiError> {
+            lock(&self.error).clone()
+        }
+    }
+
+    impl Drop for FakeConsole {
+        fn drop(&mut self) {
+            lock(&self.order).push("console");
+        }
+    }
+
+    fn console(order: &Order, error: &Arc<Mutex<Option<ApiError>>>) -> Box<dyn OpenConsole> {
+        Box::new(FakeConsole {
+            path: PathBuf::from("/fake/console"),
+            error: Arc::clone(error),
+            order: Arc::clone(order),
+        })
+    }
+
+    /// Gives one 1x1 frame per call, or ends the stream.
+    struct FakeScreen {
+        spice: SpiceErrorHandle,
+        ends: bool,
+        ended: bool,
+        order: Order,
+    }
+
+    impl VideoCaptureProvider for FakeScreen {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+            Ok(None)
+        }
+
+        fn next_frame_rgba(&mut self) -> RgbaOutcome {
+            if self.ends {
+                self.ended = true;
+                return RgbaOutcome::NoFrame;
+            }
+            RgbaOutcome::Frame(1, 1, vec![0, 0, 0, 255])
+        }
+
+        fn is_end_of_stream(&self) -> bool {
+            self.ended
+        }
+    }
+
+    impl Screen for FakeScreen {
+        fn handle(&self) -> SpiceErrorHandle {
+            self.spice.clone()
+        }
+    }
+
+    impl Drop for FakeScreen {
+        fn drop(&mut self) {
+            lock(&self.order).push("screen");
+        }
+    }
+
+    /// A screen whose SPICE handle holds an error: a target without a port
+    /// fails its check and starts no session.
+    fn screen(order: &Order, ends: bool) -> impl FnOnce(&Path) -> Box<dyn Screen> + 'static {
+        let order = Arc::clone(order);
+        move |path: &Path| -> Box<dyn Screen> {
+            assert_eq!(path, Path::new("/fake/console"));
+            let failed = SpiceProvider::connect(SpiceTarget {
+                host: "fake".to_string(),
+                endpoint: Endpoint::Tcp {
+                    port: None,
+                    tls_port: None,
+                },
+                password: None,
+                ca_file: None,
+                max_fps: 30,
+            });
+            Box::new(FakeScreen {
+                spice: failed.error_handle(),
+                ends,
+                ended: false,
+                order,
+            })
+        }
+    }
+
+    fn next_frame(provider: &mut IncusProvider) {
+        for _ in 0..50 {
+            if let RgbaOutcome::Frame(..) = provider.next_frame_rgba() {
+                return;
+            }
+        }
+        panic!("no frame");
+    }
+
+    #[test]
+    fn drop_does_not_wait_and_a_late_console_is_closed() {
+        let order = Order::default();
+        let late = Arc::clone(&order);
+        let (called_tx, called) = bounded(1);
+        let provider = IncusProvider::start(
+            "r/p/late".to_string(),
+            move || {
+                let _ = called_tx.send(());
+                thread::sleep(Duration::from_secs(2));
+                Ok(console(&late, &Arc::default()))
+            },
+            screen(&order, false),
+        );
+        called.recv_timeout(Duration::from_secs(5)).expect("opening");
+
+        let started = Instant::now();
+        drop(provider);
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&order).is_empty() {
+            assert!(Instant::now() < deadline, "the console was never dropped");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*lock(&order), ["console"]);
+    }
+
+    #[test]
+    fn a_stopped_vm_is_waited_for_and_then_shows_frames() {
+        let order = Order::default();
+        let consoles = Arc::clone(&order);
+        let (called_tx, called) = bounded(1);
+        let (answer, answers) = bounded::<bool>(1);
+        let mut provider = IncusProvider::start_with(
+            "r/p/stopped".to_string(),
+            move || {
+                let _ = called_tx.send(());
+                match answers.recv_timeout(Duration::from_secs(5)) {
+                    Ok(true) => Ok(console(&consoles, &Arc::default())),
+                    _ => Err(ApiError::Stopped),
+                }
+            },
+            screen(&order, false),
+            200,
+        );
+        let handle = provider.handle();
+        let next_call = || called.recv_timeout(Duration::from_secs(5)).expect("call");
+
+        next_call();
+        assert!(!handle.waited());
+        for _ in 0..3 {
+            answer.send(false).expect("answer");
+            next_call();
+            assert_eq!(handle.status(), Some(NetworkFeedStatus::VmStopped));
+            assert!(handle.waited());
+        }
+        assert!(matches!(provider.next_frame_rgba(), RgbaOutcome::NoFrame));
+        assert!(!provider.is_end_of_stream());
+
+        answer.send(true).expect("answer");
+        next_frame(&mut provider);
+        assert_eq!(handle.status(), None);
+    }
+
+    #[test]
+    fn our_own_ended_console_is_asked_for_again_quietly() {
+        let order = Order::default();
+        let consoles = Arc::clone(&order);
+        let vm = "r/p/own".to_string();
+        let mut first = IncusProvider::start(
+            vm.clone(),
+            move || Ok(console(&consoles, &Arc::default())),
+            screen(&order, false),
+        );
+        next_frame(&mut first);
+        drop(first);
+
+        let (called_tx, called) = bounded(1);
+        let second = IncusProvider::start_with(
+            vm,
+            move || {
+                let _ = called_tx.try_send(());
+                Err(ApiError::InUse)
+            },
+            screen(&order, false),
+            10,
+        );
+        for _ in 0..2 {
+            called.recv_timeout(Duration::from_secs(5)).expect("call");
+        }
+        assert_eq!(second.handle().status(), Some(NetworkFeedStatus::Connecting));
+    }
+
+    #[test]
+    fn an_error_that_ends_is_the_end_of_the_stream() {
+        let order = Order::default();
+        let mut provider = IncusProvider::start(
+            "r/p/refused".to_string(),
+            || Err(ApiError::Refused),
+            screen(&order, false),
+        );
+        for _ in 0..50 {
+            provider.next_frame_rgba();
+            if provider.is_end_of_stream() {
+                break;
+            }
+        }
+        assert!(provider.is_end_of_stream());
+        let handle = provider.handle();
+        assert_eq!(
+            handle.end_action(),
+            DriverFeedAction::Park(NetworkFeedStatus::IncusRefused)
+        );
+        assert_eq!(handle.last_error_text(), Some(ApiError::Refused.to_string()));
+    }
+
+    #[test]
+    fn a_console_error_beats_the_spice_drivers() {
+        for (vm, ends) in [("r/p/ended", true), ("r/p/dropped", false)] {
+            let order = Order::default();
+            let consoles = Arc::clone(&order);
+            let error = Arc::new(Mutex::new(None));
+            let seen = Arc::clone(&error);
+            let mut provider = IncusProvider::start(
+                vm.to_string(),
+                move || Ok(console(&consoles, &seen)),
+                screen(&order, ends),
+            );
+            let handle = provider.handle();
+            for _ in 0..50 {
+                provider.next_frame_rgba();
+                if lock(&handle.0).spice.is_some() {
+                    break;
+                }
+            }
+            // The SPICE error alone decides first.
+            assert!(matches!(handle.end_action(), DriverFeedAction::Retry(_)));
+            assert_ne!(handle.last_error_text(), Some(ApiError::NotFound.to_string()));
+
+            *lock(&error) = Some(ApiError::NotFound);
+            if ends {
+                provider.next_frame_rgba();
+                assert!(provider.is_end_of_stream());
+            } else {
+                drop(provider);
+            }
+            assert_eq!(
+                handle.end_action(),
+                DriverFeedAction::Park(NetworkFeedStatus::VmNotFound),
+                "{vm}"
+            );
+            assert_eq!(handle.last_error_text(), Some(ApiError::NotFound.to_string()));
+        }
+    }
+
+    #[test]
+    fn the_screen_is_dropped_before_the_console() {
+        let order = Order::default();
+        let consoles = Arc::clone(&order);
+        let mut provider = IncusProvider::start(
+            "r/p/order".to_string(),
+            move || Ok(console(&consoles, &Arc::default())),
+            screen(&order, false),
+        );
+        next_frame(&mut provider);
+        drop(provider);
+        assert_eq!(*lock(&order), ["screen", "console"]);
+    }
+}
