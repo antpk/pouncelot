@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
 use crossbeam_channel::Sender as ChannelSender;
-use gamestream_client::input::map_to_video_rect;
+use gamestream_client::input::{map_to_video_rect, video_draw_rect};
 use log::{debug, error, info, warn};
 use winit::{
     application::ApplicationHandler,
@@ -3933,6 +3933,15 @@ impl WindowAppHandler {
                         &wgpu::CommandEncoderDescriptor { label: Some("frame-encoder") },
                     );
 
+                    // The picture keeps its shape: black bars (the clear colour)
+                    // fill the rest, as `forward_absolute_mouse` expects.
+                    let (target_w, target_h) = renderer.dimensions();
+                    let draw_rect = self
+                        .wm
+                        .last_frame
+                        .as_ref()
+                        .and_then(|(w, h, _, _)| video_draw_rect(target_w, target_h, *w, *h));
+
                     // Render video frame if available
                     let mut video_drawn = false;
                     if use_yuv_path {
@@ -3953,6 +3962,9 @@ impl WindowAppHandler {
                                 occlusion_query_set: None,
                                 multiview_mask: None,
                             });
+                            if let Some((x, y, w, h)) = draw_rect {
+                                render_pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                            }
                             render_pass.set_pipeline(renderer.active_pipeline());
                             render_pass.set_bind_group(0, bg, &[]);
                             render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
@@ -3977,6 +3989,9 @@ impl WindowAppHandler {
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
+                        if let Some((x, y, w, h)) = draw_rect {
+                            render_pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                        }
                         render_pass.set_pipeline(&renderer.pipeline);
                         render_pass.set_bind_group(0, bg, &[]);
                         render_pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
