@@ -352,6 +352,10 @@ pub struct WindowManager {
     welcome_save_rx: Option<std::sync::mpsc::Receiver<crate::config_save::SaveOutcome>>,
     /// Parsed `input.settings_key` (`None` disables the hotkey).
     settings_key: Option<ParsedKey>,
+    /// Parsed `input.fullscreen_key`; `None` when an older binding owns it.
+    fullscreen_key: Option<ParsedKey>,
+    /// Its name for the top bar; empty when there is no key.
+    fullscreen_key_hint: String,
     /// KVM forwarding was Active when the panel opened and must be restored
     /// when it closes.
     panel_resume_kvm: bool,
@@ -373,6 +377,7 @@ impl WindowManager {
             warn!("Unrecognized key name '{}' for input.settings_key — hotkey disabled", input_config.settings_key);
         }
         let settings_key_hint = input_config.settings_key.clone();
+        let (fullscreen_key, fullscreen_key_hint) = fullscreen_key_and_hint(&input_config);
         let feed_menu_key_hint = input_config.feed_menu_key.clone();
         let app_menu_key_hint = input_config.app_menu_key.clone();
         let control_gesture = (input_config.kvm_gesture, input_config.kvm_hold_seconds);
@@ -469,6 +474,8 @@ impl WindowManager {
             running_by_ids: Vec::new(),
             welcome_save_rx: None,
             settings_key,
+            fullscreen_key,
+            fullscreen_key_hint,
             panel_resume_kvm: false,
         }
     }
@@ -502,6 +509,7 @@ impl WindowManager {
         self.app_menu_key_hint = input.app_menu_key.clone();
         self.settings_key_hint = input.settings_key.clone();
         self.control_gesture = (input.kvm_gesture, input.kvm_hold_seconds);
+        (self.fullscreen_key, self.fullscreen_key_hint) = fullscreen_key_and_hint(input);
         self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
         self.cursor_dot.enabled = input.cursor_dot;
         self.cursor_dot.enabled_in_kvm = input.cursor_dot_in_kvm;
@@ -1614,6 +1622,7 @@ impl WindowManager {
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
         overlay.set_settings_key_hint(&self.settings_key_hint);
+        overlay.set_fullscreen_key_hint(&self.fullscreen_key_hint);
         let (gesture, hold_seconds) = self.control_gesture;
         overlay.set_control(can_control, gesture, hold_seconds);
         // The welcome page paints over the overlay, so its "No sources" hint
@@ -1776,6 +1785,24 @@ impl WindowManager {
             _ => {}
         }
         self.sync_shortcut_inhibit();
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())
+    }
+
+    /// Switch full screen (borderless, on the monitor the window is on) on or
+    /// off. winit and the window system keep the old size and place and give
+    /// them back; nothing is stored for the next start.
+    fn toggle_fullscreen(&self) {
+        let Some(window) = &self.window else { return };
+        let target = if self.is_fullscreen() {
+            None
+        } else {
+            Some(winit::window::Fullscreen::Borderless(window.current_monitor()))
+        };
+        info!("Full screen: {}", if target.is_some() { "on" } else { "off" });
+        window.set_fullscreen(target);
     }
 
     /// Transition to Active: enable forwarding and notify the input forwarder.
@@ -3764,6 +3791,7 @@ impl WindowAppHandler {
         self.wm.refresh_list_sections();
         let mut clicked_row: Option<ListClick> = None;
         let mut click_pos: Option<egui::Pos2> = None;
+        let mut double_click = false;
         let mut panel_action = PanelAction::None;
         let panel_was_open = self.wm.modal_open();
         let mut welcome_action = crate::welcome::WelcomeAction::None;
@@ -3960,6 +3988,7 @@ impl WindowAppHandler {
                             None
                         }
                     });
+                    double_click = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
                     // Fading dot at the pointer while the system cursor is
                     // hidden. Top layer so it draws above the overlay and any
                     // open list. Only when the dot should show — the real
@@ -4245,7 +4274,36 @@ impl WindowAppHandler {
             }
         } else {
             self.handle_list_click(clicked_row, click_pos);
+            if double_click {
+                self.handle_bar_double_click(click_pos);
+            }
         }
+    }
+
+    /// A double click on an empty part of the bar switches full screen.
+    /// Returns whether it did.
+    fn handle_bar_double_click(&mut self, pos: Option<egui::Pos2>) -> bool {
+        let on_empty = pos.is_some_and(|pos| self.wm.bar_hits.is_empty_part(pos));
+        if !on_empty || self.wm.kvm_active_state() || self.wm.list_open() {
+            return false;
+        }
+        self.wm.toggle_fullscreen();
+        true
+    }
+
+    /// The full screen hotkey leg of [`Self::handle_keyboard_input`]: only on
+    /// a fresh press. Returns true when the press was used. Split out for
+    /// tests like [`Self::settings_hotkey`].
+    fn fullscreen_hotkey(&mut self, code: Option<winit::keyboard::KeyCode>, fresh_press: bool) -> bool {
+        let blocked = !fresh_press
+            || self.wm.kvm_active_state()
+            || self.wm.list_open()
+            || self.egui_ctx.egui_wants_keyboard_input();
+        let fires = !blocked && exact_key_match(self.wm.fullscreen_key, code, self.wm.input_manager.modifiers());
+        if fires {
+            self.wm.toggle_fullscreen();
+        }
+        fires
     }
 
     /// Do what the bar button under a click does, if there is one and nothing
@@ -4260,6 +4318,7 @@ impl WindowAppHandler {
                     self.wm.set_kvm_state(KvmState::Active);
                 }
             }
+            Some(BarAction::Fullscreen) => self.wm.toggle_fullscreen(),
             Some(BarAction::Quit) => {
                 info!("Quit clicked in the top bar - triggering graceful shutdown");
                 if let Some(proxy) = &self.wm.event_loop_proxy {
@@ -4540,6 +4599,10 @@ impl WindowAppHandler {
             PhysicalKey::Unidentified(_) => None,
         };
         if self.settings_hotkey(code, event.state == winit::event::ElementState::Pressed) {
+            return;
+        }
+
+        if self.fullscreen_hotkey(code, event.state == winit::event::ElementState::Pressed && !event.repeat) {
             return;
         }
 
@@ -5484,7 +5547,40 @@ fn bar_button_at(hits: &BarHits, pos: egui::Pos2) -> Option<ListKind> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarAction {
     Control,
+    Fullscreen,
     Quit,
+}
+
+/// The parsed full screen key and its name for the top bar. An older binding
+/// on the same key keeps it: then full screen has no key.
+fn fullscreen_key_and_hint(input: &AppConfig) -> (Option<ParsedKey>, String) {
+    if let Some(owner) = input.fullscreen_key_taken_by() {
+        info!("'{}' is already used by {owner} — no full screen key", input.fullscreen_key);
+        return (None, String::new());
+    }
+    match crate::input::parse_key_name(&input.fullscreen_key) {
+        Some(key) => (Some(key), input.fullscreen_key.clone()),
+        None => {
+            warn!("Unrecognized key name '{}' for input.fullscreen_key — hotkey disabled", input.fullscreen_key);
+            (None, String::new())
+        }
+    }
+}
+
+/// Whether `code` is `key` with exactly the modifier the binding names held,
+/// and none when it names none (so Ctrl+F is not F).
+fn exact_key_match(
+    key: Option<ParsedKey>,
+    code: Option<winit::keyboard::KeyCode>,
+    mods: crate::input::ModifiersState,
+) -> bool {
+    use crate::input::Modifier;
+    key.is_some_and(|key| {
+        Some(key.code) == code
+            && [Modifier::Shift, Modifier::Ctrl, Modifier::Alt, Modifier::Logo]
+                .into_iter()
+                .all(|m| m.matches(mods) == (key.required_modifier == Some(m)))
+    })
 }
 
 /// The plain button in the top bar that contains `pos` (points).
@@ -5492,6 +5588,8 @@ fn bar_action_at(hits: &BarHits, pos: egui::Pos2) -> Option<BarAction> {
     let hit = |r: Option<egui::Rect>| r.is_some_and(|r| r.contains(pos));
     if hit(hits.control) {
         Some(BarAction::Control)
+    } else if hit(hits.fullscreen) {
+        Some(BarAction::Fullscreen)
     } else if hit(hits.quit) {
         Some(BarAction::Quit)
     } else {
@@ -10683,6 +10781,7 @@ mod tests {
             feeds: rect(0.0, 200.0),
             control: rect(500.0, 600.0),
             settings: rect(700.0, 800.0),
+            fullscreen: rect(800.0, 900.0),
             quit: rect(900.0, 1000.0),
             ..Default::default()
         }
@@ -10701,6 +10800,7 @@ mod tests {
         let hits = test_bar_hits();
         let at = |x: f32| super::bar_action_at(&hits, egui::pos2(x, 30.0));
         assert_eq!(at(550.0), Some(super::BarAction::Control));
+        assert_eq!(at(850.0), Some(super::BarAction::Fullscreen));
         assert_eq!(at(950.0), Some(super::BarAction::Quit));
         assert_eq!(at(750.0), None);
         assert_eq!(at(400.0), None);
@@ -10734,5 +10834,82 @@ mod tests {
             c.input.kvm_hold_seconds = 2.5;
         }));
         assert_eq!(wm.control_gesture, (pouncelot_config::KvmGesture::HoldMouseButtons, 2.5));
+    }
+
+    // --- full screen ---
+
+    #[test]
+    fn fullscreen_key_needs_exactly_its_own_modifier() {
+        let none = crate::input::ModifiersState::default();
+        let with = |state| crate::input::ModifiersState::from_winit(&state);
+        let shift = with(winit::keyboard::ModifiersState::SHIFT);
+        let ctrl = with(winit::keyboard::ModifiersState::CONTROL);
+        let f = Some(KeyCode::KeyF);
+        assert!(super::exact_key_match(key(KeyCode::KeyF), f, none));
+        assert!(!super::exact_key_match(key(KeyCode::KeyF), f, ctrl));
+        assert!(!super::exact_key_match(key(KeyCode::KeyF), f, shift));
+        assert!(!super::exact_key_match(key(KeyCode::KeyF), Some(KeyCode::KeyG), none));
+        assert!(!super::exact_key_match(None, f, none));
+        let shifted = crate::input::parse_key_name("Shift+F");
+        assert!(super::exact_key_match(shifted, f, shift));
+        assert!(!super::exact_key_match(shifted, f, none));
+        let both = with(winit::keyboard::ModifiersState::SHIFT | winit::keyboard::ModifiersState::CONTROL);
+        assert!(!super::exact_key_match(shifted, f, both));
+    }
+
+    #[test]
+    fn fullscreen_key_works_only_with_nothing_in_the_way() {
+        let f = Some(KeyCode::KeyF);
+        let mut app = app_with_bar();
+        assert!(app.fullscreen_hotkey(f, true));
+        assert!(!app.fullscreen_hotkey(f, false), "a release or repeat");
+
+        app.wm.kvm_active = true;
+        assert!(!app.fullscreen_hotkey(f, true), "control on");
+        app.wm.kvm_active = false;
+
+        app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+        assert!(!app.fullscreen_hotkey(f, true), "list open");
+        app.wm.close_list();
+
+        app.wm.show_welcome();
+        assert!(!app.fullscreen_hotkey(f, true), "welcome page");
+
+        let mut app = app_with_bar();
+        app.wm.open_settings_panel(Section::Sources);
+        assert!(!app.fullscreen_hotkey(f, true), "settings panel");
+
+        // A focused text field takes the letter.
+        let mut app = app_with_bar();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let _ = app.egui_ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            });
+        }
+        assert!(!app.fullscreen_hotkey(f, true), "text field");
+    }
+
+    #[test]
+    fn double_click_switches_full_screen_only_on_the_empty_bar() {
+        let empty = Some(egui::pos2(300.0, 30.0));
+        let mut app = app_with_bar();
+        assert!(app.handle_bar_double_click(empty));
+        assert!(!app.handle_bar_double_click(Some(egui::pos2(100.0, 30.0))), "feed name");
+        assert!(!app.handle_bar_double_click(Some(egui::pos2(950.0, 30.0))), "a button");
+        assert!(!app.handle_bar_double_click(Some(egui::pos2(300.0, 200.0))), "the picture");
+        assert!(!app.handle_bar_double_click(None));
+        app.wm.kvm_active = true;
+        assert!(!app.handle_bar_double_click(empty));
+    }
+
+    #[test]
+    fn fullscreen_key_applies_live_and_gives_way() {
+        let mut wm = wm_running(two_source_config());
+        assert_eq!((wm.fullscreen_key, wm.fullscreen_key_hint.as_str()), (key(KeyCode::KeyF), "F"));
+        wm.apply_saved_config(&saved_with(|c| c.input.fullscreen_key = "F11".into()));
+        assert_eq!((wm.fullscreen_key, wm.fullscreen_key_hint.as_str()), (key(KeyCode::F11), "F11"));
+        wm.apply_saved_config(&saved_with(|c| c.input.cycling.next_key = "F".into()));
+        assert_eq!((wm.fullscreen_key, wm.fullscreen_key_hint.as_str()), (None, ""));
     }
 }

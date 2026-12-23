@@ -325,8 +325,20 @@ pub struct BarHits {
     /// "Control" + gesture hint: starts control. Only while the active
     /// source can be controlled.
     pub control: Option<Rect>,
+    /// "Full screen" + key hint: switches full screen on and off.
+    pub fullscreen: Option<Rect>,
     /// "Quit" at the far right: closes the app.
     pub quit: Option<Rect>,
+}
+
+impl BarHits {
+    /// Whether `pos` is on the bar but on none of its buttons nor the feed
+    /// name.
+    pub fn is_empty_part(&self, pos: Pos2) -> bool {
+        let on = |r: Option<Rect>| r.is_some_and(|r| r.contains(pos));
+        let buttons = [self.feeds, self.apps, self.settings, self.control, self.fullscreen, self.quit];
+        on(self.bar) && !buttons.into_iter().any(on)
+    }
 }
 
 /// How to start or stop control, in words. With the hold time it is the full
@@ -461,6 +473,8 @@ pub struct Overlay {
     feeds_key_hint: String,
     apps_key_hint: String,
     settings_key_hint: String,
+    /// Empty when full screen has no key.
+    fullscreen_key_hint: String,
     /// Whether the active source can be controlled (draws "Control").
     can_control: bool,
     /// The control gesture and hold time the texts below were made from.
@@ -527,6 +541,7 @@ impl Default for Overlay {
             feeds_key_hint: "F2".to_string(),
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
+            fullscreen_key_hint: "F".to_string(),
             can_control: false,
             gesture: (KvmGesture::default(), 1.0),
             control_hint: gesture_words(KvmGesture::default(), None),
@@ -746,6 +761,14 @@ impl Overlay {
     pub fn set_settings_key_hint(&mut self, key: &str) {
         if self.settings_key_hint != key {
             self.settings_key_hint = key.to_string();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Set the full screen hotkey name shown in the top bar; empty for none.
+    pub fn set_fullscreen_key_hint(&mut self, key: &str) {
+        if self.fullscreen_key_hint != key {
+            self.fullscreen_key_hint = key.to_string();
             self.state_generation += 1;
         }
     }
@@ -1261,6 +1284,7 @@ impl Overlay {
         }
         let mut buttons = [
             Button { hit: &mut hits.quit, label: "Quit", caret: false, hint: "", drop: 0, shown: true },
+            Button { hit: &mut hits.fullscreen, label: "Full screen", caret: false, hint: &self.fullscreen_key_hint, drop: 3, shown: true },
             Button { hit: &mut hits.settings, label: "Settings", caret: true, hint: &self.settings_key_hint, drop: 1, shown: true },
             Button { hit: &mut hits.apps, label: "Apps", caret: true, hint: &self.apps_key_hint, drop: 2, shown: self.apps_available },
             Button { hit: &mut hits.control, label: "Control", caret: false, hint: &self.control_hint, drop: 0, shown: self.can_control },
@@ -1880,7 +1904,7 @@ mod tests {
                 .1
                 .x
         };
-        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12", "Quit"];
+        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12", "Full screen", "Quit"];
         for pair in order.windows(2) {
             assert!(x_of(pair[0]) < x_of(pair[1]), "{} must be left of {}", pair[0], pair[1]);
         }
@@ -2972,7 +2996,7 @@ mod tests {
         let overlay = controllable_bar();
         for (w, h) in [(1920.0, 1080.0), (800.0, 600.0), (650.0, 600.0)] {
             let (hits, texts) = rendered_bar_at(&overlay, w, h);
-            let areas = [hits.feeds, hits.control, hits.apps, hits.settings, hits.quit];
+            let areas = [hits.feeds, hits.control, hits.apps, hits.settings, hits.fullscreen, hits.quit];
             for pair in areas.windows(2) {
                 let (a, b) = (pair[0].expect("left area"), pair[1].expect("right area"));
                 assert!(a.max.x <= b.min.x, "{w}: {a:?} overlaps {b:?}");
@@ -2982,6 +3006,7 @@ mod tests {
             assert_label_in(&texts, "Control", hits.control);
             assert_label_in(&texts, "Apps", hits.apps);
             assert_label_in(&texts, "Settings", hits.settings);
+            assert_label_in(&texts, "Full screen", hits.fullscreen);
             assert_label_in(&texts, "Quit", hits.quit);
             let hint = texts.iter().any(|(t, _, _)| t == "hold Right Ctrl");
             if w != 800.0 {
@@ -2993,7 +3018,7 @@ mod tests {
     #[test]
     fn a_very_narrow_bar_keeps_quit_control_and_the_feed_name() {
         let (hits, texts) = rendered_bar_at(&controllable_bar(), 400.0, 600.0);
-        assert!(hits.settings.is_none() && hits.apps.is_none(), "{hits:?}");
+        assert!(hits.settings.is_none() && hits.apps.is_none() && hits.fullscreen.is_none(), "{hits:?}");
         assert_label_in(&texts, "Control", hits.control);
         assert_label_in(&texts, "Quit", hits.quit);
         assert_label_in(&texts, "my-server", hits.feeds);
@@ -3022,5 +3047,29 @@ mod tests {
         let (_, texts) = rendered_bar(&overlay);
         assert!(joined(&texts).contains("KVM ACTIVE — press Right Ctrl 3 times to stop"));
         assert!(joined(&texts).contains("3× Right Ctrl"));
+    }
+
+    #[test]
+    fn empty_part_of_the_bar_excludes_buttons_and_the_feed_name() {
+        let (hits, _) = rendered_bar(&controllable_bar());
+        let feeds = hits.feeds.expect("feeds");
+        let control = hits.control.expect("control");
+        assert!(hits.is_empty_part(Pos2::new((feeds.max.x + control.min.x) / 2.0, 30.0)));
+        for r in [hits.feeds, hits.apps, hits.settings, hits.control, hits.fullscreen, hits.quit] {
+            assert!(!hits.is_empty_part(r.expect("drawn").center()));
+        }
+        assert!(!hits.is_empty_part(Pos2::new(900.0, 100.0)), "below the bar");
+        assert!(!BarHits::default().is_empty_part(Pos2::new(900.0, 30.0)), "hidden bar");
+    }
+
+    #[test]
+    fn fullscreen_hint_follows_the_key_and_can_be_empty() {
+        let mut overlay = controllable_bar();
+        overlay.set_fullscreen_key_hint("Shift+F11");
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("Shift+F11"));
+        overlay.set_fullscreen_key_hint("");
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.fullscreen.is_some() && !joined(&texts).contains("Shift+F11"));
     }
 }

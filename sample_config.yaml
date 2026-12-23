@@ -146,6 +146,11 @@ input:
   # caught locally only while KVM forwarding is off. Needs an app restart.
   settings_key: "F12"
 
+  # Key that switches full screen on and off (default F). Caught locally only
+  # while KVM forwarding is off. If another key setting or numeric_keys.mapping
+  # already uses F, that one keeps it.
+  fullscreen_key: "F"
+
   # How control (KVM forwarding) is started and stopped.
   # Choices: hold_right_ctrl (default), hold_mouse_buttons, triple_right_ctrl.
   kvm_gesture: hold_right_ctrl

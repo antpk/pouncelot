@@ -34,7 +34,7 @@ use crate::feed_menu::{FeedInfo, FeedKind};
 /// One thing that changed and takes effect without a restart.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveChange {
-    /// `input.feed_menu_key`, `app_menu_key` or `settings_key`.
+    /// `input.feed_menu_key`, `app_menu_key`, `settings_key` or `fullscreen_key`.
     Hotkeys,
     /// Numeric keys, cycling keys, edge detection, pulse confirmation, and
     /// the control gesture (`input.kvm_gesture`, `input.kvm_hold_seconds`).
@@ -240,6 +240,7 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
     ri.feed_menu_key = ni.feed_menu_key.clone();
     ri.app_menu_key = ni.app_menu_key.clone();
     ri.settings_key = ni.settings_key.clone();
+    ri.fullscreen_key = ni.fullscreen_key.clone();
     ri.numeric_keys = ni.numeric_keys.clone();
     ri.cycling = ni.cycling.clone();
     ri.edge_detection = ni.edge_detection.clone();
@@ -348,8 +349,8 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
 fn live_changes(running: &AppConfig, merged: &AppConfig, sources_live: bool) -> Vec<LiveChange> {
     let mut live = Vec::new();
     let (r, m) = (&running.input, &merged.input);
-    if (&r.feed_menu_key, &r.app_menu_key, &r.settings_key)
-        != (&m.feed_menu_key, &m.app_menu_key, &m.settings_key)
+    if (&r.feed_menu_key, &r.app_menu_key, &r.settings_key, &r.fullscreen_key)
+        != (&m.feed_menu_key, &m.app_menu_key, &m.settings_key, &m.fullscreen_key)
     {
         live.push(LiveChange::Hotkeys);
     }
@@ -999,6 +1000,11 @@ mod tests {
         new.input.app_menu_key = "F5".into();
         new.input.settings_key = "F6".into();
         assert_eq!(plan(&base(), &new).live, vec![LiveChange::Hotkeys]);
+        let mut new = base();
+        new.input.fullscreen_key = "F11".into();
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::Hotkeys]);
+        assert!(p.restart_reasons.is_empty());
     }
 
     #[test]
@@ -1482,7 +1488,7 @@ mod tests {
         let pouncelot_config::InputConfig {
             numeric_keys: _, cycling: _, edge_detection: _, pulse_confirmation: _,
             feed_menu_key: _, app_menu_key: _, settings_key: _, cursor_dot: _, cursor_dot_in_kvm: _,
-            kvm_gesture: _, kvm_hold_seconds: _,
+            kvm_gesture: _, kvm_hold_seconds: _, fullscreen_key: _,
         } = pouncelot_config::InputConfig::default();
     }
 

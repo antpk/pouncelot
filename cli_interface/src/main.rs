@@ -3310,6 +3310,7 @@ fn main() {
         feed_menu_key: config.input.feed_menu_key.clone(),
         app_menu_key: config.input.app_menu_key.clone(),
         settings_key: config.input.settings_key.clone(),
+        fullscreen_key: config.input.fullscreen_key.clone(),
         edge_detection: windowing::config::EdgeDetectionConfig {
             enabled: config.input.edge_detection.enabled,
             sensitivity: config.input.edge_detection.sensitivity,

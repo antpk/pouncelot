@@ -897,6 +897,7 @@ mod tests {
         );
         assert_eq!(a.input.feed_menu_key, b.input.feed_menu_key, "input.feed_menu_key");
         assert_eq!(a.input.app_menu_key, b.input.app_menu_key, "input.app_menu_key");
+        assert_eq!(a.input.fullscreen_key, b.input.fullscreen_key, "input.fullscreen_key");
         assert_eq!(a.input.cursor_dot, b.input.cursor_dot, "input.cursor_dot");
         assert_eq!(
             a.input.cursor_dot_in_kvm, b.input.cursor_dot_in_kvm,
