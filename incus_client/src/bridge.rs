@@ -233,8 +233,14 @@ impl Drop for Bridge {
                 // The channels finish what they hold, for at most
                 // CHANNEL_WAIT; whatever is still carrying stops at Cut.
                 if let Some(chan_done) = chan_done {
-                    if running.load(Ordering::SeqCst) > 0 {
-                        let _ = chan_done.recv_timeout(CHANNEL_WAIT);
+                    // Messages from earlier may still be queued, so the count
+                    // decides.
+                    let deadline = std::time::Instant::now() + CHANNEL_WAIT;
+                    while running.load(Ordering::SeqCst) > 0 {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if chan_done.recv_timeout(left).is_err() {
+                            break;
+                        }
                     }
                 }
                 stage_tx

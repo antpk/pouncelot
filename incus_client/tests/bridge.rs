@@ -345,3 +345,31 @@ fn input_arrives_while_pictures_wait() {
     drop(bridge);
     sender.join().expect("the picture sender");
 }
+
+/// An earlier connection that has come and gone does not shorten the wait
+/// for the bytes of the last one.
+#[test]
+fn an_old_connection_does_not_cut_the_last_one() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let mut first = connect(&bridge);
+    first.write_all(b"x").expect("the write");
+    read_until(&mut first, 1);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(600));
+    fake.set_data(DataMode::Record { delay: Duration::from_millis(5) });
+    let mut last = connect(&bridge);
+    for _ in 0..40 {
+        last.write_all(b"0123456789").expect("the write");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(last);
+    drop(bridge);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fake.recorded().len() < 400 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fake.recorded().len(), 400);
+}
