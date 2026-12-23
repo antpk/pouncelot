@@ -397,7 +397,7 @@ pub fn spice_login_outcome(
 /// retries a flaky store instead of parking on "missing password".
 ///
 /// `load` is injected so the fallback order can be tested with a fake
-/// backend; production passes the real [`device_manager::SecretStore`].
+/// backend; production passes [`load_stored_password`].
 pub fn load_password_fallback(
     configured: SecretStoreKind,
     id: &str,
@@ -420,6 +420,18 @@ pub fn load_password_fallback(
         Ok(None) => first_error.map_or(Ok(None), Err),
         Err(e) => Err(e),
     }
+}
+
+/// The password for `id` in the real `kind` store. In this crate's tests the
+/// system's own store is always empty, so no test can reach the user's.
+pub fn load_stored_password(
+    kind: SecretStoreKind,
+    id: &str,
+) -> Result<Option<Password>, SecretError> {
+    if cfg!(test) && kind == SecretStoreKind::Keyring {
+        return Ok(None);
+    }
+    device_manager::SecretStore::new(kind)?.load(id)
 }
 
 /// Which liveness signal describes the current feed's session (story 9.2

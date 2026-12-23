@@ -790,9 +790,7 @@ fn try_start_vnc(
         Some(id) if vnc.login != VncLoginKind::None => driver_feed::load_password_fallback(
             app_config.secrets.store,
             id,
-            |kind, id| {
-                device_manager::SecretStore::new(kind).and_then(|store| store.load(id))
-            },
+            driver_feed::load_stored_password,
         ),
         _ => Ok(None),
     };
@@ -934,9 +932,7 @@ fn try_start_spice(
         Some(id) if spice.incus.is_none() && spice.login == SpiceLoginKind::Password => driver_feed::load_password_fallback(
             app_config.secrets.store,
             id,
-            |kind, id| {
-                device_manager::SecretStore::new(kind).and_then(|store| store.load(id))
-            },
+            driver_feed::load_stored_password,
         ),
         _ => Ok(None),
     };
