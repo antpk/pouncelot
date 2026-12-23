@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Copies this working tree to a Mac over SSH and runs cargo there:
-#   scripts/test-macos.sh user@host [cargo arguments; default: test --workspace]
+#   scripts/test-macos.sh user@host [cargo arguments; default: run all tests]
 # Uses only the folder pouncelot-dev in that user's home folder: the Rust,
 # libraries and builds live there (see build-macos-libs.sh, cargo-macos.sh).
 set -euo pipefail
 
 host="${1:?usage: test-macos.sh user@host [cargo arguments]}"
 shift
-[ $# -gt 0 ] || set -- test --locked --workspace -- --test-threads=1
+run_tests=
+if [ $# -eq 0 ]; then
+    run_tests=yes
+    set -- test --locked --workspace --no-run
+fi
 cd "$(dirname "$0")/.."
 list="$(mktemp)"
 trap 'rm -f "$list"' EXIT
@@ -27,5 +31,10 @@ ssh "$host" 'cd pouncelot-dev/src && cat >../src.list && find . -type f | sed "s
 
 printf -v arguments ' %q' "$@"
 # caffeinate keeps the Mac awake for as long as cargo runs.
-ssh "$host" "cd pouncelot-dev/src && { caffeinate -i -w \$\$ >/dev/null 2>&1 & } &&
-    CARGO_PROFILE_DEV_DEBUG=0 exec nice -n 10 scripts/cargo-macos.sh$arguments"
+run="{ caffeinate -i -w \$\$ >/dev/null 2>&1 & } &&
+    CARGO_PROFILE_DEV_DEBUG=0 nice -n 10 scripts/cargo-macos.sh$arguments"
+if [ -n "$run_tests" ]; then
+    run="$run 2>&1 | tee ../build.log; [ \${PIPESTATUS[0]} = 0 ] &&
+        nice -n 10 scripts/run-tests-macos.sh ../build.log"
+fi
+printf '%s\n' "cd pouncelot-dev/src || exit 1" "$run" | ssh "$host" bash

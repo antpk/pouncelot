@@ -53,7 +53,7 @@ pub(crate) fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 
 /// One window drawn through OpenGL. Its context is never released: wgpu uses
 /// it until its last object is gone, and OpenGL without one crashes.
-pub(crate) struct GlWindow {
+pub struct GlWindow {
     /// What wgpu draws on; the size of the window.
     target: Option<wgpu::Texture>,
     gl: glow::Context,
