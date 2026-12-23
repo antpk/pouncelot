@@ -17,6 +17,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# The jobs only read the code; the release job asks for more itself.
+permissions:
+  contents: read
+
 jobs:
   linux:
     name: Linux AppImage
@@ -172,7 +176,7 @@ jobs:
       - name: Checksums
         run: sha256sum pouncelot-* > pouncelot-checksums.sha256
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: pouncelot-*
           # Published by hand, once the files have been tried.
