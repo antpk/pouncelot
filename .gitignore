@@ -9,6 +9,8 @@ target/
 
 # AppImage build artifacts
 *.AppImage
+/pouncelot-*-windows-*.zip
+/pouncelot-*-macos-*.zip
 
 # AppImage build tools (downloaded, not source)
 tools/

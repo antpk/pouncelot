@@ -5,6 +5,8 @@
 //! `/dev/v4l/by-id/` symlinks for robustness across reboots and cable swaps.
 
 pub mod app_paths;
+#[cfg(target_os = "linux")]
+mod carry_over;
 pub mod claims;
 pub mod config;
 pub mod device;
@@ -12,6 +14,9 @@ pub mod discovery;
 pub mod modes;
 pub mod monitor;
 pub mod pickers;
+pub mod private_file;
+#[cfg(windows)]
+mod windows_acl;
 pub mod registry;
 pub mod secret_store;
 
@@ -43,9 +48,9 @@ pub use registry::DeviceRegistry;
 // Device claims (epic 8 ticket 10): one copy at a time per card / KVM port.
 pub use claims::{claimed_elsewhere, try_claim, ClaimError, DeviceClaim};
 
-// Password store (story 9.4): keyring / private file backends. The
+// Password store (story 9.4): system store / private file backends. The
 // SecretStoreKind selector lives in pouncelot-config.
-pub use secret_store::{Password, SecretError, SecretStore};
+pub use secret_store::{Password, SecretError, SecretStore, SYSTEM_STORE_NAME};
 
 #[cfg(test)]
 mod tests {
@@ -426,6 +431,7 @@ mod tests {
         assert!(path.ends_with("config.yaml"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_default_config_dir() {
         let dir = default_config_dir();
@@ -446,6 +452,7 @@ mod tests {
         by_id_dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_device_state_by_id_relative_symlink_connected() {
         let dir = TempDir::new().unwrap();
@@ -469,6 +476,7 @@ mod tests {
         assert_eq!(mapping.state(), DeviceState::Connected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_device_state_by_id_dangling_symlink_disconnected() {
         let dir = TempDir::new().unwrap();
@@ -486,6 +494,7 @@ mod tests {
         assert_eq!(mapping.state(), DeviceState::Disconnected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_enumerate_devices_in_accepts_index0_rejects_index1() {
         let dir = TempDir::new().unwrap();

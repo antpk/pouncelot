@@ -13,6 +13,7 @@ Pouncelot was called Project X until December 2026.
 ## Table of Contents
 
 - [Quick Start](#quick-start)
+- [Downloads](#downloads)
 - [What It Does](#what-it-does)
 - [Architecture](#architecture)
 - [Installation & Building](#installation--building)
@@ -41,6 +42,27 @@ make dist
 ```
 
 That's it. You're running. See [Configuration](#configuration) to connect your capture devices.
+
+---
+
+## Downloads
+
+GitHub builds a download for each system: open the repository's **Actions** page, choose **Build downloads**, open the newest run and take the file under **Artifacts**. GitHub puts each one inside another zip.
+
+| System | File | How to start it |
+|---|---|---|
+| Linux (Ubuntu 22.04, Debian 12, Fedora or newer; SteamOS) | `pouncelot-*-x86_64.AppImage` | `chmod +x` the file, then open it |
+| Windows 10 and 11 | `pouncelot-*-windows-x86_64.zip` | Unpack the whole folder, then open `pouncelot.exe` |
+| macOS 13 or newer, Apple processor | `pouncelot-*-macos-arm64.zip` | Unpack it and move Pouncelot to Applications, then see below |
+
+The downloads are not signed, so Windows and macOS warn the first time:
+
+- **Windows:** choose **More info**, then **Run anyway**.
+- **macOS:** open Pouncelot once and close the warning. Then go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. macOS also asks whether Pouncelot may find devices on the local network: allow it, or no VNC or GameStream computer can be reached.
+
+So far, capture cards work only on Linux. SPICE and Incus are left out on macOS and not tested on Windows.
+
+If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy it first. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 
 ---
 
@@ -525,8 +547,9 @@ podman run --rm -v "$PWD":/app:Z -v /dev/v4l:/dev/v4l:Z pouncelot-build cargo ru
 | `Tab` | Cycle to next feed |
 | `Shift+Tab` | Cycle to previous feed |
 | Mouse at screen edge | Trigger edge detection action (sidebar) |
-| `Escape` | Graceful exit (quit application) — primary quit method |
-| Double-tap `Q` | Graceful exit (quit application) within 500ms window — backup quit method |
+| Hold `Esc` or `Q` | Quit. Hold for one second (`input.kvm_hold_seconds`) while a countdown shows, then let go. A tap only says so, or leaves full screen (`Esc`) |
+| `F` | Full screen on/off (`input.fullscreen_key`); also a button and a double click on the top bar |
+| `Ctrl+C` | Quit at once; also the Quit button on the top bar |
 
 ---
 

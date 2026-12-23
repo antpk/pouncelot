@@ -12,7 +12,10 @@
 //! does not move and the panel does not close. Esc cancels only the capture.
 
 use egui::{Color32, FontId, RichText, Vec2};
-use pouncelot_config::{normalize_key_binding, AppConfig, Edge, FieldError, InputConfig};
+use pouncelot_config::{
+    normalize_key_binding, AppConfig, Edge, FieldError, InputConfig, KVM_HOLD_SECONDS_RANGE,
+    KvmGesture,
+};
 use winit::keyboard::KeyCode;
 
 use crate::input::ModifiersState;
@@ -33,15 +36,17 @@ pub enum Binding {
     Settings,
     CycleNext,
     CyclePrev,
+    Fullscreen,
 }
 
 impl Binding {
-    pub const ALL: [Binding; 5] = [
+    pub const ALL: [Binding; 6] = [
         Binding::FeedMenu,
         Binding::AppMenu,
         Binding::Settings,
         Binding::CycleNext,
         Binding::CyclePrev,
+        Binding::Fullscreen,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,6 +56,7 @@ impl Binding {
             Binding::Settings => "Settings key",
             Binding::CycleNext => "Next source key",
             Binding::CyclePrev => "Previous source key",
+            Binding::Fullscreen => "Full screen key",
         }
     }
 
@@ -62,6 +68,7 @@ impl Binding {
             Binding::Settings => "input.settings_key",
             Binding::CycleNext => "input.cycling.next_key",
             Binding::CyclePrev => "input.cycling.prev_key",
+            Binding::Fullscreen => "input.fullscreen_key",
         }
     }
 
@@ -72,6 +79,7 @@ impl Binding {
             Binding::Settings => &input.settings_key,
             Binding::CycleNext => &input.cycling.next_key,
             Binding::CyclePrev => &input.cycling.prev_key,
+            Binding::Fullscreen => &input.fullscreen_key,
         }
     }
 
@@ -82,6 +90,7 @@ impl Binding {
             Binding::Settings => &mut input.settings_key,
             Binding::CycleNext => &mut input.cycling.next_key,
             Binding::CyclePrev => &mut input.cycling.prev_key,
+            Binding::Fullscreen => &mut input.fullscreen_key,
         }
     }
 
@@ -144,6 +153,7 @@ fn key_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::F10 => "F10",
         KeyCode::F11 => "F11",
         KeyCode::F12 => "F12",
+        KeyCode::KeyF => "F",
         _ => return None,
     })
 }
@@ -195,11 +205,15 @@ pub fn classify_capture(code: KeyCode, mods: ModifiersState) -> CaptureOutcome {
 
 /// Bindings that share a key with an earlier binding, as (later, earlier)
 /// pairs. Aliases ("Control+Return" and "Ctrl+Enter") count as equal;
-/// unparseable bindings are not reported here (validate_all does that).
+/// unparseable bindings are not reported here (validate_all does that). The
+/// default full screen key gives way instead of clashing, as in validate_all.
 pub fn binding_conflicts(input: &InputConfig) -> Vec<(Binding, Binding)> {
     let mut out = Vec::new();
     for (i, later) in Binding::ALL.iter().enumerate() {
         let Some(a) = normalize_key_binding(later.get(input)) else { continue };
+        if *later == Binding::Fullscreen && a == later.default_value() {
+            continue;
+        }
         for earlier in &Binding::ALL[..i] {
             if normalize_key_binding(earlier.get(input)).as_deref() == Some(a.as_str()) {
                 out.push((*later, *earlier));
@@ -340,7 +354,25 @@ fn error_line(ui: &mut egui::Ui, s: f32, message: &str) {
 /// checkbox and TextEdit widgets render at egui's tiny default sizes while
 /// the labels are large (the 1440p settings panel bug).
 pub(crate) fn apply_form_style(ui: &mut egui::Ui, s: f32) {
-    let style = ui.style_mut();
+    form_style(ui.style_mut(), s);
+}
+
+/// A drop-down list whose opened list is as large as the form around it.
+/// egui draws that list in a layer of its own with its small default style,
+/// so every drop-down must be made here.
+pub(crate) fn combo_box(id: &str, s: f32) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id).height(420.0 * s).popup_style(egui::style::StyleModifier::new(
+        move |style: &mut egui::Style| {
+            form_style(style, s);
+            // The flat rows of a menu, with the form's own padding.
+            let padding = style.spacing.button_padding;
+            egui::containers::menu::menu_style(style);
+            style.spacing.button_padding = padding;
+        },
+    ))
+}
+
+fn form_style(style: &mut egui::Style, s: f32) {
     style
         .text_styles
         .insert(egui::TextStyle::Body, FontId::proportional(21.0 * s));
@@ -492,7 +524,7 @@ pub fn render_display(
             let response = ui.add(
                 egui::TextEdit::singleline(screenshot_buf)
                     .id(egui::Id::new("settings-screenshot-dir"))
-                    .hint_text("empty = /tmp")
+                    .hint_text(if cfg!(target_os = "linux") { "empty = /tmp" } else { "empty = temp folder" })
                     .font(FontId::proportional(21.0 * s))
                     .desired_width(380.0 * s),
             );
@@ -555,11 +587,23 @@ fn binding_row(
         if armed {
             note(ui, s, state.hint.unwrap_or("Esc cancels, Backspace restores the default."));
         }
+        if binding == Binding::Fullscreen && fullscreen_key_gave_way(input) {
+            note(ui, s, "Used by another key setting, so full screen has no key.");
+        }
         for e in errors.iter().filter(|e| e.path == binding.path()) {
             error_line(ui, s, &e.message);
         }
     });
     ui.end_row();
+}
+
+/// The settings-panel label of a control gesture, as the combo shows it.
+pub fn kvm_gesture_label(g: KvmGesture) -> &'static str {
+    match g {
+        KvmGesture::HoldRightCtrl => "Hold Right Ctrl",
+        KvmGesture::HoldMouseButtons => "Hold both mouse buttons",
+        KvmGesture::TripleRightCtrl => "Press Right Ctrl 3 times",
+    }
 }
 
 /// Hotkeys, key mapping notes, edge detection and the pulse indicator.
@@ -585,12 +629,48 @@ pub fn render_input(
             ui.label(text(s, "Number keys"));
             ui.label(RichText::new("1\u{2013}9, 0 map to sources 1\u{2013}10").size(21.0 * s).color(OVERLAY_TEXT_DIM));
             ui.end_row();
-            ui.label(text(s, "KVM toggle window"));
-            ui.label(
-                RichText::new("Set per source under Sources > KVM")
-                    .size(21.0 * s)
-                    .color(OVERLAY_TEXT_DIM),
-            );
+            ui.label(text(s, "Start / stop control"));
+            combo_box("settings-kvm-gesture", s)
+                .selected_text(kvm_gesture_label(config.input.kvm_gesture))
+                .show_ui(ui, |ui| {
+                    for gesture in [
+                        KvmGesture::HoldRightCtrl,
+                        KvmGesture::HoldMouseButtons,
+                        KvmGesture::TripleRightCtrl,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut config.input.kvm_gesture,
+                                gesture,
+                                kvm_gesture_label(gesture),
+                            )
+                            .changed()
+                        {
+                            c = true;
+                        }
+                    }
+                });
+            ui.end_row();
+            if config.input.kvm_gesture == KvmGesture::TripleRightCtrl {
+                ui.label(text(s, "Press window"));
+                ui.label(
+                    RichText::new("Set per source under Sources > KVM")
+                        .size(21.0 * s)
+                        .color(OVERLAY_TEXT_DIM),
+                );
+                ui.end_row();
+            }
+            // Also how long Esc or Q is held to quit, so it always shows.
+            ui.label(text(s, "Hold time"));
+            c |= ui
+                .add(
+                    egui::DragValue::new(&mut config.input.kvm_hold_seconds)
+                        .range(KVM_HOLD_SECONDS_RANGE)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" s"),
+                )
+                .changed();
             ui.end_row();
 
             let e = &mut config.input.edge_detection;
@@ -640,7 +720,14 @@ pub fn render_input(
     changed
 }
 
-fn fingerprint_bindings(input: &InputConfig) -> [String; 5] {
+/// The default full screen key is taken by an older binding (no error, but
+/// the page says why the key does nothing).
+fn fullscreen_key_gave_way(input: &InputConfig) -> bool {
+    normalize_key_binding(&input.fullscreen_key).as_deref() == Some(Binding::Fullscreen.default_value().as_str())
+        && input.fullscreen_key_taken_by().is_some()
+}
+
+fn fingerprint_bindings(input: &InputConfig) -> [String; 6] {
     Binding::ALL.map(|b| b.get(input).to_string())
 }
 
@@ -739,7 +826,7 @@ mod tests {
         assert_eq!(binding_string(KeyCode::F1, mods(false, false, false, true)).as_deref(), Some("Meta+F1"));
         assert_eq!(binding_string(KeyCode::Tab, none()).as_deref(), Some("Tab"));
         assert_eq!(binding_string(KeyCode::Tab, mods(true, false, false, false)).as_deref(), Some("Shift+Tab"));
-        // Two modifiers and letters are not expressible.
+        // Two modifiers and letters other than F are not expressible.
         assert_eq!(binding_string(KeyCode::F5, mods(true, true, false, false)), None);
         assert_eq!(binding_string(KeyCode::KeyA, none()), None);
     }
@@ -751,7 +838,7 @@ mod tests {
             KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::Home, KeyCode::End, KeyCode::PageUp,
             KeyCode::PageDown, KeyCode::Insert, KeyCode::Delete, KeyCode::F1, KeyCode::F2,
             KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6, KeyCode::F7, KeyCode::F8,
-            KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
+            KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12, KeyCode::KeyF,
         ];
         let modsets = [
             none(),
@@ -925,6 +1012,19 @@ mod tests {
     }
 
     #[test]
+    fn kvm_gesture_labels_are_the_combo_texts() {
+        assert_eq!(kvm_gesture_label(KvmGesture::HoldRightCtrl), "Hold Right Ctrl");
+        assert_eq!(
+            kvm_gesture_label(KvmGesture::HoldMouseButtons),
+            "Hold both mouse buttons"
+        );
+        assert_eq!(
+            kvm_gesture_label(KvmGesture::TripleRightCtrl),
+            "Press Right Ctrl 3 times"
+        );
+    }
+
+    #[test]
     fn drag_helper_edits_report_change() {
         // A value edited through the widget path reports `changed`; emulate
         // with the pure setters each section relies on.
@@ -934,5 +1034,26 @@ mod tests {
         assert!(set_optional_text(&mut config.audio.output_device, "dev"));
         assert!(set_optional_text(&mut config.window.screenshot_directory, "/tmp/s"));
         assert!(config.validate_all().is_empty());
+    }
+
+    #[test]
+    fn fullscreen_binding_is_captured_and_gives_way_by_default() {
+        let mut input = InputConfig::default();
+        let mut state = SectionsState::default();
+        state.arm(Binding::Fullscreen);
+        assert!(state.capture_key(&mut input, KeyCode::F11, none()));
+        assert_eq!(input.fullscreen_key, "F11");
+        state.arm(Binding::Fullscreen);
+        assert!(state.capture_key(&mut input, KeyCode::Backspace, none()));
+        assert_eq!(input.fullscreen_key, "F");
+        assert!(!fullscreen_key_gave_way(&input));
+
+        input.cycling.next_key = "F".to_string();
+        assert!(binding_conflicts(&input).is_empty());
+        assert!(fullscreen_key_gave_way(&input));
+        input.fullscreen_key = " F ".to_string();
+        assert!(fullscreen_key_gave_way(&input), "spaces make no difference");
+        input.fullscreen_key = "F2".to_string();
+        assert_eq!(binding_conflicts(&input), vec![(Binding::Fullscreen, Binding::FeedMenu)]);
     }
 }

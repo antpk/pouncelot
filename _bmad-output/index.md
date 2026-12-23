@@ -12,6 +12,7 @@ self-contained folder with its own PRD, architecture, tickets, and plans.
 | **Capture Utility** (Phase 1) — closed July 2026 | `initiative-capture-utility/initiative-capture-utility.md` | Ultra-wide low-latency capture: V4L2 capture cards in a decorationless, GPU-rendered window with direct-access switching. |
 | **KVM Extension** (Phase 2) — active | `initiative-kvm-extension/initiative-kvm-extension.md` | Forward keyboard and mouse from the Pouncelot window to the captured target through a CH9329 serial HID bridge. |
 | **Remote Stream** (Phase 3) | `initiative-remote-stream/initiative-remote-stream.md` | Make Sunshine/GameStream hosts first-class feeds: pairing, streamed video and audio, and network keyboard/mouse alongside V4L2 feeds. |
+| **Windows and macOS** (Phase 4) — planned | `initiative-windows-macos/initiative-windows-macos.md` | Build and run Pouncelot on Windows and macOS: network sources first, capture cards and the CH9329 later. |
 
 Each initiative folder also holds its own `tickets/`, plans, research, and
 retrospectives. `initiative-capture-utility/` additionally contains

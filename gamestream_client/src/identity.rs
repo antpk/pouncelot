@@ -18,19 +18,18 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rand::RngCore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+use device_manager::private_file::{self, Access};
+
 use crate::error::IdentityError;
 
 const UNIQUEID_LEN: usize = 16;
-const PUBLIC_MODE: u32 = 0o644;
-const KEY_MODE: u32 = 0o600;
 
 /// A loaded-or-created GameStream client identity.
 pub struct ClientIdentity {
@@ -120,7 +119,7 @@ impl ClientIdentity {
     /// replacing any earlier pin.
     pub fn save_pinned_cert(&self, host: &str, pem: &[u8]) -> Result<(), IdentityError> {
         create_dir(&self.base_dir.join("hosts"))?;
-        write_file(&self.pinned_cert_path(host), pem, PUBLIC_MODE)
+        write_file(&self.pinned_cert_path(host), pem, Access::Public)
     }
 
     /// Delete the pinned certificate for `host` (the settings panel's
@@ -183,7 +182,7 @@ fn load_or_create_unique_id(base_dir: &Path) -> Result<String, IdentityError> {
             let mut bytes = [0u8; UNIQUEID_LEN / 2];
             rand::rng().fill_bytes(&mut bytes);
             let id = hex_encode(&bytes);
-            write_file(&path, id.as_bytes(), PUBLIC_MODE)?;
+            write_file(&path, id.as_bytes(), Access::Public)?;
             log::debug!("generated new client unique id");
             Ok(id)
         }
@@ -208,8 +207,8 @@ fn load_or_create_keypair(base_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), Identit
         }
         (false, false) => {
             let (cert, key) = generate_keypair()?;
-            write_file(&key_path, &key, KEY_MODE)?;
-            write_file(&cert_path, &cert, PUBLIC_MODE)?;
+            write_file(&key_path, &key, Access::Private)?;
+            write_file(&cert_path, &cert, Access::Public)?;
             log::debug!("generated new client keypair");
             Ok((cert, key))
         }
@@ -253,52 +252,25 @@ fn generate_keypair() -> Result<(Vec<u8>, Vec<u8>), IdentityError> {
 }
 
 fn enforce_key_permissions(path: &Path) -> Result<(), IdentityError> {
-    let write_error = |source| IdentityError::WriteFile {
+    if !private_file::is_owner_only(path).map_err(|source| IdentityError::ReadFile {
         path: path.to_path_buf(),
         source,
-    };
-    let mode = fs::metadata(path)
-        .map_err(|source| IdentityError::ReadFile {
+    })? {
+        log::warn!("tightening permissions of {} to 0600", path.display());
+        private_file::set_owner_only(path).map_err(|source| IdentityError::WriteFile {
             path: path.to_path_buf(),
             source,
-        })?
-        .permissions()
-        .mode();
-    if mode & 0o7777 != KEY_MODE {
-        log::warn!("tightening permissions of {} to 0600", path.display());
-        fs::set_permissions(path, fs::Permissions::from_mode(KEY_MODE)).map_err(write_error)?;
+        })?;
     }
     Ok(())
 }
 
-/// Write `contents` to a sibling temp file with `mode`, then rename it over
+/// Write `contents` to a sibling temp file with `access`, then rename it over
 /// `path`, so readers see the old file or the new one and never a torn write.
-fn write_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), IdentityError> {
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(format!(".{:016x}.tmp", rand::rng().next_u64()));
-    let tmp = PathBuf::from(tmp_name);
-
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        file.write_all(contents)?;
-        // The mode given to open() is masked by the umask.
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-
-    result.map_err(|source| {
-        if let Err(e) = fs::remove_file(&tmp) {
-            log::debug!("could not remove {}: {e}", tmp.display());
-        }
-        IdentityError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        }
+fn write_file(path: &Path, contents: &[u8], access: Access) -> Result<(), IdentityError> {
+    private_file::write_whole(path, contents, access).map_err(|source| IdentityError::WriteFile {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
@@ -342,12 +314,17 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> io::Result<u32> {
         Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_writes_identity_with_permissions() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -371,6 +348,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn reload_returns_same_identity_without_rewriting() -> TestResult {
         use std::os::unix::fs::MetadataExt;
@@ -391,6 +369,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn reload_tightens_loose_key_permissions() -> TestResult {
         let dir = tempfile::tempdir()?;

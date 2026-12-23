@@ -1,0 +1,39 @@
+# Ticket tree for Pouncelot on Windows and macOS (Phase 4).
+
+[[epic]]
+id = 1
+slug = "epic-portable-code"
+title = "Portable Code"
+description = "The workspace compiles for Windows, a check keeps it that way, and Linux behaves exactly as before."
+covers = ["R1", "R6"]
+
+[[epic]]
+id = 2
+slug = "epic-windows-app"
+title = "Windows App"
+description = "Pouncelot runs on Windows with VNC and GameStream first, then SPICE and Incus, and installs without developer tools."
+covers = ["R2", "R3", "R6", "R7"]
+after = [{ epic = 1, needs = "a workspace that compiles for Windows" }]
+
+[[epic]]
+id = 3
+slug = "epic-macos-app"
+title = "macOS App"
+description = "Pouncelot runs on the owner's chosen Mac with the same network sources."
+covers = ["R1", "R4", "R5", "R6", "R7"]
+after = [{ epic = 1, needs = "Linux-only code behind cfg gates" }]
+
+[[epic]]
+id = 4
+slug = "epic-cards-and-kvm"
+title = "Capture Cards and KVM"
+description = "Capture cards and the CH9329 work on Windows and macOS."
+covers = ["R8"]
+after = [{ epic = 2, needs = "a running Windows app" }]
+
+[[epic]]
+id = 5
+slug = "epic-downloads"
+title = "Downloads built by GitHub"
+description = "GitHub Actions builds the Windows, Linux and Mac downloads, and the Linux one starts on common distributions."
+covers = ["R7"]

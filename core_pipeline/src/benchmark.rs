@@ -172,6 +172,11 @@ pub fn run_real_benchmark(duration_secs: f64, fps: u32, use_mock: bool) -> Resul
 /// Tries V4L2 devices under /dev/v4l/by-id/ first (sorted by name),
 /// then falls back to /dev/video0 via FFmpeg.
 fn try_open_real_capture() -> Option<crate::VideoCapture> {
+    // Off Linux there are no device paths to try — the caller falls back to mock mode.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+
     // Collect and sort V4L2 device paths for deterministic discovery
     let mut v4l_devices: Vec<std::path::PathBuf> = Vec::new();
     let v4l_path = std::path::Path::new("/dev/v4l/by-id");

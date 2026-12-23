@@ -18,8 +18,13 @@ pub mod mock_capture;
 pub mod buffer_pool;
 pub mod config;
 pub mod frame_converter;
+pub mod capture_types;
+#[cfg(target_os = "linux")]
 pub mod v4l2_capture;
 pub mod cli_discovery;
+
+#[cfg(not(target_os = "linux"))]
+const NO_CAPTURE_CARDS: &str = "capture cards do not work on this system yet";
 
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
@@ -305,9 +310,10 @@ impl VideoCapture {
     /// Create a VideoCapture using direct V4L2 ioctls (bypasses ffmpeg V4L2 input).
     ///
     /// This is the preferred method for USB capture devices like the Elgato HD60 X.
+    #[cfg(target_os = "linux")]
     pub fn new_v4l2<S: AsRef<str>>(path: S) -> Result<Self, String> {
         let pool = FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY);
-        let target = v4l2_capture::TargetSpec { width: 1920, height: 1080, fps: 60 };
+        let target = capture_types::TargetSpec { width: 1920, height: 1080, fps: 60 };
         let provider = v4l2_capture::V4l2CaptureProvider::new(
             path.as_ref(), pool.clone(), target, Default::default(),
         )?;
@@ -324,11 +330,18 @@ impl VideoCapture {
         })
     }
 
+    /// Off Linux there is no V4L2 to open — same signature, one clear error.
+    #[cfg(not(target_os = "linux"))]
+    pub fn new_v4l2<S: AsRef<str>>(_path: S) -> Result<Self, String> {
+        Err(NO_CAPTURE_CARDS.to_string())
+    }
+
     /// Create a VideoCapture with full V4L2 control configuration.
+    #[cfg(target_os = "linux")]
     pub fn new_v4l2_with_config<S: AsRef<str>>(
         path: S,
-        target: v4l2_capture::TargetSpec,
-        controls: v4l2_capture::V4l2Controls,
+        target: capture_types::TargetSpec,
+        controls: capture_types::V4l2Controls,
     ) -> Result<Self, String> {
         let pool = FramePool::new(buffer_pool::DEFAULT_POOL_CAPACITY);
         let provider = v4l2_capture::V4l2CaptureProvider::new(
@@ -347,7 +360,17 @@ impl VideoCapture {
         })
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn new_v4l2_with_config<S: AsRef<str>>(
+        _path: S,
+        _target: capture_types::TargetSpec,
+        _controls: capture_types::V4l2Controls,
+    ) -> Result<Self, String> {
+        Err(NO_CAPTURE_CARDS.to_string())
+    }
+
     /// Create a VideoCapture, trying V4L2 first, then falling back to ffmpeg.
+    #[cfg(target_os = "linux")]
     pub fn new_auto<S: AsRef<str>>(path: S) -> Result<Self, String> {
         log::info!("new_auto called for {}", path.as_ref());
         log::info!("new_auto: trying V4L2 first");
@@ -357,6 +380,13 @@ impl VideoCapture {
         }
         log::info!("new_auto: falling back to ffmpeg");
         Self::new_ffmpeg(&path).map_err(|e| e.to_string())
+    }
+
+    /// Off Linux there is no V4L2 to try, and handing FFmpeg a Linux device
+    /// path would only give a confusing error — fail at once instead.
+    #[cfg(not(target_os = "linux"))]
+    pub fn new_auto<S: AsRef<str>>(_path: S) -> Result<Self, String> {
+        Err(NO_CAPTURE_CARDS.to_string())
     }
 
     /// Create a mock VideoCapture with a pool-backed mock provider.
@@ -537,6 +567,21 @@ impl VideoCapture {
         }
 
         result
+    }
+}
+
+/// Enumerate the capture modes (formats, sizes, framerates) the device at
+/// `path` reports. Off Linux there is no V4L2, so this always fails with
+/// `NO_CAPTURE_CARDS`.
+pub fn query_device_modes(path: &str) -> Result<Vec<capture_types::SupportedFormat>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        v4l2_capture::query_device_modes(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(NO_CAPTURE_CARDS.to_string())
     }
 }
 
@@ -1445,5 +1490,29 @@ mod tests {
         // Verify boundary values are valid via the config itself
         assert!(config.validate().is_ok());
         let _ = config; // Suppress unused warning
+    }
+
+    /// Off Linux every capture-card entry point must give exactly the one
+    /// clear error: no FFmpeg fallback, no partial success.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn test_non_linux_capture_entry_points_give_one_clear_error() {
+        let path = "/dev/video0";
+        let target = capture_types::TargetSpec { width: 1920, height: 1080, fps: 60 };
+        for error in [
+            VideoCapture::new_v4l2(path).err(),
+            VideoCapture::new_v4l2_with_config(path, target, Default::default()).err(),
+            VideoCapture::new_auto(path).err(),
+            query_device_modes(path).err(),
+        ] {
+            assert_eq!(error.as_deref(), Some(NO_CAPTURE_CARDS));
+        }
+    }
+
+    /// A device path that does not exist must be an error on every system —
+    /// Linux fails at the device open, elsewhere at the entry point itself.
+    #[test]
+    fn test_query_device_modes_nonexistent_path_is_error() {
+        assert!(query_device_modes("/nonexistent/card").is_err());
     }
 }

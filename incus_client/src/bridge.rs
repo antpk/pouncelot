@@ -597,30 +597,30 @@ async fn carry(stream: tokio::net::UnixStream, channel: Socket) {
 }
 
 /// No local sockets off unix; every opening gives
-/// [`ApiError::LocalSocket`].
+/// [`ApiError::Unsupported`].
 #[cfg(not(unix))]
 pub struct Bridge;
 
 #[cfg(not(unix))]
 impl Bridge {
-    /// Never available off unix; gives [`ApiError::LocalSocket`].
+    /// Never available off unix; gives [`ApiError::Unsupported`].
     pub fn open(
         _dir: &Path,
         _remote: &Remote,
         _project: &str,
         _instance: &str,
     ) -> Result<Bridge, ApiError> {
-        Err(ApiError::LocalSocket)
+        Err(ApiError::Unsupported)
     }
 
-    /// Never available off unix; gives [`ApiError::LocalSocket`].
+    /// Never available off unix; gives [`ApiError::Unsupported`].
     #[doc(hidden)]
     pub fn open_console(
         _server: Server,
         _project: &str,
         _instance: &str,
     ) -> Result<Bridge, ApiError> {
-        Err(ApiError::LocalSocket)
+        Err(ApiError::Unsupported)
     }
 
     /// Always empty; a bridge never opens off unix.

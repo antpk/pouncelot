@@ -38,6 +38,9 @@
 //! POUNCELOT_MOCK=1 cargo run --bin pouncelot
 //! ```
 
+// The released Windows program opens no text window beside its own.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use core_pipeline::{
     benchmark_yuv420_to_rgb24,
     cli_discovery,
@@ -46,7 +49,7 @@ use core_pipeline::{
 };
 #[cfg(feature = "telemetry")]
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
-use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
+use core_pipeline::capture_types::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
 use pouncelot_config::{SourceKind, SpiceLoginKind, VncLoginKind};
@@ -57,7 +60,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 
+#[cfg(target_os = "linux")]
 mod appimage_env;
+#[cfg(windows)]
+#[path = "windows_start.rs"]
+mod app_start;
+#[cfg(target_os = "macos")]
+#[path = "mac_start.rs"]
+mod app_start;
 mod network_feed;
 mod driver_feed;
 mod incus_feed;
@@ -65,13 +75,13 @@ mod incus_wait;
 mod spice_session;
 #[cfg(test)]
 mod vnc_e2e;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod spice_start;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod spice_e2e;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "macos")))]
 mod incus_start;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "macos")))]
 mod incus_e2e;
 
 use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
@@ -103,9 +113,16 @@ fn resolve_config_path() -> PathBuf {
 /// them would show an empty setup and create a new client identity.
 fn carry_over_settings_or_exit() {
     if let Err(e) = app_paths::carry_over_settings() {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
+        cannot_start(&format!("Error: {e}"));
     }
+}
+
+/// Say why Pouncelot cannot start, then exit.
+fn cannot_start(text: &str) -> ! {
+    eprintln!("{text}");
+    #[cfg(any(windows, target_os = "macos"))]
+    app_start::show_error(text);
+    std::process::exit(1);
 }
 
 /// Ensure the config directory exists.
@@ -164,7 +181,10 @@ devices:
 
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
   # When kvm.enabled is true, CH9329 serial port opens at startup and
-  # triple-Ctrl gesture toggles input forwarding. Defaults:
+  # holding Right Ctrl for one second toggles input forwarding (the gesture
+  # and hold time live under `input.kvm_gesture` / `input.kvm_hold_seconds`).
+  # `toggle_window` is only used by the 3-press gesture
+  # (`input.kvm_gesture: triple_right_ctrl`). Defaults:
   #   baud_rate=9600, toggle_window=1.0s, default_mode="relative".
   # Omit the `kvm` block entirely or set enabled=false for see-only mode.
   - name: "KVM Target"
@@ -786,9 +806,7 @@ fn try_start_vnc(
         Some(id) if vnc.login != VncLoginKind::None => driver_feed::load_password_fallback(
             app_config.secrets.store,
             id,
-            |kind, id| {
-                device_manager::SecretStore::new(kind).and_then(|store| store.load(id))
-            },
+            driver_feed::load_stored_password,
         ),
         _ => Ok(None),
     };
@@ -919,6 +937,12 @@ fn try_start_spice(
         }
     };
 
+    if !spice_client::AVAILABLE {
+        return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: "SPICE and Incus sources do not work on this system yet".to_string(),
+        }));
+    }
+
     // The password lives in the secret store, keyed by the source's
     // stable id (story 9.4). A device without an id cannot have one
     // stored; a `none` login never touches the store at all. The
@@ -930,9 +954,7 @@ fn try_start_spice(
         Some(id) if spice.incus.is_none() && spice.login == SpiceLoginKind::Password => driver_feed::load_password_fallback(
             app_config.secrets.store,
             id,
-            |kind, id| {
-                device_manager::SecretStore::new(kind).and_then(|store| store.load(id))
-            },
+            driver_feed::load_stored_password,
         ),
         _ => Ok(None),
     };
@@ -1575,6 +1597,22 @@ fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Duration> {
     }
 }
 
+/// Wait until the window can receive messages, or the app is ending.
+///
+/// A source can fail at once, for example because its password is missing.
+/// Told before the window listens, that message is lost and the window stays
+/// black. The limit only keeps a window that never comes from blocking the
+/// capture thread.
+fn wait_for_window<T>(proxy_holder: &Mutex<Option<T>>, shutdown: &AtomicBool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy_holder.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && !shutdown.load(Ordering::Relaxed)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
 /// them through the crossbeam channel to the main thread.
 ///
@@ -1612,6 +1650,9 @@ fn spawn_capture_thread(
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // The tests run this thread without a window.
+        #[cfg(not(test))]
+        wait_for_window(&redraw_proxy_holder, &shutdown);
         // The runtime source list can be replaced live (Stage B2): keep the
         // config mutable so an ApplySources command updates it in place.
         let mut app_config = app_config;
@@ -2761,7 +2802,7 @@ fn run_pair(args: &[String]) -> i32 {
     // $XDG_CONFIG_HOME (dirs respects it) or ~/.config; the GameStream
     // identity and pinned host certificates live under pouncelot/gamestream.
     let Some(base_dir) = app_paths::gamestream_dir() else {
-        eprintln!("Error: could not determine the config directory (set $XDG_CONFIG_HOME)");
+        eprintln!("Error: {}", app_paths::NO_CONFIG_DIR);
         return 1;
     };
 
@@ -2876,11 +2917,21 @@ fn main() {
     // Keep the SPICE library's GLib and GStreamer off host-system plugins
     // inside the AppImage. First statement: it changes the environment, and
     // that is only safe before the logger and any thread exist.
+    #[cfg(target_os = "linux")]
     appimage_env::apply();
 
     // Initialize logging, dropping the records that carry a console
     // secret whatever RUST_LOG says (task 1d-3).
+    #[cfg(not(any(windows, target_os = "macos")))]
     let inner = env_logger::Builder::from_default_env().build();
+    // Without a terminal the log is a file, and there it says more than
+    // errors unless RUST_LOG asks for something else.
+    #[cfg(any(windows, target_os = "macos"))]
+    let inner = if app_start::prepare(&std::env::args().collect::<Vec<_>>()) {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build()
+    } else {
+        env_logger::Builder::from_default_env().build()
+    };
     // The level is what RUST_LOG asks for, so skipped lines cost nothing.
     let level = inner.filter();
     if log::set_boxed_logger(Box::new(QuietLogger { inner })).is_ok() {
@@ -2977,8 +3028,7 @@ fn main() {
 
     // Ensure config directory exists
     if let Err(e) = ensure_config_dir(&config_path) {
-        eprintln!("Failed to create config directory: {}", e);
-        std::process::exit(1);
+        cannot_start(&format!("Failed to create config directory: {}", e));
     }
 
     // --generate-config: write the commented sample config for hand editing
@@ -3008,8 +3058,7 @@ fn main() {
     let config_str = config_path
         .to_str()
         .unwrap_or_else(|| {
-            eprintln!("Config path contains invalid UTF-8");
-            std::process::exit(1);
+            cannot_start("Config path contains invalid UTF-8");
         });
 
     // Fingerprint taken just before loading: the settings panel warns when the
@@ -3027,24 +3076,23 @@ fn main() {
             cfg
         }
         Err(ConfigError::FileNotFound(path)) => {
-            eprintln!("Config file not found: {}", path.display());
-            eprintln!("Create one at ~/.config/pouncelot/config.yaml");
-            std::process::exit(1);
+            cannot_start(&format!(
+                "Config file not found: {}\nCreate one at ~/.config/pouncelot/config.yaml",
+                path.display()
+            ));
         }
         Err(ConfigError::IoError(msg)) => {
-            eprintln!("Config I/O error: {}", msg);
-            std::process::exit(1);
+            cannot_start(&format!("Config I/O error: {}", msg));
         }
         Err(ConfigError::ParseError(msg)) => {
-            eprintln!("Config parse error: {}", msg);
-            std::process::exit(1);
+            cannot_start(&format!("Config parse error: {}", msg));
         }
         Err(ConfigError::ValidationError(errors)) => {
-            eprintln!("Config validation errors:");
+            let mut text = "Config validation errors:".to_string();
             for error in &errors {
-                eprintln!("  - {}", error);
+                text.push_str(&format!("\n  - {}", error));
             }
-            std::process::exit(1);
+            cannot_start(&text);
         }
     };
 
@@ -3290,6 +3338,7 @@ fn main() {
         feed_menu_key: config.input.feed_menu_key.clone(),
         app_menu_key: config.input.app_menu_key.clone(),
         settings_key: config.input.settings_key.clone(),
+        fullscreen_key: config.input.fullscreen_key.clone(),
         edge_detection: windowing::config::EdgeDetectionConfig {
             enabled: config.input.edge_detection.enabled,
             sensitivity: config.input.edge_detection.sensitivity,
@@ -3308,6 +3357,8 @@ fn main() {
         },
         cursor_dot: config.input.cursor_dot,
         cursor_dot_in_kvm: config.input.cursor_dot_in_kvm,
+        kvm_gesture: config.input.kvm_gesture,
+        kvm_hold_seconds: config.input.kvm_hold_seconds,
     };
     let device_count = config.devices.len();
 
@@ -3343,8 +3394,8 @@ fn main() {
     // The capture card editor lists the modes each card reports. Runs on the
     // panel's worker thread; the panel never queries a card that is streaming.
     wm.set_mode_query(Some(std::sync::Arc::new(|path: &str| {
-        let formats = core_pipeline::v4l2_capture::query_device_modes(path)?;
-        Ok(core_pipeline::v4l2_capture::flatten_modes(&formats)
+        let formats = core_pipeline::query_device_modes(path)?;
+        Ok(core_pipeline::capture_types::flatten_modes(&formats)
             .into_iter()
             .map(|(format, width, height, fps)| device_manager::CardMode { format, width, height, fps })
             .collect())
@@ -3576,7 +3627,10 @@ fn main() {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0);
-                                format!("/tmp/pouncelot-screenshot-{}.png", ts)
+                                app_paths::fallback_dir()
+                                    .join(format!("pouncelot-screenshot-{ts}.png"))
+                                    .display()
+                                    .to_string()
                             };
                             info!("stdin: screenshot → {}", path);
                             if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
@@ -3646,7 +3700,10 @@ fn main() {
     // The signal handler wakes up the winit event loop via Shutdown command,
     // and sets the shutdown flag so the capture thread exits cleanly.
     // Register SIGINT/SIGTERM via signal-hook's background-thread approach.
+    // Windows has no such signals: there the app ends through its window.
+    #[cfg(unix)]
     let proxy_holder = windowing::SIGNAL_PROXY.clone();
+    #[cfg(unix)]
     std::thread::spawn(move || {
         let mut signals = signal_hook::iterator::Signals::new([
             signal_hook::consts::SIGTERM,
@@ -3748,6 +3805,8 @@ fn main() {
     if run_result.is_err() {
         // The event loop failed (reported above); shutdown completed, but
         // the run error still means a non-zero exit.
+        #[cfg(any(windows, target_os = "macos"))]
+        app_start::show_error("Pouncelot stopped because of a problem with its window. The log file says more.");
         std::process::exit(1);
     }
 
@@ -4181,6 +4240,25 @@ mod tests {
             Some(Duration::from_millis(100)),
             "a source that reports no frame immediately keeps the 100 ms sleep"
         );
+    }
+
+    #[test]
+    fn wait_for_window_ends_with_the_window_or_the_app() {
+        let holder = Arc::new(Mutex::new(None));
+        let (done_tx, done_rx) = crossbeam::channel::bounded(1);
+        let thread_holder = Arc::clone(&holder);
+        let waiter = std::thread::spawn(move || {
+            super::wait_for_window(&thread_holder, &AtomicBool::new(false));
+            done_tx.send(()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err(), "no window yet");
+        *holder.lock().unwrap() = Some(());
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("the window is there");
+        waiter.join().unwrap();
+
+        let started = std::time::Instant::now();
+        super::wait_for_window::<()>(&Mutex::new(None), &AtomicBool::new(true));
+        assert!(started.elapsed() < Duration::from_secs(5), "ends with the app");
     }
 
     #[test]
@@ -4750,6 +4828,8 @@ fn test_adaptive_pacing_accumulator_reset_on_overflow() {
 // happens, so these tests never touch real hardware.
 // ---------------------------------------------------------------------------
 
+// Linux only: elsewhere the lock would land in the real settings folder.
+#[cfg(target_os = "linux")]
 #[test]
 fn test_pre_held_claim_makes_startup_busy() {
     let claimed_path =
@@ -4792,6 +4872,8 @@ fn test_pre_held_claim_makes_startup_busy() {
     }
 }
 
+// Linux only: elsewhere the lock would land in the real settings folder.
+#[cfg(target_os = "linux")]
 #[test]
 fn test_switch_to_claimed_feed_keeps_old_feed() {
     let claimed_path =

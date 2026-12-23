@@ -1,0 +1,74 @@
+# Epic 3: macOS App. Requirements and design: ../epic-macos-app.md
+# On the owner's Intel Mac mini over SSH; what is allowed there is in the epic.
+
+[[entry]]
+id = 1
+type = "spike"
+title = "Does the workspace build on the Intel Mac mini?"
+description = "Build and test on the Mac; list the real errors, the library route and the time it takes."
+verify = "A build log and a list of failures; a decision on SPICE as an optional feature."
+covers = ["P3-REQ-01"]
+after = ["1.14"]
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "VNC and GameStream on the Mac"
+description = "Start from the terminal, add both kinds of source, watch, control and hear them."
+verify = "The owner checks picture, sound, input, full screen and restart."
+covers = ["P3-REQ-01", "P3-REQ-02", "P3-REQ-06"]
+invariants = ["INV-4", "INV-5"]
+# on the mini also 6: it has no Metal
+after = [1]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Passwords in the Keychain"
+description = "The macOS store crate behind secret_store. The round-trip test is ignored by default: it needs the unlocked login keychain, so it runs at the Mac's own screen."
+verify = "Round trip on the Mac, after a rebuild too; Linux tests unchanged."
+covers = ["P3-REQ-04"]
+invariants = ["INV-1", "INV-3"]
+after = [1]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "SPICE and Incus on the Mac"
+description = "Our own small spice-gtk for the Mac, then the existing driver and socket bridge on macOS."
+verify = "The spice_client and incus_client tests pass on the Mac; the owner watches a VM boot."
+covers = ["P3-REQ-03"]
+invariants = ["INV-3", "INV-5"]
+after = [2]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Pouncelot.app"
+description = "An app bundle with its own libraries, icon and licences."
+verify = "It starts on a Mac without Homebrew."
+covers = ["P3-REQ-05"]
+after = [2, 3]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Draw through OpenGL on a Mac without Metal"
+description = "Only for Macs like the mini: wgpu on the Mac's own OpenGL, with our own way to put the picture in the window."
+verify = "The owner sees the welcome page and a VNC picture on the mini; a Mac with Metal still uses Metal."
+covers = ["P3-REQ-01"]
+invariants = ["INV-1", "INV-5"]
+# written, only so the mini can test the rest; no more work after the first
+# start, because the owner will use a newer Mac, which has Metal
+after = [1]
+hitl = true
+risk = "high"

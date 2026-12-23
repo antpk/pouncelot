@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
+use pouncelot_config::KvmGesture;
 
 use crate::network_status::NetworkFeedStatus;
 
@@ -79,16 +80,26 @@ const OSD_TIMEOUT_MS: u64 = 3000;
 /// How long a transient centred notice (ticket 11) stays visible.
 const NOTICE_TIMEOUT_MS: u64 = 3000;
 
+/// How long the "Hold Esc to quit" notice stays visible.
+const QUIT_HINT_MS: u64 = 2000;
+
+/// How long a hold runs before its countdown appears, so that taps and
+/// shortcuts like Ctrl+C do not flash it.
+const COUNTDOWN_DELAY: Duration = Duration::from_millis(200);
+
+/// How long the notice after switching source stays visible (it fades like the OSD).
+const SOURCE_NOTICE_MS: u64 = 2000;
+
 /// Fade-out duration at the end of the OSD visibility window.
 const OSD_FADE_MS: u64 = 300;
 
 /// Total duration for the toggle indicator (fade-in + hold + fade-out).
-pub const TOGGLE_INDICATOR_DURATION_MS: u64 = 1500;
+pub const TOGGLE_INDICATOR_DURATION_MS: u64 = 3000;
 
 /// Toggle indicator alpha envelope: fade-in, hold, fade-out (sums to
 /// `TOGGLE_INDICATOR_DURATION_MS`).
 const TOGGLE_FADE_IN_MS: u64 = 30;
-const TOGGLE_HOLD_MS: u64 = 1400;
+const TOGGLE_HOLD_MS: u64 = 2900;
 const TOGGLE_FADE_OUT_MS: u64 = 70;
 
 /// Shared overlay styling: margins, corner radius, panel fill and text colors.
@@ -108,6 +119,9 @@ const BAR_HEIGHT: f32 = 64.0;
 /// Bar and list text sizes at scale 1.0.
 const BAR_TEXT_SIZE: f32 = 24.0;
 const BAR_SECONDARY_SIZE: f32 = 20.0;
+/// Room the bar's buttons leave for the feed name in a narrow window, at
+/// scale 1.0 (less when the name itself is shorter).
+const NAME_MIN_WIDTH: f32 = 180.0;
 /// Text size of the KVM toggle and status pills at scale 1.0.
 const PILL_TEXT_SIZE: f32 = 20.0;
 
@@ -306,7 +320,7 @@ fn kvm_status_color(status: &str) -> Color32 {
     }
 }
 
-/// Screen rectangles (in points) of the top bar and its two list buttons, as
+/// Screen rectangles (in points) of the top bar and its buttons, as
 /// drawn by the last [`Overlay::render`]. All `None` while the bar is hidden.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BarHits {
@@ -316,8 +330,44 @@ pub struct BarHits {
     pub feeds: Option<Rect>,
     /// "Apps" + "F3" hint: opens the apps list. GameStream feeds only.
     pub apps: Option<Rect>,
-    /// "Settings" + key hint at the far right: opens the settings panel.
+    /// "Settings" + key hint: opens the settings panel.
     pub settings: Option<Rect>,
+    /// "Control" + gesture hint: starts control. Only while the active
+    /// source can be controlled.
+    pub control: Option<Rect>,
+    /// "Full screen" + key hint: switches full screen on and off.
+    pub fullscreen: Option<Rect>,
+    /// "Quit" at the far right: closes the app.
+    pub quit: Option<Rect>,
+}
+
+impl BarHits {
+    /// Whether `pos` is on the bar but on none of its buttons nor the feed
+    /// name.
+    pub fn is_empty_part(&self, pos: Pos2) -> bool {
+        let on = |r: Option<Rect>| r.is_some_and(|r| r.contains(pos));
+        let buttons = [self.feeds, self.apps, self.settings, self.control, self.fullscreen, self.quit];
+        on(self.bar) && !buttons.into_iter().any(on)
+    }
+}
+
+/// How to start or stop control, in words. With the hold time it is the full
+/// instruction ("hold Right Ctrl for 1 s"); without it the short form for a
+/// button hint ("hold Right Ctrl"). The hold time does not matter for the
+/// triple press.
+pub fn gesture_words(gesture: KvmGesture, hold_seconds: Option<f64>) -> String {
+    let what = match (gesture, hold_seconds) {
+        (KvmGesture::TripleRightCtrl, Some(_)) => return "press Right Ctrl 3 times".to_string(),
+        (KvmGesture::TripleRightCtrl, None) => return "3\u{d7} Right Ctrl".to_string(),
+        (KvmGesture::HoldRightCtrl, _) => "hold Right Ctrl",
+        (KvmGesture::HoldMouseButtons, Some(_)) => "hold both mouse buttons",
+        (KvmGesture::HoldMouseButtons, None) => "hold both buttons",
+    };
+    match hold_seconds {
+        // Two decimals at most; `Display` drops a pointless ".0".
+        Some(seconds) => format!("{what} for {} s", (seconds * 100.0).round() / 100.0),
+        None => what.to_string(),
+    }
 }
 
 /// Measures the rate of frames received by the window, over windows of one
@@ -393,6 +443,65 @@ impl OsdInfo {
     }
 }
 
+/// What holding a key or the mouse buttons will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldAction {
+    Quit,
+    StartControl,
+    StopControl,
+}
+
+/// A hold in progress, for the countdown in the middle of the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldProgress {
+    pub action: HoldAction,
+    pub started: Instant,
+    /// How long it takes in all.
+    pub hold: Duration,
+}
+
+impl HoldProgress {
+    /// The countdown's text and how full its bar is (0..=1) at `now`; `None`
+    /// while the hold is too young to show.
+    fn countdown(&self, now: Instant) -> Option<(String, f32)> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed < COUNTDOWN_DELAY {
+            return None;
+        }
+        if self.action == HoldAction::Quit && elapsed >= self.hold {
+            // Quitting waits for the key to come up.
+            return Some(("Let go to quit".to_string(), 1.0));
+        }
+        let what = match self.action {
+            HoldAction::Quit => "Quitting",
+            HoldAction::StartControl => "Control",
+            HoldAction::StopControl => "Stopping control",
+        };
+        // Rounded up: it says 0.0 only when the time is up.
+        let left = self.hold.saturating_sub(elapsed).as_millis().div_ceil(100);
+        let full = (elapsed.as_secs_f32() / self.hold.as_secs_f32()).min(1.0);
+        Some((format!("{what} in {}.{} s", left / 10, left % 10), full))
+    }
+
+    /// The bar's colour, in the family of the notice that follows.
+    fn color(&self) -> Color32 {
+        match self.action {
+            HoldAction::Quit => COLOR_ERROR,
+            HoldAction::StartControl => COLOR_OK,
+            HoldAction::StopControl => Color32::from_rgb(230, 160, 40),
+        }
+    }
+}
+
+/// The bottom-right notice saying what the new source allows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SourceNotice {
+    /// Wanted, but something more important is on screen (connecting, an
+    /// error): its time starts once that is gone.
+    Waiting,
+    Until(Instant),
+}
+
 /// Overlay state for visual feedback.
 ///
 /// Manages feed flash, error overlay, pulse, telemetry, instability indicator,
@@ -433,6 +542,21 @@ pub struct Overlay {
     feeds_key_hint: String,
     apps_key_hint: String,
     settings_key_hint: String,
+    /// Empty when full screen has no key.
+    fullscreen_key_hint: String,
+    /// Whether the active source can be controlled (draws "Control").
+    can_control: bool,
+    /// The control gesture and hold time the texts below were made from.
+    gesture: (KvmGesture, f64),
+    /// Short gesture hint next to "Control".
+    control_hint: String,
+    /// The "Control on" notice, with the way out.
+    active_text: String,
+    /// The notice that control was lost, naming the source.
+    lost_text: String,
+    /// The source notice's text for a source that can be controlled.
+    start_text: String,
+    source_notice: Option<SourceNotice>,
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
     /// True while a modal screen — the settings panel or the welcome page —
@@ -446,13 +570,16 @@ pub struct Overlay {
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
     /// `None` clears it. The capture thread owns the 3 s transient expiry.
     capture_problem: Option<String>,
-    /// Transient centred notice (ticket 11): text plus when it was shown.
-    /// Drawn while younger than [`NOTICE_TIMEOUT_MS`], e.g. "Opening <name>
+    /// Transient centred notice (ticket 11): text, when it was shown and for
+    /// how many milliseconds, e.g. "Opening <name>
     /// in a new window" after picking a feeds-list row's new-window button.
-    notice: Option<(String, Instant)>,
+    notice: Option<(String, Instant, u64)>,
+    /// The hold in progress, if any.
+    hold_progress: Option<HoldProgress>,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
-    /// KVM toggle flash — brief labelled pill at top-centre on state change.
+    /// KVM toggle flash — brief labelled pill at top-centre when control
+    /// starts (green), stops (amber) or is lost (red).
     kvm_toggle_flash: Option<(FeedbackColor, Instant)>,
     /// KVM connection status displayed in the bottom-left of the screen.
 
@@ -491,10 +618,19 @@ impl Default for Overlay {
             feeds_key_hint: "F2".to_string(),
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
+            fullscreen_key_hint: "F".to_string(),
+            can_control: false,
+            gesture: (KvmGesture::default(), 1.0),
+            control_hint: gesture_words(KvmGesture::default(), None),
+            active_text: active_text(KvmGesture::default(), 1.0),
+            lost_text: String::new(),
+            start_text: start_text(KvmGesture::default(), 1.0),
+            source_notice: None,
             no_sources: false,
             modal_open: false,
             capture_problem: None,
             notice: None,
+            hold_progress: None,
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -710,6 +846,82 @@ impl Overlay {
         }
     }
 
+    /// Set the full screen hotkey name shown in the top bar; empty for none.
+    pub fn set_fullscreen_key_hint(&mut self, key: &str) {
+        if self.fullscreen_key_hint != key {
+            self.fullscreen_key_hint = key.to_string();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Set whether the active source can be controlled, and with which gesture
+    /// and hold time. Cheap to call every frame: allocates only on a change.
+    pub fn set_control(&mut self, can_control: bool, gesture: KvmGesture, hold_seconds: f64) {
+        if self.can_control != can_control {
+            self.can_control = can_control;
+            self.state_generation += 1;
+        }
+        if self.gesture != (gesture, hold_seconds) {
+            self.gesture = (gesture, hold_seconds);
+            self.control_hint = gesture_words(gesture, None);
+            self.active_text = active_text(gesture, hold_seconds);
+            self.start_text = start_text(gesture, hold_seconds);
+            self.state_generation += 1;
+        }
+    }
+
+    /// Ask for the notice that says what the source allows, after a switch or
+    /// when the first picture appears.
+    pub fn show_source_notice(&mut self) {
+        self.source_notice = Some(SourceNotice::Waiting);
+        self.state_generation += 1;
+    }
+
+    /// Drop the source notice, shown or still waiting.
+    pub fn cancel_source_notice(&mut self) {
+        if self.source_notice.take().is_some() {
+            self.state_generation += 1;
+        }
+    }
+
+    /// Move the source notice along; the window calls it before each render.
+    /// Its time runs only while nothing more important is shown, and it does
+    /// not survive control starting.
+    pub fn update_source_notice(&mut self, control_active: bool, now: Instant) {
+        if control_active {
+            self.cancel_source_notice();
+            return;
+        }
+        let blocked = self.source_notice_blocked();
+        self.source_notice = match self.source_notice {
+            Some(_) if blocked => Some(SourceNotice::Waiting),
+            Some(SourceNotice::Waiting) => {
+                Some(SourceNotice::Until(now + Duration::from_millis(SOURCE_NOTICE_MS)))
+            }
+            Some(SourceNotice::Until(until)) if now >= until => None,
+            other => other,
+        };
+    }
+
+    /// Whether an error, a password request, a problem pill or a modal screen
+    /// has priority over the source notice.
+    fn source_notice_blocked(&self) -> bool {
+        self.no_sources
+            || self.modal_open
+            || self.capture_problem.is_some()
+            || self.error_visible()
+            || self.visible_network_status().is_some()
+            || self.kvm_problem().is_some()
+    }
+
+    /// Source notice alpha at `now`; 0.0 when it is not to be drawn.
+    fn source_notice_alpha(&self, now: Instant) -> f32 {
+        match self.source_notice {
+            Some(SourceNotice::Until(until)) if !self.source_notice_blocked() => osd_alpha(Some(until), now),
+            _ => 0.0,
+        }
+    }
+
     /// Show or clear the centred "No sources" hint (runtime device list empty).
     pub fn set_no_sources(&mut self, no_sources: bool) {
         if self.no_sources != no_sources {
@@ -761,8 +973,23 @@ impl Overlay {
     /// Show a short centred notice (ticket 11) that disappears after
     /// [`NOTICE_TIMEOUT_MS`]. A newer notice replaces the current one.
     pub fn show_notice(&mut self, text: &str) {
-        self.notice = Some((text.to_string(), Instant::now()));
+        self.notice = Some((text.to_string(), Instant::now(), NOTICE_TIMEOUT_MS));
         self.state_generation += 1;
+    }
+
+    /// Say how to quit, after a tap of the quit key named `key`.
+    pub fn show_quit_hint(&mut self, key: &str) {
+        self.notice = Some((format!("Hold {key} to quit"), Instant::now(), QUIT_HINT_MS));
+        self.state_generation += 1;
+    }
+
+    /// Set the hold the countdown shows; `None` takes it away. Cheap to call
+    /// on every tick.
+    pub fn set_hold_progress(&mut self, progress: Option<HoldProgress>) {
+        if self.hold_progress != progress {
+            self.hold_progress = progress;
+            self.state_generation += 1;
+        }
     }
 
     /// Whether the transient notice is still on screen at `now`. Pure in
@@ -770,14 +997,14 @@ impl Overlay {
     fn notice_visible_at(&self, now: Instant) -> bool {
         self.notice
             .as_ref()
-            .map(|(_, shown)| now.saturating_duration_since(*shown) < Duration::from_millis(NOTICE_TIMEOUT_MS))
+            .map(|(_, shown, ms)| now.saturating_duration_since(*shown) < Duration::from_millis(*ms))
             .unwrap_or(false)
     }
 
     /// The transient notice currently showing, if any (ticket 11).
     pub fn notice(&self) -> Option<&str> {
         if self.notice_visible_at(Instant::now()) {
-            self.notice.as_ref().map(|(text, _)| text.as_str())
+            self.notice.as_ref().map(|(text, ..)| text.as_str())
         } else {
             None
         }
@@ -863,6 +1090,8 @@ impl Overlay {
             || self.has_telemetry()
             || self.network_animation_live()
             || self.notice_visible_at(Instant::now())
+            || self.hold_progress.is_some()
+            || self.source_notice_alpha(Instant::now()) > 0.0
     }
 
     /// Whether a network-status animation is still running and needs
@@ -927,10 +1156,15 @@ impl Overlay {
         // a `Foreground` layer would cover an open panel.
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
-        self.render_error_overlay(&p, viewport);
-        if self.no_sources {
+        // One text at a time in the middle: the countdown, then the
+        // transient notice, then everything that stays.
+        let now = Instant::now();
+        let countdown = self.hold_progress.and_then(|hold| Some((hold.countdown(now)?, hold.color())));
+        let centre_taken = countdown.is_some() || self.notice_visible_at(now);
+        self.render_error_overlay(&p, viewport, !centre_taken);
+        if self.no_sources && !centre_taken {
             self.render_no_sources(&p, viewport);
-        } else {
+        } else if !centre_taken {
             // Ticket 10: the centred capture-problem line. The "No sources"
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
@@ -942,14 +1176,21 @@ impl Overlay {
         }
         // Ticket 11: the transient "Opening … in a new window" notice. Its own
         // layer in `Order::Tooltip` so it stays readable over an open panel.
-        self.render_notice(ctx, viewport);
+        if let Some(((text, full), color)) = countdown {
+            self.render_countdown(ctx, viewport, &text, full, color);
+        } else {
+            self.render_notice(ctx, viewport);
+        }
         self.render_instability_border(&p, viewport);
-        self.render_feed_flash(&p, viewport);
+        if !centre_taken {
+            self.render_feed_flash(&p, viewport);
+        }
         self.render_pulse(&p, viewport);
         let hits = self.render_top_bar(&p, viewport);
         self.render_toggle_indicator(&p, viewport);
         self.render_kvm_status_pill(&p, viewport);
         self.render_network_status_pill(&p, viewport);
+        self.render_source_notice(&p, viewport);
         self.telemetry.render(&p);
 
         // Note: Edge zone indicators are rendered separately by WindowManager
@@ -971,7 +1212,7 @@ impl Overlay {
     }
 
     /// Full-screen dim + red border + centred panel with the error message.
-    fn render_error_overlay(&self, p: &egui::Painter, viewport: Rect) {
+    fn render_error_overlay(&self, p: &egui::Painter, viewport: Rect, with_text: bool) {
         let error = self.get_error_state();
         if error == ErrorState::None {
             return;
@@ -986,6 +1227,9 @@ impl Overlay {
             Stroke::new(4.0, COLOR_ERROR),
             StrokeKind::Inside,
         );
+        if !with_text {
+            return;
+        }
 
         // Centred panel with the error text.
         let text = error.to_string();
@@ -1073,15 +1317,15 @@ impl Overlay {
         p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
-    /// Transient centred notice (ticket 11): drawn while younger than
-    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call. Painted on its
+    /// Transient centred notice (ticket 11): drawn until its time is over,
+    /// then gone without a clear call. Painted on its
     /// own `Order::Tooltip` layer so it stays readable over an open settings
     /// panel or welcome page (the overlay itself paints under them).
     fn render_notice(&self, ctx: &egui::Context, viewport: Rect) {
         if !self.notice_visible_at(Instant::now()) {
             return;
         }
-        let Some((text, _)) = self.notice.as_ref() else {
+        let Some((text, ..)) = self.notice.as_ref() else {
             return;
         };
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
@@ -1092,6 +1336,23 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+    }
+
+    /// Centred countdown of the hold in progress, with a bar that fills. On
+    /// the notice's layer, and nearly opaque to be readable on any picture.
+    fn render_countdown(&self, ctx: &egui::Context, viewport: Rect, text: &str, full: f32, color: Color32) {
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let (pad, gap, bar_height) = (26.0 * s, 16.0 * s, 10.0 * s);
+        let size = galley.size() + Vec2::new(0.0, gap + bar_height);
+        let inner = Rect::from_center_size(viewport.center(), size);
+        p.rect_filled(inner.expand(pad), OVERLAY_CORNER_RADIUS, LIST_PANEL_FILL);
+        p.galley(inner.min, galley, OVERLAY_TEXT);
+        let track = Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - bar_height), inner.max);
+        p.rect_filled(track, bar_height / 2.0, Color32::from_white_alpha(45));
+        let filled = track.with_max_x(track.min.x + (track.width() * full).max(bar_height));
+        p.rect_filled(filled, bar_height / 2.0, color);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
@@ -1130,8 +1391,8 @@ impl Overlay {
             _ => return,
         };
         let s = ui_scale(viewport);
-        let corner = viewport.max - Vec2::splat(32.0 * s);
-        p.circle_filled(corner, 13.0 * s, pulse.color.egui_color());
+        let corner = viewport.max - Vec2::splat(PULSE_INSET * s);
+        p.circle_filled(corner, PULSE_RADIUS * s, pulse.color.egui_color());
     }
 
     /// Whether the top bar is drawn: a list is open, or the OSD visibility
@@ -1142,7 +1403,7 @@ impl Overlay {
 
     /// Full-width top status bar: status dot, feed name with the feeds-list
     /// hint, app title, resolution · fps · format/codec, KVM status, and the
-    /// right-aligned apps-list hint. Fades out over the last `OSD_FADE_MS` of
+    /// right-aligned buttons. Fades out over the last `OSD_FADE_MS` of
     /// the visibility window; stays opaque while a list is open.
     fn render_top_bar(&self, p: &egui::Painter, viewport: Rect) -> BarHits {
         let now = Instant::now();
@@ -1157,7 +1418,12 @@ impl Overlay {
 
         let name = self.osd_info.device_name.as_str();
         let has_resolution = self.osd_info.width > 0 && self.osd_info.height > 0;
-        let kvm_status = self.kvm_connection_status.as_deref();
+        // "Connected" only means that the source can be controlled: left out
+        // while the picture itself is still connecting, or has failed.
+        let kvm_status = self
+            .kvm_connection_status
+            .as_deref()
+            .filter(|status| *status != "Connected" || self.visible_network_status().is_none());
         if name.is_empty() && !has_resolution && kvm_status.is_none() && !self.bar_pinned {
             return BarHits::default();
         }
@@ -1183,37 +1449,77 @@ impl Overlay {
         let caret_size = 16.0 * s;
         let caret_gap = 10.0 * s;
 
-        // Right end first: the segments on the left get whatever is left over.
-        let mut right = bar.right() - edge;
+        // Left end sizes first: the buttons must leave room for the feed name.
+        let dot_radius = 8.0 * s;
+        let name_x = bar.left() + edge + 2.0 * dot_radius + 14.0 * s;
+        let feeds_key = layout_text(ctx, &self.feeds_key_hint, small.clone(), dim_color);
+        let feeds_hint_width = 2.0 * caret_gap + caret_size + feeds_key.size().x;
+        let name_natural = layout_text(ctx, name, font.clone(), text_color).size().x;
+        let name_room = name_natural.min(NAME_MIN_WIDTH * s);
+        let button_gap = 32.0 * s;
+
+        // Right end, from the right. Each button: its text, whether it opens
+        // something (caret), its key hint, and when a narrow bar drops it
+        // (higher goes first, 0 stays).
         let mut hits = BarHits { bar: Some(bar), ..BarHits::default() };
-        // The settings hint is always present, at the very right.
-        {
-            let label = layout_text(ctx, "Settings", font.clone(), text_color);
-            let key = layout_text(ctx, &self.settings_key_hint, small.clone(), dim_color);
-            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
-            let left = right - width;
-            let x = place(left, label, text_color);
-            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
-            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
-            hits.settings = Some(Rect::from_min_max(
-                Pos2::new(left - edge / 2.0, bar.top()),
-                Pos2::new(bar.right(), bar.bottom()),
-            ));
-            right = left - 32.0 * s;
+        struct Button<'a> {
+            hit: &'a mut Option<Rect>,
+            label: &'static str,
+            caret: bool,
+            hint: &'a str,
+            drop: u8,
+            shown: bool,
         }
-        if self.apps_available {
-            let label = layout_text(ctx, "Apps", font.clone(), text_color);
-            let key = layout_text(ctx, &self.apps_key_hint, small.clone(), dim_color);
-            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
-            let left = right - width;
-            let x = place(left, label, text_color);
-            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
-            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
-            hits.apps = Some(Rect::from_min_max(
-                Pos2::new(left - edge / 2.0, bar.top()),
-                Pos2::new(right + 16.0 * s, bar.bottom()),
+        let mut buttons = [
+            Button { hit: &mut hits.quit, label: "Quit", caret: false, hint: "", drop: 0, shown: true },
+            Button { hit: &mut hits.fullscreen, label: "Full screen", caret: false, hint: &self.fullscreen_key_hint, drop: 3, shown: true },
+            Button { hit: &mut hits.settings, label: "Settings", caret: true, hint: &self.settings_key_hint, drop: 1, shown: true },
+            Button { hit: &mut hits.apps, label: "Apps", caret: true, hint: &self.apps_key_hint, drop: 2, shown: self.apps_available },
+            Button { hit: &mut hits.control, label: "Control", caret: false, hint: &self.control_hint, drop: 0, shown: self.can_control },
+        ];
+        let text_width = |text: &str, font: &FontId| layout_text(ctx, text, font.clone(), text_color).size().x;
+        let hint_width = |b: &Button| {
+            if b.hint.is_empty() { 0.0 } else { caret_gap + text_width(b.hint, &small) }
+        };
+        let plain_width = |b: &Button| {
+            text_width(b.label, &font) + if b.caret { caret_gap + caret_size } else { 0.0 }
+        };
+        // A narrow bar loses the hints first, then whole buttons.
+        let room = bar.right() - edge - button_gap - (name_x + name_room + feeds_hint_width);
+        let shown_width = |buttons: &[Button], hints: bool| -> f32 {
+            let widths = buttons.iter().filter(|b| b.shown);
+            widths.map(|b| plain_width(b) + if hints { hint_width(b) } else { 0.0 } + button_gap).sum::<f32>()
+                - button_gap
+        };
+        let hints = shown_width(&buttons, true) <= room;
+        if !hints {
+            for level in [3, 2, 1] {
+                if shown_width(&buttons, false) <= room {
+                    break;
+                }
+                buttons.iter_mut().filter(|b| b.drop == level).for_each(|b| b.shown = false);
+            }
+        }
+        let mut right = bar.right() - edge;
+        let mut hit_right = bar.right();
+        for b in buttons.iter_mut().filter(|b| b.shown) {
+            let left = right - plain_width(b) - if hints { hint_width(b) } else { 0.0 };
+            let mut x = place(left, layout_text(ctx, b.label, font.clone(), text_color), text_color);
+            if b.caret {
+                paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
+                x += caret_gap + caret_size;
+            }
+            if hints && !b.hint.is_empty() {
+                place(x + caret_gap, layout_text(ctx, b.hint, small.clone(), dim_color), dim_color);
+            }
+            let hit_left = left - edge / 2.0;
+            *b.hit = Some(Rect::from_min_max(
+                Pos2::new(hit_left, bar.top()),
+                Pos2::new(hit_right, bar.bottom()),
             ));
-            right = left - 32.0 * s;
+            right = left - button_gap;
+            // The next button's area ends short of this one's.
+            hit_right = (right + 16.0 * s).min(hit_left);
         }
 
         // Status dot: the network status colour while a network feed is not
@@ -1223,18 +1529,15 @@ impl Overlay {
             None if has_resolution => COLOR_OK,
             None => COLOR_ERROR,
         };
-        let dot_radius = 8.0 * s;
-        let mut x = bar.left() + edge;
-        p.circle_filled(Pos2::new(x + dot_radius, mid), dot_radius, with_alpha(dot_color, fade));
-        x += 2.0 * dot_radius + 14.0 * s;
+        let dot_center = Pos2::new(bar.left() + edge + dot_radius, mid);
+        p.circle_filled(dot_center, dot_radius, with_alpha(dot_color, fade));
+        let mut x = name_x;
 
-        let key = layout_text(ctx, &self.feeds_key_hint, small.clone(), dim_color);
-        let hint_width = 2.0 * caret_gap + caret_size + key.size().x;
-        let name_max = (bar.width() * 0.32).min(right - x - hint_width).max(0.0);
+        let name_max = (bar.width() * 0.32).min(right - x - feeds_hint_width).max(0.0);
         let name_galley = layout_truncated(ctx, name, font.clone(), text_color, name_max);
         x = place(x, name_galley, text_color);
         paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
-        x = place(x + 2.0 * caret_gap + caret_size, key, dim_color);
+        x = place(x + 2.0 * caret_gap + caret_size, feeds_key, dim_color);
         hits.feeds = Some(Rect::from_min_max(
             bar.min,
             Pos2::new(x + edge / 2.0, bar.bottom()),
@@ -1279,8 +1582,9 @@ impl Overlay {
         hits
     }
 
-    /// Top-centre pill, below the top bar, announcing KVM state changes: "KVM ACTIVE" (green tint)
-    /// or "KVM PASSIVE" (amber tint), with a fade-in/hold/fade-out alpha envelope.
+    /// Top-centre pill, below the top bar, saying that control started
+    /// (green), stopped (amber) or was lost (red), with a fade-in/hold/fade-out
+    /// alpha envelope.
     fn render_toggle_indicator(&self, p: &egui::Painter, viewport: Rect) {
         let (color, start) = match self.kvm_toggle_flash {
             Some(v) => v,
@@ -1295,13 +1599,16 @@ impl Overlay {
         let alpha = toggle_envelope_alpha(elapsed);
 
         let (label, tint) = match color {
-            FeedbackColor::Green => ("KVM ACTIVE", Color32::from_rgb(30, 140, 60)),
-            _ => ("KVM PASSIVE", Color32::from_rgb(180, 120, 20)),
+            FeedbackColor::Green => (self.active_text.as_str(), Color32::from_rgb(30, 140, 60)),
+            FeedbackColor::Red => (self.lost_text.as_str(), Color32::from_rgb(180, 35, 35)),
+            _ => ("Control off", Color32::from_rgb(180, 120, 20)),
         };
 
         let s = ui_scale(viewport);
-        let galley = layout_text(p.ctx(), label, FontId::proportional(PILL_TEXT_SIZE * s), with_alpha(Color32::WHITE, alpha));
         let pad = Vec2::new(18.0, 9.0) * s;
+        let max_width = (viewport.width() - 2.0 * (OVERLAY_MARGIN + pad.x)).max(0.0);
+        let font = FontId::proportional(PILL_TEXT_SIZE * s);
+        let galley = layout_truncated(p.ctx(), label, font, with_alpha(Color32::WHITE, alpha), max_width);
         let size = galley.size() + pad * 2.0;
         // Below the top bar, whether or not the bar is showing right now.
         let top = viewport.min.y + bar_height(viewport) + OVERLAY_MARGIN;
@@ -1309,6 +1616,33 @@ impl Overlay {
         let pill = Rect::from_center_size(center, size);
         p.rect(pill, size.y / 2.0, with_alpha(tint, alpha), Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+
+    /// Bottom-right pill after switching source: how to control it, or that
+    /// it is view only. Sits above the pulse dot in the same corner.
+    fn render_source_notice(&self, p: &egui::Painter, viewport: Rect) {
+        let alpha = self.source_notice_alpha(Instant::now());
+        if alpha <= 0.0 {
+            return;
+        }
+        let text = if self.can_control { self.start_text.as_str() } else { "View only" };
+        let s = ui_scale(viewport);
+        let pad = pill_padding(viewport, PILL_TEXT_SIZE);
+        let color = with_alpha(OVERLAY_TEXT, alpha);
+        let max_width = (viewport.width() - 2.0 * (OVERLAY_MARGIN + pad.x)).max(0.0);
+        let galley = layout_truncated(p.ctx(), text, FontId::proportional(PILL_TEXT_SIZE * s), color, max_width);
+        let bottom = viewport.max.y - (PULSE_INSET + PULSE_RADIUS) * s - OVERLAY_MARGIN;
+        let max = Pos2::new(viewport.max.x - OVERLAY_MARGIN, bottom);
+        let pill = Rect::from_min_max(max - galley.size() - pad * 2.0, max);
+        p.rect_filled(pill, pill.height() / 2.0, with_alpha(LIST_PANEL_FILL, alpha));
+        p.galley(pill.min + pad, galley, color);
+    }
+
+    /// The KVM status when it reports a problem ("Disconnected" or "Err...").
+    fn kvm_problem(&self) -> Option<&str> {
+        self.kvm_connection_status
+            .as_deref()
+            .filter(|s| *s == "Disconnected" || s.starts_with("Err"))
     }
 
     /// Bottom-left pill with the KVM connection status, shown only when the
@@ -1320,9 +1654,8 @@ impl Overlay {
         if self.bar_visible() {
             return;
         }
-        let status = match &self.kvm_connection_status {
-            Some(s) if s == "Disconnected" || s.starts_with("Err") => s.as_str(),
-            _ => return,
+        let Some(status) = self.kvm_problem() else {
+            return;
         };
         // Sit above the telemetry strip when it is visible, and above the
         // network status pill when it is showing (story 5.1).
@@ -1424,12 +1757,20 @@ impl Overlay {
     /// Show the toggle indicator — a brief labelled pill at top-centre on KVM
     /// state change.
     ///
-    /// Renders "KVM ACTIVE" (green tint) or "KVM PASSIVE" (amber tint) with an
+    /// Renders "Control on" (green tint) or "Control off" (amber tint) with an
     /// alpha envelope over `TOGGLE_INDICATOR_DURATION_MS`: fade in over
     /// `TOGGLE_FADE_IN_MS`, hold, then fade out over `TOGGLE_FADE_OUT_MS`.
     pub fn show_toggle_indicator(&mut self, active: bool) {
         let color = if active { FeedbackColor::Green } else { FeedbackColor::Yellow };
         self.kvm_toggle_flash = Some((color, Instant::now()));
+        self.state_generation += 1;
+    }
+
+    /// Say that the source called `name` stopped taking input during control.
+    pub fn show_control_lost(&mut self, name: &str) {
+        let name = if name.is_empty() { "the source" } else { name };
+        self.lost_text = format!("Control lost \u{2014} the connection to {name} was interrupted");
+        self.kvm_toggle_flash = Some((FeedbackColor::Red, Instant::now()));
         self.state_generation += 1;
     }
 
@@ -1457,6 +1798,24 @@ impl Overlay {
             .map(|(color, start)| (color, start.elapsed()))
     }
 }
+
+/// The "Control on" notice: control has the keyboard and mouse, so it names
+/// the way out.
+fn active_text(gesture: KvmGesture, hold_seconds: f64) -> String {
+    format!("Control on \u{2014} {} to stop", gesture_words(gesture, Some(hold_seconds)))
+}
+
+/// The source notice for a source that can be controlled.
+fn start_text(gesture: KvmGesture, hold_seconds: f64) -> String {
+    let words = gesture_words(gesture, Some(hold_seconds));
+    let (first, rest) = words.split_at(1);
+    format!("{}{rest} to control", first.to_uppercase())
+}
+
+/// The pulse dot's distance from the bottom-right corner and its radius, at
+/// scale 1.0.
+const PULSE_INSET: f32 = 32.0;
+const PULSE_RADIUS: f32 = 13.0;
 
 /// Vertical gap between stacked bottom-left elements, at scale 1.0.
 const PILL_GAP: f32 = 6.0;
@@ -1713,7 +2072,7 @@ mod tests {
         let mut overlay = Overlay::default();
         overlay.show_toggle_indicator(true);
         let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("KVM ACTIVE"), "shapes: {texts:?}");
+        assert!(joined(&texts).contains("Control on"), "shapes: {texts:?}");
     }
 
     #[test]
@@ -1721,7 +2080,19 @@ mod tests {
         let mut overlay = Overlay::default();
         overlay.show_toggle_indicator(false);
         let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("KVM PASSIVE"), "shapes: {texts:?}");
+        assert_eq!(joined(&texts), "Control off");
+    }
+
+    #[test]
+    fn lost_control_names_the_source_and_stays_inside_the_window() {
+        let mut overlay = Overlay::default();
+        overlay.show_control_lost("Mac mini");
+        let text = joined(&rendered_texts(&overlay));
+        assert_eq!(text, "Control lost \u{2014} the connection to Mac mini was interrupted");
+        overlay.show_control_lost(&"long ".repeat(80));
+        std::thread::sleep(Duration::from_millis(40)); // past the fade-in
+        let texts = rendered_texts(&overlay);
+        assert!(texts[0].1.x >= 0.0 && texts[0].1.x + texts[0].2.x <= 1280.0, "{texts:?}");
     }
 
     #[test]
@@ -1771,6 +2142,23 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_says_connected_only_while_the_picture_streams() {
+        let shown = |status, kvm: &str| {
+            let mut overlay = gamestream_bar();
+            overlay.set_kvm_connection_status(kvm.to_string());
+            overlay.set_network_status(status);
+            overlay.show_osd();
+            rendered_bar(&overlay).1.iter().any(|(text, _, _)| text == kvm)
+        };
+        let retrying = NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 1 };
+        assert!(shown(None, "Connected"), "a capture card has no network status");
+        assert!(shown(Some(NetworkFeedStatus::Streaming), "Connected"));
+        assert!(!shown(Some(retrying.clone()), "Connected"));
+        assert!(!shown(Some(NetworkFeedStatus::PasswordNeeded), "Connected"));
+        assert!(shown(Some(retrying), "See-only"), "other texts stay");
+    }
+
+    #[test]
     fn top_bar_shows_its_segments_left_to_right() {
         let mut overlay = gamestream_bar();
         overlay.show_osd();
@@ -1783,7 +2171,7 @@ mod tests {
                 .1
                 .x
         };
-        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12"];
+        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12", "Full screen", "Quit"];
         for pair in order.windows(2) {
             assert!(x_of(pair[0]) < x_of(pair[1]), "{} must be left of {}", pair[0], pair[1]);
         }
@@ -1794,7 +2182,8 @@ mod tests {
         let apps = hits.apps.expect("apps button");
         assert!(feeds.min.x == 0.0 && feeds.max.x < 960.0, "{feeds:?}");
         let settings = hits.settings.expect("settings button");
-        assert!(settings.max.x == 1920.0 && settings.min.x > 960.0, "{settings:?}");
+        let quit = hits.quit.expect("quit button");
+        assert!(quit.max.x == 1920.0 && settings.max.x <= quit.min.x && settings.min.x > 960.0, "{settings:?}");
         assert!(apps.min.x > 960.0 && apps.max.x <= settings.min.x + 16.0 + 1.0, "{apps:?} vs {settings:?}");
     }
 
@@ -1893,6 +2282,48 @@ mod tests {
         // A newer notice replaces the current one.
         overlay.show_notice("Second notice");
         assert_eq!(overlay.notice(), Some("Second notice"));
+    }
+
+    #[test]
+    fn countdown_appears_after_a_moment_and_counts_down() {
+        let started = Instant::now();
+        let at = |action, ms| {
+            let hold = HoldProgress { action, started, hold: Duration::from_secs(1) };
+            hold.countdown(started + Duration::from_millis(ms))
+        };
+        assert_eq!(at(HoldAction::Quit, 199), None);
+        assert_eq!(at(HoldAction::Quit, 400), Some(("Quitting in 0.6 s".to_string(), 0.4)));
+        assert_eq!(at(HoldAction::StartControl, 401).map(|c| c.0).as_deref(), Some("Control in 0.6 s"));
+        assert_eq!(at(HoldAction::StopControl, 999).map(|c| c.0).as_deref(), Some("Stopping control in 0.1 s"));
+        assert_eq!(at(HoldAction::Quit, 1016), Some(("Let go to quit".to_string(), 1.0)));
+        assert_eq!(at(HoldAction::StartControl, 1016).map(|c| c.0).as_deref(), Some("Control in 0.0 s"));
+    }
+
+    #[test]
+    fn countdown_has_the_middle_to_itself_and_repaints_until_cancelled() {
+        let mut overlay = Overlay::default();
+        overlay.set_no_sources(true);
+        assert!(!overlay.needs_repaint());
+        overlay.show_quit_hint("Esc");
+        assert_eq!(joined(&rendered_texts(&overlay)), "Hold Esc to quit");
+        let hold = HoldProgress {
+            action: HoldAction::Quit,
+            started: Instant::now() - Duration::from_millis(500),
+            hold: Duration::from_secs(5),
+        };
+        overlay.set_hold_progress(Some(hold));
+        assert!(joined(&rendered_texts(&overlay)).starts_with("Quitting in 4."));
+        assert_eq!(rendered_texts(&overlay).len(), 1);
+
+        overlay.notice = None;
+        assert!(overlay.needs_repaint());
+        let generation = overlay.state_generation;
+        overlay.set_hold_progress(Some(hold));
+        assert_eq!(overlay.state_generation, generation, "the same hold is no change");
+        overlay.set_hold_progress(None);
+        assert!(overlay.state_generation > generation, "one more frame takes it away");
+        assert!(!overlay.needs_repaint());
+        assert!(joined(&rendered_texts(&overlay)).starts_with("No sources"));
     }
 
     /// Task 1 (A1, A3): the not-live dim must land under an open settings
@@ -2041,7 +2472,7 @@ mod tests {
         overlay.kvm_toggle_flash = Some((FeedbackColor::Green, Instant::now() - Duration::from_millis(200)));
         let (hits, texts) = rendered_bar(&overlay);
         let bar = hits.bar.expect("bar");
-        let pill = texts.iter().find(|(t, _, _)| t == "KVM ACTIVE").expect("pill text");
+        let pill = texts.iter().find(|(t, _, _)| t.starts_with("Control on")).expect("pill text");
         assert!(pill.1.y > bar.max.y, "pill text at {:?} overlaps the bar {bar:?}", pill.1);
     }
 
@@ -2171,7 +2602,7 @@ mod tests {
         assert_eq!(toggle_envelope_alpha(ms(1_000)), 1.0);
         // Fade-out: 70 ms ramp ending at TOGGLE_INDICATOR_DURATION_MS.
         let half_out = toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS - 35));
-        assert!((half_out - 0.5).abs() < 1e-3, "1465 ms alpha {half_out}");
+        assert!((half_out - 0.5).abs() < 1e-3, "half-way out alpha {half_out}");
         // Finished.
         assert_eq!(toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS)), 0.0);
         assert_eq!(toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS + 100)), 0.0);
@@ -2824,5 +3255,204 @@ mod tests {
             rendered_circles(&error).is_empty(),
             "error states must not draw a spinner"
         );
+    }
+
+    /// Like [`rendered_bar`] at any size.
+    fn rendered_bar_at(overlay: &Overlay, w: f32, h: f32) -> (BarHits, Vec<(String, Pos2, Vec2)>) {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut hits = BarHits::default();
+        let output = ctx.run_ui(raw, |ui| hits = overlay.render(ui.ctx()));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut texts);
+        }
+        (hits, texts)
+    }
+
+    fn controllable_bar() -> Overlay {
+        let mut overlay = gamestream_bar();
+        overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
+        overlay.show_osd();
+        overlay
+    }
+
+    /// The drawn text's rectangle must lie inside the button's area.
+    fn assert_label_in(texts: &[(String, Pos2, Vec2)], label: &str, hit: Option<Rect>) {
+        let (_, pos, size) = texts.iter().find(|(t, _, _)| t == label).unwrap_or_else(|| panic!("no {label}"));
+        let hit = hit.unwrap_or_else(|| panic!("no area for {label}"));
+        assert!(hit.contains_rect(Rect::from_min_size(*pos, *size)), "{label}: {hit:?}");
+    }
+
+    #[test]
+    fn gesture_words_name_every_gesture_and_time() {
+        use KvmGesture::*;
+        assert_eq!(gesture_words(HoldRightCtrl, Some(1.0)), "hold Right Ctrl for 1 s");
+        assert_eq!(gesture_words(HoldRightCtrl, Some(1.5)), "hold Right Ctrl for 1.5 s");
+        assert_eq!(gesture_words(HoldMouseButtons, Some(0.3)), "hold both mouse buttons for 0.3 s");
+        assert_eq!(gesture_words(TripleRightCtrl, Some(2.0)), "press Right Ctrl 3 times");
+        assert_eq!(gesture_words(HoldRightCtrl, None), "hold Right Ctrl");
+        assert_eq!(gesture_words(HoldMouseButtons, None), "hold both buttons");
+        assert_eq!(gesture_words(TripleRightCtrl, None), "3× Right Ctrl");
+    }
+
+    #[test]
+    fn bar_buttons_keep_their_order_and_areas_when_wide_and_narrow() {
+        let overlay = controllable_bar();
+        for (w, h) in [(1920.0, 1080.0), (800.0, 600.0), (650.0, 600.0)] {
+            let (hits, texts) = rendered_bar_at(&overlay, w, h);
+            let areas = [hits.feeds, hits.control, hits.apps, hits.settings, hits.fullscreen, hits.quit];
+            for pair in areas.windows(2) {
+                let (a, b) = (pair[0].expect("left area"), pair[1].expect("right area"));
+                assert!(a.max.x <= b.min.x, "{w}: {a:?} overlaps {b:?}");
+            }
+            assert_eq!(hits.quit.map(|r| r.max.x), Some(w));
+            assert_label_in(&texts, "my-server", hits.feeds);
+            assert_label_in(&texts, "Control", hits.control);
+            assert_label_in(&texts, "Apps", hits.apps);
+            assert_label_in(&texts, "Settings", hits.settings);
+            assert_label_in(&texts, "Full screen", hits.fullscreen);
+            assert_label_in(&texts, "Quit", hits.quit);
+            let hint = texts.iter().any(|(t, _, _)| t == "hold Right Ctrl");
+            if w != 800.0 {
+                assert_eq!(hint, w > 800.0, "{w}: the hints go first in a narrow bar");
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_narrow_bar_keeps_quit_control_and_the_feed_name() {
+        let (hits, texts) = rendered_bar_at(&controllable_bar(), 400.0, 600.0);
+        assert!(hits.settings.is_none() && hits.apps.is_none() && hits.fullscreen.is_none(), "{hits:?}");
+        assert_label_in(&texts, "Control", hits.control);
+        assert_label_in(&texts, "Quit", hits.quit);
+        assert_label_in(&texts, "my-server", hits.feeds);
+    }
+
+    #[test]
+    fn view_only_source_has_no_control_button() {
+        let mut overlay = controllable_bar();
+        overlay.set_control(false, KvmGesture::HoldRightCtrl, 1.0);
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.control.is_none() && hits.quit.is_some());
+        assert!(!texts.iter().any(|(t, _, _)| t == "Control"));
+    }
+
+    #[test]
+    fn control_texts_follow_the_gesture() {
+        let mut overlay = controllable_bar();
+        overlay.show_toggle_indicator(true);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("Control on — hold Right Ctrl for 1 s to stop"));
+        let generation = overlay.state_generation;
+        overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
+        assert_eq!(overlay.state_generation, generation, "no change, no redraw");
+        overlay.set_control(true, KvmGesture::TripleRightCtrl, 1.0);
+        assert!(overlay.state_generation > generation);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("Control on — press Right Ctrl 3 times to stop"));
+        assert!(joined(&texts).contains("3× Right Ctrl"));
+    }
+
+    #[test]
+    fn empty_part_of_the_bar_excludes_buttons_and_the_feed_name() {
+        let (hits, _) = rendered_bar(&controllable_bar());
+        let feeds = hits.feeds.expect("feeds");
+        let control = hits.control.expect("control");
+        assert!(hits.is_empty_part(Pos2::new((feeds.max.x + control.min.x) / 2.0, 30.0)));
+        for r in [hits.feeds, hits.apps, hits.settings, hits.control, hits.fullscreen, hits.quit] {
+            assert!(!hits.is_empty_part(r.expect("drawn").center()));
+        }
+        assert!(!hits.is_empty_part(Pos2::new(900.0, 100.0)), "below the bar");
+        assert!(!BarHits::default().is_empty_part(Pos2::new(900.0, 30.0)), "hidden bar");
+    }
+
+    #[test]
+    fn fullscreen_hint_follows_the_key_and_can_be_empty() {
+        let mut overlay = controllable_bar();
+        overlay.set_fullscreen_key_hint("Shift+F11");
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("Shift+F11"));
+        overlay.set_fullscreen_key_hint("");
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.fullscreen.is_some() && !joined(&texts).contains("Shift+F11"));
+    }
+
+    fn source_notice_text(overlay: &Overlay) -> Option<(String, Pos2, Vec2)> {
+        let (_, texts) = rendered_bar(overlay);
+        texts.into_iter().find(|(t, _, _)| t == "View only" || t.ends_with("to control"))
+    }
+
+    #[test]
+    fn source_notice_says_what_the_source_allows() {
+        assert_eq!(start_text(KvmGesture::HoldRightCtrl, 1.0), "Hold Right Ctrl for 1 s to control");
+        assert_eq!(start_text(KvmGesture::HoldMouseButtons, 0.5), "Hold both mouse buttons for 0.5 s to control");
+        assert_eq!(start_text(KvmGesture::TripleRightCtrl, 1.0), "Press Right Ctrl 3 times to control");
+
+        let mut overlay = Overlay::default();
+        overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
+        overlay.show_source_notice();
+        overlay.update_source_notice(false, Instant::now());
+        let (text, pos, size) = source_notice_text(&overlay).expect("drawn");
+        assert_eq!(text, "Hold Right Ctrl for 1 s to control");
+        // Bottom right, clear of the pulse dot.
+        assert!(pos.x > 960.0 && pos.x + size.x < 1920.0);
+        assert!(pos.y + size.y < 1080.0 - PULSE_INSET - PULSE_RADIUS && pos.y > 900.0, "{pos:?}");
+
+        overlay.set_control(false, KvmGesture::HoldRightCtrl, 1.0);
+        assert_eq!(source_notice_text(&overlay).expect("drawn").0, "View only");
+    }
+
+    #[test]
+    fn source_notice_expires_after_two_seconds_without_video() {
+        let mut overlay = Overlay::default();
+        let generation = overlay.state_generation;
+        overlay.show_source_notice();
+        assert!(overlay.state_generation > generation, "asks for a redraw");
+        let start = Instant::now();
+        overlay.update_source_notice(false, start);
+        assert!(overlay.needs_repaint());
+        assert_eq!(overlay.source_notice_alpha(start + Duration::from_millis(1000)), 1.0);
+        assert!(overlay.source_notice_alpha(start + Duration::from_millis(1990)) > 0.0);
+        let end = start + Duration::from_millis(SOURCE_NOTICE_MS);
+        assert_eq!(overlay.source_notice_alpha(end), 0.0);
+        overlay.update_source_notice(false, end);
+        assert_eq!(overlay.source_notice, None);
+        assert!(!overlay.needs_repaint());
+    }
+
+    #[test]
+    fn source_notice_waits_for_messages_and_ends_with_control() {
+        type Set = fn(&mut Overlay, bool);
+        let blockers: [(&str, Set); 6] = [
+            ("connecting", |o, on| o.set_network_status(on.then_some(NetworkFeedStatus::Connecting))),
+            ("password", |o, on| o.set_network_status(on.then_some(NetworkFeedStatus::PasswordNeeded))),
+            ("problem", |o, on| o.set_capture_problem(on.then(|| "Can't open".to_string()))),
+            ("error", |o, on| o.set_error_state(if on { ErrorState::Disconnected } else { ErrorState::None })),
+            ("kvm pill", |o, on| o.set_kvm_connection_status(if on { "Disconnected" } else { "Connected" }.to_string())),
+            ("panel", |o, on| o.set_modal_open(on)),
+        ];
+        for (name, set) in blockers {
+            let mut overlay = Overlay::default();
+            overlay.show_source_notice();
+            overlay.update_source_notice(false, Instant::now());
+            set(&mut overlay, true);
+            assert!(source_notice_text(&overlay).is_none(), "{name}: gives way at once");
+            overlay.update_source_notice(false, Instant::now());
+            set(&mut overlay, false);
+            overlay.update_source_notice(false, Instant::now() + Duration::from_secs(60));
+            assert!(source_notice_text(&overlay).is_some(), "{name}: has its full time afterwards");
+        }
+
+        let mut overlay = Overlay::default();
+        overlay.show_source_notice();
+        overlay.update_source_notice(true, Instant::now());
+        assert!(source_notice_text(&overlay).is_none());
+        overlay.update_source_notice(false, Instant::now());
+        assert!(source_notice_text(&overlay).is_none(), "does not come back after control");
     }
 }

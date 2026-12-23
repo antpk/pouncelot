@@ -894,6 +894,19 @@ impl Default for PulseConfig {
 // InputConfig
 // ============================================================
 
+/// How the user starts and stops control (KVM forwarding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvmGesture {
+    /// Hold Right Ctrl for [`InputConfig::kvm_hold_seconds`].
+    #[default]
+    HoldRightCtrl,
+    /// Hold both mouse buttons for [`InputConfig::kvm_hold_seconds`].
+    HoldMouseButtons,
+    /// Press Right Ctrl three times within the per-source toggle window.
+    TripleRightCtrl,
+}
+
 /// Complete input configuration for direct-access navigation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -921,6 +934,13 @@ pub struct InputConfig {
     /// locally only while KVM forwarding is off. Config changes need a restart.
     #[serde(default = "default_settings_key")]
     pub settings_key: String,
+    /// Key name that switches full screen on and off, with the same syntax
+    /// as `cycling.next_key`. Defaults to "F"; caught locally only while KVM
+    /// forwarding is off. A default that is already taken by an older binding
+    /// gives way, see [`InputConfig::fullscreen_key_taken_by`]. Skipped while
+    /// default so older versions — which refuse unknown fields — never see it.
+    #[serde(default = "default_fullscreen_key", skip_serializing_if = "is_default_fullscreen_key")]
+    pub fullscreen_key: String,
     /// Show a small fading dot at the pointer position while the system cursor
     /// is hidden, so the pointer stays visible over the video picture.
     /// Defaults to true; config changes need an app restart.
@@ -931,7 +951,25 @@ pub struct InputConfig {
     /// changes need an app restart.
     #[serde(default = "default_cursor_dot")]
     pub cursor_dot_in_kvm: bool,
+    /// How the user starts and stops control (KVM forwarding): hold Right
+    /// Ctrl, hold both mouse buttons, or press Right Ctrl three times.
+    /// Defaults to `hold_right_ctrl`. Skipped while default so older
+    /// versions — which refuse unknown fields — never see it.
+    #[serde(default = "default_kvm_gesture", skip_serializing_if = "is_default_kvm_gesture")]
+    pub kvm_gesture: KvmGesture,
+    /// Seconds a hold gesture must be held before control toggles, and Esc or
+    /// Q before the app quits, within [`KVM_HOLD_SECONDS_RANGE`]. Defaults to
+    /// 1.0; the triple press does not use it. Skipped while default so older versions — which
+    /// refuse unknown fields — never see it.
+    #[serde(
+        default = "default_kvm_hold_seconds",
+        skip_serializing_if = "is_default_kvm_hold_seconds"
+    )]
+    pub kvm_hold_seconds: f64,
 }
+
+/// Accepted range of [`InputConfig::kvm_hold_seconds`], in seconds.
+pub const KVM_HOLD_SECONDS_RANGE: std::ops::RangeInclusive<f64> = 0.3..=5.0;
 
 fn default_feed_menu_key() -> String { "F2".to_string() }
 
@@ -939,22 +977,58 @@ fn default_app_menu_key() -> String { "F3".to_string() }
 
 fn default_settings_key() -> String { "F12".to_string() }
 
+fn default_fullscreen_key() -> String { "F".to_string() }
+
+fn is_default_fullscreen_key(key: &str) -> bool {
+    normalize_key_binding(key).as_deref() == Some("F")
+}
+
 fn default_cursor_dot() -> bool { true }
 
+fn default_kvm_gesture() -> KvmGesture { KvmGesture::default() }
+
+fn default_kvm_hold_seconds() -> f64 { 1.0 }
+
+fn is_default_kvm_gesture(g: &KvmGesture) -> bool { *g == KvmGesture::default() }
+
+fn is_default_kvm_hold_seconds(v: &f64) -> bool { *v == default_kvm_hold_seconds() }
+
 impl InputConfig {
-    /// The five hotkey bindings as (field path, configured string).
-    pub fn key_bindings(&self) -> [(&'static str, &str); 5] {
+    /// The six hotkey bindings as (field path, configured string).
+    /// `fullscreen_key` is the newest and comes last, so in a clash the older
+    /// binding wins.
+    pub fn key_bindings(&self) -> [(&'static str, &str); 6] {
         [
             ("input.feed_menu_key", self.feed_menu_key.as_str()),
             ("input.app_menu_key", self.app_menu_key.as_str()),
             ("input.settings_key", self.settings_key.as_str()),
             ("input.cycling.next_key", self.cycling.next_key.as_str()),
             ("input.cycling.prev_key", self.cycling.prev_key.as_str()),
+            ("input.fullscreen_key", self.fullscreen_key.as_str()),
         ]
     }
 
+    /// The field that already uses the full screen key, if any. That field
+    /// keeps the key and full screen has none. Cycling keys and the number
+    /// key mapping count only while they are switched on.
+    pub fn fullscreen_key_taken_by(&self) -> Option<&'static str> {
+        let key = normalize_key_binding(&self.fullscreen_key)?;
+        let binding = self.key_bindings().into_iter().find(|(path, value)| {
+            *path != "input.fullscreen_key"
+                && (self.cycling.enabled || !path.starts_with("input.cycling."))
+                && normalize_key_binding(value).as_deref() == Some(key.as_str())
+        });
+        if let Some((path, _)) = binding {
+            return Some(path);
+        }
+        let mapped = self.numeric_keys.enabled
+            && self.numeric_keys.mapping.keys().any(|k| k.eq_ignore_ascii_case(&key));
+        mapped.then_some("input.numeric_keys.mapping")
+    }
+
     /// Hotkey rules: every binding must parse, and no two may be the same
-    /// key. The later binding of a clashing pair carries the error.
+    /// key. The later binding of a clashing pair carries the error. The
+    /// default `fullscreen_key` never clashes: it gives way.
     pub fn validate_key_bindings(&self) -> Vec<FieldError> {
         let mut errors = Vec::new();
         let mut seen: Vec<(&'static str, String)> = Vec::new();
@@ -967,6 +1041,11 @@ impl InputConfig {
                 continue;
             };
             if let Some((first, _)) = seen.iter().find(|(_, c)| *c == canonical) {
+                // The default full screen key came later than the user's own
+                // binding: that is no mistake of theirs, it just gives way.
+                if path == "input.fullscreen_key" && is_default_fullscreen_key(value) {
+                    continue;
+                }
                 errors.push(FieldError {
                     path: path.to_string(),
                     message: format!("'{canonical}' is already used by {first}"),
@@ -989,8 +1068,11 @@ impl Default for InputConfig {
             feed_menu_key: default_feed_menu_key(),
             app_menu_key: default_app_menu_key(),
             settings_key: default_settings_key(),
+            fullscreen_key: default_fullscreen_key(),
             cursor_dot: default_cursor_dot(),
             cursor_dot_in_kvm: default_cursor_dot(),
+            kvm_gesture: default_kvm_gesture(),
+            kvm_hold_seconds: default_kvm_hold_seconds(),
         }
     }
 }
@@ -1002,10 +1084,10 @@ impl Default for InputConfig {
 /// Key names a hotkey binding may use, in canonical spelling. Mirrors the key
 /// table of `windowing::input::parse_key_name` (a windowing test keeps the two
 /// in sync); the config crate cannot depend on windowing.
-pub const KEY_BINDING_KEYS: [&str; 27] = [
+pub const KEY_BINDING_KEYS: [&str; 28] = [
     "Tab", "Escape", "Enter", "Space", "Left", "Right", "Up", "Down", "Home", "End",
     "PageUp", "PageDown", "Insert", "Delete", "Backspace", "F1", "F2", "F3", "F4",
-    "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F",
 ];
 
 /// Canonical form of a key binding string ("Control+Return" -> "Ctrl+Enter"),
@@ -1496,7 +1578,9 @@ pub struct FieldError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecretStoreKind {
-    /// The freedesktop Secret Service (the system keyring). The default.
+    /// The system's own store: the freedesktop Secret Service on Linux,
+    /// Credential Manager on Windows. The default, and `keyring` in the
+    /// config on every system.
     #[default]
     Keyring,
     /// A private file (`secrets.yaml` in the config directory, mode 0600)
@@ -1600,8 +1684,9 @@ impl AppConfig {
     ///   on the duplicate.
     ///
     /// - hotkeys: each of `input.feed_menu_key`, `app_menu_key`, `settings_key`,
-    ///   `cycling.next_key`, `cycling.prev_key` must parse and no two may be
-    ///   equal -> `"input.<field>"` (e.g. `"input.cycling.next_key"`)
+    ///   `cycling.next_key`, `cycling.prev_key`, `fullscreen_key` must parse
+    ///   and no two may be equal -> `"input.<field>"` (e.g.
+    ///   `"input.cycling.next_key"`); the default `fullscreen_key` gives way
     ///
     /// Empty names are skipped by the uniqueness check — the non-empty-name
     /// rule already reports them.
@@ -1622,6 +1707,15 @@ impl AppConfig {
         }
 
         errors.extend(self.input.validate_key_bindings());
+
+        // `!contains` also rejects NaN: every range comparison with NaN is
+        // false.
+        if !KVM_HOLD_SECONDS_RANGE.contains(&self.input.kvm_hold_seconds) {
+            errors.push(FieldError {
+                path: "input.kvm_hold_seconds".to_string(),
+                message: "hold time must be between 0.3 and 5 seconds".to_string(),
+            });
+        }
 
         if self.window.width == 0 {
             errors.push(FieldError {
@@ -1854,6 +1948,73 @@ mod tests {
         assert!(omitted.cursor_dot_in_kvm);
         let custom: InputConfig = serde_yaml_ng::from_str("cursor_dot_in_kvm: false\n").unwrap();
         assert!(!custom.cursor_dot_in_kvm);
+    }
+
+    // The control gesture defaults to holding Right Ctrl; all three YAML
+    // names parse.
+    #[test]
+    fn input_config_kvm_gesture_defaults_and_names() {
+        assert_eq!(InputConfig::default().kvm_gesture, KvmGesture::HoldRightCtrl);
+
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(omitted.kvm_gesture, KvmGesture::HoldRightCtrl);
+
+        let hold_ctrl: InputConfig =
+            serde_yaml_ng::from_str("kvm_gesture: hold_right_ctrl\n").unwrap();
+        assert_eq!(hold_ctrl.kvm_gesture, KvmGesture::HoldRightCtrl);
+
+        let hold_mouse: InputConfig =
+            serde_yaml_ng::from_str("kvm_gesture: hold_mouse_buttons\n").unwrap();
+        assert_eq!(hold_mouse.kvm_gesture, KvmGesture::HoldMouseButtons);
+
+        let triple: InputConfig =
+            serde_yaml_ng::from_str("kvm_gesture: triple_right_ctrl\n").unwrap();
+        assert_eq!(triple.kvm_gesture, KvmGesture::TripleRightCtrl);
+    }
+
+    // The hold time defaults to 1 s. Both new keys are skipped while
+    // default (older versions refuse unknown fields) and round-trip once
+    // set.
+    #[test]
+    fn input_config_kvm_fields_skip_defaults_and_round_trip() {
+        assert_eq!(InputConfig::default().kvm_hold_seconds, 1.0);
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(omitted.kvm_hold_seconds, 1.0);
+
+        let default_yaml = serde_yaml_ng::to_string(&InputConfig::default()).unwrap();
+        assert!(!default_yaml.contains("kvm_gesture"));
+        assert!(!default_yaml.contains("kvm_hold_seconds"));
+        // Other values are still written.
+        assert!(default_yaml.contains("feed_menu_key"));
+
+        let mut custom = InputConfig::default();
+        custom.kvm_gesture = KvmGesture::HoldMouseButtons;
+        custom.kvm_hold_seconds = 2.5;
+        let yaml = serde_yaml_ng::to_string(&custom).unwrap();
+        assert!(yaml.contains("kvm_gesture: hold_mouse_buttons"));
+        assert!(yaml.contains("kvm_hold_seconds: 2.5"));
+        let back: InputConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(back, custom);
+    }
+
+    // The hold time is validated against KVM_HOLD_SECONDS_RANGE; NaN is an
+    // error too.
+    #[test]
+    fn input_config_kvm_hold_seconds_validation() {
+        let rejected = |v: f64| {
+            let mut config = AppConfig::default();
+            config.input.kvm_hold_seconds = v;
+            config
+                .validate_all()
+                .iter()
+                .any(|e| e.path == "input.kvm_hold_seconds")
+        };
+        assert!(rejected(0.1));
+        assert!(rejected(9.0));
+        assert!(rejected(f64::NAN));
+        assert!(!rejected(0.3));
+        assert!(!rejected(5.0));
+        assert!(!rejected(1.0));
     }
 
     #[test]
@@ -2806,6 +2967,9 @@ kvm:
         assert!(result.is_err(), "the block must not accept a password key");
     }
 
+    /// A path the system the tests run on calls absolute.
+    const ABSOLUTE_CA: &str = if cfg!(windows) { "C:/ca.pem" } else { "/tmp/ca.pem" };
+
     #[test]
     fn spice_config_validate_table() {
         // (config, expected validation messages) — all failures at once.
@@ -2830,7 +2994,7 @@ kvm:
                 SpiceConfig {
                     host: "h".into(),
                     port: Some(5900),
-                    ca_file: Some("/tmp/ca.pem".into()),
+                    ca_file: Some(ABSOLUTE_CA.into()),
                     ..SpiceConfig::default()
                 },
                 vec!["ca_file needs a tls_port"],
@@ -2866,7 +3030,7 @@ kvm:
                     host: "h".into(),
                     port: Some(5900),
                     tls_port: Some(5901),
-                    ca_file: Some("/tmp/ca.pem".into()),
+                    ca_file: Some(ABSOLUTE_CA.into()),
                     login: SpiceLoginKind::Password,
                     incus: None,
                 },
@@ -3262,5 +3426,58 @@ kvm:
         // on the section and the enum).
         assert!(serde_yaml_ng::from_str::<AppConfig>("secrets:\n  store: dropbox\n").is_err());
         assert!(serde_yaml_ng::from_str::<AppConfig>("secrets:\n  token: x\n").is_err());
+    }
+
+    // ============================================================
+    // Full screen key
+    // ============================================================
+
+    #[test]
+    fn fullscreen_key_defaults_to_f_and_is_written_only_when_changed() {
+        let omitted: InputConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(omitted.fullscreen_key, "F");
+        assert_eq!(omitted.fullscreen_key_taken_by(), None);
+        let yaml = serde_yaml_ng::to_string(&InputConfig::default()).unwrap();
+        assert!(!yaml.contains("fullscreen_key"));
+
+        let custom = InputConfig { fullscreen_key: "Shift+F11".to_string(), ..Default::default() };
+        let yaml = serde_yaml_ng::to_string(&custom).unwrap();
+        assert!(yaml.contains("fullscreen_key: Shift+F11"));
+        let back: InputConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(back, custom);
+    }
+
+    #[test]
+    fn default_fullscreen_key_gives_way_to_an_older_binding() {
+        let config = |yaml: &str| -> AppConfig { serde_yaml_ng::from_str(yaml).unwrap() };
+        for (yaml, owner) in [
+            ("input: { cycling: { next_key: F } }", "input.cycling.next_key"),
+            ("input: { settings_key: F }", "input.settings_key"),
+            ("input: { numeric_keys: { mapping: { f: 2 } } }", "input.numeric_keys.mapping"),
+        ] {
+            let config = config(yaml);
+            assert!(config.validate_all().is_empty(), "{yaml}: {:?}", config.validate_all());
+            assert_eq!(config.input.fullscreen_key_taken_by(), Some(owner), "{yaml}");
+        }
+        // Switched-off cycling and number keys do not hold the key.
+        for yaml in [
+            "input: { cycling: { enabled: false, next_key: F } }",
+            "input: { numeric_keys: { enabled: false, mapping: { f: 2 } } }",
+            "input: { cycling: { next_key: Shift+F } }",
+        ] {
+            assert_eq!(config(yaml).input.fullscreen_key_taken_by(), None, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn chosen_fullscreen_key_that_clashes_is_an_error() {
+        let mut config = AppConfig::default();
+        config.input.fullscreen_key = "F2".to_string();
+        let errors = config.validate_all();
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert_eq!(errors[0].path, "input.fullscreen_key");
+        assert_eq!(config.input.fullscreen_key_taken_by(), Some("input.feed_menu_key"));
+        config.input.fullscreen_key = "G".to_string();
+        assert_eq!(config.validate_all()[0].path, "input.fullscreen_key");
     }
 }

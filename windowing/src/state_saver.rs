@@ -373,6 +373,8 @@ mod tests {
         assert_eq!(device_manager::load_state(&path), Some(3));
     }
 
+    // Linux only: on Windows this is an ordinary path on the current drive.
+    #[cfg(target_os = "linux")]
     #[test]
     fn state_saver_handles_io_error_gracefully() {
         // Use a non-writable path

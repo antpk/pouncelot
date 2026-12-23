@@ -1,0 +1,26 @@
+Pouncelot includes the FFmpeg 9.1 libraries, which decode video, and dav1d
+1.5.5, which FFmpeg uses for AV1 video.
+
+FFmpeg
+Copyright: the FFmpeg developers.
+Licence:   GNU Lesser General Public License, version 2.1 or later.
+           The full text is in COPYING.LGPLv2.1, next to this file.
+Source:    https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+           (sha256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433)
+
+The source is not changed. It is built with these options:
+
+    --enable-shared --disable-static --disable-programs --disable-doc
+    --disable-autodetect --enable-libdav1d --enable-zlib
+
+dav1d
+Copyright: VideoLAN and the dav1d authors.
+Licence:   BSD 2-clause. The full text is in COPYING.dav1d, next to this file.
+Source:    https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz
+           (sha256 ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e)
+
+The build script is scripts/build-ffmpeg.sh in the Pouncelot source.
+
+The libraries are separate shared files in usr/lib inside the AppImage. To use
+your own build of them, unpack the AppImage with --appimage-extract, replace
+those files and run AppRun from the unpacked folder.

@@ -1451,17 +1451,25 @@ mod tests {
         // refused without re-opening — arboard's own warnings must not
         // repeat per keypress. Only the next modal open's pre-warm re-probes.
         let calls = Arc::new(AtomicUsize::new(0));
+        // Opens wait until the paste is requested: one that failed before
+        // would refuse it, which is right but not what is tested here.
+        let requested = Arc::new(AtomicBool::new(false));
         let factory: BackendFactory = {
-            let calls = Arc::clone(&calls);
+            let (calls, requested) = (Arc::clone(&calls), Arc::clone(&requested));
             Arc::new(move || {
                 calls.fetch_add(1, Ordering::SeqCst);
+                while !requested.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Err(ClipboardError::Unavailable("no display".to_string()))
             })
         };
         let mut worker = ClipboardWorker::new(factory);
         // One modal open and one paste request: two opens, both fail.
         worker.prewarm_copy();
-        assert!(worker.request_paste(token(1)));
+        let sent = worker.request_paste(token(1));
+        requested.store(true, Ordering::SeqCst);
+        assert!(sent);
         for _ in 0..2 {
             match poll_until(&mut worker, 200) {
                 Some(ClipboardReply::OpenFailed { .. }) => {}

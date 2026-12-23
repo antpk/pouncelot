@@ -1,0 +1,12 @@
+Pouncelot for macOS holds these libraries, unchanged, inside its program:
+
+FFmpeg 9.1, by the FFmpeg developers
+  GNU Lesser General Public License, version 2.1 or later
+  https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+OpenSSL 4.1.1, by the OpenSSL Project Authors
+  Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0
+  https://github.com/openssl/openssl/releases/tag/openssl-4.1.1
+
+How they are built: scripts/build-macos-libs.sh in the Pouncelot source.
+Pouncelot itself is under the GNU General Public License, version 3 or later;
+its text is in Pouncelot-LICENSE.txt, next to this file.

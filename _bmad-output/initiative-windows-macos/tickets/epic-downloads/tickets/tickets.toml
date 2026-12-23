@@ -1,0 +1,32 @@
+# Epic 5: Downloads built by GitHub. Requirements and design: ../epic-downloads.md
+
+[[entry]]
+id = 1
+type = "story"
+title = "A Linux build image with an older glibc"
+description = "The build image moves from Arch to an older base, with FFmpeg 9 and spice-gtk built from source. The build fails if any bundled file needs a newer glibc than the base has."
+verify = "All tests pass in the image; the AppImage starts in containers of Ubuntu 22.04, Debian 12 and Fedora; the owner checks card, sound, GameStream and SPICE on my-desktop before it replaces the present build."
+covers = ["P5-REQ-01", "P5-REQ-04"]
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "GitHub builds the Windows zip"
+description = "A job runs make windows-zip in the project image, with the MSYS2 files cached. Includes story 1.15."
+verify = "The zip built by GitHub starts in the w11 VM; the minutes used are written down."
+covers = ["P5-REQ-02"]
+hitl = true
+risk = "low"
+
+[[entry]]
+id = 3
+type = "story"
+title = "GitHub builds the Mac app"
+description = "A job on a GitHub Mac builds Pouncelot.app, runs the tests and uploads a zip."
+verify = "The friend opens it and tries a VNC and a GameStream source, following a short list."
+covers = ["P5-REQ-03", "P5-REQ-04"]
+after = ["3.5"]
+hitl = true
+risk = "medium"

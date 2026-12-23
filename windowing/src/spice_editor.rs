@@ -260,7 +260,7 @@ pub fn render_spice_editor(
                 }
 
                 ui.label(egui::RichText::new("Login").size(20.0 * s));
-                egui::ComboBox::from_id_salt("spice-editor-login-combo")
+                crate::settings_sections::combo_box("spice-editor-login-combo", s)
                     .selected_text(login_label(spice.login))
                     .show_ui(ui, |ui| {
                         for kind in [SpiceLoginKind::None, SpiceLoginKind::Password] {

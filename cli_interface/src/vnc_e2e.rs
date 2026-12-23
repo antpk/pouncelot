@@ -31,7 +31,7 @@ mod tests {
     use core_pipeline::CaptureOutcome;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use remote_input::{RemoteInput, InputRegistry};
-    use crate::driver_feed::DriverErrorHandle;
+    use crate::driver_feed::{DriverErrorHandle, TEST_SETTINGS_FOLDER};
 
     /// The standard RFB 3.8 version string.
     const VERSION: &[u8; 12] = b"RFB 003.008\n";
@@ -142,6 +142,9 @@ mod tests {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // On Windows it inherits the listener's
+                            // non-blocking mode.
+                            stream.set_nonblocking(false).expect("blocking stream");
                             // One thread per connection (story 9.3): a
                             // real VNC server serves several clients at
                             // once, and the stale-driver test needs a
@@ -587,29 +590,54 @@ mod tests {
     // Story 9.2 review P: the password-save retry at capture-loop level
     // ------------------------------------------------------------------
 
-    /// Restores `$XDG_CONFIG_HOME` when the test ends (even on panic): the
-    /// file secret store resolves through it, and the variable is
+    /// The variables that move the settings folder: the first on Linux, the
+    /// second elsewhere.
+    const FOLDER_VARS: [&str; 2] = ["XDG_CONFIG_HOME", "POUNCELOT_HOME"];
+
+    /// Restores [`FOLDER_VARS`] when the test ends (even on panic): the
+    /// file secret store resolves through them, and the variables are
     /// process-wide (tests run single-threaded).
     struct XdgGuard {
-        saved: Option<String>,
+        saved: [Option<std::ffi::OsString>; 2],
     }
 
     impl XdgGuard {
-        /// Point `$XDG_CONFIG_HOME` at `dir` for the duration.
+        /// Point the settings folder at `dir` for the duration.
         fn set(dir: &std::path::Path) -> Self {
-            let saved = std::env::var("XDG_CONFIG_HOME").ok();
-            std::env::set_var("XDG_CONFIG_HOME", dir);
+            let saved = FOLDER_VARS.map(|name| std::env::var_os(name));
+            for name in FOLDER_VARS {
+                std::env::set_var(name, dir);
+            }
+            TEST_SETTINGS_FOLDER.store(true, Ordering::SeqCst);
             Self { saved }
         }
     }
 
     impl Drop for XdgGuard {
         fn drop(&mut self) {
-            match &self.saved {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
+            for (name, saved) in FOLDER_VARS.iter().zip(&self.saved) {
+                match saved {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_store_is_empty_until_the_settings_folder_is_moved() {
+        use pouncelot_config::SecretStoreKind::File;
+        let load = || crate::driver_feed::load_stored_password(File, "review-11").expect("load");
+        let xdg = tempfile::TempDir::new().expect("temp xdg dir");
+        let _xdg_guard = XdgGuard::set(xdg.path());
+        device_manager::SecretStore::new(File)
+            .and_then(|store| store.save("review-11", &device_manager::Password::new("secret")))
+            .expect("save");
+        assert!(load().is_some());
+        TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
+        assert!(load().is_none(), "a folder no test moved is out of reach");
     }
 
     /// Start a capture thread with the real (non-mock) VNC path for
@@ -716,6 +744,8 @@ mod tests {
     /// when the password-save signal arrives — the capture thread un-parks
     /// it and the reconnect path connects and streams. This is the
     /// owner's "no password saved" state fixed without an app restart.
+    // Saves to the private file, which only Unix has so far.
+    #[cfg(unix)]
     #[test]
     fn password_save_signal_restarts_a_feed_parked_on_a_missing_password() {
         // The file store resolves through $XDG_CONFIG_HOME: point it at a
@@ -789,6 +819,8 @@ mod tests {
     /// Story 9.2 review P: a feed parked on a refused login (wrong
     /// password) also retries after a new password is saved — the signal
     /// un-parks it and the reconnect connects with the new credentials.
+    // Saves to the private file, which only Unix has so far.
+    #[cfg(unix)]
     #[test]
     fn password_save_signal_retries_a_feed_parked_on_a_refused_login() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
@@ -897,6 +929,8 @@ mod tests {
     /// Replaces the pure `e5b_password_and_config_saves_in_either_order`
     /// unit test, which asserted the decision functions rather than the
     /// thread.
+    // Saves to the private file, which only Unix has so far.
+    #[cfg(unix)]
     #[test]
     fn e5b_config_and_password_saves_in_either_order_connect_only_after_the_second() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");

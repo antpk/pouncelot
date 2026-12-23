@@ -51,6 +51,22 @@ fn render_scene_with(
     h: u32,
     extra: &mut dyn FnMut(&egui::Context),
 ) -> Vec<u8> {
+    render_scene_clicking(device, queue, overlay, list, w, h, None, extra)
+}
+
+/// [`render_scene_with`], with a left click at `click` once the layout is
+/// known; the picture is the one after it.
+#[allow(clippy::too_many_arguments)]
+fn render_scene_clicking(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    overlay: &Overlay,
+    list: Option<(ListKind, &[ListSection])>,
+    w: u32,
+    h: u32,
+    click: Option<egui::Pos2>,
+    extra: &mut dyn FnMut(&egui::Context),
+) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overlay-test-target"),
@@ -73,14 +89,29 @@ fn render_scene_with(
     let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
     // An egui Area spends its first frame measuring itself, so a list needs
     // more than one pass; texture uploads from every pass must be applied.
-    let passes = 3;
+    let passes = if click.is_some() { 8 } else { 3 };
     let mut last = None;
     for pass in 0..passes {
         let mut raw = egui::RawInput {
             screen_rect: Some(screen_rect),
-            time: Some(pass as f64),
+            // A press held for over 0.8 s is no click.
+            time: Some(pass as f64 * if click.is_some() { 0.2 } else { 1.0 }),
             ..Default::default()
         };
+        if let Some(pos) = click {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            match pass {
+                2 => raw.events.push(egui::Event::PointerMoved(pos)),
+                3 => raw.events.push(button(true)),
+                4 => raw.events.push(button(false)),
+                _ => {}
+            }
+        }
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
         let out = ctx.run_ui(raw, |ui| {
             let _ = overlay.render(ui.ctx());
@@ -978,6 +1009,37 @@ fn settings_input_section_reaches_pixels() {
     assert!(red > 20, "conflict error missing ({red})");
 }
 
+/// The opened "Start / stop control" list. Writes `settings-list-open.png`.
+/// Its rows must be as large as the form: egui draws an opened list with its
+/// own small default style unless told otherwise.
+#[test]
+fn settings_open_list_uses_the_form_text_size() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping open list GPU render test");
+        return;
+    };
+    let config = pouncelot_config::AppConfig::default();
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::InputHotkeys);
+    let overlay = Overlay::default();
+    let data = render_scene_clicking(&device, &queue, &overlay, None, 1920, 1080, Some(egui::pos2(925.0, 504.0)), &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-list-open.png"), &data, 1920, 1080);
+    }
+    // The chosen row is blue; with egui's own style it is about 18 px high.
+    let row = (520..700)
+        .filter(|y| {
+            let i = ((y * 1920 + 1092) * 4) as usize;
+            data[i] < 40 && data[i + 1] > 60 && data[i + 2] > 100
+        })
+        .count();
+    assert!((28..=40).contains(&row), "opened list row is {row} px high");
+}
+
 /// Advanced section. Writes `settings-advanced.png`.
 #[test]
 fn settings_advanced_section_reaches_pixels() {
@@ -1207,4 +1269,114 @@ fn welcome_page_with_vnc() {
         }
     }
     assert!(bright > 300, "welcome VNC text is not drawn ({bright})");
+}
+
+/// The bar's buttons in a wide and a narrow window (832:
+/// the texture readback needs a multiple of 64). Writes `bar-1920.png` and
+/// `bar-832.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn bar_buttons_reach_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping bar buttons GPU render test");
+        return;
+    };
+    for (w, h) in [(1920, 1080), (832, 600)] {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("my-server", Some("HEVC"));
+        overlay.update_osd_info("my-server", 1920, 1080, true);
+        overlay.set_app_info(true, Some("Steam Big Picture"));
+        overlay.set_kvm_connection_status("Connected".to_string());
+        overlay.set_control(true, pouncelot_config::KvmGesture::HoldRightCtrl, 1.0);
+        overlay.set_bar_pinned(true);
+        overlay.show_toggle_indicator(true);
+        std::thread::sleep(Duration::from_millis(60)); // past the notice's fade-in
+        let data = render_scene(&device, &queue, &overlay, None, w, h);
+        if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("create snapshot dir");
+            write_png(&dir.join(format!("bar-{w}.png")), &data, w, h);
+        }
+        // "Quit" is at the very right end.
+        let mut bright = 0;
+        for y in 0..45 {
+            for x in w - 70..w {
+                let i = ((y * w + x) * 4) as usize;
+                if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                    bright += 1;
+                }
+            }
+        }
+        assert!(bright > 30, "{w}: Quit is not drawn ({bright})");
+    }
+}
+
+/// The bottom-right notice after switching source, with the pulse dot below
+/// it. Writes `source-notice.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn source_notice_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping source notice GPU render test");
+        return;
+    };
+    let mut overlay = Overlay::default();
+    overlay.set_control(true, pouncelot_config::KvmGesture::HoldRightCtrl, 1.0);
+    overlay.show_pulse(windowing::overlay::FeedbackColor::Green);
+    overlay.show_source_notice();
+    overlay.update_source_notice(false, std::time::Instant::now());
+    let data = render(&device, &queue, &overlay);
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("source-notice.png"), &data, W, H);
+    }
+    assert!(bright_pixels(&data, W / 2, H - 100, W, H - 30) > 100, "notice text is not drawn");
+    assert_eq!(bright_pixels(&data, 0, 0, W / 2, H), 0, "only in the corner");
+}
+
+/// The countdown of a hold, the hint after a tap and the control notices.
+/// Writes one PNG each when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn holds_and_control_notices_reach_pixels() {
+    use windowing::overlay::{HoldAction, HoldProgress};
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping hold countdown GPU render test");
+        return;
+    };
+    let hold = |action| {
+        let hold = Duration::from_millis(1500);
+        let started = std::time::Instant::now().checked_sub(Duration::from_millis(800)).expect("uptime");
+        move |o: &mut Overlay| o.set_hold_progress(Some(HoldProgress { action, started, hold }))
+    };
+    let middle = (W / 2 - 300, H / 2 - 80, W / 2 + 300, H / 2 + 80);
+    let top = (W / 2 - 400, 48, W / 2 + 400, 110);
+    let scenes: [(&str, Box<dyn Fn(&mut Overlay)>, (u32, u32, u32, u32)); 8] = [
+        ("hold-quit", Box::new(hold(HoldAction::Quit)), middle),
+        ("hold-start-control", Box::new(hold(HoldAction::StartControl)), middle),
+        ("hold-stop-control", Box::new(hold(HoldAction::StopControl)), middle),
+        ("hold-quit-no-sources", Box::new(move |o| {
+            o.set_no_sources(true);
+            hold(HoldAction::Quit)(o);
+        }), middle),
+        ("tap-hint", Box::new(|o| o.show_quit_hint("Esc")), middle),
+        ("control-on", Box::new(|o| o.show_toggle_indicator(true)), top),
+        ("control-off", Box::new(|o| o.show_toggle_indicator(false)), top),
+        ("control-lost", Box::new(|o| o.show_control_lost("Mac mini")), top),
+    ];
+    for (name, set_up, (x0, y0, x1, y1)) in scenes {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("Mac mini", None);
+        overlay.update_osd_info("Mac mini", 1920, 1080, true);
+        overlay.set_control(true, pouncelot_config::KvmGesture::HoldRightCtrl, 1.0);
+        overlay.set_bar_pinned(true);
+        set_up(&mut overlay);
+        std::thread::sleep(Duration::from_millis(60)); // past the notices' fade-in
+        let data = render(&device, &queue, &overlay);
+        if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("create snapshot dir");
+            write_png(&dir.join(format!("{name}.png")), &data, W, H);
+        }
+        let bright = bright_pixels(&data, x0, y0, x1, y1);
+        assert!(bright > 100, "{name} is not drawn ({bright})");
+    }
 }

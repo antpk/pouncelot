@@ -53,11 +53,15 @@ pub fn main() {
 
     match args[1].as_str() {
         "telemetry" => {
+            let fallback = device_manager::app_paths::fallback_dir()
+                .join("telemetry.json")
+                .display()
+                .to_string();
             let input_path = args.iter()
                 .position(|a| a == "--input")
                 .and_then(|i| args.get(i + 1))
                 .map(|s| s.as_str())
-                .unwrap_or("/tmp/telemetry.json");
+                .unwrap_or(&fallback);
             
             if let Err(e) = run_telemetry(input_path) {
                 eprintln!("Error reading telemetry: {}", e);

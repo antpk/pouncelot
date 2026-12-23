@@ -45,7 +45,6 @@ pub fn plugin_env(exe: &Path, appdir: Option<&Path>, cache: &Path) -> Vec<EnvCha
 /// Does nothing when the program does not run from its own AppImage, when the
 /// executable or `APPDIR` cannot be resolved, or on other systems. Never
 /// logs: the logger does not run yet.
-#[cfg(unix)]
 pub fn apply() {
     let Ok(exe) = std::env::current_exe().and_then(|path| path.canonicalize()) else {
         return;
@@ -72,14 +71,9 @@ pub fn apply() {
     }
 }
 
-/// On other systems there is no AppImage to protect against.
-#[cfg(not(unix))]
-pub fn apply() {}
-
 /// Where the GStreamer registry goes: the app's cache folder, or a private
 /// folder in the temp dir when there is none. `None` when even that cannot be
 /// made, in which case the registry change is left out.
-#[cfg(unix)]
 fn cache_folder() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 

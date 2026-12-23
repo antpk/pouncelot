@@ -44,7 +44,22 @@ incus_client = { path = "../incus_client" }
 moonlight_sys = { path = "../moonlight_sys" }
 ffmpeg-next = "9.1"
 pouncelot-types = { path = "../pouncelot-types" }
+
+# SIGINT/SIGTERM handling; its iterator does not exist on Windows.
+[target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+# Starting without a text window. Already in the tree in this version.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

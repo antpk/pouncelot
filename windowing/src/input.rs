@@ -14,7 +14,7 @@ use pouncelot_config::{CyclingConfig, NumericKeyConfig, PulseConfig};
 use winit::keyboard::KeyCode;
 
 /// Local modifier state — winit 0.30.13 in this build doesn't export it
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModifiersState {
     shift: bool,
     ctrl: bool,
@@ -87,6 +87,8 @@ pub struct InputConfig {
     pub app_menu_key: String,
     /// Key name that opens the settings panel (epic 8), e.g. "F12".
     pub settings_key: String,
+    /// Key name that switches full screen, e.g. "F".
+    pub fullscreen_key: String,
     /// Show a fading dot at the pointer while the system cursor is hidden.
     pub cursor_dot: bool,
     /// Show the dot while KVM input forwarding is active.
@@ -103,6 +105,7 @@ impl Default for InputConfig {
             feed_menu_key: "F2".to_string(),
             app_menu_key: "F3".to_string(),
             settings_key: "F12".to_string(),
+            fullscreen_key: "F".to_string(),
             cursor_dot: true,
             cursor_dot_in_kvm: true,
         }
@@ -130,6 +133,7 @@ impl InputConfig {
             feed_menu_key: app.feed_menu_key,
             app_menu_key: app.app_menu_key,
             settings_key: app.settings_key,
+            fullscreen_key: app.fullscreen_key,
             cursor_dot: app.cursor_dot,
             cursor_dot_in_kvm: app.cursor_dot_in_kvm,
         }
@@ -334,6 +338,8 @@ pub fn parse_key_name(name: &str) -> Option<ParsedKey> {
         "F10" => KeyCode::F10,
         "F11" => KeyCode::F11,
         "F12" => KeyCode::F12,
+        // The only letter: the default full screen key.
+        "F" => KeyCode::KeyF,
         _ => return None,
     };
 
@@ -481,14 +487,18 @@ mod tests {
             feed_menu_key: "Shift+F6".to_string(),
             app_menu_key: "F7".to_string(),
             settings_key: "Shift+F11".to_string(),
+            fullscreen_key: "F10".to_string(),
             cursor_dot: false,
             cursor_dot_in_kvm: true,
+            kvm_gesture: pouncelot_config::KvmGesture::TripleRightCtrl,
+            kvm_hold_seconds: 2.5,
         };
         let runtime = InputConfig::from_app(app_config);
         assert_eq!(runtime.edge_detection.edge_width, 50);
         assert_eq!(runtime.feed_menu_key, "Shift+F6");
         assert_eq!(runtime.app_menu_key, "F7");
         assert_eq!(runtime.settings_key, "Shift+F11");
+        assert_eq!(runtime.fullscreen_key, "F10");
         assert_eq!(runtime.pulse_confirmation.color, "red");
         assert_eq!(runtime.pulse_confirmation.duration_ms, 500);
         assert!(!runtime.cursor_dot);

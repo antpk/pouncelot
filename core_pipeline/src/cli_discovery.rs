@@ -471,6 +471,9 @@ pub fn format_devices_for_output(devices: &[DiscoveredDevice]) -> String {
     let unavailable_count = devices.iter().filter(|d| !d.available).count();
 
     if available_count == 0 && unavailable_count == 0 {
+        if !cfg!(target_os = "linux") {
+            return "Capture cards do not work on this system yet.".to_string();
+        }
         return "No V4L2 devices detected.\nCheck /dev/video* permissions and ensure capture cards are connected."
             .to_string();
     }
@@ -565,7 +568,12 @@ mod tests {
     fn test_format_devices_empty() {
         let devices: Vec<DiscoveredDevice> = vec![];
         let output = format_devices_for_output(&devices);
-        assert!(output.contains("No V4L2 devices detected"));
+        let expected = if cfg!(target_os = "linux") {
+            "No V4L2 devices detected"
+        } else {
+            "do not work on this system yet"
+        };
+        assert!(output.contains(expected), "{output}");
     }
 
     #[test]

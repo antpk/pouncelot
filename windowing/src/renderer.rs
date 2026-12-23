@@ -6,6 +6,7 @@ use std::fs::File;
 use std::sync::Arc;
 
 use log::{debug, error, info, log_enabled, warn};
+use crate::window_surface::WindowSurface;
 use wgpu::{
     util::DeviceExt, CompositeAlphaMode, Extent3d, Face, FilterMode, IndexFormat, LoadOp,
     Operations, Origin3d, PipelineCompilationOptions, PolygonMode, PresentMode, PrimitiveState,
@@ -277,7 +278,7 @@ fn create_single_texture_pipeline(
 pub struct Renderer {
     /// Held so the surface can be recreated after `SurfaceError::Lost`.
     instance: wgpu::Instance,
-    pub surface: wgpu::Surface<'static>,
+    pub surface: WindowSurface,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     config: SurfaceConfiguration,
@@ -483,7 +484,69 @@ impl Renderer {
             view_formats: vec![],
             desired_maximum_frame_latency: 1,
         };
+        let surface = WindowSurface::Wgpu(surface);
+        Self::with_config(
+            instance, surface, device, queue, config, yuv_color_range, brightness_offset, contrast,
+            _active_matrix,
+        )
+    }
+
+    /// Create a `Renderer` for a Mac without Metal (see `mac_gl`).
+    #[cfg(target_os = "macos")]
+    pub fn with_open_gl(
+        window: &winit::window::Window,
+        width: u32,
+        height: u32,
+        yuv_color_range: device_manager::YuvColorRange,
+        brightness_offset: f32,
+        contrast: f32,
+    ) -> Result<Self, String> {
+        let (gl_window, instance, adapter) = crate::mac_gl::GlWindow::open(window)?;
+        let (device, queue) =
+            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("pouncelot-window"),
+                required_limits: crate::mac_gl::limits(&adapter),
+                ..Default::default()
+            }))
+            .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
+        // Only the size and the format count here.
+        let config = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: crate::mac_gl::FORMAT,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode: PresentMode::Fifo,
+            alpha_mode: CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+        Ok(Self::with_config(
+            instance,
+            WindowSurface::OpenGl(gl_window),
+            device,
+            queue,
+            config,
+            yuv_color_range,
+            brightness_offset,
+            contrast,
+            device_manager::YuvColorMatrix::Bt709,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_config(
+        instance: wgpu::Instance,
+        mut surface: WindowSurface,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        config: SurfaceConfiguration,
+        yuv_color_range: device_manager::YuvColorRange,
+        brightness_offset: f32,
+        contrast: f32,
+        _active_matrix: device_manager::YuvColorMatrix,
+    ) -> Self {
         surface.configure(&device, &config);
+        let format = config.format;
 
         // Single-texture (full-colour pass-through) pipeline — built by the
         // same private function the offscreen GPU test uses, so the test
@@ -858,7 +921,7 @@ impl Renderer {
         self.config.height = size.height;
         match self.instance.create_surface(window.clone()) {
             Ok(surface) => {
-                self.surface = surface;
+                self.surface = WindowSurface::Wgpu(surface);
                 self.surface.configure(&self.device, &self.config);
                 info!("Surface recreated after loss ({}x{})", self.config.width, self.config.height);
             }

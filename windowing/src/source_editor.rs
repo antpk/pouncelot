@@ -684,7 +684,7 @@ pub fn render_capture_editor(
         .show(ui, |ui| {
             ui.label(egui::RichText::new("Device").size(20.0 * s));
             let mut picked: Option<String> = None;
-            egui::ComboBox::from_id_salt("source-editor-device-combo")
+            crate::settings_sections::combo_box("source-editor-device-combo", s)
                 .selected_text(selected_label)
                 .show_ui(ui, |ui| {
                     for cand in candidates {
@@ -730,7 +730,7 @@ pub fn render_capture_editor(
                     selected_text.push_str(" (not supported)");
                 }
             }
-            egui::ComboBox::from_id_salt("source-editor-format-combo")
+            crate::settings_sections::combo_box("source-editor-format-combo", s)
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     if ui
@@ -800,7 +800,7 @@ pub fn render_capture_editor(
                     }
                 }
             };
-            egui::ComboBox::from_id_salt("source-editor-resolution-combo")
+            crate::settings_sections::combo_box("source-editor-resolution-combo", s)
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     if ui
@@ -907,7 +907,7 @@ pub fn render_capture_editor(
                     }
                 }
             };
-            egui::ComboBox::from_id_salt("source-editor-fps-combo")
+            crate::settings_sections::combo_box("source-editor-fps-combo", s)
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     if ui
@@ -965,7 +965,7 @@ pub fn render_capture_editor(
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
             ui.label(egui::RichText::new("Color range").size(20.0 * s));
-            egui::ComboBox::from_id_salt("source-editor-range-combo")
+            crate::settings_sections::combo_box("source-editor-range-combo", s)
                 .selected_text(match dev.yuv_color_range {
                     YuvColorRange::Full => "Full".to_string(),
                     YuvColorRange::Limited => "Limited".to_string(),
@@ -987,7 +987,7 @@ pub fn render_capture_editor(
             ui.end_row();
 
             ui.label(egui::RichText::new("Color matrix").size(20.0 * s));
-            egui::ComboBox::from_id_salt("source-editor-matrix-combo")
+            crate::settings_sections::combo_box("source-editor-matrix-combo", s)
                 .selected_text(match dev.yuv_color_matrix {
                     YuvColorMatrix::Bt601 => "BT.601".to_string(),
                     YuvColorMatrix::Bt709 => "BT.709".to_string(),
@@ -1041,7 +1041,7 @@ pub fn render_capture_editor(
                     !device_default,
                     egui::Slider::new(&mut slider_value, 0..=255),
                 )
-                .on_hover_text("V4L2 control value (0–255)");
+                .on_hover_text(egui::RichText::new("V4L2 control value (0–255)").size(18.0 * s));
                 if !device_default && slider_value != value.unwrap_or(128) {
                     *value = Some(slider_value);
                     changed = true;
@@ -1161,7 +1161,7 @@ pub fn render_kvm_block(
                 .num_columns(2)
                 .spacing([12.0 * s, 6.0 * s])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Toggle gesture window").size(18.0 * s));
+                    ui.label(egui::RichText::new("Press window (3 x Right Ctrl)").size(18.0 * s));
                     if ui
                         .add(
                             egui::DragValue::new(&mut kvm.toggle_window)
@@ -1215,7 +1215,7 @@ pub fn render_kvm_block(
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
             ui.label(egui::RichText::new("Serial port").size(18.0 * s));
-            egui::ComboBox::from_id_salt("source-editor-kvm-port-combo")
+            crate::settings_sections::combo_box("source-editor-kvm-port-combo", s)
                 .selected_text(selected_port)
                 .show_ui(ui, |ui| {
                     if let Some(extra) = extra_port.as_ref() {
@@ -1257,7 +1257,7 @@ pub fn render_kvm_block(
             ui.end_row();
 
             ui.label(egui::RichText::new("Baud rate").size(18.0 * s));
-            egui::ComboBox::from_id_salt("source-editor-kvm-baud-combo")
+            crate::settings_sections::combo_box("source-editor-kvm-baud-combo", s)
                 .selected_text(format!("{}", kvm.baud_rate))
                 .show_ui(ui, |ui| {
                     for baud in kvm_baud_options() {
@@ -1272,7 +1272,7 @@ pub fn render_kvm_block(
             ui.end_row();
 
             ui.label(egui::RichText::new("Mouse mode").size(18.0 * s));
-            egui::ComboBox::from_id_salt("source-editor-kvm-mode-combo")
+            crate::settings_sections::combo_box("source-editor-kvm-mode-combo", s)
                 .selected_text(if kvm.default_mode == "absolute" {
                     "Absolute".to_string()
                 } else {
@@ -1294,7 +1294,7 @@ pub fn render_kvm_block(
                 });
             ui.end_row();
 
-            ui.label(egui::RichText::new("Toggle gesture window").size(18.0 * s));
+            ui.label(egui::RichText::new("Press window (3 x Right Ctrl)").size(18.0 * s));
             if ui
                 .add(
                     egui::DragValue::new(&mut kvm.toggle_window)

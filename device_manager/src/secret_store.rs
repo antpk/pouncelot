@@ -2,8 +2,10 @@
 //!
 //! One password per source, keyed by the source's stable id
 //! ([`pouncelot_config::ConfigDevice::id`], assigned by `ensure_id()`), in
-//! either the freedesktop Secret Service (the default) or a private file the
-//! user chose (`secrets: {store: file}` in `config.yaml`).
+//! either the system's own store (the default: the freedesktop Secret Service
+//! on Linux, Credential Manager on Windows, the login keychain on macOS) or a private file the user chose
+//! (`secrets: {store: file}` in `config.yaml`). "Keyring" in the names here
+//! means the system's own store, whichever it is.
 //!
 //! # Blocking (INV-1)
 //!
@@ -25,18 +27,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use log::debug;
 use pouncelot_config::SecretStoreKind;
-use rand::RngCore;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::app_paths;
+use crate::private_file::{self, Access};
 
 /// The Secret Service service name of the keyring store.
 const KEYRING_SERVICE: &str = app_paths::APP_ID;
@@ -45,12 +45,25 @@ const KEYRING_SERVICE: &str = app_paths::APP_ID;
 /// (e.g. KDE Wallet) shows what each entry is.
 const KEYRING_LABEL: &str = "Pouncelot source password";
 
-/// Permissions of the file store: owner read/write only.
-const FILE_MODE: u32 = 0o600;
+/// What the user knows this system's own password store as, for every text
+/// that names it. The config value stays `keyring` on all systems.
+pub const SYSTEM_STORE_NAME: &str = store_name_on(cfg!(windows), cfg!(target_os = "macos"));
 
-/// Permissions of the config folder the file store creates on a fresh
-/// install or a custom `$XDG_CONFIG_HOME`: owner only (review A).
-const DIR_MODE: u32 = 0o700;
+const fn store_name_on(windows: bool, macos: bool) -> &'static str {
+    if windows {
+        "Windows Credential Manager"
+    } else if macos {
+        "Mac keychain"
+    } else {
+        "keyring"
+    }
+}
+
+/// The name of a source's entry in Credential Manager, which is also what its
+/// window lists. Entries of all programs share one namespace.
+fn credential_target(id: &str) -> String {
+    format!("{KEYRING_SERVICE}:{id}")
+}
 
 /// A password held in memory.
 ///
@@ -99,25 +112,35 @@ impl PartialEq for Password {
 /// path and the reason only.
 #[derive(Debug, Error)]
 pub enum SecretError {
-    /// The Secret Service could not be reached: no provider answered on the
-    /// session bus. The keyring store never falls back to a file
+    /// This system has no store of its own that Pouncelot can use. Unlike
+    /// [`SecretError::KeyringUnavailable`] it stays that way, so only saving
+    /// reports it: nothing can be stored there to load or remove.
+    #[error("Pouncelot cannot use this system's keyring yet; use the private file instead")]
+    NoSystemStore,
+
+    /// The system's store could not be reached: no Secret Service provider
+    /// answered on the session bus, or this Windows logon session has no
+    /// access to saved passwords. The keyring store never falls back to a file
     /// (E09-REQ-16); nothing was written anywhere.
-    #[error("keyring unavailable: {reason}")]
+    #[error("{name} unavailable: {reason}", name = SYSTEM_STORE_NAME)]
     KeyringUnavailable { reason: String },
 
     /// The keyring exists but is locked. Unlock it and try again.
-    #[error("keyring is locked; unlock it and try again")]
+    #[error("{name} is locked; unlock it and try again", name = SYSTEM_STORE_NAME)]
     KeyringLocked,
 
     /// The Secret Service refused the operation, e.g. the unlock prompt was
     /// dismissed.
-    #[error("keyring refused the operation; unlock the keyring and try again")]
+    #[error(
+        "{name} refused the operation; unlock the {name} and try again",
+        name = SYSTEM_STORE_NAME
+    )]
     KeyringRefused,
 
-    /// The Secret Service refused the request in some other way — not
+    /// The system's store refused the request in some other way — not
     /// locked, not missing; the library's reason says what it refused
     /// (review J). The reason never carries the password (INV-3).
-    #[error("keyring refused the request: {reason}")]
+    #[error("{name} refused the request: {reason}", name = SYSTEM_STORE_NAME)]
     KeyringFailed { reason: String },
 
     /// The password file could not be read.
@@ -138,8 +161,13 @@ pub enum SecretError {
 
     /// The password file exists with permissions wider than 0600. Refused,
     /// never fixed silently.
-    #[error(
-        "password file {path} has permissions {mode:o}, wider than 0600; refusing to use it"
+    #[cfg_attr(
+        unix,
+        error("password file {path} has permissions {mode:o}, wider than 0600; refusing to use it")
+    )]
+    #[cfg_attr(
+        windows,
+        error("other users of this computer can use the password file {path}; refusing to use it")
     )]
     FileMode { path: PathBuf, mode: u32 },
 
@@ -159,7 +187,7 @@ pub enum SecretError {
 /// Where a source's password is stored.
 ///
 /// [`SecretStoreKind::Keyring`] keeps the password in the freedesktop Secret
-/// Service; [`SecretStoreKind::File`] keeps it in a private 0600 YAML file
+/// Service or Windows Credential Manager; [`SecretStoreKind::File`] keeps it in a private 0600 YAML file
 /// ([`app_paths::secrets_path`]). The choice is `config.secrets.store`; see
 /// [`pouncelot_config::SecretsConfig`].
 pub struct SecretStore {
@@ -171,9 +199,9 @@ pub struct SecretStore {
     /// built on the first keyring operation and kept for later ones
     /// (review E).
     keyring: OnceLock<Arc<KeyringStore>>,
-    /// Builds the Secret Service connection on demand. A plain function
+    /// Builds the keyring connection on demand. A plain function
     /// pointer so a test can count attempts without D-Bus (review E);
-    /// [`connect_secret_service`] is the real builder.
+    /// [`connect_keyring`] is the real builder.
     connect: fn() -> Result<Arc<KeyringStore>, SecretError>,
 }
 
@@ -192,7 +220,7 @@ impl SecretStore {
                 kind,
                 file_path: None,
                 keyring: OnceLock::new(),
-                connect: connect_secret_service,
+                connect: connect_keyring,
             }),
             SecretStoreKind::File => {
                 let path = app_paths::secrets_path().ok_or(SecretError::NoConfigDir)?;
@@ -200,7 +228,7 @@ impl SecretStore {
                     kind,
                     file_path: Some(path),
                     keyring: OnceLock::new(),
-                    connect: connect_secret_service,
+                    connect: connect_keyring,
                 })
             }
         }
@@ -214,7 +242,7 @@ impl SecretStore {
             kind: SecretStoreKind::File,
             file_path: Some(path),
             keyring: OnceLock::new(),
-            connect: connect_secret_service,
+            connect: connect_keyring,
         }
     }
 
@@ -293,11 +321,20 @@ impl SecretStore {
 
     /// The keyring entry for the source with id `id`, in this store's
     /// connection. The entry carries a label so a Secret Service UI (e.g.
-    /// KDE Wallet) shows what it is.
+    /// KDE Wallet) shows what it is. Credential Manager has no labels; there
+    /// the entry's name says it. "Local" keeps it on this computer, across
+    /// restarts; the crate's default would roam with a domain account.
     fn keyring_entry(&self, id: &str) -> Result<keyring_core::Entry, SecretError> {
         let store: Arc<keyring_core::CredentialStore> = self.keyring_connection()?;
-        let mut modifiers = HashMap::new();
-        modifiers.insert("label", KEYRING_LABEL);
+        let target = credential_target(id);
+        let modifiers = if cfg!(windows) {
+            HashMap::from([("target", target.as_str()), ("persistence", "Local")])
+        } else if cfg!(target_os = "macos") {
+            // The keychain shows the service name and takes no label.
+            HashMap::new()
+        } else {
+            HashMap::from([("label", KEYRING_LABEL)])
+        };
         keyring_core::Entry::new_in_store_with_modifiers(&store, KEYRING_SERVICE, id, &modifiers)
             .map_err(classify)
     }
@@ -309,7 +346,11 @@ impl SecretStore {
     }
 
     fn keyring_load(&self, id: &str) -> Result<Option<Password>, SecretError> {
-        match self.keyring_entry(id)?.get_password() {
+        let entry = match self.keyring_entry(id) {
+            Err(SecretError::NoSystemStore) => return Ok(None),
+            entry => entry?,
+        };
+        match entry.get_password() {
             Ok(text) => {
                 // The keyring hands the password over as a plain String;
                 // hold it in a Zeroizing so it is wiped when dropped
@@ -323,7 +364,11 @@ impl SecretStore {
     }
 
     fn keyring_remove(&self, id: &str) -> Result<(), SecretError> {
-        match self.keyring_entry(id)?.delete_credential() {
+        let entry = match self.keyring_entry(id) {
+            Err(SecretError::NoSystemStore) => return Ok(()),
+            entry => entry?,
+        };
+        match entry.delete_credential() {
             Ok(()) => Ok(()),
             // Removing an id that has no password is not an error.
             Err(keyring_core::Error::NoEntry) => Ok(()),
@@ -336,26 +381,62 @@ impl SecretStore {
 // Keyring store
 // ============================================================
 
-/// The Secret Service store, built and held by the [`SecretStore`] itself
-/// (review E). keyring's `v1` feature caches the one-time store connection
-/// in a process-wide `LazyLock`, so a keyring that was not running at first
-/// use would stay "unavailable" until restart; connecting here keeps a
-/// successful connection in the store and lets a later operation connect
-/// again after a failure.
-type KeyringStore = zbus_secret_service_keyring_store::Store;
+/// The system's keyring store, built and held by the [`SecretStore`] itself
+/// (review E): the Linux Secret Service or Windows Credential Manager.
+/// keyring's `v1` feature caches the one-time store connection in a
+/// process-wide `LazyLock`, so a
+/// keyring that was not running at first use would stay "unavailable" until
+/// restart; connecting here keeps a successful connection in the store and
+/// lets a later operation connect again after a failure.
+type KeyringStore = keyring_core::CredentialStore;
 
-/// Connect to the Secret Service on the session bus — the real connection
-/// builder. A failure is an error the caller shows; the store never falls
-/// back to a file (E09-REQ-16).
-fn connect_secret_service() -> Result<Arc<KeyringStore>, SecretError> {
-    KeyringStore::new().map_err(classify)
+/// Connect to the system keyring — the real connection builder. A failure
+/// is an error the caller shows; the store never falls back to a file
+/// (E09-REQ-16).
+#[cfg(target_os = "linux")]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    let store = zbus_secret_service_keyring_store::Store::new().map_err(classify)?;
+    Ok(store)
+}
+
+/// Credential Manager needs no connection; this only builds the client.
+#[cfg(windows)]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    let store = windows_native_keyring_store::Store::new().map_err(classify)?;
+    Ok(store)
+}
+
+/// The login keychain. This only builds the client; a keychain that is locked
+/// says so on first use.
+#[cfg(target_os = "macos")]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    let store = apple_native_keyring_store::keychain::Store::new().map_err(classify)?;
+    Ok(store)
+}
+
+/// No store of the system's own is supported here.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    Err(SecretError::NoSystemStore)
 }
 
 /// Map a keyring error onto a [`SecretError`] that says whether the keyring
 /// is missing, locked or refused (E09-REQ-16). The reason text never
 /// carries the password (INV-3): keyring's `Display` prints only the
-/// problem, and the raw data variants are not part of this path.
-fn classify(err: keyring_core::Error) -> SecretError {
+/// problem, and the variants with raw data are wiped here.
+fn classify(mut err: keyring_core::Error) -> SecretError {
+    match &mut err {
+        // These carry what was stored: wipe it.
+        keyring_core::Error::BadEncoding(raw) => raw.zeroize(),
+        // The wrapped error may carry it too, so its text is not used.
+        keyring_core::Error::BadDataFormat(raw, _) => {
+            raw.zeroize();
+            return SecretError::KeyringFailed {
+                reason: "Secret data is malformed".to_string(),
+            };
+        }
+        _ => {}
+    }
     match &err {
         // Defensive: entries are always built in the store this module
         // connected to, so "no default store" cannot arise from the paths
@@ -368,6 +449,7 @@ fn classify(err: keyring_core::Error) -> SecretError {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn classify_source(err: &keyring_core::Error) -> SecretError {
     // NoStorageAccess and PlatformFailure wrap the underlying
     // secret-service error; downcast it to tell locked from refused (and
@@ -381,9 +463,8 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
     };
     match source.downcast_ref::<secret_service::Error>() {
         Some(secret_service::Error::Locked) => SecretError::KeyringLocked,
-        Some(secret_service::Error::Prompt) | Some(secret_service::Error::PromptDisconnected) => {
-            SecretError::KeyringRefused
-        }
+        Some(secret_service::Error::Prompt)
+        | Some(secret_service::Error::PromptDisconnected) => SecretError::KeyringRefused,
         // NoResult is what secret-service 5.2 returns when there is no
         // default collection: there is nothing to store in, so the keyring
         // is missing/unusable, not locked (review C). Unavailable: no
@@ -404,6 +485,45 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
     }
 }
 
+/// The keychain's own answers, by their number in Apple's `SecBase.h`; what is
+/// not listed goes through [`classify_plain`].
+#[cfg(target_os = "macos")]
+fn classify_source(err: &keyring_core::Error) -> SecretError {
+    let source = match err {
+        keyring_core::Error::NoStorageAccess(e) | keyring_core::Error::PlatformFailure(e) => e,
+        other => return classify_plain(other),
+    };
+    match source.downcast_ref::<security_framework::base::Error>().map(|e| e.code()) {
+        // errSecInteractionNotAllowed: locked, and nobody can be asked to
+        // unlock it, for example over SSH.
+        Some(-25308) => SecretError::KeyringLocked,
+        // errSecUserCanceled, errSecAuthFailed.
+        Some(-128 | -25293) => SecretError::KeyringRefused,
+        _ => classify_plain(err),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use classify_plain as classify_source;
+
+/// The mapping for stores whose wrapped errors need no closer look. In
+/// Credential Manager "no storage access" means a logon session without saved
+/// passwords, such as one opened over SSH.
+#[cfg(any(test, not(target_os = "linux")))]
+fn classify_plain(err: &keyring_core::Error) -> SecretError {
+    match err {
+        keyring_core::Error::NoStorageAccess(source) => SecretError::KeyringUnavailable {
+            reason: format!("this logon session cannot use saved passwords ({source})"),
+        },
+        keyring_core::Error::PlatformFailure(source) => SecretError::KeyringFailed {
+            reason: source.to_string(),
+        },
+        other => SecretError::KeyringFailed {
+            reason: other.to_string(),
+        },
+    }
+}
+
 // ============================================================
 // File store
 // ============================================================
@@ -413,26 +533,23 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
 /// silently), as is one that cannot be parsed. Passwords are held in
 /// `Zeroizing` strings, wiped when the map drops (review G).
 fn read_file_map(path: &Path) -> Result<BTreeMap<String, Zeroizing<String>>, SecretError> {
-    match fs::metadata(path) {
+    // "Wider than 0600" means group or other permission bits; a narrower
+    // owner-only mode (e.g. 0400) is not wider and stays usable.
+    match private_file::mode_others_can_use(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => {
+        Err(source) => {
             return Err(SecretError::ReadFile {
                 path: path.to_path_buf(),
-                source: e,
+                source,
             });
         }
-        Ok(meta) => {
-            let mode = meta.permissions().mode() & 0o7777;
-            // "Wider than 0600" means group or other permission bits; a
-            // narrower owner-only mode (e.g. 0400) is not wider and stays
-            // usable.
-            if mode & 0o077 != 0 {
-                return Err(SecretError::FileMode {
-                    path: path.to_path_buf(),
-                    mode,
-                });
-            }
+        Ok(Some(mode)) => {
+            return Err(SecretError::FileMode {
+                path: path.to_path_buf(),
+                mode,
+            });
         }
+        Ok(None) => {}
     }
     let text = Zeroizing::new(
         fs::read_to_string(path).map_err(|source| SecretError::ReadFile {
@@ -485,48 +602,37 @@ fn write_file_map(
             reason: e.to_string(),
         })?,
     );
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(format!(".{:016x}.tmp", rand::rng().next_u64()));
-    let tmp = PathBuf::from(tmp_name);
-
-    let result = (|| {
-        // The config folder may not exist yet (fresh install, custom
-        // `$XDG_CONFIG_HOME`): create it, owner-only, before the first save
-        // (review A).
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(DIR_MODE))?;
-            }
+    // The config folder may not exist yet (fresh install, custom
+    // `$XDG_CONFIG_HOME`): create it, owner-only, before the first save
+    // (review A).
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            private_file::create_private_dir(parent).map_err(|source| SecretError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
         }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        // The mode given to open() is masked by the umask.
-        file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-
-    result.map_err(|source| {
-        if let Err(e) = fs::remove_file(&tmp) {
-            debug!("could not remove {}: {e}", tmp.display());
-        }
-        SecretError::WriteFile {
+    }
+    private_file::write_whole(path, contents.as_bytes(), Access::Private)
+        .map_err(|source| SecretError::WriteFile {
             path: path.to_path_buf(),
             source,
-        }
-    })
+        })
 }
 
-#[cfg(test)]
+// Linux only for now: the file store refuses to work without private files,
+// and `$XDG_CONFIG_HOME` keeps these tests away from the real settings only here.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use rand::RngCore;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+
+    /// The config folder the file store creates on a fresh install or a
+    /// custom `$XDG_CONFIG_HOME` is owner-only (review A); that is exactly
+    /// the mode `private_file::create_private_dir` sets.
+    const DIR_MODE: u32 = 0o700;
 
     /// A unique token so a test can assert the secret text appears nowhere.
     fn secret_token(test: &str) -> String {
@@ -830,7 +936,7 @@ mod tests {
                 kind: SecretStoreKind::File,
                 file_path: None,
                 keyring: OnceLock::new(),
-                connect: connect_secret_service,
+                connect: connect_keyring,
             }
             .load("id-a")
             .expect_err("no path must fail"),
@@ -844,6 +950,7 @@ mod tests {
             },
             // The remaining variants, constructed directly: none of them
             // has anywhere to put a password.
+            SecretError::NoSystemStore,
             SecretError::KeyringLocked,
             SecretError::KeyringRefused,
             SecretError::KeyringFailed {
@@ -960,5 +1067,222 @@ mod tests {
         assert_eq!(loaded.map(|p| p.expose().to_string()), Some(token));
         store.remove(&id).expect("real remove");
         assert_eq!(store.load(&id).expect("real load after remove"), None);
+    }
+}
+
+/// What holds on every system. Nothing here reaches a real store.
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    fn store_without_system_store() -> SecretStore {
+        SecretStore::with_keyring_connect(|| Err(SecretError::NoSystemStore))
+    }
+
+    #[test]
+    fn without_a_system_store_only_saving_fails() {
+        let store = store_without_system_store();
+        assert_eq!(store.load("id-a").expect("nothing is stored there"), None);
+        store.remove("id-a").expect("there is nothing to remove");
+        let err = store
+            .save("id-a", &Password::new("s3cret"))
+            .expect_err("a save has nowhere to go");
+        assert!(matches!(err, SecretError::NoSystemStore), "got {err:?}");
+        assert!(err.to_string().contains("private file"), "names the way out: {err}");
+    }
+
+    #[test]
+    fn a_failing_system_store_is_still_an_error() {
+        let store = SecretStore::with_keyring_connect(|| Err(SecretError::KeyringLocked));
+        assert!(matches!(store.load("id-a"), Err(SecretError::KeyringLocked)));
+        assert!(matches!(store.remove("id-a"), Err(SecretError::KeyringLocked)));
+    }
+
+    #[test]
+    fn texts_name_the_store_of_the_system() {
+        assert_eq!(store_name_on(false, false), "keyring");
+        assert_eq!(store_name_on(true, false), "Windows Credential Manager");
+        assert_eq!(store_name_on(false, true), "Mac keychain");
+        let name = SYSTEM_STORE_NAME;
+        let reason = || "why".to_string();
+        for (err, text) in [
+            (
+                SecretError::KeyringUnavailable { reason: reason() },
+                format!("{name} unavailable: why"),
+            ),
+            (
+                SecretError::KeyringLocked,
+                format!("{name} is locked; unlock it and try again"),
+            ),
+            (
+                SecretError::KeyringRefused,
+                format!("{name} refused the operation; unlock the {name} and try again"),
+            ),
+            (
+                SecretError::KeyringFailed { reason: reason() },
+                format!("{name} refused the request: why"),
+            ),
+        ] {
+            assert_eq!(err.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn credential_targets_are_ours_and_differ_per_source() {
+        assert_eq!(credential_target("id-a"), "pouncelot:id-a");
+        assert_ne!(credential_target("id-a"), credential_target("id-b"));
+    }
+
+    #[test]
+    fn plain_errors_map_to_unavailable_or_refused() {
+        use keyring_core::Error as E;
+        let source = || Box::new(io::Error::other("boom"));
+        assert!(matches!(
+            classify_plain(&E::NoStorageAccess(source())),
+            SecretError::KeyringUnavailable { reason } if reason.contains("boom")
+        ));
+        assert!(matches!(
+            classify_plain(&E::PlatformFailure(source())),
+            SecretError::KeyringFailed { reason } if reason == "boom"
+        ));
+        assert!(matches!(
+            classify_plain(&E::TooLong("password".to_string(), 2560)),
+            SecretError::KeyringFailed { reason } if reason.contains("2560")
+        ));
+    }
+
+    // INV-3: these library errors carry the stored bytes.
+    #[test]
+    fn errors_with_stored_data_lose_it() {
+        use keyring_core::Error as E;
+        let raw = || b"s3cret".to_vec();
+        for err in [
+            E::BadEncoding(raw()),
+            E::BadDataFormat(raw(), Box::new(io::Error::other("s3cret"))),
+        ] {
+            let err = classify(err);
+            assert!(matches!(err, SecretError::KeyringFailed { .. }), "got {err:?}");
+            let texts = format!("{err} {err:?}");
+            assert!(!texts.contains("s3cret"), "leaked: {texts}");
+            assert!(!texts.contains("115, 51"), "leaked as bytes: {texts}");
+        }
+    }
+}
+
+/// The real Credential Manager, only ever under a random id no source has.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use rand::RngCore;
+
+    /// Removes its entry when dropped, also after a failed assertion.
+    struct TestEntry {
+        store: SecretStore,
+        id: String,
+    }
+
+    impl TestEntry {
+        fn new() -> Self {
+            Self {
+                store: SecretStore::new(SecretStoreKind::Keyring).expect("store"),
+                // Source ids are 32 hex digits.
+                id: format!("test-only-{:016x}", rand::rng().next_u64()),
+            }
+        }
+
+        fn save(&self, text: &str) {
+            // Fails with "logon session" when the tests run over SSH with a key.
+            self.store.save(&self.id, &Password::new(text)).expect("save");
+        }
+
+        /// Whether `text` is what is stored; never prints either.
+        fn holds(&self, text: &str) -> bool {
+            self.store.load(&self.id).expect("load") == Some(Password::new(text))
+        }
+    }
+
+    impl Drop for TestEntry {
+        fn drop(&mut self) {
+            let _ = self.store.remove(&self.id);
+        }
+    }
+
+    #[test]
+    fn credential_manager_round_trip() {
+        let entry = TestEntry::new();
+        assert!(entry.store.load(&entry.id).expect("load of a missing id").is_none());
+
+        entry.save("first");
+        assert!(entry.holds("first"));
+        // Non-ASCII, with a character outside the 16-bit range.
+        entry.save("pässwörd-密码-🐈");
+        assert!(entry.holds("pässwörd-密码-🐈"), "a second save replaces the first");
+        // A new store, as after a restart.
+        let reopened = SecretStore::new(SecretStoreKind::Keyring).expect("store");
+        assert!(reopened.load(&entry.id).expect("load").is_some());
+
+        let attributes = entry
+            .store
+            .keyring_entry(&entry.id)
+            .expect("entry")
+            .get_attributes()
+            .expect("attributes");
+        assert_eq!(attributes["target_name"], credential_target(&entry.id));
+        assert_eq!(attributes["persistence"], "Local", "kept, and only on this computer");
+
+        entry.store.remove(&entry.id).expect("remove");
+        assert!(entry.store.load(&entry.id).expect("load after remove").is_none());
+        entry.store.remove(&entry.id).expect("removing a missing id is no error");
+    }
+
+    #[test]
+    fn a_password_that_is_too_long_is_refused_without_naming_it() {
+        let entry = TestEntry::new();
+        let long = "s3cret".repeat(500);
+        let err = entry
+            .store
+            .save(&entry.id, &Password::new(&long))
+            .expect_err("over the 2560 bytes of Credential Manager");
+        assert!(matches!(err, SecretError::KeyringFailed { .. }));
+        assert!(!format!("{err} {err:?}").contains("s3cret"));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use rand::RngCore;
+
+    /// Writes one entry to the real login keychain and removes it, so it runs
+    /// only when asked for, at the Mac's own screen: over SSH the keychain is
+    /// locked. Run with `-- --ignored keychain_round_trip`.
+    #[test]
+    #[ignore = "uses the real login keychain"]
+    fn keychain_round_trip() {
+        let store = SecretStore::new(SecretStoreKind::Keyring).expect("store");
+        let id = format!("test-only-{:016x}", rand::rng().next_u64());
+        assert!(store.load(&id).expect("load of a missing id").is_none());
+        let saved = store
+            .save(&id, &Password::new("first"))
+            .and_then(|()| store.save(&id, &Password::new("pässwörd-🐈")));
+        let loaded = store.load(&id);
+        let removed = store.remove(&id);
+        saved.expect("save");
+        assert!(loaded.expect("load") == Some(Password::new("pässwörd-🐈")));
+        removed.expect("remove");
+        assert!(store.load(&id).expect("load after remove").is_none());
+        store.remove(&id).expect("nothing left to remove");
+    }
+
+    #[test]
+    fn a_locked_keychain_and_a_refusal_are_told_apart() {
+        use keyring_core::Error as E;
+        let error = |code| {
+            classify(E::PlatformFailure(Box::new(security_framework::base::Error::from_code(code))))
+        };
+        assert!(matches!(error(-25308), SecretError::KeyringLocked));
+        assert!(matches!(error(-128), SecretError::KeyringRefused));
+        assert!(matches!(error(-25293), SecretError::KeyringRefused));
+        assert!(matches!(error(-50), SecretError::KeyringFailed { .. }));
     }
 }

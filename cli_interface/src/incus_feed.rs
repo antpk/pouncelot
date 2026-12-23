@@ -64,7 +64,7 @@ impl Hold {
                 Duration::ZERO
             }
             // It was never asked.
-            ApiError::Files(_) => Duration::ZERO,
+            ApiError::Files(_) | ApiError::Unsupported => Duration::ZERO,
             ApiError::Unreachable
             | ApiError::Certificate
             | ApiError::Refused

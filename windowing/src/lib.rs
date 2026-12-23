@@ -15,6 +15,9 @@ pub mod kvm_manager;
 pub mod trigger_latency;
 pub mod state_saver;
 pub mod renderer;
+pub mod window_surface;
+#[cfg(target_os = "macos")]
+mod mac_gl;
 pub mod overlay;
 pub mod network_status;
 pub mod cursor_dot;
@@ -64,7 +67,7 @@ pub use overlay::{BarHits, Overlay, ErrorState, FeedbackColor, FeedbackEvent, Os
 pub use network_status::NetworkFeedStatus;
 pub use app_menu::{AppMenuItem, AppMenuState};
 pub use feed_menu::{FeedInfo, FeedKind, FeedStatusEvent};
-pub use kvm_gesture::{KvmState, CtrlGestureDetector};
+pub use kvm_gesture::{KvmState, CtrlGestureDetector, HoldGesture};
 
 // Device event telemetry
 #[derive(Debug, Clone, PartialEq, Eq)]

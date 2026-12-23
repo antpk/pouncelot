@@ -1,0 +1,190 @@
+# Epic 1: Portable Code. Requirements and design: ../epic-portable-code.md
+# Each entry is one Qwen task unless it says otherwise.
+# 2-12 can be built and proven on Linux now; 1 and 13-16 need the owner's answer to D2.
+
+[[entry]]
+id = 1
+type = "spike"
+title = "Can we build for Windows from Linux?"
+description = "`make check-windows` with x86_64-pc-windows-gnullvm, clang, lld and MSYS2 CLANG64 files (pinned versions and checksums) in a cache folder. Answer how each build script finds its library and list every real compile error. Known traps: ffmpeg-sys-next compiles its check program for the host with the target's headers; CMake does not use pkg-config for OpenSSL and expat, so it needs a toolchain file or explicit paths; MSYS2's .pc files have a fixed prefix; bindgen needs the target and sysroot; PKG_CONFIG_ALLOW_CROSS must be set. Not a Qwen task."
+verify = "The real crates ffmpeg-next, openssl, opus and spice-client-glib link into one Windows program; the error list is in the research file; the Linux build is unchanged."
+covers = ["P1-REQ-01"]
+after = []
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Device claims without libc"
+description = "claims.rs uses std's file lock, and lock names are safe off Linux. About 100 lines, one file."
+verify = "Existing claim tests pass; new tests hold a raw flock and see Busy, and the other way round; Linux lock names and folder are unchanged; COM3 and a Windows device path give valid names."
+covers = ["P1-REQ-03"]
+invariants = ["INV-1"]
+after = []
+risk = "medium"
+
+[[entry]]
+id = 3
+type = "story"
+title = "One settings folder off Linux"
+description = "app_paths.rs: the folder choice as a pure function, POUNCELOT_HOME off Linux, claims folder, folder modes and carry-over only where they apply. About 150 lines, one file."
+verify = "Existing path and carry-over tests pass unchanged; the pure function is tested for all three systems."
+covers = ["P1-REQ-03", "P1-REQ-05"]
+invariants = ["INV-1"]
+after = [2]
+risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Private files in one place"
+description = "Move the private-file code of secret_store.rs and identity.rs into private_file.rs; off Unix it fails closed. About 200 lines, three files."
+verify = "Existing mode tests pass; file and folder modes on Linux are unchanged; no secret appears in any error."
+covers = ["P1-REQ-04"]
+invariants = ["INV-1", "INV-3"]
+after = [3]
+risk = "high"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Secret Service only on Linux"
+description = "The two D-Bus crates become Linux-only dependencies; elsewhere the keyring store answers that it does not work on this system yet. About 80 lines, secret_store.rs and Cargo.toml."
+verify = "Linux tests and Cargo.lock's Linux tree are unchanged; the message is tested."
+covers = ["P1-REQ-08"]
+invariants = ["INV-1", "INV-3", "INV-4"]
+after = [4]
+risk = "medium"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Neutral capture types in their own file"
+description = "Move TargetSpec, V4l2Controls, SupportedFormat, FrameSize, Fraction, flatten_modes, pixelformat_to_name and the constants it needs into capture_types.rs, re-exported."
+verify = "make ci-local passes; the diff shows moved lines, imports and visibility only."
+covers = ["P1-REQ-02"]
+invariants = ["INV-1"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 7
+type = "story"
+title = "V4L2 only on Linux"
+description = "Gate the module; new_v4l2, new_v4l2_with_config, new_auto and the mode query return a clear error elsewhere; the benchmark skips its device probe; cli_interface uses the neutral types. About 150 lines, three files."
+verify = "make ci-local passes; the error text is tested; a real-card test goes on the owner's list."
+covers = ["P1-REQ-02", "P1-REQ-08"]
+invariants = ["INV-1", "INV-4"]
+after = [6]
+risk = "medium"
+
+[[entry]]
+id = 8
+type = "story"
+title = "Incus says when it is not supported"
+description = "A separate error for systems without the bridge, which stops and says so instead of retrying. About 60 lines, error type and incus_wait.rs."
+verify = "The new error parks with its own text; a failed local socket on Linux still retries as before."
+covers = ["P1-REQ-08"]
+invariants = ["INV-1", "INV-4"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 9
+type = "story"
+title = "Window name and signals per system"
+description = "Gate winit's Wayland name call and the signal thread; drop windowing's unused glib dependency. About 40 lines, two source files."
+verify = "make ci-local passes; SIGTERM still closes the Linux app cleanly."
+covers = ["P1-REQ-06"]
+invariants = ["INV-1"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 10
+type = "story"
+title = "Temp, home and Incus folders per system"
+description = "The three /tmp fallbacks use the system's temp folder off Linux; the Incus settings folder and the screenshot folder no longer need HOME; error texts name the right setting. About 80 lines, four files, one line or two in each."
+verify = "make native-test passes; Linux still uses /tmp and the same texts."
+covers = ["P1-REQ-05"]
+invariants = ["INV-1"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Linux error numbers and advice stay on Linux"
+description = "device.rs reads Unix error numbers only on Unix; input_forwarder's group advice only on Linux. No protocol or worker code is touched. About 40 lines, two files."
+verify = "Existing tests pass; no change in input_forwarder outside error.rs."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1", "INV-2"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 12
+type = "story"
+title = "Unix-only tests are marked, and tests cannot reach real settings"
+description = "cfg(unix) on the tests named in the research file; carry_over.rs only on Linux; the VNC end-to-end tests also set POUNCELOT_HOME. About 60 lines, mechanical."
+verify = "The number of tests run on Linux is the same before and after."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1"]
+after = [3, 4]
+risk = "low"
+
+[[entry]]
+id = 13
+type = "story"
+title = "moonlight_sys builds for Windows"
+description = "build.rs links ws2_32 and winmm on Windows and pthread and m elsewhere, and gives CMake and bindgen what the spike found they need. About 60 lines."
+verify = "moonlight_sys's tests link for Windows; the Linux link line is unchanged."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1"]
+after = [1]
+risk = "medium"
+
+[[entry]]
+id = 14
+type = "story"
+title = "The whole workspace links for Windows"
+description = "Fix what the compiler still finds, in small steps. Then build the AppImage for the owner's list."
+verify = "make check-windows links every crate, tests included; make ci-local passes; the AppImage builds."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1"]
+after = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
+risk = "medium"
+
+[[entry]]
+id = 15
+type = "story"
+title = "The Windows check runs on pull requests"
+description = "A CI job runs make check-windows, with the downloaded files cached."
+verify = "A deliberate Windows-only compile error fails it locally; its run time is measured before the owner answers D4."
+covers = ["P1-REQ-07"]
+after = [14]
+hitl = true
+risk = "low"
+
+[[entry]]
+id = 16
+type = "story"
+title = "A macOS check for crates without C code"
+description = "make check-macos runs cargo check for pouncelot-config, remote_input, input_forwarder and device_manager on the Apple targets."
+verify = "It passes, and a deliberate Linux-only call in device_manager fails it."
+covers = ["P1-REQ-01"]
+after = [5, 11]
+hitl = true
+risk = "low"
+
+[[entry]]
+id = 17
+type = "story"
+title = "Texts name the right folder and say what is missing"
+description = "Off Linux the help, the example config and the start errors name the real settings folder and POUNCELOT_HOME (main.rs), the welcome page and settings say that capture cards do not work yet, and the benchmark does not call mock frames hardware."
+verify = "The texts are chosen by one tested function per system; Linux texts are unchanged."
+covers = ["P1-REQ-08"]
+invariants = ["INV-1"]
+after = [3, 7]
+risk = "low"

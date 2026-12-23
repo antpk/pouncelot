@@ -102,7 +102,7 @@ impl GameStreamBackend {
     /// generates an RSA key, which is why this only runs on worker threads.
     fn identity(&self) -> Result<ClientIdentity, String> {
         let Some(base_dir) = self.base_dir.as_ref() else {
-            return Err("could not determine the config directory (set $XDG_CONFIG_HOME)".to_string());
+            return Err(device_manager::app_paths::NO_CONFIG_DIR.to_string());
         };
         ClientIdentity::load_or_create(base_dir)
             .map_err(|e| format!("could not load the client identity from {}: {e}", base_dir.display()))
@@ -756,7 +756,7 @@ pub fn render_remote_editor(
                 } else {
                     format!("{current} (not on host)")
                 };
-                egui::ComboBox::from_id_salt("remote-editor-app-combo")
+                crate::settings_sections::combo_box("remote-editor-app-combo", s)
                     .selected_text(selected)
                     .width(380.0 * s)
                     .show_ui(ui, |ui| {
@@ -974,7 +974,7 @@ fn render_stream_settings(ui: &mut egui::Ui, s: f32, gs: &mut GameStreamConfig, 
             ui.label(egui::RichText::new("Resolution").size(20.0 * s));
             let shown = format!("{}×{}", gs.resolution.width, gs.resolution.height);
             let selected = if editor.custom_resolution { format!("Custom ({shown})") } else { shown };
-            egui::ComboBox::from_id_salt("remote-editor-resolution-combo")
+            crate::settings_sections::combo_box("remote-editor-resolution-combo", s)
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     for (w, h) in RESOLUTION_PRESETS {
@@ -1017,7 +1017,7 @@ fn render_stream_settings(ui: &mut egui::Ui, s: f32, gs: &mut GameStreamConfig, 
         .show(ui, |ui| {
             ui.label(egui::RichText::new("FPS").size(20.0 * s));
             let selected = if editor.custom_fps { format!("Custom ({})", gs.fps) } else { gs.fps.to_string() };
-            egui::ComboBox::from_id_salt("remote-editor-fps-combo")
+            crate::settings_sections::combo_box("remote-editor-fps-combo", s)
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     for fps in FPS_PRESETS {
@@ -1074,7 +1074,7 @@ fn render_stream_settings(ui: &mut egui::Ui, s: f32, gs: &mut GameStreamConfig, 
             });
             ui.end_row();
             ui.label(egui::RichText::new("Codec").size(20.0 * s));
-            egui::ComboBox::from_id_salt("remote-editor-codec-combo")
+            crate::settings_sections::combo_box("remote-editor-codec-combo", s)
                 .selected_text(codec_label(gs.codec))
                 .show_ui(ui, |ui| {
                     for codec in [

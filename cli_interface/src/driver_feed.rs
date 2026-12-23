@@ -397,7 +397,7 @@ pub fn spice_login_outcome(
 /// retries a flaky store instead of parking on "missing password".
 ///
 /// `load` is injected so the fallback order can be tested with a fake
-/// backend; production passes the real [`device_manager::SecretStore`].
+/// backend; production passes [`load_stored_password`].
 pub fn load_password_fallback(
     configured: SecretStoreKind,
     id: &str,
@@ -420,6 +420,24 @@ pub fn load_password_fallback(
         Ok(None) => first_error.map_or(Ok(None), Err),
         Err(e) => Err(e),
     }
+}
+
+/// Whether a test moved the settings folder, and with it the file store.
+#[cfg(test)]
+pub static TEST_SETTINGS_FOLDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The password for `id` in the real `kind` store. In this crate's tests the
+/// system's own store is always empty, and so is the file store until a test
+/// moves the settings folder: no test can reach the user's passwords.
+pub fn load_stored_password(
+    kind: SecretStoreKind,
+    id: &str,
+) -> Result<Option<Password>, SecretError> {
+    #[cfg(test)]
+    if kind == SecretStoreKind::Keyring || !TEST_SETTINGS_FOLDER.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(None);
+    }
+    device_manager::SecretStore::new(kind)?.load(id)
 }
 
 /// Which liveness signal describes the current feed's session (story 9.2

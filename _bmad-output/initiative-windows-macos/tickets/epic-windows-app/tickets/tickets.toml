@@ -1,0 +1,130 @@
+# Epic 2: Windows App. Requirements and design: ../epic-windows-app.md
+
+[[entry]]
+id = 1
+type = "story"
+title = "Pouncelot starts on Windows and shows a VNC machine"
+description = "A folder build that starts in the w11 VM, shows the welcome page, and watches and controls a VNC server without a password (passwords come with 2 and 10)."
+verify = "In the VM: first start, add a VNC source, type, click, restart from the settings panel, open a second window, close. Then the owner tries it on a real PC."
+covers = ["P2-REQ-01", "P2-REQ-02"]
+invariants = ["INV-4", "INV-5"]
+# needs the owner's answer to D3
+after = ["1.14", 9]
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Passwords in Credential Manager"
+description = "secret_store picks the store crate of the system; the error texts and the settings panel name it correctly. Until then a missing store looks temporary: the feed retries for ever instead of asking for a password (driver_feed.rs store_failed_action), and Remove password always reports a failure."
+verify = "Round trip in the VM; the panel names the right store; a source without a password shows Password needed; Remove password succeeds; no test can reach the real store (vnc_e2e.rs falls back to it); Linux tests unchanged."
+covers = ["P2-REQ-03"]
+invariants = ["INV-1", "INV-3"]
+after = [1]
+risk = "medium"
+
+[[entry]]
+id = 3
+type = "story"
+title = "GameStream on Windows"
+description = "Pair, watch, control and hear a Sunshine host."
+verify = "The owner pairs with a PIN and checks picture, sound, input and reconnect."
+covers = ["P2-REQ-02"]
+invariants = ["INV-3", "INV-5"]
+# needs 10: the pairing key is a private file
+after = [1, 10]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "SPICE on Windows"
+description = "Watch and control a SPICE server, with password and TLS."
+verify = "From the VM to a local QEMU: password, wrong password, TLS, wrong certificate, reconnect, keys and pointer."
+covers = ["P2-REQ-04"]
+invariants = ["INV-3", "INV-5"]
+after = [1]
+risk = "medium"
+
+[[entry]]
+id = 5
+type = "spike"
+title = "How does Windows carry an Incus screen?"
+description = "Decide between a checked loopback pair handed to spice-gtk and a Windows Unix socket."
+verify = "All channels (picture, pointer, keys) work against a fake Incus server in the VM; a foreign program that connects first is dropped."
+covers = ["P2-REQ-05"]
+invariants = ["INV-3"]
+after = [4]
+risk = "high"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Incus VMs on Windows"
+description = "Build the bridge the spike chose in place of the stub."
+verify = "The bridge tests, rewritten to run without Unix sockets, pass on both systems; the owner watches a VM boot."
+covers = ["P2-REQ-05"]
+invariants = ["INV-1", "INV-3"]
+after = [5]
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 7
+type = "story"
+title = "System keys go to the source"
+description = "A keyboard hook behind InhibitBackend, active only while KVM is on and the window has focus."
+verify = "Alt+Tab and the Windows key reach the source; losing focus, turning KVM off or a crash gives them back at once."
+covers = ["P2-REQ-06"]
+invariants = ["INV-5"]
+after = [1]
+hitl = true
+risk = "high"
+
+[[entry]]
+id = 8
+type = "story"
+title = "A Windows package"
+description = "One make target gives a zip with the DLLs that are really used, licences and the icon."
+verify = "It runs on a clean Windows without MSYS2, and ignores GStreamer plugins installed by other programs; the size and DLL list are recorded."
+covers = ["P2-REQ-07"]
+after = [3, 4]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 9
+type = "story"
+title = "The tests pass on Windows"
+description = "Run the test suite in the w11 VM and fix or adapt what fails. Known: claims.rs reads a locked file, app_paths.rs expects ~/.config, pouncelot-config uses /tmp/ca.pem as an absolute path."
+verify = "All tests that apply to Windows pass there, the skipped ones are listed with a reason, and the VM's real Pouncelot folder is untouched."
+covers = ["P2-REQ-01"]
+invariants = ["INV-1"]
+# needs the owner's answer to D3
+after = ["1.14"]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 10
+type = "story"
+title = "Private files on Windows"
+description = "private_file.rs creates files with an owner-only access list and refuses wider ones. Until then GameStream makes a new RSA key on every retry before the save is refused (identity.rs), and a failed password save shows no reason."
+verify = "In the VM a second user cannot read the password file or the GameStream key; a file with wider rights is refused; a refused key save stops the feed instead of retrying; a failed password save shows its reason."
+covers = ["P2-REQ-03"]
+invariants = ["INV-3"]
+after = [9]
+risk = "high"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Hold a key to take control, and buttons for Control and Quit"
+description = "Asked for by the owner on 2026-12-23, for all systems and before 2. Holding Right Ctrl for one second (time configurable) replaces the triple press; both mouse buttons and the triple press stay as choices. The top bar gets Control and Quit. Design: story-hold-to-control-plan.md."
+verify = "Detector, config, live apply and bar tests; the owner tries all three gestures and both buttons on Linux and in the VM."
+covers = ["P2-REQ-02"]
+invariants = ["INV-1"]
+hitl = true
+risk = "medium"

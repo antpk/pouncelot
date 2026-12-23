@@ -196,6 +196,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "apple-native-keyring-store"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02e465454e78fda6f7cd9dab7eb47518ca28c59b1bc392ca865af61452741dd3"
+dependencies = [
+ "keyring-core",
+ "log",
+ "security-framework",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -536,6 +547,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "bytes"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -680,6 +697,7 @@ dependencies = [
  "gamestream_client",
  "incus_client",
  "input_forwarder",
+ "libc",
  "log",
  "moonlight_sys",
  "pouncelot-config",
@@ -698,6 +716,7 @@ dependencies = [
  "url",
  "vnc_client",
  "windowing",
+ "windows-sys 0.61.2",
  "winit",
 ]
 
@@ -1038,6 +1057,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 name = "device_manager"
 version = "0.1.0"
 dependencies = [
+ "apple-native-keyring-store",
  "dirs",
  "keyring-core",
  "libc",
@@ -1045,10 +1065,13 @@ dependencies = [
  "pouncelot-config",
  "rand",
  "secret-service",
+ "security-framework",
  "serde",
  "serde_yaml_ng",
  "tempfile",
  "thiserror 2.0.18",
+ "windows-native-keyring-store",
+ "windows-sys 0.61.2",
  "zbus-secret-service-keyring-store",
  "zeroize",
 ]
@@ -1587,6 +1610,7 @@ version = "0.1.0"
 dependencies = [
  "core_pipeline",
  "crossbeam",
+ "device_manager",
  "ffmpeg-next",
  "ffmpeg-sys-next",
  "log",
@@ -2928,6 +2952,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-open-gl",
 ]
 
 [[package]]
@@ -3151,6 +3176,15 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-open-gl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecc7fd7519a189d9ba9ed9de51af81e41d096aea1d08cca59fd9d8c65d8f585"
+dependencies = [
+ "objc2 0.6.4",
 ]
 
 [[package]]
@@ -5502,11 +5536,13 @@ dependencies = [
  "epaint",
  "futures",
  "gamestream_client",
- "glib",
+ "glow",
  "incus_client",
  "input_forwarder",
  "log",
  "notify",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "png",
  "pouncelot-config",
  "remote_input",
@@ -5600,6 +5636,18 @@ name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-native-keyring-store"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "063426e76fdec7438d56bb777f67e318a84a25c707b07e575cb8b78e10c028f8"
+dependencies = [
+ "byteorder",
+ "keyring-core",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "windows-numerics"

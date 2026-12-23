@@ -62,6 +62,9 @@ pub enum ApiError {
     /// No local socket could be given to the source (plan rows O7, O8).
     #[error("could not be given a local socket")]
     LocalSocket,
+    /// This system has no way yet to carry a console to the SPICE library.
+    #[error("not supported on this system yet")]
+    Unsupported,
 }
 
 /// The body of a console request: a VGA console, sized by the server.

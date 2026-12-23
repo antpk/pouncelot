@@ -1,80 +1,60 @@
-# Arch Linux base: SteamOS (the target machine) is Arch-based, and Arch ships
-# the same FFmpeg 9.x (libavcodec.so.63) that ffmpeg-next 9.1 binds against.
-# The previous Debian trixie image only had FFmpeg 7.1.
-# Pinned: the AppImage does not bundle glibc, so the build must never link a
-# newer glibc than the SteamOS target ships. Both the base image (digest) and
-# the package set (Arch Linux Archive snapshot) are frozen; bump them together,
-# deliberately, after checking the target's glibc (`ldd --version`).
-# Snapshot 2026-12-16: glibc 2.44, FFmpeg 9.1 (libavcodec.so.63).
-FROM docker.io/library/archlinux:base-devel@sha256:3dde0fca7dc76d464db92f9efeeb5a2d0559719c94b7dbb646b52f73fc1bff5e AS base
-ARG ARCH_SNAPSHOT=2026/12/16
-RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+# Ubuntu 22.04 base: the AppImage does not bundle glibc, so it runs only where
+# glibc is at least as new as here (2.35). An old base makes one AppImage run
+# on Ubuntu 22.04, Debian 12, Fedora, SteamOS and everything newer. Do not move
+# to a newer base without a reason: scripts/build-appimage.sh fails when a
+# bundled file needs a newer glibc than GLIBC_LIMIT there.
+# What Ubuntu has too old (FFmpeg, dav1d, spice-gtk) is built from source.
+FROM docker.io/library/ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591 AS base
+ENV DEBIAN_FRONTEND=noninteractive
+# glib to zlib is what the SPICE library and FFmpeg need; the X11 and Mesa
+# packages are for the tests that open windows.
+RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates clang cmake curl file git libclang-dev patchelf \
+    pkg-config python3 xz-utils \
+    libasound2-dev libexpat1-dev libssl-dev libudev-dev \
+    libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+    libjpeg-turbo8-dev libjson-glib-dev liblz4-dev libpixman-1-dev \
+    zlib1g-dev \
+    libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev \
+    libegl1 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers xauth xvfb \
+    && rm -rf /var/lib/apt/lists/*
 
-# The archive is slow at times and drops connections. Packages that did arrive
-# stay in pacman's cache, so each try only fetches what is still missing.
-COPY scripts/pacman-retry.sh /usr/local/bin/pacman-retry
-
-# System dependencies for building Rust crates and video processing.
-# Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs.
-# gst-plugins-base-libs, json-glib, pixman, libjpeg-turbo, lz4 and spice-protocol
-# are what the SPICE library built below needs.
-RUN bash /usr/local/bin/pacman-retry -Syu --noconfirm --needed \
-    pkgconf \
-    cmake \
-    git \
-    openssl \
-    expat \
-    opus \
-    ffmpeg \
-    wayland \
-    libx11 \
-    libxcb \
-    mesa \
-    glib2 \
-    libxkbcommon \
-    libxkbcommon-x11 \
-    alsa-lib \
-    xorg-server-xvfb \
-    clang \
-    gtk4 \
-    libsoup3 \
-    gst-plugins-base-libs \
-    json-glib \
-    pixman \
-    libjpeg-turbo \
-    lz4 \
-    spice-protocol \
-    systemd-libs \
-    v4l-utils \
-    rustup \
-    patchelf \
-    file \
-    && pacman -Scc --noconfirm
-
-# The SPICE client library, built from source without the parts Pouncelot does
-# not use (spike 10.1). A stage of its own: to change the base image, give this
-# stage the build tools and libraries scripts/build-spice-gtk.sh lists.
-FROM base AS spice-gtk
-RUN bash /usr/local/bin/pacman-retry -Syu --noconfirm --needed glib2-devel meson ninja python-pyparsing \
-    && pacman -Scc --noconfirm
-COPY scripts/build-spice-gtk.sh /tmp/build-spice-gtk.sh
+# FFmpeg and the SPICE client library, built without the parts Pouncelot does
+# not use. A stage of its own, so their build tools stay out of the image.
+FROM base AS libraries
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    meson nasm ninja-build perl python3-pyparsing python3-six \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/build-ffmpeg.sh /tmp/
+RUN bash /tmp/build-ffmpeg.sh /opt/ffmpeg
+COPY scripts/build-spice-gtk.sh /tmp/
 RUN bash /tmp/build-spice-gtk.sh /opt/spice-gtk
 
 FROM base
-COPY --from=spice-gtk /opt/spice-gtk /opt/spice-gtk
-# pkg-config finds it for cargo, and the loader finds it for the tests and for
-# linuxdeploy.
-ENV PKG_CONFIG_PATH=/opt/spice-gtk/lib/pkgconfig \
-    LD_LIBRARY_PATH=/opt/spice-gtk/lib
+COPY --from=libraries /opt/ffmpeg /opt/ffmpeg
+COPY --from=libraries /opt/spice-gtk /opt/spice-gtk
+# pkg-config finds them for cargo, and the loader finds them for the tests and
+# for linuxdeploy.
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig:/opt/spice-gtk/lib/pkgconfig:/opt/spice-gtk/share/pkgconfig \
+    LD_LIBRARY_PATH=/opt/ffmpeg/lib:/opt/spice-gtk/lib
 
-# Rust toolchain pinned to the version the Debian image used (rust:1.95).
+# The target folder is the container's own: programs that a native build left
+# in target/ need this computer's newer glibc and would not start in here.
 # CARGO_HOME stays at /usr/local/cargo so the Makefile's registry/git volume
 # mounts keep working unchanged.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH
-RUN rustup default 1.95 \
-    && rustup component add clippy rustfmt
+    PATH=/usr/local/cargo/bin:$PATH \
+    CARGO_TARGET_DIR=/app/target/container
+ARG RUSTUP=1.28.2
+ARG RUSTUP_SHA256=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
+RUN curl -fsSL --retry 3 -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP}/x86_64-unknown-linux-gnu/rustup-init" \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95 --component clippy --component rustfmt \
+    && rm /tmp/rustup-init
 
 WORKDIR /app
 

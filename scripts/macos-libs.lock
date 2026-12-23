@@ -1,0 +1,8 @@
+# What scripts/build-macos-libs.sh downloads for a Mac. File, SHA-256, address.
+# OpenSSL and CMake match the checksums their makers publish. FFmpeg, NASM and
+# pkgconf publish none; theirs were read from their servers on 2026-12-23.
+cmake-4.5.2-macos10.10-universal.tar.gz 76ab4021162ded9a4eb87d6141230b294a6d3fdee536adc0498904a82344bc80 https://github.com/Kitware/CMake/releases/download/v4.5.2
+ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 https://ffmpeg.org/releases
+nasm-3.02-macosx.zip 4c1bbb09853f5f5ffc9b7832cbc9366c4761bc79ce7ffb148b0e427e5f3fa114 https://www.nasm.us/pub/nasm/releasebuilds/3.02/macosx
+openssl-4.1.1.tar.gz cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62 https://github.com/openssl/openssl/releases/download/openssl-4.1.1
+pkgconf-3.0.11.tar.xz d0cd841bc8e55b9da888106c00dc256d05b7d1d8e5a46f4be4eb4c5125bd2dc4 https://distfiles.ariadne.space/pkgconf

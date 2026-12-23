@@ -68,12 +68,32 @@ fn main() {
     probe_and_link("openssl");
     probe_and_link("expat");
 
-    // enet and moonlight-common-c spawn threads and use libm; link them so
-    // the final binary resolves pthread_create/maths symbols on all targets.
-    println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=m");
+    // enet and moonlight-common-c use sockets, timers, threads and maths; link
+    // the system libraries that have them so the final binary resolves them.
+    let system_libs: &[&str] = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => &["ws2_32", "winmm"],
+        _ => &["pthread", "m"],
+    };
+    for lib in system_libs {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        link_apple_compiler_runtime();
+    }
 
     generate_bindings(&header, &out_dir);
+}
+
+/// nanors asks which vector instructions the processor has. On a Mac the
+/// answer comes from clang's own runtime library, which Rust leaves out.
+fn link_apple_compiler_runtime() {
+    let output = std::process::Command::new("clang")
+        .arg("-print-resource-dir")
+        .output()
+        .expect("clang, from Apple's command line tools, could not be run");
+    let folder = String::from_utf8_lossy(&output.stdout);
+    println!("cargo:rustc-link-search=native={}/lib/darwin", folder.trim());
+    println!("cargo:rustc-link-lib=static=clang_rt.osx");
 }
 
 /// Probe a system library with pkg-config and emit its link directives.

@@ -1,25 +1,30 @@
-name: Build AppImage
+name: Build downloads
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      only:
+        description: What to build
+        type: choice
+        options: [all, linux, windows, macos]
+        default: all
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-appimage:
-    name: Build AppImage (${{ matrix.arch }})
+  linux:
+    name: Linux AppImage
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64]
+    timeout-minutes: 60
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           submodules: recursive
 
@@ -33,50 +38,123 @@ jobs:
       - name: Build AppImage
         run: make appimage
 
-      - name: Upload AppImage artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: pouncelot-appimage-${{ matrix.arch }}
+          name: pouncelot-linux
           path: pouncelot-*-x86_64.AppImage
           retention-days: 30
 
-      - name: Generate SHA256 checksum
-        run: |
-          sha256sum pouncelot-*-x86_64.AppImage > pouncelot-checksums.sha256
-          echo "Checksum:"
-          cat pouncelot-checksums.sha256
+  windows:
+    name: Windows zip
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
+    # Built on Linux: Windows minutes cost more and nothing here needs Windows.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The tools of the day: they only build, nothing of them ships in the zip.
+    container: archlinux:base-devel
+    steps:
+      - name: Install the compilers
+        run: pacman -Syu --noconfirm --needed git clang lld llvm cmake nasm perl python rustup zstd
 
-      - name: Upload checksum file
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: pouncelot-checksums
-          path: pouncelot-checksums.sha256
+          submodules: recursive
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95 --profile minimal --target x86_64-pc-windows-gnullvm
+          rustup default 1.95
+
+      - name: Keep the downloaded Windows libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.windows-libs/packages
+          key: windows-libs-${{ hashFiles('scripts/windows-libs.lock') }}
+
+      # The tests are compiled as well, but they need Windows to run.
+      - name: Compile everything for Windows
+        env:
+          WINDOWS_LIBS_DIR: ${{ github.workspace }}/.windows-libs
+        run: |
+          git config --global --add safe.directory '*'
+          make check-windows
+
+      - name: Build the zip
+        env:
+          WINDOWS_LIBS_DIR: ${{ github.workspace }}/.windows-libs
+        run: make windows-zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pouncelot-windows
+          path: pouncelot-*-windows-x86_64.zip
           retention-days: 30
 
-  create-release:
+  macos:
+    name: Mac app (Apple processors)
+    # By hand and for releases only: Mac minutes count ten times.
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.only == 'all' || inputs.only == 'macos'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      POUNCELOT_DEV: ${{ github.workspace }}/.mac
+      POUNCELOT_JOBS: 3
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust
+        run: rustup toolchain install 1.95 --profile minimal && rustup default 1.95
+
+      - name: Keep the built libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.mac/libs
+          key: mac-libs-${{ runner.arch }}-${{ hashFiles('scripts/macos-libs.lock', 'scripts/build-macos-libs.sh') }}
+
+      - name: Run the tests
+        run: |
+          set -o pipefail
+          scripts/cargo-macos.sh test --locked --workspace --no-run 2>&1 | tee build.log
+          scripts/run-tests-macos.sh build.log
+
+      - name: Build Pouncelot.app
+        run: scripts/build-macos-app.sh
+
+      - name: Pack it, unpack it again and check it
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli_interface/Cargo.toml | head -1)"
+          zip="pouncelot-$version-macos-arm64.zip"
+          ditto -c -k --keepParent .mac/Pouncelot.app "$zip"
+          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
+          codesign --verify --strict "$RUNNER_TEMP/unpacked/Pouncelot.app"
+          "$RUNNER_TEMP/unpacked/Pouncelot.app/Contents/MacOS/pouncelot" --help | head -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pouncelot-macos
+          path: pouncelot-*-macos-arm64.zip
+          retention-days: 30
+
+  release:
     name: Create GitHub Release
-    needs: build-appimage
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download AppImage artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: pouncelot-appimage-x86_64
+          merge-multiple: true
 
-      - name: Download checksums
-        uses: actions/download-artifact@v4
-        with:
-          name: pouncelot-checksums
+      - name: Checksums
+        run: sha256sum pouncelot-* > pouncelot-checksums.sha256
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            pouncelot-*-x86_64.AppImage
-            pouncelot-checksums.sha256
+          files: pouncelot-*
           generate_release_notes: true
-          prerelease: false

@@ -7,7 +7,8 @@
 # one distribution, so the stage can move to another base image: it needs
 # meson, ninja, python-pyparsing, pod2man, a C compiler, curl, and the
 # development files of glib2, gstreamer (core, base), json-glib, openssl,
-# pixman, libjpeg, lz4 and spice-protocol.
+# pixman, libjpeg and lz4. spice-protocol, which is only headers, is fetched
+# here because distributions carry older ones.
 #
 # The distribution's own spice-gtk is not used: it links USB redirection,
 # smartcard, folder sharing and Kerberos libraries that Pouncelot never uses
@@ -19,16 +20,23 @@ set -euo pipefail
 PREFIX=${1:?usage: build-spice-gtk.sh <prefix>}
 VERSION=0.43
 SHA256=cee26e5b2d22909f35b40a94398d1e863ca3962ee46494ca97aab206abc3203b
+PROTOCOL=0.14.5
+PROTOCOL_SHA256=baf58449f6e89d19f475899ad5fb9196fdc46c03cc53233f4e39cf2978f9cff7
 URL="https://www.spice-space.org/download/gtk/spice-gtk-${VERSION}.tar.xz"
-
-# Arch keeps pod2man here, outside the default PATH.
-export PATH="$PATH:/usr/bin/core_perl"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 curl -fsSL --retry 3 -o spice-gtk.tar.xz "$URL"
 echo "${SHA256}  spice-gtk.tar.xz" | sha256sum -c -
+curl -fsSL --retry 3 -o spice-protocol.tar.xz \
+    "https://www.spice-space.org/download/releases/spice-protocol-${PROTOCOL}.tar.xz"
+echo "${PROTOCOL_SHA256}  spice-protocol.tar.xz" | sha256sum -c -
+tar xf spice-protocol.tar.xz
+meson setup protocol-build "spice-protocol-${PROTOCOL}" --prefix="$PREFIX"
+meson install -C protocol-build
+export PKG_CONFIG_PATH="$PREFIX/share/pkgconfig"
+
 tar xf spice-gtk.tar.xz
 cd "spice-gtk-${VERSION}"
 
