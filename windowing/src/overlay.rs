@@ -80,6 +80,13 @@ const OSD_TIMEOUT_MS: u64 = 3000;
 /// How long a transient centred notice (ticket 11) stays visible.
 const NOTICE_TIMEOUT_MS: u64 = 3000;
 
+/// How long the "Hold Esc to quit" notice stays visible.
+const QUIT_HINT_MS: u64 = 2000;
+
+/// How long a hold runs before its countdown appears, so that taps and
+/// shortcuts like Ctrl+C do not flash it.
+const COUNTDOWN_DELAY: Duration = Duration::from_millis(200);
+
 /// How long the notice after switching source stays visible (it fades like the OSD).
 const SOURCE_NOTICE_MS: u64 = 2000;
 
@@ -436,6 +443,52 @@ impl OsdInfo {
     }
 }
 
+/// What holding a key or the mouse buttons will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldAction {
+    Quit,
+    StartControl,
+    StopControl,
+}
+
+/// A hold in progress, for the countdown in the middle of the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldProgress {
+    pub action: HoldAction,
+    pub started: Instant,
+    /// How long it takes in all.
+    pub hold: Duration,
+}
+
+impl HoldProgress {
+    /// The countdown's text and how full its bar is (0..=1) at `now`; `None`
+    /// while the hold is too young to show.
+    fn countdown(&self, now: Instant) -> Option<(String, f32)> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed < COUNTDOWN_DELAY {
+            return None;
+        }
+        let what = match self.action {
+            HoldAction::Quit => "Quitting",
+            HoldAction::StartControl => "Control",
+            HoldAction::StopControl => "Stopping control",
+        };
+        // Rounded up: it says 0.0 only when the time is up.
+        let left = self.hold.saturating_sub(elapsed).as_millis().div_ceil(100);
+        let full = (elapsed.as_secs_f32() / self.hold.as_secs_f32()).min(1.0);
+        Some((format!("{what} in {}.{} s", left / 10, left % 10), full))
+    }
+
+    /// The bar's colour, in the family of the notice that follows.
+    fn color(&self) -> Color32 {
+        match self.action {
+            HoldAction::Quit => COLOR_ERROR,
+            HoldAction::StartControl => COLOR_OK,
+            HoldAction::StopControl => Color32::from_rgb(230, 160, 40),
+        }
+    }
+}
+
 /// The bottom-right notice saying what the new source allows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SourceNotice {
@@ -511,10 +564,12 @@ pub struct Overlay {
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
     /// `None` clears it. The capture thread owns the 3 s transient expiry.
     capture_problem: Option<String>,
-    /// Transient centred notice (ticket 11): text plus when it was shown.
-    /// Drawn while younger than [`NOTICE_TIMEOUT_MS`], e.g. "Opening <name>
+    /// Transient centred notice (ticket 11): text, when it was shown and for
+    /// how many milliseconds, e.g. "Opening <name>
     /// in a new window" after picking a feeds-list row's new-window button.
-    notice: Option<(String, Instant)>,
+    notice: Option<(String, Instant, u64)>,
+    /// The hold in progress, if any.
+    hold_progress: Option<HoldProgress>,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
     /// KVM toggle flash — brief labelled pill at top-centre on state change.
@@ -567,6 +622,7 @@ impl Default for Overlay {
             modal_open: false,
             capture_problem: None,
             notice: None,
+            hold_progress: None,
             bar_pinned: false,
             kvm_toggle_flash: None,
             kvm_connection_status: None,
@@ -909,8 +965,23 @@ impl Overlay {
     /// Show a short centred notice (ticket 11) that disappears after
     /// [`NOTICE_TIMEOUT_MS`]. A newer notice replaces the current one.
     pub fn show_notice(&mut self, text: &str) {
-        self.notice = Some((text.to_string(), Instant::now()));
+        self.notice = Some((text.to_string(), Instant::now(), NOTICE_TIMEOUT_MS));
         self.state_generation += 1;
+    }
+
+    /// Say how to quit, after a tap of the quit key named `key`.
+    pub fn show_quit_hint(&mut self, key: &str) {
+        self.notice = Some((format!("Hold {key} to quit"), Instant::now(), QUIT_HINT_MS));
+        self.state_generation += 1;
+    }
+
+    /// Set the hold the countdown shows; `None` takes it away. Cheap to call
+    /// on every tick.
+    pub fn set_hold_progress(&mut self, progress: Option<HoldProgress>) {
+        if self.hold_progress != progress {
+            self.hold_progress = progress;
+            self.state_generation += 1;
+        }
     }
 
     /// Whether the transient notice is still on screen at `now`. Pure in
@@ -918,14 +989,14 @@ impl Overlay {
     fn notice_visible_at(&self, now: Instant) -> bool {
         self.notice
             .as_ref()
-            .map(|(_, shown)| now.saturating_duration_since(*shown) < Duration::from_millis(NOTICE_TIMEOUT_MS))
+            .map(|(_, shown, ms)| now.saturating_duration_since(*shown) < Duration::from_millis(*ms))
             .unwrap_or(false)
     }
 
     /// The transient notice currently showing, if any (ticket 11).
     pub fn notice(&self) -> Option<&str> {
         if self.notice_visible_at(Instant::now()) {
-            self.notice.as_ref().map(|(text, _)| text.as_str())
+            self.notice.as_ref().map(|(text, ..)| text.as_str())
         } else {
             None
         }
@@ -1011,6 +1082,7 @@ impl Overlay {
             || self.has_telemetry()
             || self.network_animation_live()
             || self.notice_visible_at(Instant::now())
+            || self.hold_progress.is_some()
             || self.source_notice_alpha(Instant::now()) > 0.0
     }
 
@@ -1076,10 +1148,15 @@ impl Overlay {
         // a `Foreground` layer would cover an open panel.
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("overlay")));
         self.render_not_live_dim(&p, viewport);
-        self.render_error_overlay(&p, viewport);
-        if self.no_sources {
+        // One text at a time in the middle: the countdown, then the
+        // transient notice, then everything that stays.
+        let now = Instant::now();
+        let countdown = self.hold_progress.and_then(|hold| Some((hold.countdown(now)?, hold.color())));
+        let centre_taken = countdown.is_some() || self.notice_visible_at(now);
+        self.render_error_overlay(&p, viewport, !centre_taken);
+        if self.no_sources && !centre_taken {
             self.render_no_sources(&p, viewport);
-        } else {
+        } else if !centre_taken {
             // Ticket 10: the centred capture-problem line. The "No sources"
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
@@ -1091,9 +1168,15 @@ impl Overlay {
         }
         // Ticket 11: the transient "Opening … in a new window" notice. Its own
         // layer in `Order::Tooltip` so it stays readable over an open panel.
-        self.render_notice(ctx, viewport);
+        if let Some(((text, full), color)) = countdown {
+            self.render_countdown(ctx, viewport, &text, full, color);
+        } else {
+            self.render_notice(ctx, viewport);
+        }
         self.render_instability_border(&p, viewport);
-        self.render_feed_flash(&p, viewport);
+        if !centre_taken {
+            self.render_feed_flash(&p, viewport);
+        }
         self.render_pulse(&p, viewport);
         let hits = self.render_top_bar(&p, viewport);
         self.render_toggle_indicator(&p, viewport);
@@ -1121,7 +1204,7 @@ impl Overlay {
     }
 
     /// Full-screen dim + red border + centred panel with the error message.
-    fn render_error_overlay(&self, p: &egui::Painter, viewport: Rect) {
+    fn render_error_overlay(&self, p: &egui::Painter, viewport: Rect, with_text: bool) {
         let error = self.get_error_state();
         if error == ErrorState::None {
             return;
@@ -1136,6 +1219,9 @@ impl Overlay {
             Stroke::new(4.0, COLOR_ERROR),
             StrokeKind::Inside,
         );
+        if !with_text {
+            return;
+        }
 
         // Centred panel with the error text.
         let text = error.to_string();
@@ -1223,15 +1309,15 @@ impl Overlay {
         p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
     }
 
-    /// Transient centred notice (ticket 11): drawn while younger than
-    /// [`NOTICE_TIMEOUT_MS`], then gone without a clear call. Painted on its
+    /// Transient centred notice (ticket 11): drawn until its time is over,
+    /// then gone without a clear call. Painted on its
     /// own `Order::Tooltip` layer so it stays readable over an open settings
     /// panel or welcome page (the overlay itself paints under them).
     fn render_notice(&self, ctx: &egui::Context, viewport: Rect) {
         if !self.notice_visible_at(Instant::now()) {
             return;
         }
-        let Some((text, _)) = self.notice.as_ref() else {
+        let Some((text, ..)) = self.notice.as_ref() else {
             return;
         };
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
@@ -1242,6 +1328,23 @@ impl Overlay {
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
         p.galley(center - galley.size() / 2.0, galley, OVERLAY_TEXT);
+    }
+
+    /// Centred countdown of the hold in progress, with a bar that fills. On
+    /// the notice's layer, and nearly opaque to be readable on any picture.
+    fn render_countdown(&self, ctx: &egui::Context, viewport: Rect, text: &str, full: f32, color: Color32) {
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
+        let s = ui_scale(viewport);
+        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
+        let (pad, gap, bar_height) = (26.0 * s, 16.0 * s, 10.0 * s);
+        let size = galley.size() + Vec2::new(0.0, gap + bar_height);
+        let inner = Rect::from_center_size(viewport.center(), size);
+        p.rect_filled(inner.expand(pad), OVERLAY_CORNER_RADIUS, LIST_PANEL_FILL);
+        p.galley(inner.min, galley, OVERLAY_TEXT);
+        let track = Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - bar_height), inner.max);
+        p.rect_filled(track, bar_height / 2.0, Color32::from_white_alpha(45));
+        let filled = track.with_max_x(track.min.x + (track.width() * full).max(bar_height));
+        p.rect_filled(filled, bar_height / 2.0, color);
     }
 
     /// Yellow border on all four edges when frame drops exceed threshold.
@@ -2125,6 +2228,47 @@ mod tests {
         // A newer notice replaces the current one.
         overlay.show_notice("Second notice");
         assert_eq!(overlay.notice(), Some("Second notice"));
+    }
+
+    #[test]
+    fn countdown_appears_after_a_moment_and_counts_down() {
+        let started = Instant::now();
+        let at = |action, ms| {
+            let hold = HoldProgress { action, started, hold: Duration::from_secs(1) };
+            hold.countdown(started + Duration::from_millis(ms))
+        };
+        assert_eq!(at(HoldAction::Quit, 199), None);
+        assert_eq!(at(HoldAction::Quit, 400), Some(("Quitting in 0.6 s".to_string(), 0.4)));
+        assert_eq!(at(HoldAction::StartControl, 401).map(|c| c.0).as_deref(), Some("Control in 0.6 s"));
+        assert_eq!(at(HoldAction::StopControl, 999).map(|c| c.0).as_deref(), Some("Stopping control in 0.1 s"));
+        assert_eq!(at(HoldAction::Quit, 1016), Some(("Quitting in 0.0 s".to_string(), 1.0)));
+    }
+
+    #[test]
+    fn countdown_has_the_middle_to_itself_and_repaints_until_cancelled() {
+        let mut overlay = Overlay::default();
+        overlay.set_no_sources(true);
+        assert!(!overlay.needs_repaint());
+        overlay.show_quit_hint("Esc");
+        assert_eq!(joined(&rendered_texts(&overlay)), "Hold Esc to quit");
+        let hold = HoldProgress {
+            action: HoldAction::Quit,
+            started: Instant::now() - Duration::from_millis(500),
+            hold: Duration::from_secs(5),
+        };
+        overlay.set_hold_progress(Some(hold));
+        assert!(joined(&rendered_texts(&overlay)).starts_with("Quitting in 4."));
+        assert_eq!(rendered_texts(&overlay).len(), 1);
+
+        overlay.notice = None;
+        assert!(overlay.needs_repaint());
+        let generation = overlay.state_generation;
+        overlay.set_hold_progress(Some(hold));
+        assert_eq!(overlay.state_generation, generation, "the same hold is no change");
+        overlay.set_hold_progress(None);
+        assert!(overlay.state_generation > generation, "one more frame takes it away");
+        assert!(!overlay.needs_repaint());
+        assert!(joined(&rendered_texts(&overlay)).starts_with("No sources"));
     }
 
     /// Task 1 (A1, A3): the not-live dim must land under an open settings

@@ -1,12 +1,12 @@
 //! KVM toggle-control gestures: hold Right Ctrl, hold both mouse buttons,
-//! or press Right Ctrl three times.
+//! or press Right Ctrl three times. And quitting: hold Esc or Q.
 //!
-//! [`HoldGesture`] tracks the two hold gestures with caller-supplied
+//! [`HoldGesture`] tracks everything that is held with caller-supplied
 //! timestamps — it never reads the clock, so tests drive it with synthetic
 //! times and the event loop supplies the real clock from its wake-up tick.
 //! [`CtrlGestureDetector`] tracks the triple-Ctrl press: three separate Ctrl
-//! key-down events within a configurable time window. Both toggle the KVM
-//! forwarding state (passive ↔ active) when their gesture completes.
+//! key-down events within a configurable time window. The control gestures
+//! toggle the KVM forwarding state (passive ↔ active) when their gesture completes.
 //!
 //! Auto-repeat events are ignored by both detectors — only distinct key-down
 //! presses advance the gesture.
@@ -136,20 +136,57 @@ pub(crate) fn sanitize_hold_seconds(secs: f64) -> f64 {
     }
 }
 
-/// Hold-to-toggle gesture detector: hold Right Ctrl or both mouse buttons
-/// for the configured time, then toggle KVM state.
+/// A key that quits when held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitKey {
+    Esc,
+    Q,
+}
+
+impl QuitKey {
+    /// The key's name as the notices show it.
+    pub fn name(self) -> &'static str {
+        match self {
+            QuitKey::Esc => "Esc",
+            QuitKey::Q => "Q",
+        }
+    }
+}
+
+/// What a hold does when its time is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Starts or stops control.
+    Control,
+    /// Closes the app.
+    Quit(QuitKey),
+}
+
+/// The hold in progress.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    what: Held,
+    started: Instant,
+    /// The time was up at the last poll; the next one fires.
+    due: bool,
+    /// The key held, by position: its release may type something else.
+    key: Option<KeyCode>,
+    /// Pointer position (physical pixels) where a mouse hold began.
+    start_pos: Option<(f32, f32)>,
+}
+
+/// Hold detector: Right Ctrl or both mouse buttons held for the configured
+/// time toggle KVM state, Esc or Q held as long quit. Only one hold runs at
+/// a time.
 ///
 /// A pure detector: every method takes the caller's `Instant`, so tests
 /// drive it with synthetic timestamps. `TripleRightCtrl` needs no hold
-/// tracking ([`CtrlGestureDetector`] handles it) and is ignored here.
+/// tracking ([`CtrlGestureDetector`] handles it), so only quitting is a hold
+/// then.
 pub struct HoldGesture {
     gesture: KvmGesture,
     hold: Duration,
-    started: Option<Instant>,
-    /// The hold time was up at the last poll; the next one fires.
-    due: bool,
-    /// Pointer position (physical pixels) where a mouse hold began.
-    start_pos: Option<(f32, f32)>,
+    running: Option<Hold>,
     left_down: bool,
     right_down: bool,
 }
@@ -161,9 +198,7 @@ impl HoldGesture {
         Self {
             gesture,
             hold: Duration::from_secs_f64(sanitize_hold_seconds(hold_seconds)),
-            started: None,
-            due: false,
-            start_pos: None,
+            running: None,
             left_down: false,
             right_down: false,
         }
@@ -189,17 +224,25 @@ impl HoldGesture {
         self.gesture
     }
 
-    /// Cancel an in-progress hold. The button flags stay: they mirror the
-    /// physical buttons, not the gesture.
-    pub fn cancel(&mut self) {
-        self.started = None;
-        self.due = false;
-        self.start_pos = None;
+    /// How long a hold takes.
+    pub fn hold_time(&self) -> Duration {
+        self.hold
+    }
+
+    /// The hold in progress and when it began.
+    pub fn running(&self) -> Option<(Held, Instant)> {
+        self.running.map(|hold| (hold.what, hold.started))
     }
 
     /// Whether the right mouse button is down.
     pub fn right_button_down(&self) -> bool {
         self.right_down
+    }
+
+    /// Cancel an in-progress hold. The button flags stay: they mirror the
+    /// physical buttons, not the gesture.
+    pub fn cancel(&mut self) {
+        self.running = None;
     }
 
     /// Full stop (window focus loss): cancel and forget the button flags.
@@ -209,39 +252,40 @@ impl HoldGesture {
         self.right_down = false;
     }
 
-    /// Feed a key event. `may_start` is whether a gesture may begin right
-    /// now (window focused, no list open, control available).
-    pub fn on_key(&mut self, code: Option<KeyCode>, pressed: bool, may_start: bool, now: Instant) {
-        match self.gesture {
-            KvmGesture::HoldRightCtrl => {
-                if pressed {
-                    if code == Some(KeyCode::ControlRight) {
-                        if may_start {
-                            self.started = Some(now);
-                            self.due = false;
-                        }
-                    } else {
-                        // Any other key press interrupts the hold.
-                        self.cancel();
-                    }
-                } else if code == Some(KeyCode::ControlRight) {
-                    // Letting go of Right Ctrl ends the hold; releases of
-                    // other keys do nothing.
-                    self.cancel();
-                }
+    fn start(&mut self, what: Held, key: Option<KeyCode>, start_pos: Option<(f32, f32)>, now: Instant) {
+        self.running = Some(Hold { what, started: now, due: false, key, start_pos });
+    }
+
+    /// Feed a key event. `may_start` is whether a control gesture may begin
+    /// right now (window focused, no list open, control available). A press
+    /// ends whatever was held. Returns the quit key this event let go of
+    /// before its hold fired: a tap.
+    pub fn on_key(&mut self, code: Option<KeyCode>, pressed: bool, may_start: bool, now: Instant) -> Option<QuitKey> {
+        if pressed {
+            self.cancel();
+            if self.gesture == KvmGesture::HoldRightCtrl && code == Some(KeyCode::ControlRight) && may_start {
+                self.start(Held::Control, code, None, now);
             }
-            KvmGesture::HoldMouseButtons => {
-                if pressed {
-                    // Any key press interrupts the mouse hold.
-                    self.cancel();
-                }
-            }
-            KvmGesture::TripleRightCtrl => {}
+            return None;
+        }
+        // Releases of other keys do nothing. A mouse hold has no key.
+        let hold = self.running.filter(|hold| hold.key == code && !hold.is_mouse_hold(self.gesture))?;
+        self.cancel();
+        match hold.what {
+            Held::Quit(key) => Some(key),
+            Held::Control => None,
         }
     }
 
+    /// Begin holding a quit key. The caller has fed the press to
+    /// [`Self::on_key`] and knows the key is free to quit.
+    pub fn start_quit(&mut self, key: QuitKey, code: Option<KeyCode>, now: Instant) {
+        self.start(Held::Quit(key), code, None, now);
+    }
+
     /// Feed a mouse button event. The button flags update for every
-    /// gesture; the gesture logic only runs for the mouse hold.
+    /// gesture. A press ends whatever was held; the second of left and right
+    /// going down begins the mouse hold.
     pub fn on_mouse_button(
         &mut self,
         button: MouseButton,
@@ -255,32 +299,16 @@ impl HoldGesture {
             MouseButton::Right => self.right_down = pressed,
             _ => {}
         }
-        match self.gesture {
-            KvmGesture::HoldMouseButtons => {
-                if pressed {
-                    if matches!(button, MouseButton::Left | MouseButton::Right) {
-                        // The second button down completes the gesture.
-                        if self.left_down && self.right_down && may_start {
-                            self.started = Some(now);
-                            self.due = false;
-                            self.start_pos = pos;
-                        }
-                    } else {
-                        // Any other button press interrupts the hold.
-                        self.cancel();
-                    }
-                } else if matches!(button, MouseButton::Left | MouseButton::Right) {
-                    // Letting go of either button ends the hold.
-                    self.cancel();
-                }
+        let left_or_right = matches!(button, MouseButton::Left | MouseButton::Right);
+        if pressed {
+            self.cancel();
+            let both = left_or_right && self.left_down && self.right_down;
+            if self.gesture == KvmGesture::HoldMouseButtons && both && may_start {
+                self.start(Held::Control, None, pos, now);
             }
-            KvmGesture::HoldRightCtrl => {
-                if pressed {
-                    // A mouse press interrupts the Ctrl hold.
-                    self.cancel();
-                }
-            }
-            KvmGesture::TripleRightCtrl => {}
+        } else if left_or_right && self.running.is_some_and(|hold| hold.is_mouse_hold(self.gesture)) {
+            // Letting go of either button ends the hold.
+            self.cancel();
         }
     }
 
@@ -293,34 +321,38 @@ impl HoldGesture {
     /// cares: moving farther than `max_distance` from where the hold began
     /// cancels it; a hold that began without position info adopts this one.
     pub fn on_pointer_moved(&mut self, pos: (f32, f32), max_distance: f32) {
-        if self.gesture != KvmGesture::HoldMouseButtons || self.started.is_none() {
+        let gesture = self.gesture;
+        let Some(hold) = self.running.as_mut().filter(|hold| hold.is_mouse_hold(gesture)) else {
             return;
-        }
-        match self.start_pos {
-            Some((sx, sy)) => {
-                let dx = pos.0 - sx;
-                let dy = pos.1 - sy;
-                if (dx * dx + dy * dy).sqrt() > max_distance {
-                    self.cancel();
-                }
-            }
-            None => self.start_pos = Some(pos),
+        };
+        let (sx, sy) = *hold.start_pos.get_or_insert(pos);
+        if (pos.0 - sx).hypot(pos.1 - sy) > max_distance {
+            self.cancel();
         }
     }
 
-    /// Check the hold time. Returns `true` ONCE when a hold reached its
-    /// time, and cancels — a new press is needed before it can fire again.
+    /// Check the hold time. Returns what was held ONCE when a hold reached
+    /// its time, and cancels — a new press is needed before it can fire again.
     ///
     /// The first poll past the time only marks the hold as due and the next
     /// one fires: after a blocked event loop the release may still be unread,
     /// and it is read between two polls.
-    pub fn poll(&mut self, now: Instant) -> bool {
-        if self.due {
+    pub fn poll(&mut self, now: Instant) -> Option<Held> {
+        let hold = self.running.as_mut()?;
+        if hold.due {
+            let what = hold.what;
             self.cancel();
-            return true;
+            return Some(what);
         }
-        self.due = self.started.is_some_and(|started| now.saturating_duration_since(started) >= self.hold);
-        false
+        hold.due = now.saturating_duration_since(hold.started) >= self.hold;
+        None
+    }
+}
+
+impl Hold {
+    /// Whether both mouse buttons are what is held.
+    fn is_mouse_hold(&self, gesture: KvmGesture) -> bool {
+        self.what == Held::Control && gesture == KvmGesture::HoldMouseButtons
     }
 }
 
@@ -501,9 +533,13 @@ mod tests {
         assert!(fires(&mut d, t + Duration::from_secs(7)));
     }
 
-    /// Whether the hold fires at `now`: due at one poll, fired at the next.
+    /// What fires at `now`: due at one poll, fired at the next.
+    fn fired(d: &mut HoldGesture, now: Instant) -> Option<Held> {
+        d.poll(now).or_else(|| d.poll(now))
+    }
+
     fn fires(d: &mut HoldGesture, now: Instant) -> bool {
-        d.poll(now) || d.poll(now)
+        fired(d, now).is_some()
     }
 
     #[test]
@@ -513,14 +549,81 @@ mod tests {
         press_ctrl(&mut d, true, t);
         // Drawing blocked the loop for two seconds; the poll comes first.
         let late = t + Duration::from_secs(2);
-        assert!(!d.poll(late));
+        assert_eq!(d.poll(late), None);
         d.on_key(Some(KeyCode::ControlRight), false, true, late);
-        assert!(!d.poll(late) && !d.poll(late));
+        assert_eq!(fired(&mut d, late), None);
         // Without a release it fires, and a new press starts from zero.
         press_ctrl(&mut d, true, t);
-        assert!(!d.poll(late) && d.poll(late));
+        assert_eq!((d.poll(late), d.poll(late)), (None, Some(Held::Control)));
         press_ctrl(&mut d, true, late);
-        assert!(!d.poll(late) && !d.poll(late));
+        assert_eq!(fired(&mut d, late), None);
+    }
+
+    #[test]
+    fn quit_keys_fire_after_the_hold_time_and_a_tap_is_reported() {
+        let t = base();
+        let ms = |ms| t + Duration::from_millis(ms);
+        for gesture in [KvmGesture::HoldRightCtrl, KvmGesture::HoldMouseButtons, KvmGesture::TripleRightCtrl] {
+            for (key, code) in [(QuitKey::Esc, Some(KeyCode::Escape)), (QuitKey::Q, Some(KeyCode::KeyA))] {
+                let start = || {
+                    let mut d = HoldGesture::new(gesture, 1.0);
+                    assert_eq!(d.on_key(code, true, true, t), None);
+                    d.start_quit(key, code, t);
+                    d
+                };
+                let mut d = start();
+                assert_eq!(fired(&mut d, ms(999)), None);
+                assert_eq!(fired(&mut d, ms(1000)), Some(Held::Quit(key)));
+                assert_eq!(d.on_key(code, false, true, ms(1100)), None, "no tap after it fired");
+
+                let mut d = start();
+                assert_eq!(d.on_key(Some(KeyCode::KeyX), false, true, ms(50)), None, "another key's release");
+                d.on_pointer_moved((500.0, 500.0), 12.0);
+                d.on_mouse_button(MouseButton::Left, false, None, true, ms(50));
+                assert_eq!(d.on_key(code, false, true, ms(100)), Some(key));
+                assert_eq!(fired(&mut d, ms(5000)), None);
+
+                // Whatever cancels the hold also makes its release no tap.
+                let cancels: [fn(&mut HoldGesture, Instant); 4] = [
+                    |d, now| assert_eq!(d.on_key(Some(KeyCode::KeyX), true, true, now), None),
+                    |d, now| d.on_mouse_button(MouseButton::Left, true, None, true, now),
+                    |d, _| d.on_wheel(),
+                    |d, _| d.reset(),
+                ];
+                for cancel in cancels {
+                    let mut d = start();
+                    cancel(&mut d, ms(100));
+                    assert_eq!(d.on_key(code, false, true, ms(200)), None);
+                    assert_eq!(fired(&mut d, ms(5000)), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_hold_runs_at_a_time() {
+        let t = base();
+        let half = t + Duration::from_millis(500);
+        let end = t + Duration::from_secs(1);
+        // Esc during a Right Ctrl hold: only quitting counts, from its press.
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        press_ctrl(&mut d, true, t);
+        d.on_key(Some(KeyCode::Escape), true, true, half);
+        d.start_quit(QuitKey::Esc, Some(KeyCode::Escape), half);
+        assert_eq!(d.running(), Some((Held::Quit(QuitKey::Esc), half)));
+        assert_eq!(d.on_key(Some(KeyCode::ControlRight), false, true, half), None);
+        assert_eq!(fired(&mut d, end), None);
+        // And the other way round.
+        press_ctrl(&mut d, true, end);
+        assert_eq!(d.running(), Some((Held::Control, end)));
+        assert_eq!(d.on_key(Some(KeyCode::Escape), false, true, end), None, "not a tap");
+        assert_eq!(fired(&mut d, end + Duration::from_secs(1)), Some(Held::Control));
+        // The mouse buttons take over from a quit key.
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        d.on_mouse_button(MouseButton::Left, true, None, true, t);
+        d.start_quit(QuitKey::Q, Some(KeyCode::KeyQ), t);
+        d.on_mouse_button(MouseButton::Right, true, None, true, half);
+        assert_eq!(d.running(), Some((Held::Control, half)));
     }
 
     #[test]
@@ -690,7 +793,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.cancel();
         assert!(d.left_down && d.right_down, "cancel keeps the physical button state");
-        assert!(d.started.is_none() && d.start_pos.is_none());
+        assert!(d.running.is_none());
         d.reset();
         assert!(!d.left_down && !d.right_down, "reset forgets the button flags");
     }

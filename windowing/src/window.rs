@@ -31,9 +31,9 @@ use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
 use crate::input_sink::{key_text, Ch9329Sink, InputSink, KeyText, SinkError};
-use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, HoldGesture, KvmState};
+use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, Held, HoldGesture, KvmState, QuitKey};
 use crate::kvm_manager::KvmManager;
-use crate::overlay::{BarHits, ErrorState, Overlay};
+use crate::overlay::{BarHits, ErrorState, HoldAction, HoldProgress, Overlay};
 use crate::renderer::Renderer;
 use crate::settings_panel::{self, ConfirmChoice, PanelAction, PanelKey, Section, SettingsPanel};
 use crate::shortcut_inhibit::ShortcutInhibit;
@@ -1631,6 +1631,7 @@ impl WindowManager {
         let modal_open = self.modal_open();
         let can_control = self.can_control();
         let kvm_active = self.kvm_active_state();
+        let hold_progress = self.hold_progress();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -1654,6 +1655,7 @@ impl WindowManager {
         // it here, the same way it learns the welcome state for no_sources.
         overlay.set_modal_open(modal_open);
         overlay.set_bar_pinned(self.list_menu.is_open());
+        overlay.set_hold_progress(hold_progress);
         // Last: it looks at the states pushed above.
         overlay.update_source_notice(kvm_active, Instant::now());
     }
@@ -2890,29 +2892,69 @@ impl WindowManager {
         self.focused && !self.list_open() && (self.kvm_active_state() || self.can_control())
     }
 
-    /// Check the hold-gesture timer; called from `about_to_wait`, which the
-    /// event loop runs on every ~16 ms wake-up. A completed hold flips the
-    /// KVM state. Returns true when a toggle happened.
-    fn poll_hold_gesture(&mut self, now: Instant) -> bool {
+    /// Whether a quit key may be held now: window focused, control off, no
+    /// list, panel or welcome page open, and no modifier held.
+    fn quit_hold_may_start(&self) -> bool {
+        self.focused
+            && !self.list_open()
+            && !self.kvm_active_state()
+            && self.input_manager.modifiers() == crate::input::ModifiersState::default()
+    }
+
+    /// The hold in progress, for the overlay's countdown.
+    fn hold_progress(&self) -> Option<HoldProgress> {
+        let (held, started) = self.hold_gesture.running()?;
+        let action = match held {
+            Held::Quit(_) => HoldAction::Quit,
+            Held::Control if self.kvm_active_state() => HoldAction::StopControl,
+            Held::Control => HoldAction::StartControl,
+        };
+        Some(HoldProgress { action, started, hold: self.hold_gesture.hold_time() })
+    }
+
+    /// Close the app the clean way.
+    fn request_shutdown(&self) {
+        if let Some(proxy) = &self.event_loop_proxy {
+            let _ = proxy.send_event(WindowCommand::Shutdown);
+        }
+    }
+
+    /// Check the hold timer; called from `about_to_wait`, which the event
+    /// loop runs on every ~16 ms wake-up. A completed hold flips the KVM
+    /// state or quits. Returns what was done, and keeps the overlay's
+    /// countdown current.
+    fn poll_hold_gesture(&mut self, now: Instant) -> Option<Held> {
+        let done = self.finish_hold(now);
+        let progress = self.hold_progress();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_hold_progress(progress);
+        }
+        done
+    }
+
+    fn finish_hold(&mut self, now: Instant) -> Option<Held> {
         if !self.focused || self.list_open() {
             // An open list cancels the hold (focus loss resets the detector
             // in set_focused); nothing toggles while either is the case.
             self.hold_gesture.cancel();
-            return false;
+            return None;
         }
-        if self.hold_gesture.poll(now) {
+        let held = self.hold_gesture.poll(now)?;
+        if let Held::Quit(key) = held {
+            info!("{} held - triggering graceful shutdown", key.name());
+            self.request_shutdown();
+        } else {
             let new_state = match self.get_kvm_state() {
                 KvmState::Passive => KvmState::Active,
                 KvmState::Active => KvmState::Passive,
             };
             // The source may have become view only during the hold.
             if new_state == KvmState::Active && !self.can_control() {
-                return false;
+                return None;
             }
             self.set_kvm_state(new_state);
-            return true;
         }
-        false
+        Some(held)
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -3759,8 +3801,6 @@ struct WindowAppHandler {
     /// The key that switched full screen and the time of its last event, until
     /// it is released (see [`Self::fullscreen_key_still_held`]).
     fullscreen_key_held: Option<(PhysicalKey, Instant)>,
-    /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
-    last_q_press: Instant,
     /// Set when a new capture frame was collected this tick; cleared by
     /// render() after the frame textures are uploaded. Re-renders that only
     /// repaint the overlay must NOT re-upload the (unchanged) frame textures.
@@ -3801,10 +3841,9 @@ impl WindowAppHandler {
             frame_dirty: false,
             egui_repaint_at: None,
             fullscreen_key_held: None,
-            last_q_press: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now), // Ensure first 'q' is never a double-tap
             new_frame_pending: false,
             // Start "stale" so the first overlay-driven redraw is not delayed
-            // by the throttle (same trick as last_q_press).
+            // by the throttle.
             // checked_sub: Instant subtraction panics if the monotonic clock is
             // younger than 10 s (autostart right after boot; panic = abort).
             last_overlay_redraw: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
@@ -4443,6 +4482,36 @@ impl WindowAppHandler {
         fires
     }
 
+    /// The quit leg of [`Self::handle_keyboard_input`]: a press of Esc (the
+    /// key) or Q (the typed letter) begins a hold that quits. Returns whether
+    /// the press was used.
+    fn quit_hotkey(&mut self, code: Option<winit::keyboard::KeyCode>, logical: &Key, now: Instant) -> bool {
+        let key = match logical {
+            _ if code == Some(winit::keyboard::KeyCode::Escape) => QuitKey::Esc,
+            Key::Character(ch) if ch.eq_ignore_ascii_case("q") => QuitKey::Q,
+            _ => return false,
+        };
+        if !self.wm.quit_hold_may_start() {
+            return false;
+        }
+        self.wm.hold_gesture.start_quit(key, code, now);
+        true
+    }
+
+    /// A quit key was let go of too early: Esc leaves full screen, anything
+    /// else says how to quit.
+    fn quit_key_tapped(&mut self, key: QuitKey) {
+        if tap_leaves_fullscreen(key, self.wm.is_fullscreen()) {
+            self.wm.toggle_fullscreen();
+        } else if let Some(overlay) = self.wm.overlay.as_mut() {
+            overlay.show_quit_hint(key.name());
+        }
+        self.frame_dirty = true;
+        if let Some(window) = &self.wm.window {
+            window.request_redraw();
+        }
+    }
+
     /// Whether this event is the full screen key still held from the press
     /// that switched it. Focus moves during the change and winit may then
     /// send its repeats as fresh presses, so the key does nothing until its
@@ -4482,9 +4551,7 @@ impl WindowAppHandler {
             Some(BarAction::Fullscreen) => self.wm.toggle_fullscreen(),
             Some(BarAction::Quit) => {
                 info!("Quit clicked in the top bar - triggering graceful shutdown");
-                if let Some(proxy) = &self.wm.event_loop_proxy {
-                    let _ = proxy.send_event(WindowCommand::Shutdown);
-                }
+                self.wm.request_shutdown();
             }
             None => return false,
         }
@@ -4743,20 +4810,24 @@ impl WindowAppHandler {
             return;
         }
 
-        // Hold gesture (Right Ctrl / both mouse buttons): every key feeds the
-        // detector, before anything else claims the event. The key is NOT
+        // Holds (Right Ctrl, both mouse buttons, a quit key): every key feeds
+        // the detector, before anything else claims the event. The key is NOT
         // consumed — Right Ctrl goes on to the target like any other key.
         let gesture_code = match event.physical_key {
             PhysicalKey::Code(code) => Some(code),
             PhysicalKey::Unidentified(_) => None,
         };
         let gesture_may_start = self.wm.hold_may_start();
-        self.wm.hold_gesture.on_key(
+        let tapped = self.wm.hold_gesture.on_key(
             gesture_code,
             event.state == winit::event::ElementState::Pressed,
             gesture_may_start,
             Instant::now(),
         );
+        if let Some(key) = tapped {
+            self.quit_key_tapped(key);
+            return;
+        }
 
         // The settings hotkey (default F12): opens the panel with KVM off;
         // with KVM on the key belongs to the target like F2/F3. Split into
@@ -4779,7 +4850,7 @@ impl WindowAppHandler {
         // is forwarding, the hotkeys belong to the target like every other
         // key — they only open a list with KVM off (they can still close an
         // open list). While a list is open every press is the list's: Escape
-        // closes it instead of quitting the app.
+        // closes it and does not begin to quit the app.
         if event.state == winit::event::ElementState::Pressed {
             let action = feed_menu::route_key(
                 hotkey,
@@ -4856,41 +4927,18 @@ impl WindowAppHandler {
         };
 
         // Local shortcuts fire only on key PRESS — a RELEASE must never re-trigger
-        // an action (one tap of Q used to trigger the double-tap quit) — and never
+        // an action — and never
         // while KVM is Active, so those keys reach the target instead.
         if local_shortcut_allowed(event.state, egui_wants_keyboard, kvm_is_active) {
+            if self.quit_hotkey(physical_key, &event.logical_key, Instant::now()) {
+                return;
+            }
             if let winit::keyboard::Key::Character(ch) = &event.logical_key {
-                // Double-tap 'Q' within 500ms → shutdown (backup quit method)
-                // Case-insensitive so Shift+Q also works.
-                if ch.eq_ignore_ascii_case("q") {
-                    let now = Instant::now();
-                    if now.duration_since(self.last_q_press) < Duration::from_millis(500) {
-                        info!("Double-tap Q detected - triggering graceful shutdown");
-                        if let Some(proxy) = &self.wm.event_loop_proxy {
-                            let _ = proxy.send_event(WindowCommand::Shutdown);
-                        }
-                        return;
-                    }
-                    self.last_q_press = now;
-                    debug!("Single Q press - waiting for double-tap (500ms window)");
-                    return;
-                }
                 // Ctrl+C to shutdown (when window has focus)
                 if ch.as_str() == "c" && self.wm.input_manager.modifiers().control_key() {
-                    if let Some(proxy) = &self.wm.event_loop_proxy {
-                        let _ = proxy.send_event(WindowCommand::Shutdown);
-                    }
+                    self.wm.request_shutdown();
                     return;
                 }
-            }
-
-            // Escape key → graceful shutdown (primary quit method)
-            if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::Escape)) {
-                info!("Escape key pressed - triggering graceful shutdown");
-                if let Some(proxy) = &self.wm.event_loop_proxy {
-                    let _ = proxy.send_event(WindowCommand::Shutdown);
-                }
-                return;
             }
 
             if let Some(code) = physical_key {
@@ -5481,10 +5529,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             self.frame_dirty = true;
         }
 
-        // Hold-gesture timer: the loop wakes every ~16 ms, so the hold time
-        // is checked here. A completed hold toggles KVM and repaints (the
-        // toggle pulse overlay).
-        if self.wm.poll_hold_gesture(Instant::now()) {
+        // Hold timer: the loop wakes every ~16 ms, so the hold time is
+        // checked here. A completed hold toggles KVM or quits, and repaints
+        // (the toggle pulse overlay).
+        if self.wm.poll_hold_gesture(Instant::now()).is_some() {
             self.frame_dirty = true;
         }
 
@@ -5782,6 +5830,12 @@ fn fullscreen_key_and_hint(input: &AppConfig) -> (Option<ParsedKey>, String) {
     }
 }
 
+/// Whether a tap of a quit key leaves full screen instead of explaining how
+/// to quit.
+fn tap_leaves_fullscreen(key: QuitKey, fullscreen: bool) -> bool {
+    key == QuitKey::Esc && fullscreen
+}
+
 /// Whether `code` is `key` with exactly the modifier the binding names held,
 /// and none when it names none (so Ctrl+F is not F).
 fn exact_key_match(
@@ -5813,7 +5867,7 @@ fn bar_action_at(hits: &BarHits, pos: egui::Pos2) -> Option<BarAction> {
 }
 
 /// Decide whether a keyboard event should trigger a local app shortcut
-/// (q double-tap quit, Ctrl+C, Escape, Ctrl+S screenshot, digit feed select,
+/// (holding Esc or Q to quit, Ctrl+C, Ctrl+S screenshot, digit feed select,
 /// Tab/Shift+Tab cycling).
 ///
 /// Local shortcuts fire only when:
@@ -7772,6 +7826,8 @@ mod tests {
 
     use crate::input_sink::fake::{Call, RecordingSink};
     use crate::input_sink::KeyText;
+    use crate::kvm_gesture::{Held, QuitKey};
+    use crate::overlay::HoldAction;
     use crate::settings_panel::{ConfirmChoice, Section};
     use pouncelot_config::KvmGesture;
     use remote_input::InputRegistry;
@@ -8833,13 +8889,119 @@ mod tests {
 
     /// Whether the hold fires at `now`: due at one poll, fired at the next.
     fn hold_fires(wm: &mut WindowManager, now: Instant) -> bool {
-        wm.poll_hold_gesture(now) || wm.poll_hold_gesture(now)
+        wm.poll_hold_gesture(now).or_else(|| wm.poll_hold_gesture(now)).is_some()
     }
 
     /// Hold Right Ctrl from `t` on.
     fn press_right_ctrl(wm: &mut WindowManager, t: Instant) {
         let may = wm.hold_may_start();
         wm.hold_gesture.on_key(Some(KeyCode::ControlRight), true, may, t);
+    }
+
+    fn letter(c: &str) -> winit::keyboard::Key {
+        winit::keyboard::Key::Character(c.into())
+    }
+
+    fn escape() -> winit::keyboard::Key {
+        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+    }
+
+    #[test]
+    fn holding_esc_or_a_typed_q_quits_and_a_tap_explains() {
+        let t = Instant::now();
+        // On AZERTY the letter Q is at the A position.
+        for (code, logical, key) in [
+            (KeyCode::Escape, escape(), QuitKey::Esc),
+            (KeyCode::KeyA, letter("q"), QuitKey::Q),
+            (KeyCode::KeyQ, letter("Q"), QuitKey::Q),
+        ] {
+            let mut app = app_with_bar();
+            app.wm.focused = true;
+            assert!(app.quit_hotkey(Some(code), &logical, t));
+            assert_eq!(app.wm.poll_hold_gesture(t + HOLD), None, "only due");
+            assert_eq!(app.wm.poll_hold_gesture(t + HOLD), Some(Held::Quit(key)));
+
+            assert!(app.quit_hotkey(Some(code), &logical, t));
+            let tapped = app.wm.hold_gesture.on_key(Some(code), false, true, t + HOLD / 2);
+            assert_eq!(tapped, Some(key));
+            app.quit_key_tapped(key);
+            let hint = format!("Hold {} to quit", key.name());
+            assert_eq!(app.wm.overlay.as_ref().and_then(|o| o.notice()), Some(hint.as_str()));
+            assert!(!hold_fires(&mut app.wm, t + HOLD + HOLD));
+        }
+        let mut app = app_with_bar();
+        app.wm.focused = true;
+        assert!(!app.quit_hotkey(Some(KeyCode::KeyQ), &letter("a"), t), "types another letter");
+        assert!(super::tap_leaves_fullscreen(QuitKey::Esc, true));
+        assert!(!super::tap_leaves_fullscreen(QuitKey::Esc, false));
+        assert!(!super::tap_leaves_fullscreen(QuitKey::Q, true));
+    }
+
+    #[test]
+    fn quit_keys_need_nothing_in_the_way() {
+        let t = Instant::now();
+        let blocked = |app: &mut WindowAppHandler, why: &str| {
+            assert!(!app.quit_hotkey(Some(KeyCode::Escape), &escape(), t), "{why}");
+            assert!(!app.quit_hotkey(Some(KeyCode::KeyQ), &letter("q"), t), "{why}");
+        };
+        let ready = || {
+            let mut app = app_with_bar();
+            app.wm.focused = true;
+            app
+        };
+        let mut app = ready();
+        app.wm.focused = false;
+        blocked(&mut app, "no focus");
+        let mut app = ready();
+        app.wm.kvm_active = true;
+        blocked(&mut app, "control on");
+        let mut app = ready();
+        app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+        blocked(&mut app, "list open");
+        let mut app = ready();
+        app.wm.open_settings_panel(Section::Sources);
+        blocked(&mut app, "settings panel");
+        let mut app = ready();
+        app.wm.show_welcome();
+        blocked(&mut app, "welcome page");
+        for held in [
+            winit::keyboard::ModifiersState::SHIFT,
+            winit::keyboard::ModifiersState::CONTROL,
+            winit::keyboard::ModifiersState::ALT,
+            winit::keyboard::ModifiersState::SUPER,
+        ] {
+            let mut app = ready();
+            app.wm.input_manager.update_modifiers(crate::input::ModifiersState::from_winit(&held));
+            blocked(&mut app, "modifier");
+        }
+        // A panel that opens during the hold ends it.
+        let mut app = ready();
+        assert!(app.quit_hotkey(Some(KeyCode::Escape), &escape(), t));
+        app.wm.open_settings_panel(Section::Sources);
+        assert!(!hold_fires(&mut app.wm, t + HOLD));
+        assert_eq!(app.wm.hold_gesture.running(), None);
+    }
+
+    #[test]
+    fn the_countdown_says_what_the_hold_does_and_goes_with_it() {
+        let t = Instant::now();
+        let mut app = app_with_bar();
+        app.wm.focused = true;
+        assert!(app.quit_hotkey(Some(KeyCode::Escape), &escape(), t));
+        let action = |wm: &WindowManager| wm.hold_progress().map(|p| p.action);
+        assert_eq!(action(&app.wm), Some(HoldAction::Quit));
+        app.wm.poll_hold_gesture(t);
+        assert!(app.wm.overlay.as_ref().is_some_and(|o| o.needs_repaint()), "no video needed");
+        app.wm.hold_gesture.on_wheel();
+        app.wm.poll_hold_gesture(t);
+        assert!(app.wm.overlay.as_ref().is_some_and(|o| !o.needs_repaint()), "gone after a cancel");
+
+        press_right_ctrl(&mut app.wm, t);
+        assert_eq!(action(&app.wm), Some(HoldAction::StartControl));
+        assert!(hold_fires(&mut app.wm, t + HOLD));
+        assert_eq!(action(&app.wm), None);
+        press_right_ctrl(&mut app.wm, t);
+        assert_eq!(action(&app.wm), Some(HoldAction::StopControl));
     }
 
     #[test]

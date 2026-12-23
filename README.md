@@ -525,9 +525,9 @@ podman run --rm -v "$PWD":/app:Z -v /dev/v4l:/dev/v4l:Z pouncelot-build cargo ru
 | `Tab` | Cycle to next feed |
 | `Shift+Tab` | Cycle to previous feed |
 | Mouse at screen edge | Trigger edge detection action (sidebar) |
-| `Escape` | Graceful exit (quit application) — primary quit method |
+| Hold `Esc` or `Q` | Quit. Hold for one second (`input.kvm_hold_seconds`); a countdown shows. A tap only says so, or leaves full screen (`Esc`) |
 | `F` | Full screen on/off (`input.fullscreen_key`); also a button and a double click on the top bar |
-| Double-tap `Q` | Graceful exit (quit application) within 500ms window — backup quit method |
+| `Ctrl+C` | Quit at once; also the Quit button on the top bar |
 
 ---
 

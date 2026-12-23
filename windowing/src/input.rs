@@ -14,7 +14,7 @@ use pouncelot_config::{CyclingConfig, NumericKeyConfig, PulseConfig};
 use winit::keyboard::KeyCode;
 
 /// Local modifier state — winit 0.30.13 in this build doesn't export it
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModifiersState {
     shift: bool,
     ctrl: bool,

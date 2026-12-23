@@ -957,9 +957,9 @@ pub struct InputConfig {
     /// versions — which refuse unknown fields — never see it.
     #[serde(default = "default_kvm_gesture", skip_serializing_if = "is_default_kvm_gesture")]
     pub kvm_gesture: KvmGesture,
-    /// Seconds a hold gesture must be held before control toggles, within
-    /// [`KVM_HOLD_SECONDS_RANGE`]. Defaults to 1.0; only the two hold
-    /// gestures use it. Skipped while default so older versions — which
+    /// Seconds a hold gesture must be held before control toggles, and Esc or
+    /// Q before the app quits, within [`KVM_HOLD_SECONDS_RANGE`]. Defaults to
+    /// 1.0; the triple press does not use it. Skipped while default so older versions — which
     /// refuse unknown fields — never see it.
     #[serde(
         default = "default_kvm_hold_seconds",

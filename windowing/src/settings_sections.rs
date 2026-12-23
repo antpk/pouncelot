@@ -640,18 +640,19 @@ pub fn render_input(
                         .size(21.0 * s)
                         .color(OVERLAY_TEXT_DIM),
                 );
-            } else {
-                ui.label(text(s, "Hold time"));
-                c |= ui
-                    .add(
-                        egui::DragValue::new(&mut config.input.kvm_hold_seconds)
-                            .range(KVM_HOLD_SECONDS_RANGE)
-                            .speed(0.1)
-                            .fixed_decimals(1)
-                            .suffix(" s"),
-                    )
-                    .changed();
+                ui.end_row();
             }
+            // Also how long Esc or Q is held to quit, so it always shows.
+            ui.label(text(s, "Hold time"));
+            c |= ui
+                .add(
+                    egui::DragValue::new(&mut config.input.kvm_hold_seconds)
+                        .range(KVM_HOLD_SECONDS_RANGE)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" s"),
+                )
+                .changed();
             ui.end_row();
 
             let e = &mut config.input.edge_detection;
