@@ -15,10 +15,10 @@ use remote_input::{InputSendError, InputSlot, PointerMode, RemoteInput};
 use spice_client::{SpiceError, SpiceProvider, SpiceTarget};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -1386,13 +1386,21 @@ fn m2_a_guest_without_a_tablet_gets_relative_motion() {
     assert_eq!(input_lines(&guest, from), Vec::<String>::new(), "a position moved the mouse");
 
     slot.try_send(gen, RemoteInput::Motion { dx: 5, dy: -3 }).expect("sent");
-    std::thread::sleep(Duration::from_millis(500));
-    let lines = input_lines(&guest, from);
     // The server may split the motion, so the sums count.
-    let sum = |axis: &str| -> i32 {
-        lines.iter().filter_map(|l| l.strip_prefix(axis)?.parse::<i32>().ok()).sum()
+    let sums = || {
+        let lines = input_lines(&guest, from);
+        let sum = |axis: &str| -> i32 {
+            lines.iter().filter_map(|l| l.strip_prefix(axis)?.parse::<i32>().ok()).sum()
+        };
+        (sum("REL 0 "), sum("REL 1 "))
     };
-    assert_eq!((sum("REL 0 "), sum("REL 1 ")), (5, -3), "{lines:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sums() != (5, -3) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Time for a motion too many to show up.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sums(), (5, -3), "{:?}", input_lines(&guest, from));
 }
 
 /// M6, M7: every button and the wheel arrive as themselves.
@@ -1457,6 +1465,87 @@ fn wait_online(provider: &mut SpiceProvider, slot: &InputSlot, gen: u64, mode: P
         let _ = provider.next_frame_rgba();
     }
     std::thread::sleep(KEYBOARD_SETTLE);
+}
+
+/// A TCP relay to `127.0.0.1:target` that can cut every connection.
+struct Relay {
+    port: u16,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Relay {
+    fn start(target: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the relay");
+        let port = listener.local_addr().expect("the relay's address").port();
+        let sockets = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&sockets);
+        // SPICE opens one connection per channel. The threads end with the test process.
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.expect("accept");
+                let server = connect(target, Duration::from_secs(5));
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let mut from = from.try_clone().expect("clone");
+                    let mut to = to.try_clone().expect("clone");
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                kept.lock().expect("relay lock").extend([client, server]);
+            }
+        });
+        Self { port, sockets }
+    }
+
+    /// Cut every open connection, as a pulled network cable would end.
+    fn cut(&self) {
+        for socket in self.sockets.lock().expect("relay lock").drain(..) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// R1 (task 6b): inputs held when the connection breaks are released, and
+/// the next connection on the same slot works.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn r1_a_broken_connection_leaves_nothing_held() {
+    let guest = Guest::start_with_devices(DEFAULT_SPICE_OPTIONS, TABLET);
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+    let relay = Relay::start(guest.spice_port);
+    let slot = Arc::new(InputSlot::new());
+    let gen = slot.begin_connection();
+    let mut provider = guest.connect_with_slot(relay.port, Arc::clone(&slot), gen);
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+
+    for message in [
+        RemoteInput::Key { code: 0x1d, down: true },
+        RemoteInput::Key { code: 0x1e, down: true },
+        buttons(1),
+    ] {
+        slot.try_send(gen, message).expect("the online slot takes the press");
+    }
+    for press in ["KEY 29 1", "KEY 30 1", "KEY 272 1"] {
+        wait_for_serial(&guest, press, Duration::from_secs(5));
+    }
+
+    relay.cut();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_some() {
+        assert!(Instant::now() < deadline, "still online after the cut");
+        let _ = provider.next_frame_rgba();
+    }
+    let gen = slot.begin_connection();
+    let mut provider = guest.connect_with_slot(relay.port, Arc::clone(&slot), gen);
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+    for release in ["KEY 29 0", "KEY 30 0", "KEY 272 0"] {
+        wait_for_serial(&guest, release, Duration::from_secs(5));
+    }
+    send_and_expect(&guest, &slot, gen, &[(
+        &[RemoteInput::Key { code: 0x1f, down: true }, RemoteInput::Key { code: 0x1f, down: false }],
+        &["KEY 31 1", "KEY 31 0"],
+    )]);
 }
 
 /// R5 (task 6b): ReleaseAll lifts every held input on the live
