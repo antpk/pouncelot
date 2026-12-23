@@ -89,7 +89,7 @@ pub fn render_vnc_editor(
                 }
                 ui.end_row();
                 ui.label(egui::RichText::new("Login").size(20.0 * s));
-                egui::ComboBox::from_id_salt("vnc-editor-login-combo")
+                crate::settings_sections::combo_box("vnc-editor-login-combo", s)
                     .selected_text(login_label(vnc.login))
                     .show_ui(ui, |ui| {
                         for kind in login_kinds() {

@@ -1086,7 +1086,7 @@ impl SettingsPanel {
             ui.set_max_width(max_width);
             let full = self.report.restart.join(", ");
             ui.add(egui::Label::new(egui::RichText::new(text).size(20.0 * s).color(color)).truncate())
-                .on_hover_text(format!("Restart needed for: {full}"));
+                .on_hover_text(egui::RichText::new(format!("Restart needed for: {full}")).size(18.0 * s));
         });
     }
 

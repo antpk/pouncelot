@@ -354,7 +354,25 @@ fn error_line(ui: &mut egui::Ui, s: f32, message: &str) {
 /// checkbox and TextEdit widgets render at egui's tiny default sizes while
 /// the labels are large (the 1440p settings panel bug).
 pub(crate) fn apply_form_style(ui: &mut egui::Ui, s: f32) {
-    let style = ui.style_mut();
+    form_style(ui.style_mut(), s);
+}
+
+/// A drop-down list whose opened list is as large as the form around it.
+/// egui draws that list in a layer of its own with its small default style,
+/// so every drop-down must be made here.
+pub(crate) fn combo_box(id: &str, s: f32) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id).height(420.0 * s).popup_style(egui::style::StyleModifier::new(
+        move |style: &mut egui::Style| {
+            form_style(style, s);
+            // The flat rows of a menu, with the form's own padding.
+            let padding = style.spacing.button_padding;
+            egui::containers::menu::menu_style(style);
+            style.spacing.button_padding = padding;
+        },
+    ))
+}
+
+fn form_style(style: &mut egui::Style, s: f32) {
     style
         .text_styles
         .insert(egui::TextStyle::Body, FontId::proportional(21.0 * s));
@@ -612,7 +630,7 @@ pub fn render_input(
             ui.label(RichText::new("1\u{2013}9, 0 map to sources 1\u{2013}10").size(21.0 * s).color(OVERLAY_TEXT_DIM));
             ui.end_row();
             ui.label(text(s, "Start / stop control"));
-            egui::ComboBox::from_id_salt("settings-kvm-gesture")
+            combo_box("settings-kvm-gesture", s)
                 .selected_text(kvm_gesture_label(config.input.kvm_gesture))
                 .show_ui(ui, |ui| {
                     for gesture in [

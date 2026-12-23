@@ -51,6 +51,22 @@ fn render_scene_with(
     h: u32,
     extra: &mut dyn FnMut(&egui::Context),
 ) -> Vec<u8> {
+    render_scene_clicking(device, queue, overlay, list, w, h, None, extra)
+}
+
+/// [`render_scene_with`], with a left click at `click` once the layout is
+/// known; the picture is the one after it.
+#[allow(clippy::too_many_arguments)]
+fn render_scene_clicking(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    overlay: &Overlay,
+    list: Option<(ListKind, &[ListSection])>,
+    w: u32,
+    h: u32,
+    click: Option<egui::Pos2>,
+    extra: &mut dyn FnMut(&egui::Context),
+) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overlay-test-target"),
@@ -73,14 +89,29 @@ fn render_scene_with(
     let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
     // An egui Area spends its first frame measuring itself, so a list needs
     // more than one pass; texture uploads from every pass must be applied.
-    let passes = 3;
+    let passes = if click.is_some() { 8 } else { 3 };
     let mut last = None;
     for pass in 0..passes {
         let mut raw = egui::RawInput {
             screen_rect: Some(screen_rect),
-            time: Some(pass as f64),
+            // A press held for over 0.8 s is no click.
+            time: Some(pass as f64 * if click.is_some() { 0.2 } else { 1.0 }),
             ..Default::default()
         };
+        if let Some(pos) = click {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            match pass {
+                2 => raw.events.push(egui::Event::PointerMoved(pos)),
+                3 => raw.events.push(button(true)),
+                4 => raw.events.push(button(false)),
+                _ => {}
+            }
+        }
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
         let out = ctx.run_ui(raw, |ui| {
             let _ = overlay.render(ui.ctx());
@@ -976,6 +1007,37 @@ fn settings_input_section_reaches_pixels() {
     }
     assert!(cyan > 50, "capture field outline missing ({cyan})");
     assert!(red > 20, "conflict error missing ({red})");
+}
+
+/// The opened "Start / stop control" list. Writes `settings-list-open.png`.
+/// Its rows must be as large as the form: egui draws an opened list with its
+/// own small default style unless told otherwise.
+#[test]
+fn settings_open_list_uses_the_form_text_size() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping open list GPU render test");
+        return;
+    };
+    let config = pouncelot_config::AppConfig::default();
+    let mut panel = windowing::settings_panel::SettingsPanel::default();
+    panel.open(&config, windowing::settings_panel::Section::InputHotkeys);
+    let overlay = Overlay::default();
+    let data = render_scene_clicking(&device, &queue, &overlay, None, 1920, 1080, Some(egui::pos2(925.0, 504.0)), &mut |ctx| {
+        let _ = panel.render(ctx);
+    });
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("settings-list-open.png"), &data, 1920, 1080);
+    }
+    // The chosen row is blue; with egui's own style it is about 18 px high.
+    let row = (520..700)
+        .filter(|y| {
+            let i = ((y * 1920 + 1092) * 4) as usize;
+            data[i] < 40 && data[i + 1] > 60 && data[i + 2] > 100
+        })
+        .count();
+    assert!((28..=40).contains(&row), "opened list row is {row} px high");
 }
 
 /// Advanced section. Writes `settings-advanced.png`.

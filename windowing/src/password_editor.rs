@@ -643,7 +643,7 @@ pub fn render_password_section(
         .spacing([12.0 * s, 6.0 * s])
         .show(ui, |ui| {
             ui.label(egui::RichText::new("Store").size(20.0 * s));
-            egui::ComboBox::from_id_salt("password-editor-store-combo")
+            crate::settings_sections::combo_box("password-editor-store-combo", s)
                 .selected_text(store_label(*store))
                 .show_ui(ui, |ui| {
                     for kind in [SecretStoreKind::Keyring, SecretStoreKind::File] {

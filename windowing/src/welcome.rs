@@ -537,7 +537,7 @@ impl WelcomeScreen {
                 .size(18.0),
         );
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("welcome-remote-kind-combo")
+            crate::settings_sections::combo_box("welcome-remote-kind-combo", 1.0)
                 .selected_text(remote_kind_label(self.remote_kind))
                 .show_ui(ui, |ui| {
                     for kind in remote_kinds() {
