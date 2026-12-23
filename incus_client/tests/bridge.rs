@@ -1,5 +1,6 @@
-//! Bridge tests (story 2, task 2a) against the fake server; nothing
-//! here ever touches a real Incus server or the real config folder.
+//! Bridge tests (story 2, tasks 2a and 2b) against the fake server;
+//! nothing here ever touches a real Incus server or the real config
+//! folder.
 
 mod fake_incus;
 
@@ -188,6 +189,128 @@ fn the_folder_is_gone_after_the_bridge_is_dropped() {
     drop(bridge);
     assert!(!socket_path.exists(), "the socket is gone");
     assert!(!folder.exists(), "the folder is gone");
+}
+
+/// The server ends the control websocket; the open connection is cut
+/// at once and `has_ended` says so.
+#[test]
+fn the_server_ending_control_cuts_every_connection() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let mut stream = connect(&bridge);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("the read timeout");
+    fake.close_control();
+    assert_eq!(
+        stream.read(&mut [0u8; 16]).expect("the read within one second"),
+        0,
+        "the client reads the end"
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && !bridge.has_ended() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(bridge.has_ended(), "has_ended is set");
+}
+
+/// The socket and the bridge both go while messages still flow; every
+/// byte still arrives and the console is let go.
+#[test]
+fn dropping_while_messages_still_flow_loses_nothing() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    fake.set_data(DataMode::Record {
+        delay: Duration::from_millis(5),
+    });
+    let mut stream = connect(&bridge);
+    let mut expected = Vec::new();
+    for number in 0..40u8 {
+        let message = format!("message-{number}");
+        expected.extend_from_slice(message.as_bytes());
+        stream.write_all(message.as_bytes()).expect("the write");
+    }
+    // The socket goes, and the bridge goes at once with it.
+    drop(stream);
+    drop(bridge);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if fake.recorded() == expected && !fake.console_open() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the recorded bytes never arrived");
+}
+
+/// A client that never closes does not stop the drop; the console and
+/// the folder still go within two seconds.
+#[test]
+fn a_stuck_client_does_not_stop_the_drop() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let folder = bridge
+        .socket_path()
+        .parent()
+        .expect("the folder")
+        .to_path_buf();
+    let client = connect(&bridge);
+    let started = Instant::now();
+    drop(bridge);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the drop returns"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && (fake.console_open() || folder.exists()) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!fake.console_open(), "the console is let go");
+    assert!(!folder.exists(), "the folder is gone");
+    drop(client);
+}
+
+/// After the first bridge is dropped, the next one for the same VM
+/// opens within two seconds.
+#[test]
+fn the_next_bridge_opens_after_the_first_is_dropped() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let first = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let second = loop {
+        match Bridge::open_console(server_for(&fake), "default", "test-vm") {
+            Ok(bridge) => break bridge,
+            Err(_) => {
+                assert!(Instant::now() < deadline, "the next bridge never opens");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    drop(second);
+}
+
+/// A drop with no client connections returns within 300 milliseconds.
+#[test]
+fn a_drop_without_connections_returns_quickly() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let started = Instant::now();
+    drop(bridge);
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "the drop returns"
+    );
 }
 
 /// The client reads no pictures; its input still arrives, also what it

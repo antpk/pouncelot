@@ -1,10 +1,13 @@
 //! A private local socket that carries SPICE connections over the
-//! Incus websockets (epic-spice-sources, story 2; plan rows O8, O10).
+//! Incus websockets (epic-spice-sources, story 2; plan rows O7, O8, O10).
 //!
 //! [`Bridge::open`] opens one console and listens on a socket in a
 //! new private folder; every connection accepted there is carried over
 //! one data websocket of that console, and the control websocket stays
-//! open while the bridge lives.
+//! open while the bridge lives. When the server ends the control
+//! websocket, every connection is cut at once (plan row O7); dropping
+//! the bridge lets the connections finish what they hold, then cuts
+//! them, ends the runtime and removes the folder (plan row O8).
 
 use std::path::Path;
 
@@ -12,12 +15,18 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[cfg(unix)]
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::api::{ApiError, Server};
 
 #[cfg(unix)]
 use crate::api::{Console, Socket};
+
+#[cfg(unix)]
+use tokio::sync::watch;
 
 use crate::files::Remote;
 
@@ -31,20 +40,42 @@ const MAX_CHUNK: usize = 64 * 1024;
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 
+/// How far the bridge has come on its way to the end (plan row O8).
+/// The stages only ever move forward: Run, then Finish, then Cut.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    /// Normal: accept connections and carry them.
+    Run,
+    /// The bridge is dropped: channels finish what they hold.
+    Finish,
+    /// Everything stops at once; the control websocket gets a close.
+    Cut,
+}
+
 /// One open console carried over a private local socket. Dropping the
-/// bridge stops its runtime in the background and removes the folder;
-/// the orderly end (plan row O8) comes with a later task.
+/// bridge lets the connections finish what they hold, then cuts them,
+/// ends the runtime and removes the folder (plan row O8).
 #[cfg(unix)]
 pub struct Bridge {
     socket_path: PathBuf,
     /// Held so the folder is removed when the bridge is dropped.
-    #[allow(dead_code)]
-    folder: tempfile::TempDir,
+    folder: Option<tempfile::TempDir>,
     runtime: Option<tokio::runtime::Runtime>,
-    /// Held so the control websocket stays open while the bridge lives.
-    #[allow(dead_code)]
-    console: Arc<Console>,
+    /// The first error any data channel met, if one was met.
     error: Arc<Mutex<Option<ApiError>>>,
+    /// Set when the control websocket ended by itself (plan row O7).
+    ended: Arc<AtomicBool>,
+    /// Tells the tasks how far the end has come.
+    stage_tx: watch::Sender<Stage>,
+    /// The channel tasks still running; the end waits for zero.
+    running: Arc<AtomicUsize>,
+    /// One message when the accept loop has drained and stopped.
+    accept_done: Option<mpsc::Receiver<()>>,
+    /// One message when the last channel task ended.
+    chan_done: Option<mpsc::Receiver<()>>,
+    /// One message when the control task ended.
+    control_done: Option<mpsc::Receiver<()>>,
 }
 
 #[cfg(unix)]
@@ -81,30 +112,56 @@ impl Bridge {
             Err(_) => return Err(ApiError::Unreachable),
         };
         let error = Arc::new(Mutex::new(None));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (stage_tx, stage_rx) = watch::channel(Stage::Run);
+        let running = Arc::new(AtomicUsize::new(0));
+        let (accept_done_tx, accept_done) = mpsc::channel::<()>();
+        let (chan_done_tx, chan_done) = mpsc::channel::<()>();
+        let (control_done_tx, control_done) = mpsc::channel::<()>();
         let started = runtime.block_on(async {
-            let console = server.open_console(project, instance).await?;
+            let mut console = server.open_console(project, instance).await?;
             let (folder, socket_path) = make_folder()?;
             let listener = tokio::net::UnixListener::bind(&socket_path)
                 .map_err(|_| ApiError::LocalSocket)?;
+            // The control task owns the control websocket; when the
+            // server ends it, every channel is cut at once (plan row O7).
+            let control = console.take_control();
             let console = Arc::new(console);
             tokio::spawn(accept_loop(
                 listener,
-                Arc::clone(&console),
-                Arc::clone(&error),
-            ));
-            Ok::<(tempfile::TempDir, PathBuf, Arc<Console>), ApiError>((
-                folder,
-                socket_path,
                 console,
-            ))
+                Arc::clone(&error),
+                stage_rx.clone(),
+                Arc::clone(&running),
+                accept_done_tx,
+                chan_done_tx,
+            ));
+            if let Some(control) = control {
+                tokio::spawn(control_task(
+                    control,
+                    stage_tx.clone(),
+                    stage_rx,
+                    Arc::clone(&ended),
+                    control_done_tx,
+                ));
+            } else {
+                // Never met: a fresh console always has its control.
+                let _ = control_done_tx.send(());
+            }
+            Ok::<(tempfile::TempDir, PathBuf), ApiError>((folder, socket_path))
         });
         match started {
-            Ok((folder, socket_path, console)) => Ok(Bridge {
+            Ok((folder, socket_path)) => Ok(Bridge {
                 socket_path,
-                folder,
+                folder: Some(folder),
                 runtime: Some(runtime),
-                console,
                 error,
+                ended,
+                stage_tx,
+                running,
+                accept_done: Some(accept_done),
+                chan_done: Some(chan_done),
+                control_done: Some(control_done),
             }),
             Err(error) => {
                 runtime.shutdown_background();
@@ -126,14 +183,105 @@ impl Bridge {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.clone()
     }
+
+    /// Whether the control websocket ended by itself; every connection
+    /// was cut at once when it did (plan row O7).
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
 }
+
+/// How long the accept loop gets to drain what is queued (plan row O8).
+#[cfg(unix)]
+const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long the channels get to finish what they hold (plan row O8).
+#[cfg(unix)]
+const CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// How long the control websocket gets to answer its close (plan row O8).
+#[cfg(unix)]
+const CONTROL_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How long a drop waits for the end thread (plan row O8).
+#[cfg(unix)]
+const DROP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[cfg(unix)]
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
+        // Finish first: no channel is accepted after this point, and
+        // the stages never move back (plan row O8).
+        self.stage_tx
+            .send_modify(|stage| *stage = (*stage).max(Stage::Finish));
+        let mut ending = EndingRuntime(self.runtime.take());
+        let folder = self.folder.take();
+        let running = Arc::clone(&self.running);
+        let stage_tx = self.stage_tx.clone();
+        let accept_done = self.accept_done.take();
+        let chan_done = self.chan_done.take();
+        let control_done = self.control_done.take();
+        let (end_done_tx, end_done) = mpsc::channel::<()>();
+        let started = std::thread::Builder::new()
+            .name("incus-bridge-end".to_owned())
+            .spawn(move || {
+                // The accept loop drains what is queued before it stops;
+                // wait for that so the count below is complete.
+                if let Some(accept_done) = accept_done {
+                    let _ = accept_done.recv_timeout(ACCEPT_WAIT);
+                }
+                // The channels finish what they hold, for at most
+                // CHANNEL_WAIT; whatever is still carrying stops at Cut.
+                if let Some(chan_done) = chan_done {
+                    if running.load(Ordering::SeqCst) > 0 {
+                        let _ = chan_done.recv_timeout(CHANNEL_WAIT);
+                    }
+                }
+                stage_tx
+                    .send_modify(|stage| *stage = (*stage).max(Stage::Cut));
+                // The control websocket answers its close, for at most
+                // CONTROL_WAIT; the runtime ends whatever is left.
+                if let Some(control_done) = control_done {
+                    let _ = control_done.recv_timeout(CONTROL_WAIT);
+                }
+                ending.shutdown();
+                drop(folder);
+                let _ = end_done_tx.send(());
+            });
+        match started {
+            Ok(_) => {
+                // The end runs on its own thread; wait for it, for at
+                // most DROP_WAIT, and leave it to finish on its own.
+                let _ = end_done.recv_timeout(DROP_WAIT);
+            }
+            Err(_) => {
+                // The thread never started; the closure went with it,
+                // so the runtime shuts down without blocking.
+                log::debug!("the bridge end thread could not start");
+            }
+        }
+    }
+}
+
+/// The runtime on its way to the end thread. If the thread never
+/// starts, dropping this shuts the runtime down without blocking.
+#[cfg(unix)]
+struct EndingRuntime(Option<tokio::runtime::Runtime>);
+
+#[cfg(unix)]
+impl EndingRuntime {
+    /// Shuts the runtime down in the background, if it is still held.
+    fn shutdown(&mut self) {
+        if let Some(runtime) = self.0.take() {
             runtime.shutdown_background();
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EndingRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -166,38 +314,166 @@ fn make_folder() -> Result<(tempfile::TempDir, PathBuf), ApiError> {
     Ok((folder, socket_path))
 }
 
-/// Accepts connections until the runtime ends; each one gets its own
-/// task and its own data websocket.
+/// Accepts connections while the bridge runs; each one gets its own
+/// task and its own data websocket. When the stage moves on, the
+/// connections already queued still carry what their sockets hold, so
+/// they are drained before the loop stops.
 #[cfg(unix)]
 async fn accept_loop(
     listener: tokio::net::UnixListener,
     console: Arc<Console>,
     error: Arc<Mutex<Option<ApiError>>>,
+    stage_rx: watch::Receiver<Stage>,
+    running: Arc<AtomicUsize>,
+    accept_done_tx: mpsc::Sender<()>,
+    chan_done: mpsc::Sender<()>,
 ) {
+    use futures_util::future::{select, Either};
+    let mut drained = false;
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            break;
-        };
-        let console = Arc::clone(&console);
-        let error = Arc::clone(&error);
-        tokio::spawn(async move {
-            let channel = match console.open_channel().await {
-                Ok(channel) => channel,
-                Err(failed) => {
-                    // The first error of any channel decides the
-                    // status (plan row O10); later ones are dropped.
-                    let mut guard = error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.is_none() {
-                        *guard = Some(failed);
-                    }
-                    return;
-                }
-            };
-            carry(stream, channel).await;
-        });
+        // The clone keeps the loop's own receiver free while `changed`
+        // holds this one.
+        let mut watch_rx = stage_rx.clone();
+        let accepted = std::pin::pin!(listener.accept());
+        let changed = std::pin::pin!(watch_rx.changed());
+        match select(accepted, changed).await {
+            Either::Left((Ok((stream, _)), _)) => {
+                spawn_channel(stream, &console, &error, &stage_rx, &running, &chan_done);
+            }
+            Either::Left((Err(_), _)) => break,
+            // The stage moved on; stop accepting new connections, but
+            // drain the ones already queued just below.
+            Either::Right((Ok(()), _)) => {
+                drained = true;
+                break;
+            }
+            // Every sender is gone; nothing can change the stage now.
+            Either::Right((Err(_), _)) => break,
+        }
     }
+    // The loop's accept futures borrowed the listener; with the loop
+    // gone it is free. Drain the connections already queued so no
+    // established connection loses its bytes; a zero timeout accepts
+    // what is waiting and ends once the queue is empty.
+    if drained {
+        loop {
+            let next =
+                tokio::time::timeout(std::time::Duration::ZERO, listener.accept()).await;
+            match next {
+                Ok(Ok((stream, _))) => {
+                    spawn_channel(stream, &console, &error, &stage_rx, &running, &chan_done);
+                }
+                _ => break,
+            }
+        }
+    }
+    // The end thread waits for this before it reads the count, so no
+    // established connection is missed by the drain above.
+    let _ = accept_done_tx.send(());
+}
+
+/// Spawns the task that carries one connection over its own data
+/// websocket; the task counts itself down at whatever its end is.
+#[cfg(unix)]
+fn spawn_channel(
+    stream: tokio::net::UnixStream,
+    console: &Arc<Console>,
+    error: &Arc<Mutex<Option<ApiError>>>,
+    stage_rx: &watch::Receiver<Stage>,
+    running: &Arc<AtomicUsize>,
+    chan_done: &mpsc::Sender<()>,
+) {
+    use futures_util::future::select;
+    let console = Arc::clone(console);
+    let error = Arc::clone(error);
+    let stage_rx = stage_rx.clone();
+    let running = Arc::clone(running);
+    let chan_done = chan_done.clone();
+    running.fetch_add(1, Ordering::SeqCst);
+    tokio::spawn(async move {
+        let mut stage_rx = stage_rx;
+        // Counts the task down at whatever its end is.
+        let _counted = Counted { running, chan_done };
+        // At Cut the connection never starts; at Finish it still
+        // carries what its socket holds (plan row O8).
+        if *stage_rx.borrow() == Stage::Cut {
+            return;
+        }
+        let channel = match console.open_channel().await {
+            Ok(channel) => channel,
+            Err(failed) => {
+                // The first error of any channel decides the status
+                // (plan row O10); later ones are dropped.
+                let mut guard = error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none() {
+                    *guard = Some(failed);
+                }
+                return;
+            }
+        };
+        // At Cut the connection stops at once; otherwise the carry runs
+        // its course (plan row O8).
+        let carry = std::pin::pin!(carry(stream, channel));
+        let cut = std::pin::pin!(stage_rx.wait_for(|stage| *stage == Stage::Cut));
+        let _ = select(carry, cut).await;
+    });
+}
+
+/// Counts one channel task down at its end; the last one tells the
+/// end thread that every channel is gone.
+#[cfg(unix)]
+struct Counted {
+    running: Arc<AtomicUsize>,
+    chan_done: mpsc::Sender<()>,
+}
+
+#[cfg(unix)]
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if self.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _ = self.chan_done.send(());
+        }
+    }
+}
+
+/// Owns the control websocket and reads it until it ends; when the
+/// server ends it, every channel is cut at once (plan row O7). At Cut
+/// it answers with a close frame of its own and goes.
+#[cfg(unix)]
+async fn control_task(
+    mut ws: Socket,
+    stage_tx: watch::Sender<Stage>,
+    mut stage_rx: watch::Receiver<Stage>,
+    ended: Arc<AtomicBool>,
+    done: mpsc::Sender<()>,
+) {
+    use futures_util::future::{select, Either};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    // True while the websocket ended by itself, not at our Cut.
+    let by_server = loop {
+        let next = std::pin::pin!(ws.next());
+        let cut = std::pin::pin!(stage_rx.wait_for(|stage| *stage == Stage::Cut));
+        match select(next, cut).await {
+            Either::Left((msg, _)) => match msg {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break true,
+                Some(Ok(_)) => {}
+            },
+            Either::Right(_) => break false,
+        }
+    };
+    if by_server {
+        log::debug!("the control websocket ended; cutting every connection");
+        ended.store(true, Ordering::SeqCst);
+        stage_tx
+            .send_modify(|stage| *stage = (*stage).max(Stage::Cut));
+    }
+    // Answer any close with a close frame, then go; the end thread
+    // waits for this message (plan row O8).
+    let _ = ws.send(Message::Close(None)).await;
+    let _ = done.send(());
 }
 
 /// How long the server gets to answer the close frame.
@@ -287,5 +563,10 @@ impl Bridge {
     /// Always `None` off unix.
     pub fn error(&self) -> Option<ApiError> {
         None
+    }
+
+    /// Always `false` off unix; a bridge never opens there.
+    pub fn has_ended(&self) -> bool {
+        false
     }
 }
