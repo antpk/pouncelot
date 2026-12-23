@@ -2,6 +2,7 @@
 //! console, waiting as `incus_wait` says, and the SPICE screen starts once
 //! the console is there.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -22,8 +23,8 @@ use crate::incus_wait::{after_open_failed, error_action, Next};
 /// As long as `SpiceProvider` waits for a frame.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 
-/// When our own last console ended, and for which VM.
-static LAST_END: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// When our own last console of each VM ended.
+static LAST_ENDS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// An open console of a VM; dropping it closes it.
 pub trait OpenConsole: Send {
@@ -38,6 +39,32 @@ impl OpenConsole for Bridge {
 
     fn error(&self) -> Option<ApiError> {
         Bridge::error(self)
+    }
+}
+
+fn note_own_end(vm: &str) {
+    lock(&LAST_ENDS).insert(vm.to_owned(), Instant::now());
+}
+
+/// A console of ours, wherever it is dropped: its end is noted, so asking
+/// for the same VM again at once does not blame another viewer.
+struct OwnConsole {
+    vm: String,
+    console: Option<Box<dyn OpenConsole>>,
+}
+
+impl OwnConsole {
+    fn error(&self) -> Option<ApiError> {
+        self.console.as_ref().and_then(|console| console.error())
+    }
+}
+
+impl Drop for OwnConsole {
+    fn drop(&mut self) {
+        // Closing takes a moment and may outlast the drop: note both ends.
+        note_own_end(&self.vm);
+        self.console = None;
+        note_own_end(&self.vm);
     }
 }
 
@@ -76,7 +103,8 @@ impl IncusHandle {
         lock(&self.0).status.clone()
     }
 
-    /// Whether the VM or its console had to be waited for.
+    /// Whether the VM or another viewer had to be waited for; the moment our
+    /// own last console takes to close does not count.
     pub fn waited(&self) -> bool {
         lock(&self.0).waited
     }
@@ -121,10 +149,10 @@ pub struct IncusProvider {
     handle: IncusHandle,
     /// Dropping it ends the opening thread's sleep.
     stop: Option<Sender<()>>,
-    opened: Receiver<Box<dyn OpenConsole>>,
+    opened: Receiver<OwnConsole>,
     start_screen: Option<StartScreen>,
     screen: Option<Box<dyn Screen>>,
-    console: Option<Box<dyn OpenConsole>>,
+    console: Option<OwnConsole>,
     failed: bool,
 }
 
@@ -185,13 +213,15 @@ impl IncusProvider {
             return;
         }
         match self.opened.recv_timeout(FRAME_WAIT) {
-            Ok(console) => {
-                if let Some(start_screen) = self.start_screen.take() {
+            Ok(own) => {
+                if let (Some(start_screen), Some(console)) =
+                    (self.start_screen.take(), own.console.as_ref())
+                {
                     let screen = start_screen(console.socket_path());
                     let spice = screen.handle();
                     lock(&self.handle.0).spice = Some(spice);
                     self.screen = Some(screen);
-                    self.console = Some(console);
+                    self.console = Some(own);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -199,8 +229,15 @@ impl IncusProvider {
         }
     }
 
+    /// No screen came, and nothing said that somebody else has the console.
+    fn may_be_opening(&self) -> bool {
+        let state = lock(&self.handle.0);
+        state.spice.is_none()
+            && matches!(state.status, None | Some(NetworkFeedStatus::Connecting))
+    }
+
     fn keep_console_error(&self) {
-        if let Some(error) = self.console.as_ref().and_then(|console| console.error()) {
+        if let Some(error) = self.console.as_ref().and_then(OwnConsole::error) {
             lock(&self.handle.0).console_error = Some(error);
         }
     }
@@ -251,9 +288,10 @@ impl Drop for IncusProvider {
         self.stop = None;
         // The screen uses the console's socket, so it goes first.
         self.screen = None;
-        if let Some(console) = self.console.take() {
-            drop(console);
-            *lock(&LAST_END) = Some((self.vm.clone(), Instant::now()));
+        self.console = None;
+        // The opening thread may be getting a console right now.
+        if self.may_be_opening() {
+            note_own_end(&self.vm);
         }
     }
 }
@@ -266,13 +304,17 @@ struct Opener {
 }
 
 impl Opener {
-    fn run<O>(self, mut open: O, tx: &Sender<Box<dyn OpenConsole>>, stopped: &Receiver<()>)
+    fn run<O>(self, mut open: O, tx: &Sender<OwnConsole>, stopped: &Receiver<()>)
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError>,
     {
         loop {
             let error = match open() {
                 Ok(console) => {
+                    let console = OwnConsole {
+                        vm: self.vm.clone(),
+                        console: Some(console),
+                    };
                     lock(&self.handle.0).status = None;
                     // With the provider gone, the console is closed here.
                     let _ = tx.send(console);
@@ -280,16 +322,13 @@ impl Opener {
                 }
                 Err(error) => error,
             };
-            let since_own_end = lock(&LAST_END)
-                .as_ref()
-                .filter(|(vm, _)| *vm == self.vm)
-                .map(|(_, ended)| ended.elapsed());
+            let since_own_end = lock(&LAST_ENDS).get(&self.vm).map(Instant::elapsed);
             match after_open_failed(&error, since_own_end) {
                 Next::Wait { status, delay } => {
                     {
                         let mut state = lock(&self.handle.0);
+                        state.waited |= status != NetworkFeedStatus::Connecting;
                         state.status = Some(status);
-                        state.waited = true;
                     }
                     let woken = stopped.recv_timeout(delay / self.speedup);
                     if woken != Err(RecvTimeoutError::Timeout) {
@@ -443,6 +482,8 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(*lock(&order), ["console"]);
+        // Its end counts as ours, though no provider ever held it.
+        assert!(lock(&LAST_ENDS)["r/p/late"].elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -509,6 +550,7 @@ mod tests {
             called.recv_timeout(Duration::from_secs(5)).expect("call");
         }
         assert_eq!(second.handle().status(), Some(NetworkFeedStatus::Connecting));
+        assert!(!second.handle().waited());
     }
 
     #[test]
