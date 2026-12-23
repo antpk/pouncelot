@@ -128,7 +128,7 @@ impl CtrlGestureDetector {
 
 /// The configured hold time, clamped: seconds outside
 /// [`KVM_HOLD_SECONDS_RANGE`] (or NaN) become 1.0.
-fn sanitize_hold_seconds(secs: f64) -> f64 {
+pub(crate) fn sanitize_hold_seconds(secs: f64) -> f64 {
     if KVM_HOLD_SECONDS_RANGE.contains(&secs) {
         secs
     } else {
@@ -146,6 +146,8 @@ pub struct HoldGesture {
     gesture: KvmGesture,
     hold: Duration,
     started: Option<Instant>,
+    /// The hold time was up at the last poll; the next one fires.
+    due: bool,
     /// Pointer position (physical pixels) where a mouse hold began.
     start_pos: Option<(f32, f32)>,
     left_down: bool,
@@ -160,6 +162,7 @@ impl HoldGesture {
             gesture,
             hold: Duration::from_secs_f64(sanitize_hold_seconds(hold_seconds)),
             started: None,
+            due: false,
             start_pos: None,
             left_down: false,
             right_down: false,
@@ -190,7 +193,13 @@ impl HoldGesture {
     /// physical buttons, not the gesture.
     pub fn cancel(&mut self) {
         self.started = None;
+        self.due = false;
         self.start_pos = None;
+    }
+
+    /// Whether the right mouse button is down.
+    pub fn right_button_down(&self) -> bool {
+        self.right_down
     }
 
     /// Full stop (window focus loss): cancel and forget the button flags.
@@ -209,6 +218,7 @@ impl HoldGesture {
                     if code == Some(KeyCode::ControlRight) {
                         if may_start {
                             self.started = Some(now);
+                            self.due = false;
                         }
                     } else {
                         // Any other key press interrupts the hold.
@@ -252,6 +262,7 @@ impl HoldGesture {
                         // The second button down completes the gesture.
                         if self.left_down && self.right_down && may_start {
                             self.started = Some(now);
+                            self.due = false;
                             self.start_pos = pos;
                         }
                     } else {
@@ -299,13 +310,16 @@ impl HoldGesture {
 
     /// Check the hold time. Returns `true` ONCE when a hold reached its
     /// time, and cancels — a new press is needed before it can fire again.
+    ///
+    /// The first poll past the time only marks the hold as due and the next
+    /// one fires: after a blocked event loop the release may still be unread,
+    /// and it is read between two polls.
     pub fn poll(&mut self, now: Instant) -> bool {
-        if let Some(started) = self.started {
-            if now.saturating_duration_since(started) >= self.hold {
-                self.cancel();
-                return true;
-            }
+        if self.due {
+            self.cancel();
+            return true;
         }
+        self.due = self.started.is_some_and(|started| now.saturating_duration_since(started) >= self.hold);
         false
     }
 }
@@ -478,13 +492,35 @@ mod tests {
         let t = base();
         press_ctrl(&mut d, true, t);
         // Just short of the hold time: nothing.
-        assert!(!d.poll(t + Duration::from_millis(999)));
+        assert!(!fires(&mut d, t + Duration::from_millis(999)));
         // At the hold time: fires, once.
-        assert!(d.poll(t + Duration::from_secs(1)));
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
         // No second fire without a new press.
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
         press_ctrl(&mut d, true, t + Duration::from_secs(6));
-        assert!(d.poll(t + Duration::from_secs(7)));
+        assert!(fires(&mut d, t + Duration::from_secs(7)));
+    }
+
+    /// Whether the hold fires at `now`: due at one poll, fired at the next.
+    fn fires(d: &mut HoldGesture, now: Instant) -> bool {
+        d.poll(now) || d.poll(now)
+    }
+
+    #[test]
+    fn a_release_still_unread_when_the_time_is_up_stops_the_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        // Drawing blocked the loop for two seconds; the poll comes first.
+        let late = t + Duration::from_secs(2);
+        assert!(!d.poll(late));
+        d.on_key(Some(KeyCode::ControlRight), false, true, late);
+        assert!(!d.poll(late) && !d.poll(late));
+        // Without a release it fires, and a new press starts from zero.
+        press_ctrl(&mut d, true, t);
+        assert!(!d.poll(late) && d.poll(late));
+        press_ctrl(&mut d, true, late);
+        assert!(!d.poll(late) && !d.poll(late));
     }
 
     #[test]
@@ -492,7 +528,7 @@ mod tests {
         let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
         let t = base();
         press_ctrl(&mut d, false, t);
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -501,7 +537,7 @@ mod tests {
         let t = base();
         press_ctrl(&mut d, true, t);
         d.on_key(Some(KeyCode::ControlRight), false, true, t + Duration::from_millis(500));
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -510,7 +546,7 @@ mod tests {
         let t = base();
         press_ctrl(&mut d, true, t);
         d.on_key(Some(KeyCode::KeyA), true, true, t + Duration::from_millis(100));
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -520,7 +556,7 @@ mod tests {
         press_ctrl(&mut d, true, t);
         d.on_key(Some(KeyCode::KeyA), false, true, t + Duration::from_millis(100));
         // The hold survived the unrelated release.
-        assert!(d.poll(t + Duration::from_secs(1)));
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
     }
 
     #[test]
@@ -529,10 +565,10 @@ mod tests {
         let t = base();
         d.on_mouse_button(MouseButton::Left, true, Some((10.0, 10.0)), true, t);
         // One button is not a hold.
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
         d.on_mouse_button(MouseButton::Right, true, Some((10.0, 10.0)), true, t);
-        assert!(d.poll(t + Duration::from_secs(1)));
-        assert!(!d.poll(t + Duration::from_secs(5)), "fires once");
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)), "fires once");
     }
 
     #[test]
@@ -542,7 +578,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Left, false, None, true, t + Duration::from_millis(500));
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -552,7 +588,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Middle, true, None, true, t + Duration::from_millis(100));
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -561,7 +597,7 @@ mod tests {
         let t = base();
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), false, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), false, t);
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -571,7 +607,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.on_key(Some(KeyCode::ControlRight), true, true, t + Duration::from_millis(100));
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -580,7 +616,7 @@ mod tests {
         let t = base();
         press_ctrl(&mut d, true, t);
         d.on_mouse_button(MouseButton::Left, true, None, true, t + Duration::from_millis(100));
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -590,7 +626,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.on_wheel();
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -603,7 +639,7 @@ mod tests {
         d.on_pointer_moved((105.0, 103.0), 12.0);
         // Farther than max_distance cancels it.
         d.on_pointer_moved((100.0 + 12.1, 100.0), 12.0);
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -613,7 +649,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((100.0, 100.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((100.0, 100.0)), true, t);
         d.on_pointer_moved((105.0, 108.0), 12.0);
-        assert!(d.poll(t + Duration::from_secs(1)));
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
     }
 
     #[test]
@@ -625,7 +661,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Right, true, None, true, t);
         // The first move adopts the position instead of cancelling.
         d.on_pointer_moved((50.0, 50.0), 12.0);
-        assert!(d.poll(t + Duration::from_secs(1)));
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
     }
 
     #[test]
@@ -634,7 +670,7 @@ mod tests {
         let t = base();
         press_ctrl(&mut d, true, t);
         d.on_pointer_moved((1000.0, 1000.0), 12.0);
-        assert!(d.poll(t + Duration::from_secs(1)));
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
     }
 
     #[test]
@@ -643,7 +679,7 @@ mod tests {
         let t = base();
         // Nothing pressed: moves change nothing.
         d.on_pointer_moved((1000.0, 1000.0), 12.0);
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     #[test]
@@ -666,10 +702,10 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.configure(KvmGesture::HoldRightCtrl, 2.0);
-        assert!(!d.poll(t + Duration::from_secs(5)), "configure cancels the in-progress hold");
+        assert!(!fires(&mut d, t + Duration::from_secs(5)), "configure cancels the in-progress hold");
         press_ctrl(&mut d, true, t + Duration::from_secs(6));
-        assert!(!d.poll(t + Duration::from_secs(7)), "the new hold time applies");
-        assert!(d.poll(t + Duration::from_secs(8)));
+        assert!(!fires(&mut d, t + Duration::from_secs(7)), "the new hold time applies");
+        assert!(fires(&mut d, t + Duration::from_secs(8)));
     }
 
     #[test]
@@ -701,7 +737,7 @@ mod tests {
         d.on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), true, t);
         d.on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), true, t);
         d.on_key(Some(KeyCode::ControlRight), true, true, t);
-        assert!(!d.poll(t + Duration::from_secs(5)));
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
     }
 
     // ---- CtrlGestureDetector ----

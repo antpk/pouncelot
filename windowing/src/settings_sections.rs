@@ -704,7 +704,8 @@ pub fn render_input(
 /// The default full screen key is taken by an older binding (no error, but
 /// the page says why the key does nothing).
 fn fullscreen_key_gave_way(input: &InputConfig) -> bool {
-    input.fullscreen_key == Binding::Fullscreen.default_value() && input.fullscreen_key_taken_by().is_some()
+    normalize_key_binding(&input.fullscreen_key).as_deref() == Some(Binding::Fullscreen.default_value().as_str())
+        && input.fullscreen_key_taken_by().is_some()
 }
 
 fn fingerprint_bindings(input: &InputConfig) -> [String; 6] {
@@ -1031,6 +1032,8 @@ mod tests {
         input.cycling.next_key = "F".to_string();
         assert!(binding_conflicts(&input).is_empty());
         assert!(fullscreen_key_gave_way(&input));
+        input.fullscreen_key = " F ".to_string();
+        assert!(fullscreen_key_gave_way(&input), "spaces make no difference");
         input.fullscreen_key = "F2".to_string();
         assert_eq!(binding_conflicts(&input), vec![(Binding::Fullscreen, Binding::FeedMenu)]);
     }

@@ -31,7 +31,7 @@ use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
 use crate::input_sink::{key_text, Ch9329Sink, InputSink, KeyText, SinkError};
-use crate::kvm_gesture::{CtrlGestureDetector, HoldGesture, KvmState};
+use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, HoldGesture, KvmState};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, Overlay};
 use crate::renderer::Renderer;
@@ -301,7 +301,8 @@ pub struct WindowManager {
     feed_menu_key_hint: String,
     app_menu_key_hint: String,
     settings_key_hint: String,
-    /// Control gesture and hold time in seconds, for the overlay's texts.
+    /// Control gesture and the hold time really used, in seconds, for the
+    /// overlay's texts.
     control_gesture: (pouncelot_config::KvmGesture, f64),
     /// Where the last render drew the top bar and its list buttons (points).
     bar_hits: BarHits,
@@ -358,6 +359,13 @@ pub struct WindowManager {
     fullscreen_key_hint: String,
     /// A left press on an empty part of the bar, which may become a window drag.
     bar_press: BarPress,
+    /// Which of [`EGUI_BUTTONS`] egui was told are down.
+    egui_buttons_down: [bool; EGUI_BUTTONS.len()],
+    /// Until when a left press is the second click of a double click on the
+    /// bar's "Control" (see [`Self::swallow_second_click`]).
+    swallow_press_until: Option<Instant>,
+    /// The next left release belongs to a press the source never got.
+    swallow_release: bool,
     /// KVM forwarding was Active when the panel opened and must be restored
     /// when it closes.
     panel_resume_kvm: bool,
@@ -382,7 +390,7 @@ impl WindowManager {
         let (fullscreen_key, fullscreen_key_hint) = fullscreen_key_and_hint(&input_config);
         let feed_menu_key_hint = input_config.feed_menu_key.clone();
         let app_menu_key_hint = input_config.app_menu_key.clone();
-        let control_gesture = (input_config.kvm_gesture, input_config.kvm_hold_seconds);
+        let control_gesture = (input_config.kvm_gesture, sanitize_hold_seconds(input_config.kvm_hold_seconds));
         let cursor_dot_enabled = input_config.cursor_dot;
         let cursor_dot_in_kvm = input_config.cursor_dot_in_kvm;
         let kvm_gesture = input_config.kvm_gesture;
@@ -479,6 +487,9 @@ impl WindowManager {
             fullscreen_key,
             fullscreen_key_hint,
             bar_press: BarPress::None,
+            egui_buttons_down: [false; EGUI_BUTTONS.len()],
+            swallow_press_until: None,
+            swallow_release: false,
             panel_resume_kvm: false,
         }
     }
@@ -511,7 +522,7 @@ impl WindowManager {
         self.feed_menu_key_hint = input.feed_menu_key.clone();
         self.app_menu_key_hint = input.app_menu_key.clone();
         self.settings_key_hint = input.settings_key.clone();
-        self.control_gesture = (input.kvm_gesture, input.kvm_hold_seconds);
+        self.control_gesture = (input.kvm_gesture, sanitize_hold_seconds(input.kvm_hold_seconds));
         (self.fullscreen_key, self.fullscreen_key_hint) = fullscreen_key_and_hint(input);
         self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
         self.cursor_dot.enabled = input.cursor_dot;
@@ -1133,7 +1144,8 @@ impl WindowManager {
         // egui never gets) become the binding, Esc cancels only the capture.
         if !welcome_only && self.settings_panel.is_capturing() {
             if pressed && !repeat {
-                if let Some(code) = code {
+                let bound = logical.map_or(code, |logical| hotkey_code(code, logical));
+                if let Some(code) = bound {
                     self.settings_panel.capture_key(code, mods);
                 }
             }
@@ -1358,6 +1370,12 @@ impl WindowManager {
         if !focused {
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
+            // The release of a press on the bar may go elsewhere: a later
+            // move must not start a drag.
+            if matches!(self.bar_press, BarPress::Down(_)) {
+                self.bar_press = BarPress::None;
+                self.release_egui_buttons();
+            }
         }
         self.sync_shortcut_inhibit();
     }
@@ -1815,23 +1833,66 @@ impl WindowManager {
     }
 
     /// Follow a mouse button for dragging the window by the bar; `pos` in
-    /// points. Returns true for the late release of a finished window drag:
-    /// egui already got its release and must not see this one.
-    fn track_bar_press(&mut self, left: bool, pressed: bool, pos: egui::Pos2) -> bool {
+    /// points.
+    fn track_bar_press(&mut self, left: bool, pressed: bool, pos: egui::Pos2) {
         if !left {
             // A second button (the hold-both-buttons gesture) is no drag.
             if pressed && matches!(self.bar_press, BarPress::Down(_)) {
                 self.bar_press = BarPress::None;
             }
+            return;
+        }
+        let drags = pressed
+            && !self.hold_gesture.right_button_down()
+            && self.bar_hits.is_empty_part(pos)
+            && self.bar_drag_allowed();
+        self.bar_press = if drags { BarPress::Down(pos) } else { BarPress::None };
+    }
+
+    /// Queue a mouse button for egui; `pos` in points. A release without its
+    /// press is dropped: the press went to the source, or egui was already
+    /// told of the release, and it could count as a click. Returns whether
+    /// the event was queued.
+    fn push_egui_button(&mut self, button: egui::PointerButton, pressed: bool, pos: egui::Pos2) -> bool {
+        let down = &mut self.egui_buttons_down[button as usize];
+        if !pressed && !*down {
             return false;
         }
-        let late_release = !pressed && self.bar_press == BarPress::Dragging;
-        self.bar_press = if pressed && self.bar_hits.is_empty_part(pos) && self.bar_drag_allowed() {
-            BarPress::Down(pos)
-        } else {
-            BarPress::None
-        };
-        late_release
+        *down = pressed;
+        self.pending_egui_events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        true
+    }
+
+    /// Tell egui that every button it holds down was released far away, so no
+    /// click comes of it: the real releases go elsewhere or never arrive.
+    fn release_egui_buttons(&mut self) {
+        if !self.egui_buttons_down.contains(&true) {
+            return;
+        }
+        // The move first: egui decides from it that this was no click.
+        self.pending_egui_events.push(egui::Event::PointerMoved(FAR_AWAY));
+        for button in EGUI_BUTTONS {
+            self.push_egui_button(button, false, FAR_AWAY);
+        }
+    }
+
+    /// Whether this mouse button event belongs to a double click on the bar's
+    /// "Control": its second click came when control was already on, and must
+    /// not reach the source.
+    fn swallow_second_click(&mut self, left: bool, pressed: bool, now: Instant) -> bool {
+        if !left {
+            return false;
+        }
+        if pressed {
+            self.swallow_release = self.swallow_press_until.take().is_some_and(|until| now < until);
+            return self.swallow_release;
+        }
+        std::mem::take(&mut self.swallow_release)
     }
 
     /// Whether the pointer at `pos` (points) has just turned a press on the
@@ -1850,14 +1911,9 @@ impl WindowManager {
             return false;
         }
         self.bar_press = BarPress::Dragging;
-        // The move first: egui decides from it that this was no click.
-        self.pending_egui_events.push(egui::Event::PointerMoved(FAR_AWAY));
-        self.pending_egui_events.push(egui::Event::PointerButton {
-            pos: FAR_AWAY,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::default(),
-        });
+        self.release_egui_buttons();
+        // The detector may never see the release either.
+        self.hold_gesture.reset();
         true
     }
 
@@ -1881,6 +1937,7 @@ impl WindowManager {
     fn toggle_to_active(&mut self) {
         // The release of a held button now goes to the source.
         self.bar_press = BarPress::None;
+        self.release_egui_buttons();
         // Re-activating KVM clears the disconnect latch: one stale failure
         // must not disable KVM forever.
         self.kvm_target_unavailable = false;
@@ -2835,9 +2892,7 @@ impl WindowManager {
 
     /// Check the hold-gesture timer; called from `about_to_wait`, which the
     /// event loop runs on every ~16 ms wake-up. A completed hold flips the
-    /// KVM state. With the mouse-button gesture, egui saw two presses whose
-    /// releases would now go to the target: far-away release events are
-    /// queued so no click counts. Returns true when a toggle happened.
+    /// KVM state. Returns true when a toggle happened.
     fn poll_hold_gesture(&mut self, now: Instant) -> bool {
         if !self.focused || self.list_open() {
             // An open list cancels the hold (focus loss resets the detector
@@ -2850,21 +2905,11 @@ impl WindowManager {
                 KvmState::Passive => KvmState::Active,
                 KvmState::Active => KvmState::Passive,
             };
-            let activated = new_state == KvmState::Active;
-            self.set_kvm_state(new_state);
-            if activated && self.hold_gesture.gesture() == KvmGesture::HoldMouseButtons {
-                // The two held buttons are now the target's: queue far-away
-                // releases so egui never counts a click at the real spot.
-                self.pending_egui_events.push(egui::Event::PointerMoved(FAR_AWAY));
-                for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
-                    self.pending_egui_events.push(egui::Event::PointerButton {
-                        pos: FAR_AWAY,
-                        button,
-                        pressed: false,
-                        modifiers: egui::Modifiers::default(),
-                    });
-                }
+            // The source may have become view only during the hold.
+            if new_state == KvmState::Active && !self.can_control() {
+                return false;
             }
+            self.set_kvm_state(new_state);
             return true;
         }
         false
@@ -3130,6 +3175,7 @@ impl WindowManager {
             // capture thread publishes the new feed's list once it connects.
             self.set_app_list(false, Vec::new(), None);
             self.panel_resume_kvm = false;
+            self.hold_gesture.cancel();
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -3381,6 +3427,8 @@ impl WindowManager {
     fn change_feed_state(&mut self, device_index: usize) {
         let now = Instant::now();
         debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, device_index + 1, device_index);
+        // A hold was meant for the source it began on.
+        self.hold_gesture.cancel();
 
         // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
         // mouse-button resend) belong to the OLD target: flush them to
@@ -3708,6 +3756,9 @@ struct WindowAppHandler {
     /// Without it a combo box opened on a no-video screen never appears,
     /// because nothing else marks the frame dirty.
     egui_repaint_at: Option<Instant>,
+    /// The key that switched full screen and the time of its last event, until
+    /// it is released (see [`Self::fullscreen_key_still_held`]).
+    fullscreen_key_held: Option<(PhysicalKey, Instant)>,
     /// Timestamp of the last 'Q' key press - used for double-tap quit (within 500ms).
     last_q_press: Instant,
     /// Set when a new capture frame was collected this tick; cleared by
@@ -3749,6 +3800,7 @@ impl WindowAppHandler {
             cursor_dot_was_live: false,
             frame_dirty: false,
             egui_repaint_at: None,
+            fullscreen_key_held: None,
             last_q_press: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now), // Ensure first 'q' is never a double-tap
             new_frame_pending: false,
             // Start "stale" so the first overlay-driven redraw is not delayed
@@ -4391,6 +4443,26 @@ impl WindowAppHandler {
         fires
     }
 
+    /// Whether this event is the full screen key still held from the press
+    /// that switched it. Focus moves during the change and winit may then
+    /// send its repeats as fresh presses, so the key does nothing until its
+    /// release, or until no event of it came for [`FULLSCREEN_KEY_QUIET`].
+    fn fullscreen_key_still_held(&mut self, key: PhysicalKey, pressed: bool, now: Instant) -> bool {
+        let Some((held, last)) = self.fullscreen_key_held else {
+            return false;
+        };
+        if held != key {
+            return false;
+        }
+        let quiet = now.saturating_duration_since(last) >= FULLSCREEN_KEY_QUIET;
+        if !pressed || quiet || self.wm.kvm_active_state() {
+            self.fullscreen_key_held = None;
+            return false;
+        }
+        self.fullscreen_key_held = Some((held, now));
+        true
+    }
+
     /// Do what the bar button under a click does, if there is one and nothing
     /// is in the way. Returns whether the click was used.
     fn handle_bar_click(&mut self, pos: egui::Pos2) -> bool {
@@ -4400,6 +4472,10 @@ impl WindowAppHandler {
         match bar_action_at(&self.wm.bar_hits, pos) {
             Some(BarAction::Control) => {
                 if self.wm.can_control() {
+                    // Pressed again before this frame: that release is not
+                    // the source's.
+                    self.wm.swallow_release = self.wm.egui_buttons_down[egui::PointerButton::Primary as usize];
+                    self.wm.swallow_press_until = Some(Instant::now() + SECOND_CLICK_WINDOW);
                     self.wm.set_kvm_state(KvmState::Active);
                 }
             }
@@ -4654,6 +4730,14 @@ impl WindowAppHandler {
             return;
         }
 
+        if self.fullscreen_key_still_held(
+            event.physical_key,
+            event.state == winit::event::ElementState::Pressed,
+            Instant::now(),
+        ) {
+            return;
+        }
+
         // Skip auto-repeat events — they are not distinct presses.
         if event.repeat {
             return;
@@ -4679,15 +4763,13 @@ impl WindowAppHandler {
         // [`Self::settings_hotkey`] so the tests drive the real path —
         // winit 0.30 keeps `KeyEvent`'s fields crate-private, so no
         // synthetic event can be built.
-        let code = match event.physical_key {
-            PhysicalKey::Code(code) => Some(code),
-            PhysicalKey::Unidentified(_) => None,
-        };
-        if self.settings_hotkey(code, event.state == winit::event::ElementState::Pressed) {
+        let hotkey = hotkey_code(gesture_code, &event.logical_key);
+        if self.settings_hotkey(hotkey, event.state == winit::event::ElementState::Pressed) {
             return;
         }
 
-        if self.fullscreen_hotkey(code, event.state == winit::event::ElementState::Pressed && !event.repeat) {
+        if self.fullscreen_hotkey(hotkey, event.state == winit::event::ElementState::Pressed) {
+            self.fullscreen_key_held = Some((event.physical_key, Instant::now()));
             return;
         }
 
@@ -4699,12 +4781,8 @@ impl WindowAppHandler {
         // open list). While a list is open every press is the list's: Escape
         // closes it instead of quitting the app.
         if event.state == winit::event::ElementState::Pressed {
-            let code = match event.physical_key {
-                PhysicalKey::Code(code) => Some(code),
-                PhysicalKey::Unidentified(_) => None,
-            };
             let action = feed_menu::route_key(
-                code,
+                hotkey,
                 self.wm.input_manager.modifiers(),
                 &self.wm.menu_keys,
                 self.wm.kvm_active_state(),
@@ -4855,7 +4933,8 @@ impl WindowAppHandler {
                     Key::Character(ch) => Some(ch.as_str()),
                     _ => None,
                 };
-                if let Some(input_event) = self.wm.input_manager_mut().process_key(code, modifiers, text) {
+                let hotkey = hotkey.unwrap_or(code);
+                if let Some(input_event) = self.wm.input_manager_mut().process_key(hotkey, modifiers, text) {
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         match input_event {
                             InputEvent::FeedSwitch(index) => {
@@ -5199,6 +5278,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     gesture_may_start,
                     Instant::now(),
                 );
+                if self.wm.swallow_second_click(
+                    *button == winit::event::MouseButton::Left,
+                    state.is_pressed(),
+                    Instant::now(),
+                ) {
+                    return;
+                }
                 // KVM mouse button forwarding (always when active — regardless
                 // of focus). KVM consumes clicks on the target system; don't
                 // forward to egui. While a list is open the click belongs to
@@ -5242,9 +5328,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     return;
                 };
                 let pos = (px / scale, py / scale);
-                if self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos.into()) {
-                    return;
-                }
+                self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos.into());
                 let button_map = match button {
                     winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
                     winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
@@ -5252,16 +5336,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     _ => None,
                 };
                 if let Some(egui_button) = button_map {
-                    let pressed = matches!(state, winit::event::ElementState::Pressed);
                     // Queue for the next run_ui: render() builds a fresh
                     // RawInput each frame, so pushing into egui_ctx.input_mut
                     // here was overwritten before egui ever saw the click.
-                    self.wm.pending_egui_events.push(egui::Event::PointerButton {
-                        pos: egui::pos2(pos.0, pos.1),
-                        button: egui_button,
-                        pressed,
-                        modifiers: egui::Modifiers::default(),
-                    });
+                    if !self.wm.push_egui_button(egui_button, state.is_pressed(), pos.into()) {
+                        return;
+                    }
                     self.frame_dirty = true;
                     if let Some(window) = &self.wm.window {
                         window.request_redraw();
@@ -5648,6 +5728,35 @@ const BAR_DRAG_THRESHOLD: f32 = 4.0;
 
 /// Where egui is told a window drag or a mouse hold ended: on nothing.
 const FAR_AWAY: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
+
+/// The mouse buttons egui hears of, each at its own discriminant.
+const EGUI_BUTTONS: [egui::PointerButton; 3] =
+    [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle];
+
+/// How soon after a click on "Control" a left press is its second click.
+const SECOND_CLICK_WINDOW: Duration = Duration::from_millis(300);
+
+/// How long the full screen key stays ignored after its last event when its
+/// release never arrives.
+const FULLSCREEN_KEY_QUIET: Duration = Duration::from_millis(500);
+
+/// The key a hotkey is compared with. A key that types an ASCII letter counts
+/// as that letter wherever the layout has it; any other key, also a letter
+/// key of a Cyrillic or Greek layout, counts by its position.
+fn hotkey_code(code: Option<winit::keyboard::KeyCode>, logical: &Key) -> Option<winit::keyboard::KeyCode> {
+    use winit::keyboard::KeyCode::*;
+    const LETTERS: [winit::keyboard::KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
+        KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    match logical {
+        Key::Character(typed) => match typed.as_bytes() {
+            [c] if c.is_ascii_alphabetic() => Some(LETTERS[(c.to_ascii_lowercase() - b'a') as usize]),
+            _ => code,
+        },
+        _ => code,
+    }
+}
 
 /// What a click on one of the bar's plain buttons does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8722,6 +8831,61 @@ mod tests {
     /// One-second hold for the tests; the default gesture and time.
     const HOLD: Duration = Duration::from_secs(1);
 
+    /// Whether the hold fires at `now`: due at one poll, fired at the next.
+    fn hold_fires(wm: &mut WindowManager, now: Instant) -> bool {
+        wm.poll_hold_gesture(now) || wm.poll_hold_gesture(now)
+    }
+
+    /// Hold Right Ctrl from `t` on.
+    fn press_right_ctrl(wm: &mut WindowManager, t: Instant) {
+        let may = wm.hold_may_start();
+        wm.hold_gesture.on_key(Some(KeyCode::ControlRight), true, may, t);
+    }
+
+    #[test]
+    fn a_source_change_cancels_the_hold() {
+        let mut wm = wm_with_devices(2);
+        wm.focused = true;
+        let t = Instant::now();
+        press_right_ctrl(&mut wm, t);
+        wm.switch_feed(2);
+        assert!(!hold_fires(&mut wm, t + HOLD));
+        assert_eq!(wm.kvm_state(), KvmState::Passive);
+
+        // The same when the source list changes under the hold.
+        let mut wm = wm_running(two_source_config());
+        wm.focused = true;
+        press_right_ctrl(&mut wm, t);
+        wm.apply_saved_config(&saved_with(|c| {
+            c.devices.remove(0);
+        }));
+        assert!(!hold_fires(&mut wm, t + HOLD));
+    }
+
+    #[test]
+    fn a_source_that_became_view_only_during_the_hold_is_not_controlled() {
+        let (mut wm, _) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.focused = true;
+        let t = Instant::now();
+        press_right_ctrl(&mut wm, t);
+        wm.set_kvm_manager(KvmManager::with_sinks(Vec::new()));
+        assert!(!wm.can_control());
+        assert!(!hold_fires(&mut wm, t + HOLD));
+        assert_eq!(wm.kvm_state, KvmState::Passive);
+    }
+
+    #[test]
+    fn the_hold_time_shown_is_the_one_used() {
+        for wrong in [9.0, f64::NAN] {
+            let mut input = AppConfig::default();
+            input.kvm_hold_seconds = wrong;
+            let mut wm = wm_with_devices(1);
+            wm.apply_input_config(&input);
+            assert_eq!(wm.control_gesture.1, 1.0);
+        }
+    }
+
     #[test]
     fn hold_right_ctrl_toggles_kvm_after_the_hold_time() {
         let (mut wm, sink) = wm_with_fake_sink();
@@ -8730,14 +8894,14 @@ mod tests {
         wm.hold_gesture
             .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
         // A poll just short of the hold time does nothing.
-        assert!(!wm.poll_hold_gesture(t + HOLD - Duration::from_millis(100)));
+        assert!(!hold_fires(&mut wm, t + HOLD - Duration::from_millis(100)));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         // At the hold time: Passive → Active, forwarding enabled on the sink.
-        assert!(wm.poll_hold_gesture(t + HOLD));
+        assert!(hold_fires(&mut wm, t + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Active);
         assert!(sink.take().contains(&Call::SetForwarding(true)));
         // No second toggle without a new press.
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Active);
     }
 
@@ -8748,7 +8912,7 @@ mod tests {
         let t = Instant::now();
         wm.hold_gesture
             .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
-        assert!(wm.poll_hold_gesture(t + HOLD));
+        assert!(hold_fires(&mut wm, t + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().contains(&Call::ReleaseAll));
     }
@@ -8762,7 +8926,7 @@ mod tests {
             .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
         wm.hold_gesture
             .on_key(Some(KeyCode::KeyA), true, wm.hold_may_start(), t);
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().is_empty());
     }
@@ -8775,10 +8939,10 @@ mod tests {
         wm.hold_gesture
             .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
         wm.set_focused(false);
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         wm.set_focused(true);
         // Refocusing does not resurrect the cancelled hold.
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().is_empty());
     }
@@ -8796,14 +8960,14 @@ mod tests {
         wm.open_settings_panel(Section::Display);
         sink.take();
         // While the panel is open: cancelled, no toggle.
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         let action = wm.settings_panel.request_close();
         wm.apply_panel_action(action);
         assert!(!wm.settings_panel_open());
         sink.take();
         // After the panel closed: the hold stayed cancelled.
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().is_empty());
     }
@@ -8819,11 +8983,15 @@ mod tests {
         let may = wm.hold_may_start();
         wm.hold_gesture
             .on_mouse_button(MouseButton::Left, true, Some((100.0, 100.0)), may, t);
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            assert!(wm.push_egui_button(button, true, egui::pos2(100.0, 100.0)));
+        }
+        wm.pending_egui_events.clear();
         // One button is not a hold.
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         wm.hold_gesture
             .on_mouse_button(MouseButton::Right, true, Some((100.0, 100.0)), may, t);
-        assert!(wm.poll_hold_gesture(t + HOLD));
+        assert!(hold_fires(&mut wm, t + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Active);
         assert!(sink.take().contains(&Call::SetForwarding(true)));
         // The two egui presses get far-away releases: a move to (-10000,
@@ -8861,7 +9029,7 @@ mod tests {
             .on_mouse_button(MouseButton::Right, true, Some((50.0, 50.0)), may, t);
         wm.hold_gesture
             .on_mouse_button(MouseButton::Left, false, None, may, t);
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().is_empty());
         assert!(wm.pending_egui_events.is_empty());
@@ -8878,7 +9046,7 @@ mod tests {
             .on_mouse_button(MouseButton::Left, true, Some((0.0, 0.0)), may, t);
         wm.hold_gesture
             .on_mouse_button(MouseButton::Right, true, Some((0.0, 0.0)), may, t);
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().is_empty());
     }
@@ -8893,7 +9061,7 @@ mod tests {
         let t = Instant::now();
         wm.hold_gesture
             .on_key(Some(KeyCode::ControlRight), true, wm.hold_may_start(), t);
-        assert!(!wm.poll_hold_gesture(t + HOLD + HOLD));
+        assert!(!hold_fires(&mut wm, t + HOLD + HOLD));
         assert_eq!(wm.kvm_state(), KvmState::Passive);
         assert!(sink.take().is_empty());
     }
@@ -10964,6 +11132,61 @@ mod tests {
     }
 
     #[test]
+    fn letter_keys_count_by_what_they_type() {
+        let typed = |c: &str| winit::keyboard::Key::Character(c.into());
+        let at = |code, c| super::hotkey_code(Some(code), &typed(c));
+        // Dvorak: F is typed at the Y position, and the F position types U.
+        assert_eq!(at(KeyCode::KeyY, "f"), Some(KeyCode::KeyF));
+        assert_eq!(at(KeyCode::KeyY, "F"), Some(KeyCode::KeyF));
+        assert_eq!(at(KeyCode::KeyF, "u"), Some(KeyCode::KeyU));
+        assert_eq!(at(KeyCode::Semicolon, "s"), Some(KeyCode::KeyS));
+        // Cyrillic and Greek type no ASCII letter: the position counts.
+        assert_eq!(at(KeyCode::KeyF, "\u{430}"), Some(KeyCode::KeyF));
+        assert_eq!(at(KeyCode::KeyF, "\u{3c6}"), Some(KeyCode::KeyF));
+        let named = winit::keyboard::Key::Named(winit::keyboard::NamedKey::F2);
+        assert_eq!(super::hotkey_code(Some(KeyCode::F2), &named), Some(KeyCode::F2));
+        assert_eq!(super::hotkey_code(None, &named), None);
+    }
+
+    #[test]
+    fn a_captured_letter_is_the_typed_one() {
+        let mut wm = wm_running(two_source_config());
+        wm.open_settings_panel(Section::InputHotkeys);
+        wm.settings_panel.arm_capture(crate::settings_sections::Binding::AppMenu);
+        let f = winit::keyboard::Key::Character("f".into());
+        assert!(wm.route_panel_key(true, false, Some(KeyCode::KeyY), Some(&f), Some("f")));
+        assert_eq!(wm.settings_panel.working().input.app_menu_key, "F");
+    }
+
+    #[test]
+    fn a_held_fullscreen_key_switches_only_once() {
+        use winit::keyboard::PhysicalKey::Code;
+        let f = Code(KeyCode::KeyF);
+        let t = Instant::now();
+        let ms = |ms| t + Duration::from_millis(ms);
+        let held = || {
+            let mut app = app_with_bar();
+            app.fullscreen_key_held = Some((f, t));
+            app
+        };
+        // Repeats that look like fresh presses: each one keeps it held.
+        let mut app = held();
+        for at in [400, 800, 1200] {
+            assert!(app.fullscreen_key_still_held(f, true, ms(at)), "{at}");
+        }
+        assert!(!app.fullscreen_key_still_held(Code(KeyCode::KeyG), true, ms(1201)), "another key");
+        // Its release frees it.
+        assert!(!app.fullscreen_key_still_held(f, false, ms(1210)));
+        assert!(!app.fullscreen_key_still_held(f, true, ms(1220)));
+        // And so does silence, when the release was lost.
+        assert!(!held().fullscreen_key_still_held(f, true, ms(500)));
+        // During control the key is the source's.
+        let mut app = held();
+        app.wm.kvm_active = true;
+        assert!(!app.fullscreen_key_still_held(f, true, ms(10)));
+    }
+
+    #[test]
     fn fullscreen_key_works_only_with_nothing_in_the_way() {
         let f = Some(KeyCode::KeyF);
         let mut app = app_with_bar();
@@ -11057,7 +11280,7 @@ mod tests {
     fn drag_starts_only_after_four_points_on_the_empty_bar() {
         let mut wm = app_with_bar().wm;
         assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)), "no press");
-        assert!(!wm.track_bar_press(true, true, EMPTY));
+        wm.track_bar_press(true, true, EMPTY);
         assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(4.0, 0.0)));
         assert!(wm.bar_drag_starts(EMPTY + egui::vec2(3.0, 3.0)));
         assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)), "starts once");
@@ -11069,7 +11292,7 @@ mod tests {
         }
         // Released, or a second button pressed, before moving.
         wm.track_bar_press(true, true, EMPTY);
-        assert!(!wm.track_bar_press(true, false, EMPTY));
+        wm.track_bar_press(true, false, EMPTY);
         assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)));
         wm.track_bar_press(true, true, EMPTY);
         wm.track_bar_press(false, true, EMPTY);
@@ -11113,15 +11336,87 @@ mod tests {
     }
 
     fn button(wm: &mut WindowManager, pressed: bool, pos: egui::Pos2) {
-        if wm.track_bar_press(true, pressed, pos) {
-            return;
+        wm.track_bar_press(true, pressed, pos);
+        wm.push_egui_button(egui::PointerButton::Primary, pressed, pos);
+    }
+
+    #[test]
+    fn releases_after_stopping_control_with_both_buttons_are_no_click() {
+        let quit = egui::pos2(950.0, 30.0);
+        let ctx = egui::Context::default();
+        let mut wm = app_with_bar().wm;
+        // A click before control, so egui knows the place.
+        button(&mut wm, true, quit);
+        button(&mut wm, false, quit);
+        assert_eq!(clicks(&mut wm, &ctx, 0.0), (true, false));
+        // Both buttons go down during control: they are the source's, and
+        // their releases come after control stopped.
+        wm.set_kvm_state(KvmState::Active);
+        wm.set_kvm_state(KvmState::Passive);
+        for b in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            assert!(!wm.push_egui_button(b, false, quit));
         }
-        wm.pending_egui_events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::default(),
-        });
+        assert!(wm.pending_egui_events.is_empty());
+        assert_eq!(clicks(&mut wm, &ctx, 0.1), (false, false));
+        button(&mut wm, true, quit);
+        button(&mut wm, false, quit);
+        assert_eq!(clicks(&mut wm, &ctx, 5.0), (true, false), "the next click works");
+    }
+
+    #[test]
+    fn no_drag_with_the_right_button_down_and_a_drag_ends_the_mouse_hold() {
+        let far = EMPTY + egui::vec2(50.0, 0.0);
+        let mut wm = app_with_bar().wm;
+        wm.focused = true;
+        let mut input = AppConfig::default();
+        input.kvm_gesture = KvmGesture::HoldMouseButtons;
+        wm.apply_input_config(&input);
+        let t = Instant::now();
+        wm.hold_gesture.on_mouse_button(MouseButton::Right, true, None, true, t);
+        wm.track_bar_press(true, true, EMPTY);
+        assert!(!wm.bar_drag_starts(far));
+        wm.hold_gesture.on_mouse_button(MouseButton::Right, false, None, true, t);
+
+        // The left release of a drag never arrives: a right press alone
+        // must not be a hold then.
+        wm.hold_gesture.on_mouse_button(MouseButton::Left, true, None, true, t);
+        wm.track_bar_press(true, true, EMPTY);
+        assert!(wm.bar_drag_starts(far));
+        wm.hold_gesture.on_mouse_button(MouseButton::Right, true, None, true, t);
+        assert!(!hold_fires(&mut wm, t + HOLD));
+    }
+
+    #[test]
+    fn losing_focus_forgets_a_press_on_the_bar() {
+        let ctx = egui::Context::default();
+        let mut wm = app_with_bar().wm;
+        wm.set_focused(true);
+        button(&mut wm, true, EMPTY);
+        wm.set_focused(false);
+        assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)));
+        assert_eq!(clicks(&mut wm, &ctx, 0.0), (false, false));
+        assert!(!ctx.input(|i| i.pointer.any_down()), "egui has no button down");
+        // A release that still arrives is no click.
+        button(&mut wm, false, EMPTY);
+        assert_eq!(clicks(&mut wm, &ctx, 0.1), (false, false));
+    }
+
+    #[test]
+    fn second_click_on_control_stays_away_from_the_source() {
+        let mut app = app_with_bar();
+        assert!(app.handle_bar_click(egui::pos2(550.0, 30.0)));
+        let now = Instant::now();
+        assert!(!app.wm.swallow_second_click(false, true, now), "right button");
+        assert!(app.wm.swallow_second_click(true, true, now));
+        assert!(app.wm.swallow_second_click(true, false, now + Duration::from_secs(1)), "with its release");
+        assert!(!app.wm.swallow_second_click(true, true, now), "only one");
+        assert!(!app.wm.swallow_second_click(true, false, now));
+
+        let mut app = app_with_bar();
+        assert!(app.handle_bar_click(egui::pos2(550.0, 30.0)));
+        let late = Instant::now() + Duration::from_millis(300);
+        assert!(!app.wm.swallow_second_click(true, true, late));
+        assert!(!app.wm.swallow_second_click(true, false, late));
     }
 
     #[test]

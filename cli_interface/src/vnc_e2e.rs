@@ -31,7 +31,7 @@ mod tests {
     use core_pipeline::CaptureOutcome;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use remote_input::{RemoteInput, InputRegistry};
-    use crate::driver_feed::DriverErrorHandle;
+    use crate::driver_feed::{DriverErrorHandle, TEST_SETTINGS_FOLDER};
 
     /// The standard RFB 3.8 version string.
     const VERSION: &[u8; 12] = b"RFB 003.008\n";
@@ -608,12 +608,14 @@ mod tests {
             for name in FOLDER_VARS {
                 std::env::set_var(name, dir);
             }
+            TEST_SETTINGS_FOLDER.store(true, Ordering::SeqCst);
             Self { saved }
         }
     }
 
     impl Drop for XdgGuard {
         fn drop(&mut self) {
+            TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
             for (name, saved) in FOLDER_VARS.iter().zip(&self.saved) {
                 match saved {
                     Some(value) => std::env::set_var(name, value),
@@ -621,6 +623,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_store_is_empty_until_the_settings_folder_is_moved() {
+        use pouncelot_config::SecretStoreKind::File;
+        let load = || crate::driver_feed::load_stored_password(File, "review-11").expect("load");
+        let xdg = tempfile::TempDir::new().expect("temp xdg dir");
+        let _xdg_guard = XdgGuard::set(xdg.path());
+        device_manager::SecretStore::new(File)
+            .and_then(|store| store.save("review-11", &device_manager::Password::new("secret")))
+            .expect("save");
+        assert!(load().is_some());
+        TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
+        assert!(load().is_none(), "a folder no test moved is out of reach");
     }
 
     /// Start a capture thread with the real (non-mock) VNC path for
