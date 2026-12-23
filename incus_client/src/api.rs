@@ -434,7 +434,7 @@ fn websocket_error(err: tokio_tungstenite::tungstenite::Error) -> ApiError {
     match err {
         tokio_tungstenite::tungstenite::Error::Http(response) => match response.status().as_u16() {
             401 | 403 => ApiError::Refused,
-            404 => ApiError::NotFound,
+            // A 404 here means the console is gone, not the VM.
             _ => ApiError::Protocol,
         },
         tokio_tungstenite::tungstenite::Error::Io(io_err) => transport_error(&io_err),
@@ -485,24 +485,27 @@ pub fn list_all(
         .enable_all()
         .build()
         .ok();
-    let mut out = Vec::with_capacity(remotes.len());
-    for remote in remotes {
-        let vms = match &remote.access {
-            Access::Unusable(_) => None,
-            Access::Usable { .. } => {
-                let answer = match runtime.as_ref() {
-                    None => Err(ApiError::Unreachable),
-                    Some(runtime) => runtime.block_on(async {
-                        let server = Server::new(dir, &remote)?;
-                        server.list_vms().await
-                    }),
-                };
-                Some(answer)
-            }
+    let usable = |remote: &Remote| matches!(remote.access, Access::Usable { .. });
+    let Some(runtime) = runtime else {
+        let failed = |remote: Remote| {
+            let answer = usable(&remote).then_some(Err(ApiError::Unreachable));
+            (remote, answer)
         };
-        out.push((remote, vms));
-    }
-    Ok(out)
+        return Ok(remotes.into_iter().map(failed).collect());
+    };
+    // All at once: a server that does not answer holds up no other.
+    let answers = runtime.block_on(futures_util::future::join_all(remotes.iter().map(
+        |remote| async move {
+            if !usable(remote) {
+                return None;
+            }
+            Some(match Server::new(dir, remote) {
+                Ok(server) => server.list_vms().await,
+                Err(error) => Err(error),
+            })
+        },
+    )));
+    Ok(remotes.into_iter().zip(answers).collect())
 }
 
 /// Maps a transport failure to the fixed error: a certificate problem

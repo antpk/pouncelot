@@ -63,8 +63,9 @@ impl Hold {
             ApiError::Stopped | ApiError::Paused | ApiError::InUse | ApiError::NotFound => {
                 Duration::ZERO
             }
-            ApiError::Files(_)
-            | ApiError::Unreachable
+            // It was never asked.
+            ApiError::Files(_) => Duration::ZERO,
+            ApiError::Unreachable
             | ApiError::Certificate
             | ApiError::Refused
             | ApiError::Protocol
@@ -151,7 +152,8 @@ impl std::fmt::Debug for IncusHandle {
 }
 
 impl IncusHandle {
-    /// What to show while waiting; `None` once the console is open.
+    /// What to show while waiting; `None` before that and once the console
+    /// is open.
     pub fn status(&self) -> Option<NetworkFeedStatus> {
         lock(&self.0).status.clone()
     }
@@ -227,10 +229,7 @@ impl IncusProvider {
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
         S: FnOnce(&Path) -> Box<dyn Screen> + 'static,
     {
-        let handle = IncusHandle(Arc::new(Mutex::new(State {
-            status: Some(NetworkFeedStatus::Connecting),
-            ..State::default()
-        })));
+        let handle = IncusHandle(Arc::new(Mutex::new(State::default())));
         let (stop, stopped) = bounded(1);
         let (tx, opened) = bounded(1);
         let opener = Opener {
@@ -383,7 +382,6 @@ impl Opener {
                 }
                 Next::End(action) => {
                     let mut state = lock(&self.handle.0);
-                    state.status = Some(action.status().clone());
                     state.open_error = Some((error, action));
                     return;
                 }

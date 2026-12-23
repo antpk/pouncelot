@@ -2180,9 +2180,9 @@ impl SettingsPanel {
             egui::ScrollArea::vertical()
                 .id_salt("settings-add-vms")
                 .max_height(300.0 * s)
-                .show(ui, |ui| {
+                .show_rows(ui, row_h, self.incus.rows().len(), |ui, shown| {
                     let row_w = ui.available_width();
-                    for row in self.incus.rows() {
+                    for row in &self.incus.rows()[shown] {
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                         let vm = match row {

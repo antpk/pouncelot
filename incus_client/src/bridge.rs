@@ -101,6 +101,8 @@ impl Bridge {
         project: &str,
         instance: &str,
     ) -> Result<Bridge, ApiError> {
+        // The end of the program waits for this one too.
+        let _opening = Ending::new();
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -276,7 +278,7 @@ impl Drop for Bridge {
     }
 }
 
-/// Bridges that have been dropped and are still ending.
+/// Bridges being opened, and those dropped and still ending.
 #[cfg(unix)]
 static ENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -298,7 +300,7 @@ impl Drop for Ending {
     }
 }
 
-/// Waits until every dropped bridge has ended, for at most `limit`; for the
+/// Waits until no bridge is opening or ending, for at most `limit`; for the
 /// end of the program, which would cut them short. False when time ran out.
 #[cfg(unix)]
 pub fn wait_for_ends(limit: std::time::Duration) -> bool {

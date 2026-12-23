@@ -856,7 +856,7 @@ fn start_incus(
             .ok_or(ApiError::NotFound)?;
         let remotes = incus_client::files::read_remotes(&dir).map_err(|error| {
             warn!("{error}");
-            ApiError::NotFound
+            ApiError::Files(incus_client::tls::TlsFilesError::Damaged("config.yml"))
         })?;
         let found = remotes
             .iter()
@@ -995,6 +995,10 @@ fn try_start_spice(
     capture.set_logger(telemetry_logger);
     // SPICE has no app menu — clear any list a previous feed published.
     publish_app_list(proxy, false, Vec::new(), None);
+    // An Incus source has said where it connects when it started.
+    if spice.incus.is_some() {
+        return Ok(capture);
+    }
     // The log names the endpoint the session uses: the TLS port when
     // set, else the plain port. The encryption is the TLS port's
     // presence — never the password (INV-3).
@@ -2411,16 +2415,14 @@ fn spawn_capture_thread(
                             "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
                             capture_count, send_count
                         );
-                        // Story 10 (S13, S8): a SPICE feed with no frame yet —
-                        // feed the session timeline while the session runs;
-                        // the error handle says whether the display channel
-                        // opened. Settled resets the backoff; NoPicture is
-                        // published once and the session is kept — the first
-                        // frame afterwards publishes Streaming as before.
                         // An Incus source says what it waits for (O2, O4).
                         if driver_session_live && !driver_streaming_published {
                             let waiting = driver_error.as_ref().and_then(|h| h.waiting_status());
                             if waiting != incus_waiting {
+                                // The server answers: earlier failures count no more.
+                                if waiting.as_ref().is_some_and(|w| *w != NetworkFeedStatus::Connecting) {
+                                    reconnect_backoff.reset();
+                                }
                                 publish_network_status(
                                     &redraw_proxy_holder,
                                     Some(waiting.clone().unwrap_or(NetworkFeedStatus::Connecting)),
@@ -2428,6 +2430,12 @@ fn spawn_capture_thread(
                                 incus_waiting = waiting;
                             }
                         }
+                        // Story 10 (S13, S8): a SPICE feed with no frame yet —
+                        // feed the session timeline while the session runs;
+                        // the error handle says whether the display channel
+                        // opened. Settled resets the backoff; NoPicture is
+                        // published once and the session is kept — the first
+                        // frame afterwards publishes Streaming as before.
                         if driver_session_live
                             && driver_feed::is_spice_feed(app_config.devices.get(current_feed))
                         {

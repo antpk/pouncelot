@@ -651,6 +651,10 @@ async fn a_refused_data_channel_gives_refused() {
     fake.set_data(DataMode::Refuse);
     let error = console.open_channel().await.expect_err("the data channel is refused");
     assert_eq!(error, ApiError::Refused);
+    // The console is gone, which says nothing about the VM.
+    fake.set_reply(Some((404, "{}".to_owned())));
+    let error = console.open_channel().await.expect_err("no such console");
+    assert_eq!(error, ApiError::Protocol);
     drop(console);
 }
 
