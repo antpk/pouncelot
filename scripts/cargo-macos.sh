@@ -14,7 +14,8 @@ if [ -d "$POUNCELOT_DEV/cargo/bin" ]; then
     PATH="$CARGO_HOME/bin:$PATH"
 fi
 export PATH="$libs/bin:$PATH"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$POUNCELOT_DEV/target}"
+# Spotlight skips folders whose names end in .noindex.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$POUNCELOT_DEV/target.noindex}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
 # Only our own .pc files: Homebrew's must not be found.
 export PKG_CONFIG_LIBDIR="$libs/lib/pkgconfig" PKG_CONFIG_PATH=
