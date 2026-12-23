@@ -570,14 +570,21 @@ fn spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     is_spice(a) && is_spice(b) && kvm_on(a) != kvm_on(b)
 }
 
-/// [`spice_kvm_switched`] and no other KVM field changed: those keep their
-/// own restart reason. No KVM block at all is one with every default.
+/// [`spice_kvm_switched`] and no field changed that needs a restart of its
+/// own. No KVM block at all is one with every default.
 fn only_spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let rest = |d: &ConfigDevice| pouncelot_config::KvmConfig {
         enabled: false,
+        toggle_window: 0.0,
+        default_mode: String::new(),
+        keyboard_release_delay_ms: 0,
         ..d.kvm.clone().unwrap_or_default()
     };
-    spice_kvm_switched(a, b) && rest(a) == rest(b)
+    // An unusable toggle window is not taken over live.
+    let window_ok = b.kvm.as_ref().is_none_or(|k| {
+        std::time::Duration::try_from_secs_f64(k.toggle_window).is_ok()
+    });
+    spice_kvm_switched(a, b) && rest(a) == rest(b) && window_ok
 }
 
 /// True when the id of a VNC or SPICE source changed, which a first saved
@@ -1720,6 +1727,15 @@ mod tests {
         }
         let p = plan_with(&with(true, Some(true)), &new, true);
         assert!(!p.restart_reasons.is_empty());
+        // A field that is live by itself does not get in the way.
+        for (window, live) in [(2.5, true), (-1.0, false)] {
+            let mut new = with(true, Some(false));
+            if let Some(kvm) = new.devices.last_mut().and_then(|d| d.kvm.as_mut()) {
+                kvm.toggle_window = window;
+            }
+            let p = plan_with(&with(true, Some(true)), &new, true);
+            assert_eq!(p.live.contains(&LiveChange::Sources), live, "{window}");
+        }
     }
 
     // Story 10.5 task 5b: a SPICE source's KVM on/off state decides how

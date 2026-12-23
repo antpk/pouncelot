@@ -10,8 +10,7 @@ use crate::driver_feed::{DriverFeedAction, REASON_PROTOCOL};
 
 /// How often a stopped or paused VM is asked about again (O2).
 const VM_DOWN_DELAY: Duration = Duration::from_secs(2);
-/// Our own console may still be held this long after our session ended (O4).
-const OWN_END_GRACE: Duration = Duration::from_secs(5);
+/// How often a console that is probably still our own is asked for again (O4).
 const OWN_END_DELAY: Duration = Duration::from_millis(500);
 /// How often a console held by another viewer is asked for again (O4).
 const IN_USE_DELAY: Duration = Duration::from_secs(10);
@@ -32,15 +31,15 @@ pub enum Next {
     End(DriverFeedAction),
 }
 
-/// Decides what follows a failed console open. `since_own_end` is the time
-/// since our own last session ended, `None` when there was none.
-pub fn after_open_failed(error: &ApiError, since_own_end: Option<Duration>) -> Next {
+/// Decides what follows a failed console open. `ours` says that the
+/// server may still hold a console of our own for this VM.
+pub fn after_open_failed(error: &ApiError, ours: bool) -> Next {
     let wait = |status, delay| Next::Wait { status, delay };
     match error {
         ApiError::Stopped => wait(NetworkFeedStatus::VmStopped, VM_DOWN_DELAY),
         ApiError::Paused => wait(NetworkFeedStatus::VmPaused, VM_DOWN_DELAY),
         ApiError::InUse => {
-            if since_own_end.is_some_and(|since| since < OWN_END_GRACE) {
+            if ours {
                 wait(NetworkFeedStatus::Connecting, OWN_END_DELAY)
             } else {
                 wait(NetworkFeedStatus::ConsoleInUse, IN_USE_DELAY)
@@ -97,7 +96,10 @@ impl ShortSessions {
             self.count = 0;
         }
         let long = first_picture.is_some_and(|shown| shown >= SHORT_SESSION);
-        if long || action.parks() {
+        // A server that was away says nothing about the console.
+        let away = first_picture.is_none()
+            && action == DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable);
+        if long || away || action.parks() {
             self.count = 0;
         } else if first_picture.is_some() {
             self.count += 1;
@@ -164,14 +166,14 @@ mod tests {
     #[test]
     fn a_failed_open_waits_or_ends() {
         for (error, action) in plain_errors() {
-            assert_eq!(after_open_failed(&error, None), Next::End(action), "{error:?}");
+            assert_eq!(after_open_failed(&error, false), Next::End(action), "{error:?}");
         }
         for (error, status) in [
             (ApiError::Stopped, Status::VmStopped),
             (ApiError::Paused, Status::VmPaused),
         ] {
             let delay = secs(2.0);
-            assert_eq!(after_open_failed(&error, None), Next::Wait { status, delay });
+            assert_eq!(after_open_failed(&error, true), Next::Wait { status, delay });
         }
     }
 
@@ -179,17 +181,11 @@ mod tests {
     fn a_console_in_use_is_quiet_just_after_our_own_session() {
         let own = (Status::Connecting, secs(0.5));
         let other = (Status::ConsoleInUse, secs(10.0));
-        for (since, (status, delay)) in [
-            (None, other.clone()),
-            (Some(secs(0.0)), own.clone()),
-            (Some(secs(4.9)), own),
-            (Some(secs(5.0)), other.clone()),
-            (Some(secs(60.0)), other),
-        ] {
+        for (ours, (status, delay)) in [(false, other), (true, own)] {
             assert_eq!(
-                after_open_failed(&ApiError::InUse, since),
+                after_open_failed(&ApiError::InUse, ours),
                 Next::Wait { status, delay },
-                "{since:?}"
+                "{ours}"
             );
         }
     }
@@ -204,7 +200,9 @@ mod tests {
         let parked = (Some(secs(4.9)), false, lost.clone(), park);
         let long = (Some(secs(5.0)), false, lost.clone(), lost.clone());
         let waited = (Some(secs(1.0)), true, lost.clone(), lost.clone());
-        let none = (None, false, lost.clone(), lost);
+        let broken = Retry(failed("x"));
+        let none = (None, false, broken.clone(), broken);
+        let away = (None, false, lost.clone(), lost);
         let short_park = (Some(secs(1.0)), false, refused.clone(), refused.clone());
         let none_park = (None, false, refused.clone(), refused);
 
@@ -214,6 +212,7 @@ mod tests {
             vec![short.clone(), waited.clone(), parked.clone()],
             vec![waited, parked.clone()],
             vec![short.clone(), none, parked.clone()],
+            vec![short.clone(), away, short.clone(), parked.clone()],
             vec![short.clone(), short_park, short.clone()],
             vec![short.clone(), none_park, short.clone()],
             // After a park the count starts again.

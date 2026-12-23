@@ -187,6 +187,7 @@ fn the_folder_is_gone_after_the_bridge_is_dropped() {
     let socket_path = bridge.socket_path().to_path_buf();
     let folder = socket_path.parent().expect("the folder").to_path_buf();
     drop(bridge);
+    assert!(incus_client::bridge::wait_for_ends(Duration::from_secs(5)));
     assert!(!socket_path.exists(), "the socket is gone");
     assert!(!folder.exists(), "the folder is gone");
 }

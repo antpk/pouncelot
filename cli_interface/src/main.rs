@@ -3592,6 +3592,10 @@ fn main() {
         error!("Capture thread panicked: {:?}", e);
     }
     info!("Capture thread joined");
+    // An Incus console still sends its last input and frees the screen.
+    if !incus_client::bridge::wait_for_ends(std::time::Duration::from_secs(1)) {
+        warn!("An Incus console was still closing at shutdown");
+    }
 
     // 5. WindowManager::run() has already returned, which means:
     //    - The window has been destroyed (via WindowCommand::Shutdown or CloseRequested)

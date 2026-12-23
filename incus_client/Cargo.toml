@@ -24,6 +24,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 serde_json = "1"
 # The runtime pieces the API calls and the bridge need.
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "sync", "net", "time"] }
+# Keepalive for the console websockets; tokio already uses it.
+socket2 = { version = "0.6", features = ["all"] }
 # The private folder that holds the bridge socket.
 tempfile = "3"
 # Splitting the data websocket for the bridge's two directions.

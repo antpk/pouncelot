@@ -23,8 +23,73 @@ use crate::incus_wait::{after_open_failed, error_action, Next};
 /// As long as `SpiceProvider` waits for a frame.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 
-/// When our own last console of each VM ended.
-static LAST_ENDS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+/// How long the server may hold a console of ours after its end (O4).
+const OWN_END_GRACE: Duration = Duration::from_secs(5);
+/// The same after an opening that failed half way: the server waits this
+/// long for a console it granted and we never joined.
+const HALF_OPEN_GRACE: Duration = Duration::from_secs(12);
+
+/// What this process has, or had, of one VM's console.
+#[derive(Default)]
+struct Ours {
+    /// Consoles being opened, or open.
+    held: usize,
+    /// Until when the server may still hold one that has ended.
+    until: Option<Instant>,
+}
+
+static OURS: Mutex<BTreeMap<String, Ours>> = Mutex::new(BTreeMap::new());
+
+/// Counts as a console of ours from before it is asked for until it is
+/// closed, wherever that happens.
+struct Hold {
+    vm: String,
+    grace: Duration,
+}
+
+impl Hold {
+    fn new(vm: &str) -> Self {
+        lock(&OURS).entry(vm.to_owned()).or_default().held += 1;
+        Self {
+            vm: vm.to_owned(),
+            grace: OWN_END_GRACE,
+        }
+    }
+
+    /// The opening failed: how long the server may hold what it granted.
+    fn failed(mut self, error: &ApiError) {
+        self.grace = match error {
+            // The server said no: it granted nothing.
+            ApiError::Stopped | ApiError::Paused | ApiError::InUse | ApiError::NotFound => {
+                Duration::ZERO
+            }
+            ApiError::Files(_)
+            | ApiError::Unreachable
+            | ApiError::Certificate
+            | ApiError::Refused
+            | ApiError::Protocol
+            | ApiError::LocalSocket => HALF_OPEN_GRACE,
+        };
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut ours = lock(&OURS);
+        let entry = ours.entry(std::mem::take(&mut self.vm)).or_default();
+        entry.held = entry.held.saturating_sub(1);
+        if !self.grace.is_zero() {
+            entry.until = entry.until.max(Some(Instant::now() + self.grace));
+        }
+    }
+}
+
+/// Whether a console in use is probably our own.
+fn may_be_ours(vm: &str) -> bool {
+    lock(&OURS)
+        .get(vm)
+        .is_some_and(|ours| ours.held > 0 || ours.until.is_some_and(|until| Instant::now() < until))
+}
 
 /// An open console of a VM; dropping it closes it.
 pub trait OpenConsole: Send {
@@ -42,30 +107,10 @@ impl OpenConsole for Bridge {
     }
 }
 
-fn note_own_end(vm: &str) {
-    lock(&LAST_ENDS).insert(vm.to_owned(), Instant::now());
-}
-
-/// A console of ours, wherever it is dropped: its end is noted, so asking
-/// for the same VM again at once does not blame another viewer.
+/// An open console; the fields are dropped in this order.
 struct OwnConsole {
-    vm: String,
-    console: Option<Box<dyn OpenConsole>>,
-}
-
-impl OwnConsole {
-    fn error(&self) -> Option<ApiError> {
-        self.console.as_ref().and_then(|console| console.error())
-    }
-}
-
-impl Drop for OwnConsole {
-    fn drop(&mut self) {
-        // Closing takes a moment and may outlast the drop: note both ends.
-        note_own_end(&self.vm);
-        self.console = None;
-        note_own_end(&self.vm);
-    }
+    console: Box<dyn OpenConsole>,
+    _hold: Hold,
 }
 
 /// The SPICE screen behind an open console.
@@ -85,6 +130,8 @@ struct State {
     waited: bool,
     open_error: Option<(ApiError, DriverFeedAction)>,
     console_error: Option<ApiError>,
+    /// A picture came: a channel that failed before it decides nothing.
+    pictured: bool,
     spice: Option<SpiceErrorHandle>,
 }
 
@@ -114,30 +161,31 @@ impl IncusHandle {
         state.spice.as_ref().is_some_and(SpiceErrorHandle::is_connected)
     }
 
-    /// The opening error first, then the console's, then the SPICE driver's.
+    /// The opening error first; then the console's, when no picture ever came
+    /// and the SPICE driver has no reason of its own to stop for good.
     pub fn end_action(&self) -> DriverFeedAction {
+        self.end().0
+    }
+
+    /// The action and the text of the error behind it.
+    fn end(&self) -> (DriverFeedAction, Option<String>) {
         let state = lock(&self.0);
-        if let Some((_, action)) = &state.open_error {
-            action.clone()
-        } else if let Some(error) = &state.console_error {
-            error_action(error)
-        } else {
-            let error = state.spice.as_ref().and_then(SpiceErrorHandle::last_error);
-            spice_session_end_action(error.as_ref())
+        if let Some((error, action)) = &state.open_error {
+            return (action.clone(), Some(error.to_string()));
+        }
+        let error = state.spice.as_ref().and_then(SpiceErrorHandle::last_error);
+        let action = spice_session_end_action(error.as_ref());
+        match &state.console_error {
+            Some(error) if !state.pictured && !action.parks() => {
+                (error_action(error), Some(error.to_string()))
+            }
+            _ => (action, error.map(|error| error.to_string())),
         }
     }
 
     /// The text of the error `end_action` decides on, for the log.
     pub fn last_error_text(&self) -> Option<String> {
-        let state = lock(&self.0);
-        if let Some((error, _)) = &state.open_error {
-            Some(error.to_string())
-        } else if let Some(error) = &state.console_error {
-            Some(error.to_string())
-        } else {
-            let error = state.spice.as_ref().and_then(SpiceErrorHandle::last_error);
-            error.map(|error| error.to_string())
-        }
+        self.end().1
     }
 }
 
@@ -145,7 +193,6 @@ type StartScreen = Box<dyn FnOnce(&Path) -> Box<dyn Screen>>;
 
 /// The capture source of one Incus VM.
 pub struct IncusProvider {
-    vm: String,
     handle: IncusHandle,
     /// Dropping it ends the opening thread's sleep.
     stop: Option<Sender<()>>,
@@ -153,6 +200,7 @@ pub struct IncusProvider {
     start_screen: Option<StartScreen>,
     screen: Option<Box<dyn Screen>>,
     console: Option<OwnConsole>,
+    pictured: bool,
     failed: bool,
 }
 
@@ -180,7 +228,7 @@ impl IncusProvider {
         let (stop, stopped) = bounded(1);
         let (tx, opened) = bounded(1);
         let opener = Opener {
-            vm: vm.clone(),
+            vm,
             handle: handle.clone(),
             speedup,
         };
@@ -192,13 +240,13 @@ impl IncusProvider {
             log::error!("could not start the Incus opening thread: {error}");
         }
         Self {
-            vm,
             handle,
             stop: Some(stop),
             opened,
             start_screen: Some(Box::new(start_screen)),
             screen: None,
             console: None,
+            pictured: false,
             failed: false,
         }
     }
@@ -214,10 +262,8 @@ impl IncusProvider {
         }
         match self.opened.recv_timeout(FRAME_WAIT) {
             Ok(own) => {
-                if let (Some(start_screen), Some(console)) =
-                    (self.start_screen.take(), own.console.as_ref())
-                {
-                    let screen = start_screen(console.socket_path());
+                if let Some(start_screen) = self.start_screen.take() {
+                    let screen = start_screen(own.console.socket_path());
                     let spice = screen.handle();
                     lock(&self.handle.0).spice = Some(spice);
                     self.screen = Some(screen);
@@ -229,15 +275,8 @@ impl IncusProvider {
         }
     }
 
-    /// No screen came, and nothing said that somebody else has the console.
-    fn may_be_opening(&self) -> bool {
-        let state = lock(&self.handle.0);
-        state.spice.is_none()
-            && matches!(state.status, None | Some(NetworkFeedStatus::Connecting))
-    }
-
     fn keep_console_error(&self) {
-        if let Some(error) = self.console.as_ref().and_then(OwnConsole::error) {
+        if let Some(error) = self.console.as_ref().and_then(|own| own.console.error()) {
             lock(&self.handle.0).console_error = Some(error);
         }
     }
@@ -264,6 +303,10 @@ impl VideoCaptureProvider for IncusProvider {
             return RgbaOutcome::NoFrame;
         };
         let outcome = screen.next_frame_rgba();
+        if !self.pictured && matches!(outcome, RgbaOutcome::Frame(..)) {
+            self.pictured = true;
+            lock(&self.handle.0).pictured = true;
+        }
         if screen.is_end_of_stream() {
             self.keep_console_error();
         }
@@ -289,10 +332,6 @@ impl Drop for IncusProvider {
         // The screen uses the console's socket, so it goes first.
         self.screen = None;
         self.console = None;
-        // The opening thread may be getting a console right now.
-        if self.may_be_opening() {
-            note_own_end(&self.vm);
-        }
     }
 }
 
@@ -309,11 +348,12 @@ impl Opener {
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError>,
     {
         loop {
+            let hold = Hold::new(&self.vm);
             let error = match open() {
                 Ok(console) => {
                     let console = OwnConsole {
-                        vm: self.vm.clone(),
-                        console: Some(console),
+                        console,
+                        _hold: hold,
                     };
                     lock(&self.handle.0).status = None;
                     // With the provider gone, the console is closed here.
@@ -322,8 +362,8 @@ impl Opener {
                 }
                 Err(error) => error,
             };
-            let since_own_end = lock(&LAST_ENDS).get(&self.vm).map(Instant::elapsed);
-            match after_open_failed(&error, since_own_end) {
+            hold.failed(&error);
+            match after_open_failed(&error, may_be_ours(&self.vm)) {
                 Next::Wait { status, delay } => {
                     {
                         let mut state = lock(&self.handle.0);
@@ -483,7 +523,7 @@ mod tests {
         }
         assert_eq!(*lock(&order), ["console"]);
         // Its end counts as ours, though no provider ever held it.
-        assert!(lock(&LAST_ENDS)["r/p/late"].elapsed() < Duration::from_secs(1));
+        assert!(may_be_ours("r/p/late"));
     }
 
     #[test]
@@ -595,6 +635,8 @@ mod tests {
                     break;
                 }
             }
+            // As if no picture had come yet.
+            lock(&handle.0).pictured = false;
             // The SPICE error alone decides first.
             assert!(matches!(handle.end_action(), DriverFeedAction::Retry(_)));
             assert_ne!(handle.last_error_text(), Some(ApiError::NotFound.to_string()));
@@ -613,6 +655,38 @@ mod tests {
             );
             assert_eq!(handle.last_error_text(), Some(ApiError::NotFound.to_string()));
         }
+    }
+
+    #[test]
+    fn a_console_of_ours_is_known_from_the_question_to_its_end() {
+        for (vm, error, ours) in [
+            ("r/p/h1", ApiError::Unreachable, true),
+            ("r/p/h2", ApiError::Stopped, false),
+            ("r/p/h3", ApiError::InUse, false),
+        ] {
+            assert!(!may_be_ours(vm));
+            let hold = Hold::new(vm);
+            assert!(may_be_ours(vm));
+            hold.failed(&error);
+            assert_eq!(may_be_ours(vm), ours, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_picture_a_side_channels_old_error_decides_nothing() {
+        let order = Order::default();
+        let consoles = Arc::clone(&order);
+        let refused = Arc::new(Mutex::new(Some(ApiError::Refused)));
+        let mut provider = IncusProvider::start(
+            "r/p/side".to_string(),
+            move || Ok(console(&consoles, &refused)),
+            screen(&order, false),
+        );
+        next_frame(&mut provider);
+        let handle = provider.handle();
+        drop(provider);
+        assert!(matches!(handle.end_action(), DriverFeedAction::Retry(_)));
+        assert_ne!(handle.last_error_text(), Some(ApiError::Refused.to_string()));
     }
 
     #[test]

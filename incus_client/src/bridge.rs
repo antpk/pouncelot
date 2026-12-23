@@ -221,6 +221,7 @@ impl Drop for Bridge {
             .send_modify(|stage| *stage = (*stage).max(Stage::Finish));
         let mut ending = EndingRuntime(self.runtime.take());
         let folder = self.folder.take();
+        let counted = Ending::new();
         let running = Arc::clone(&self.running);
         let stage_tx = self.stage_tx.clone();
         let accept_done = self.accept_done.take();
@@ -257,6 +258,7 @@ impl Drop for Bridge {
                 }
                 ending.shutdown();
                 drop(folder);
+                drop(counted);
                 let _ = end_done_tx.send(());
             });
         match started {
@@ -272,6 +274,48 @@ impl Drop for Bridge {
             }
         }
     }
+}
+
+/// Bridges that have been dropped and are still ending.
+#[cfg(unix)]
+static ENDING: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+struct Ending;
+
+#[cfg(unix)]
+impl Ending {
+    fn new() -> Self {
+        ENDING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Ending {
+    fn drop(&mut self) {
+        ENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits until every dropped bridge has ended, for at most `limit`; for the
+/// end of the program, which would cut them short. False when time ran out.
+#[cfg(unix)]
+pub fn wait_for_ends(limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while ENDING.load(Ordering::SeqCst) > 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// No bridges off unix.
+#[cfg(not(unix))]
+pub fn wait_for_ends(_limit: std::time::Duration) -> bool {
+    true
 }
 
 /// The runtime on its way to the end thread. If the thread never

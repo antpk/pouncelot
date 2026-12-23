@@ -388,6 +388,7 @@ impl Server {
             .map_err(|err| transport_error(&err))?;
         tcp.set_nodelay(true)
             .map_err(|err| transport_error(&err))?;
+        notice_a_lost_peer(&tcp);
         let connector = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls));
         let server_name =
             rustls::pki_types::ServerName::try_from(host).map_err(|_| ApiError::Protocol)?;
@@ -403,6 +404,26 @@ impl Server {
         .map_err(|_| ApiError::Unreachable)?
         .map_err(websocket_error)?;
         Ok(socket)
+    }
+}
+
+/// Has the system end the connection about 15 s after the server vanished
+/// without a word; otherwise the last picture would stand there for good.
+/// A system that refuses only notices later.
+fn notice_a_lost_peer(tcp: &TcpStream) {
+    let socket = socket2::SockRef::from(tcp);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(6))
+        .with_interval(Duration::from_secs(3));
+    #[cfg(unix)]
+    let keepalive = keepalive.with_retries(3);
+    if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+        log::debug!("no keepalive for an Incus connection: {}", err.kind());
+    }
+    // Keepalive rests while sent bytes wait for an answer; this covers them.
+    #[cfg(target_os = "linux")]
+    if let Err(err) = socket.set_tcp_user_timeout(Some(Duration::from_secs(15))) {
+        log::debug!("no send timeout for an Incus connection: {}", err.kind());
     }
 }
 
