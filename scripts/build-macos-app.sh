@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs on a Mac. Builds Pouncelot.app in $POUNCELOT_DEV: scripts/build-macos-app.sh [--test]
-# With --test the build is quicker (less optimised), and settings and log stay in
+# With --test the build is quicker (less optimised), and settings, log and Incus access stay in
 # $POUNCELOT_DEV/app-home instead of the user's own folder.
 # Signed only for this Mac ("ad hoc"); another Mac warns on the first start.
 set -euo pipefail
@@ -37,7 +37,7 @@ iconutil -c icns "$icons" -o "$app/Contents/Resources/pouncelot.icns"
 
 environment=
 if [ -n "$test_home" ]; then
-    environment="<key>LSEnvironment</key><dict><key>POUNCELOT_HOME</key><string>$test_home</string></dict>"
+    environment="<key>LSEnvironment</key><dict><key>POUNCELOT_HOME</key><string>$test_home</string><key>INCUS_CONF</key><string>$test_home/incus</string></dict>"
 fi
 cat >"$app/Contents/Info.plist" <<TEXT
 <?xml version="1.0" encoding="UTF-8"?>
