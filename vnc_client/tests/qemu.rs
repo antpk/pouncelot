@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
-use vnc_client::input::{VncInput, VncInputSlot};
+use remote_input::{RemoteInput, InputSlot};
 use vnc_client::{VncLogin, VncProvider, VncTarget};
 
 /// Kills the QEMU child when the test ends, however it ends.
@@ -277,7 +277,7 @@ fn boot_qemu() -> (u16, QemuGuard) {
 /// client at a time, so right after a client drops it may briefly refuse the
 /// next; this retries until the session is up or the deadline passes. A failed
 /// attempt is dropped and the next one starts a fresh generation claim.
-fn connect_with_input(port: u16, slot: Arc<VncInputSlot>, gen: u64) -> VncProvider {
+fn connect_with_input(port: u16, slot: Arc<InputSlot>, gen: u64) -> VncProvider {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let target = VncTarget {
@@ -319,10 +319,10 @@ fn connect_with_input(port: u16, slot: Arc<VncInputSlot>, gen: u64) -> VncProvid
 
 /// Send one absolute pointer move (window coordinates relative to a 64x48
 /// window) to the live generation.
-fn send_pointer(slot: &VncInputSlot, gen: u64, x: u16, y: u16) {
+fn send_pointer(slot: &InputSlot, gen: u64, x: u16, y: u16) {
     slot.try_send(
         gen,
-        VncInput::Pointer {
+        RemoteInput::Pointer {
             x,
             y,
             ref_w: 64,
@@ -333,8 +333,8 @@ fn send_pointer(slot: &VncInputSlot, gen: u64, x: u16, y: u16) {
 }
 
 /// Send one button-mask change to the live generation.
-fn send_buttons(slot: &VncInputSlot, gen: u64, rfb_mask: u8) {
-    slot.try_send(gen, VncInput::Buttons {
+fn send_buttons(slot: &InputSlot, gen: u64, rfb_mask: u8) {
+    slot.try_send(gen, RemoteInput::Buttons {
         rfb_mask,
         pointer: None,
     })
@@ -378,7 +378,7 @@ fn assert_healthy(provider: &mut VncProvider, stage: &str) {
 fn qemu_mid_drag_drop_then_click_stays_healthy() {
     let (port, _qemu) = boot_qemu();
 
-    let slot = Arc::new(VncInputSlot::new());
+    let slot = Arc::new(InputSlot::new());
     let gen1 = slot.begin_connection();
 
     // First connection: start a drag — move, press the left button, drag a

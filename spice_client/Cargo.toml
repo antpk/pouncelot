@@ -1,0 +1,35 @@
+[package]
+name = "spice_client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SPICE source driver (epic 10, ticket 4): kept RGBA screen picture now, spice-glib session wiring with the later tasks"
+
+[dependencies]
+# Same version as vnc_client uses.
+thiserror = "2.0"
+# The SPICE library needs GLib's default main context (plan task 2).
+glib = "0.22"
+# The raw display surface and cursor shape (plan task 3c); their own
+# slices are unsafe to use, so surface.rs reads the raw structs.
+spice-client-glib = "0.8"
+log = "0.4"
+# Passwords are held as device_manager's Password (plan task 3a).
+device_manager = { path = "../device_manager" }
+# Reading the CA file with the same library spice-gtk uses: it falls back to
+# the system's certificates when OpenSSL cannot read the file (plan T4).
+openssl = "0.10"
+# The keyboard and mouse path shared with vnc_client (story 10.5).
+remote_input = { path = "../remote_input" }
+# The slot's receiver type only (story 10.5 task 4b).
+tokio = { version = "1", features = ["sync"] }
+# Same versions as vnc_client uses (plan task 3f).
+crossbeam = "0.8"
+# VideoCaptureProvider trait and RgbaOutcome (story 9.1).
+core_pipeline = { path = "../core_pipeline" }
+# PoolBuffer — the trait's next_frame return type.
+pouncelot-types = { path = "../pouncelot-types" }
+ffmpeg-next = "9.1"
+
+[dev-dependencies]
+tempfile = "3"

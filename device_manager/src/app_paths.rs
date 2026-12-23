@@ -89,6 +89,12 @@ pub fn telemetry_path() -> Option<PathBuf> {
     dirs::config_dir().map(|base| base.join(APP_DIR).join(TELEMETRY_FILE))
 }
 
+/// The app's cache folder. Follows `$XDG_CACHE_HOME`; `None` when there is
+/// no cache folder at all.
+pub fn cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|base| base.join(APP_DIR))
+}
+
 /// The private password file of the file secret store (story 9.4). Follows
 /// `$XDG_CONFIG_HOME`; `None` when there is no config folder at all. It is
 /// deliberately not in [`CARRIED_OVER`]: passwords are per-install and the
@@ -612,6 +618,14 @@ mod tests {
         );
         assert_eq!(claims_dir_for(None, 1000), Path::new("/tmp/project-x-1000/claims"));
         assert_eq!(claims_dir_for(Some(""), 1000), Path::new("/tmp/project-x-1000/claims"));
+    }
+
+    /// Only that the folder ends with the app name when there is one.
+    #[test]
+    fn cache_dir_ends_with_the_app_folder() {
+        if let Some(cache) = cache_dir() {
+            assert_eq!(cache.file_name().and_then(|name| name.to_str()), Some(APP_DIR));
+        }
     }
 
     #[test]

@@ -73,6 +73,10 @@ echo "📁 Creating AppDir structure..."
 mkdir -p AppDir/usr/bin
 mkdir -p AppDir/usr/share/applications
 mkdir -p AppDir/usr/share/icons/hicolor/scalable/apps
+# The SPICE library's GLib and GStreamer must not load host-system plugins
+# inside the AppImage: appimage_env points them at this empty folder. An
+# empty folder survives appimagetool — squashfs keeps it.
+mkdir -p AppDir/usr/lib/pouncelot-no-plugins
 
 # Copy binary directly (no intermediate staging dir)
 cp "target/release/${BINARY_NAME}" AppDir/usr/bin/
@@ -97,6 +101,20 @@ for size in 16x16 22x22 24x24; do
   mkdir -p AppDir/usr/share/icons/hicolor/${size}/apps
   cp assets/pouncelot-face.svg AppDir/usr/share/icons/hicolor/${size}/apps/${BINARY_NAME}.svg
 done
+
+# ── Step 3b: Licence texts ──────────────────────────────────────────
+# The SPICE library is LGPL: ship its licence, where its source is and how it
+# was built. The texts come from the image that built the library.
+echo "📄 Adding the SPICE library's licence..."
+mkdir -p AppDir/usr/share/licenses/spice-gtk
+cp licenses/spice-gtk/NOTICE AppDir/usr/share/licenses/spice-gtk/
+if ! podman run --rm -v "$(pwd)":/app:Z -w /app pouncelot-build \
+  cp /opt/spice-gtk/share/licenses/spice-gtk/COPYING \
+     /opt/spice-gtk/share/licenses/spice-gtk/COPYING.spice-common \
+     AppDir/usr/share/licenses/spice-gtk/; then
+  echo "❌ ERROR: the build image has no SPICE library — run: make build"
+  exit 1
+fi
 
 # ── Step 4: Bundle dependencies with linuxdeploy ────────────────────
 echo "📦 Deploying dependencies with linuxdeploy (inside the build container)..."

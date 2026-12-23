@@ -1,0 +1,32 @@
+# Throwaway (ticket 1): the project build image plus a CUSTOM spice-gtk 0.43 build
+# (spice-client-glib only) under /opt/spice-minimal, with USB redirection, smartcard,
+# folder sharing (webdav), the GTK widget, PolicyKit/libcap-ng, SASL and Opus off.
+# The distro spice-gtk package is deliberately NOT installed here, so nothing can
+# link against it by accident. Same Arch archive snapshot as the base image.
+FROM localhost/pouncelot-build:latest
+RUN pacman -Syu --noconfirm --needed spice-protocol glib2-devel meson ninja python-pyparsing \
+    && pacman -Scc --noconfirm
+
+ARG SPICE_GTK_VERSION=0.43
+ARG SPICE_GTK_SHA256=cee26e5b2d22909f35b40a94398d1e863ca3962ee46494ca97aab206abc3203b
+RUN export PATH=/usr/bin/core_perl:$PATH && cd /tmp \
+    && curl -fsSLO https://www.spice-space.org/download/gtk/spice-gtk-${SPICE_GTK_VERSION}.tar.xz \
+    && echo "${SPICE_GTK_SHA256}  spice-gtk-${SPICE_GTK_VERSION}.tar.xz" | sha256sum -c - \
+    && tar xf spice-gtk-${SPICE_GTK_VERSION}.tar.xz \
+    && cd spice-gtk-${SPICE_GTK_VERSION} \
+    && meson setup build \
+        --prefix=/opt/spice-minimal --libdir=lib --buildtype=release --strip \
+        -Dgtk=disabled -Dwebdav=disabled -Dusbredir=disabled -Dsmartcard=disabled \
+        -Dpolkit=disabled -Dlibcap-ng=disabled -Dsasl=disabled -Dopus=disabled \
+        -Dintrospection=disabled -Dvapi=disabled -Dwayland-protocols=disabled \
+        -Degl=disabled -Dgtk_doc=disabled \
+    && meson compile -C build \
+    && meson install -C build \
+    && cd / && rm -rf /tmp/spice-gtk-*
+# keep the licence texts with the build, for the AppImage notice
+RUN mkdir -p /opt/spice-minimal/share/licenses \
+    && cd /tmp && curl -fsSL https://www.spice-space.org/download/gtk/spice-gtk-${SPICE_GTK_VERSION}.tar.xz | tar xJ spice-gtk-${SPICE_GTK_VERSION}/COPYING spice-gtk-${SPICE_GTK_VERSION}/subprojects/spice-common/COPYING \
+    && cp spice-gtk-${SPICE_GTK_VERSION}/COPYING /opt/spice-minimal/share/licenses/spice-gtk-COPYING.LGPL-2.1 \
+    && cp spice-gtk-${SPICE_GTK_VERSION}/subprojects/spice-common/COPYING /opt/spice-minimal/share/licenses/spice-common-COPYING \
+    && rm -rf /tmp/spice-gtk-*
+ENV PKG_CONFIG_PATH=/opt/spice-minimal/lib/pkgconfig LD_LIBRARY_PATH=/opt/spice-minimal/lib

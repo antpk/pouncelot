@@ -39,7 +39,7 @@ use vnc::{
 };
 use zeroize::Zeroizing;
 
-use crate::input::{ConnectionGuard, VncInput, VncInputSlot};
+use remote_input::{ConnectionGuard, RemoteInput, InputSlot};
 use crate::screen::ScreenImage;
 use crate::{DriverMessage, VncError, VncLogin, VncTarget};
 
@@ -769,9 +769,9 @@ mod tests {
     fn alt_becomes_option_for_a_mac() {
         for (from, to) in [(0xffe9, 0xffe7), (0xffea, 0xffe8), (0xffeb, 0xffeb), (0x61, 0x61)] {
             for down in [true, false] {
-                let mut message = VncInput::Key { keysym: from, down };
+                let mut message = RemoteInput::Key { code: from, down };
                 alt_to_option(&mut message);
-                assert_eq!(message, VncInput::Key { keysym: to, down });
+                assert_eq!(message, RemoteInput::Key { code: to, down });
             }
         }
     }
@@ -783,20 +783,20 @@ mod tests {
     #[test]
     fn altgr_is_dropped_for_a_mac() {
         let mut batch = vec![
-            VncInput::Key { keysym: 0xfe03, down: true },
-            VncInput::Key { keysym: 0x0100_20ac, down: true },
-            VncInput::Key { keysym: 0x0100_20ac, down: false },
-            VncInput::Key { keysym: 0xfe03, down: false },
+            RemoteInput::Key { code: 0xfe03, down: true },
+            RemoteInput::Key { code: 0x0100_20ac, down: true },
+            RemoteInput::Key { code: 0x0100_20ac, down: false },
+            RemoteInput::Key { code: 0xfe03, down: false },
         ];
         keys_for_a_mac(&mut batch);
         assert_eq!(
             batch,
             vec![
-                VncInput::Key { keysym: 0x0100_20ac, down: true },
-                VncInput::Key { keysym: 0x0100_20ac, down: false },
+                RemoteInput::Key { code: 0x0100_20ac, down: true },
+                RemoteInput::Key { code: 0x0100_20ac, down: false },
             ]
         );
-        let mut empty: Vec<VncInput> = Vec::new();
+        let mut empty: Vec<RemoteInput> = Vec::new();
         keys_for_a_mac(&mut empty);
         assert!(empty.is_empty());
     }
@@ -908,9 +908,9 @@ async fn stream_session(
     rx: Receiver<DriverMessage>,
     stop: Arc<AtomicBool>,
     max_fps: u32,
-    slot: Option<Arc<VncInputSlot>>,
+    slot: Option<Arc<InputSlot>>,
     gen: u64,
-    mut input_rx: Option<mpsc::Receiver<VncInput>>,
+    mut input_rx: Option<mpsc::Receiver<RemoteInput>>,
     apple: bool,
 ) -> Result<(), VncError> {
     let mut screen = ScreenImage::new();
@@ -1199,7 +1199,7 @@ enum SelectOutcome {
     Event(Result<VncEvent, VncLibraryError>),
     /// One message from the window's input channel, or `None` when that
     /// channel has closed (the slot was ended or superseded).
-    Input(Option<VncInput>),
+    Input(Option<RemoteInput>),
 }
 
 /// How long one input send may wait for the server to read it before the
@@ -1321,7 +1321,7 @@ async fn send_pointer(
 /// never goes online.
 async fn send_start_releases(
     client: &vnc::VncClient,
-    slot: &VncInputSlot,
+    slot: &InputSlot,
     gen: u64,
     stop: &AtomicBool,
 ) -> Result<InputSend, VncError> {
@@ -1382,15 +1382,15 @@ fn scale_pointer(x: u16, y: u16, ref_w: u16, ref_h: u16, remote_w: u32, remote_h
 /// because a burst of moves only ever matters at its final position. Keys,
 /// buttons, wheel bursts and release commands are each kept, in order —
 /// every one of them carries state the server must see.
-fn coalesce_input(batch: Vec<VncInput>) -> Vec<VncInput> {
+fn coalesce_input(batch: Vec<RemoteInput>) -> Vec<RemoteInput> {
     let mut out = Vec::with_capacity(batch.len());
     for (index, message) in batch.iter().enumerate() {
-        if matches!(message, VncInput::Pointer { .. }) {
+        if matches!(message, RemoteInput::Pointer { .. }) {
             // Keep this pointer only when the next message is not another
             // pointer: a following pointer supersedes it.
             let superseded = batch
                 .get(index + 1)
-                .is_some_and(|next| matches!(next, VncInput::Pointer { .. }));
+                .is_some_and(|next| matches!(next, RemoteInput::Pointer { .. }));
             if !superseded {
                 out.push(message.clone());
             }
@@ -1405,8 +1405,8 @@ fn coalesce_input(batch: Vec<VncInput>) -> Vec<VncInput> {
 /// server takes both Super and Alt as Command, and only Meta as Option. Alt
 /// sits where Option does, so it becomes Meta; Super stays Command. Done
 /// before the key is recorded as held, so its release matches.
-fn alt_to_option(message: &mut VncInput) {
-    if let VncInput::Key { keysym, .. } = message {
+fn alt_to_option(message: &mut RemoteInput) {
+    if let RemoteInput::Key { code: keysym, .. } = message {
         *keysym = match *keysym {
             0xffe9 => 0xffe7, // Alt_L -> Meta_L
             0xffea => 0xffe8, // Alt_R -> Meta_R
@@ -1420,8 +1420,8 @@ fn alt_to_option(message: &mut VncInput) {
 /// nothing to it: its press and release are dropped before the batch is sent.
 /// Alt then becomes Meta (Option), as [`alt_to_option`] does. An empty batch is
 /// harmless.
-fn keys_for_a_mac(batch: &mut Vec<VncInput>) {
-    batch.retain(|msg| !matches!(msg, VncInput::Key { keysym: 0xfe03, .. }));
+fn keys_for_a_mac(batch: &mut Vec<RemoteInput>) {
+    batch.retain(|msg| !matches!(msg, RemoteInput::Key { code: 0xfe03, .. }));
     batch.iter_mut().for_each(alt_to_option);
 }
 
@@ -1433,12 +1433,12 @@ fn keys_for_a_mac(batch: &mut Vec<VncInput>) {
 /// send is bounded; a failure ends the session.
 async fn send_input_batch(
     client: &vnc::VncClient,
-    slot: Option<&VncInputSlot>,
+    slot: Option<&InputSlot>,
     gen: u64,
     screen: &ScreenImage,
     last_pointer: &mut Option<(u16, u16)>,
     stop: &AtomicBool,
-    batch: Vec<VncInput>,
+    batch: Vec<RemoteInput>,
 ) -> Result<(), VncError> {
     // The button mask currently down, kept in step with the slot so a pointer
     // move during a drag carries it instead of silently lifting the button.
@@ -1463,7 +1463,7 @@ async fn send_input_batch(
         let stale =
             stop.load(Ordering::Relaxed) || slot.is_some_and(|s| s.current_gen() != gen);
         match message {
-            VncInput::Key { keysym, down } => {
+            RemoteInput::Key { code: keysym, down } => {
                 if down {
                     if stale {
                         continue;
@@ -1490,7 +1490,7 @@ async fn send_input_batch(
                     }
                 }
             }
-            VncInput::Pointer { x, y, ref_w, ref_h } => {
+            RemoteInput::Pointer { x, y, ref_w, ref_h } => {
                 // A degenerate reference size means "ignore" (matrix row
                 // "Pointer"); so does a screen size not known yet.
                 if ref_w == 0 || ref_h == 0 || screen.width() == 0 || screen.height() == 0 {
@@ -1514,7 +1514,9 @@ async fn send_input_batch(
                     break;
                 }
             }
-            VncInput::Buttons { rfb_mask, pointer } => {
+            // VNC has only positions.
+            RemoteInput::Motion { .. } => {}
+            RemoteInput::Buttons { rfb_mask, pointer } => {
                 // The move that carried the position, if the channel was full
                 // when the buttons changed (plan P8): send it with the mask.
                 if let Some(pos) = pointer {
@@ -1559,7 +1561,7 @@ async fn send_input_batch(
                     slot.record_mask(gen, rfb_mask);
                 }
             }
-            VncInput::Wheel { notches } => {
+            RemoteInput::Wheel { notches } => {
                 // RFB has no wheel message: press and release button 4 (up) or
                 // 5 (down) per notch, keeping the current mask. The window
                 // maps `max(1, |wheel| / 4)`; clamp to 1..=10 here too.
@@ -1591,7 +1593,7 @@ async fn send_input_batch(
                     }
                 }
             }
-            VncInput::ReleaseKeys => {
+            RemoteInput::ReleaseKeys => {
                 // Release every key the slot records as held, then clear the
                 // held keys (the window sent this after a refused release).
                 // The button mask stays: a `ReleaseKeys` says nothing about
@@ -1616,7 +1618,7 @@ async fn send_input_batch(
                     }
                 }
             }
-            VncInput::ReleaseAll => {
+            RemoteInput::ReleaseAll => {
                 // Everything: modifiers, held keys and the button mask.
                 // The releases go out even on a stopping or stale driver
                 // (INV-2); the mask-0 lift goes BEFORE the record is
@@ -1674,7 +1676,7 @@ async fn send_input_batch(
 /// queued presses are never sent on the way out.
 async fn release_on_stop(
     client: &vnc::VncClient,
-    slot: Option<&VncInputSlot>,
+    slot: Option<&InputSlot>,
     gen: u64,
 ) {
     // Story 9.3 review C10: `held_state(gen) == None` means this generation

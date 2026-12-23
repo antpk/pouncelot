@@ -1,0 +1,23 @@
+Pouncelot includes libspice-client-glib from spice-gtk 0.43, which shows and
+controls SPICE machines.
+
+Copyright: Red Hat, Inc. and the spice-gtk and spice-common authors.
+Licence:   GNU Lesser General Public License, version 2.1 or later.
+           The full text is in COPYING, next to this file. The licence of the
+           bundled spice-common code is in COPYING.spice-common.
+Source:    https://www.spice-space.org/download/gtk/spice-gtk-0.43.tar.xz
+           (sha256 cee26e5b2d22909f35b40a94398d1e863ca3962ee46494ca97aab206abc3203b)
+
+The source is not changed. It is built with these meson options:
+
+    --buildtype=release --strip
+    -Dgtk=disabled -Dwebdav=disabled -Dusbredir=disabled -Dsmartcard=disabled
+    -Dpolkit=disabled -Dlibcap-ng=disabled -Dsasl=disabled -Dopus=disabled
+    -Dintrospection=disabled -Dvapi=disabled -Dwayland-protocols=disabled
+    -Degl=disabled -Dgtk_doc=disabled -Dlz4=enabled
+
+The build script is scripts/build-spice-gtk.sh in the Pouncelot source.
+
+The library is a separate shared file, usr/lib/libspice-client-glib-2.0.so.8
+inside the AppImage. To use your own build of it, unpack the AppImage with
+--appimage-extract, replace that file and run AppRun from the unpacked folder.

@@ -14,7 +14,7 @@
 //! nothing but `winit::keyboard::KeyCode`, `winit::keyboard::NamedKey` and
 //! [`crate::input_sink::KeyText`] — no `vnc_client` dependency. The returned
 //! `u32` is the raw keysym the driver sends in a
-//! `vnc_client::input::VncInput::Key`.
+//! `remote_input::RemoteInput::Key`.
 //!
 //! Keys with no US keysym (or none this story maps) return `None`; the
 //! caller treats that as "nothing sent" (matrix row *Unmapped key*,

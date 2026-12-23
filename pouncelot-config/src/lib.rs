@@ -4,6 +4,7 @@
 //! Each crate re-exports the types it needs rather than defining local copies.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 // ============================================================
 // CaptureFormat
@@ -232,6 +233,8 @@ pub enum SourceKind<'a> {
     GameStream(&'a GameStreamConfig),
     /// A network feed configured by a `vnc` block (story 9.2).
     Vnc(&'a VncConfig),
+    /// A network feed configured by a `spice` block (story 10).
+    Spice(&'a SpiceConfig),
 }
 
 /// Format unrecognised device keys for error messages, e.g.
@@ -302,15 +305,20 @@ pub struct ConfigDevice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kvm: Option<KvmConfig>,
     /// GameStream network feed config (optional). Exactly one of `by_id`,
-    /// `gamestream` or `vnc` must be present — enforced in
+    /// `gamestream`, `vnc` or `spice` must be present — enforced in
     /// `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gamestream: Option<GameStreamConfig>,
     /// VNC network feed config (optional, story 9.2). Exactly one of
-    /// `by_id`, `gamestream` or `vnc` must be present — enforced in
-    /// `device_manager::load_config`.
+    /// `by_id`, `gamestream`, `vnc` or `spice` must be present — enforced
+    /// in `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vnc: Option<VncConfig>,
+    /// SPICE network feed config (optional, story 10). Exactly one of
+    /// `by_id`, `gamestream`, `vnc` or `spice` must be present — enforced
+    /// in `device_manager::load_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spice: Option<SpiceConfig>,
     /// Keys in this device's YAML block that this version of Pouncelot does
     /// not recognise (e.g. a block written by a newer version).
     /// Captured by `flatten` so a load-save-load cycle writes them back
@@ -363,6 +371,7 @@ impl ConfigDevice {
             kvm: None,
             gamestream: None,
             vnc: None,
+            spice: None,
             unknown: serde_yaml_ng::Mapping::new(),
         }
     }
@@ -378,35 +387,62 @@ impl ConfigDevice {
 
     /// The feed source kind of this device: [`SourceKind::GameStream`] when
     /// a `gamestream` block is present, [`SourceKind::Vnc`] when a `vnc`
-    /// block is present, else [`SourceKind::Capture`]. Validation still
-    /// rejects devices with more than one source or none, so on a validated
-    /// config the result is well-defined.
+    /// block is present, [`SourceKind::Spice`] when a `spice` block is
+    /// present, else [`SourceKind::Capture`]. Validation still rejects
+    /// devices with more than one source or none, so on a validated config
+    /// the result is well-defined.
     pub fn kind(&self) -> SourceKind<'_> {
-        match (&self.gamestream, &self.vnc) {
-            (Some(gs), None) => SourceKind::GameStream(gs),
-            (None, Some(vnc)) => SourceKind::Vnc(vnc),
-            // Validation rejects both-or-none before the runtime sees a
+        match (&self.gamestream, &self.vnc, &self.spice) {
+            (Some(gs), _, _) => SourceKind::GameStream(gs),
+            (None, Some(vnc), _) => SourceKind::Vnc(vnc),
+            (None, None, Some(spice)) => SourceKind::Spice(spice),
+            // Validation rejects several-or-none before the runtime sees a
             // config; these arms keep the function total. GameStream wins
-            // over Vnc, so a config holding both keeps its pre-VNC kind.
-            (Some(gs), Some(_)) => SourceKind::GameStream(gs),
-            (None, None) => SourceKind::Capture,
+            // over Vnc, Vnc over Spice, so a config holding several keeps
+            // its oldest kind.
+            (None, None, None) => SourceKind::Capture,
         }
     }
 
-    /// The stable key of this source in the VNC input registry (story
-    /// 9.3): the device's stable id when it has one, otherwise
-    /// `host:port` from the `vnc` block. Both sides of a VNC source —
-    /// the window's `KvmManager` and the capture thread — compute the
-    /// key through this function so they land on the same registry
-    /// slot. `None` when the device is not a VNC feed (no id and no
-    /// `vnc` block to fall back on).
-    pub fn vnc_source_key(&self) -> Option<String> {
-        if let Some(id) = self.id.as_deref().filter(|s| !s.is_empty()) {
-            return Some(id.to_string());
+    /// The stable key of this source in the input registry (story 9.3,
+    /// extended by story 10.5 task 5a). VNC keeps its old key byte for
+    /// byte: the device's stable id when it has one, otherwise
+    /// `host:port` from the `vnc` block. SPICE keys carry a `spice:`
+    /// prefix — `spice:<id>` with an id, otherwise
+    /// `spice:<host>:<port>:<tls_port>` with a missing port as an empty
+    /// string, or `spice:incus:<remote>/<project>/<instance>` — so a SPICE and a VNC source on the same address land on
+    /// different slots (matrix row I3). Other kinds keep the bare id
+    /// and give `None` without one. Both sides of a source — the
+    /// window's `KvmManager` and the capture thread — compute the key
+    /// through this function so they land on the same registry slot.
+    pub fn input_slot_key(&self) -> Option<String> {
+        let id = self.id.as_deref().filter(|s| !s.is_empty());
+        match self.kind() {
+            SourceKind::Vnc(_) => match id {
+                Some(id) => Some(id.to_string()),
+                None => self.vnc.as_ref().map(|v| format!("{}:{}", v.host, v.port)),
+            },
+            SourceKind::Spice(_) => match id {
+                Some(id) => Some(format!("spice:{id}")),
+                None => {
+                    let spice = self.spice.as_ref()?;
+                    if let Some(incus) = &spice.incus {
+                        return Some(format!(
+                            "spice:incus:{}/{}/{}",
+                            incus.remote, incus.project, incus.instance
+                        ));
+                    }
+                    Some(format!(
+                        "spice:{}:{}:{}",
+                        spice.host.trim(),
+                        spice.port.map_or(String::new(), |p| p.to_string()),
+                        spice.tls_port.map_or(String::new(), |p| p.to_string())
+                    ))
+                }
+            },
+            // Capture and GameStream keep the bare id; None without one.
+            SourceKind::Capture | SourceKind::GameStream(_) => id.map(str::to_string),
         }
-        self.vnc
-            .as_ref()
-            .map(|v| format!("{}:{}", v.host, v.port))
     }
 
     pub fn to_target_spec(&self) -> TargetSpec {
@@ -1226,7 +1262,8 @@ pub enum VncLoginKind {
 ///
 /// A device with a `vnc` block is a network feed rather than a local V4L2
 /// capture card. `device_manager::load_config` enforces that exactly one of
-/// a non-empty `by_id`, a `gamestream` block or a `vnc` block is present.
+/// a non-empty `by_id`, a `gamestream` block, a `vnc` block or a `spice`
+/// block is present.
 /// The block holds no password (INV-3) — the credential lives in the secret
 /// store, keyed by the source id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1277,6 +1314,151 @@ impl VncConfig {
         }
         if self.login == VncLoginKind::Apple && self.user.trim().is_empty() {
             errors.push("user must not be empty for an apple login".to_string());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+// ============================================================
+// SpiceConfig — SPICE network feed devices (story 10, task 1c-1)
+// ============================================================
+
+/// The kind of login a SPICE host asks for (story 10).
+///
+/// Only the *kind* lives in the config — a SPICE password never does
+/// (INV-3); it is read from the secret store at connect time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpiceLoginKind {
+    /// No credentials — for hosts without authentication.
+    #[default]
+    None,
+    /// SPICE password authentication.
+    Password,
+}
+
+/// SPICE network feed configuration for a device (story 10, task 1c-1).
+///
+/// Like [`VncConfig`], a device with a `spice` block is a network feed
+/// rather than a local V4L2 capture card. The block holds no password
+/// (INV-3) — the credential lives in the secret store, keyed by the
+/// source id.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpiceConfig {
+    /// Hostname or IP address of the SPICE host (required).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// TCP port of the plain SPICE server. Neither port gets a default
+    /// on load; set `port`, `tls_port` or both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// TLS port. With a TLS port set the connection is encrypted or it
+    /// fails; with both set, this is the port used everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_port: Option<u16>,
+    /// CA certificate (PEM) of a private CA; needs a TLS port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// Which login the host asks for.
+    #[serde(default)]
+    pub login: SpiceLoginKind,
+    /// A VM on an Incus server, instead of an address. Excludes `host`,
+    /// the ports, `ca_file` and `login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incus: Option<SpiceIncusConfig>,
+}
+
+/// An Incus instance whose SPICE console is the feed.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpiceIncusConfig {
+    /// Name of the server in the Incus client config.
+    #[serde(default)]
+    pub remote: String,
+    #[serde(default = "default_incus_project")]
+    pub project: String,
+    #[serde(default)]
+    pub instance: String,
+}
+
+fn default_incus_project() -> String {
+    "default".to_string()
+}
+
+impl SpiceIncusConfig {
+    fn check(&self, errors: &mut Vec<String>) {
+        let remote = self.remote.trim();
+        if remote.is_empty() {
+            errors.push("incus.remote must not be empty".to_string());
+        } else if remote.contains(['/', '\\']) || remote == "." || remote == ".." {
+            errors.push("incus.remote is not a server name".to_string());
+        }
+        if self.instance.trim().is_empty() {
+            errors.push("incus.instance must not be empty".to_string());
+        }
+        if self.project.trim().is_empty() {
+            errors.push("incus.project must not be empty".to_string());
+        }
+    }
+}
+
+impl SpiceConfig {
+    /// The port used for connecting, the availability probe, the feed
+    /// list and the log: the TLS port when set, else the plain port.
+    /// `None` for an Incus source.
+    pub fn endpoint_port(&self) -> Option<u16> {
+        if self.incus.is_some() {
+            return None;
+        }
+        self.tls_port.or(self.port)
+    }
+
+    /// Validate the SPICE configuration values. Returns all validation
+    /// failures at once (story 10, F2).
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        if let Some(incus) = &self.incus {
+            incus.check(&mut errors);
+            let set = [
+                ("host", !self.host.is_empty()),
+                ("port", self.port.is_some()),
+                ("tls_port", self.tls_port.is_some()),
+                ("ca_file", self.ca_file.is_some()),
+                ("login", self.login != SpiceLoginKind::None),
+            ];
+            for (field, _) in set.iter().filter(|(_, set)| *set) {
+                errors.push(format!("{field} cannot be used together with incus"));
+            }
+            return if errors.is_empty() { Ok(()) } else { Err(errors) };
+        }
+
+        if self.host.trim().is_empty() {
+            errors.push("host must not be empty".to_string());
+        }
+        if self.port.is_none() && self.tls_port.is_none() {
+            errors.push("set port, tls_port or both".to_string());
+        }
+        if self.port == Some(0) {
+            errors.push("port must be between 1 and 65535".to_string());
+        }
+        if self.tls_port == Some(0) {
+            errors.push("tls_port must be between 1 and 65535".to_string());
+        }
+        if let Some(ca_file) = &self.ca_file {
+            if self.tls_port.is_none() {
+                errors.push("ca_file needs a tls_port".to_string());
+            }
+            // A blank path is not absolute, so one check covers both.
+            if !ca_file.is_absolute() {
+                errors.push("ca_file must be an absolute path".to_string());
+            }
         }
 
         if errors.is_empty() {
@@ -1406,9 +1588,10 @@ impl AppConfig {
     /// - per device `i`: [`KvmConfig::validate`] (if present) →
     ///   `"devices[i].kvm"`; [`GameStreamConfig::validate`] (if present) →
     ///   `"devices[i].gamestream"`; [`VncConfig::validate`] (if present) →
-    ///   `"devices[i].vnc"`; exactly one of a non-empty `by_id`, a
-    ///   `gamestream` block or a `vnc` block → `"devices[i]"`; non-empty
-    ///   name → `"devices[i].name"`
+    ///   `"devices[i].vnc"`; [`SpiceConfig::validate`] (if present) →
+    ///   `"devices[i].spice"`; exactly one of a non-empty `by_id`, a
+    ///   `gamestream` block, a `vnc` block or a `spice` block →
+    ///   `"devices[i]"`; non-empty name → `"devices[i].name"`
     /// - across devices: unique non-empty names (case-sensitive) →
     ///   `"devices[i].name"` on the duplicate; no non-empty `by_id` used by
     ///   two devices → `"devices[i].by_id"` on the duplicate; unique
@@ -1484,6 +1667,14 @@ impl AppConfig {
                     }));
                 }
             }
+            if let Some(ref spice) = device.spice {
+                if let Err(messages) = spice.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].spice", i),
+                        message,
+                    }));
+                }
+            }
 
             if let Some(res) = device.target_resolution {
                 if res.width == 0 || res.height == 0 {
@@ -1511,22 +1702,25 @@ impl AppConfig {
                 }
             }
 
-            // Exactly one of by_id / gamestream / vnc (E09-REQ-05).
+            // Exactly one of by_id / gamestream / vnc / spice (E09-REQ-05).
             let has_by_id = !device.by_id.trim().is_empty();
             let has_gamestream = device.gamestream.is_some();
             let has_vnc = device.vnc.is_some();
-            let source_count =
-                usize::from(has_by_id) + usize::from(has_gamestream) + usize::from(has_vnc);
+            let has_spice = device.spice.is_some();
+            let source_count = usize::from(has_by_id)
+                + usize::from(has_gamestream)
+                + usize::from(has_vnc)
+                + usize::from(has_spice);
             if source_count != 1 {
                 let message = if source_count > 1 {
-                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed) or vnc — not more than one".to_string()
+                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc or spice — not more than one".to_string()
                 } else if device.unknown.is_empty() {
-                    "missing feed source — set by_id (V4L2 capture card), a gamestream block or a vnc block".to_string()
+                    "missing feed source — set by_id (V4L2 capture card), a gamestream block, a vnc block or a spice block".to_string()
                 } else {
                     // Settings this version does not know explain the
                     // missing feed source — name them (E09-REQ-04).
                     format!(
-                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream or vnc",
+                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream, vnc or spice",
                         if device.unknown.len() == 1 { "" } else { "s" },
                         format_unknown_keys(device.unknown.keys()),
                     )
@@ -2333,15 +2527,15 @@ gamestream:
     fn unknown_device_keys_round_trip_and_known_fields_are_unchanged() {
         // E09-REQ-20: keys this version does not know are captured verbatim
         // and written back on save; every known field behaves exactly as
-        // before (defaults, Option fields, kvm, gamestream, vnc).
+        // before (defaults, Option fields, kvm, gamestream, vnc, spice).
         // (`vnc:` was the unknown-key example before story 9.2 made it a
-        // known source — `spice:` takes its place.)
+        // known source, `spice:` before story 10 — `rdp:` takes its place.)
         let yaml = r#"
 name: "Mac"
 by_id: "/dev/v4l/by-id/mac"
 enabled: false
 future_setting: 3
-spice:
+rdp:
   host: "192.168.1.99"
   port: 5900
 controls:
@@ -2374,13 +2568,13 @@ kvm:
             device.unknown["future_setting"],
             serde_yaml_ng::from_str::<serde_yaml_ng::Value>("3").unwrap()
         );
-        assert!(device.unknown["spice"].is_mapping());
+        assert!(device.unknown["rdp"].is_mapping());
 
         // Round trip: the unknown keys and values survive to_string and
         // from_str unchanged, and so does everything else.
         let serialized = serde_yaml_ng::to_string(&device).unwrap();
         assert!(serialized.contains("future_setting: 3"), "got:\n{}", serialized);
-        assert!(serialized.contains("spice:"), "got:\n{}", serialized);
+        assert!(serialized.contains("rdp:"), "got:\n{}", serialized);
         let reparsed: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
         assert_eq!(reparsed, device);
         assert_eq!(reparsed.unknown, device.unknown);
@@ -2418,10 +2612,10 @@ kvm:
     #[test]
     fn validate_all_missing_source_names_unknown_keys() {
         // E09-REQ-04: only an unknown block → the error names the block.
-        // (`spice:` stands in for the pre-9.2 `vnc:` example, which is a
-        // known source now.)
+        // (`rdp:` stands in for the pre-9.2 `vnc:` and pre-story-10 `spice:`
+        // examples, which are known sources now.)
         let device: ConfigDevice =
-            serde_yaml_ng::from_str("name: \"Mac\"\nspice:\n  host: \"192.168.1.99\"\n").unwrap();
+            serde_yaml_ng::from_str("name: \"Mac\"\nrdp:\n  host: \"192.168.1.99\"\n").unwrap();
         let mut config = AppConfig::default();
         config.devices.push(device);
         let errors = config.validate_all();
@@ -2429,12 +2623,12 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        assert!(err.message.contains("spice"), "must name the setting: {}", err.message);
+        assert!(err.message.contains("rdp"), "must name the setting: {}", err.message);
         assert!(err.message.contains("by_id"), "must name what is supported: {}", err.message);
 
         // Several unknown keys are all named.
         let device: ConfigDevice = serde_yaml_ng::from_str(
-            "name: \"Mac\"\nspice:\n  host: x\nrdp:\n  host: y\nfuture_setting: 3\n",
+            "name: \"Mac\"\nteradici:\n  host: x\nrdp:\n  host: y\nfuture_setting: 3\n",
         )
         .unwrap();
         let mut config = AppConfig::default();
@@ -2444,7 +2638,7 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        for key in ["spice", "rdp", "future_setting"] {
+        for key in ["teradici", "rdp", "future_setting"] {
             assert!(err.message.contains(key), "must name {}: {}", key, err.message);
         }
 
@@ -2547,6 +2741,257 @@ kvm:
         assert!(vnc.validate().is_ok(), "port 1 is valid");
     }
 
+    // ============================================================
+    // Story 10, task 1c-1: SPICE source config
+    // ============================================================
+
+    #[test]
+    fn spice_config_defaults_and_yaml_round_trip() {
+        // Defaults: no ports, no CA file, no login.
+        let spice = SpiceConfig::default();
+        assert!(spice.host.is_empty());
+        assert_eq!(spice.port, None);
+        assert_eq!(spice.tls_port, None);
+        assert_eq!(spice.ca_file, None);
+        assert_eq!(spice.login, SpiceLoginKind::None);
+
+        // A full block parses.
+        let yaml = "host: \"192.168.1.50\"\nport: 5900\ntls_port: 5901\nca_file: \"/etc/pouncelot/spice-ca.pem\"\nlogin: password\n";
+        let spice: SpiceConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(spice.host, "192.168.1.50");
+        assert_eq!(spice.port, Some(5900));
+        assert_eq!(spice.tls_port, Some(5901));
+        assert_eq!(
+            spice.ca_file.as_deref(),
+            Some(std::path::Path::new("/etc/pouncelot/spice-ca.pem"))
+        );
+        assert_eq!(spice.login, SpiceLoginKind::Password);
+
+        // Round trip through YAML keeps the full block.
+        let serialized = serde_yaml_ng::to_string(&spice).unwrap();
+        let reparsed: SpiceConfig = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, spice);
+
+        // A minimal block (host and port only) parses, and the written
+        // YAML has no tls_port or ca_file key.
+        let minimal: SpiceConfig = serde_yaml_ng::from_str("host: h\nport: 5900\n").unwrap();
+        assert_eq!(minimal.host, "h");
+        assert_eq!(minimal.port, Some(5900));
+        let serialized = serde_yaml_ng::to_string(&minimal).unwrap();
+        assert!(
+            !serialized.contains("tls_port") && !serialized.contains("ca_file"),
+            "got: {serialized}"
+        );
+        let reparsed: SpiceConfig = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, minimal);
+    }
+
+    #[test]
+    fn spice_login_kind_parses_the_two_yaml_names() {
+        let none: SpiceLoginKind = serde_yaml_ng::from_str("none").unwrap();
+        assert_eq!(none, SpiceLoginKind::None);
+        let password: SpiceLoginKind = serde_yaml_ng::from_str("password").unwrap();
+        assert_eq!(password, SpiceLoginKind::Password);
+
+        // VNC's apple login is not a SPICE login.
+        let apple: Result<SpiceLoginKind, _> = serde_yaml_ng::from_str("apple");
+        assert!(apple.is_err(), "apple must not parse as a SPICE login");
+    }
+
+    #[test]
+    fn spice_config_refuses_unknown_keys() {
+        // A password key must not sneak into config.yaml (INV-3).
+        let result: Result<SpiceConfig, _> =
+            serde_yaml_ng::from_str("host: h\nport: 5900\npassword: secret\n");
+        assert!(result.is_err(), "the block must not accept a password key");
+    }
+
+    #[test]
+    fn spice_config_validate_table() {
+        // (config, expected validation messages) — all failures at once.
+        let cases: Vec<(SpiceConfig, Vec<&str>)> = vec![
+            (
+                SpiceConfig::default(),
+                vec!["host must not be empty", "set port, tls_port or both"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), ..SpiceConfig::default() },
+                vec!["set port, tls_port or both"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), port: Some(0), ..SpiceConfig::default() },
+                vec!["port must be between 1 and 65535"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), tls_port: Some(0), ..SpiceConfig::default() },
+                vec!["tls_port must be between 1 and 65535"],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    port: Some(5900),
+                    ca_file: Some("/tmp/ca.pem".into()),
+                    ..SpiceConfig::default()
+                },
+                vec!["ca_file needs a tls_port"],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    tls_port: Some(5901),
+                    ca_file: Some("ca.pem".into()),
+                    ..SpiceConfig::default()
+                },
+                vec!["ca_file must be an absolute path"],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    tls_port: Some(5901),
+                    ca_file: Some(PathBuf::new()),
+                    ..SpiceConfig::default()
+                },
+                vec!["ca_file must be an absolute path"],
+            ),
+            (
+                SpiceConfig { host: "h".into(), port: Some(5900), ..SpiceConfig::default() },
+                vec![],
+            ),
+            (
+                SpiceConfig { host: "h".into(), tls_port: Some(5901), ..SpiceConfig::default() },
+                vec![],
+            ),
+            (
+                SpiceConfig {
+                    host: "h".into(),
+                    port: Some(5900),
+                    tls_port: Some(5901),
+                    ca_file: Some("/tmp/ca.pem".into()),
+                    login: SpiceLoginKind::Password,
+                    incus: None,
+                },
+                vec![],
+            ),
+            (
+                SpiceConfig {
+                    port: Some(0),
+                    tls_port: Some(0),
+                    ca_file: Some("ca.pem".into()),
+                    ..SpiceConfig::default()
+                },
+                vec![
+                    "host must not be empty",
+                    "port must be between 1 and 65535",
+                    "tls_port must be between 1 and 65535",
+                    "ca_file must be an absolute path",
+                ],
+            ),
+        ];
+
+        for (config, expected) in cases {
+            match config.validate() {
+                Ok(()) => assert!(
+                    expected.is_empty(),
+                    "unexpected Ok for {:?}, expected: {:?}",
+                    config,
+                    expected
+                ),
+                Err(errors) => {
+                    let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+                    assert_eq!(errors, expected, "for config {:?}", config);
+                }
+            }
+        }
+    }
+
+    fn incus(remote: &str, project: &str, instance: &str) -> SpiceConfig {
+        SpiceConfig {
+            incus: Some(SpiceIncusConfig {
+                remote: remote.to_string(),
+                project: project.to_string(),
+                instance: instance.to_string(),
+            }),
+            ..SpiceConfig::default()
+        }
+    }
+
+    #[test]
+    fn spice_incus_yaml_round_trip_and_project_default() {
+        let rows = [
+            ("incus: { remote: lab, instance: vm1 }\n", incus("lab", "default", "vm1")),
+            ("incus: { remote: lab, project: p, instance: vm1 }\n", incus("lab", "p", "vm1")),
+        ];
+        for (yaml, expected) in rows {
+            let spice: SpiceConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            assert_eq!(spice, expected);
+            assert_eq!(spice.endpoint_port(), None);
+            let written = serde_yaml_ng::to_string(&spice).unwrap();
+            assert!(!written.contains("host"), "{written}");
+            assert_eq!(serde_yaml_ng::from_str::<SpiceConfig>(&written).unwrap(), spice);
+        }
+
+        let address: SpiceConfig = serde_yaml_ng::from_str("host: h\nport: 5900\n").unwrap();
+        let written = serde_yaml_ng::to_string(&address).unwrap();
+        assert!(!written.contains("incus"), "{written}");
+    }
+
+    #[test]
+    fn spice_incus_validate_table() {
+        let ok = incus("lab", "default", "vm1");
+        let excluded = |field: &str| format!("{field} cannot be used together with incus");
+        let remote_name = "incus.remote is not a server name".to_string();
+        let rows: Vec<(SpiceConfig, Vec<String>)> = vec![
+            (ok.clone(), vec![]),
+            (
+                incus(" ", "", " "),
+                ["remote", "instance", "project"]
+                    .map(|f| format!("incus.{f} must not be empty"))
+                    .to_vec(),
+            ),
+            (incus("a/b", "p", "v"), vec![remote_name.clone()]),
+            (incus("a\\b", "p", "v"), vec![remote_name.clone()]),
+            (incus(".", "p", "v"), vec![remote_name.clone()]),
+            (incus("..", "p", "v"), vec![remote_name]),
+            (SpiceConfig { host: "h".into(), ..ok.clone() }, vec![excluded("host")]),
+            (SpiceConfig { port: Some(0), ..ok.clone() }, vec![excluded("port")]),
+            (SpiceConfig { tls_port: Some(1), ..ok.clone() }, vec![excluded("tls_port")]),
+            (SpiceConfig { ca_file: Some("ca.pem".into()), ..ok.clone() }, vec![excluded("ca_file")]),
+            (SpiceConfig { login: SpiceLoginKind::Password, ..ok }, vec![excluded("login")]),
+        ];
+        for (config, expected) in rows {
+            assert_eq!(config.validate().err().unwrap_or_default(), expected, "{config:?}");
+        }
+
+        let mut device = test_device("Vm", "");
+        device.spice = Some(incus("", "default", "vm1"));
+        let mut app = AppConfig::default();
+        app.devices.push(device);
+        let errors = app.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].spice"
+                && e.message.contains("incus.remote")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn spice_config_endpoint_port_prefers_tls() {
+        // Port only.
+        let spice = SpiceConfig { host: "h".into(), port: Some(5900), ..SpiceConfig::default() };
+        assert_eq!(spice.endpoint_port(), Some(5900));
+        // TLS only.
+        let spice = SpiceConfig { host: "h".into(), tls_port: Some(5901), ..SpiceConfig::default() };
+        assert_eq!(spice.endpoint_port(), Some(5901));
+        // Both: the TLS port is the one used everywhere.
+        let spice = SpiceConfig {
+            host: "h".into(),
+            port: Some(5900),
+            tls_port: Some(5901),
+            ..SpiceConfig::default()
+        };
+        assert_eq!(spice.endpoint_port(), Some(5901));
+    }
+
     #[test]
     fn kind_is_vnc_for_vnc_devices() {
         let mut feed = ConfigDevice::with_defaults("Mac", "");
@@ -2556,6 +3001,57 @@ kvm:
         };
         feed.vnc = Some(vnc.clone());
         assert_eq!(feed.kind(), SourceKind::Vnc(&vnc));
+    }
+
+    /// Story 10.5 task 5a: the input registry key table. VNC keys stay
+    /// byte for byte the story 9.3 ones; SPICE keys carry a `spice:`
+    /// prefix, so same-address VNC and SPICE sources get different slots
+    /// (matrix row I3).
+    #[test]
+    fn input_slot_key_table() {
+        fn vnc_dev(id: Option<&str>) -> ConfigDevice {
+            let mut d = test_device("v", "");
+            d.id = id.map(str::to_string);
+            d.vnc = Some(VncConfig { host: "10.0.0.9".to_string(), port: 5900, ..Default::default() });
+            d
+        }
+        fn spice_dev(id: Option<&str>, port: Option<u16>, tls: Option<u16>) -> ConfigDevice {
+            let mut d = test_device("s", "");
+            d.id = id.map(str::to_string);
+            d.spice = Some(SpiceConfig { host: "10.0.0.9".to_string(), port, tls_port: tls, ..Default::default() });
+            d
+        }
+
+        fn incus_dev(id: Option<&str>) -> ConfigDevice {
+            let mut d = spice_dev(id, None, None);
+            d.spice = Some(incus("lab", "default", "vm1"));
+            d
+        }
+
+        // (what, device, expected key)
+        let rows: Vec<(&str, ConfigDevice, Option<String>)> = vec![
+            ("incus with id", incus_dev(Some("abc123")), Some("spice:abc123".to_string())),
+            ("incus without id", incus_dev(None), Some("spice:incus:lab/default/vm1".to_string())),
+            // VNC: the id wins, else `host:port` — unchanged from story 9.3.
+            ("vnc with id", vnc_dev(Some("abc123")), Some("abc123".to_string())),
+            ("vnc without id", vnc_dev(None), Some("10.0.0.9:5900".to_string())),
+            // SPICE: prefixed id, else host:port:tls_port.
+            ("spice with id", spice_dev(Some("abc123"), None, None), Some("spice:abc123".to_string())),
+            ("spice both ports", spice_dev(None, Some(5900), Some(5901)), Some("spice:10.0.0.9:5900:5901".to_string())),
+            // A missing port is an empty string.
+            ("spice tls port only", spice_dev(None, None, Some(5901)), Some("spice:10.0.0.9::5901".to_string())),
+            // Other kinds: the bare id, None without one.
+            ("capture without id", test_device("c", ""), None),
+        ];
+        for (what, device, expected) in &rows {
+            assert_eq!(&device.input_slot_key(), expected, "{what}");
+        }
+
+        // Row I3: a VNC and a SPICE source on the same address, no ids,
+        // get different keys — so different registry slots.
+        let i3_vnc = vnc_dev(None);
+        let i3_spice = spice_dev(None, Some(5900), None);
+        assert_ne!(i3_vnc.input_slot_key(), i3_spice.input_slot_key());
     }
 
     #[test]
@@ -2604,6 +3100,97 @@ kvm:
         config.devices.push(device);
         let errors = config.validate_all();
         assert!(errors.is_empty(), "got: {:?}", errors);
+    }
+
+    // ============================================================
+    // Story 10 (task 1c-3): a spice block is a device source (F1, F2)
+    // ============================================================
+
+    #[test]
+    fn spice_device_round_trips_validates_and_clashes() {
+        // F1: a spice block survives a YAML round trip and kind() is Spice.
+        let yaml = "name: \"Farm\"\nspice:\n  host: \"192.0.2.60\"\n  port: 5900\n  tls_port: 5901\n  login: password\n";
+        let device: ConfigDevice = serde_yaml_ng::from_str(yaml).unwrap();
+        let spice = device.spice.clone().expect("spice block");
+        assert_eq!(device.kind(), SourceKind::Spice(&spice));
+        let serialized = serde_yaml_ng::to_string(&device).unwrap();
+        let back: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
+        assert_eq!(back, device);
+
+        // F2: a valid block validates clean.
+        let mut config = AppConfig::default();
+        config.devices.push(device.clone());
+        let errors = config.validate_all();
+        assert!(errors.is_empty(), "got: {:?}", errors);
+
+        // A bad block reports devices[0].spice and still counts as a source.
+        let mut bad = device.clone();
+        bad.spice.as_mut().expect("spice block").host = String::new();
+        let mut config = AppConfig::default();
+        config.devices.push(bad);
+        let errors = config.validate_all();
+        assert!(
+            errors.iter().any(|e| e.path == "devices[0].spice"),
+            "got: {:?}",
+            errors
+        );
+        assert!(
+            !errors.iter().any(|e| e.path == "devices[0]"),
+            "a spice block is a source, got: {:?}",
+            errors
+        );
+
+        // spice next to each other source → the "exactly one" error (table).
+        let valid_spice = SpiceConfig {
+            host: "192.0.2.60".to_string(),
+            port: Some(5900),
+            ..SpiceConfig::default()
+        };
+        let valid_vnc = VncConfig { host: "192.0.2.61".to_string(), ..VncConfig::default() };
+        let valid_gs = GameStreamConfig { host: "192.0.2.62".to_string(), ..GameStreamConfig::default() };
+        let cases: Vec<(&str, ConfigDevice)> = vec![
+            (
+                "vnc",
+                {
+                    let mut d = test_device("Farm", "");
+                    d.spice = Some(valid_spice.clone());
+                    d.vnc = Some(valid_vnc);
+                    d
+                },
+            ),
+            (
+                "gamestream",
+                {
+                    let mut d = test_device("Farm", "");
+                    d.spice = Some(valid_spice.clone());
+                    d.gamestream = Some(valid_gs);
+                    d
+                },
+            ),
+            (
+                "by_id",
+                {
+                    let mut d = test_device("Farm", "/dev/v4l/by-id/farm");
+                    d.spice = Some(valid_spice);
+                    d
+                },
+            ),
+        ];
+        for (other, device) in cases {
+            let mut config = AppConfig::default();
+            config.devices.push(device);
+            let errors = config.validate_all();
+            let err = errors
+                .iter()
+                .find(|e| e.path == "devices[0]")
+                .unwrap_or_else(|| panic!("{} clash: device error, got: {:?}", other, errors));
+            assert!(
+                err.message.contains("exactly one"),
+                "{} clash: got: {}",
+                other,
+                err.message
+            );
+        }
     }
 
     // ---- Story 9.4: stable source ids and the secrets section ----

@@ -6,7 +6,7 @@
 //! worker thread via [`crate::source_editor::PickerCache`] — never on the
 //! winit render thread.
 
-use crate::source_editor::{new_remote_source, new_vnc_source, PickerCache};
+use crate::source_editor::{new_remote_source, new_spice_source, new_vnc_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
 use log::warn;
 use pouncelot_config::{AppConfig, ConfigDevice};
@@ -15,10 +15,16 @@ use pouncelot_config::{AppConfig, ConfigDevice};
 const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
 /// Default VNC port, used until the user edits it.
 const DEFAULT_VNC_PORT: u16 = 5900;
+/// Default SPICE port, used until the user edits it (story 10, task 3d).
+const DEFAULT_SPICE_PORT: u16 = 5900;
 
 /// The kinds offered in the add-remote row, in display order.
-fn remote_kinds() -> [WelcomeRemoteKind; 2] {
-    [WelcomeRemoteKind::GameStream, WelcomeRemoteKind::Vnc]
+fn remote_kinds() -> [WelcomeRemoteKind; 3] {
+    [
+        WelcomeRemoteKind::GameStream,
+        WelcomeRemoteKind::Vnc,
+        WelcomeRemoteKind::Spice,
+    ]
 }
 
 /// The display label for a kind: the combo text and the row prefix.
@@ -26,6 +32,7 @@ fn remote_kind_label(kind: WelcomeRemoteKind) -> &'static str {
     match kind {
         WelcomeRemoteKind::GameStream => "Sunshine / GameStream",
         WelcomeRemoteKind::Vnc => "VNC",
+        WelcomeRemoteKind::Spice => "SPICE",
     }
 }
 
@@ -34,15 +41,17 @@ fn default_port_for(kind: WelcomeRemoteKind) -> u16 {
     match kind {
         WelcomeRemoteKind::GameStream => DEFAULT_GAMESTREAM_PORT,
         WelcomeRemoteKind::Vnc => DEFAULT_VNC_PORT,
+        WelcomeRemoteKind::Spice => DEFAULT_SPICE_PORT,
     }
 }
 
 /// The inclusive port range for a kind. GameStream/Sunshine refuses ports
-/// below 6; VNC accepts any real port (1-65535).
+/// below 6; VNC and SPICE accept any real port (1-65535).
 fn port_range_for(kind: WelcomeRemoteKind) -> (u16, u16) {
     match kind {
         WelcomeRemoteKind::GameStream => (6, 65535),
         WelcomeRemoteKind::Vnc => (1, 65535),
+        WelcomeRemoteKind::Spice => (1, 65535),
     }
 }
 
@@ -130,6 +139,8 @@ pub enum WelcomeRemoteKind {
     GameStream,
     /// VNC.
     Vnc,
+    /// SPICE (story 10, task 3d, row F4).
+    Spice,
 }
 
 /// One manually added remote PC.
@@ -353,6 +364,7 @@ impl WelcomeScreen {
                     new_remote_source(&remote.host, remote.port, &names)
                 }
                 WelcomeRemoteKind::Vnc => new_vnc_source(&remote.host, remote.port, &names),
+                WelcomeRemoteKind::Spice => new_spice_source(&remote.host, remote.port, &names),
             };
             if let Some(device) = device {
                 names.push(device.name.clone());
@@ -519,7 +531,11 @@ impl WelcomeScreen {
         ui.add_space(14.0);
 
         // ---- Remote PCs ----------------------------------------------
-        ui.label(RichText::new("Remote PCs (Sunshine / GameStream, VNC)").strong().size(18.0));
+        ui.label(
+            RichText::new("Remote PCs (Sunshine / GameStream, VNC, SPICE)")
+                .strong()
+                .size(18.0),
+        );
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("welcome-remote-kind-combo")
                 .selected_text(remote_kind_label(self.remote_kind))
@@ -779,6 +795,39 @@ mod tests {
         assert_eq!(vnc.port, DEFAULT_VNC_PORT);
         let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
         assert!(errors.is_empty(), "welcome VNC output must validate: {errors:?}");
+    }
+
+    /// F4 (story 10, task 3d): kind SPICE, host typed, Add → a `spice`
+    /// block that passes `validate_all`, with the 5900 default port.
+    #[test]
+    fn add_spice_remote_builds_a_spice_block_that_validates() {
+        let mut screen = WelcomeScreen::default();
+        screen.set_remote_kind(WelcomeRemoteKind::Spice);
+
+        // A blank host is refused and the buffer is kept.
+        screen.host_buf = "   ".to_string();
+        assert!(!screen.add_remote());
+        assert!(screen.remotes.is_empty());
+        assert_eq!(screen.host_buf, "   ");
+
+        screen.host_buf = "spice.local".to_string();
+        assert!(screen.add_remote());
+        assert_eq!(screen.remotes.len(), 1);
+        assert_eq!(screen.remotes[0].kind, WelcomeRemoteKind::Spice);
+        assert_eq!(screen.remotes[0].host, "spice.local");
+        // The SPICE default port followed the kind.
+        assert_eq!(screen.remotes[0].port, DEFAULT_SPICE_PORT);
+
+        let config = screen.build_config(&AppConfig::default());
+        assert_eq!(config.devices.len(), 1);
+        assert!(config.devices[0].gamestream.is_none());
+        assert!(config.devices[0].vnc.is_none());
+        let spice = config.devices[0].spice.as_ref().expect("spice block");
+        assert_eq!(spice.host, "spice.local");
+        assert_eq!(spice.port, Some(DEFAULT_SPICE_PORT));
+
+        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(errors.is_empty(), "welcome SPICE output must validate: {errors:?}");
     }
 
     /// C2: the port follows the kind while it is still the old kind's

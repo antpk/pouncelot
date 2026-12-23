@@ -1,19 +1,19 @@
-//! The input path of a VNC source (story 9.3): one [`VncInputSlot`] per
+//! The input path of a remote source (VNC, SPICE; story 9.3): one [`InputSlot`] per
 //! source, held by both sides of the process.
 //!
-//! The window side (`VncSink`, story 9.3 task 4) and the capture side
-//! (`main.rs`, task 6) both hold the slot through a [`VncInputRegistry`]
+//! The window side (`RemoteSink`, story 9.3 task 4) and the capture side
+//! (`main.rs`, task 6) both hold the slot through an [`InputRegistry`]
 //! keyed by the source's stable key. The capture thread calls
-//! [`VncInputSlot::begin_connection`] before starting a driver — that bumps
+//! [`InputSlot::begin_connection`] before starting a driver — that bumps
 //! a generation number and closes the slot — and the driver, after login and
-//! the start-of-connection releases, calls [`VncInputSlot::go_online`],
+//! the start-of-connection releases, calls [`InputSlot::go_online`],
 //! which creates a fresh bounded channel and installs its sender only when
 //! the generation is still current. Every driver-side call carries its
 //! generation and is ignored when stale, so a dying driver can never touch
 //! a newer connection (INV-2): an old generation may send releases while it
 //! shuts down, never presses.
 //!
-//! The slot also remembers what may be held on the remote server — keysyms
+//! The slot also remembers what may be held on the remote server — keys
 //! and the button mask — across connections, so the next connection can
 //! release everything the previous one may have left down (E09-REQ-12).
 //!
@@ -27,24 +27,25 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 /// Capacity of the window→driver input channel created by
-/// [`VncInputSlot::go_online`]. Bounded so a saturated channel surfaces as
+/// [`InputSlot::go_online`]. Bounded so a saturated channel surfaces as
 /// a refused send the window can retry (INV-1), while being large enough
 /// that ordinary typing and pointer traffic never hits it.
 const INPUT_CHANNEL_CAPACITY: usize = 64;
 
-/// One message from the window side to the driver of a VNC connection.
+/// One message from the window side to the driver of a connection.
 ///
 /// The driver is the only sender of `client.input` calls (INV-1 / plan P12:
 /// vnc-rs' `recv_event` holds the client mutex across its await, so input
 /// is sent only from the task that also receives events), and it interprets
 /// each message per the story 9.3 I/O matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VncInput {
-    /// Press or release one key, as an X11 keysym (US layout). `down` is
+pub enum RemoteInput {
+    /// Press or release one key, in the driver's numbers. `down` is
     /// true for a press.
     Key {
-        /// The X11 keysym to send (e.g. `0x61` for `a`).
-        keysym: u32,
+        /// The key in the driver's own numbers: an X11 code for VNC
+        /// (`0x61` for `a`).
+        code: u32,
         /// `true` for press, `false` for release.
         down: bool,
     },
@@ -61,6 +62,16 @@ pub enum VncInput {
         ref_w: u16,
         /// The window height `y` is relative to (0 → ignore).
         ref_h: u16,
+    },
+    /// Relative pointer motion since the last report, for a server that
+    /// takes no positions (SPICE in server mouse mode, matrix row M2). The
+    /// guest's own pointer accumulates the deltas. Coalesced by adding —
+    /// see [`coalesce`].
+    Motion {
+        /// Pixels moved right since the last report.
+        dx: i32,
+        /// Pixels moved down since the last report.
+        dy: i32,
     },
     /// A button-mask change at the pointer position. `rfb_mask` uses the
     /// RFB bit order (left 1, middle 2, right 4), not the HID order the
@@ -88,10 +99,58 @@ pub enum VncInput {
     /// and its owed-release retry fires; the driver expands it from the
     /// held set and clears the held keys afterwards.
     ReleaseKeys,
-    /// Release everything: every modifier keysym, every held keysym and
+    /// Release everything: every modifier code, every held code and
     /// the button mask (a `PointerEvent` with mask 0). The driver clears
     /// the whole held set afterwards.
     ReleaseAll,
+}
+
+/// Private PC scancode (SPICE): Pause is two codes at once; the driver expands it, so the
+/// held record keeps one entry.
+pub const PAUSE: u32 = 0x1_0000;
+
+/// PC set 1 codes of the eight modifiers (SPICE), released at the start of
+/// every connection.
+pub const MODIFIERS: [u32; 8] = [0x2a, 0x36, 0x1d, 0x11d, 0x38, 0x138, 0x15b, 0x15c];
+
+/// Collapse a drained batch in place: adjacent [`RemoteInput::Motion`]
+/// messages become one with their sums (saturating), adjacent
+/// [`RemoteInput::Pointer`] messages keep the last one; everything else and
+/// all order stays. The VNC driver keeps its own coalescing for pointers;
+/// this is the SPICE sink's (task 3), which also has motion to merge.
+pub fn coalesce(batch: &mut Vec<RemoteInput>) {
+    let mut out: Vec<RemoteInput> = Vec::with_capacity(batch.len());
+    for msg in batch.drain(..) {
+        match msg {
+            RemoteInput::Motion { dx, dy } => match out.last_mut() {
+                Some(RemoteInput::Motion { dx: prev_dx, dy: prev_dy }) => {
+                    *prev_dx = prev_dx.saturating_add(dx);
+                    *prev_dy = prev_dy.saturating_add(dy);
+                }
+                _ => out.push(RemoteInput::Motion { dx, dy }),
+            },
+            RemoteInput::Pointer { .. } => {
+                if matches!(out.last(), Some(RemoteInput::Pointer { .. })) {
+                    out.pop();
+                }
+                out.push(msg);
+            }
+            other => out.push(other),
+        }
+    }
+    *batch = out;
+}
+
+/// How the window sends pointer moves to a source (story 10.5 task 1b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerMode {
+    /// Absolute positions: every move carries a window position the driver
+    /// scales to the remote screen (VNC, SPICE client mouse mode).
+    #[default]
+    Absolute,
+    /// Relative motion: every move carries the delta since the last report
+    /// (SPICE server mouse mode); the server's own pointer accumulates it.
+    Relative,
 }
 
 /// A window-relative pointer position plus the window size it is relative
@@ -108,15 +167,15 @@ pub struct PointerPos {
     pub ref_h: u16,
 }
 
-/// Why a window-side [`VncInputSlot::try_send`] was refused.
+/// Why a window-side [`InputSlot::try_send`] was refused.
 ///
-/// Task 4's `VncSink` maps these onto the matrix's outcomes: `Offline` is
+/// Task 4's `RemoteSink` maps these onto the matrix's outcomes: `Offline` is
 /// the `Disconnected` a press gets while the source is connecting, parked
 /// or stopped, and `Full` is the `SinkError::Full` a must-deliver call
 /// retries on. A pointer move refused `Full` is simply dropped so releases
 /// keep room (matrix row "Mouse flood").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VncInputSendError {
+pub enum InputSendError {
     /// No live connection owns this generation: still connecting, parked,
     /// stopped, or a stale generation.
     Offline,
@@ -128,12 +187,12 @@ pub enum VncInputSendError {
 #[derive(Debug, Default)]
 struct SlotState {
     /// The current generation (plan P2): bumped by every
-    /// [`VncInputSlot::begin_connection`]; every other call carries a gen
+    /// [`InputSlot::begin_connection`]; every other call carries a gen
     /// and is ignored when it does not match.
     gen: u64,
     /// The sender of the live connection's input channel, `None` while the
     /// source is offline (connecting, parked or stopped).
-    sender: Option<mpsc::Sender<VncInput>>,
+    sender: Option<mpsc::Sender<RemoteInput>>,
     /// Keysyms that may be down on the server. Marked *before* the driver
     /// sends a press (vnc-rs' `input` returns once queued, plan P3) and
     /// cleared only after the matching release was sent. Survives
@@ -141,6 +200,9 @@ struct SlotState {
     held_keys: Vec<u32>,
     /// The RFB button mask that may be down (same mark-before-send rule).
     held_mask: u8,
+    /// How pointer moves reach this source; reset to
+    /// [`PointerMode::Absolute`] by every [`InputSlot::begin_connection`].
+    pointer_mode: PointerMode,
     /// The last pointer position in remote-screen coordinates, so the next
     /// connection can send its mask-0 pointer event there instead of a
     /// position the user never chose (plan P10: (0,0) can hit a macOS hot
@@ -148,8 +210,8 @@ struct SlotState {
     last_pointer: Option<(u16, u16)>,
     /// How many messages are queued in the live channel (plan P8: the sink
     /// refuses pointer moves above half capacity so releases keep room).
-    /// Incremented by every accepted [`VncInputSlot::try_send`], decremented
-    /// by [`VncInputSlot::note_received`] when the driver drains a batch.
+    /// Incremented by every accepted [`InputSlot::try_send`], decremented
+    /// by [`InputSlot::note_received`] when the driver drains a batch.
     queued: usize,
 }
 
@@ -157,10 +219,10 @@ struct SlotState {
 /// source: its generation, its live input sender, and what may be held on
 /// the remote server.
 ///
-/// Cheap to clone through an `Arc` (task 5 builds one [`VncSink`] on it;
+/// Cheap to clone through an `Arc` (task 5 builds one [`RemoteSink`] on it;
 /// task 6 hands the same arc to the capture thread).
 #[derive(Debug, Default)]
-pub struct VncInputSlot {
+pub struct InputSlot {
     state: Mutex<SlotState>,
 }
 
@@ -171,7 +233,7 @@ fn lock(state: &Mutex<SlotState>) -> std::sync::MutexGuard<'_, SlotState> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl VncInputSlot {
+impl InputSlot {
     /// An offline slot with generation 0 and nothing held.
     pub fn new() -> Self {
         Self::default()
@@ -190,6 +252,7 @@ impl VncInputSlot {
         state.gen = state.gen.wrapping_add(1);
         state.sender = None;
         state.queued = 0;
+        state.pointer_mode = PointerMode::Absolute;
         state.gen
     }
 
@@ -198,7 +261,7 @@ impl VncInputSlot {
     /// stale generation (a newer `begin_connection` ran) gets `None` and
     /// installs nothing, so a dying driver can never hand input to a newer
     /// connection (INV-2).
-    pub fn go_online(&self, gen: u64) -> Option<mpsc::Receiver<VncInput>> {
+    pub fn go_online(&self, gen: u64) -> Option<mpsc::Receiver<RemoteInput>> {
         let mut state = lock(&self.state);
         if state.gen != gen {
             return None;
@@ -230,27 +293,27 @@ impl VncInputSlot {
         }
     }
 
-    /// Record that `keysym` may now be down on the server (plan P3: mark
+    /// Record that `code` may now be down on the server (plan P3: mark
     /// before the send, because `client.input` returns once queued). No-op
     /// when `gen` is stale.
-    pub fn record_key_held(&self, gen: u64, keysym: u32) {
+    pub fn record_key_held(&self, gen: u64, code: u32) {
         let mut state = lock(&self.state);
         if state.gen != gen {
             return;
         }
-        if !state.held_keys.contains(&keysym) {
-            state.held_keys.push(keysym);
+        if !state.held_keys.contains(&code) {
+            state.held_keys.push(code);
         }
     }
 
-    /// Record that `keysym` is down no more (after its release was sent).
+    /// Record that `code` is down no more (after its release was sent).
     /// No-op when `gen` is stale.
-    pub fn clear_key_held(&self, gen: u64, keysym: u32) {
+    pub fn clear_key_held(&self, gen: u64, code: u32) {
         let mut state = lock(&self.state);
         if state.gen != gen {
             return;
         }
-        state.held_keys.retain(|k| *k != keysym);
+        state.held_keys.retain(|k| *k != code);
     }
 
     /// Record the RFB button mask that may be down (plan P3: mark before
@@ -269,6 +332,22 @@ impl VncInputSlot {
         if state.gen == gen {
             state.last_pointer = Some((x, y));
         }
+    }
+
+    /// Set how generation `gen` sends pointer moves (story 10.5 task 1b).
+    /// No-op when `gen` is stale.
+    pub fn set_pointer_mode(&self, gen: u64, mode: PointerMode) {
+        let mut state = lock(&self.state);
+        if state.gen == gen {
+            state.pointer_mode = mode;
+        }
+    }
+
+    /// The current pointer mode. Reset to [`PointerMode::Absolute`] by
+    /// every [`InputSlot::begin_connection`]; the sink reads it per report
+    /// so a mode change on the server takes effect at the next one (M3).
+    pub fn pointer_mode(&self) -> PointerMode {
+        lock(&self.state).pointer_mode
     }
 
     /// Clear the held keys and the held mask (after everything was
@@ -320,19 +399,19 @@ impl VncInputSlot {
     /// so a sender swap cannot race them (plan P3). `Err(Offline)` when
     /// `gen` is stale or no connection is online; `Err(Full)` when the live
     /// channel is saturated. This is the one path the window side uses to
-    /// reach the driver; task 4's `VncSink` wraps it.
-    pub fn try_send(&self, gen: u64, msg: VncInput) -> Result<(), VncInputSendError> {
+    /// reach the driver; task 4's `RemoteSink` wraps it.
+    pub fn try_send(&self, gen: u64, msg: RemoteInput) -> Result<(), InputSendError> {
         let mut state = lock(&self.state);
         if state.gen != gen {
-            return Err(VncInputSendError::Offline);
+            return Err(InputSendError::Offline);
         }
         let result = match &state.sender {
-            None => Err(VncInputSendError::Offline),
+            None => Err(InputSendError::Offline),
             Some(tx) => tx.try_send(msg).map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => VncInputSendError::Full,
+                mpsc::error::TrySendError::Full(_) => InputSendError::Full,
                 // The sender closed between the check and the send: the
                 // connection went away, which is offline to the window.
-                mpsc::error::TrySendError::Closed(_) => VncInputSendError::Offline,
+                mpsc::error::TrySendError::Closed(_) => InputSendError::Offline,
             }),
         };
         if result.is_ok() {
@@ -342,7 +421,7 @@ impl VncInputSlot {
     }
 
     /// Note that the driver of generation `gen` drained `count` messages
-    /// off its input channel (plan P8: keeps [`VncInputSlot::queue_load`]
+    /// off its input channel (plan P8: keeps [`InputSlot::queue_load`]
     /// honest so the sink's half-full move refusal tracks reality). No-op
     /// when `gen` is stale — a dying driver must not touch a newer
     /// connection's count.
@@ -371,12 +450,12 @@ impl VncInputSlot {
 }
 
 /// Ends a connection's claim on a slot when it goes out of scope: its
-/// `Drop` calls [`VncInputSlot::end`] with the driver's generation, so the
+/// `Drop` calls [`InputSlot::end`] with the driver's generation, so the
 /// slot closes even when the session ends through a path that forgot (plan
 /// P2 — a provider drop does not join the driver thread).
 #[derive(Debug)]
 pub struct ConnectionGuard {
-    slot: Arc<VncInputSlot>,
+    slot: Arc<InputSlot>,
     gen: u64,
 }
 
@@ -384,7 +463,7 @@ impl ConnectionGuard {
     /// Take a claim on `slot` for generation `gen`. When the guard drops,
     /// the slot is ended for that generation — and only for that generation:
     /// a newer connection is untouched.
-    pub fn new(slot: Arc<VncInputSlot>, gen: u64) -> Self {
+    pub fn new(slot: Arc<InputSlot>, gen: u64) -> Self {
         Self { slot, gen }
     }
 
@@ -402,15 +481,15 @@ impl Drop for ConnectionGuard {
 
 /// The source-key → slot map both sides of a VNC source share (plan P1):
 /// one slot per source, keyed by the source's stable key (`device.id`,
-/// falling back to `host:port`). A slot that was removed (target gone) is
-/// never handed to a new target; its last holder's releases drain on their
-/// own and nothing else enters its channel.
+/// falling back to `host:port`). A slot stays for the life of the program, so
+/// both sides always agree on it; what a dead connection left pressed is
+/// released by the next one.
 #[derive(Debug, Default)]
-pub struct VncInputRegistry {
-    slots: Mutex<HashMap<String, Arc<VncInputSlot>>>,
+pub struct InputRegistry {
+    slots: Mutex<HashMap<String, Arc<InputSlot>>>,
 }
 
-impl VncInputRegistry {
+impl InputRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
@@ -419,20 +498,12 @@ impl VncInputRegistry {
     /// The slot for `key`, creating it when absent. Both sides of a source
     /// (the window's sink and the capture thread's driver) get the same
     /// slot, so `same_channel` (same slot) is what the window compares.
-    pub fn slot_for(&self, key: &str) -> Arc<VncInputSlot> {
+    pub fn slot_for(&self, key: &str) -> Arc<InputSlot> {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots
             .entry(key.to_string())
-            .or_insert_with(|| Arc::new(VncInputSlot::new()))
+            .or_insert_with(|| Arc::new(InputSlot::new()))
             .clone()
-    }
-
-    /// Remove and return the slot for `key` (`None` when it was already
-    /// gone). The removed slot stays alive through any `Arc` clones the
-    /// old target still holds; nothing new reaches it.
-    pub fn remove(&self, key: &str) -> Option<Arc<VncInputSlot>> {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.remove(key)
     }
 }
 
@@ -444,7 +515,7 @@ mod tests {
     /// sender, guard drop ends (INV-2, E09-REQ-13).
     #[test]
     fn stale_generation_is_ignored_everywhere() {
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen1 = slot.begin_connection();
         assert!(slot.go_online(gen1).is_some());
 
@@ -480,7 +551,7 @@ mod tests {
     /// clears both.
     #[test]
     fn clear_held_keys_keeps_the_button_mask() {
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen = slot.begin_connection();
         slot.record_key_held(gen, 0xffe3);
         slot.record_mask(gen, 1);
@@ -507,7 +578,7 @@ mod tests {
 
     #[test]
     fn begin_connection_closes_the_sender() {
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("go_online gives a receiver");
         // The receiver is live: nothing queued, but not disconnected.
@@ -524,7 +595,7 @@ mod tests {
 
     #[test]
     fn end_closes_the_sender_for_its_generation_only() {
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("go_online gives a receiver");
         slot.end(gen);
@@ -536,7 +607,7 @@ mod tests {
 
     #[test]
     fn guard_drop_ends_the_connection() {
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("go_online gives a receiver");
         // Something may be held when the connection ends; the record must
@@ -560,7 +631,7 @@ mod tests {
     fn stale_guard_drop_leaves_a_new_connection_alone() {
         // Plan INV-2: A's old driver ends after the new connection to A went
         // online — the old guard's drop must not close the new slot.
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen_old = slot.begin_connection();
         let rx_old = slot.go_online(gen_old).expect("first connection online");
         let gen_new = slot.begin_connection();
@@ -585,7 +656,7 @@ mod tests {
     fn held_set_and_pointer_survive_connections() {
         // E09-REQ-12: what a connection may have left down is released by
         // the next one; the slot is where that record lives.
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen1 = slot.begin_connection();
         slot.go_online(gen1).expect("online");
         slot.record_key_held(gen1, 0x61);
@@ -616,19 +687,19 @@ mod tests {
     // drains, and never answers for a stale generation.
     #[test]
     fn queue_load_counts_sends_and_drains() {
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
         assert_eq!(slot.queue_load(gen), Some((0, 64)), "a fresh channel is empty");
 
-        slot.try_send(gen, VncInput::Key { keysym: 0x61, down: true }).expect("first send");
+        slot.try_send(gen, RemoteInput::Key { code: 0x61, down: true }).expect("first send");
         assert_eq!(slot.queue_load(gen), Some((1, 64)));
-        slot.try_send(gen, VncInput::Key { keysym: 0x62, down: true }).expect("second send");
+        slot.try_send(gen, RemoteInput::Key { code: 0x62, down: true }).expect("second send");
         assert_eq!(slot.queue_load(gen), Some((2, 64)));
 
         // The driver drains both, then the window sends again.
-        assert_eq!(rx.try_recv().expect("first"), VncInput::Key { keysym: 0x61, down: true });
-        assert_eq!(rx.try_recv().expect("second"), VncInput::Key { keysym: 0x62, down: true });
+        assert_eq!(rx.try_recv().expect("first"), RemoteInput::Key { code: 0x61, down: true });
+        assert_eq!(rx.try_recv().expect("second"), RemoteInput::Key { code: 0x62, down: true });
         slot.note_received(gen, 2);
         assert_eq!(slot.queue_load(gen), Some((0, 64)), "drains bring the count back");
 
@@ -652,10 +723,10 @@ mod tests {
 
     #[test]
     fn queue_load_survives_nothing_across_connections() {
-        let slot = VncInputSlot::new();
+        let slot = InputSlot::new();
         let gen1 = slot.begin_connection();
         let rx1 = slot.go_online(gen1).expect("online");
-        slot.try_send(gen1, VncInput::Key { keysym: 0x61, down: true }).expect("send");
+        slot.try_send(gen1, RemoteInput::Key { code: 0x61, down: true }).expect("send");
         assert_eq!(slot.queue_load(gen1), Some((1, 64)));
 
         // A reconnect closes the old channel: its queued messages are gone,
@@ -667,30 +738,89 @@ mod tests {
         // end() closes the channel too: with no live sender there is no
         // queue to count (story 9.3 review C8), and the next connection
         // starts clean.
-        slot.try_send(gen2, VncInput::Key { keysym: 0x62, down: true }).expect("send");
+        slot.try_send(gen2, RemoteInput::Key { code: 0x62, down: true }).expect("send");
         slot.end(gen2);
         assert_eq!(slot.queue_load(gen2), None, "an ended connection has no live channel");
         drop(rx1);
         drop(rx2);
     }
 
+    /// Plan task 1b: `coalesce` merges adjacent motions by adding and keeps
+    /// the last of adjacent pointers; everything else keeps its order.
+    #[test]
+    fn coalesce_is_a_table() {
+        let motion = |dx: i32, dy: i32| RemoteInput::Motion { dx, dy };
+        let pointer = |x: u16, y: u16| {
+            RemoteInput::Pointer { x, y, ref_w: 800, ref_h: 600 }
+        };
+        let key = |code: u32| RemoteInput::Key { code, down: true };
+
+        let cases: Vec<(Vec<RemoteInput>, Vec<RemoteInput>)> = vec![
+            // Adjacent motions add up.
+            (vec![motion(1, 2), motion(3, 4)], vec![motion(4, 6)]),
+            (vec![motion(-5, 7), motion(2, -2), motion(1, 1)], vec![motion(-2, 6)]),
+            // A button between two motions keeps them apart.
+            (
+                vec![motion(1, 0), key(0x61), motion(2, 0)],
+                vec![motion(1, 0), key(0x61), motion(2, 0)],
+            ),
+            // Adjacent pointers keep the last one.
+            (vec![pointer(1, 2), pointer(3, 4)], vec![pointer(3, 4)]),
+            (vec![pointer(1, 1), pointer(2, 2), pointer(3, 3)], vec![pointer(3, 3)]),
+            // Motion between pointers keeps all three.
+            (
+                vec![pointer(1, 1), motion(5, 5), pointer(2, 2)],
+                vec![pointer(1, 1), motion(5, 5), pointer(2, 2)],
+            ),
+            // i32 overflow saturates.
+            (vec![motion(i32::MAX, 0), motion(1, 0)], vec![motion(i32::MAX, 0)]),
+            (vec![motion(i32::MIN, 0), motion(-1, 0)], vec![motion(i32::MIN, 0)]),
+            // Everything else keeps its order.
+            (
+                vec![motion(1, 1), key(0x61), key(0x62), RemoteInput::Wheel { notches: 2 }],
+                vec![motion(1, 1), key(0x61), key(0x62), RemoteInput::Wheel { notches: 2 }],
+            ),
+            (vec![], vec![]),
+            (vec![key(0x61)], vec![key(0x61)]),
+        ];
+        for (input, expected) in cases {
+            let mut batch = input.clone();
+            coalesce(&mut batch);
+            assert_eq!(batch, expected, "coalesce of {input:?}");
+        }
+    }
+
+    /// Plan task 1b: the pointer mode defaults to Absolute, is set per
+    /// generation, ignores a stale generation, and resets on a new
+    /// connection.
+    #[test]
+    fn pointer_mode_lives_per_connection() {
+        let slot = InputSlot::new();
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute, "the default");
+
+        let gen = slot.begin_connection();
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute);
+        slot.set_pointer_mode(gen, PointerMode::Relative);
+        assert_eq!(slot.pointer_mode(), PointerMode::Relative, "set takes");
+
+        // A newer connection resets the mode and makes `gen` stale.
+        let newer = slot.begin_connection();
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute, "begin_connection resets");
+        slot.set_pointer_mode(gen, PointerMode::Relative);
+        assert_eq!(slot.pointer_mode(), PointerMode::Absolute, "stale set is ignored");
+
+        // The live generation can still set it.
+        slot.set_pointer_mode(newer, PointerMode::Relative);
+        assert_eq!(slot.pointer_mode(), PointerMode::Relative);
+    }
+
     #[test]
     fn registry_hands_out_one_slot_per_key() {
-        let registry = VncInputRegistry::new();
+        let registry = InputRegistry::new();
         let a1 = registry.slot_for("source-a");
         let a2 = registry.slot_for("source-a");
         let b = registry.slot_for("source-b");
         assert!(Arc::ptr_eq(&a1, &a2), "same key, same slot");
         assert!(!Arc::ptr_eq(&a1, &b), "different keys, different slots");
-
-        // A removed target's entry is gone; a new source with the same key
-        // gets a fresh slot, never the removed one's state.
-        let removed = registry.remove("source-a").expect("entry existed");
-        assert!(registry.remove("source-a").is_none(), "removed twice");
-        let a3 = registry.slot_for("source-a");
-        assert!(!Arc::ptr_eq(&removed, &a3), "a removed slot is never reused");
-        // The removed slot still answers its own holder — its releases
-        // drain on their own (INV-2, two-source row).
-        assert!(removed.held_state(removed.begin_connection()).is_some());
     }
 }

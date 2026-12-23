@@ -1,10 +1,18 @@
-//! [`InputSink`] for a VNC source (story 9.3, task 4).
+//! [`InputSink`] for a remote source (story 9.3, task 4; story 10.5, task 3).
 //!
-//! A `VncSink` is the window-side handle on one [`VncInputSlot`]: every
-//! method translates a winit event into [`VncInput`] messages and pushes
+//! A `RemoteSink` is the window-side handle on one [`InputSlot`]: every
+//! method translates a winit event into [`RemoteInput`] messages and pushes
 //! them with `try_send` — never blocking, never panicking. The capture-side
 //! driver drains the channel and sends the RFB requests; this file only
 //! decides *what* goes in and *what* the window is told back.
+//!
+//! The [`Protocol`] picks the wire dialect: VNC sends keysyms and absolute
+//! positions, SPICE sends PC set 1 scancodes and, in server mouse mode,
+//! relative motion.
+//!
+//! A SPICE report is all or nothing: the whole report (motion, buttons,
+//! wheel) must fit the slot before any of it is sent, so the window's retry
+//! after `Err(Full)` repeats nothing.
 //!
 //! The outcomes follow the story's I/O matrix:
 //!
@@ -22,10 +30,12 @@
 //!   on the way out; the sink diffs the mask and sends a `Buttons` message
 //!   only on a change, carrying the latest absolute position so the driver
 //!   can coalesce them.
-//! - **Motion** is absolute-only: relative moves and motion inside a report
-//!   are ignored; a pointer move above half-full channel is refused
+//! - **Motion** (VNC) is absolute-only: relative moves and motion inside a
+//!   report are ignored; a pointer move above half-full channel is refused
 //!   (`Ok(false)`) but remembered, so it rides the next `Buttons` message
-//!   and releases keep room (plan P8).
+//!   and releases keep room (plan P8). SPICE in relative mode does the
+//!   opposite: positions are remembered but not sent, deltas ride the
+//!   report.
 //!
 //! `queue_load` returns the slot's real channel fill, so the window's
 //! backpressure gating sees actual numbers.
@@ -34,12 +44,24 @@ use std::any::Any;
 use std::sync::Arc;
 
 use log::debug;
-use vnc_client::input::{PointerPos, VncInput, VncInputSendError, VncInputSlot};
+use remote_input::{PointerMode, PointerPos, RemoteInput, InputSendError, InputSlot};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 use crate::input_sink::{InputSink, KeyText, SinkError};
+use crate::pc_scancode::pc_scancode;
 use crate::vnc_keysym::keysym_for_press;
+
+/// The wire dialect a [`RemoteSink`] speaks: VNC (keysyms, absolute
+/// positions) or SPICE (PC set 1 scancodes, relative motion in server mouse
+/// mode). Story 10.5, task 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// VNC: keysyms and absolute pointer positions.
+    Vnc,
+    /// SPICE: PC set 1 scancodes; pointer mode from the slot.
+    Spice,
+}
 
 /// The left and right Shift bits of the HID modifier byte; the other bits
 /// are Ctrl, Alt and Super.
@@ -72,18 +94,18 @@ fn wheel_notches(wheel: i8) -> i8 {
 
 /// The window-side input handle for one VNC source.
 ///
-/// Holds the source's [`VncInputSlot`] and tracks the slot's current
+/// Holds the source's [`InputSlot`] and tracks the slot's current
 /// generation: the sink outlives every driver — the capture thread replaces
 /// the driver on each reconnect while the sink stays installed — so it reads
 /// the generation on every operation and resets its per-connection state
 /// when a newer connection replaced the old one (the new connection releases
 /// everything at start, so a stale diff would swallow presses). Clones share
-/// the slot (that is what [`VncSink::same_channel`] compares), so a pending
+/// the slot (that is what [`RemoteSink::same_channel`] compares), so a pending
 /// release-all for an old target reaches the old connection even after the
 /// registry dropped its entry.
 #[derive(Clone)]
-pub struct VncSink {
-    slot: Arc<VncInputSlot>,
+pub struct RemoteSink {
+    slot: Arc<InputSlot>,
     /// The generation the sink last operated with; a newer one resets the
     /// per-connection state below (matrix row *Auto-repeat*: the guard
     /// resets on each new connection).
@@ -92,9 +114,13 @@ pub struct VncSink {
     /// yet: a `key_up` refused `Full` leaves the key here so the window's
     /// `release_keys` retry releases it (matrix row *Full channel*), and a
     /// later accepted press must not cancel that debt. Each key carries the
-    /// keysym its press sent: Shift may change before the key comes up, and
-    /// the release must name the keysym the server holds.
+    /// code its press sent (VNC keysym, SPICE scancode): Shift may change
+    /// before the key comes up, and the release must name the code the
+    /// server holds.
     owed_keys: Vec<(KeyCode, u32)>,
+    /// The wire dialect: the only place the protocols differ is the press
+    /// number and the relative-motion path.
+    protocol: Protocol,
     /// The HID-order button mask of the last accepted report, for the diff
     /// that decides whether a `Buttons` message is due.
     last_mask: u8,
@@ -104,16 +130,17 @@ pub struct VncSink {
     last_position: Option<PointerPos>,
 }
 
-impl VncSink {
-    /// A sink on `slot`. No generation is passed: the capture thread owns
-    /// the generation (it calls `begin_connection` per connection), and the
-    /// sink follows the slot's current one.
-    pub fn new(slot: Arc<VncInputSlot>) -> Self {
+impl RemoteSink {
+    /// A sink on `slot` speaking `protocol`. No generation is passed: the
+    /// capture thread owns the generation (it calls `begin_connection` per
+    /// connection), and the sink follows the slot's current one.
+    pub fn new(slot: Arc<InputSlot>, protocol: Protocol) -> Self {
         let gen_seen = slot.current_gen();
         Self {
             slot,
             gen_seen,
             owed_keys: Vec::new(),
+            protocol,
             last_mask: 0,
             last_position: None,
         }
@@ -127,7 +154,7 @@ impl VncSink {
     fn current_gen(&mut self) -> u64 {
         let gen = self.slot.current_gen();
         if gen != self.gen_seen {
-            debug!("VNC input: generation {} → {} — per-connection state reset", self.gen_seen, gen);
+            debug!("remote input: generation {} → {} — per-connection state reset", self.gen_seen, gen);
             self.owed_keys.clear();
             self.last_mask = 0;
             self.gen_seen = gen;
@@ -137,11 +164,11 @@ impl VncSink {
 
     /// One `try_send` on the slot's current generation, mapping the slot's
     /// errors onto the matrix's outcomes.
-    fn send(&mut self, msg: VncInput) -> Result<(), SinkError> {
+    fn send(&mut self, msg: RemoteInput) -> Result<(), SinkError> {
         let gen = self.current_gen();
         self.slot.try_send(gen, msg).map_err(|err| match err {
-            VncInputSendError::Offline => SinkError::Disconnected,
-            VncInputSendError::Full => SinkError::Full,
+            InputSendError::Offline => SinkError::Disconnected,
+            InputSendError::Full => SinkError::Full,
         })
     }
 
@@ -158,52 +185,204 @@ impl VncSink {
         }
     }
 
-    /// The press itself: [`keysym_for_press`] decides the keysym from what
-    /// winit reported (`key_text`, `None` for no character information) and
-    /// the US table. Shared by [`VncSink::key_down`] and the [`KeyText`]
-    /// path in the [`InputSink`] impl below.
+    /// The press itself. VNC: [`keysym_for_press`] decides the keysym from
+    /// what winit reported (`key_text`, `None` for no character
+    /// information) and the US table. SPICE: the key's number from
+    /// [`pc_scancode`]; modifiers and text are ignored — the guest's layout
+    /// decides the character. Shared by [`RemoteSink::key_down`] and the
+    /// [`KeyText`] path in the [`InputSink`] impl below.
     fn send_press(
         &mut self,
         key_code: KeyCode,
         modifiers: u8,
         key_text: Option<KeyText>,
     ) -> Result<bool, SinkError> {
-        let shift = modifiers & HID_SHIFT_MASK != 0;
-        let shortcut = modifiers & !HID_SHIFT_MASK != 0;
-        let Some(keysym) = keysym_for_press(key_code, key_text, shift, shortcut) else {
-            debug!("VNC input: unmapped key {:?} — nothing sent", key_code);
+        let code = match self.protocol {
+            Protocol::Vnc => {
+                let shift = modifiers & HID_SHIFT_MASK != 0;
+                let shortcut = modifiers & !HID_SHIFT_MASK != 0;
+                keysym_for_press(key_code, key_text, shift, shortcut)
+            }
+            Protocol::Spice => pc_scancode(key_code),
+        };
+        let Some(code) = code else {
+            debug!("remote input: unmapped key {:?} — nothing sent", key_code);
             return Ok(false);
         };
         // Reset the guard when a newer connection replaced the old one.
         self.current_gen();
-        if self.owed_keys.iter().any(|(code, _)| *code == key_code) {
+        if self.owed_keys.iter().any(|(held, _)| *held == key_code) {
             // Auto-repeat (matrix row *Auto-repeat*): the key is already
-            // down on the server — one KeyEvent down per press. The window
+            // down on the server — one key down per press. The window
             // filters OS repeats, so this is the belt-and-braces guard; it
             // resets on each new connection.
-            debug!("VNC input: key {keysym:#x} already held — repeat dropped");
+            debug!("remote input: key {code:#x} already held — repeat dropped");
             return Ok(true);
         }
-        match self.send(VncInput::Key { keysym, down: true }) {
+        match self.send(RemoteInput::Key { code, down: true }) {
             Ok(()) => {
                 // The driver marks the key held before it sends; remember
                 // that this press went out so `key_up` knows to release it.
-                self.owed_keys.push((key_code, keysym));
+                self.owed_keys.push((key_code, code));
                 Ok(true)
             }
             Err(SinkError::Full) => {
-                debug!("VNC input: channel full — press dropped (never retried)");
+                debug!("remote input: channel full — press dropped (never retried)");
                 Ok(false)
             }
             Err(SinkError::Disconnected) => {
-                debug!("VNC input: offline — press refused");
+                debug!("remote input: offline — press refused");
                 Err(SinkError::Disconnected)
             }
         }
     }
+
+    /// The VNC report: mask diff with the RFB bit swap, then the wheel.
+    fn send_mouse_report_vnc(&mut self, buttons: u8, wheel: i8) -> Result<bool, SinkError> {
+        let mask_changed = buttons != self.last_mask;
+        let pressing = buttons & !self.last_mask != 0;
+        if mask_changed {
+            let rfb = hid_mask_to_rfb(buttons);
+            match self.send(RemoteInput::Buttons { rfb_mask: rfb, pointer: self.last_position }) {
+                Ok(()) => {
+                    self.last_mask = buttons;
+                }
+                Err(SinkError::Full) => {
+                    // The window retries this report and the edge is
+                    // recomputed (GameStreamSink's rule).
+                    debug!("remote input: channel full — report retried");
+                    return Err(SinkError::Full);
+                }
+                Err(SinkError::Disconnected) => {
+                    if pressing {
+                        // A press on a dead channel: the window latches the
+                        // target (E09-REQ-13).
+                        debug!("remote input: offline — press refused");
+                        return Err(SinkError::Disconnected);
+                    }
+                    // Release-only report: the next connection releases
+                    // everything anyway, so accept it and keep the mask in
+                    // step with the window's delivered mask.
+                    self.last_mask = buttons;
+                }
+            }
+        }
+        if wheel != 0 {
+            let notches = wheel_notches(wheel);
+            match self.send(RemoteInput::Wheel { notches }) {
+                Ok(()) => Ok(true),
+                Err(SinkError::Full) => Err(SinkError::Full),
+                Err(SinkError::Disconnected) => {
+                    debug!("remote input: offline — wheel dropped (no latch)");
+                    Ok(false)
+                }
+            }
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// The SPICE report (story 10.5, task 3): one report is all or nothing.
+    /// Count the messages it needs — motion (relative mode only, when not
+    /// both zero), buttons on a mask change, wheel when not 0 — and when the
+    /// slot cannot hold them all, refuse the whole report (`Err(Full)`) before
+    /// sending anything: the window repeats the whole report after `Err(Full)`,
+    /// so nothing may have gone out. The window thread is the only sender, so
+    /// the sends that follow cannot be refused as full. Order: motion, then
+    /// buttons, then wheel (M8: the click lands at the new position). Offline
+    /// (row R3): a report with a new press is `Err(Disconnected)`; one with
+    /// only motion (or only releases) is `Ok(true)` and dropped, never sent
+    /// later.
+    fn send_mouse_report_spice(
+        &mut self,
+        buttons: u8,
+        dx: i8,
+        dy: i8,
+        wheel: i8,
+    ) -> Result<bool, SinkError> {
+        let mask_changed = buttons != self.last_mask;
+        let pressing = buttons & !self.last_mask != 0;
+        let motion = self.slot.pointer_mode() == PointerMode::Relative && (dx != 0 || dy != 0);
+        let needed = usize::from(motion) + usize::from(mask_changed) + usize::from(wheel != 0);
+        if needed > 0 {
+            // `None` when nothing is live: the sends below answer
+            // `Disconnected` instead.
+            if let Some((queued, capacity)) = self.slot.queue_load(self.slot.current_gen()) {
+                if queued + needed > capacity {
+                    debug!("remote input: channel full — SPICE report not sent, retried whole");
+                    return Err(SinkError::Full);
+                }
+            }
+        }
+        if motion {
+            match self.send(RemoteInput::Motion { dx: i32::from(dx), dy: i32::from(dy) }) {
+                Ok(()) => {}
+                Err(SinkError::Full) => return Err(SinkError::Full),
+                Err(SinkError::Disconnected) => {
+                    return self.settle_spice_offline(mask_changed, buttons, wheel, pressing);
+                }
+            }
+        }
+        if mask_changed {
+            let rfb = hid_mask_to_rfb(buttons);
+            match self.send(RemoteInput::Buttons { rfb_mask: rfb, pointer: self.last_position }) {
+                Ok(()) => {
+                    self.last_mask = buttons;
+                }
+                Err(SinkError::Full) => {
+                    debug!("remote input: channel full — SPICE report retried whole");
+                    return Err(SinkError::Full);
+                }
+                Err(SinkError::Disconnected) => {
+                    return self.settle_spice_offline(mask_changed, buttons, wheel, pressing);
+                }
+            }
+        }
+        if wheel != 0 {
+            let notches = wheel_notches(wheel);
+            match self.send(RemoteInput::Wheel { notches }) {
+                Ok(()) => Ok(true),
+                Err(SinkError::Full) => Err(SinkError::Full),
+                Err(SinkError::Disconnected) => {
+                    debug!("remote input: offline — wheel dropped (no latch)");
+                    Ok(false)
+                }
+            }
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// A SPICE report that met a dead channel without a new press: a changed
+    /// mask settles so the diff stays in step with the window's delivered
+    /// mask, everything is dropped (the queue dies with the connection), and
+    /// the wheel drops without a latch (row R3).
+    fn settle_spice_offline(
+        &mut self,
+        mask_changed: bool,
+        buttons: u8,
+        wheel: i8,
+        pressing: bool,
+    ) -> Result<bool, SinkError> {
+        if pressing {
+            // A press on a dead channel: the window latches the target
+            // (E09-REQ-13).
+            debug!("remote input: offline — press refused");
+            return Err(SinkError::Disconnected);
+        }
+        if mask_changed {
+            self.last_mask = buttons;
+        }
+        if wheel != 0 {
+            debug!("remote input: offline — wheel dropped (no latch)");
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
 }
 
-impl InputSink for VncSink {
+impl InputSink for RemoteSink {
     /// Press: unmapped key → nothing sent (`Ok(false)`); offline →
     /// `Err(Disconnected)` so the window latches (E09-REQ-13); refused
     /// `Full` → dropped (`Ok(false)`, a press is never retried).
@@ -237,23 +416,23 @@ impl InputSink for VncSink {
     fn key_up(&mut self, key_code: KeyCode, _modifiers: u8) -> Result<bool, SinkError> {
         // Reset the guard when a newer connection replaced the old one.
         self.current_gen();
-        let Some(&(_, keysym)) = self.owed_keys.iter().find(|(code, _)| *code == key_code) else {
+        let Some(&(_, code)) = self.owed_keys.iter().find(|(held, _)| *held == key_code) else {
             // Unmapped, never pressed or already released: nothing to do.
             return Ok(true);
         };
-        match self.send(VncInput::Key { keysym, down: false }) {
+        match self.send(RemoteInput::Key { code, down: false }) {
             Ok(()) => {
-                self.owed_keys.retain(|(code, _)| *code != key_code);
+                self.owed_keys.retain(|(held, _)| *held != key_code);
                 Ok(true)
             }
             Err(SinkError::Full) => {
-                debug!("VNC input: channel full — release of {:#x} stays owed", keysym);
+                debug!("remote input: channel full — release of {code:#x} stays owed");
                 Err(SinkError::Full)
             }
             Err(SinkError::Disconnected) => {
                 // Offline release: the driver's next start-of-connection
                 // releases cover this key, so the debt is settled here.
-                self.owed_keys.retain(|(code, _)| *code != key_code);
+                self.owed_keys.retain(|(held, _)| *held != key_code);
                 Ok(true)
             }
         }
@@ -267,13 +446,13 @@ impl InputSink for VncSink {
         if self.owed_keys.is_empty() {
             return Ok(true);
         }
-        match self.send(VncInput::ReleaseKeys) {
+        match self.send(RemoteInput::ReleaseKeys) {
             Ok(()) => {
                 self.owed_keys.clear();
                 Ok(true)
             }
             Err(SinkError::Full) => {
-                debug!("VNC input: channel full — release_keys stays owed");
+                debug!("remote input: channel full — release_keys stays owed");
                 Err(SinkError::Full)
             }
             Err(SinkError::Disconnected) => {
@@ -285,15 +464,25 @@ impl InputSink for VncSink {
         }
     }
 
-    /// Ignored: VNC input is absolute-only, and the window forwards relative
-    /// motion through [`InputSink::send_mouse_report`] instead.
-    fn mouse_move_relative(&mut self, _dx: i8, _dy: i8) -> Result<bool, SinkError> {
-        Ok(false)
+    /// VNC and SPICE in absolute mode ignore it — the window forwards
+    /// relative motion through [`InputSink::send_mouse_report`] instead.
+    /// SPICE in server mouse mode (relative): the deltas are the whole
+    /// report (matrix row M2).
+    fn mouse_move_relative(&mut self, dx: i8, dy: i8) -> Result<bool, SinkError> {
+        match self.protocol {
+            Protocol::Vnc => Ok(false),
+            Protocol::Spice if self.slot.pointer_mode() == PointerMode::Relative => {
+                self.send_mouse_report(self.last_mask, dx, dy, 0)
+            }
+            Protocol::Spice => Ok(false),
+        }
     }
 
     /// Absolute move: remembered even when refused, so the latest position
     /// rides the next `Buttons` message; above half-full or saturated →
     /// dropped (`Ok(false)`, releases keep room); zero size → ignored.
+    /// SPICE in relative mode sends nothing (M1/M2): the position is only
+    /// remembered, and the call is accepted.
     fn mouse_move_absolute(
         &mut self,
         x: u16,
@@ -305,13 +494,17 @@ impl InputSink for VncSink {
             return Ok(false);
         }
         let pos = PointerPos { x, y, ref_w: width, ref_h: height };
+        if self.protocol == Protocol::Spice && self.slot.pointer_mode() == PointerMode::Relative {
+            self.last_position = Some(pos);
+            return Ok(true);
+        }
         if self.above_half_full() {
             // Refuse the move but keep the position: the next mask change
             // carries it (plan P8).
             self.last_position = Some(pos);
             return Ok(false);
         }
-        match self.send(VncInput::Pointer { x: pos.x, y: pos.y, ref_w: pos.ref_w, ref_h: pos.ref_h }) {
+        match self.send(RemoteInput::Pointer { x: pos.x, y: pos.y, ref_w: pos.ref_w, ref_h: pos.ref_h }) {
             Ok(()) => {
                 self.last_position = Some(pos);
                 Ok(true)
@@ -323,7 +516,7 @@ impl InputSink for VncSink {
                 Ok(false)
             }
             Err(SinkError::Disconnected) => {
-                debug!("VNC input: offline — move dropped (no latch)");
+                debug!("remote input: offline — move dropped (no latch)");
                 Ok(false)
             }
         }
@@ -350,14 +543,14 @@ impl InputSink for VncSink {
     /// Release everything: offline → `Ok(true)` (the next connection
     /// releases everything anyway); refused `Full` → `Err(Full)`.
     fn release_all(&mut self) -> Result<bool, SinkError> {
-        match self.send(VncInput::ReleaseAll) {
+        match self.send(RemoteInput::ReleaseAll) {
             Ok(()) => {
                 self.owed_keys.clear();
                 self.last_mask = 0;
                 Ok(true)
             }
             Err(SinkError::Full) => {
-                debug!("VNC input: channel full — release_all stays pending");
+                debug!("remote input: channel full — release_all stays pending");
                 Err(SinkError::Full)
             }
             Err(SinkError::Disconnected) => {
@@ -380,54 +573,18 @@ impl InputSink for VncSink {
         Ok(true)
     }
 
-    /// One mouse report: diff the HID mask, send a `Buttons` message on a
-    /// change (carrying the latest position), then the wheel as button 4/5
-    /// bursts. Relative motion in the report is ignored — VNC is
-    /// absolute-only. Offline: a report that only releases is `Ok(true)`,
-    /// one that presses is `Err(Disconnected)`, motion-only is dropped.
-    fn send_mouse_report(&mut self, buttons: u8, _dx: i8, _dy: i8, wheel: i8) -> Result<bool, SinkError> {
+    /// One mouse report, in the protocol's dialect. VNC: diff the HID mask,
+    /// send a `Buttons` message on a change (carrying the latest position),
+    /// then the wheel as button 4/5 bursts; relative motion is ignored.
+    /// SPICE: all or nothing (see [`RemoteSink::send_mouse_report_spice`]).
+    /// Offline in both: a report that presses is `Err(Disconnected)`, one
+    /// that only releases or moves is `Ok(true)` and dropped.
+    fn send_mouse_report(&mut self, buttons: u8, dx: i8, dy: i8, wheel: i8) -> Result<bool, SinkError> {
         // Reset the diff when a newer connection replaced the old one.
         self.current_gen();
-        let mask_changed = buttons != self.last_mask;
-        let pressing = buttons & !self.last_mask != 0;
-        if mask_changed {
-            let rfb = hid_mask_to_rfb(buttons);
-            match self.send(VncInput::Buttons { rfb_mask: rfb, pointer: self.last_position }) {
-                Ok(()) => {
-                    self.last_mask = buttons;
-                }
-                Err(SinkError::Full) => {
-                    // The window retries this report and the edge is
-                    // recomputed (GameStreamSink's rule).
-                    debug!("VNC input: channel full — report retried");
-                    return Err(SinkError::Full);
-                }
-                Err(SinkError::Disconnected) => {
-                    if pressing {
-                        // A press on a dead channel: the window latches the
-                        // target (E09-REQ-13).
-                        debug!("VNC input: offline — press refused");
-                        return Err(SinkError::Disconnected);
-                    }
-                    // Release-only report: the next connection releases
-                    // everything anyway, so accept it and keep the mask in
-                    // step with the window's delivered mask.
-                    self.last_mask = buttons;
-                }
-            }
-        }
-        if wheel != 0 {
-            let notches = wheel_notches(wheel);
-            match self.send(VncInput::Wheel { notches }) {
-                Ok(()) => Ok(true),
-                Err(SinkError::Full) => Err(SinkError::Full),
-                Err(SinkError::Disconnected) => {
-                    debug!("VNC input: offline — wheel dropped (no latch)");
-                    Ok(false)
-                }
-            }
-        } else {
-            Ok(true)
+        match self.protocol {
+            Protocol::Vnc => self.send_mouse_report_vnc(buttons, wheel),
+            Protocol::Spice => self.send_mouse_report_spice(buttons, dx, dy, wheel),
         }
     }
 
@@ -456,7 +613,7 @@ impl InputSink for VncSink {
     fn same_channel(&self, other: &dyn InputSink) -> bool {
         other
             .as_any()
-            .downcast_ref::<VncSink>()
+            .downcast_ref::<RemoteSink>()
             .is_some_and(|o| Arc::ptr_eq(&self.slot, &o.slot))
     }
 
@@ -472,18 +629,18 @@ mod tests {
     use winit::keyboard::{Key, NamedKey};
 
     /// A sink wired to a live slot, plus the driver-side receiver.
-    fn live_sink() -> (VncSink, tokio::sync::mpsc::Receiver<VncInput>) {
-        let slot = Arc::new(VncInputSlot::new());
+    fn live_sink() -> (RemoteSink, tokio::sync::mpsc::Receiver<RemoteInput>) {
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let rx = slot.go_online(gen).expect("slot online");
-        (VncSink::new(slot), rx)
+        (RemoteSink::new(slot, Protocol::Vnc), rx)
     }
 
     /// A sink on a slot whose connection is down (no `go_online`).
-    fn offline_sink() -> VncSink {
-        let slot = Arc::new(VncInputSlot::new());
+    fn offline_sink() -> RemoteSink {
+        let slot = Arc::new(InputSlot::new());
         slot.begin_connection();
-        VncSink::new(slot)
+        RemoteSink::new(slot, Protocol::Vnc)
     }
 
     #[test]
@@ -517,12 +674,12 @@ mod tests {
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(
             rx.try_recv().expect("press"),
-            VncInput::Key { keysym: 0x61, down: true }
+            RemoteInput::Key { code: 0x61, down: true }
         );
         assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(
             rx.try_recv().expect("release"),
-            VncInput::Key { keysym: 0x61, down: false }
+            RemoteInput::Key { code: 0x61, down: false }
         );
         // Releasing again: nothing owed, nothing sent.
         assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
@@ -542,7 +699,7 @@ mod tests {
         assert_eq!(sink.key_down_with_key_text(KeyCode::Digit3, 0x02, KeyText::Char('£')), Ok(true));
         assert_eq!(sink.key_up(KeyCode::Digit3, 0), Ok(true));
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let key = |keysym, down| VncInput::Key { keysym, down };
+        let key = |keysym, down| RemoteInput::Key { code: keysym, down };
         assert_eq!(
             got,
             vec![
@@ -584,7 +741,7 @@ mod tests {
         assert_eq!(sink.key_up(KeyCode::KeyQ, 0), Ok(true));
         assert_eq!(sink.key_up(KeyCode::AltRight, 0), Ok(true));
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let key = |keysym, down| VncInput::Key { keysym, down };
+        let key = |keysym, down| RemoteInput::Key { code: keysym, down };
         assert_eq!(
             got,
             vec![
@@ -646,12 +803,12 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                VncInput::Key { keysym: 0xffe3, down: true }, // Control_L
-                VncInput::Key { keysym: 0x63, down: true },   // c
-                VncInput::Key { keysym: 0x63, down: false },
-                VncInput::Key { keysym: 0x76, down: true },   // v
-                VncInput::Key { keysym: 0x76, down: false },
-                VncInput::Key { keysym: 0xffe3, down: false },
+                RemoteInput::Key { code: 0xffe3, down: true }, // Control_L
+                RemoteInput::Key { code: 0x63, down: true },   // c
+                RemoteInput::Key { code: 0x63, down: false },
+                RemoteInput::Key { code: 0x76, down: true },   // v
+                RemoteInput::Key { code: 0x76, down: false },
+                RemoteInput::Key { code: 0xffe3, down: false },
             ]
         );
     }
@@ -660,10 +817,10 @@ mod tests {
     fn full_key_up_stays_owed_until_release_keys() {
         // Matrix row *Full channel*: key_up refused Full stays owed; a later
         // accepted press does not cancel it; release_keys() sends it.
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         let _ = rx.try_recv(); // drain the press
@@ -695,7 +852,7 @@ mod tests {
         while let Ok(msg) = rx.try_recv() {
             last = Some(msg);
         }
-        assert_eq!(last, Some(VncInput::ReleaseKeys));
+        assert_eq!(last, Some(RemoteInput::ReleaseKeys));
         // The debt is settled: another release_keys sends nothing.
         assert_eq!(sink.release_keys(), Ok(true));
         assert!(rx.try_recv().is_err());
@@ -721,7 +878,7 @@ mod tests {
         // Right down: HID 0x02 → RFB 0x04.
         assert_eq!(sink.send_mouse_report(0x02, 0, 0, 0), Ok(true));
         match rx.try_recv().expect("right down") {
-            VncInput::Buttons { rfb_mask, pointer } => {
+            RemoteInput::Buttons { rfb_mask, pointer } => {
                 assert_eq!(rfb_mask, 0x04);
                 assert_eq!(pointer, None, "no position ever sent");
             }
@@ -733,13 +890,13 @@ mod tests {
         // Left added: HID 0x03 → RFB 0x05.
         assert_eq!(sink.send_mouse_report(0x03, 0, 0, 0), Ok(true));
         match rx.try_recv().expect("left added") {
-            VncInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x05),
+            RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x05),
             other => panic!("expected Buttons, got {other:?}"),
         }
         // Both released: HID 0x00 → RFB 0x00.
         assert_eq!(sink.send_mouse_report(0x00, 0, 0, 0), Ok(true));
         match rx.try_recv().expect("release") {
-            VncInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x00),
+            RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x00),
             other => panic!("expected Buttons, got {other:?}"),
         }
     }
@@ -752,12 +909,12 @@ mod tests {
 
         // A live sink that goes offline with a button down: the release-only
         // report settles (the next connection lifts everything anyway).
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink2 = VncSink::new(Arc::clone(&slot));
+        let mut sink2 = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
         assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Ok(true));
-        assert!(matches!(rx.try_recv(), Ok(VncInput::Buttons { rfb_mask: 0x01, .. })));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
         slot.end(gen); // the connection died with left still down
 
         // Release-only report on the dead channel: Ok(true), mask follows.
@@ -785,12 +942,12 @@ mod tests {
         let (mut sink, mut rx) = live_sink();
         assert_eq!(sink.send_mouse_report(0x00, 0, 0, 4), Ok(true));
         match rx.try_recv().expect("wheel up") {
-            VncInput::Wheel { notches } => assert_eq!(notches, 1),
+            RemoteInput::Wheel { notches } => assert_eq!(notches, 1),
             other => panic!("expected Wheel, got {other:?}"),
         }
         assert_eq!(sink.send_mouse_report(0x00, 0, 0, -8), Ok(true));
         match rx.try_recv().expect("wheel down") {
-            VncInput::Wheel { notches } => assert_eq!(notches, -2),
+            RemoteInput::Wheel { notches } => assert_eq!(notches, -2),
             other => panic!("expected Wheel, got {other:?}"),
         }
         // No wheel: nothing sent.
@@ -803,7 +960,7 @@ mod tests {
         let (mut sink, mut rx) = live_sink();
         assert_eq!(sink.mouse_move_absolute(100, 200, 1000, 500), Ok(true));
         match rx.try_recv().expect("move") {
-            VncInput::Pointer { x, y, ref_w, ref_h } => {
+            RemoteInput::Pointer { x, y, ref_w, ref_h } => {
                 assert_eq!((x, y, ref_w, ref_h), (100, 200, 1000, 500));
             }
             other => panic!("expected Pointer, got {other:?}"),
@@ -818,10 +975,10 @@ mod tests {
     fn absolute_move_above_half_full_is_refused_but_rides() {
         // Matrix row *Mouse flood*: moves above half-full are refused so
         // releases keep room; the latest position rides the next Buttons.
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
 
         // Fill to exactly half (32 of 64): still allowed.
         for i in 0..32u16 {
@@ -841,10 +998,10 @@ mod tests {
         // the Buttons message is next.
         assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
         for _ in 0..32 {
-            assert!(matches!(rx.try_recv(), Ok(VncInput::Pointer { .. })));
+            assert!(matches!(rx.try_recv(), Ok(RemoteInput::Pointer { .. })));
         }
         match rx.try_recv().expect("buttons") {
-            VncInput::Buttons { rfb_mask, pointer } => {
+            RemoteInput::Buttons { rfb_mask, pointer } => {
                 assert_eq!(rfb_mask, 0x01);
                 assert_eq!(pointer, Some(PointerPos { x: 50, y: 0, ref_w: 100, ref_h: 100 }));
             }
@@ -859,10 +1016,10 @@ mod tests {
 
     #[test]
     fn queue_load_tracks_the_current_generation() {
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
         assert_eq!(sink.queue_load(), Some((0, 64)));
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(sink.queue_load(), Some((1, 64)));
@@ -888,7 +1045,7 @@ mod tests {
         while let Ok(msg) = rx.try_recv() {
             got.push(msg);
         }
-        assert_eq!(got, vec![VncInput::Key { keysym: 0x61, down: true }]);
+        assert_eq!(got, vec![RemoteInput::Key { code: 0x61, down: true }]);
 
         // The release goes out once, and the guard is free for the next
         // press.
@@ -901,8 +1058,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                VncInput::Key { keysym: 0x61, down: false },
-                VncInput::Key { keysym: 0x61, down: true },
+                RemoteInput::Key { code: 0x61, down: false },
+                RemoteInput::Key { code: 0x61, down: true },
             ]
         );
     }
@@ -913,10 +1070,10 @@ mod tests {
         // generation. The new connection releases everything at start, so
         // the repeat guard and the mask diff start over — the still-held
         // key presses again and the same mask is sent again.
-        let slot = Arc::new(VncInputSlot::new());
+        let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = VncSink::new(Arc::clone(&slot));
+        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
@@ -936,8 +1093,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                VncInput::Key { keysym: 0x61, down: true },
-                VncInput::Buttons { rfb_mask: 0x01, pointer: None },
+                RemoteInput::Key { code: 0x61, down: true },
+                RemoteInput::Buttons { rfb_mask: 0x01, pointer: None },
             ]
         );
     }
@@ -955,13 +1112,13 @@ mod tests {
 
     #[test]
     fn clone_shares_the_slot_and_same_channel_agrees() {
-        let slot = Arc::new(VncInputSlot::new());
-        let sink = VncSink::new(Arc::clone(&slot));
+        let slot = Arc::new(InputSlot::new());
+        let sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
         let clone = sink.clone_sink();
         assert!(sink.same_channel(clone.as_ref()));
         // A different slot is a different channel.
-        let other_slot = Arc::new(VncInputSlot::new());
-        let other = VncSink::new(other_slot);
+        let other_slot = Arc::new(InputSlot::new());
+        let other = RemoteSink::new(other_slot, Protocol::Vnc);
         assert!(!sink.same_channel(&other));
     }
 
@@ -975,7 +1132,7 @@ mod tests {
         let _ = rx.try_recv();
         let _ = rx.try_recv();
         match rx.try_recv().expect("release_all") {
-            VncInput::ReleaseAll => {}
+            RemoteInput::ReleaseAll => {}
             other => panic!("expected ReleaseAll, got {other:?}"),
         }
         // The owed key is settled and the mask is back to 0.
@@ -984,8 +1141,312 @@ mod tests {
         // A press after release_all is a fresh edge.
         assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
         match rx.try_recv().expect("fresh press") {
-            VncInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x01),
+            RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x01),
             other => panic!("expected Buttons, got {other:?}"),
         }
+    }
+
+    // ---- SPICE (story 10.5, task 3) ----
+
+    /// A SPICE sink in `mode` on a live slot: the sink, the driver-side
+    /// receiver, the slot and its generation (for `note_received`).
+    fn live_spice_sink(
+        mode: PointerMode,
+    ) -> (RemoteSink, tokio::sync::mpsc::Receiver<RemoteInput>, Arc<InputSlot>, u64) {
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        let rx = slot.go_online(gen).expect("slot online");
+        slot.set_pointer_mode(gen, mode);
+        (RemoteSink::new(Arc::clone(&slot), Protocol::Spice), rx, slot, gen)
+    }
+
+    /// Row K1: A goes as scancode 0x1e down, up — and the character a local
+    /// layout produced is ignored for SPICE: text "q" on the physical A key
+    /// still gives 0x1e (the guest's layout decides the character).
+    #[test]
+    fn spice_k1_a_goes_as_its_scancode() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(
+            rx.try_recv().expect("press"),
+            RemoteInput::Key { code: 0x1e, down: true }
+        );
+        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(
+            rx.try_recv().expect("release"),
+            RemoteInput::Key { code: 0x1e, down: false }
+        );
+        assert_eq!(
+            sink.key_down_with_key_text(KeyCode::KeyA, 0, KeyText::Char('q')),
+            Ok(true)
+        );
+        assert_eq!(
+            rx.try_recv().expect("press with text"),
+            RemoteInput::Key { code: 0x1e, down: true }
+        );
+    }
+
+    /// Row K5: F13 has no set 1 make code — nothing sent, `Ok(false)`.
+    #[test]
+    fn spice_k5_unmapped_keys_send_nothing() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        assert_eq!(sink.key_down(KeyCode::F13, 0), Ok(false));
+        assert!(rx.try_recv().is_err(), "an unmapped key must not queue anything");
+        // Its release has nothing to settle.
+        assert_eq!(sink.key_up(KeyCode::F13, 0), Ok(true));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Row K6: auto-repeat — the held key presses once (the guest repeats);
+    /// the release goes out once and the guard frees for the next press.
+    #[test]
+    fn spice_k6_auto_repeat_is_dropped() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "the repeat is accepted");
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg);
+        }
+        assert_eq!(got, vec![RemoteInput::Key { code: 0x1e, down: true }]);
+        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg);
+        }
+        assert_eq!(
+            got,
+            vec![
+                RemoteInput::Key { code: 0x1e, down: false },
+                RemoteInput::Key { code: 0x1e, down: true },
+            ]
+        );
+    }
+
+    /// A move refused above half full rides the next click, as with VNC, so
+    /// the click lands where the user's pointer is.
+    #[test]
+    fn spice_a_refused_move_rides_the_next_click() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        while !sink.above_half_full() {
+            sink.send(RemoteInput::Wheel { notches: 1 }).expect("room");
+        }
+        assert_eq!(sink.mouse_move_absolute(5, 6, 800, 600), Ok(false));
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        let mut last = None;
+        while let Ok(msg) = rx.try_recv() {
+            last = Some(msg);
+        }
+        let pointer = Some(PointerPos { x: 5, y: 6, ref_w: 800, ref_h: 600 });
+        assert_eq!(last, Some(RemoteInput::Buttons { rfb_mask: 0x01, pointer }));
+    }
+
+    /// Row M1: client mouse mode — positions are sent, relative motion is
+    /// ignored (VNC's rule).
+    #[test]
+    fn spice_m1_absolute_mode_sends_positions_ignores_motion() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        assert_eq!(sink.mouse_move_absolute(100, 200, 1000, 500), Ok(true));
+        match rx.try_recv().expect("move") {
+            RemoteInput::Pointer { x, y, ref_w, ref_h } => {
+                assert_eq!((x, y, ref_w, ref_h), (100, 200, 1000, 500));
+            }
+            other => panic!("expected Pointer, got {other:?}"),
+        }
+        // Relative motion: ignored, as VNC.
+        assert_eq!(sink.mouse_move_relative(3, 4), Ok(false));
+        assert_eq!(sink.send_mouse_report(0x01, 3, 4, 0), Ok(true));
+        match rx.try_recv().expect("buttons") {
+            RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x01),
+            other => panic!("expected Buttons, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no motion in absolute mode");
+    }
+
+    /// Row M2: server mouse mode — the deltas are the report, positions are
+    /// remembered but never sent.
+    #[test]
+    fn spice_m2_relative_mode_sends_motion_not_positions() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Relative);
+        // The position is remembered, nothing sent, and the call is accepted.
+        assert_eq!(sink.mouse_move_absolute(100, 200, 1000, 500), Ok(true));
+        assert!(rx.try_recv().is_err(), "no position is sent in relative mode");
+        assert_eq!(
+            sink.last_position,
+            Some(PointerPos { x: 100, y: 200, ref_w: 1000, ref_h: 500 }),
+            "the position is still remembered"
+        );
+        // The deltas ride the report.
+        assert_eq!(sink.mouse_move_relative(3, -4), Ok(true));
+        match rx.try_recv().expect("motion") {
+            RemoteInput::Motion { dx, dy } => assert_eq!((dx, dy), (3, -4)),
+            other => panic!("expected Motion, got {other:?}"),
+        }
+    }
+
+    /// One SPICE report arrives in order: motion, then buttons, then wheel.
+    #[test]
+    fn spice_report_orders_motion_buttons_wheel() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Relative);
+        assert_eq!(sink.send_mouse_report(0x01, 3, 4, 4), Ok(true));
+        match rx.try_recv().expect("motion") {
+            RemoteInput::Motion { dx, dy } => assert_eq!((dx, dy), (3, 4)),
+            other => panic!("expected Motion first, got {other:?}"),
+        }
+        match rx.try_recv().expect("buttons") {
+            RemoteInput::Buttons { rfb_mask, pointer } => {
+                assert_eq!(rfb_mask, 0x01);
+                assert_eq!(pointer, None);
+            }
+            other => panic!("expected Buttons second, got {other:?}"),
+        }
+        match rx.try_recv().expect("wheel") {
+            RemoteInput::Wheel { notches } => assert_eq!(notches, 1),
+            other => panic!("expected Wheel last, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// All or nothing: a report that does not fit queues nothing and gives
+    /// `Err(Full)`; after the driver drains, the same report arrives once.
+    #[test]
+    fn spice_report_that_does_not_fit_is_all_or_nothing() {
+        let (mut sink, mut rx, slot, gen) = live_spice_sink(PointerMode::Relative);
+        // Fill the channel to one free place: 63 mask changes queue one
+        // message each (capacity 64).
+        for i in 0..63 {
+            assert_eq!(
+                sink.send_mouse_report(if i % 2 == 0 { 0x01 } else { 0x00 }, 0, 0, 0),
+                Ok(true),
+                "fill report {i} should fit"
+            );
+        }
+        assert_eq!(slot.queue_load(gen), Some((63, 64)));
+        // Motion + a press needs two places: the whole report is refused
+        // before anything is sent.
+        assert_eq!(sink.send_mouse_report(0x00, 3, 4, 0), Err(SinkError::Full));
+        assert_eq!(slot.queue_load(gen), Some((63, 64)), "the refused report queued nothing");
+        // The driver drains and notes the receipts; the same report now
+        // arrives once, whole.
+        let mut drained = 0;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, 63);
+        slot.note_received(gen, 63);
+        assert_eq!(sink.send_mouse_report(0x00, 3, 4, 0), Ok(true));
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg);
+        }
+        assert_eq!(
+            got,
+            vec![
+                RemoteInput::Motion { dx: 3, dy: 4 },
+                RemoteInput::Buttons { rfb_mask: 0x00, pointer: None },
+            ],
+            "the retried report arrives exactly once"
+        );
+    }
+
+    /// Row M6: left, right and middle give the SPICE masks 1, 4 and 2
+    /// (SPICE order: left 1, middle 2, right 4).
+    #[test]
+    fn spice_m6_button_masks() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
+        assert_eq!(sink.mouse_button_down(MouseButton::Left), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
+        assert_eq!(sink.mouse_button_up(MouseButton::Left), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x00, .. })));
+        assert_eq!(sink.mouse_button_down(MouseButton::Right), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x04, .. })));
+        assert_eq!(sink.mouse_button_up(MouseButton::Right), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x00, .. })));
+        assert_eq!(sink.mouse_button_down(MouseButton::Middle), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x02, .. })));
+        assert_eq!(sink.mouse_button_up(MouseButton::Middle), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x00, .. })));
+    }
+
+    /// Row M7: wheel up and down — signed notches, capped at 10 a report.
+    #[test]
+    fn spice_m7_wheel_up_and_down() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Relative);
+        assert_eq!(sink.scroll(4), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Wheel { notches: 1 })));
+        assert_eq!(sink.scroll(-4), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Wheel { notches: -1 })));
+        // A big wheel value is still one report, capped at 10 notches.
+        assert_eq!(sink.send_mouse_report(0x00, 0, 0, 127), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Wheel { notches: 10 })));
+    }
+
+    /// Row R3: offline — a press is refused (and never sent later),
+    /// releases settle, a motion-only report is `Ok(true)` and dropped,
+    /// never `Disconnected`, and nothing of it arrives after the connection
+    /// comes back.
+    #[test]
+    fn spice_r3_offline() {
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        slot.set_pointer_mode(gen, PointerMode::Relative);
+        let mut sink = RemoteSink::new(slot.clone(), Protocol::Spice);
+        // A key press on a dead channel latches.
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Err(SinkError::Disconnected));
+        // The release settles.
+        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
+        // A press report latches.
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Err(SinkError::Disconnected));
+        // A release-only report settles.
+        assert_eq!(sink.send_mouse_report(0x00, 0, 0, 0), Ok(true));
+        // A motion-only report: accepted and dropped, never Disconnected.
+        assert_eq!(sink.send_mouse_report(0x00, 3, 4, 0), Ok(true));
+        // The connection comes back: nothing of the offline calls arrived.
+        let mut rx = slot.go_online(gen).expect("slot online");
+        assert!(rx.try_recv().is_err(), "nothing queued while offline");
+        // And input works now.
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Key { code: 0x1e, down: true })));
+
+        // A sink that goes offline with a button down: the release-only
+        // report settles (the next connection lifts everything anyway).
+        let slot2 = Arc::new(InputSlot::new());
+        let gen2 = slot2.begin_connection();
+        slot2.set_pointer_mode(gen2, PointerMode::Relative);
+        let mut rx2 = slot2.go_online(gen2).expect("online");
+        let mut sink2 = RemoteSink::new(Arc::clone(&slot2), Protocol::Spice);
+        assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        assert!(matches!(rx2.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
+        slot2.end(gen2); // the connection died with left still down
+        // Release-only report on the dead channel: Ok(true), mask follows.
+        assert_eq!(sink2.send_mouse_report(0x00, 0, 0, 0), Ok(true));
+        // A press on the dead channel: Disconnected (latch).
+        assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Err(SinkError::Disconnected));
+        // Motion-only report offline: dropped, no latch.
+        assert_eq!(sink2.send_mouse_report(0x00, 3, 4, 0), Ok(true));
+    }
+
+    /// Row R5: release-all — a held key and button are all released, the
+    /// local state clears, and nothing stays owed.
+    #[test]
+    fn spice_r5_release_all() {
+        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Relative);
+        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        assert_eq!(sink.release_all(), Ok(true));
+        // Drain the press and the mask report, then ReleaseAll is next.
+        let _ = rx.try_recv();
+        let _ = rx.try_recv();
+        match rx.try_recv().expect("release_all") {
+            RemoteInput::ReleaseAll => {}
+            other => panic!("expected ReleaseAll, got {other:?}"),
+        }
+        // The owed key is settled and the mask is back to 0.
+        assert_eq!(sink.release_keys(), Ok(true));
+        assert!(rx.try_recv().is_err(), "nothing owed after release_all");
+        // A press after release_all is a fresh edge.
+        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
+        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
     }
 }

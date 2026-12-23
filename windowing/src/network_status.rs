@@ -48,6 +48,34 @@ pub enum NetworkFeedStatus {
     /// — the overlay asks for the password (centred request, built from
     /// the settings key hint) and a password save restarts the feed.
     PasswordNeeded,
+    /// The server's certificate is not trusted (story 10, rows S5/S6):
+    /// another CA, none for a private CA, or a wrong name. The capture
+    /// thread does not retry — the user points the source at a CA file.
+    CertificateNotTrusted,
+    /// The server demands encryption and no TLS port is set (story 10,
+    /// row S10). The capture thread does not retry — the user must set
+    /// the TLS port.
+    EncryptionRequired,
+    /// The session keeps closing within 10 s of its first picture (story
+    /// 10, row S11): a second viewer takes the screen over. Retrying
+    /// would make two viewers fight, so the capture thread parks.
+    ScreenBusy,
+    /// Connected, but the machine is not showing a picture (story 10,
+    /// row S13): the session is kept, the user checks the machine.
+    NoPicture,
+    /// The VM is stopped. The capture thread asks again.
+    VmStopped,
+    /// The VM is paused. The capture thread asks again.
+    VmPaused,
+    /// Another viewer holds the console. The capture thread asks again.
+    ConsoleInUse,
+    /// The console keeps closing soon after its picture. The capture
+    /// thread parks.
+    ConsoleKeepsClosing,
+    /// The server has no such VM. The capture thread parks.
+    VmNotFound,
+    /// Incus refused access. The capture thread parks.
+    IncusRefused,
     /// A previous session died; the capture thread is waiting out the
     /// current backoff delay before the next attempt.
     Reconnecting {
@@ -78,6 +106,22 @@ impl NetworkFeedStatus {
                 }
             }
             Self::PasswordNeeded => "Waiting for a password".to_string(),
+            Self::CertificateNotTrusted => {
+                "Certificate not trusted — check the CA file".to_string()
+            }
+            Self::EncryptionRequired => {
+                "Server requires encryption — set the TLS port".to_string()
+            }
+            Self::ScreenBusy => {
+                "Connection keeps closing — another viewer may be using this screen".to_string()
+            }
+            Self::NoPicture => "Connected — the machine is not showing a picture".to_string(),
+            Self::VmStopped => "VM is stopped".to_string(),
+            Self::VmPaused => "VM is paused".to_string(),
+            Self::ConsoleInUse => "Console is in use by another viewer".to_string(),
+            Self::ConsoleKeepsClosing => "Console keeps closing".to_string(),
+            Self::VmNotFound => "VM not found".to_string(),
+            Self::IncusRefused => "Incus refused access".to_string(),
             Self::Reconnecting {
                 attempt,
                 retry_in_secs,
@@ -160,6 +204,48 @@ mod tests {
             retry_in_secs: 4,
         };
         assert_eq!(status.display(), "Reconnecting in 4s (attempt 3)");
+    }
+
+    #[test]
+    fn spice_statuses_display() {
+        // Story 10 rows S5/S6, S10, S11, S13: each names its own fix in
+        // one line, like the other park states.
+        let table: [(NetworkFeedStatus, &str); 4] = [
+            (
+                NetworkFeedStatus::CertificateNotTrusted,
+                "Certificate not trusted — check the CA file",
+            ),
+            (
+                NetworkFeedStatus::EncryptionRequired,
+                "Server requires encryption — set the TLS port",
+            ),
+            (
+                NetworkFeedStatus::ScreenBusy,
+                "Connection keeps closing — another viewer may be using this screen",
+            ),
+            (
+                NetworkFeedStatus::NoPicture,
+                "Connected — the machine is not showing a picture",
+            ),
+        ];
+        for (status, expected) in table {
+            assert_eq!(status.display(), expected, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn incus_statuses_display() {
+        let table: [(NetworkFeedStatus, &str); 6] = [
+            (NetworkFeedStatus::VmStopped, "VM is stopped"),
+            (NetworkFeedStatus::VmPaused, "VM is paused"),
+            (NetworkFeedStatus::ConsoleInUse, "Console is in use by another viewer"),
+            (NetworkFeedStatus::ConsoleKeepsClosing, "Console keeps closing"),
+            (NetworkFeedStatus::VmNotFound, "VM not found"),
+            (NetworkFeedStatus::IncusRefused, "Incus refused access"),
+        ];
+        for (status, expected) in table {
+            assert_eq!(status.display(), expected, "{status:?}");
+        }
     }
 
     #[test]

@@ -125,7 +125,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             };
             let is_capture = match d.kind() {
                 SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
             };
             if is_capture && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
@@ -154,7 +154,7 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 fn serial_kvm(d: &ConfigDevice) -> bool {
     let is_capture = match d.kind() {
         SourceKind::Capture => true,
-        SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
     };
     is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
@@ -170,7 +170,9 @@ fn runtime_list_changed(running: &AppConfig, new: &AppConfig) -> bool {
     if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.renamed.is_empty() || diff.reordered {
         return true;
     }
-    let pipeline_changed = |old: &ConfigDevice, kept: &ConfigDevice| !same_pipeline_config(old, kept);
+    let pipeline_changed = |old: &ConfigDevice, kept: &ConfigDevice| {
+        !same_pipeline_config(old, kept) || driver_id_changed(old, kept)
+    };
     let (old_rt, new_rt) = (runtime_devices(running), runtime_devices(new));
     old_rt.iter().any(|o| {
         let kept = new_rt.iter().find(|n| {
@@ -190,7 +192,8 @@ fn runtime_list_changed(running: &AppConfig, new: &AppConfig) -> bool {
 /// - no added or removed source uses serial KVM (those restart until the
 ///   CH9329 worker lifecycle is tested on real hardware);
 /// - every kept source (same name, or a renamed pair) keeps its KVM block —
-///   a KVM change keeps its own restart reason.
+///   a KVM change keeps its own restart reason. Only SPICE sources may switch
+///   KVM on or off: their session is simply opened again.
 fn sources_apply_live(running: &AppConfig, new: &AppConfig) -> bool {
     let diff = diff_sources(&running.devices, &new.devices, None);
     let in_new = |name: &str| new.devices.iter().find(|d| d.name == name);
@@ -215,7 +218,7 @@ fn sources_apply_live(running: &AppConfig, new: &AppConfig) -> bool {
         });
         // Removed sources carry no KVM requirement (the serial check above
         // already excluded the dangerous ones).
-        kept.is_none_or(|n| o.kvm == n.kvm)
+        kept.is_none_or(|n| o.kvm == n.kvm || only_spice_kvm_switched(o, n))
     })
 }
 
@@ -275,7 +278,7 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // across later saves instead of vanishing after one.
             let dev_is_capture = match dev.kind() {
                 SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
             };
             if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
@@ -479,7 +482,7 @@ pub struct SourceDiff {
     /// Names only in `old` (and not a rename).
     pub removed: Vec<String>,
     /// `(old name, new name)` pairs recognised as the same source: same
-    /// non-empty `by_id`, or same GameStream/VNC host and port.
+    /// non-empty `by_id`, or same GameStream/VNC/SPICE host and port.
     pub renamed: Vec<(String, String)>,
     /// Surviving sources (kept or renamed) appear in a different order.
     pub reordered: bool,
@@ -512,20 +515,36 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
         (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
             !va.host.is_empty() && va.host == vb.host && va.port == vb.port
         }
+        // Two SPICE sources: the same Incus instance, or the same non-empty
+        // host and both ports.
+        (SourceKind::Spice(sa), SourceKind::Spice(sb)) => match (&sa.incus, &sb.incus) {
+            (Some(ia), Some(ib)) => ia == ib,
+            (None, None) => {
+                !sa.host.is_empty()
+                    && sa.host == sb.host
+                    && sa.port == sb.port
+                    && sa.tls_port == sb.tls_port
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        },
         // Different kinds are never the same source.
         (SourceKind::Capture, SourceKind::GameStream(_))
         | (SourceKind::GameStream(_), SourceKind::Capture)
         | (SourceKind::Capture, SourceKind::Vnc(_))
         | (SourceKind::Vnc(_), SourceKind::Capture)
         | (SourceKind::GameStream(_), SourceKind::Vnc(_))
-        | (SourceKind::Vnc(_), SourceKind::GameStream(_)) => false,
+        | (SourceKind::Vnc(_), SourceKind::GameStream(_))
+        | (SourceKind::Spice(_), SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_))
+        | (SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_), SourceKind::Spice(_)) => false,
     }
 }
 
 /// True when `a` and `b` would build the identical capture/network pipeline:
 /// every field except the name, enable flag, colours, brightness/contrast,
 /// KVM and audio selection is equal. A field added to `ConfigDevice` later
-/// counts as a pipeline field until listed here.
+/// counts as a pipeline field until listed here. Two SPICE sources also
+/// compare their KVM on/off state, because it decides how the session is
+/// opened (story 10.5 task 5b); every other KVM field stays ignored.
 pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let mut rest = b.clone();
     rest.name = a.name.clone();
@@ -540,7 +559,42 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     rest.kvm = a.kvm.clone();
     rest.audio_enabled = a.audio_enabled;
     rest.audio_input_device = a.audio_input_device.clone();
-    rest == *a
+    rest == *a && !spice_kvm_switched(a, b)
+}
+
+/// True when KVM was switched on or off between two SPICE sources. It decides
+/// whether the session takes input, so the session must be opened again.
+fn spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
+    let is_spice = |d: &ConfigDevice| matches!(d.kind(), SourceKind::Spice(_));
+    is_spice(a) && is_spice(b) && kvm_on(a) != kvm_on(b)
+}
+
+/// [`spice_kvm_switched`] and no field changed that needs a restart of its
+/// own. No KVM block at all is one with every default.
+fn only_spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    let rest = |d: &ConfigDevice| pouncelot_config::KvmConfig {
+        enabled: false,
+        toggle_window: 0.0,
+        default_mode: String::new(),
+        keyboard_release_delay_ms: 0,
+        ..d.kvm.clone().unwrap_or_default()
+    };
+    // An unusable toggle window is not taken over live.
+    let window_ok = b.kvm.as_ref().is_none_or(|k| {
+        std::time::Duration::try_from_secs_f64(k.toggle_window).is_ok()
+    });
+    spice_kvm_switched(a, b) && rest(a) == rest(b) && window_ok
+}
+
+/// True when the id of a VNC or SPICE source changed, which a first saved
+/// password does. The capture thread finds the password and the input slot
+/// by that id, so the source must be started again with the new one.
+fn driver_id_changed(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    match b.kind() {
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => a.id != b.id,
+        SourceKind::Capture | SourceKind::GameStream(_) => false,
+    }
 }
 
 /// Compare two device lists (only enabled sources count, in order). `active`
@@ -625,14 +679,14 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
 }
 
 /// Matrix and range the renderer should use for `device`: GameStream feeds
-/// are always decoded to limited-range BT.709, VNC feeds arrive as RGB and
-/// bypass the YUV path (the neutral network default keeps the match
-/// exhaustive), capture cards use the configured values.
+/// are always decoded to limited-range BT.709, VNC and SPICE feeds arrive
+/// as RGB and bypass the YUV path (the neutral network default keeps the
+/// match exhaustive), capture cards use the configured values.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
     match device.kind() {
         SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
         SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
-        SourceKind::Vnc(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
     }
 }
 
@@ -653,6 +707,19 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
         SourceKind::Vnc(vnc) => FeedKind::Vnc {
             host: vnc.host.clone(),
             port: vnc.port,
+        },
+        // A SPICE source has no session yet; the probe/list port is the TLS
+        // port when set, else the plain one.
+        SourceKind::Spice(spice) => match &spice.incus {
+            Some(incus) => FeedKind::Incus {
+                remote: incus.remote.clone(),
+                project: incus.project.clone(),
+                instance: incus.instance.clone(),
+            },
+            None => FeedKind::Spice {
+                host: spice.host.clone(),
+                port: spice.endpoint_port().unwrap_or(0),
+            },
         },
     };
     FeedInfo { name: device.name.clone(), kind }
@@ -712,8 +779,9 @@ pub enum CaptureCommand {
     /// until the app restarts. This command carries the id so the capture
     /// thread can un-park and retry the feed whose source owns it. It is
     /// independent of the switch/apply ordering: every one is kept, in
-    /// order.
-    RetrySource { id: String },
+    /// order. `name` is the source's name in the runtime list: that list may
+    /// not know the id yet, or know one whose edit was discarded.
+    RetrySource { id: String, name: String },
 }
 
 /// What the capture thread does with its running pipeline after an
@@ -757,7 +825,7 @@ pub fn plan_capture_apply(
             .renamed
             .iter()
             .any(|(from, to)| *from == o.name && *to == n.name);
-    if same_source && same_pipeline_config(o, n) {
+    if same_source && same_pipeline_config(o, n) && !driver_id_changed(o, n) {
         CaptureApply::Retarget(active)
     } else {
         CaptureApply::Recreate(active)
@@ -778,15 +846,15 @@ pub fn latest_apply(
 ) -> (
     Vec<(usize, u64)>,
     Option<(u64, Vec<ConfigDevice>, Option<usize>)>,
-    Vec<String>,
+    Vec<(String, String)>,
 ) {
     let mut best: Option<(u64, usize, Vec<ConfigDevice>, Option<usize>)> = None; // (epoch, position, devices, active)
     let mut switches: Vec<(usize, usize, u64)> = Vec::new(); // (position, index, seq)
-    let mut retries: Vec<String> = Vec::new();
+    let mut retries: Vec<(String, String)> = Vec::new();
     for (pos, cmd) in cmds.into_iter().enumerate() {
         match cmd {
             CaptureCommand::Switch { feed, seq } => switches.push((pos, feed, seq)),
-            CaptureCommand::RetrySource { id } => retries.push(id),
+            CaptureCommand::RetrySource { id, name } => retries.push((id, name)),
             CaptureCommand::ApplySources { epoch, devices, active } => {
                 let keeps = match &best {
                     Some((best_epoch, ..)) => epoch >= *best_epoch,
@@ -1401,7 +1469,7 @@ mod tests {
             name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
-            vnc: _, unknown: _,
+            vnc: _, spice: _, unknown: _,
         } = dev("x", "y");
     }
 
@@ -1624,6 +1692,152 @@ mod tests {
         assert!(!same_pipeline_config(&a, &b));
     }
 
+    // Saving Settings with KVM switched on or off for a running SPICE source
+    // applies at once; for a VNC source it still asks for a restart.
+    #[test]
+    fn switching_kvm_of_a_spice_source_applies_live() {
+        let with = |spice: bool, on: Option<bool>| {
+            let mut c = base();
+            let mut d = dev("VM", "");
+            if spice {
+                d.spice = Some(pouncelot_config::SpiceConfig { host: "vm".into(), ..Default::default() });
+            } else {
+                d.vnc = Some(pouncelot_config::VncConfig { host: "vm".into(), ..Default::default() });
+            }
+            d.kvm = on.map(|enabled| KvmConfig { enabled, ..Default::default() });
+            c.devices.push(d);
+            c
+        };
+        for (from, to) in [(None, Some(true)), (Some(false), Some(true)), (Some(true), Some(false))] {
+            let (running, new) = (with(true, from), with(true, to));
+            let p = plan_with(&running, &new, true);
+            assert_eq!(p.live, vec![LiveChange::Sources], "{from:?} → {to:?}");
+            assert!(p.restart_reasons.is_empty(), "{:?}", p.restart_reasons);
+            let merged = merge_live_with(&running, &new, true);
+            assert_eq!(merged.devices, new.devices, "{from:?} → {to:?}");
+
+            let p = plan_with(&with(false, from), &with(false, to), true);
+            assert_eq!(p.restart_reasons, vec!["KVM port of \"VM\"".to_string()]);
+        }
+        // Another KVM field changed along with the switch: a restart, as
+        // when it changes alone.
+        let mut new = with(true, Some(false));
+        if let Some(kvm) = new.devices.last_mut().and_then(|d| d.kvm.as_mut()) {
+            kvm.baud_rate += 1;
+        }
+        let p = plan_with(&with(true, Some(true)), &new, true);
+        assert!(!p.restart_reasons.is_empty());
+        // A field that is live by itself does not get in the way.
+        for (window, live) in [(2.5, true), (-1.0, false)] {
+            let mut new = with(true, Some(false));
+            if let Some(kvm) = new.devices.last_mut().and_then(|d| d.kvm.as_mut()) {
+                kvm.toggle_window = window;
+            }
+            let p = plan_with(&with(true, Some(true)), &new, true);
+            assert_eq!(p.live.contains(&LiveChange::Sources), live, "{window}");
+        }
+    }
+
+    // Story 10.5 task 5b: a SPICE source's KVM on/off state decides how
+    // its session is opened, so it counts as a pipeline change; every other
+    // KVM field — and KVM on any other kind — stays ignored.
+    #[test]
+    fn spice_kvm_on_off_is_a_pipeline_change_but_other_kvm_fields_are_not() {
+        fn spice(kvm: Option<KvmConfig>) -> ConfigDevice {
+            let mut d = dev("VM", "");
+            d.spice = Some(pouncelot_config::SpiceConfig { host: "vm".into(), ..Default::default() });
+            d.kvm = kvm;
+            d
+        }
+        fn vnc(kvm: Option<KvmConfig>) -> ConfigDevice {
+            let mut d = dev("Mac", "");
+            d.vnc = Some(pouncelot_config::VncConfig { host: "mac".into(), ..Default::default() });
+            d.kvm = kvm;
+            d
+        }
+        fn kvm_on() -> KvmConfig {
+            KvmConfig { enabled: true, ..Default::default() }
+        }
+        // (running, saved, runtime list changed?, capture-thread step)
+        let cases = [
+            // SPICE KVM off→on: the session opens differently — recreate.
+            (spice(None), spice(Some(kvm_on())), true, CaptureApply::Recreate(0)),
+            // SPICE toggle_window alone: not a pipeline field — retarget.
+            (
+                spice(Some(kvm_on())),
+                spice(Some(KvmConfig { enabled: true, toggle_window: 2.5, ..Default::default() })),
+                false,
+                CaptureApply::Retarget(0),
+            ),
+            // The same KVM change on a VNC source stays ignored — retarget.
+            (vnc(None), vnc(Some(kvm_on())), false, CaptureApply::Retarget(0)),
+        ];
+        for (old_dev, new_dev, list_changed, step) in cases {
+            let what = format!("{} → {}", old_dev.name, new_dev.name);
+            let (old, new) = (cfg(vec![old_dev]), cfg(vec![new_dev]));
+            assert_eq!(runtime_list_changed(&old, &new), list_changed);
+            assert_eq!(
+                plan_capture_apply(&old.devices, Some(0), &new.devices, Some(0)),
+                step,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_endpoint_spice_table() {
+        fn incus(remote: &str, project: &str, instance: &str) -> ConfigDevice {
+            let mut d = dev("I", "");
+            d.spice = Some(pouncelot_config::SpiceConfig {
+                incus: Some(pouncelot_config::SpiceIncusConfig {
+                    remote: remote.into(),
+                    project: project.into(),
+                    instance: instance.into(),
+                }),
+                ..Default::default()
+            });
+            d
+        }
+        let vm = incus("lab", "default", "vm");
+        assert!(same_endpoint(&vm, &incus("lab", "default", "vm")));
+        for other in [incus("x", "default", "vm"), incus("lab", "x", "vm"), incus("lab", "default", "x")] {
+            assert!(!same_endpoint(&vm, &other));
+        }
+        assert_eq!(
+            feed_info(&vm).kind,
+            FeedKind::Incus { remote: "lab".into(), project: "default".into(), instance: "vm".into() }
+        );
+
+        fn spice(host: &str, port: Option<u16>, tls_port: Option<u16>) -> ConfigDevice {
+            let mut d = dev("S", "");
+            d.spice = Some(pouncelot_config::SpiceConfig {
+                host: host.into(),
+                port,
+                tls_port,
+                ..Default::default()
+            });
+            d
+        }
+        let a = spice("192.0.2.9", Some(5900), None);
+        assert!(!same_endpoint(&a, &vm) && !same_endpoint(&vm, &a));
+        // Equal SPICE sources: same host and both ports.
+        assert!(same_endpoint(&a, &spice("192.0.2.9", Some(5900), None)));
+        // Different port, tls_port or host — and an empty host — differ.
+        assert!(!same_endpoint(&a, &spice("192.0.2.9", Some(5901), None)));
+        assert!(!same_endpoint(&spice("h", None, Some(5901)), &spice("h", None, Some(5902))));
+        assert!(!same_endpoint(&a, &spice("192.0.2.10", Some(5900), None)));
+        assert!(!same_endpoint(&spice("", Some(5900), None), &spice("", Some(5900), None)));
+        // SPICE against VNC on the same address: never the same source.
+        let mut v = dev("V", "");
+        v.vnc = Some(pouncelot_config::VncConfig {
+            host: "192.0.2.9".into(),
+            port: 5900,
+            ..Default::default()
+        });
+        assert!(!same_endpoint(&a, &v));
+        assert!(!same_endpoint(&v, &a));
+    }
+
     #[test]
     fn feed_helpers_match_the_old_main_versions() {
         let (m, r) = feed_color_override(&gs("G", "h", 1));
@@ -1671,6 +1885,29 @@ mod tests {
         assert_eq!(plan_capture_apply(&[], None, &new, Some(1)), CaptureApply::Recreate(1));
         // `current` out of range behaves like idle.
         assert_eq!(plan_capture_apply(&new, Some(5), &new, Some(0)), CaptureApply::Recreate(0));
+    }
+
+    /// A first saved password gives the source an id. Whether the source is
+    /// on screen or not, the capture thread has to learn it.
+    #[test]
+    fn a_new_id_reaches_the_capture_thread_for_driver_sources_only() {
+        let mut spice = dev("VM", "");
+        spice.spice = Some(pouncelot_config::SpiceConfig { host: "vm".into(), ..Default::default() });
+        let mut vnc = dev("Mac", "");
+        vnc.vnc = Some(pouncelot_config::VncConfig { host: "mac".into(), ..Default::default() });
+        for (source, starts_again) in [(spice, true), (vnc, true), (dev("Card", "a"), false)] {
+            let mut with_id = source.clone();
+            with_id.ensure_id();
+            let (old, new) = (cfg(vec![dev("PC", "p"), source]), cfg(vec![dev("PC", "p"), with_id]));
+            assert_eq!(runtime_list_changed(&old, &new), starts_again);
+            let step = plan_capture_apply(&old.devices, Some(1), &new.devices, Some(1));
+            assert_eq!(step == CaptureApply::Recreate(1), starts_again, "{step:?}");
+            // Another source on screen goes on undisturbed.
+            assert_eq!(
+                plan_capture_apply(&old.devices, Some(0), &new.devices, Some(0)),
+                CaptureApply::Retarget(0)
+            );
+        }
     }
 
     #[test]
@@ -1785,15 +2022,15 @@ mod tests {
     fn latest_apply_keeps_retry_signals_in_order() {
         let d = vec![dev("PC", "a")];
         let cmds = vec![
-            CaptureCommand::RetrySource { id: "one".into() },
+            CaptureCommand::RetrySource { id: "one".into(), name: "n".into() },
             apply(1, d, Some(0)),
-            CaptureCommand::RetrySource { id: "two".into() },
-            CaptureCommand::RetrySource { id: "three".into() },
+            CaptureCommand::RetrySource { id: "two".into(), name: "n".into() },
+            CaptureCommand::RetrySource { id: "three".into(), name: "n".into() },
         ];
         let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert!(kept.is_some());
-        assert_eq!(retries, vec!["one", "two", "three"]);
+        assert_eq!(retries, ["one", "two", "three"].map(|id| (id.to_string(), "n".to_string())));
     }
 
     /// Story 9.2 review P: a retry signal alone (no apply, no switch) is
@@ -1801,11 +2038,11 @@ mod tests {
     /// signal.
     #[test]
     fn latest_apply_retry_signal_without_apply() {
-        let cmds = vec![CaptureCommand::RetrySource { id: "abc".into() }];
+        let cmds = vec![CaptureCommand::RetrySource { id: "abc".into(), name: "n".into() }];
         let (switches, kept, retries) = latest_apply(cmds);
         assert!(switches.is_empty());
         assert_eq!(kept, None);
-        assert_eq!(retries, vec!["abc"]);
+        assert_eq!(retries, [("abc".to_string(), "n".to_string())]);
     }
 
     // ---- story 9.2 review P: the password-save retry signal ----

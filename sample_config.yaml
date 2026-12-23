@@ -68,8 +68,8 @@ devices:
 
   # Example: GameStream network feed (remote capture from another PC).
   # A gamestream device replaces the local V4L2 card: instead of `by_id` it
-  # has a `gamestream` block. Exactly one of the two is required — a device
-  # with both or neither fails config validation. For gamestream feeds,
+  # has a `gamestream` block. Every device needs exactly one of `by_id`,
+  # `gamestream`, `vnc` and `spice`, or config validation fails. For gamestream feeds,
   # `kvm.serial_port` is ignored (the input transport is implied by the
   # network feed).
   # - name: "Office PC"
@@ -83,6 +83,33 @@ devices:
   #     bitrate_kbps: 20000    # default 20000
   #     codec: auto            # auto | h264 | hevc | av1
   #   kvm: { enabled: true }   # forwarding allowed; transport implied by gamestream
+
+  # Example: VNC server. Passwords are never written here: save them in
+  # Settings > Sources, which also assigns the source its `id`.
+  # - name: "Living room PC"
+  #   vnc:
+  #     host: "192.168.1.60"
+  #     port: 5900             # optional (default 5900)
+  #     login: password        # none | password | apple (apple also needs `user:`)
+  #   kvm: { enabled: true }   # keyboard and mouse go over the VNC connection
+
+  # Example: SPICE server (a QEMU or KVM virtual machine).
+  # - name: "Test VM"
+  #   spice:
+  #     host: "192.168.1.70"
+  #     port: 5900             # port, tls_port, or both
+  #     tls_port: 5901         # set it to encrypt the connection
+  #     ca_file: /home/me/ca.pem  # only for a private CA; absolute path
+  #     login: none            # none | password
+  #   kvm: { enabled: true }   # keyboard and mouse go over the SPICE connection
+
+  # Example: a VM on an Incus server (no host, ports, ca_file or login).
+  # - name: "Incus VM"
+  #   spice:
+  #     incus:
+  #       remote: lab            # server name in the Incus client config
+  #       project: default       # optional
+  #       instance: vm1
 
   # Add more devices as needed...
 

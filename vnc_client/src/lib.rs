@@ -9,14 +9,13 @@
 //! slot (story 9.5 review G).
 //!
 //! Input (story 9.3): the window side sends keys, pointer moves, buttons
-//! and wheel through one [`input::VncInputSlot`] per source; the driver
+//! and wheel through one [`InputSlot`] per source; the driver
 //! drains that slot from its event loop and is the only task that calls
 //! `client.input` (plan P12). There is still no config block or reconnect
 //! (story 9.2 ticket 4). The server draws its own pointer into the picture —
 //! the cursor pseudo-encoding is never requested (E09-REQ-22).
 
 mod driver;
-pub mod input;
 mod screen;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +26,7 @@ use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{Receiver, RecvTimeoutError};
 use device_manager::Password;
 
-use crate::input::VncInputSlot;
+use remote_input::InputSlot;
 // The trait's next_frame signature names ffmpeg::Error; core_pipeline does
 // the same alias (the ffmpeg-next package provides the `ffmpeg` library).
 use ffmpeg_next as ffmpeg;
@@ -67,9 +66,9 @@ pub struct VncTarget {
     /// the driver release everything the previous connection may have left
     /// down, bring `gen` online, and drain the window's input from the
     /// event loop (plan P12). The capture side calls
-    /// [`VncInputSlot::begin_connection`] before building the target, so
+    /// [`InputSlot::begin_connection`] before building the target, so
     /// `gen` is the generation this connection must go online under.
-    pub input: Option<(Arc<VncInputSlot>, u64)>,
+    pub input: Option<(Arc<InputSlot>, u64)>,
 }
 
 /// The login method of a [`VncTarget`].

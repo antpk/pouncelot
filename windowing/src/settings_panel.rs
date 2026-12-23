@@ -10,6 +10,7 @@
 //! pure pieces they need (settings-key matching, winit -> egui key mapping)
 //! live here so they can be unit-tested.
 
+use crate::incus_picker::{vm_label, IncusPicker, PickerRow};
 use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use pouncelot_config::{AppConfig, FieldError, SourceKind};
 use winit::keyboard::KeyCode;
@@ -101,6 +102,20 @@ enum SourceEditorKind {
     Remote,
     /// VNC network feed (story 9.2, task 4).
     Vnc,
+    /// SPICE network feed (story 10, task 3b).
+    Spice,
+}
+
+/// Whether the editor for this kind renders the shared password section
+/// (VNC and SPICE do). Exhaustive on the kind, so a new source kind cannot
+/// be forgotten — review C tracks the passwords these kinds save.
+fn has_password_section(kind: SourceEditorKind) -> bool {
+    match kind {
+        SourceEditorKind::Card => false,
+        SourceEditorKind::Remote => false,
+        SourceEditorKind::Vnc => true,
+        SourceEditorKind::Spice => true,
+    }
 }
 
 /// Settings panel state.
@@ -160,13 +175,19 @@ pub struct SettingsPanel {
     editor_ui: crate::source_editor::EditorUi,
     /// Remote PC editor state: pairing worker, status check, app list.
     remote: crate::remote_editor::RemoteEditor,
-    /// VNC editor state (story 9.2, task 4): the password field buffer,
+    /// Password section state (story 9.2, task 4): the field buffer,
     /// the save/remove worker channel and the session status.
-    vnc: crate::vnc_editor::VncEditor,
+    password: crate::password_editor::PasswordEditor,
+    /// CA file check for the SPICE editor (story 10, task 3c): the verdict
+    /// shown under the CA field. The file itself is checked on a worker
+    /// thread, never on the event loop (INV-1).
+    ca: crate::ca_check::CaChecker,
+    /// The VM list of the add chooser's Incus tab.
+    incus: IncusPicker,
     /// Fire-and-forget password removals for removed sources
-    /// (E09-REQ-05). Lives outside [`crate::vnc_editor::VncEditor`] so a
+    /// (E09-REQ-05). Lives outside [`crate::password_editor::PasswordEditor`] so a
     /// removal survives the editor reset that a source-list edit triggers.
-    secret_jobs: crate::vnc_editor::PasswordJobs,
+    secret_jobs: crate::password_editor::PasswordJobs,
     /// Ids assigned during this edit session that received a password
     /// (story 9.2 review C). A VNC source gets its store id when its
     /// first password is saved; if the edit is then discarded or closed
@@ -182,8 +203,12 @@ pub struct SettingsPanel {
     /// editor's worker results) for the owner to relay to the capture
     /// thread — a feed parked on a missing password must retry its source
     /// once the password exists. The owner drains it with
-    /// [`SettingsPanel::take_vnc_password_saved`].
-    vnc_saved_ids: Vec<String>,
+    /// [`SettingsPanel::take_password_saved`].
+    password_saved_ids: Vec<String>,
+    /// Ids whose passwords were removed for good (edit discarded, source
+    /// removed). A save still at the keyring prompt then may finish later;
+    /// its password is removed again.
+    dropped_password_ids: Vec<String>,
     /// Cached shared-serial-port KVM warnings, `(device index, message)`.
     /// Recomputed on every edit, never per frame.
     kvm_warnings: Vec<(usize, String)>,
@@ -379,7 +404,8 @@ impl SettingsPanel {
         self.secret_jobs.clear();
         self.session_password_ids.clear();
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
+        self.ca.reset();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -480,7 +506,9 @@ impl SettingsPanel {
         self.flush_session_passwords();
         // Abandon in-flight probes/pairing: nothing may act while closed.
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
+        self.ca.reset();
+        self.close_add_chooser();
         self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;
@@ -567,7 +595,7 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
-        self.sources.adding = None;
+        self.close_add_chooser();
         // Story 9.2 review B: the edited copy is replaced — queued removals
         // referred to sources that are back; drop the queue.
         self.secret_jobs.clear();
@@ -577,7 +605,8 @@ impl SettingsPanel {
         self.flush_session_passwords();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         self.editor_ui = Default::default();
-        self.vnc.reset();
+        self.password.reset();
+        self.ca.reset();
         // K3: the whole list was replaced — a paste in flight must not land.
         self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
@@ -617,7 +646,7 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
-        self.sources.adding = None;
+        self.close_add_chooser();
         // Story 9.2 review B: the edits are thrown away — the removed
         // sources are back with their passwords; drop the queued removals.
         self.secret_jobs.clear();
@@ -627,7 +656,8 @@ impl SettingsPanel {
         self.flush_session_passwords();
         self.editor_ui = Default::default();
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
+        self.ca.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         // K3: the list reverted to the original — a paste in flight must not
         // land in whatever row number the edit had moved things to.
@@ -638,13 +668,14 @@ impl SettingsPanel {
     /// during this edit session. Discard / close-without-save makes those
     /// sources disappear from the config, so their passwords would be
     /// orphaned. Removals run through the same worker
-    /// ([`crate::vnc_editor::PasswordJobs`]); a save that never stored
+    /// ([`crate::password_editor::PasswordJobs`]); a save that never stored
     /// anything makes the removal a no-op (a missing password is not an
     /// error).
     fn flush_session_passwords(&mut self) {
         let ids = std::mem::take(&mut self.session_password_ids);
         for id in ids {
             self.secret_jobs.start_remove(&id);
+            self.dropped_password_ids.push(id);
         }
     }
 
@@ -681,6 +712,7 @@ impl SettingsPanel {
                 // Story 9.2 review B: the save committed — the removed
                 // sources are really gone; start their queued password
                 // removals now (a failed save must not delete anything).
+                self.dropped_password_ids.extend_from_slice(self.secret_jobs.pending());
                 self.secret_jobs.flush();
                 // Story 9.2 review C: the session-assigned ids are part of
                 // the saved config now — their passwords belong to the
@@ -709,26 +741,46 @@ impl SettingsPanel {
     /// Story 9.2 review P: drain the ids of VNC sources whose password
     /// save just succeeded. The owner (the window) relays each id to the
     /// capture thread so a feed parked on a missing password retries its
-    /// source. The queue is filled by [`SettingsPanel::render`], which
-    /// polls the editor's worker results; empty in the common case.
-    pub fn take_vnc_password_saved(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.vnc_saved_ids)
+    /// source. Applies finished saves first; empty in the common case.
+    pub fn take_password_saved(&mut self) -> Vec<String> {
+        self.poll_passwords();
+        std::mem::take(&mut self.password_saved_ids)
+    }
+
+    /// Queue saved passwords for the owner, except those whose source was
+    /// dropped while the save ran: they are removed again.
+    fn relay_saved_passwords(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if self.dropped_password_ids.contains(&id) {
+                self.secret_jobs.start_remove(&id);
+            } else {
+                self.password_saved_ids.push(id);
+            }
+        }
+    }
+
+    /// Apply finished password saves and removals (INV-1: the workers never
+    /// block here). A save that succeeded queues its source id for the owner,
+    /// which asks the capture thread to retry. The event loop calls this too:
+    /// a save can finish after the panel closed, when nothing is drawn.
+    fn poll_passwords(&mut self) {
+        self.password.poll();
+        let saved = self.password.take_saved_ids();
+        self.relay_saved_passwords(saved);
+        self.secret_jobs.poll();
     }
 
     /// Draw the panel (when open) and return what the user clicked.
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
         self.picker.poll();
+        self.incus.poll(&self.working.devices);
         // Apply any pending card-mode reply off the render path.
         self.modes.poll();
         self.remote.poll();
-        // Apply pending VNC password results and removed-source password
-        // jobs off the render path (INV-1: the workers never block here).
-        self.vnc.poll();
-        // Story 9.2 review P: a save that just succeeded queues its source
-        // id for the owner to relay to the capture thread (un-park + retry).
-        self.vnc_saved_ids.extend(self.vnc.take_saved_ids());
-        self.secret_jobs.poll();
+        self.poll_passwords();
+        // Apply pending SPICE CA file check results (task 3c, INV-1).
+        self.ca.poll();
         if !self.open {
             return PanelAction::None;
         }
@@ -1086,6 +1138,8 @@ pub enum AddChooserTab {
     CaptureCard,
     RemotePc,
     Vnc,
+    Spice,
+    Incus,
 }
 
 /// State of the add-source chooser shown in the Sources detail pane: the
@@ -1104,6 +1158,12 @@ pub struct AddChooser {
     vnc_host: String,
     /// Port buffer of the VNC tab (starts at the standard VNC port).
     vnc_port: u16,
+    /// Host buffer of the SPICE tab.
+    spice_host: String,
+    /// Port buffer of the SPICE tab (starts at the standard SPICE port).
+    spice_port: u16,
+    /// Highlighted VM of the Incus tab: remote, project, instance.
+    selected_vm: Option<(String, String, String)>,
 }
 
 impl Default for AddChooser {
@@ -1115,6 +1175,9 @@ impl Default for AddChooser {
             port: DEFAULT_REMOTE_PORT,
             vnc_host: String::new(),
             vnc_port: crate::vnc_editor::DEFAULT_VNC_PORT,
+            spice_host: String::new(),
+            spice_port: crate::spice_editor::DEFAULT_SPICE_PORT,
+            selected_vm: None,
         }
     }
 }
@@ -1126,6 +1189,8 @@ enum AddChooserAction {
     SelectTab(AddChooserTab),
     /// Highlight the capture card with this by-id.
     SelectCard(String),
+    /// Highlight the VM with this remote, project and instance.
+    SelectVm(String, String, String),
     Refresh,
     Add,
     Cancel,
@@ -1135,6 +1200,38 @@ const PRESENT_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
 const ABSENT_COLOR: Color32 = Color32::from_gray(110);
 /// Height of one source row at ui scale 1.
 const SOURCE_ROW_HEIGHT: f32 = 40.0;
+
+/// Draw one row of an add chooser list into its allocated rect.
+fn paint_chooser_row(
+    ui: &egui::Ui,
+    (rect, response): (egui::Rect, &egui::Response),
+    label: String,
+    (selectable, is_selected, dim): (bool, bool, bool),
+    s: f32,
+) {
+    let radius = 8.0 * s;
+    if response.hovered() && selectable {
+        ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
+    }
+    if is_selected {
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(2.0 * s, ACCENT), StrokeKind::Inside);
+    }
+    let color = if is_selected {
+        Color32::WHITE
+    } else if dim {
+        OVERLAY_TEXT_DIM
+    } else {
+        OVERLAY_TEXT
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 16.0 * s, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(21.0 * s),
+        color,
+    );
+}
 
 // Sources section (epic 8, story "Sources list"). Kept in its own impl block
 // so the other sections' rendering stays out of its way.
@@ -1204,6 +1301,7 @@ impl SettingsPanel {
                 self.sources.confirm_remove = false;
                 // Showing another source closes the add chooser.
                 self.sources.adding = None;
+                self.incus.close();
                 edited = false;
                 // K3: the selection moved — a paste in flight belongs to the
                 // row it was asked in.
@@ -1298,12 +1396,29 @@ impl SettingsPanel {
             AddChooserAction::SelectTab(tab) => {
                 if let Some(chooser) = self.sources.adding.as_mut() {
                     chooser.tab = tab;
+                    // First selection since the list was closed.
+                    if tab == AddChooserTab::Incus
+                        && self.incus.rows().is_empty()
+                        && self.incus.message().is_none()
+                    {
+                        self.incus.refresh();
+                    }
+                }
+            }
+            AddChooserAction::SelectVm(remote, project, instance) => {
+                if let Some(chooser) = self.sources.adding.as_mut() {
+                    chooser.selected_vm = Some((remote, project, instance));
                 }
             }
             AddChooserAction::SelectCard(by_id) => {
                 if let Some(chooser) = self.sources.adding.as_mut() {
                     chooser.selected_card = Some(by_id);
                 }
+            }
+            AddChooserAction::Refresh
+                if self.sources.adding.as_ref().is_some_and(|c| c.tab == AddChooserTab::Incus) =>
+            {
+                self.incus.refresh();
             }
             AddChooserAction::Refresh => {
                 let by_ids: Vec<String> = self
@@ -1316,8 +1431,22 @@ impl SettingsPanel {
                 self.picker.refresh(by_ids);
             }
             AddChooserAction::Add => self.add_from_chooser(),
-            AddChooserAction::Cancel => self.sources.adding = None,
+            AddChooserAction::Cancel => self.close_add_chooser(),
         }
+    }
+
+    /// Leave the add chooser and forget the VM list.
+    fn close_add_chooser(&mut self) {
+        self.sources.adding = None;
+        self.incus.close();
+    }
+
+    /// The selected VM is still listed and no source shows it.
+    fn vm_addable(&self, selected: &(String, String, String)) -> bool {
+        self.incus.rows().iter().any(|row| {
+            matches!(row, PickerRow::Vm { remote, project, instance, added_as: None, .. }
+                if (remote, project, instance) == (&selected.0, &selected.1, &selected.2))
+        })
     }
 
     /// Build the device the chooser describes, append it, select it, close
@@ -1357,9 +1486,29 @@ impl SettingsPanel {
                     None => return,
                 }
             }
+            AddChooserTab::Spice => {
+                match crate::source_editor::new_spice_source(&chooser.spice_host, chooser.spice_port, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
+            AddChooserTab::Incus => {
+                let Some(vm) = chooser.selected_vm.as_ref() else {
+                    return;
+                };
+                // It may have been added since the list arrived.
+                self.incus.mark_added(&self.working.devices);
+                if !self.vm_addable(vm) {
+                    return;
+                }
+                match crate::source_editor::new_incus_source(&vm.0, &vm.1, &vm.2, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
         };
         // Only close the chooser once the device was actually built.
-        self.sources.adding = None;
+        self.close_add_chooser();
         self.working.devices.push(device);
         self.sources.selected = self.working.devices.len() - 1;
         self.after_sources_edit();
@@ -1371,7 +1520,9 @@ impl SettingsPanel {
         // The card editor state belonged to the old source list.
         self.editor_ui = Default::default();
         self.remote.reset();
-        self.vnc.reset();
+        self.password.reset();
+        self.ca.reset();
+        self.incus.mark_added(&self.working.devices);
         // K3: the list changed — a paste in flight must not land in another
         // source (removing, moving, duplicating or undoing a row shifts the
         // rows under it).
@@ -1685,13 +1836,14 @@ impl SettingsPanel {
             .find(|(i, _)| *i == index)
             .map(|(_, message)| message.clone());
         // Which editor this source gets: the card editor, the GameStream
-        // remote editor, or the VNC editor (story 9.2, task 4). Exhaustive
-        // on SourceKind so a new source kind cannot silently fall into the
-        // wrong editor.
+        // remote editor, the VNC editor (story 9.2, task 4), or the SPICE
+        // editor (story 10, task 3b). Exhaustive on SourceKind so a new
+        // source kind cannot silently fall into the wrong editor.
         let editor_kind = match self.working.devices[index].kind() {
             SourceKind::Capture => SourceEditorKind::Card,
             SourceKind::GameStream(_) => SourceEditorKind::Remote,
             SourceKind::Vnc(_) => SourceEditorKind::Vnc,
+            SourceKind::Spice(_) => SourceEditorKind::Spice,
         };
         let avail_height = ui.available_height();
         let mut changed = false;
@@ -1702,7 +1854,8 @@ impl SettingsPanel {
             modes,
             streaming_by_id,
             remote,
-            vnc,
+            password,
+            ca,
             ..
         } = self;
         let dev = &mut working.devices[index];
@@ -1730,7 +1883,18 @@ impl SettingsPanel {
                             index,
                             dev,
                             &mut working.secrets.store,
-                            vnc,
+                            password,
+                        );
+                    }
+                    SourceEditorKind::Spice => {
+                        changed |= crate::spice_editor::render_spice_editor(
+                            ui,
+                            s,
+                            index,
+                            dev,
+                            &mut working.secrets.store,
+                            password,
+                            ca,
                         );
                     }
                 }
@@ -1744,16 +1908,17 @@ impl SettingsPanel {
             });
         // Story 9.2 review C: a password save that started under an id the
         // baseline config does not have — the id was assigned during this
-        // edit session (the VNC editor assigns it on the first save). If
+        // edit session (the VNC and SPICE editors assign it on the first
+        // save). If
         // the edits are discarded or closed without saving, the source (and
         // its id) disappears from the config and the stored password would
         // be orphaned; discard / close removes it through the same worker.
         // A save that never stored anything makes that removal a no-op. An
         // existing source's id is in the baseline — its overwrite is a
         // normal overwrite and is not tracked.
-        if editor_kind == SourceEditorKind::Vnc
-            && self.vnc.bound() == Some(index)
-            && matches!(self.vnc.state(), crate::vnc_editor::PasswordState::Saving)
+        if has_password_section(editor_kind)
+            && self.password.bound() == Some(index)
+            && matches!(self.password.state(), crate::password_editor::PasswordState::Saving)
         {
             if let Some(id) = self.working.devices.get(index).and_then(|d| d.id.as_deref()) {
                 let in_baseline = self
@@ -1784,6 +1949,8 @@ impl SettingsPanel {
                 (AddChooserTab::CaptureCard, "Capture card"),
                 (AddChooserTab::RemotePc, "Remote PC"),
                 (AddChooserTab::Vnc, "VNC"),
+                (AddChooserTab::Spice, "SPICE"),
+                (AddChooserTab::Incus, "Incus VM"),
             ] {
                 let active = self
                     .sources
@@ -1833,18 +2000,6 @@ impl SettingsPanel {
                         let selectable = card.connected && card.configured_as.is_none();
                         let is_selected =
                             selectable && selected_card.as_deref() == Some(card.by_id.as_str());
-                        let radius = 8.0 * s;
-                        if response.hovered() && selectable {
-                            ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
-                        }
-                        if is_selected {
-                            ui.painter().rect_stroke(
-                                rect,
-                                radius,
-                                Stroke::new(2.0 * s, ACCENT),
-                                StrokeKind::Inside,
-                            );
-                        }
                         let tail = card.by_id.rsplit('/').next().unwrap_or(card.by_id.as_str());
                         let mut label = format!("{} — {}", card.display_name, tail);
                         let dim = match card.configured_as {
@@ -1858,20 +2013,7 @@ impl SettingsPanel {
                             }
                             None => false,
                         };
-                        let color = if is_selected {
-                            Color32::WHITE
-                        } else if dim {
-                            OVERLAY_TEXT_DIM
-                        } else {
-                            OVERLAY_TEXT
-                        };
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 16.0 * s, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(21.0 * s),
-                            color,
-                        );
+                        paint_chooser_row(ui, (rect, &response), label, (selectable, is_selected, dim), s);
                         if selectable && response.clicked() {
                             card_click = Some(card.by_id.clone());
                         }
@@ -1969,6 +2111,114 @@ impl SettingsPanel {
             }
         }
 
+        let on_spice_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::Spice);
+        if on_spice_tab {
+            // Same shape as the VNC tab; the port range starts at 1 — the
+            // VNC dialog's 6 is a mistake (plan, "Fixed names").
+            let mut spice_host = String::new();
+            let mut spice_port = crate::spice_editor::DEFAULT_SPICE_PORT;
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                spice_host = std::mem::take(&mut chooser.spice_host);
+                spice_port = chooser.spice_port;
+            }
+            egui::Grid::new("settings-add-spice")
+                .num_columns(2)
+                .spacing([12.0 * s, 8.0 * s])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Host").size(18.0 * s));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut spice_host)
+                            .id(egui::Id::new("settings-add-spice-host"))
+                            .hint_text("hostname or IP")
+                            .desired_width(320.0 * s),
+                    );
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Port").size(18.0 * s));
+                    ui.add(
+                        egui::DragValue::new(&mut spice_port)
+                            .range(1..=65535)
+                            .speed(1.0)
+                            .prefix(" "),
+                    );
+                    ui.end_row();
+                });
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                chooser.spice_host = spice_host;
+                chooser.spice_port = spice_port;
+            }
+        }
+
+        let on_incus_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::Incus);
+        if on_incus_tab {
+            if self.incus.is_loading() {
+                ui.label(
+                    egui::RichText::new("Asking the Incus servers…")
+                        .size(18.0 * s)
+                        .color(OVERLAY_TEXT_DIM),
+                );
+                // The reply arrives on a channel; repaint so it shows without input.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            if let Some(message) = self.incus.message() {
+                ui.label(egui::RichText::new(message).size(18.0 * s).color(OVERLAY_TEXT_DIM));
+            }
+            let selected_vm = self
+                .sources
+                .adding
+                .as_ref()
+                .and_then(|chooser| chooser.selected_vm.as_ref());
+            let row_h = SOURCE_ROW_HEIGHT * s;
+            let mut vm_click = None;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-add-vms")
+                .max_height(300.0 * s)
+                .show_rows(ui, row_h, self.incus.rows().len(), |ui, shown| {
+                    let row_w = ui.available_width();
+                    for row in &self.incus.rows()[shown] {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let vm = match row {
+                            PickerRow::Vm { remote, project, instance, added_as: None, .. } => {
+                                Some((remote, project, instance))
+                            }
+                            _ => None,
+                        };
+                        let selectable = vm.is_some();
+                        let is_selected = vm.is_some_and(|(r, p, i)| {
+                            selected_vm.is_some_and(|sel| (&sel.0, &sel.1, &sel.2) == (r, p, i))
+                        });
+                        paint_chooser_row(
+                            ui,
+                            (rect, &response),
+                            vm_label(row),
+                            (selectable, is_selected, !selectable),
+                            s,
+                        );
+                        if let Some((r, p, i)) = vm.filter(|_| response.clicked()) {
+                            vm_click =
+                                Some(AddChooserAction::SelectVm(r.clone(), p.clone(), i.clone()));
+                        }
+                    }
+                });
+            if vm_click.is_some() {
+                action = vm_click;
+            }
+            if ui
+                .button(egui::RichText::new("Refresh").size(18.0 * s))
+                .clicked()
+            {
+                action = Some(AddChooserAction::Refresh);
+            }
+        }
+
         // Add / Cancel.
         ui.add_space(8.0 * s);
         let can_add = match self.sources.adding.as_ref() {
@@ -1980,6 +2230,10 @@ impl SettingsPanel {
                 }),
                 AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
                 AddChooserTab::Vnc => !chooser.vnc_host.trim().is_empty(),
+                AddChooserTab::Spice => !chooser.spice_host.trim().is_empty(),
+                AddChooserTab::Incus => {
+                    chooser.selected_vm.as_ref().is_some_and(|vm| self.vm_addable(vm))
+                }
             },
             None => false,
         };
@@ -2515,7 +2769,7 @@ mod tests {
         removes: std::sync::Mutex<Vec<(pouncelot_config::SecretStoreKind, String)>>,
     }
 
-    impl crate::vnc_editor::PasswordBackend for RecordingBackend {
+    impl crate::password_editor::PasswordBackend for RecordingBackend {
         fn save(
             &self,
             _kind: pouncelot_config::SecretStoreKind,
@@ -2536,8 +2790,8 @@ mod tests {
 
     /// Coerce the concrete recorder to the trait object at the call site
     /// (`Arc::clone` cannot infer the upcast itself).
-    fn jobs_with(backend: std::sync::Arc<RecordingBackend>) -> crate::vnc_editor::PasswordJobs {
-        crate::vnc_editor::PasswordJobs::with_backend(backend)
+    fn jobs_with(backend: std::sync::Arc<RecordingBackend>) -> crate::password_editor::PasswordJobs {
+        crate::password_editor::PasswordJobs::with_backend(backend)
     }
 
     // E09-REQ-05: removing a source removes its stored password. The job
@@ -2588,7 +2842,7 @@ mod tests {
         );
         // The list edit reset the VNC editor (after_sources_edit); the job
         // survived it — that is why it lives outside the editor.
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]
@@ -2682,6 +2936,83 @@ mod tests {
             ],
             "the orphaned password is swept from both stores"
         );
+    }
+
+    #[test]
+    fn discard_removes_password_saved_for_a_new_spice_source() {
+        // Story 9.2 review C, for SPICE (task 3b): a password saved under
+        // an id assigned during this edit session is orphaned by Discard —
+        // the source disappears from the config — so Discard removes it
+        // through the same worker as the VNC case.
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.secret_jobs = jobs_with(std::sync::Arc::clone(&fake));
+        // A SPICE source added through the chooser during this session.
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Spice));
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.spice_host = "Farm".to_string();
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        let index = panel.working().devices.len() - 1;
+        panel.select_source(index);
+        // The id a first password save assigns, tracked through the field
+        // the render capture writes (as the VNC test does).
+        panel.working_mut().devices[index].ensure_id();
+        let id = panel.working().devices[index].id.clone().expect("id assigned");
+        panel.session_password_ids.push(id.clone());
+        panel.discard_edits();
+        assert!(panel.session_password_ids.is_empty(), "the tracking stops at the flush");
+        wait_for_both_removals(&mut panel, &fake, &id);
+        let removed = fake.removes.lock().expect("removes").clone();
+        assert_eq!(
+            removed,
+            vec![
+                (pouncelot_config::SecretStoreKind::Keyring, id.clone()),
+                (pouncelot_config::SecretStoreKind::File, id),
+            ],
+            "the orphaned SPICE password is swept from both stores"
+        );
+    }
+
+    #[test]
+    fn a_password_saved_after_the_discard_is_removed_again() {
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.secret_jobs = jobs_with(std::sync::Arc::clone(&fake));
+        panel.session_password_ids.push("late".to_string());
+        panel.discard_edits();
+        wait_for_both_removals(&mut panel, &fake, "late");
+        fake.removes.lock().expect("removes").clear();
+        // The keyring prompt is answered only now.
+        panel.relay_saved_passwords(vec!["late".to_string(), "kept".to_string()]);
+        wait_for_both_removals(&mut panel, &fake, "late");
+        assert_eq!(panel.take_password_saved(), ["kept"], "only the kept source retries");
+    }
+
+    /// The keyring prompt can be answered after the panel closed, when
+    /// nothing is drawn: the event loop's own call must still see the save.
+    #[test]
+    fn a_password_saved_after_the_panel_closed_is_relayed_without_a_redraw() {
+        let fake = std::sync::Arc::new(RecordingBackend {
+            removes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut panel = opened_abc();
+        panel.password = crate::password_editor::PasswordEditor::with_backend(fake);
+        panel.password.type_password("secret");
+        panel.password.start_save(pouncelot_config::SecretStoreKind::Keyring, "kept");
+        panel.open = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saved = Vec::new();
+        while saved.is_empty() && std::time::Instant::now() < deadline {
+            saved = panel.take_password_saved();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(saved, ["kept"]);
     }
 
     #[test]
@@ -2922,6 +3253,139 @@ mod tests {
         assert!(panel.errors().is_empty(), "a real host validates");
     }
 
+    // Story 10, task 3b: the chooser grows a SPICE tab beside Capture
+    // card, Remote PC and VNC. Same contract as the VNC tab: an empty host
+    // is refused, the port starts at the standard SPICE port, and the
+    // added source validates.
+    #[test]
+    fn chooser_adds_a_spice_source_and_refuses_empty_host() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Spice));
+        // Empty host: Add does nothing, the chooser stays open.
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 3);
+        // Type a host through the chooser state (the TextEdit writes here).
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.spice_host = "Farm".to_string();
+            // The port buffer starts at the standard SPICE port.
+            assert_eq!(chooser.spice_port, crate::spice_editor::DEFAULT_SPICE_PORT);
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert_eq!(panel.working().devices.len(), 4);
+        let added = &panel.working().devices[3];
+        assert_eq!(added.name, "Farm");
+        assert!(added.by_id.is_empty());
+        assert!(added.enabled);
+        let spice = added.spice.as_ref().expect("spice block");
+        assert_eq!(spice.host, "Farm");
+        assert_eq!(spice.port, Some(crate::spice_editor::DEFAULT_SPICE_PORT));
+        assert_eq!(spice.tls_port, None);
+        // A fresh SPICE source starts at the login defaults and KVM off.
+        assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
+        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+        assert!(panel.errors().is_empty(), "a real host validates");
+    }
+
+    /// The Incus tab over one VM, `app` on `lab`, already listed.
+    fn incus_tab(panel: &mut SettingsPanel) {
+        use incus_client::api::{Vm, VmState};
+        use incus_client::files::{Access, Remote};
+        panel.incus = IncusPicker::with_lister(std::sync::Arc::new(|| {
+            let remote = Remote {
+                name: "lab".to_string(),
+                project: "default".to_string(),
+                access: Access::Usable {
+                    url: "https://example.invalid:8443".parse().expect("url"),
+                },
+            };
+            let vm = Vm {
+                name: "app".to_string(),
+                project: "default".to_string(),
+                state: VmState::Stopped,
+            };
+            Ok(vec![(remote, Some(Ok(vec![vm])))])
+        }));
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Incus));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !panel.incus.poll(&panel.working.devices) {
+            assert!(std::time::Instant::now() < end, "no reply");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn select_app() -> AddChooserAction {
+        AddChooserAction::SelectVm("lab".into(), "default".into(), "app".into())
+    }
+
+    #[test]
+    fn chooser_adds_an_incus_source_from_the_list() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some(), "nothing selected");
+        panel.apply_add_chooser_action(select_app());
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert!(panel.incus.rows().is_empty(), "the picker is closed");
+        let added = &panel.working().devices[3];
+        let incus = added.spice.as_ref().and_then(|spice| spice.incus.as_ref()).expect("incus");
+        assert_eq!((incus.remote.as_str(), incus.instance.as_str()), ("lab", "app"));
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+    }
+
+    #[test]
+    fn chooser_makes_no_copy_of_an_added_vm() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(select_app());
+        let copy = crate::source_editor::new_incus_source("lab", "default", "app", &[]);
+        panel.working.devices.push(copy.expect("source"));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 4);
+    }
+
+    #[test]
+    fn chooser_cancel_closes_the_incus_picker() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(AddChooserAction::Cancel);
+        assert!(panel.sources.adding.is_none());
+        assert!(panel.incus.rows().is_empty() && !panel.incus.is_loading());
+    }
+
+    #[test]
+    fn refresh_on_the_incus_tab_does_not_rescan_cards() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.picker.loading {
+            assert!(std::time::Instant::now() < end, "no card scan reply");
+            panel.picker.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Refresh);
+        assert!(panel.incus.is_loading());
+        assert!(!panel.picker.loading);
+    }
+
+    // Story 9.2 review C applies to every kind with a password section;
+    // the exhaustive table so a new kind cannot be forgotten.
+    #[test]
+    fn has_password_section_covers_every_editor_kind() {
+        assert!(!has_password_section(SourceEditorKind::Card));
+        assert!(!has_password_section(SourceEditorKind::Remote));
+        assert!(has_password_section(SourceEditorKind::Vnc));
+        assert!(has_password_section(SourceEditorKind::Spice));
+    }
+
     #[test]
     fn rename_commits_migrates_audio_and_reverts_bad_names() {
         let mut cfg = config_abc();
@@ -3111,34 +3575,34 @@ mod tests {
     /// A panel whose VNC editor was bound to a source, for the reset tests
     /// below (the observable binding state, like the Remote editor's
     /// "Checking" pill).
-    fn panel_with_bound_vnc() -> SettingsPanel {
+    fn panel_with_bound_password() -> SettingsPanel {
         let mut panel = opened_abc();
-        panel.vnc.sync_for(0);
-        assert_eq!(panel.vnc.bound(), Some(0));
+        panel.password.sync_for(0);
+        assert_eq!(panel.password.bound(), Some(0));
         panel
     }
 
     #[test]
-    fn open_resets_vnc_editor_state() {
-        let mut panel = panel_with_bound_vnc();
+    fn open_resets_password_state() {
+        let mut panel = panel_with_bound_password();
         panel.request_close();
         panel.open(&config_abc(), Section::Sources);
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]
-    fn discard_edits_resets_vnc_editor_state() {
-        let mut panel = panel_with_bound_vnc();
+    fn discard_edits_resets_password_state() {
+        let mut panel = panel_with_bound_password();
         panel.discard_edits();
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]
-    fn sources_edit_resets_vnc_editor_state() {
-        let mut panel = panel_with_bound_vnc();
+    fn sources_edit_resets_password_state() {
+        let mut panel = panel_with_bound_password();
         panel.select_source(0);
         panel.apply_sources_action(SourcesAction::Duplicate);
-        assert_eq!(panel.vnc.bound(), None);
+        assert_eq!(panel.password.bound(), None);
     }
 
     #[test]

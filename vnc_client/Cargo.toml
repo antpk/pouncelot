@@ -18,7 +18,7 @@ vnc-rs = "=0.6.0"
 # The driver thread runs a current-thread tokio runtime. The features below
 # are what this crate uses directly; vnc-rs already enables tokio/full
 # transitively, so nothing new enters the tree. "sync" is the bounded input
-# channel of the story 9.3 input slot (vnc_client::input).
+# channel of the story 9.3 input slot (remote_input).
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync"] }
 # The bounded(1) frame channel to the provider — the swap-out-the-unread
 # rule from story 9.1's LatestFrameSender (idea copied, not the code).
@@ -29,6 +29,7 @@ log = "0.4"
 # library its own (story 9.5 review P; vnc-rs takes `String`, so a copy is
 # unavoidable, but ours must not linger — INV-3).
 zeroize = "1"
+remote_input = { path = "../remote_input" }
 # Password (story 9.4) inside the login types of VncTarget.
 device_manager = { path = "../device_manager" }
 # VideoCaptureProvider trait and RgbaOutcome (story 9.1). core_pipeline must

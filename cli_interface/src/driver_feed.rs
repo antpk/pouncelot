@@ -13,26 +13,33 @@
 //! (INV-3).
 
 use device_manager::{Password, SecretError};
-use pouncelot_config::{SecretStoreKind, VncLoginKind};
-use vnc_client::{VncError, VncLogin};
+use pouncelot_config::{ConfigDevice, SecretStoreKind, SourceKind, SpiceLoginKind, VncLoginKind};
+use spice_client::{SpiceError, SpiceErrorHandle};
+use vnc_client::{VncError, VncErrorHandle, VncLogin};
 use windowing::NetworkFeedStatus;
+
+use crate::incus_feed::IncusHandle;
 
 /// Short overlay reasons (INV: the full text goes to the log, the pill
 /// shows one line). None of them may ever contain a password.
-const REASON_CONNECTION_LOST: &str = "the connection was lost";
-const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
+// pub(crate) for spice_session's tests, which build the same action.
+pub(crate) const REASON_CONNECTION_LOST: &str = "the connection was lost";
+// pub(crate) for the capture-path tests, which accept either lost
+// connection or protocol as the retry reason of a dead session.
+pub(crate) const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
+const REASON_UNSUPPORTED: &str = "the server uses something Pouncelot cannot show";
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
-/// give up until the user acts ([`VncFeedAction::Park`]) or keep retrying
+/// give up until the user acts ([`DriverFeedAction::Park`]) or keep retrying
 /// with the shared [`ReconnectBackoff`](crate::ReconnectBackoff)
-/// ([`VncFeedAction::Retry`]).
+/// ([`DriverFeedAction::Retry`]).
 ///
 /// Both variants carry the [`NetworkFeedStatus`] the overlay should show —
 /// the reason the feed is down, in one line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VncFeedAction {
+pub enum DriverFeedAction {
     /// Stop the auto-reconnect: `status` is what the overlay shows until
     /// the user re-selects the feed or edits it. No amount of retrying
     /// fixes a missing password or a refused login.
@@ -41,7 +48,7 @@ pub enum VncFeedAction {
     Retry(NetworkFeedStatus),
 }
 
-impl VncFeedAction {
+impl DriverFeedAction {
     /// The overlay status for this action.
     pub fn status(&self) -> &NetworkFeedStatus {
         match self {
@@ -52,6 +59,100 @@ impl VncFeedAction {
     /// Whether the auto-reconnect must park (retrying cannot fix it).
     pub fn parks(&self) -> bool {
         matches!(self, Self::Park(_))
+    }
+}
+
+/// A driver source is one whose session lives inside the capture
+/// provider, on the driver's own thread: the `network_feed` slot stays
+/// `None` while its session runs, and the capture thread tracks a
+/// liveness flag for it instead. Capture cards and GameStream feeds are
+/// not driver sources.
+///
+/// The match is exhaustive on purpose — no catch-all — so a new
+/// [`SourceKind`] variant fails to compile here instead of being
+/// silently classified.
+pub fn is_driver_source(kind: SourceKind<'_>) -> bool {
+    match kind {
+        SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
+        SourceKind::Capture | SourceKind::GameStream(_) => false,
+    }
+}
+
+/// [`is_driver_source`] for the config-lookup call sites: `None` (an
+/// index past the end of the device list) is not a driver source.
+pub fn is_driver_feed(device: Option<&ConfigDevice>) -> bool {
+    device.is_some_and(|d| is_driver_source(d.kind()))
+}
+
+/// [`is_driver_feed`] narrowed to SPICE: the capture thread's SPICE
+/// session timeline ([`crate::spice_session`], task 2b-3) runs for
+/// these feeds only. The match is exhaustive on purpose, like
+/// [`is_driver_source`].
+pub fn is_spice_feed(device: Option<&ConfigDevice>) -> bool {
+    match device {
+        Some(device) => match device.kind() {
+            SourceKind::Spice(_) => true,
+            SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
+        },
+        None => false,
+    }
+}
+
+/// The error handle of a driver session, stored in the capture thread's
+/// `driver_error` slot (plan Change Log C1): it is taken before the
+/// provider is boxed into the capture, so it outlives the provider and
+/// the loop can still read why a session ended.
+#[derive(Debug, Clone)]
+pub enum DriverErrorHandle {
+    /// A VNC session: the driver's last error (never the password,
+    /// INV-3).
+    Vnc(VncErrorHandle),
+    /// A SPICE session: the driver's last error (never the password,
+    /// INV-3).
+    Spice(SpiceErrorHandle),
+    /// The SPICE screen of an Incus VM, its console opening included.
+    Incus(IncusHandle),
+}
+
+impl DriverErrorHandle {
+    /// The error that ended the session, as its Display text, if there
+    /// was one — for the log line only, never a status (INV-3).
+    pub fn last_error_text(&self) -> Option<String> {
+        match self {
+            Self::Vnc(handle) => handle.last_error().map(|err| err.to_string()),
+            Self::Spice(handle) => handle.last_error().map(|err| err.to_string()),
+            Self::Incus(handle) => handle.last_error_text(),
+        }
+    }
+
+    /// The capture-thread action for this session's end: the decision
+    /// [`session_end_action`] (VNC) or [`spice_session_end_action`]
+    /// (SPICE) makes from the driver's last error.
+    pub fn session_end_action(&self) -> DriverFeedAction {
+        match self {
+            Self::Vnc(handle) => session_end_action(handle.last_error().as_ref()),
+            Self::Spice(handle) => spice_session_end_action(handle.last_error().as_ref()),
+            Self::Incus(handle) => handle.end_action(),
+        }
+    }
+
+    /// Whether the session's display channel opened (S13): SPICE tracks
+    /// it on the error handle; VNC does not — always false.
+    pub fn is_connected(&self) -> bool {
+        match self {
+            Self::Spice(handle) => handle.is_connected(),
+            Self::Incus(handle) => handle.is_connected(),
+            Self::Vnc(_) => false,
+        }
+    }
+
+    /// What an Incus source shows while its console is not open yet;
+    /// `None` once it is, and for VNC and SPICE.
+    pub fn waiting_status(&self) -> Option<NetworkFeedStatus> {
+        match self {
+            Self::Incus(handle) => handle.status(),
+            Self::Vnc(_) | Self::Spice(_) => None,
+        }
     }
 }
 
@@ -66,44 +167,115 @@ impl VncFeedAction {
 /// Only the login failures and an unsupported screen size park: a wrong
 /// password and a screen the driver refuses will fail the same way every
 /// retry.
-pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
+pub fn session_end_action(err: Option<&VncError>) -> DriverFeedAction {
     match err {
         // The connection died without a recorded error: a lost or reset
         // link is the normal case, and retrying is exactly right.
-        None => VncFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+        None => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
             reason: REASON_CONNECTION_LOST.to_string(),
         }),
         // Login failures: the user must fix the credentials — retrying
         // cannot help and would hammer a host that just said "no".
         Some(VncError::LoginRefused { .. }) | Some(VncError::ArdLoginFailed { .. }) => {
-            VncFeedAction::Park(NetworkFeedStatus::LoginRefused)
+            DriverFeedAction::Park(NetworkFeedStatus::LoginRefused)
         }
         // Plan L4: the host offers no VNC password login — retrying cannot
         // help and a VNC password is not the fix; park with the status
         // that names what the host wants instead.
         Some(VncError::PasswordLoginUnavailable { apple, .. }) => {
-            VncFeedAction::Park(NetworkFeedStatus::PasswordLoginUnavailable { apple: *apple })
+            DriverFeedAction::Park(NetworkFeedStatus::PasswordLoginUnavailable { apple: *apple })
         }
         // Plan E1/E2: the host wants a password this source has none of.
         // Parking with the request state: the overlay asks for the password
         // (centred, built from the settings key hint) and a password save
         // restarts the feed — retrying without one would fail identically.
         Some(VncError::PasswordRequired { .. }) => {
-            VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+            DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
         }
         // A desktop size the driver refuses never becomes supported by
         // retrying; the user has to shrink the server's desktop.
-        Some(VncError::ScreenTooLarge) => VncFeedAction::Park(NetworkFeedStatus::StreamFailed {
+        Some(VncError::ScreenTooLarge) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
             reason: REASON_SCREEN_TOO_LARGE.to_string(),
         }),
         // The host was not reachable, or spoke broken protocol: both are
         // transient — the host may come back, the glitch may pass.
         Some(VncError::CannotReachHost { .. }) => {
-            VncFeedAction::Retry(NetworkFeedStatus::HostUnreachable)
+            DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable)
         }
-        Some(VncError::Protocol(_)) => VncFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+        Some(VncError::Protocol(_)) => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
             reason: REASON_PROTOCOL.to_string(),
         }),
+    }
+}
+
+/// Decide what to do after a SPICE session ended (story 10, task 2a).
+///
+/// `err` is the driver's last error, read through the error handle taken
+/// before the provider was boxed, like [`session_end_action`] for VNC.
+/// `None` means the connection was lost without a recorded error — a
+/// server that stopped or a dropped network — which is retried with
+/// backoff and counted for the quick-loss rule (plan row S11).
+///
+/// The match is exhaustive on purpose — no catch-all — so a new
+/// [`SpiceError`] variant fails to compile here instead of being
+/// silently classified.
+pub fn spice_session_end_action(err: Option<&SpiceError>) -> DriverFeedAction {
+    match err {
+        // The connection died without a recorded error, or the driver
+        // says it was lost: a lost or reset link is the normal case —
+        // retry with backoff, counted for S11.
+        None | Some(SpiceError::ConnectionLost { .. }) => {
+            DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                reason: REASON_CONNECTION_LOST.to_string(),
+            })
+        }
+        // The host may come back: retry with backoff (row S2).
+        Some(SpiceError::CannotReachHost { .. }) => {
+            DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable)
+        }
+        // The glitch may pass: retry with the driver's reason (row S7).
+        Some(SpiceError::Protocol(_)) => DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+            reason: REASON_PROTOCOL.to_string(),
+        }),
+        // Login failures: the user must fix the credentials — retrying
+        // cannot help and would hammer a host that just said "no".
+        Some(SpiceError::PasswordRequired { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+        }
+        Some(SpiceError::LoginRefused { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::LoginRefused)
+        }
+        // Plan T2-T4 (rows S5, S6): the user points the source at a CA
+        // file — retrying without one would fail identically.
+        Some(SpiceError::UntrustedCertificate { .. }) | Some(SpiceError::CaFile { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted)
+        }
+        // Plan T5 (row S10): the user must set the TLS port.
+        Some(SpiceError::EncryptionRequired { .. }) => {
+            DriverFeedAction::Park(NetworkFeedStatus::EncryptionRequired)
+        }
+        // Plan P9 (row S12): the user has to shrink the server's desktop.
+        Some(SpiceError::ScreenTooLarge) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: REASON_SCREEN_TOO_LARGE.to_string(),
+        }),
+        // Plan P7, P11 (row S12): a codec or pixel format the driver does
+        // not know — retrying cannot make it supported.
+        Some(SpiceError::Unsupported(_)) => DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: REASON_UNSUPPORTED.to_string(),
+        }),
+    }
+}
+
+/// Whether `action` is a Retry of a lost connection (the S11 count):
+/// a StreamFailed whose reason is [`REASON_CONNECTION_LOST`]. A Park,
+/// or a Retry of any other reason, is not.
+pub fn is_lost_connection_retry(action: &DriverFeedAction) -> bool {
+    match action {
+        DriverFeedAction::Retry(status) => matches!(
+            status,
+            NetworkFeedStatus::StreamFailed { reason } if reason == REASON_CONNECTION_LOST
+        ),
+        DriverFeedAction::Park(_) => false,
     }
 }
 
@@ -114,15 +286,15 @@ pub fn session_end_action(err: Option<&VncError>) -> VncFeedAction {
 /// one. [`NetworkFeedStatus::LoginRefused`] cannot carry that text ("Login
 /// refused — check the password" would send the user looking for a
 /// password that does not exist).
-pub fn missing_password_action() -> VncFeedAction {
-    VncFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
+pub fn missing_password_action() -> DriverFeedAction {
+    DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded)
 }
 
 /// Overlay status for a secret-store failure (keyring unavailable, locked,
 /// ...). Unlike a wrong password this CAN fix itself — the keyring may come
 /// back or get unlocked — so the action retries.
-pub fn store_failed_action() -> VncFeedAction {
-    VncFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+pub fn store_failed_action() -> DriverFeedAction {
+    DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
         reason: REASON_STORE_UNAVAILABLE.to_string(),
     })
 }
@@ -178,6 +350,45 @@ pub fn login_outcome(
     }
 }
 
+/// What building the SPICE login for a source produced.
+#[derive(Debug, PartialEq)]
+pub enum SpiceLoginOutcome {
+    /// The config's login and the stored credential agree — connect with
+    /// this password, when the login is `password`.
+    Ready(Option<Password>),
+    /// The config asks for a password but the store has none for this
+    /// source id: park with a clear status.
+    MissingPassword,
+    /// The secret store itself failed (keyring unavailable, locked, ...):
+    /// retry — the store may come back.
+    StoreFailed,
+}
+
+/// Build the login a SPICE source's config asks for, from the password
+/// the secret store returned for it (keyed by the source's stable id).
+///
+/// The same rules as [`login_outcome`]: a `none` login needs no
+/// credential and ignores whatever the store holds; a `password` login
+/// needs the stored one. Pure decision — the caller does the store I/O,
+/// on the capture thread. The password is moved into the returned
+/// outcome and never logged, shown or copied into a status (INV-3).
+pub fn spice_login_outcome(
+    login: SpiceLoginKind,
+    stored: Result<Option<Password>, SecretError>,
+) -> SpiceLoginOutcome {
+    // A `none` login needs no credential: ignore whatever the store holds.
+    if login == SpiceLoginKind::None {
+        return SpiceLoginOutcome::Ready(None);
+    }
+    match stored {
+        // The store itself failed — not the credentials' fault. Retry.
+        Err(_) => SpiceLoginOutcome::StoreFailed,
+        // Nothing saved for this source id: the user must save one.
+        Ok(None) => SpiceLoginOutcome::MissingPassword,
+        Ok(Some(password)) => SpiceLoginOutcome::Ready(Some(password)),
+    }
+}
+
 /// Load the password for `id`, trying the configured store first and the
 /// other one second (story 9.2 review E): the store choice does not move
 /// existing passwords, so a password may sit in either one. The first hit
@@ -217,12 +428,12 @@ pub fn load_password_fallback(
 /// A GameStream session IS the `network_feed` slot, so `network_feed.is_some()`
 /// is its liveness. A VNC provider lives inside the capture instead, so the
 /// slot stays `None` while the session runs — the capture thread tracks the
-/// `vnc_session_live` flag for it. Reading the slot for VNC always says
+/// `driver_session_live` flag for it. Reading the slot for VNC always says
 /// "dead": that is the release bug where the reconnect gate tore a live VNC
 /// session down on every loop pass and no picture ever showed.
-pub fn session_is_live(is_vnc: bool, network_feed_live: bool, vnc_session_live: bool) -> bool {
-    if is_vnc {
-        vnc_session_live
+pub fn session_is_live(is_driver: bool, network_feed_live: bool, driver_session_live: bool) -> bool {
+    if is_driver {
+        driver_session_live
     } else {
         network_feed_live
     }
@@ -233,15 +444,15 @@ pub fn session_is_live(is_vnc: bool, network_feed_live: bool, vnc_session_live: 
 /// capture thread's `reconnect_parked` flag; the feed-switch/shutdown
 /// checks stay at the call site (they need the live channels).
 ///
-/// GameStream behaviour is unchanged: `is_vnc = false` makes this exactly
+/// GameStream behaviour is unchanged: `is_driver = false` makes this exactly
 /// the old `network_feed.is_none() && !reconnect_parked`.
 pub fn should_auto_reconnect(
-    is_vnc: bool,
+    is_driver: bool,
     network_feed_live: bool,
-    vnc_session_live: bool,
+    driver_session_live: bool,
     parked: bool,
 ) -> bool {
-    !session_is_live(is_vnc, network_feed_live, vnc_session_live) && !parked
+    !session_is_live(is_driver, network_feed_live, driver_session_live) && !parked
 }
 
 /// Whether re-selecting the current feed must (re)start it (story 9.2
@@ -250,37 +461,43 @@ pub fn should_auto_reconnect(
 /// switch path resets the park on success).
 ///
 /// GameStream behaviour is unchanged: the slot being empty WAS the dead
-/// test. VNC now uses the thread's `vnc_session_live` flag instead of the
+/// test. VNC now uses the thread's `driver_session_live` flag instead of the
 /// always-`None` slot, so re-selecting a LIVE feed no longer restarts it.
 pub fn reselect_restarts(
-    is_vnc: bool,
+    is_driver: bool,
     network_feed_live: bool,
-    vnc_session_live: bool,
+    driver_session_live: bool,
 ) -> bool {
-    !session_is_live(is_vnc, network_feed_live, vnc_session_live)
+    !session_is_live(is_driver, network_feed_live, driver_session_live)
 }
 
 /// Whether a successful password save (story 9.2 review P) must restart
 /// the current feed.
 ///
-/// Only VNC feeds carry a saved password — GameStream behaviour is
-/// unchanged. The feed restarts when its source owns the saved id: the
-/// id equal to the device's, or unset — the id was only just assigned by
-/// this very save (the first password save assigns it) and the capture
-/// thread's list has not seen it yet; the caller attaches the id from
-/// the signal so the password lookup finds it. The window only signals
-/// when the saved source is the source the current feed shows
-/// ([`windowing::live_apply::saved_source_is_current`]), so an unset id
-/// here is that same source.
-pub fn password_saved_restarts(is_vnc: bool, device_id: Option<&str>, saved_id: &str) -> bool {
-    if !is_vnc {
-        return false;
-    }
-    match device_id {
-        // The feed's source is the one the password was saved under.
-        Some(id) => id == saved_id,
-        // The id arrived with the signal itself (see above).
-        None => true,
+/// Only driver feeds (VNC, SPICE) carry a saved password. The feed restarts
+/// when its source has the saved id, or the name the window sent with it:
+/// the first password save assigns the id, so this thread's list has none
+/// yet, or one from an edit the user discarded. The window only signals for
+/// the source on screen ([`windowing::live_apply::saved_source_is_current`]);
+/// the caller then takes over the id, so the password lookup finds it.
+pub fn password_saved_restarts(
+    is_driver: bool,
+    (device_id, device_name): (Option<&str>, &str),
+    (saved_id, saved_name): (&str, &str),
+) -> bool {
+    is_driver && (device_id == Some(saved_id) || device_name == saved_name)
+}
+
+/// The end of a session that was still running when a new password was saved
+/// for its source: it logged in with the old one, or with none. A park for
+/// the login is out of date then, so it becomes one retry; every other
+/// action stays.
+pub fn after_password_saved(action: DriverFeedAction) -> DriverFeedAction {
+    match action {
+        DriverFeedAction::Park(
+            NetworkFeedStatus::PasswordNeeded | NetworkFeedStatus::LoginRefused,
+        ) => session_end_action(None),
+        other => other,
     }
 }
 
@@ -302,6 +519,7 @@ pub fn take_first_frame_publish(published: &mut bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pouncelot_config::{ConfigDevice, GameStreamConfig, SpiceConfig, VncConfig};
 
     fn err_login_refused() -> VncError {
         VncError::LoginRefused {
@@ -310,7 +528,146 @@ mod tests {
         }
     }
 
+    // ---- task 1b: the driver-source predicates and the error handle ----
+
+    #[test]
+    fn driver_source_table() {
+        // Table-driven over every kind the compiler knows: a new
+        // SourceKind variant breaks is_driver_source's exhaustive match
+        // instead of slipping through this table unnoticed.
+        let gs = GameStreamConfig::default();
+        let vnc = VncConfig::default();
+        let spice = SpiceConfig::default();
+        for (kind, expected) in [
+            (SourceKind::Capture, false),
+            (SourceKind::GameStream(&gs), false),
+            (SourceKind::Vnc(&vnc), true),
+            (SourceKind::Spice(&spice), true),
+        ] {
+            assert_eq!(is_driver_source(kind), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn is_driver_feed_resolves_the_device_or_none() {
+        // None (index past the list) is not a driver source.
+        assert!(!is_driver_feed(None));
+        let mut device = ConfigDevice::with_defaults("cam", "");
+        assert!(!is_driver_feed(Some(&device)), "a capture card is not");
+        device.vnc = Some(VncConfig::default());
+        assert!(is_driver_feed(Some(&device)), "a VNC source is");
+        device.vnc = None;
+        device.gamestream = Some(GameStreamConfig::default());
+        assert!(!is_driver_feed(Some(&device)), "GameStream is not");
+    }
+
+    #[test]
+    fn is_spice_feed_table() {
+        // Table-driven over every kind: only a SPICE source is a SPICE
+        // feed. A new SourceKind variant breaks is_spice_feed's
+        // exhaustive match instead of slipping through this table.
+        let mut capture = ConfigDevice::with_defaults("cam", "");
+        capture.gamestream = Some(GameStreamConfig::default());
+        assert!(!is_spice_feed(None), "None is no feed");
+        assert!(!is_spice_feed(Some(&capture)), "GameStream is not SPICE");
+        capture.gamestream = None;
+        capture.vnc = Some(VncConfig::default());
+        assert!(!is_spice_feed(Some(&capture)), "VNC is not SPICE");
+        capture.vnc = None;
+        capture.spice = Some(SpiceConfig::default());
+        assert!(is_spice_feed(Some(&capture)), "SPICE is");
+    }
+
     // ---- session_end_action: which errors park, which retry (C1) ----
+
+    // ---- spice_session_end_action: the plan's error table (task 2a) ----
+
+    #[test]
+    fn spice_session_end_action_table() {
+        // One row per SpiceError variant and None: the action and status
+        // the plan's error table fixes. A new variant breaks the
+        // exhaustive match in spice_session_end_action instead of
+        // slipping through this table unnoticed.
+        let host = "desktop";
+        let table: [(Option<SpiceError>, DriverFeedAction); 11] = [
+            // No recorded error, or a lost connection: retry, counted
+            // for S11.
+            (
+                None,
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_CONNECTION_LOST.to_string(),
+                }),
+            ),
+            (
+                Some(SpiceError::ConnectionLost { host: host.into() }),
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_CONNECTION_LOST.to_string(),
+                }),
+            ),
+            // The host may come back (row S2).
+            (
+                Some(SpiceError::CannotReachHost {
+                    host: host.into(),
+                    reason: "connection refused".into(),
+                }),
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+            ),
+            // The glitch may pass (row S7).
+            (
+                Some(SpiceError::Protocol("no answer".into())),
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_PROTOCOL.to_string(),
+                }),
+            ),
+            // Login failures: the user must act.
+            (
+                Some(SpiceError::PasswordRequired { host: host.into() }),
+                DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded),
+            ),
+            (
+                Some(SpiceError::LoginRefused {
+                    host: host.into(),
+                    reason: "password mismatch".into(),
+                }),
+                DriverFeedAction::Park(NetworkFeedStatus::LoginRefused),
+            ),
+            // Certificate problems (rows S5, S6): the user points at a
+            // CA file.
+            (
+                Some(SpiceError::UntrustedCertificate { host: host.into() }),
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+            ),
+            (
+                Some(SpiceError::CaFile {
+                    path: "/etc/ssl/ca.pem".into(),
+                    reason: "cannot be read".into(),
+                }),
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+            ),
+            // Encryption demanded, no TLS port set (row S10).
+            (
+                Some(SpiceError::EncryptionRequired { host: host.into() }),
+                DriverFeedAction::Park(NetworkFeedStatus::EncryptionRequired),
+            ),
+            // Screen and content problems (row S12).
+            (
+                Some(SpiceError::ScreenTooLarge),
+                DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_SCREEN_TOO_LARGE.to_string(),
+                }),
+            ),
+            (
+                Some(SpiceError::Unsupported("codec H.264 in AV1".into())),
+                DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_UNSUPPORTED.to_string(),
+                }),
+            ),
+        ];
+        for (err, expected) in table {
+            let label = format!("{err:?}");
+            assert_eq!(spice_session_end_action(err.as_ref()), expected, "{label}");
+        }
+    }
 
     #[test]
     fn no_error_retries() {
@@ -520,6 +877,61 @@ mod tests {
         }
     }
 
+    // ---- spice_login_outcome: the same rules as login_outcome ----
+
+    #[test]
+    fn spice_login_outcome_table() {
+        // One row per login kind and store result: a `none` login ignores
+        // the store, a `password` login needs the stored credential, and
+        // a broken store is never a missing password.
+        #[derive(Debug, Clone, Copy)]
+        enum Stored {
+            None,
+            Some,
+            Err,
+        }
+        let table: [(SpiceLoginKind, Stored, SpiceLoginOutcome); 5] = [
+            // A `none` login connects with or without a stored password.
+            (SpiceLoginKind::None, Stored::None, SpiceLoginOutcome::Ready(None)),
+            (SpiceLoginKind::None, Stored::Some, SpiceLoginOutcome::Ready(None)),
+            // A `password` login needs the stored credential.
+            (
+                SpiceLoginKind::Password,
+                Stored::None,
+                SpiceLoginOutcome::MissingPassword,
+            ),
+            (
+                SpiceLoginKind::Password,
+                Stored::Some,
+                SpiceLoginOutcome::Ready(Some(Password::new("hunter2"))),
+            ),
+            // The store itself failed: retry, not "missing password".
+            (
+                SpiceLoginKind::Password,
+                Stored::Err,
+                SpiceLoginOutcome::StoreFailed,
+            ),
+        ];
+        for (login, stored, expected) in table {
+            let stored_result = match stored {
+                Stored::None => Ok(None),
+                Stored::Some => Ok(Some(Password::new("hunter2"))),
+                Stored::Err => Err(SecretError::KeyringUnavailable {
+                    reason: "no provider".into(),
+                }),
+            };
+            let outcome = spice_login_outcome(login, stored_result);
+            // INV-3: the outcome's Debug never carries the password.
+            assert!(!format!("{outcome:?}").contains("hunter2"));
+            assert_eq!(outcome, expected, "{login:?} with {stored:?}");
+        }
+        // The Ready password is exactly the stored one.
+        match spice_login_outcome(SpiceLoginKind::Password, Ok(Some(Password::new("hunter2")))) {
+            SpiceLoginOutcome::Ready(Some(password)) => assert_eq!(password.expose(), "hunter2"),
+            other => panic!("expected a ready password, got {other:?}"),
+        }
+    }
+
     // ---- INV-3: no status or reason ever carries a password ----
 
     #[test]
@@ -600,20 +1012,22 @@ mod tests {
     fn password_save_never_touches_gamestream() {
         // GameStream feeds carry no saved password: the signal changes
         // nothing, whatever the ids say.
-        assert!(!password_saved_restarts(false, Some("src-1"), "src-1"));
-        assert!(!password_saved_restarts(false, None, "src-1"));
+        assert!(!password_saved_restarts(false, (Some("src-1"), "PC"), ("src-1", "PC")));
+        assert!(!password_saved_restarts(false, (None, "PC"), ("src-1", "PC")));
     }
 
     #[test]
     fn password_save_restarts_the_feed_whose_source_owns_the_id() {
         // The feed's source is the saved one.
-        assert!(password_saved_restarts(true, Some("src-1"), "src-1"));
+        assert!(password_saved_restarts(true, (Some("src-1"), "Old name"), ("src-1", "PC")));
         // A different source's password was saved: leave this feed alone.
-        assert!(!password_saved_restarts(true, Some("src-2"), "src-1"));
+        assert!(!password_saved_restarts(true, (Some("src-2"), "Other"), ("src-1", "PC")));
         // The id was only just assigned by this very save: the capture
         // thread's list has not seen it yet — restart (the caller
         // attaches the id from the signal).
-        assert!(password_saved_restarts(true, None, "src-1"));
+        assert!(password_saved_restarts(true, (None, "PC"), ("src-1", "PC")));
+        // This thread still has the id of a discarded edit.
+        assert!(password_saved_restarts(true, (Some("gone"), "PC"), ("src-1", "PC")));
     }
 
     #[test]
@@ -736,5 +1150,25 @@ mod tests {
         assert!(load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn()).is_err());
         let stores = store_script(Err("no provider".into()), Ok(None));
         assert!(load_password_fallback(SecretStoreKind::Keyring, "abc", stores.load_fn()).is_err());
+    }
+
+    #[test]
+    fn a_saved_password_turns_only_login_parks_into_a_retry() {
+        let lost = session_end_action(None);
+        for (action, expected) in [
+            (DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded), lost.clone()),
+            (DriverFeedAction::Park(NetworkFeedStatus::LoginRefused), lost.clone()),
+            (lost.clone(), lost),
+            (
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+                DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
+            ),
+            (
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+            ),
+        ] {
+            assert_eq!(after_password_saved(action.clone()), expected, "{action:?}");
+        }
     }
 }

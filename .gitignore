@@ -24,3 +24,5 @@ pi-session-*.html
 
 # Agent worktrees
 .claude/worktrees/
+spike-spice/appimage/out/
+spike-spice/appimage/target/

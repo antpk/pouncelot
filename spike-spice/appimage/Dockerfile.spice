@@ -1,0 +1,6 @@
+# Throwaway (ticket 1): the project build image plus spice-gtk, so the probe can be
+# built and linuxdeploy can bundle libspice-client-glib. Same Arch archive snapshot
+# as the base image (the mirrorlist is inherited).
+FROM localhost/pouncelot-build:latest
+RUN pacman -Syu --noconfirm --needed spice-gtk spice-protocol meson ninja \
+    && pacman -Scc --noconfirm

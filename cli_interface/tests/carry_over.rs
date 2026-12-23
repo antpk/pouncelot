@@ -13,9 +13,13 @@ use tempfile::TempDir;
 
 /// Runs `pouncelot <args>` with its home, config and runtime folders in `home`.
 fn pouncelot(home: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_pouncelot"))
-        .args(args)
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pouncelot"));
+    command.args(args).env_clear();
+    // The build image finds the SPICE library through this variable.
+    if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+        command.env("LD_LIBRARY_PATH", path);
+    }
+    command
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("xdg"))
         .env("XDG_RUNTIME_DIR", home)

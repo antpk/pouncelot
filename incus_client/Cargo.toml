@@ -1,0 +1,47 @@
+[package]
+name = "incus_client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Incus source picker (story 1a): reads the Incus client's config.yml and lists its remotes"
+
+[dependencies]
+# Same version as the rest of the workspace uses.
+serde = { version = "1", features = ["derive"] }
+# The maintained serde_yaml fork; the Incus config is plain YAML.
+serde_yaml_ng = "0.10"
+thiserror = "2.0"
+# Address parsing with the same rules the incus command uses (IPv6, default port).
+url = "2"
+log = "0.4"
+# TLS for one Incus server; same version and features as gamestream_client.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The system's trust anchors, for servers without a pinned certificate.
+rustls-native-certs = "0.8"
+# HTTP for the API calls; same version and TLS setup as gamestream_client.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# Reading the server's JSON answers.
+serde_json = "1"
+# The runtime pieces the API calls and the bridge need.
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "sync", "net", "time"] }
+# Keepalive for the console websockets; tokio already uses it.
+socket2 = { version = "0.6", features = ["all"] }
+# The private folder that holds the bridge socket.
+tempfile = "3"
+# Splitting the data websocket for the bridge's two directions.
+futures-util = "0.3"
+# TLS for the console websockets; same ring provider as the HTTP client.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The websocket handshake for a console; the client side only (story 1d).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+# The no_secrets test installs a logger, which needs log's std feature.
+log = { version = "0.4", features = ["std"] }
+# Test certificates and keys for the TLS tests.
+rcgen = "0.13"
+# The fake Incus server (story 1b): its own runtime, TLS and JSON bodies.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+serde_json = "1"
+# Same as gamestream_client: takes our ClientConfig via tls_backend_preconfigured.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
