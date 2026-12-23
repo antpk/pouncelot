@@ -60,7 +60,7 @@ The downloads are not signed, so Windows and macOS warn the first time:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open Pouncelot once and close the warning. Then go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. macOS also asks whether Pouncelot may find devices on the local network: allow it, or no VNC or GameStream computer can be reached.
 
-So far, capture cards work only on Linux. SPICE and Incus are left out on macOS and not tested on Windows.
+So far, capture cards work only on Linux, and SPICE and Incus are not tested on Windows.
 
 If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy it first. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 
