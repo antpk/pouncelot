@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::pem::PemObject;
 
 use fake_incus::{FakeIncus, FakeVm};
-use incus_client::api::{ApiError, Server, VmState};
+use incus_client::api::{list_all, ApiError, Server, Vm, VmState};
 use incus_client::files::{read_remotes, Access, Remote};
 use incus_client::tls::client_config;
 
@@ -256,4 +256,51 @@ async fn server_text_never_reaches_an_error() {
             assert!(!text.contains("SECRET-TEXT"), "the error leaks server text: {text}");
         }
     }
+}
+
+#[test]
+fn list_all_reports_every_remote_with_its_own_outcome() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("web", 103)]);
+    // A port nothing listens on: bound and dropped at once.
+    let dead_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").port()
+    };
+    // Two more remotes; the names sort after "fake", so the order is fixed.
+    let config = fake.dir.path().join("config.yml");
+    let mut text = std::fs::read_to_string(&config).expect("read the config");
+    text.push_str(&format!(
+        "  zeta-dead:\n    addr: https://127.0.0.1:{dead_port}\n    protocol: incus\n    auth_type: tls\n  zeta-oidc:\n    addr: https://127.0.0.1:{port}\n    protocol: incus\n    auth_type: oidc\n",
+        port = fake.port
+    ));
+    std::fs::write(&config, text).expect("write the config");
+    // The pin keeps the dead remote's client config off the system's certificates.
+    std::fs::write(
+        fake.dir.path().join("servercerts").join("zeta-dead.crt"),
+        std::fs::read(fake.dir.path().join("servercerts").join("fake.crt")).expect("read the pin"),
+    )
+    .expect("write the pin");
+    let listed = list_all(fake.dir.path()).expect("the list");
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].0.name, "fake");
+    assert_eq!(
+        listed[0].1,
+        Some(Ok(vec![Vm {
+            name: "web".to_owned(),
+            project: "default".to_owned(),
+            state: VmState::Running,
+        }]))
+    );
+    assert_eq!(listed[1].0.name, "zeta-dead");
+    assert_eq!(listed[1].1, Some(Err(ApiError::Unreachable)));
+    assert_eq!(listed[2].0.name, "zeta-oidc");
+    assert_eq!(listed[2].1, None);
+}
+
+#[test]
+fn list_all_of_an_empty_folder_is_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let listed = list_all(dir.path()).expect("the list");
+    assert!(listed.is_empty());
 }

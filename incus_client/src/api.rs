@@ -2,16 +2,17 @@
 //! machines (epic-spice-sources, story 1c, task 1c-1; plan rows N4,
 //! N5). A [`Server`] is built from a [`files::Remote`] and the
 //! client's TLS files; [`Server::list_vms`] asks for the instance
-//! list. Every failure is an [`ApiError`] with a fixed text: no
-//! server answer, address or library text ever reaches an error or a
-//! log. Only reading calls are made here, never a change.
+//! list; [`list_all`] lists the machines of every server set up on
+//! this computer (task 1c-2). Every failure is an [`ApiError`] with a
+//! fixed text: no server answer, address or library text ever reaches
+//! an error or a log. Only reading calls are made here, never a change.
 
 use std::path::Path;
 use std::time::Duration;
 
 use url::Url;
 
-use crate::files::{Access, Remote};
+use crate::files::{read_remotes, Access, FilesError, Remote};
 use crate::tls;
 
 /// The largest body read from a server, in bytes; more is a protocol
@@ -219,6 +220,43 @@ impl Server {
         }
         Ok((status, bytes))
     }
+}
+
+/// Lists the virtual machines of every Incus server set up on this
+/// computer (task 1c-2). Each remote comes back with its list; `None`
+/// marks a remote that cannot be used, and one server failing never
+/// hides the others. An ordinary function, for a worker thread.
+// The nested result is the shape the plan asks for; a type alias would
+// hide it from callers.
+#[allow(clippy::type_complexity)]
+pub fn list_all(
+    dir: &Path,
+) -> Result<Vec<(Remote, Option<Result<Vec<Vm>, ApiError>>)>, FilesError> {
+    let remotes = read_remotes(dir)?;
+    // One current-thread runtime for every server; one that cannot be
+    // built makes each usable remote Unreachable.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
+    let mut out = Vec::with_capacity(remotes.len());
+    for remote in remotes {
+        let vms = match &remote.access {
+            Access::Unusable(_) => None,
+            Access::Usable { .. } => {
+                let answer = match runtime.as_ref() {
+                    None => Err(ApiError::Unreachable),
+                    Some(runtime) => runtime.block_on(async {
+                        let server = Server::new(dir, &remote)?;
+                        server.list_vms().await
+                    }),
+                };
+                Some(answer)
+            }
+        };
+        out.push((remote, vms));
+    }
+    Ok(out)
 }
 
 /// Maps a transport failure to the fixed error: a certificate problem
