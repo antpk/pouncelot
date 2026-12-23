@@ -449,6 +449,7 @@ mod tests {
         by_id_dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_device_state_by_id_relative_symlink_connected() {
         let dir = TempDir::new().unwrap();
@@ -472,6 +473,7 @@ mod tests {
         assert_eq!(mapping.state(), DeviceState::Connected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_device_state_by_id_dangling_symlink_disconnected() {
         let dir = TempDir::new().unwrap();
@@ -489,6 +491,7 @@ mod tests {
         assert_eq!(mapping.state(), DeviceState::Disconnected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_enumerate_devices_in_accepts_index0_rejects_index1() {
         let dir = TempDir::new().unwrap();

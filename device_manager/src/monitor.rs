@@ -853,6 +853,7 @@ mod tests {
     // by-id transition tests (auto-rebind without video_node)
     // ============================================================
 
+    #[cfg(unix)]
     #[test]
     fn test_scan_rebind_without_video_node_still_notifies() {
         let dir = TempDir::new().unwrap();

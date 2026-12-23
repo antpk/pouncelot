@@ -587,27 +587,35 @@ mod tests {
     // Story 9.2 review P: the password-save retry at capture-loop level
     // ------------------------------------------------------------------
 
-    /// Restores `$XDG_CONFIG_HOME` when the test ends (even on panic): the
-    /// file secret store resolves through it, and the variable is
+    /// The variables that move the settings folder: the first on Linux, the
+    /// second elsewhere.
+    const FOLDER_VARS: [&str; 2] = ["XDG_CONFIG_HOME", "POUNCELOT_HOME"];
+
+    /// Restores [`FOLDER_VARS`] when the test ends (even on panic): the
+    /// file secret store resolves through them, and the variables are
     /// process-wide (tests run single-threaded).
     struct XdgGuard {
-        saved: Option<String>,
+        saved: [Option<std::ffi::OsString>; 2],
     }
 
     impl XdgGuard {
-        /// Point `$XDG_CONFIG_HOME` at `dir` for the duration.
+        /// Point the settings folder at `dir` for the duration.
         fn set(dir: &std::path::Path) -> Self {
-            let saved = std::env::var("XDG_CONFIG_HOME").ok();
-            std::env::set_var("XDG_CONFIG_HOME", dir);
+            let saved = FOLDER_VARS.map(|name| std::env::var_os(name));
+            for name in FOLDER_VARS {
+                std::env::set_var(name, dir);
+            }
             Self { saved }
         }
     }
 
     impl Drop for XdgGuard {
         fn drop(&mut self) {
-            match &self.saved {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            for (name, saved) in FOLDER_VARS.iter().zip(&self.saved) {
+                match saved {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
     }

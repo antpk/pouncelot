@@ -491,7 +491,9 @@ fn write_file_map(
         })
 }
 
-#[cfg(test)]
+// Linux only for now: the file store refuses to work without private files,
+// and `$XDG_CONFIG_HOME` keeps these tests away from the real settings only here.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use rand::RngCore;

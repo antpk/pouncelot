@@ -348,6 +348,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn reload_returns_same_identity_without_rewriting() -> TestResult {
         use std::os::unix::fs::MetadataExt;
@@ -380,6 +381,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn corrupt_files_are_errors_and_are_not_replaced() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -426,6 +428,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn pinned_cert_round_trip() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -448,6 +451,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn forget_host_removes_only_that_pin() -> TestResult {
         let dir = tempfile::tempdir()?;

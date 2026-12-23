@@ -985,6 +985,7 @@ mod tests {
         assert!(!dir.path().join("config.yaml.tmp").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn save_config_to_unwritable_path_fails_and_leaves_original_untouched() {
         let dir = tempfile::TempDir::new().expect("tempdir");

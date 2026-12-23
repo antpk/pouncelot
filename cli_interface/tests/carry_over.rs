@@ -1,7 +1,9 @@
 //! Runs the real binary against temporary folders to check *when* settings are
 //! carried over from Project X: before the config folder is created and before
 //! `pair` loads the client identity. The copy itself is tested in
-//! `device_manager::app_paths`.
+//! `device_manager`. Linux only: Project X never ran elsewhere, and other
+//! systems ignore these variables, so the test would reach the real settings.
+#![cfg(target_os = "linux")]
 
 use std::error::Error;
 use std::fs;

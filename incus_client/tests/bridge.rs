@@ -1,6 +1,7 @@
 //! Bridge tests (story 2, tasks 2a and 2b) against the fake server;
 //! nothing here ever touches a real Incus server or the real config
-//! folder.
+//! folder. The bridge exists on Unix only.
+#![cfg(unix)]
 
 mod fake_incus;
 
