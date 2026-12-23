@@ -28,7 +28,7 @@ Asked for by the owner on 2026-12-23: GitHub Actions builds the download for eac
 
 ## Progress (2026-12-23)
 
-- 5.1: built; runs in containers of all named systems. Open: the owner's check on my-desktop (card, sound, GameStream, SPICE).
+- 5.1: built; runs in containers of all named systems. GitHub's AppImage checked by the owner on my-desktop (asked to try card, sound, KVM, GameStream, SPICE or Incus, and VNC): "that all seems to work". Done.
 - 5.2: GitHub's zip starts in the `w11` VM. The job takes about 14 minutes.
 - 5.3: GitHub builds the app for Apple processors and runs 1,747 tests there, all passed, the drawing tests on the Mac's own graphics. The job takes about 6 minutes, which count as 60. Open: the friend's test.
 - Two traps in the Mac test script, both now failures: no test programs found, and drawing tests that skip themselves without a graphics device.
