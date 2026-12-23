@@ -28,3 +28,9 @@ pi-session-*.html
 .claude/worktrees/
 spike-spice/appimage/out/
 spike-spice/appimage/target/
+
+# Personal editor and agent settings
+.vscode/
+.pi/
+opencode.json*
+AGENTS.local.md

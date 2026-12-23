@@ -1,0 +1,184 @@
+# Configuration
+
+[Back to the README](../README.md)
+
+The easiest way to configure Pouncelot is in the app itself:
+
+1. Start Pouncelot with no config file. The **welcome screen** lets you tick detected capture cards and add remote PCs (Sunshine/GameStream, VNC or SPICE). Click **Save and start** to write `config.yaml` and restart.
+2. Press **`F12`** (or click **Settings** on the top bar) anytime to add, edit, disable or remove sources and adjust global options.
+
+If you prefer editing YAML by hand:
+
+```bash
+# Write a sample config (never overwrites an existing file);
+# replace the example device in it with your own
+pouncelot --generate-config
+
+# Or copy the template from the repo (Linux)
+mkdir -p ~/.config/pouncelot
+cp sample_config.yaml ~/.config/pouncelot/config.yaml
+```
+
+## File Locations
+
+| Item | Linux | Windows | macOS |
+|---|---|---|---|
+| `config.yaml`, `state.yaml` | `~/.config/pouncelot/` | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
+| `gamestream/`, `secrets.yaml`, `telemetry.jsonl` | `$XDG_CONFIG_HOME/pouncelot/` (default `~/.config/pouncelot/`) | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
+| Cache | `$XDG_CACHE_HOME/pouncelot/` | `%LOCALAPPDATA%\Pouncelot\cache\` | `~/Library/Application Support/pouncelot/cache/` |
+| Device locks | `$XDG_RUNTIME_DIR/project-x/claims` (or `/tmp/project-x-<uid>/claims`) | `%TEMP%\pouncelot\claims\` | `~/Library/Application Support/pouncelot/claims/` |
+
+On Windows and macOS, `POUNCELOT_HOME` (full path) moves all of these into one folder. It is ignored on Linux.
+
+## Upgrading from Project X
+
+- On Linux, if only `~/.config/project-x/` (or the same folder in `$XDG_CONFIG_HOME`) exists at first start, Pouncelot copies `config.yaml`, `state.yaml` and `gamestream/` into `~/.config/pouncelot/`. (`telemetry.jsonl` and `secrets.yaml` are not copied.)
+- The old folder is left untouched, and afterwards the two folders are independent. If the copy fails, Pouncelot exits with an error.
+- The old `PROJECT_X_*` names still work for `CONFIG`, `MOCK`, `LIVE_SOURCES` and `STARTUP_BENCHMARK`, though `POUNCELOT_*` wins.
+- Device locks deliberately keep the `project-x` folder name so old and new copies see each other's locks.
+
+## Configuration Reference
+
+All fields have defaults unless marked required. Most sections reject unknown fields (`deny_unknown_fields`); `devices[]` keeps unknown keys so a config from a newer version can round-trip safely.
+
+### `devices`
+
+Every entry needs a unique (case-sensitive) `name` and **exactly one** source: `by_id`, `gamestream`, `vnc` or `spice`.
+
+Common fields:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | Display name, unique across sources (case-sensitive) |
+| `id` | string | none | Stable unique ID used as the password-store key; generated when a password is first saved |
+| `enabled` | bool | `true` | `false` hides the source from `F2`, number keys and cycling while keeping its settings |
+| `kvm` | object | none | Input forwarding settings (omitted = view-only) |
+
+**Capture card (`by_id`, Linux only):**
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `by_id` | string | required | `/dev/v4l/by-id/` symlink path |
+| `video_node` | string | none | Optional `/dev/videoN` that is used instead of `by_id`, which is still required |
+| `preferred_format` | enum | `nv12` | `nv12`, `yuyv` (alias `yuy2`), `mjpeg` (alias `mjpg`) |
+| `target_resolution` | string or map | `1920x1080` | `"WxH"` or `{ width, height }`, both > 0 |
+| `target_fps` | int | `60` | `1`–`240` |
+| `yuv_color_range` | enum | `full` | `full` or `limited` |
+| `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
+| `brightness_offset` | float | none | Brightness correction, read from the first active source only |
+| `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first active source only |
+| `audio_enabled` | bool | none (treated as `true`) | Per-device audio capture toggle |
+| `audio_input_device` | string | none | ALSA device name (auto-detected if omitted) |
+| `controls` | object | none | Optional `brightness`, `contrast`, `saturation`, `hue` (integers) |
+
+**`gamestream`:**
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `host` | string | required | Hostname or IP address |
+| `port` | int | `47989` | `6`–`65535` (HTTPS port is `port - 5`) |
+| `app` | string | `"Desktop"` | Default app to launch |
+| `apps` | list of strings | `[]` | Menu filter/order; empty shows all host apps |
+| `resolution` | string or map | `1920x1080` | `"WxH"` or `{ width, height }`, both > 0 |
+| `fps` | int | `60` | `1`–`240` |
+| `bitrate_kbps` | int | `20000` | `> 0` |
+| `codec` | enum | `auto` | `auto`, `h264`, `hevc`, `av1` |
+
+**`vnc`:** (passwords are never stored in YAML; save them in **Settings > Sources**)
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `host` | string | required | Hostname or IP address |
+| `port` | int | `5900` | `1`–`65535` |
+| `login` | enum | `none` | `none`, `password`, `apple` |
+| `user` | string | `""` | Required when `login: apple`; ignored otherwise |
+
+**`spice`:** (passwords are never stored in YAML; save them in **Settings > Sources**)
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `host` | string | required* | Hostname or IP address |
+| `port` | int | none | Plain TCP port (`1`–`65535`); set `port`, `tls_port`, or both |
+| `tls_port` | int | none | TLS port (`1`–`65535`); preferred when both are set |
+| `ca_file` | string | none | Absolute path to a PEM CA file; requires `tls_port` |
+| `login` | enum | `none` | `none` or `password` |
+| `incus` | object | none | `{ remote, project, instance }` (`project` defaults to `"default"`). Cannot be combined with `host`, `port`, `tls_port`, `ca_file` or `login`. |
+
+\* Not used when `incus` is set.
+
+**`kvm` (per device):**
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `enabled` | bool | `false` | Enables keyboard/mouse forwarding |
+| `serial_port` | string | none | CH9329 serial path (Linux capture cards only). Without it, `/dev/ttyUSB<number of the source, from 0>` is tried |
+| `baud_rate` | int | `9600` | `9600`, `19200`, `38400`, `57600`, `115200` |
+| `toggle_window` | float | `1.0` | `0.1`–`10.0` seconds (alias `toggle_window_sec`); used only by `triple_right_ctrl`, read from the first active source only |
+| `default_mode` | string | `"relative"` | `"relative"` or `"absolute"` |
+| `keyboard_release_delay_ms` | int | `1` | No effect any more; kept so that old files still load |
+
+### `window`
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `title` | string | `""` | Empty means `"Pouncelot"` |
+| `width` | int | `1920` | Must be `> 0` |
+| `height` | int | `1080` | Must be `> 0` |
+| `x`, `y` | int | `0`, `0` | Window position |
+| `monitor_index` | int | `null` | `null` = primary monitor |
+| `decorationless` | bool | `true` | Hide title bar and borders |
+| `transparent` | bool | `false` | Transparent window background |
+| `resizable` | bool | `false` | Allow resizing |
+| `screenshot_directory` | string | `null` | `null` = `/tmp` on Linux, system temp dir elsewhere |
+
+### `input`
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `feed_menu_key` | string | `"F2"` | Opens/closes the feeds list |
+| `app_menu_key` | string | `"F3"` | Opens/closes the apps list (GameStream) |
+| `settings_key` | string | `"F12"` | Opens/closes the settings panel |
+| `fullscreen_key` | string | `"F"` | Toggles full screen (gives way if taken by an older binding or number key) |
+| `cursor_dot` | bool | `true` | Show a fading dot when the system cursor is hidden |
+| `cursor_dot_in_kvm` | bool | `true` | Show the dot while controlling a target |
+| `kvm_gesture` | enum | `hold_right_ctrl` | `hold_right_ctrl`, `hold_mouse_buttons`, `triple_right_ctrl` |
+| `kvm_hold_seconds` | float | `1.0` | `0.3`–`5.0` seconds for hold-to-control and hold `Esc`/`Q` to quit |
+| `numeric_keys` | object | `enabled: true` | `mapping` defaults to `"0"`→`0` .. `"9"`→`9` |
+| `cycling` | object | `enabled: true` | `next_key: "Tab"`, `prev_key: "Shift+Tab"` |
+| `edge_detection` | object | `enabled: true` | `sensitivity: 20`, `edges: [top, bottom, left, right]`, `trigger_action: "sidebar"`. Only `sensitivity` has an effect |
+| `pulse_confirmation` | object | `enabled: true` | `duration_ms: 300`, `color: "cyan"`. No effect yet |
+
+Hotkey bindings take an optional single modifier (`Shift`, `Ctrl`/`Control`, `Alt`, `Meta`/`Super`) plus one key name from: `Tab`, `Escape`, `Enter`/`Return`, `Space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `Backspace`, `F1`–`F12`, `F`. Duplicates fail validation (except the default `fullscreen_key`, which disables itself if taken).
+
+### `pipeline`
+
+| Field | Type | Default | Allowed values |
+|---|---|---|---|
+| `fps` | int | `60` | `1`–`120` |
+| `buffer_count` | int | `4` | `1`–`64` |
+| `latency_target_ms` | int | `15` | `1`–`100` |
+
+### `audio`
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `enabled` | bool | `true` | Global audio switch (overrides per-device settings when `false`) |
+| `sample_rate` | int | `48000` | `8000`–`192000` |
+| `channels` | int | `2` | `1`–`8` |
+| `capture_latency_ms` | int | `20` | `2`–`100` |
+| `output_device` | string | `null` | Output device name (`null` = system default) |
+| `per_device` | map | `{}` | Map of device name → `{ audio_enabled, audio_input_device, sample_rate }` |
+
+### `monitor`
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `poll_interval_ms` | int | `1000` | How often capture cards are looked for; must be `> 0`. The sample files set `2000`. |
+
+### `secrets`
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `store` | enum | `keyring` | `keyring` (Secret Service on Linux, Credential Manager on Windows, login keychain on macOS) or `file` (`secrets.yaml` in the config folder) |
+
+`secrets:` is omitted from saved YAML while it stays at its default.

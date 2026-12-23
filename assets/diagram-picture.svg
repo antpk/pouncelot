@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="t d">
+<title id="t">The path of a picture</title>
+<desc id="d">GameStream and NV12 or YUYV cards deliver separate brightness and colour, converted to RGB by a shader. VNC, SPICE, Incus and other card formats arrive as RGBA. Both wait in a slot for one picture.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",Helvetica,Arial,sans-serif;fill:#E2E8F0}
+.bg{fill:#0F172A}.panel{fill:#162032;stroke:#2B3A52}.card{fill:#1E293B;stroke:#334155}.tick{fill:#2DD4BF}.tick2{fill:#FBBF24}.tick3{fill:#38BDF8}
+.win{fill:#0B1220}.edge{fill:none;stroke:#2DD4BF;stroke-width:2}.bar{fill:#1E293B}.pill{fill:#0F172A;stroke:#FBBF24;stroke-width:1.5}
+.good{fill:#0F3D3E;stroke:#2DD4BF;stroke-width:1.5}.blue{fill:#12344D;stroke:#38BDF8;stroke-width:1.5}.slow{fill:#3B2A14;stroke:#F59E0B;stroke-width:1.5}
+.h1{font-size:25px;font-weight:700}.h2{font-size:19px;font-weight:650}.h3{font-size:16px;font-weight:650}.sub{font-size:14px;fill:#B3C0D3}
+.lab{font-size:13px;font-weight:700;letter-spacing:1.4px;fill:#94A3B8}.teal{font-size:15px;font-weight:650;fill:#5EEAD4}.amb{font-size:16px;font-weight:650;fill:#FCD34D}
+.pic{fill:none;stroke:#2DD4BF;stroke-width:3}.inp{fill:none;stroke:#FBBF24;stroke-width:3;stroke-dasharray:2 8;stroke-linecap:round}.cmd{fill:none;stroke:#38BDF8;stroke-width:3}</style>
+<defs><marker id="pic" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#2DD4BF"/></marker><marker id="inp" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#FBBF24"/></marker><marker id="cmd" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#38BDF8"/></marker></defs>
+<rect x="0" y="0" width="1200" height="620" rx="24" class="bg"/>
+<text x="40" y="54" class="h1" text-anchor="start">The path of a picture</text>
+<text x="40" y="104" class="lab" text-anchor="start">COMES IN AS</text>
+<text x="440" y="104" class="lab" text-anchor="start">BECOMES</text>
+<text x="790" y="104" class="lab" text-anchor="start">ON THE GRAPHICS CARD</text>
+<rect x="40" y="124" width="240" height="58" rx="12" class="card"/>
+<rect x="40" y="136" width="5" height="34" rx="2" class="tick"/>
+<text x="58" y="149" class="h3" text-anchor="start">GameStream</text>
+<text x="58" y="169" class="sub" text-anchor="start">H.264, HEVC or AV1</text>
+<path d="M280 153.0 C356.0 153.0 356.0 210 432 210" class="pic"/>
+<text x="292" y="127.0" class="sub" text-anchor="start">FFmpeg</text>
+<text x="292" y="145.0" class="sub" text-anchor="start">decodes</text>
+<rect x="40" y="204" width="240" height="58" rx="12" class="card"/>
+<rect x="40" y="216" width="5" height="34" rx="2" class="tick"/>
+<text x="58" y="229" class="h3" text-anchor="start">Card with NV12</text>
+<text x="58" y="249" class="sub" text-anchor="start">already in the right shape</text>
+<path d="M280 233.0 C356.0 233.0 356.0 210 432 210" class="pic" marker-end="url(#pic)"/>
+<rect x="40" y="284" width="240" height="58" rx="12" class="card"/>
+<rect x="40" y="296" width="5" height="34" rx="2" class="tick"/>
+<text x="58" y="309" class="h3" text-anchor="start">Card with YUYV</text>
+<text x="58" y="329" class="sub" text-anchor="start">colour mixed in</text>
+<path d="M280 313.0 C356.0 313.0 356.0 210 432 210" class="pic"/>
+<text x="292" y="333.0" class="sub" text-anchor="start">split apart</text>
+<rect x="40" y="409" width="240" height="58" rx="12" class="card"/>
+<rect x="40" y="421" width="5" height="34" rx="2" class="tick"/>
+<text x="58" y="434" class="h3" text-anchor="start">VNC, SPICE, Incus</text>
+<text x="58" y="454" class="sub" text-anchor="start">full colour</text>
+<path d="M280 438.0 C356.0 438.0 356.0 455 432 455" class="pic" marker-end="url(#pic)"/>
+<rect x="40" y="489" width="240" height="58" rx="12" class="slow"/>
+<rect x="40" y="501" width="5" height="34" rx="2" class="tick2"/>
+<text x="58" y="514" class="h3" text-anchor="start">Card with anything else</text>
+<text x="58" y="534" class="sub" text-anchor="start">the slow way round</text>
+<path d="M280 518.0 C356.0 518.0 356.0 455 432 455" class="pic"/>
+<text x="292" y="538.0" class="sub" text-anchor="start">swscale,</text>
+<text x="292" y="556.0" class="sub" text-anchor="start">on the processor</text>
+<rect x="440" y="171" width="190" height="78" rx="12" class="good"/>
+<text x="458" y="196" class="h3" text-anchor="start">Y + UV</text>
+<text x="458" y="216" class="sub" text-anchor="start">brightness and</text>
+<text x="458" y="236" class="sub" text-anchor="start">colour apart</text>
+<rect x="440" y="416" width="190" height="78" rx="12" class="blue"/>
+<text x="458" y="441" class="h3" text-anchor="start">RGBA8</text>
+<text x="458" y="461" class="sub" text-anchor="start">every pixel</text>
+<text x="458" y="481" class="sub" text-anchor="start">complete</text>
+<rect x="676" y="124" width="72" height="402" rx="20" class="pill"/>
+<text x="712" y="226" class="amb" text-anchor="middle">newest</text>
+<text x="712" y="248" class="amb" text-anchor="middle">one</text>
+<text x="712" y="318" class="sub" text-anchor="middle">room</text>
+<text x="712" y="338" class="sub" text-anchor="middle">for 1</text>
+<text x="712" y="400" class="sub" text-anchor="middle">unread?</text>
+<text x="712" y="420" class="sub" text-anchor="middle">gets</text>
+<text x="712" y="440" class="sub" text-anchor="middle">replaced</text>
+<path d="M630 210 H668" class="pic" marker-end="url(#pic)"/>
+<path d="M630 455 H668" class="pic" marker-end="url(#pic)"/>
+<path d="M748 210 H782" class="pic" marker-end="url(#pic)"/>
+<path d="M748 455 H782" class="pic" marker-end="url(#pic)"/>
+<rect x="790" y="132" width="160" height="58" rx="12" class="good"/>
+<text x="808" y="157" class="h3" text-anchor="start">2 textures</text>
+<text x="808" y="177" class="sub" text-anchor="start">R8 and Rg8</text>
+<rect x="790" y="224" width="160" height="58" rx="12" class="good"/>
+<text x="808" y="249" class="h3" text-anchor="start">Shader</text>
+<text x="808" y="269" class="sub" text-anchor="start">YUV to RGB</text>
+<path d="M870 190 V216" class="pic" marker-end="url(#pic)"/>
+<rect x="790" y="426" width="160" height="58" rx="12" class="blue"/>
+<text x="808" y="451" class="h3" text-anchor="start">1 texture</text>
+<text x="808" y="471" class="sub" text-anchor="start">Rgba8Unorm</text>
+<path d="M950 253 C967.0 253 967.0 300 984 300" class="pic" marker-end="url(#pic)"/>
+<path d="M950 455 C967.0 455 967.0 370 984 370" class="pic" marker-end="url(#pic)"/>
+<rect x="992" y="236" width="180" height="200" rx="12" class="win"/>
+<rect x="992" y="236" width="180" height="26" rx="12" class="bar"/>
+<rect x="992" y="250" width="180" height="12" rx="0" class="bar"/>
+<rect x="992" y="236" width="180" height="200" rx="12" class="edge"/>
+<svg x="1034.0" y="278" width="96" height="96" viewBox="0 0 128 128">
+  
+  <defs>
+    <clipPath id="pouncelot-head"><path d="M13 13 L45 31 Q64 26 83 31 L115 13 Q117 42 108 60 Q106 95 64 99 Q22 95 20 60 Q11 42 13 13Z"/></clipPath>
+    <clipPath id="pouncelot-tile"><rect width="128" height="128" rx="28"/></clipPath>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0D9488"/>
+  
+  <g clip-path="url(#pouncelot-tile)">
+    <path d="M16 132 Q20 96 64 92 Q108 96 112 132Z" fill="#111827"/>
+    <path d="M36 132 Q40 96 64 92 Q88 96 92 132Z" fill="#fff"/>
+  </g>
+  
+  <path d="M13 13 L45 31 Q64 26 83 31 L115 13 Q117 42 108 60 Q106 95 64 99 Q22 95 20 60 Q11 42 13 13Z" fill="#111827"/>
+  <g clip-path="url(#pouncelot-head)">
+    <path d="M67 31 Q61 46 55 61 Q47 70 14 75 V128 H114 V75 Q81 70 74 61 Q71 46 67 31Z" fill="#fff"/>
+    <path d="M20 20 L41 33 Q30 38 24 48 Q19 34 20 20Z M108 20 L87 33 Q98 38 104 48 Q109 34 108 20Z" fill="#334155"/>
+  </g>
+  
+  <ellipse cx="41" cy="55" rx="10.5" ry="9.5" fill="#D6D46A"/>
+  <ellipse cx="88" cy="55" rx="10.5" ry="9.5" fill="#D6D46A"/>
+  <ellipse cx="42" cy="55" rx="5" ry="8" fill="#111827"/>
+  <ellipse cx="87" cy="55" rx="5" ry="8" fill="#111827"/>
+  <circle cx="44.5" cy="51.5" r="2" fill="#fff"/>
+  <circle cx="89.5" cy="51.5" r="2" fill="#fff"/>
+  
+  <path d="M56 71 Q64 68 72 71 Q70 78 64 80 Q58 78 56 71Z" fill="#F29CA3"/>
+  <path d="M64 80 V84 M64 84 Q60 91 51 88 M64 84 Q68 91 77 88" fill="none" stroke="#111827" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M42 98 Q64 103 86 98" fill="none" stroke="#CBD5E1" stroke-width="2"/>
+  
+  <path d="M24 78 Q14 75 4 77 M24 83 Q14 84 5 89 M104 78 Q114 75 124 77 M104 83 Q114 84 123 89 M42 42 Q38 28 30 19 M46 41 Q44 27 38 17 M87 42 Q91 28 99 19 M83 41 Q85 27 91 17" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
+  
+  <path d="M64 111 L44 102 Q40 111 44 121Z M64 111 L84 102 Q88 111 84 121Z" fill="#0D9488" stroke="#111827" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="64" cy="111.5" r="5.5" fill="#0D9488" stroke="#111827" stroke-width="3"/>
+</svg>
+<text x="1082.0" y="420" class="sub" text-anchor="middle">menus on top</text>
+<text x="40" y="592" class="sub" text-anchor="start">Teal is the usual way for video. Orange costs processor time, so it is only used when a card offers nothing better.</text>
+</svg>

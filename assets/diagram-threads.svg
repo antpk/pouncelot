@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" role="img" aria-labelledby="t d">
+<title id="t">Who does what: the threads</title>
+<desc id="d">The source drivers, the capture thread and the main thread run side by side. The capture thread hands the newest picture to the main thread; the main thread sends commands back. Helpers do everything slow.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",Helvetica,Arial,sans-serif;fill:#E2E8F0}
+.bg{fill:#0F172A}.panel{fill:#162032;stroke:#2B3A52}.card{fill:#1E293B;stroke:#334155}.tick{fill:#2DD4BF}.tick2{fill:#FBBF24}.tick3{fill:#38BDF8}
+.win{fill:#0B1220}.edge{fill:none;stroke:#2DD4BF;stroke-width:2}.bar{fill:#1E293B}.pill{fill:#0F172A;stroke:#FBBF24;stroke-width:1.5}
+.good{fill:#0F3D3E;stroke:#2DD4BF;stroke-width:1.5}.blue{fill:#12344D;stroke:#38BDF8;stroke-width:1.5}.slow{fill:#3B2A14;stroke:#F59E0B;stroke-width:1.5}
+.h1{font-size:25px;font-weight:700}.h2{font-size:19px;font-weight:650}.h3{font-size:16px;font-weight:650}.sub{font-size:14px;fill:#B3C0D3}
+.lab{font-size:13px;font-weight:700;letter-spacing:1.4px;fill:#94A3B8}.teal{font-size:15px;font-weight:650;fill:#5EEAD4}.amb{font-size:16px;font-weight:650;fill:#FCD34D}
+.pic{fill:none;stroke:#2DD4BF;stroke-width:3}.inp{fill:none;stroke:#FBBF24;stroke-width:3;stroke-dasharray:2 8;stroke-linecap:round}.cmd{fill:none;stroke:#38BDF8;stroke-width:3}</style>
+<defs><marker id="pic" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#2DD4BF"/></marker><marker id="inp" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#FBBF24"/></marker><marker id="cmd" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#38BDF8"/></marker></defs>
+<rect x="0" y="0" width="1200" height="680" rx="24" class="bg"/>
+<text x="40" y="54" class="h1" text-anchor="start">Who does what: the threads</text>
+<rect x="28" y="84" width="350" height="356" rx="20" class="panel"/>
+<text x="48" y="118" class="lab" text-anchor="start">SOURCE, ONE AT A TIME</text>
+<rect x="48" y="132" width="310" height="58" rx="12" class="card"/>
+<rect x="48" y="144" width="5" height="34" rx="2" class="tick"/>
+<text x="66" y="157" class="h3" text-anchor="start">Capture card</text>
+<text x="66" y="177" class="sub" text-anchor="start">V4L2, read by the capture thread itself</text>
+<rect x="48" y="206" width="310" height="58" rx="12" class="card"/>
+<rect x="48" y="218" width="5" height="34" rx="2" class="tick"/>
+<text x="66" y="231" class="h3" text-anchor="start">VNC thread</text>
+<text x="66" y="251" class="sub" text-anchor="start">vnc-rs</text>
+<rect x="48" y="280" width="310" height="58" rx="12" class="card"/>
+<rect x="48" y="292" width="5" height="34" rx="2" class="tick"/>
+<text x="66" y="305" class="h3" text-anchor="start">SPICE thread</text>
+<text x="66" y="325" class="sub" text-anchor="start">GLib; Incus comes in through a bridge</text>
+<rect x="48" y="354" width="310" height="58" rx="12" class="card"/>
+<rect x="48" y="366" width="5" height="34" rx="2" class="tick"/>
+<text x="66" y="379" class="h3" text-anchor="start">GameStream threads</text>
+<text x="66" y="399" class="sub" text-anchor="start">moonlight-common-c</text>
+<path d="M358 161.0 C415.0 161.0 415.0 262 472 262" class="pic" marker-end="url(#pic)"/>
+<path d="M358 235.0 C415.0 235.0 415.0 262 472 262" class="pic"/>
+<path d="M358 309.0 C415.0 309.0 415.0 262 472 262" class="pic"/>
+<path d="M358 383.0 C415.0 383.0 415.0 262 472 262" class="pic"/>
+<rect x="480" y="84" width="270" height="356" rx="20" class="panel"/>
+<text x="500" y="118" class="lab" text-anchor="start">CAPTURE THREAD</text>
+<rect x="500" y="132" width="230" height="58" rx="12" class="blue"/>
+<text x="518" y="157" class="h3" text-anchor="start">Starts the source</text>
+<text x="518" y="177" class="sub" text-anchor="start">reconnects network ones</text>
+<rect x="500" y="206" width="230" height="58" rx="12" class="blue"/>
+<text x="518" y="231" class="h3" text-anchor="start">Decodes and prepares</text>
+<text x="518" y="251" class="sub" text-anchor="start">FFmpeg, buffer pools</text>
+<rect x="500" y="280" width="230" height="58" rx="12" class="blue"/>
+<text x="518" y="305" class="h3" text-anchor="start">Replaces old pictures</text>
+<text x="518" y="325" class="sub" text-anchor="start">never queues, never blocks</text>
+<text x="500" y="378" class="sub" text-anchor="start">Slow steps are fine here:</text>
+<text x="500" y="398" class="sub" text-anchor="start">the window keeps going.</text>
+<rect x="902" y="84" width="270" height="356" rx="20" class="panel"/>
+<text x="922" y="118" class="lab" text-anchor="start">MAIN THREAD</text>
+<rect x="922" y="132" width="230" height="58" rx="12" class="good"/>
+<text x="940" y="157" class="h3" text-anchor="start">winit</text>
+<text x="940" y="177" class="sub" text-anchor="start">window, keyboard, mouse</text>
+<rect x="922" y="206" width="230" height="58" rx="12" class="good"/>
+<text x="940" y="231" class="h3" text-anchor="start">wgpu</text>
+<text x="940" y="251" class="sub" text-anchor="start">draws the picture</text>
+<rect x="922" y="280" width="230" height="58" rx="12" class="good"/>
+<text x="940" y="305" class="h3" text-anchor="start">egui</text>
+<text x="940" y="325" class="sub" text-anchor="start">menus and settings</text>
+<text x="922" y="378" class="sub" text-anchor="start">Nothing slow is allowed</text>
+<text x="922" y="398" class="sub" text-anchor="start">here: no disk, no network.</text>
+<path d="M750 236 H894" class="pic" marker-end="url(#pic)"/>
+<text x="822" y="202" class="teal" text-anchor="middle">newest picture</text>
+<text x="822" y="222" class="sub" text-anchor="middle">room for just 1</text>
+<path d="M902 316 H758" class="cmd" marker-end="url(#cmd)"/>
+<text x="826" y="344" class="sub" text-anchor="middle">switch source,</text>
+<text x="826" y="362" class="sub" text-anchor="middle">start an app</text>
+<rect x="28" y="464" width="1144" height="188" rx="20" class="panel"/>
+<text x="48" y="498" class="lab" text-anchor="start">HELPERS, EACH ON ITS OWN THREAD</text>
+<rect x="48" y="514" width="212" height="78" rx="12" class="card"/>
+<rect x="48" y="526" width="5" height="54" rx="2" class="tick3"/>
+<text x="66" y="539" class="h3" text-anchor="start">Device monitor</text>
+<text x="66" y="559" class="sub" text-anchor="start">notices capture cards</text>
+<text x="66" y="579" class="sub" text-anchor="start">plugged in or out</text>
+<rect x="270" y="514" width="212" height="78" rx="12" class="card"/>
+<rect x="270" y="526" width="5" height="54" rx="2" class="tick3"/>
+<text x="288" y="539" class="h3" text-anchor="start">Settings and state</text>
+<text x="288" y="559" class="sub" text-anchor="start">saves files and</text>
+<text x="288" y="579" class="sub" text-anchor="start">notices changes</text>
+<rect x="492" y="514" width="212" height="78" rx="12" class="card"/>
+<rect x="492" y="526" width="5" height="54" rx="2" class="tick3"/>
+<text x="510" y="539" class="h3" text-anchor="start">CH9329 worker</text>
+<text x="510" y="559" class="sub" text-anchor="start">types and clicks over</text>
+<text x="510" y="579" class="sub" text-anchor="start">the serial port</text>
+<rect x="714" y="514" width="212" height="78" rx="12" class="card"/>
+<rect x="714" y="526" width="5" height="54" rx="2" class="tick3"/>
+<text x="732" y="539" class="h3" text-anchor="start">Sound</text>
+<text x="732" y="559" class="sub" text-anchor="start">decodes Opus and</text>
+<text x="732" y="579" class="sub" text-anchor="start">plays through cpal</text>
+<rect x="936" y="514" width="212" height="78" rx="12" class="card"/>
+<rect x="936" y="526" width="5" height="54" rx="2" class="tick3"/>
+<text x="954" y="539" class="h3" text-anchor="start">Questions</text>
+<text x="954" y="559" class="sub" text-anchor="start">is it online? which</text>
+<text x="954" y="579" class="sub" text-anchor="start">Incus machines exist?</text>
+<text x="48" y="628" class="sub" text-anchor="start">They report back through channels. The main thread looks for news on every round and never waits for it.</text>
+</svg>

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>Link</title>
+<defs><path id="lh" d="M10 8 Q22 6 46 33 Q64 28 82 33 Q106 6 118 8 Q120 40 106 60 Q104 92 64 99 Q24 92 22 60 Q8 40 10 8Z"/><clipPath id="lc"><use href="#lh"/></clipPath><clipPath id="t"><rect width="128" height="128" rx="28"/></clipPath><g id="lf"><use href="#lh" fill="#8A7458"/><g clip-path="url(#lc)">
+<path d="M16 14 Q24 16 41 36 Q30 40 25 50 Q14 34 16 14Z M112 14 Q104 16 87 36 Q98 40 103 50 Q114 34 112 14Z" fill="#D9AFA0"/>
+<path d="M22 46 Q22 34 18 24 M27 44 Q28 34 24 26 M33 41 Q34 35 31 30 M106 46 Q106 34 110 24 M101 44 Q100 34 104 26 M95 41 Q94 35 97 30" stroke="#F5EFE4" stroke-width="3" stroke-linecap="round" fill="none"/>
+<path d="M55 58 L73 58 L76 78 H52Z" fill="#C08A4A"/><path d="M64 74 Q84 73 88 84 Q82 102 64 102 Q46 102 40 84 Q44 73 64 74Z" fill="#F5EFE4"/>
+<g stroke="#2B231B" stroke-width="4" stroke-linecap="round" fill="none"><path d="M64 26 V40 M55 28 L57 43 M73 28 L71 43 M46 34 L50 45 M82 34 L78 45 M29 55 Q23 54 18 58 M99 55 Q105 54 110 58 M24 70 Q31 70 36 75 M27 80 Q33 79 37 82 M104 70 Q97 70 92 75 M101 80 Q95 79 91 82"/></g></g>
+<ellipse cx="42" cy="56" rx="14" ry="12.500" fill="#EAD9B0"/><ellipse cx="86" cy="56" rx="14" ry="12.500" fill="#EAD9B0"/>
+<ellipse cx="42" cy="55.500" rx="11" ry="10" fill="#B9B558" stroke="#2B231B" stroke-width="2"/><ellipse cx="86" cy="55.500" rx="11" ry="10" fill="#B9B558" stroke="#2B231B" stroke-width="2"/><circle cx="43" cy="55.500" r="5" fill="#111827"/><circle cx="85" cy="55.500" r="5" fill="#111827"/><circle cx="45" cy="53" r="1.800" fill="#fff"/><circle cx="87" cy="53" r="1.800" fill="#fff"/>
+<path d="M56 73 Q64 70 72 73 Q70 79 64 81 Q58 79 56 73Z" fill="#C98F7C" stroke="#2B231B" stroke-width="2"/><path d="M64 81 V85 M64 85 Q60 91 52 89 M64 85 Q68 91 76 89" fill="none" stroke="#2B231B" stroke-width="2.600" stroke-linecap="round"/></g></defs>
+<rect width="128" height="128" rx="28" fill="#0369A1"/><g clip-path="url(#t)"><path d="M16 132 Q20 96 64 92 Q108 96 112 132Z" fill="#8A7458"/><path d="M34 108 Q64 120 94 108 M28 120 Q64 133 100 120" stroke="#2B231B" stroke-width="4" fill="none" stroke-linecap="round"/></g><use href="#lf"/><path d="M42 98 Q64 104 86 98" stroke="#2B231B" stroke-width="2.500" fill="none"/><g stroke="#fff" stroke-width="1.600" stroke-linecap="round" fill="none"><path d="M26 79 Q14 76 4 78 M27 84 Q14 85 5 90 M102 79 Q114 76 124 78 M101 84 Q114 85 123 90"/></g>
+</svg>

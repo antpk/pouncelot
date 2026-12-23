@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" role="img" aria-labelledby="t d">
+<title id="t">The 13 crates</title>
+<desc id="d">Five layers. cli_interface on top, then windowing, the four source clients, the shared parts, and pouncelot-types and pouncelot-config at the bottom. Each layer uses only the layers below it.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",Helvetica,Arial,sans-serif;fill:#E2E8F0}
+.bg{fill:#0F172A}.panel{fill:#162032;stroke:#2B3A52}.card{fill:#1E293B;stroke:#334155}.tick{fill:#2DD4BF}.tick2{fill:#FBBF24}.tick3{fill:#38BDF8}
+.win{fill:#0B1220}.edge{fill:none;stroke:#2DD4BF;stroke-width:2}.bar{fill:#1E293B}.pill{fill:#0F172A;stroke:#FBBF24;stroke-width:1.5}
+.good{fill:#0F3D3E;stroke:#2DD4BF;stroke-width:1.5}.blue{fill:#12344D;stroke:#38BDF8;stroke-width:1.5}.slow{fill:#3B2A14;stroke:#F59E0B;stroke-width:1.5}
+.h1{font-size:25px;font-weight:700}.h2{font-size:19px;font-weight:650}.h3{font-size:16px;font-weight:650}.sub{font-size:14px;fill:#B3C0D3}
+.lab{font-size:13px;font-weight:700;letter-spacing:1.4px;fill:#94A3B8}.teal{font-size:15px;font-weight:650;fill:#5EEAD4}.amb{font-size:16px;font-weight:650;fill:#FCD34D}
+.pic{fill:none;stroke:#2DD4BF;stroke-width:3}.inp{fill:none;stroke:#FBBF24;stroke-width:3;stroke-dasharray:2 8;stroke-linecap:round}.cmd{fill:none;stroke:#38BDF8;stroke-width:3}</style>
+<defs><marker id="pic" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#2DD4BF"/></marker><marker id="inp" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#FBBF24"/></marker><marker id="cmd" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#38BDF8"/></marker></defs>
+<rect x="0" y="0" width="1200" height="640" rx="24" class="bg"/>
+<text x="40" y="54" class="h1" text-anchor="start">The 13 crates</text>
+<rect x="28" y="84" width="1144" height="86" rx="18" class="panel"/>
+<text x="48" y="132" class="lab" text-anchor="start">PROGRAM</text>
+<rect x="190.0" y="98" width="964.0" height="58" rx="12" class="good"/>
+<text x="208.0" y="123" class="h3" text-anchor="start">cli_interface</text>
+<text x="208.0" y="143" class="sub" text-anchor="start">starts and connects everything</text>
+<rect x="28" y="184" width="1144" height="86" rx="18" class="panel"/>
+<text x="48" y="232" class="lab" text-anchor="start">WINDOW</text>
+<rect x="190.0" y="198" width="964.0" height="58" rx="12" class="good"/>
+<text x="208.0" y="223" class="h3" text-anchor="start">windowing</text>
+<text x="208.0" y="243" class="sub" text-anchor="start">window, drawing, menus, settings, controls</text>
+<rect x="28" y="284" width="1144" height="86" rx="18" class="panel"/>
+<text x="48" y="332" class="lab" text-anchor="start">SOURCES</text>
+<rect x="190.0" y="298" width="232.0" height="58" rx="12" class="blue"/>
+<text x="208.0" y="323" class="h3" text-anchor="start">gamestream_client</text>
+<text x="208.0" y="343" class="sub" text-anchor="start">Sunshine</text>
+<rect x="434.0" y="298" width="232.0" height="58" rx="12" class="blue"/>
+<text x="452.0" y="323" class="h3" text-anchor="start">vnc_client</text>
+<text x="452.0" y="343" class="sub" text-anchor="start">VNC</text>
+<rect x="678.0" y="298" width="232.0" height="58" rx="12" class="blue"/>
+<text x="696.0" y="323" class="h3" text-anchor="start">spice_client</text>
+<text x="696.0" y="343" class="sub" text-anchor="start">SPICE</text>
+<rect x="922.0" y="298" width="232.0" height="58" rx="12" class="blue"/>
+<text x="940.0" y="323" class="h3" text-anchor="start">incus_client</text>
+<text x="940.0" y="343" class="sub" text-anchor="start">Incus</text>
+<rect x="28" y="384" width="1144" height="86" rx="18" class="panel"/>
+<text x="48" y="432" class="lab" text-anchor="start">SHARED PARTS</text>
+<rect x="190.0" y="398" width="183.2" height="58" rx="12" class="card"/>
+<text x="208.0" y="423" class="h3" text-anchor="start">core_pipeline</text>
+<text x="208.0" y="443" class="sub" text-anchor="start">cards, video, sound</text>
+<rect x="385.2" y="398" width="183.2" height="58" rx="12" class="card"/>
+<text x="403.2" y="423" class="h3" text-anchor="start">device_manager</text>
+<text x="403.2" y="443" class="sub" text-anchor="start">devices, files</text>
+<rect x="580.4" y="398" width="183.2" height="58" rx="12" class="card"/>
+<text x="598.4" y="423" class="h3" text-anchor="start">remote_input</text>
+<text x="598.4" y="443" class="sub" text-anchor="start">VNC, SPICE input</text>
+<rect x="775.5999999999999" y="398" width="183.2" height="58" rx="12" class="card"/>
+<text x="793.5999999999999" y="423" class="h3" text-anchor="start">input_forwarder</text>
+<text x="793.5999999999999" y="443" class="sub" text-anchor="start">CH9329 adapter</text>
+<rect x="970.8" y="398" width="183.2" height="58" rx="12" class="card"/>
+<text x="988.8" y="423" class="h3" text-anchor="start">moonlight_sys</text>
+<text x="988.8" y="443" class="sub" text-anchor="start">C library</text>
+<rect x="28" y="484" width="1144" height="86" rx="18" class="panel"/>
+<text x="48" y="532" class="lab" text-anchor="start">FOUNDATION</text>
+<rect x="190.0" y="498" width="476.0" height="58" rx="12" class="card"/>
+<text x="208.0" y="523" class="h3" text-anchor="start">pouncelot-config</text>
+<text x="208.0" y="543" class="sub" text-anchor="start">every setting</text>
+<rect x="678.0" y="498" width="476.0" height="58" rx="12" class="card"/>
+<text x="696.0" y="523" class="h3" text-anchor="start">pouncelot-types</text>
+<text x="696.0" y="543" class="sub" text-anchor="start">picture buffers</text>
+<text x="48" y="612" class="sub" text-anchor="start">Each layer uses only the layers below it, so a source can be worked on without touching the window.</text>
+</svg>
