@@ -1611,6 +1611,7 @@ impl WindowManager {
         // `self`, and `overlay` borrows `self.overlay` mutably.
         let modal_open = self.modal_open();
         let can_control = self.can_control();
+        let kvm_active = self.kvm_active_state();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -1634,6 +1635,8 @@ impl WindowManager {
         // it here, the same way it learns the welcome state for no_sources.
         overlay.set_modal_open(modal_open);
         overlay.set_bar_pinned(self.list_menu.is_open());
+        // Last: it looks at the states pushed above.
+        overlay.update_source_notice(kvm_active, Instant::now());
     }
 
     pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<WindowCommand>) {
@@ -3153,6 +3156,9 @@ impl WindowManager {
         self.refresh_panel_presence();
         if let Some(ref mut overlay) = self.overlay {
             overlay.show_osd();
+            if active_changed {
+                overlay.show_source_notice();
+            }
         }
         self.sync_top_bar();
 
@@ -3275,6 +3281,7 @@ impl WindowManager {
                 overlay.flash_feed_id(feed);
                 overlay.show_pulse(crate::overlay::FeedbackColor::Green);
                 overlay.show_osd();
+                overlay.show_source_notice();
             }
             // Send feed switch command to capture thread (non-blocking; a
             // pending ApplySources is never overtaken). The seq placeholder
@@ -3416,6 +3423,10 @@ impl WindowManager {
             self.active_feed + 1, active + 1, active
         );
         self.change_feed_state(active);
+        if let Some(ref mut overlay) = self.overlay {
+            // Nothing was switched in the end.
+            overlay.cancel_source_notice();
+        }
         true
     }
 
@@ -3487,6 +3498,9 @@ impl WindowManager {
         let is_yuyv = !frame.uv_plane.is_empty();
         if let Some(ref mut overlay) = self.overlay {
             overlay.update_osd_info(&self.device_name, frame.width, frame.height, is_yuyv);
+            if self.last_frame.is_none() {
+                overlay.show_source_notice(); // the first picture
+            }
         }
 
         // Use config-specified YUV color range — no auto-detection.
@@ -10911,5 +10925,35 @@ mod tests {
         assert_eq!((wm.fullscreen_key, wm.fullscreen_key_hint.as_str()), (key(KeyCode::F11), "F11"));
         wm.apply_saved_config(&saved_with(|c| c.input.cycling.next_key = "F".into()));
         assert_eq!((wm.fullscreen_key, wm.fullscreen_key_hint.as_str()), (None, ""));
+    }
+
+    // --- notice after switching source ---
+
+    #[test]
+    fn source_notice_follows_first_picture_and_switches() {
+        let repaint = |wm: &mut WindowManager| {
+            wm.sync_top_bar();
+            wm.overlay.as_ref().is_some_and(|o| o.needs_repaint())
+        };
+        let frame = || crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new() };
+        let mut wm = wm_with_devices(2);
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        assert!(!repaint(&mut wm), "nothing before the first picture");
+        wm.handle_frame(frame());
+        assert!(repaint(&mut wm));
+        // Later pictures do not bring it back.
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.handle_frame(frame());
+        assert!(!repaint(&mut wm));
+
+        // A rejected switch leaves no notice behind.
+        wm.switch_feed(2);
+        assert!(repaint(&mut wm));
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        if let Some(overlay) = wm.overlay.as_mut() {
+            overlay.show_source_notice();
+        }
+        assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+        assert!(!repaint(&mut wm));
     }
 }

@@ -80,6 +80,9 @@ const OSD_TIMEOUT_MS: u64 = 3000;
 /// How long a transient centred notice (ticket 11) stays visible.
 const NOTICE_TIMEOUT_MS: u64 = 3000;
 
+/// How long the notice after switching source stays visible (it fades like the OSD).
+const SOURCE_NOTICE_MS: u64 = 2000;
+
 /// Fade-out duration at the end of the OSD visibility window.
 const OSD_FADE_MS: u64 = 300;
 
@@ -433,6 +436,15 @@ impl OsdInfo {
     }
 }
 
+/// The bottom-right notice saying what the new source allows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SourceNotice {
+    /// Wanted, but something more important is on screen (connecting, an
+    /// error): its time starts once that is gone.
+    Waiting,
+    Until(Instant),
+}
+
 /// Overlay state for visual feedback.
 ///
 /// Manages feed flash, error overlay, pulse, telemetry, instability indicator,
@@ -483,6 +495,9 @@ pub struct Overlay {
     control_hint: String,
     /// The "KVM ACTIVE" notice, with the way out.
     active_text: String,
+    /// The source notice's text for a source that can be controlled.
+    start_text: String,
+    source_notice: Option<SourceNotice>,
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
     /// True while a modal screen — the settings panel or the welcome page —
@@ -546,6 +561,8 @@ impl Default for Overlay {
             gesture: (KvmGesture::default(), 1.0),
             control_hint: gesture_words(KvmGesture::default(), None),
             active_text: active_text(KvmGesture::default(), 1.0),
+            start_text: start_text(KvmGesture::default(), 1.0),
+            source_notice: None,
             no_sources: false,
             modal_open: false,
             capture_problem: None,
@@ -784,7 +801,60 @@ impl Overlay {
             self.gesture = (gesture, hold_seconds);
             self.control_hint = gesture_words(gesture, None);
             self.active_text = active_text(gesture, hold_seconds);
+            self.start_text = start_text(gesture, hold_seconds);
             self.state_generation += 1;
+        }
+    }
+
+    /// Ask for the notice that says what the source allows, after a switch or
+    /// when the first picture appears.
+    pub fn show_source_notice(&mut self) {
+        self.source_notice = Some(SourceNotice::Waiting);
+        self.state_generation += 1;
+    }
+
+    /// Drop the source notice, shown or still waiting.
+    pub fn cancel_source_notice(&mut self) {
+        if self.source_notice.take().is_some() {
+            self.state_generation += 1;
+        }
+    }
+
+    /// Move the source notice along; the window calls it before each render.
+    /// Its time runs only while nothing more important is shown, and it does
+    /// not survive control starting.
+    pub fn update_source_notice(&mut self, control_active: bool, now: Instant) {
+        if control_active {
+            self.cancel_source_notice();
+            return;
+        }
+        let blocked = self.source_notice_blocked();
+        self.source_notice = match self.source_notice {
+            Some(_) if blocked => Some(SourceNotice::Waiting),
+            Some(SourceNotice::Waiting) => {
+                Some(SourceNotice::Until(now + Duration::from_millis(SOURCE_NOTICE_MS)))
+            }
+            Some(SourceNotice::Until(until)) if now >= until => None,
+            other => other,
+        };
+    }
+
+    /// Whether an error, a password request, a problem pill or a modal screen
+    /// has priority over the source notice.
+    fn source_notice_blocked(&self) -> bool {
+        self.no_sources
+            || self.modal_open
+            || self.capture_problem.is_some()
+            || self.error_visible()
+            || self.visible_network_status().is_some()
+            || self.kvm_problem().is_some()
+    }
+
+    /// Source notice alpha at `now`; 0.0 when it is not to be drawn.
+    fn source_notice_alpha(&self, now: Instant) -> f32 {
+        match self.source_notice {
+            Some(SourceNotice::Until(until)) if !self.source_notice_blocked() => osd_alpha(Some(until), now),
+            _ => 0.0,
         }
     }
 
@@ -941,6 +1011,7 @@ impl Overlay {
             || self.has_telemetry()
             || self.network_animation_live()
             || self.notice_visible_at(Instant::now())
+            || self.source_notice_alpha(Instant::now()) > 0.0
     }
 
     /// Whether a network-status animation is still running and needs
@@ -1028,6 +1099,7 @@ impl Overlay {
         self.render_toggle_indicator(&p, viewport);
         self.render_kvm_status_pill(&p, viewport);
         self.render_network_status_pill(&p, viewport);
+        self.render_source_notice(&p, viewport);
         self.telemetry.render(&p);
 
         // Note: Edge zone indicators are rendered separately by WindowManager
@@ -1208,8 +1280,8 @@ impl Overlay {
             _ => return,
         };
         let s = ui_scale(viewport);
-        let corner = viewport.max - Vec2::splat(32.0 * s);
-        p.circle_filled(corner, 13.0 * s, pulse.color.egui_color());
+        let corner = viewport.max - Vec2::splat(PULSE_INSET * s);
+        p.circle_filled(corner, PULSE_RADIUS * s, pulse.color.egui_color());
     }
 
     /// Whether the top bar is drawn: a list is open, or the OSD visibility
@@ -1426,6 +1498,33 @@ impl Overlay {
         p.galley(center - galley.size() / 2.0, galley, Color32::WHITE);
     }
 
+    /// Bottom-right pill after switching source: how to control it, or that
+    /// it is view only. Sits above the pulse dot in the same corner.
+    fn render_source_notice(&self, p: &egui::Painter, viewport: Rect) {
+        let alpha = self.source_notice_alpha(Instant::now());
+        if alpha <= 0.0 {
+            return;
+        }
+        let text = if self.can_control { self.start_text.as_str() } else { "View only" };
+        let s = ui_scale(viewport);
+        let pad = pill_padding(viewport, PILL_TEXT_SIZE);
+        let color = with_alpha(OVERLAY_TEXT, alpha);
+        let max_width = (viewport.width() - 2.0 * (OVERLAY_MARGIN + pad.x)).max(0.0);
+        let galley = layout_truncated(p.ctx(), text, FontId::proportional(PILL_TEXT_SIZE * s), color, max_width);
+        let bottom = viewport.max.y - (PULSE_INSET + PULSE_RADIUS) * s - OVERLAY_MARGIN;
+        let max = Pos2::new(viewport.max.x - OVERLAY_MARGIN, bottom);
+        let pill = Rect::from_min_max(max - galley.size() - pad * 2.0, max);
+        p.rect_filled(pill, pill.height() / 2.0, with_alpha(LIST_PANEL_FILL, alpha));
+        p.galley(pill.min + pad, galley, color);
+    }
+
+    /// The KVM status when it reports a problem ("Disconnected" or "Err...").
+    fn kvm_problem(&self) -> Option<&str> {
+        self.kvm_connection_status
+            .as_deref()
+            .filter(|s| *s == "Disconnected" || s.starts_with("Err"))
+    }
+
     /// Bottom-left pill with the KVM connection status, shown only when the
     /// top bar is hidden and the status reports a problem ("Disconnected"
     /// or an "Err..." message from window.rs), so problems stay visible. Other
@@ -1435,9 +1534,8 @@ impl Overlay {
         if self.bar_visible() {
             return;
         }
-        let status = match &self.kvm_connection_status {
-            Some(s) if s == "Disconnected" || s.starts_with("Err") => s.as_str(),
-            _ => return,
+        let Some(status) = self.kvm_problem() else {
+            return;
         };
         // Sit above the telemetry strip when it is visible, and above the
         // network status pill when it is showing (story 5.1).
@@ -1578,6 +1676,18 @@ impl Overlay {
 fn active_text(gesture: KvmGesture, hold_seconds: f64) -> String {
     format!("KVM ACTIVE \u{2014} {} to stop", gesture_words(gesture, Some(hold_seconds)))
 }
+
+/// The source notice for a source that can be controlled.
+fn start_text(gesture: KvmGesture, hold_seconds: f64) -> String {
+    let words = gesture_words(gesture, Some(hold_seconds));
+    let (first, rest) = words.split_at(1);
+    format!("{}{rest} to control", first.to_uppercase())
+}
+
+/// The pulse dot's distance from the bottom-right corner and its radius, at
+/// scale 1.0.
+const PULSE_INSET: f32 = 32.0;
+const PULSE_RADIUS: f32 = 13.0;
 
 /// Vertical gap between stacked bottom-left elements, at scale 1.0.
 const PILL_GAP: f32 = 6.0;
@@ -3071,5 +3181,79 @@ mod tests {
         overlay.set_fullscreen_key_hint("");
         let (hits, texts) = rendered_bar(&overlay);
         assert!(hits.fullscreen.is_some() && !joined(&texts).contains("Shift+F11"));
+    }
+
+    fn source_notice_text(overlay: &Overlay) -> Option<(String, Pos2, Vec2)> {
+        let (_, texts) = rendered_bar(overlay);
+        texts.into_iter().find(|(t, _, _)| t == "View only" || t.ends_with("to control"))
+    }
+
+    #[test]
+    fn source_notice_says_what_the_source_allows() {
+        assert_eq!(start_text(KvmGesture::HoldRightCtrl, 1.0), "Hold Right Ctrl for 1 s to control");
+        assert_eq!(start_text(KvmGesture::HoldMouseButtons, 0.5), "Hold both mouse buttons for 0.5 s to control");
+        assert_eq!(start_text(KvmGesture::TripleRightCtrl, 1.0), "Press Right Ctrl 3 times to control");
+
+        let mut overlay = Overlay::default();
+        overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
+        overlay.show_source_notice();
+        overlay.update_source_notice(false, Instant::now());
+        let (text, pos, size) = source_notice_text(&overlay).expect("drawn");
+        assert_eq!(text, "Hold Right Ctrl for 1 s to control");
+        // Bottom right, clear of the pulse dot.
+        assert!(pos.x > 960.0 && pos.x + size.x < 1920.0);
+        assert!(pos.y + size.y < 1080.0 - PULSE_INSET - PULSE_RADIUS && pos.y > 900.0, "{pos:?}");
+
+        overlay.set_control(false, KvmGesture::HoldRightCtrl, 1.0);
+        assert_eq!(source_notice_text(&overlay).expect("drawn").0, "View only");
+    }
+
+    #[test]
+    fn source_notice_expires_after_two_seconds_without_video() {
+        let mut overlay = Overlay::default();
+        let generation = overlay.state_generation;
+        overlay.show_source_notice();
+        assert!(overlay.state_generation > generation, "asks for a redraw");
+        let start = Instant::now();
+        overlay.update_source_notice(false, start);
+        assert!(overlay.needs_repaint());
+        assert_eq!(overlay.source_notice_alpha(start + Duration::from_millis(1000)), 1.0);
+        assert!(overlay.source_notice_alpha(start + Duration::from_millis(1990)) > 0.0);
+        let end = start + Duration::from_millis(SOURCE_NOTICE_MS);
+        assert_eq!(overlay.source_notice_alpha(end), 0.0);
+        overlay.update_source_notice(false, end);
+        assert_eq!(overlay.source_notice, None);
+        assert!(!overlay.needs_repaint());
+    }
+
+    #[test]
+    fn source_notice_waits_for_messages_and_ends_with_control() {
+        type Set = fn(&mut Overlay, bool);
+        let blockers: [(&str, Set); 6] = [
+            ("connecting", |o, on| o.set_network_status(on.then_some(NetworkFeedStatus::Connecting))),
+            ("password", |o, on| o.set_network_status(on.then_some(NetworkFeedStatus::PasswordNeeded))),
+            ("problem", |o, on| o.set_capture_problem(on.then(|| "Can't open".to_string()))),
+            ("error", |o, on| o.set_error_state(if on { ErrorState::Disconnected } else { ErrorState::None })),
+            ("kvm pill", |o, on| o.set_kvm_connection_status(if on { "Disconnected" } else { "Connected" }.to_string())),
+            ("panel", |o, on| o.set_modal_open(on)),
+        ];
+        for (name, set) in blockers {
+            let mut overlay = Overlay::default();
+            overlay.show_source_notice();
+            overlay.update_source_notice(false, Instant::now());
+            set(&mut overlay, true);
+            assert!(source_notice_text(&overlay).is_none(), "{name}: gives way at once");
+            overlay.update_source_notice(false, Instant::now());
+            set(&mut overlay, false);
+            overlay.update_source_notice(false, Instant::now() + Duration::from_secs(60));
+            assert!(source_notice_text(&overlay).is_some(), "{name}: has its full time afterwards");
+        }
+
+        let mut overlay = Overlay::default();
+        overlay.show_source_notice();
+        overlay.update_source_notice(true, Instant::now());
+        assert!(source_notice_text(&overlay).is_none());
+        overlay.update_source_notice(false, Instant::now());
+        assert!(source_notice_text(&overlay).is_none(), "does not come back after control");
     }
 }

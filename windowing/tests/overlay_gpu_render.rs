@@ -1247,3 +1247,26 @@ fn bar_buttons_reach_pixels() {
         assert!(bright > 30, "{w}: Quit is not drawn ({bright})");
     }
 }
+
+/// The bottom-right notice after switching source, with the pulse dot below
+/// it. Writes `source-notice.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn source_notice_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping source notice GPU render test");
+        return;
+    };
+    let mut overlay = Overlay::default();
+    overlay.set_control(true, pouncelot_config::KvmGesture::HoldRightCtrl, 1.0);
+    overlay.show_pulse(windowing::overlay::FeedbackColor::Green);
+    overlay.show_source_notice();
+    overlay.update_source_notice(false, std::time::Instant::now());
+    let data = render(&device, &queue, &overlay);
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("source-notice.png"), &data, W, H);
+    }
+    assert!(bright_pixels(&data, W / 2, H - 100, W, H - 30) > 100, "notice text is not drawn");
+    assert_eq!(bright_pixels(&data, 0, 0, W / 2, H), 0, "only in the corner");
+}
