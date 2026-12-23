@@ -25,18 +25,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use log::debug;
 use pouncelot_config::SecretStoreKind;
-use rand::RngCore;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::app_paths;
+use crate::private_file::{self, Access};
 
 /// The Secret Service service name of the keyring store.
 const KEYRING_SERVICE: &str = app_paths::APP_ID;
@@ -44,13 +42,6 @@ const KEYRING_SERVICE: &str = app_paths::APP_ID;
 /// The label the keyring store puts on its entries, so a Secret Service UI
 /// (e.g. KDE Wallet) shows what each entry is.
 const KEYRING_LABEL: &str = "Pouncelot source password";
-
-/// Permissions of the file store: owner read/write only.
-const FILE_MODE: u32 = 0o600;
-
-/// Permissions of the config folder the file store creates on a fresh
-/// install or a custom `$XDG_CONFIG_HOME`: owner only (review A).
-const DIR_MODE: u32 = 0o700;
 
 /// A password held in memory.
 ///
@@ -413,26 +404,23 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
 /// silently), as is one that cannot be parsed. Passwords are held in
 /// `Zeroizing` strings, wiped when the map drops (review G).
 fn read_file_map(path: &Path) -> Result<BTreeMap<String, Zeroizing<String>>, SecretError> {
-    match fs::metadata(path) {
+    // "Wider than 0600" means group or other permission bits; a narrower
+    // owner-only mode (e.g. 0400) is not wider and stays usable.
+    match private_file::mode_others_can_use(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => {
+        Err(source) => {
             return Err(SecretError::ReadFile {
                 path: path.to_path_buf(),
-                source: e,
+                source,
             });
         }
-        Ok(meta) => {
-            let mode = meta.permissions().mode() & 0o7777;
-            // "Wider than 0600" means group or other permission bits; a
-            // narrower owner-only mode (e.g. 0400) is not wider and stays
-            // usable.
-            if mode & 0o077 != 0 {
-                return Err(SecretError::FileMode {
-                    path: path.to_path_buf(),
-                    mode,
-                });
-            }
+        Ok(Some(mode)) => {
+            return Err(SecretError::FileMode {
+                path: path.to_path_buf(),
+                mode,
+            });
         }
+        Ok(None) => {}
     }
     let text = Zeroizing::new(
         fs::read_to_string(path).map_err(|source| SecretError::ReadFile {
@@ -485,48 +473,35 @@ fn write_file_map(
             reason: e.to_string(),
         })?,
     );
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(format!(".{:016x}.tmp", rand::rng().next_u64()));
-    let tmp = PathBuf::from(tmp_name);
-
-    let result = (|| {
-        // The config folder may not exist yet (fresh install, custom
-        // `$XDG_CONFIG_HOME`): create it, owner-only, before the first save
-        // (review A).
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(DIR_MODE))?;
-            }
+    // The config folder may not exist yet (fresh install, custom
+    // `$XDG_CONFIG_HOME`): create it, owner-only, before the first save
+    // (review A).
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            private_file::create_private_dir(parent).map_err(|source| SecretError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
         }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        // The mode given to open() is masked by the umask.
-        file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-
-    result.map_err(|source| {
-        if let Err(e) = fs::remove_file(&tmp) {
-            debug!("could not remove {}: {e}", tmp.display());
-        }
-        SecretError::WriteFile {
+    }
+    private_file::write_whole(path, contents.as_bytes(), Access::Private)
+        .map_err(|source| SecretError::WriteFile {
             path: path.to_path_buf(),
             source,
-        }
-    })
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::RngCore;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+
+    /// The config folder the file store creates on a fresh install or a
+    /// custom `$XDG_CONFIG_HOME` is owner-only (review A); that is exactly
+    /// the mode `private_file::create_private_dir` sets.
+    const DIR_MODE: u32 = 0o700;
 
     /// A unique token so a test can assert the secret text appears nowhere.
     fn secret_token(test: &str) -> String {

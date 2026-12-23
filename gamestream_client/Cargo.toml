@@ -14,6 +14,8 @@ audio = ["dep:opus", "core_pipeline/audio"]
 
 [dependencies]
 moonlight_sys = { path = "../moonlight_sys" }
+# Private files: one place writes and checks file modes (client key, pins).
+device_manager = { path = "../device_manager" }
 # Keyboard core only (KeyCode) for the pure keymap; no windowing backend.
 winit = { version = "0.30", default-features = false }
 thiserror = "2.0"

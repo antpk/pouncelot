@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod modes;
 pub mod monitor;
 pub mod pickers;
+pub mod private_file;
 pub mod registry;
 pub mod secret_store;
 

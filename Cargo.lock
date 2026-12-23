@@ -1587,6 +1587,7 @@ version = "0.1.0"
 dependencies = [
  "core_pipeline",
  "crossbeam",
+ "device_manager",
  "ffmpeg-next",
  "ffmpeg-sys-next",
  "log",
