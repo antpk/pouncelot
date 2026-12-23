@@ -177,3 +177,14 @@ covers = ["P1-REQ-01"]
 after = [5, 11]
 hitl = true
 risk = "low"
+
+[[entry]]
+id = 17
+type = "story"
+title = "Texts name the right folder and say what is missing"
+description = "Off Linux the help, the example config and the start errors name the real settings folder and POUNCELOT_HOME (main.rs), the welcome page and settings say that capture cards do not work yet, and the benchmark does not call mock frames hardware."
+verify = "The texts are chosen by one tested function per system; Linux texts are unchanged."
+covers = ["P1-REQ-08"]
+invariants = ["INV-1"]
+after = [3, 7]
+risk = "low"
