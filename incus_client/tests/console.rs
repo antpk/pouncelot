@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use fake_incus::{DataMode, FakeIncus, FakeVm};
 use futures_util::{SinkExt, StreamExt};
+use incus_client::api::{ApiError, Server};
+use incus_client::files::{Access, Remote};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use incus_client::tls::client_config;
 use tokio_tungstenite::{tungstenite::{Bytes, Message}, WebSocketStream};
@@ -421,4 +423,154 @@ async fn a_refused_data_websocket_gets_no_101() {
     assert_eq!(response.status(), 403);
     assert_eq!(fake.data_opened(), 0);
     drop(control);
+}
+
+/// A [`Server`] for the fake server, built from the config folder the
+/// fake server wrote, like the app builds one from `read_remotes`.
+fn server_for(fake: &FakeIncus) -> Server {
+    let remote = Remote {
+        name: "fake".to_owned(),
+        project: "default".to_owned(),
+        access: Access::Usable {
+            url: url::Url::parse(&format!("https://127.0.0.1:{}", fake.port))
+                .expect("the address parses"),
+        },
+    };
+    Server::new(fake.dir.path(), &remote).expect("the server builds")
+}
+
+#[tokio::test]
+async fn a_running_vm_gives_an_opened_console() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let server = server_for(&fake);
+    server
+        .try_console("default", "test-vm")
+        .await
+        .expect("the console opens");
+    // The body of the POST is exactly the one constant.
+    assert_eq!(fake.body_of_last_post(), CONSOLE_BODY);
+}
+
+#[tokio::test]
+async fn a_failed_console_maps_to_its_fixed_error() {
+    // Each row: the VMs and reply the fake holds, and the error the
+    // answer must map to.
+    // The nested tuple is the table shape; a type alias would hide it.
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(Vec<FakeVm>, Option<(u16, String)>, ApiError)> = vec![
+        (vec![vm("test-vm", 102)], None, ApiError::Stopped),
+        (vec![vm("test-vm", 110)], None, ApiError::Paused),
+        (vec![], None, ApiError::NotFound),
+        (
+            vec![],
+            Some((403, "{\"error\":\"no\"}".to_owned())),
+            ApiError::Refused,
+        ),
+        (
+            vec![],
+            Some((500, "{\"error\":\"Something else\"}".to_owned())),
+            ApiError::Protocol,
+        ),
+        (
+            vec![],
+            Some((202, "{\"metadata\":{}}".to_owned())),
+            ApiError::Protocol,
+        ),
+        (
+            vec![],
+            Some((500, "not json at all".to_owned())),
+            ApiError::Protocol,
+        ),
+    ];
+    for (vms, reply, expected) in rows {
+        let fake = start_fake();
+        fake.set_vms(vms);
+        fake.set_reply(reply);
+        let server = server_for(&fake);
+        let error = server
+            .try_console("default", "test-vm")
+            .await
+            .expect_err("the console fails");
+        assert_eq!(error, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_second_console_while_one_is_open_is_in_use() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let server = server_for(&fake);
+    server
+        .try_console("default", "test-vm")
+        .await
+        .expect("the first console opens");
+    assert!(fake.console_open());
+    let error = server
+        .try_console("default", "test-vm")
+        .await
+        .expect_err("the second console fails");
+    assert_eq!(error, ApiError::InUse);
+}
+
+#[tokio::test]
+async fn the_error_text_is_matched_without_regard_to_case() {
+    let rows = [
+        ("INSTANCE IS NOT RUNNING", ApiError::Stopped),
+        ("instance is not running", ApiError::Stopped),
+        ("Instance Is Frozen", ApiError::Paused),
+        ("THIS CONSOLE IS ALREADY CONNECTED", ApiError::InUse),
+        ("already connected to this console", ApiError::InUse),
+    ];
+    for (text, expected) in rows {
+        let fake = start_fake();
+        fake.set_reply(Some((500, format!("{{\"error\":\"{text}\"}}"))));
+        let server = server_for(&fake);
+        let error = server
+            .try_console("default", "test-vm")
+            .await
+            .expect_err("the console fails");
+        assert_eq!(error, expected, "for the text {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_space_in_the_name_and_a_slash_in_the_project_find_the_vm() {
+    let fake = start_fake();
+    fake.set_vms(vec![FakeVm {
+        name: "my vm".to_owned(),
+        project: "a/b".to_owned(),
+        kind: "virtual-machine".to_owned(),
+        status_code: 103,
+    }]);
+    let server = server_for(&fake);
+    server
+        .try_console("a/b", "my vm")
+        .await
+        .expect("the console opens");
+    // The request went out percent-encoded and the server decoded it.
+    let target = &fake.requests()[0].1;
+    assert!(target.contains("my%20vm"), "the name is encoded: {target}");
+    assert!(target.contains("a%2Fb"), "the project is encoded: {target}");
+}
+
+#[tokio::test]
+async fn no_console_error_carries_the_server_text() {
+    let fake = start_fake();
+    fake.set_reply(Some((
+        500,
+        "{\"error\":\"the secret data-secret-1 leaked\"}".to_owned(),
+    )));
+    let server = server_for(&fake);
+    let error = server
+        .try_console("default", "test-vm")
+        .await
+        .expect_err("the console fails");
+    assert_eq!(error, ApiError::Protocol);
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(
+            !text.contains("secret"),
+            "the error leaks server text: {text}"
+        );
+    }
 }

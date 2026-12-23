@@ -5,7 +5,8 @@
 //! list; [`list_all`] lists the machines of every server set up on
 //! this computer (task 1c-2). Every failure is an [`ApiError`] with a
 //! fixed text: no server answer, address or library text ever reaches
-//! an error or a log. Only reading calls are made here, never a change.
+//! an error or a log. Only reading calls and `POST …/console` are
+//! made here, never a change.
 
 use std::path::Path;
 use std::time::Duration;
@@ -41,9 +42,38 @@ pub enum ApiError {
     /// No such instance, or a path this crate refuses to send.
     #[error("the instance was not found")]
     NotFound,
+    /// The virtual machine is stopped (plan row O2).
+    #[error("the virtual machine is stopped")]
+    Stopped,
+    /// The virtual machine is paused (plan row O2).
+    #[error("the virtual machine is paused")]
+    Paused,
+    /// Another viewer holds the console (plan row O4).
+    #[error("the console is in use by another viewer")]
+    InUse,
     /// The server sent something this crate cannot read.
     #[error("the server sent an answer that cannot be read")]
     Protocol,
+}
+
+/// The body of a console request: a VGA console, sized by the server.
+const CONSOLE_BODY: &str = r#"{"type":"vga","width":0,"height":0}"#;
+
+/// One opened console: the operation id and the two websocket
+/// secrets. The hand-written `Debug` prints one word, never a secret.
+// The fields are read by the task that opens the websockets; until
+// then they are only written.
+#[allow(dead_code)]
+struct Opened {
+    operation: String,
+    data_secret: String,
+    control_secret: String,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opened")
+    }
 }
 
 /// One virtual machine from the instance list (plan row N4).
@@ -124,6 +154,7 @@ impl Server {
                 &["1.0", "instances"],
                 &[("recursion", "1"), ("all-projects", "true")],
                 None,
+                &[],
             )
             .await?;
         match status {
@@ -168,17 +199,70 @@ impl Server {
         Ok(vms)
     }
 
+    /// Asks the server for the screen of one virtual machine (plan
+    /// rows O2, O4, O6); the secrets stay inside [`Opened`].
+    async fn request_console(&self, project: &str, instance: &str) -> Result<Opened, ApiError> {
+        let (status, body) = self
+            .request(
+                reqwest::Method::POST,
+                &["1.0", "instances", instance, "console"],
+                &[("project", project)],
+                Some(CONSOLE_BODY.to_owned()),
+                &[("content-type", "application/json")],
+            )
+            .await?;
+        if !(200..=299).contains(&status) {
+            return Err(console_error(status, &body));
+        }
+        // The parse error is dropped on purpose: it can quote the body.
+        let answer: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| ApiError::Protocol)?;
+        let operation = answer
+            .get("metadata")
+            .and_then(|metadata| metadata.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ApiError::Protocol)?;
+        let fds = answer
+            .get("metadata")
+            .and_then(|metadata| metadata.get("metadata"))
+            .and_then(|metadata| metadata.get("fds"))
+            .ok_or(ApiError::Protocol)?;
+        let data_secret = fds
+            .get("0")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ApiError::Protocol)?;
+        let control_secret = fds
+            .get("control")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ApiError::Protocol)?;
+        if operation.is_empty() || data_secret.is_empty() || control_secret.is_empty() {
+            return Err(ApiError::Protocol);
+        }
+        Ok(Opened {
+            operation: operation.to_owned(),
+            data_secret: data_secret.to_owned(),
+            control_secret: control_secret.to_owned(),
+        })
+    }
+
+    /// Opens a console and drops it again; hidden, for tests only.
+    #[doc(hidden)]
+    pub async fn try_console(&self, project: &str, instance: &str) -> Result<(), ApiError> {
+        self.request_console(project, instance).await.map(|_| ())
+    }
+
     /// One API call: `method` on `base`, with the path from
     /// `segments` and the query from `query`, optionally carrying
-    /// `body`. Gives the status and the whole body. The whole call,
-    /// body included, is bounded by `limit`; a body above [`MAX_BODY`]
-    /// is refused (plan row O9).
+    /// `body` and `headers`. Gives the status and the whole body. The
+    /// whole call, body included, is bounded by `limit`; a body above
+    /// [`MAX_BODY`] is refused (plan row O9).
     async fn request(
         &self,
         method: reqwest::Method,
         segments: &[&str],
         query: &[(&str, &str)],
         body: Option<String>,
+        headers: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), ApiError> {
         // The url crate would drop "." and ".." and keep an empty
         // segment; this crate refuses them instead.
@@ -200,6 +284,9 @@ impl Server {
             }
         }
         let mut request = self.http.request(method, url).timeout(self.limit);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
         if let Some(body) = body {
             request = request.body(body);
         }
@@ -219,6 +306,32 @@ impl Server {
             }
         }
         Ok((status, bytes))
+    }
+}
+
+/// Maps a failed console answer to its fixed error (plan rows O2, O4,
+/// O6): the lower-cased `error` text decides, and the server's text
+/// itself never reaches the error.
+fn console_error(status: u16, body: &[u8]) -> ApiError {
+    match status {
+        401 | 403 => return ApiError::Refused,
+        404 => return ApiError::NotFound,
+        _ => {}
+    }
+    // The parse error is dropped on purpose: it can quote the body.
+    let text = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|answer| {
+            answer
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_lowercase)
+        });
+    match text.as_deref() {
+        Some(text) if text.contains("not running") => ApiError::Stopped,
+        Some(text) if text.contains("frozen") => ApiError::Paused,
+        Some(text) if text.contains("already connected") => ApiError::InUse,
+        _ => ApiError::Protocol,
     }
 }
 
