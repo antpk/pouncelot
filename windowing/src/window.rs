@@ -356,6 +356,8 @@ pub struct WindowManager {
     fullscreen_key: Option<ParsedKey>,
     /// Its name for the top bar; empty when there is no key.
     fullscreen_key_hint: String,
+    /// A left press on an empty part of the bar, which may become a window drag.
+    bar_press: BarPress,
     /// KVM forwarding was Active when the panel opened and must be restored
     /// when it closes.
     panel_resume_kvm: bool,
@@ -476,6 +478,7 @@ impl WindowManager {
             settings_key,
             fullscreen_key,
             fullscreen_key_hint,
+            bar_press: BarPress::None,
             panel_resume_kvm: false,
         }
     }
@@ -1808,8 +1811,78 @@ impl WindowManager {
         window.set_fullscreen(target);
     }
 
+    /// Whether a drag of the bar may move the window right now.
+    fn bar_drag_allowed(&self) -> bool {
+        !self.kvm_active_state() && !self.list_open() && !self.is_fullscreen()
+    }
+
+    /// Follow a mouse button for dragging the window by the bar; `pos` in
+    /// points. Returns true for the late release of a finished window drag:
+    /// egui already got its release and must not see this one.
+    fn track_bar_press(&mut self, left: bool, pressed: bool, pos: egui::Pos2) -> bool {
+        if !left {
+            // A second button (the hold-both-buttons gesture) is no drag.
+            if pressed && matches!(self.bar_press, BarPress::Down(_)) {
+                self.bar_press = BarPress::None;
+            }
+            return false;
+        }
+        let late_release = !pressed && self.bar_press == BarPress::Dragging;
+        self.bar_press = if pressed && self.bar_hits.is_empty_part(pos) && self.bar_drag_allowed() {
+            BarPress::Down(pos)
+        } else {
+            BarPress::None
+        };
+        late_release
+    }
+
+    /// Whether the pointer at `pos` (points) has just turned a press on the
+    /// bar into a window drag. The window system then owns the pointer and
+    /// the release may never arrive, so egui gets one here, far away: no
+    /// click comes of it and the next click works.
+    fn bar_drag_starts(&mut self, pos: egui::Pos2) -> bool {
+        let BarPress::Down(origin) = self.bar_press else {
+            return false;
+        };
+        if !self.bar_drag_allowed() {
+            self.bar_press = BarPress::None;
+            return false;
+        }
+        if origin.distance(pos) <= BAR_DRAG_THRESHOLD {
+            return false;
+        }
+        self.bar_press = BarPress::Dragging;
+        // The move first: egui decides from it that this was no click.
+        self.pending_egui_events.push(egui::Event::PointerMoved(FAR_AWAY));
+        self.pending_egui_events.push(egui::Event::PointerButton {
+            pos: FAR_AWAY,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        true
+    }
+
+    /// Let the window system move the window once the bar is being dragged.
+    fn drag_window_by_bar(&mut self) {
+        if self.bar_press == BarPress::None {
+            return;
+        }
+        let (Some(window), Some((x, y))) = (self.window.clone(), self.last_mouse_pos) else {
+            return;
+        };
+        let scale = window.scale_factor() as f32;
+        if self.bar_drag_starts(egui::pos2(x / scale, y / scale)) {
+            if let Err(e) = window.drag_window() {
+                warn!("Cannot move the window by the top bar: {e}");
+            }
+        }
+    }
+
     /// Transition to Active: enable forwarding and notify the input forwarder.
     fn toggle_to_active(&mut self) {
+        // The release of a held button now goes to the source.
+        self.bar_press = BarPress::None;
         // Re-activating KVM clears the disconnect latch: one stale failure
         // must not disable KVM forever.
         self.kvm_target_unavailable = false;
@@ -5097,6 +5170,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
                 // Store for egui forwarding
                 self.wm.last_mouse_pos = Some((position.x as f32, position.y as f32));
+                self.wm.drag_window_by_bar();
                 // Restart the cursor dot fade. When the dot is on screen it
                 // must follow the mouse even if no video frames arrive, so
                 // mark the frame dirty and request a redraw (the dot's own
@@ -5170,6 +5244,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     return;
                 };
                 let pos = (px / scale, py / scale);
+                if self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos.into()) {
+                    return;
+                }
                 let button_map = match button {
                     winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
                     winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
@@ -5556,6 +5633,23 @@ fn bar_button_at(hits: &BarHits, pos: egui::Pos2) -> Option<ListKind> {
         None
     }
 }
+
+/// A left press on an empty part of the top bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BarPress {
+    None,
+    /// Held since this position (points); a click unless it moves.
+    Down(egui::Pos2),
+    /// The window system is moving the window.
+    Dragging,
+}
+
+/// How far the pointer moves, in points, before a press on the bar moves the
+/// window. Below egui's own click tolerance of 6.
+const BAR_DRAG_THRESHOLD: f32 = 4.0;
+
+/// Where egui is told a window drag ended: on nothing.
+const FAR_AWAY: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
 
 /// What a click on one of the bar's plain buttons does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10955,5 +11049,106 @@ mod tests {
         }
         assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
         assert!(!repaint(&mut wm));
+    }
+
+    // --- dragging the window by the bar ---
+
+    const EMPTY: egui::Pos2 = egui::pos2(300.0, 30.0);
+
+    #[test]
+    fn drag_starts_only_after_four_points_on_the_empty_bar() {
+        let mut wm = app_with_bar().wm;
+        assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)), "no press");
+        assert!(!wm.track_bar_press(true, true, EMPTY));
+        assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(4.0, 0.0)));
+        assert!(wm.bar_drag_starts(EMPTY + egui::vec2(3.0, 3.0)));
+        assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)), "starts once");
+
+        for (x, y) in [(100.0, 30.0), (550.0, 30.0), (750.0, 30.0), (950.0, 30.0), (300.0, 200.0)] {
+            let pos = egui::pos2(x, y);
+            wm.track_bar_press(true, true, pos);
+            assert!(!wm.bar_drag_starts(pos + egui::vec2(50.0, 0.0)), "{pos:?}");
+        }
+        // Released, or a second button pressed, before moving.
+        wm.track_bar_press(true, true, EMPTY);
+        assert!(!wm.track_bar_press(true, false, EMPTY));
+        assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)));
+        wm.track_bar_press(true, true, EMPTY);
+        wm.track_bar_press(false, true, EMPTY);
+        assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(50.0, 0.0)));
+    }
+
+    #[test]
+    fn nothing_drags_during_control_or_with_a_list_or_panel_open() {
+        let far = EMPTY + egui::vec2(50.0, 0.0);
+        let mut wm = app_with_bar().wm;
+        wm.track_bar_press(true, true, EMPTY);
+        wm.kvm_active = true;
+        assert!(!wm.bar_drag_starts(far), "control began during the press");
+        wm.kvm_active = false;
+        assert!(!wm.bar_drag_starts(far), "and the press is forgotten");
+
+        wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+        wm.track_bar_press(true, true, EMPTY);
+        assert!(!wm.bar_drag_starts(far));
+        wm.close_list();
+        wm.open_settings_panel(Section::Sources);
+        wm.track_bar_press(true, true, EMPTY);
+        assert!(!wm.bar_drag_starts(far));
+    }
+
+    /// Runs the queued events through egui like `render`; returns whether a
+    /// click and a double click came of them.
+    fn clicks(wm: &mut WindowManager, ctx: &egui::Context, time: f64) -> (bool, bool) {
+        let raw = egui::RawInput {
+            time: Some(time),
+            events: std::mem::take(&mut wm.pending_egui_events),
+            ..Default::default()
+        };
+        let mut seen = (false, false);
+        let _ = ctx.run_ui(raw, |ui| {
+            seen = ui.ctx().input(|i| {
+                (i.pointer.primary_clicked(), i.pointer.button_double_clicked(egui::PointerButton::Primary))
+            });
+        });
+        seen
+    }
+
+    fn button(wm: &mut WindowManager, pressed: bool, pos: egui::Pos2) {
+        if wm.track_bar_press(true, pressed, pos) {
+            return;
+        }
+        wm.pending_egui_events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+    }
+
+    #[test]
+    fn a_drag_is_no_click_and_the_next_clicks_work() {
+        let ctx = egui::Context::default();
+        for late_release in [false, true] {
+            let mut wm = app_with_bar().wm;
+            let start = if late_release { 100.0 } else { 0.0 };
+            button(&mut wm, true, EMPTY);
+            assert_eq!(clicks(&mut wm, &ctx, start), (false, false));
+            assert!(wm.bar_drag_starts(EMPTY + egui::vec2(5.0, 0.0)));
+            assert_eq!(clicks(&mut wm, &ctx, start + 0.1), (false, false));
+            if late_release {
+                button(&mut wm, false, EMPTY);
+                assert_eq!(clicks(&mut wm, &ctx, start + 0.15), (false, false), "late release");
+            }
+            // A click, then a second one: click and double click still work,
+            // also with a small wobble.
+            button(&mut wm, true, EMPTY);
+            assert!(!wm.bar_drag_starts(EMPTY + egui::vec2(2.0, 0.0)));
+            button(&mut wm, false, EMPTY + egui::vec2(2.0, 0.0));
+            assert_eq!(clicks(&mut wm, &ctx, start + 0.2), (true, false));
+            button(&mut wm, true, EMPTY);
+            button(&mut wm, false, EMPTY);
+            assert_eq!(clicks(&mut wm, &ctx, start + 0.3), (true, true));
+        }
     }
 }
