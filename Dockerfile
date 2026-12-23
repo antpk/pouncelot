@@ -10,11 +10,15 @@ FROM docker.io/library/archlinux:base-devel@sha256:3dde0fca7dc76d464db92f9efeeb5
 ARG ARCH_SNAPSHOT=2026/12/16
 RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
 
+# The archive is slow at times and drops connections. Packages that did arrive
+# stay in pacman's cache, so each try only fetches what is still missing.
+COPY scripts/pacman-retry.sh /usr/local/bin/pacman-retry
+
 # System dependencies for building Rust crates and video processing.
 # Winit uses X11/Wayland for windowing (not GTK) — only include what winit needs.
 # gst-plugins-base-libs, json-glib, pixman, libjpeg-turbo, lz4 and spice-protocol
 # are what the SPICE library built below needs.
-RUN pacman -Syu --noconfirm --needed \
+RUN bash /usr/local/bin/pacman-retry -Syu --noconfirm --needed \
     pkgconf \
     cmake \
     git \
@@ -51,7 +55,7 @@ RUN pacman -Syu --noconfirm --needed \
 # not use (spike 10.1). A stage of its own: to change the base image, give this
 # stage the build tools and libraries scripts/build-spice-gtk.sh lists.
 FROM base AS spice-gtk
-RUN pacman -Syu --noconfirm --needed glib2-devel meson ninja python-pyparsing \
+RUN bash /usr/local/bin/pacman-retry -Syu --noconfirm --needed glib2-devel meson ninja python-pyparsing \
     && pacman -Scc --noconfirm
 COPY scripts/build-spice-gtk.sh /tmp/build-spice-gtk.sh
 RUN bash /tmp/build-spice-gtk.sh /opt/spice-gtk
