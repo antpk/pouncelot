@@ -9,8 +9,13 @@
 //! made here, never a change.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::ClientConfig;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::WebSocketStream;
 use url::Url;
 
 use crate::files::{read_remotes, Access, FilesError, Remote};
@@ -61,9 +66,6 @@ const CONSOLE_BODY: &str = r#"{"type":"vga","width":0,"height":0}"#;
 
 /// One opened console: the operation id and the two websocket
 /// secrets. The hand-written `Debug` prints one word, never a secret.
-// The fields are read by the task that opens the websockets; until
-// then they are only written.
-#[allow(dead_code)]
 struct Opened {
     operation: String,
     data_secret: String,
@@ -73,6 +75,40 @@ struct Opened {
 impl std::fmt::Debug for Opened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Opened")
+    }
+}
+
+/// One open websocket of a console: TLS over TCP, speaking the
+/// websocket protocol (story 1d, task 1d-2b).
+pub type Socket = WebSocketStream<TlsStream<TcpStream>>;
+
+/// One open console: the operation it belongs to, the data secret for
+/// further channels, and the control websocket that keeps it alive.
+/// The hand-written `Debug` prints one word, never a secret.
+pub struct Console {
+    server: Server,
+    operation: String,
+    data_secret: String,
+    control: Option<Socket>,
+}
+
+impl std::fmt::Debug for Console {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Console")
+    }
+}
+
+impl Console {
+    /// Opens one more websocket, the data channel, with the data
+    /// secret (plan row O10).
+    pub async fn open_channel(&self) -> Result<Socket, ApiError> {
+        self.server.websocket(&self.operation, &self.data_secret).await
+    }
+
+    /// Takes the control websocket out; `None` when it is already
+    /// gone. Dropping the socket ends the console on the server.
+    pub fn take_control(&mut self) -> Option<Socket> {
+        self.control.take()
     }
 }
 
@@ -105,10 +141,12 @@ impl VmState {
     }
 }
 
-/// One Incus server, ready for reading calls.
+/// One Incus server, ready for reading calls and opening consoles.
+#[derive(Clone)]
 pub struct Server {
     base: Url,
     http: reqwest::Client,
+    tls: Arc<ClientConfig>,
     limit: Duration,
 }
 
@@ -126,7 +164,7 @@ impl Server {
         // No proxy and no redirects: a request goes to the pinned
         // server only, never anywhere else (plan INV-3).
         let http = reqwest::Client::builder()
-            .tls_backend_preconfigured(config)
+            .tls_backend_preconfigured(config.clone())
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -134,6 +172,7 @@ impl Server {
         Ok(Server {
             base,
             http,
+            tls: Arc::new(config),
             limit: REQUEST_LIMIT,
         })
     }
@@ -245,10 +284,18 @@ impl Server {
         })
     }
 
-    /// Opens a console and drops it again; hidden, for tests only.
-    #[doc(hidden)]
-    pub async fn try_console(&self, project: &str, instance: &str) -> Result<(), ApiError> {
-        self.request_console(project, instance).await.map(|_| ())
+    /// Opens a console and its control websocket at once (plan rows
+    /// O4, O6); when the control websocket fails, its error is
+    /// returned and the console is dropped.
+    pub async fn open_console(&self, project: &str, instance: &str) -> Result<Console, ApiError> {
+        let opened = self.request_console(project, instance).await?;
+        let control = self.websocket(&opened.operation, &opened.control_secret).await?;
+        Ok(Console {
+            server: self.clone(),
+            operation: opened.operation,
+            data_secret: opened.data_secret,
+            control: Some(control),
+        })
     }
 
     /// One API call: `method` on `base`, with the path from
@@ -264,25 +311,7 @@ impl Server {
         body: Option<String>,
         headers: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), ApiError> {
-        // The url crate would drop "." and ".." and keep an empty
-        // segment; this crate refuses them instead.
-        for segment in segments {
-            if segment.is_empty() || *segment == "." || *segment == ".." {
-                return Err(ApiError::NotFound);
-            }
-        }
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .map_err(|_| ApiError::Protocol)?
-            .clear()
-            .extend(segments.iter().copied());
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.clear();
-            for (name, value) in query {
-                pairs.append_pair(name, value);
-            }
-        }
+        let url = self.url_for(segments, query)?;
         let mut request = self.http.request(method, url).timeout(self.limit);
         for (name, value) in headers {
             request = request.header(*name, *value);
@@ -306,6 +335,86 @@ impl Server {
             }
         }
         Ok((status, bytes))
+    }
+
+    /// Builds the URL of one API path: `base`, with the path from
+    /// `segments` and the query from `query`. The url crate would drop
+    /// "." and ".." and keep an empty segment; this crate refuses them
+    /// instead (plan row O6).
+    fn url_for(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url, ApiError> {
+        for segment in segments {
+            if segment.is_empty() || *segment == "." || *segment == ".." {
+                return Err(ApiError::NotFound);
+            }
+        }
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| ApiError::Protocol)?
+            .clear()
+            .extend(segments.iter().copied());
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.clear();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Opens one websocket of a console operation with its secret
+    /// (plan rows O4, O6, O9): TCP, then TLS, then the handshake,
+    /// each bounded by `limit`. The address and the library's error
+    /// never reach the result.
+    async fn websocket(&self, operation: &str, secret: &str) -> Result<Socket, ApiError> {
+        let mut url = self.url_for(
+            &["1.0", "operations", operation, "websocket"],
+            &[("secret", secret)],
+        )?;
+        url.set_scheme("wss").map_err(|_| ApiError::Protocol)?;
+        let host = match url.host() {
+            Some(url::Host::Domain(name)) => name.to_owned(),
+            Some(url::Host::Ipv4(addr)) => addr.to_string(),
+            Some(url::Host::Ipv6(addr)) => addr.to_string(),
+            None => return Err(ApiError::Protocol),
+        };
+        let port = url.port_or_known_default().ok_or(ApiError::Protocol)?;
+        let tcp = tokio::time::timeout(self.limit, TcpStream::connect((host.as_str(), port)))
+            .await
+            .map_err(|_| ApiError::Unreachable)?
+            .map_err(|err| transport_error(&err))?;
+        tcp.set_nodelay(true)
+            .map_err(|err| transport_error(&err))?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls));
+        let server_name =
+            rustls::pki_types::ServerName::try_from(host).map_err(|_| ApiError::Protocol)?;
+        let tls = tokio::time::timeout(self.limit, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| ApiError::Unreachable)?
+            .map_err(|err| transport_error(&err))?;
+        let (socket, _response) = tokio::time::timeout(
+            self.limit,
+            tokio_tungstenite::client_async(url.as_str(), tls),
+        )
+        .await
+        .map_err(|_| ApiError::Unreachable)?
+        .map_err(websocket_error)?;
+        Ok(socket)
+    }
+}
+
+/// Maps a failed websocket handshake to the fixed error: a refused or
+/// missing answer, or a transport problem (plan rows O6, O9). The
+/// library's error is never kept or logged.
+fn websocket_error(err: tokio_tungstenite::tungstenite::Error) -> ApiError {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(response) => match response.status().as_u16() {
+            401 | 403 => ApiError::Refused,
+            404 => ApiError::NotFound,
+            _ => ApiError::Protocol,
+        },
+        tokio_tungstenite::tungstenite::Error::Io(io_err) => transport_error(&io_err),
+        _ => ApiError::Protocol,
     }
 }
 
@@ -376,11 +485,10 @@ pub fn list_all(
 /// anywhere in the chain is [`ApiError::Certificate`], a refused
 /// handshake is [`ApiError::Refused`], anything else is
 /// [`ApiError::Unreachable`]. The error itself is never logged.
-fn transport_error(err: &reqwest::Error) -> ApiError {
+fn transport_error(err: &(dyn std::error::Error + 'static)) -> ApiError {
     let mut invalid_certificate = false;
     let mut alert_received = false;
-    let top: &(dyn std::error::Error + 'static) = err;
-    let mut link = Some(top);
+    let mut link = Some(err);
     while let Some(current) = link {
         note_tls_error(current, &mut invalid_certificate, &mut alert_received);
         note_io_error(current, &mut invalid_certificate, &mut alert_received);

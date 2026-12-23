@@ -444,12 +444,14 @@ async fn a_running_vm_gives_an_opened_console() {
     let fake = start_fake();
     fake.set_vms(vec![vm("test-vm", 103)]);
     let server = server_for(&fake);
-    server
-        .try_console("default", "test-vm")
+    let console = server
+        .open_console("default", "test-vm")
         .await
         .expect("the console opens");
     // The body of the POST is exactly the one constant.
     assert_eq!(fake.body_of_last_post(), CONSOLE_BODY);
+    assert!(fake.console_open());
+    drop(console);
 }
 
 #[tokio::test]
@@ -489,7 +491,7 @@ async fn a_failed_console_maps_to_its_fixed_error() {
         fake.set_reply(reply);
         let server = server_for(&fake);
         let error = server
-            .try_console("default", "test-vm")
+            .open_console("default", "test-vm")
             .await
             .expect_err("the console fails");
         assert_eq!(error, expected);
@@ -501,16 +503,17 @@ async fn a_second_console_while_one_is_open_is_in_use() {
     let fake = start_fake();
     fake.set_vms(vec![vm("test-vm", 103)]);
     let server = server_for(&fake);
-    server
-        .try_console("default", "test-vm")
+    let first = server
+        .open_console("default", "test-vm")
         .await
         .expect("the first console opens");
     assert!(fake.console_open());
     let error = server
-        .try_console("default", "test-vm")
+        .open_console("default", "test-vm")
         .await
         .expect_err("the second console fails");
     assert_eq!(error, ApiError::InUse);
+    drop(first);
 }
 
 #[tokio::test]
@@ -527,7 +530,7 @@ async fn the_error_text_is_matched_without_regard_to_case() {
         fake.set_reply(Some((500, format!("{{\"error\":\"{text}\"}}"))));
         let server = server_for(&fake);
         let error = server
-            .try_console("default", "test-vm")
+            .open_console("default", "test-vm")
             .await
             .expect_err("the console fails");
         assert_eq!(error, expected, "for the text {text}");
@@ -544,14 +547,15 @@ async fn a_space_in_the_name_and_a_slash_in_the_project_find_the_vm() {
         status_code: 103,
     }]);
     let server = server_for(&fake);
-    server
-        .try_console("a/b", "my vm")
+    let console = server
+        .open_console("a/b", "my vm")
         .await
         .expect("the console opens");
     // The request went out percent-encoded and the server decoded it.
     let target = &fake.requests()[0].1;
     assert!(target.contains("my%20vm"), "the name is encoded: {target}");
     assert!(target.contains("a%2Fb"), "the project is encoded: {target}");
+    drop(console);
 }
 
 #[tokio::test]
@@ -563,7 +567,7 @@ async fn no_console_error_carries_the_server_text() {
     )));
     let server = server_for(&fake);
     let error = server
-        .try_console("default", "test-vm")
+        .open_console("default", "test-vm")
         .await
         .expect_err("the console fails");
     assert_eq!(error, ApiError::Protocol);
@@ -573,4 +577,111 @@ async fn no_console_error_carries_the_server_text() {
             "the error leaks server text: {text}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_console_echoes_through_its_data_channel_and_keeps_control() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let server = server_for(&fake);
+    let console = server
+        .open_console("default", "test-vm")
+        .await
+        .expect("the console opens");
+    assert!(fake.console_open());
+    let mut channel = console
+        .open_channel()
+        .await
+        .expect("the data channel opens");
+    assert_eq!(fake.data_opened(), 1);
+    channel
+        .send(Message::Binary(Bytes::from_static(b"hello")))
+        .await
+        .expect("the send");
+    let echoed = tokio::time::timeout(Duration::from_secs(5), channel.next())
+        .await
+        .expect("the echo in time")
+        .expect("a message")
+        .expect("the message decodes");
+    assert_eq!(echoed, Message::Binary(Bytes::from_static(b"hello")));
+    // The control websocket is still open, so the console stays open.
+    assert!(fake.console_open());
+    drop(channel);
+    drop(console);
+}
+
+#[tokio::test]
+async fn take_control_ends_the_console_and_a_new_one_works() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let server = server_for(&fake);
+    let mut console = server
+        .open_console("default", "test-vm")
+        .await
+        .expect("the console opens");
+    assert!(fake.console_open());
+    drop(console.take_control().expect("the control websocket is there"));
+    // The server ends the console when the control websocket goes away.
+    let mut closed = false;
+    for _ in 0..20 {
+        if !fake.console_open() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(closed, "the console closed within a second");
+    // A new console opens once the old one is gone.
+    let next = server
+        .open_console("default", "test-vm")
+        .await
+        .expect("a new console opens");
+    drop(next);
+}
+
+#[tokio::test]
+async fn a_refused_data_channel_gives_refused() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let server = server_for(&fake);
+    let console = server
+        .open_console("default", "test-vm")
+        .await
+        .expect("the console opens");
+    fake.set_data(DataMode::Refuse);
+    let error = console.open_channel().await.expect_err("the data channel is refused");
+    assert_eq!(error, ApiError::Refused);
+    drop(console);
+}
+
+#[tokio::test]
+async fn a_silent_server_gives_unreachable_within_the_limit() {
+    let fake = start_fake();
+    fake.set_silent(true);
+    let server = server_for(&fake).with_limit(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let error = server
+        .open_console("default", "test-vm")
+        .await
+        .expect_err("the console fails");
+    assert_eq!(error, ApiError::Unreachable);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the timeout fired in under 2 s"
+    );
+}
+
+#[tokio::test]
+async fn a_console_debug_shows_no_secret() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let server = server_for(&fake);
+    let console = server
+        .open_console("default", "test-vm")
+        .await
+        .expect("the console opens");
+    let shown = format!("{console:?}");
+    assert_eq!(shown, "Console");
+    assert!(!shown.contains("secret"), "the debug leaks a secret: {shown}");
+    drop(console);
 }
