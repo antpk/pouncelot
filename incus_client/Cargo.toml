@@ -18,6 +18,12 @@ log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The system's trust anchors, for servers without a pinned certificate.
 rustls-native-certs = "0.8"
+# HTTP for the API calls; same version and TLS setup as gamestream_client.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# Reading the server's JSON answers.
+serde_json = "1"
+# The runtime pieces the API calls need (request timeouts).
+tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

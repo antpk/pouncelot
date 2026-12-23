@@ -20,7 +20,7 @@ const CLIENT_KEY: &str = "client.key";
 const SERVER_CERT: &str = "server certificate";
 
 /// Why the TLS files of one server cannot be used.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq)]
 pub enum TlsFilesError {
     #[error("the {0} file is missing")]
     Missing(&'static str),

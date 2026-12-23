@@ -1,0 +1,280 @@
+//! Talks to one Incus server over its API and lists its virtual
+//! machines (epic-spice-sources, story 1c, task 1c-1; plan rows N4,
+//! N5). A [`Server`] is built from a [`files::Remote`] and the
+//! client's TLS files; [`Server::list_vms`] asks for the instance
+//! list. Every failure is an [`ApiError`] with a fixed text: no
+//! server answer, address or library text ever reaches an error or a
+//! log. Only reading calls are made here, never a change.
+
+use std::path::Path;
+use std::time::Duration;
+
+use url::Url;
+
+use crate::files::{Access, Remote};
+use crate::tls;
+
+/// The largest body read from a server, in bytes; more is a protocol
+/// error, so no server can make this crate hold all of memory.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// The limit for one whole request, plan row O9.
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+
+/// Why one call to one server failed. The texts are fixed; none
+/// carries the server's answer, an address or a library's text.
+#[derive(Clone, Debug, thiserror::Error, PartialEq)]
+pub enum ApiError {
+    /// The TLS files of the server cannot be used.
+    #[error(transparent)]
+    Files(#[from] tls::TlsFilesError),
+    /// The server did not answer.
+    #[error("the server cannot be reached")]
+    Unreachable,
+    /// The server's certificate is not the pinned one.
+    #[error("the server has a different certificate than expected")]
+    Certificate,
+    /// The server refused access (HTTP 401 or 403).
+    #[error("the server refused access")]
+    Refused,
+    /// No such instance, or a path this crate refuses to send.
+    #[error("the instance was not found")]
+    NotFound,
+    /// The server sent something this crate cannot read.
+    #[error("the server sent an answer that cannot be read")]
+    Protocol,
+}
+
+/// One virtual machine from the instance list (plan row N4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vm {
+    pub name: String,
+    pub project: String,
+    pub state: VmState,
+}
+
+/// The state of a virtual machine, from the Incus status code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmState {
+    Running,
+    Stopped,
+    Paused,
+    Other,
+}
+
+impl VmState {
+    /// The state for an Incus `status_code`; anything else is `Other`.
+    fn from_status_code(status_code: u64) -> VmState {
+        match status_code {
+            103 => VmState::Running,
+            102 => VmState::Stopped,
+            110 => VmState::Paused,
+            _ => VmState::Other,
+        }
+    }
+}
+
+/// One Incus server, ready for reading calls.
+pub struct Server {
+    base: Url,
+    http: reqwest::Client,
+    limit: Duration,
+}
+
+impl Server {
+    /// The server at the remote's address. `dir` is the Incus client's
+    /// config folder, holding the TLS files [`tls::client_config`]
+    /// reads. A remote that cannot be used gives [`ApiError::Protocol`];
+    /// broken TLS files give [`ApiError::Files`].
+    pub fn new(dir: &Path, remote: &Remote) -> Result<Server, ApiError> {
+        let base = match &remote.access {
+            Access::Usable { url } => url.clone(),
+            Access::Unusable(_) => return Err(ApiError::Protocol),
+        };
+        let config = tls::client_config(dir, &remote.name).map_err(ApiError::Files)?;
+        // No proxy and no redirects: a request goes to the pinned
+        // server only, never anywhere else (plan INV-3).
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(config)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ApiError::Protocol)?;
+        Ok(Server {
+            base,
+            http,
+            limit: REQUEST_LIMIT,
+        })
+    }
+
+    /// Sets the limit for one whole request; hidden, for tests only.
+    #[doc(hidden)]
+    pub fn with_limit(mut self, limit: Duration) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// The virtual machines the server lists for this certificate,
+    /// sorted by name then project; containers are left out (N4).
+    pub async fn list_vms(&self) -> Result<Vec<Vm>, ApiError> {
+        let (status, body) = self
+            .request(
+                reqwest::Method::GET,
+                &["1.0", "instances"],
+                &[("recursion", "1"), ("all-projects", "true")],
+                None,
+            )
+            .await?;
+        match status {
+            200 => {}
+            401 | 403 => return Err(ApiError::Refused),
+            404 => return Err(ApiError::NotFound),
+            _ => return Err(ApiError::Protocol),
+        }
+        // The parse error is dropped on purpose: it can quote the body.
+        let answer: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| ApiError::Protocol)?;
+        let entries = answer
+            .get("metadata")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(ApiError::Protocol)?;
+        let mut vms = Vec::new();
+        for entry in entries {
+            if entry.get("type").and_then(serde_json::Value::as_str) != Some("virtual-machine") {
+                continue;
+            }
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(ApiError::Protocol)?;
+            // A missing or empty project means the default one.
+            let project = entry
+                .get("project")
+                .and_then(serde_json::Value::as_str)
+                .filter(|project| !project.is_empty())
+                .unwrap_or("default");
+            let status_code = entry
+                .get("status_code")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            vms.push(Vm {
+                name: name.to_owned(),
+                project: project.to_owned(),
+                state: VmState::from_status_code(status_code),
+            });
+        }
+        vms.sort_by(|a, b| (&a.name, &a.project).cmp(&(&b.name, &b.project)));
+        Ok(vms)
+    }
+
+    /// One API call: `method` on `base`, with the path from
+    /// `segments` and the query from `query`, optionally carrying
+    /// `body`. Gives the status and the whole body. The whole call,
+    /// body included, is bounded by `limit`; a body above [`MAX_BODY`]
+    /// is refused (plan row O9).
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<String>,
+    ) -> Result<(u16, Vec<u8>), ApiError> {
+        // The url crate would drop "." and ".." and keep an empty
+        // segment; this crate refuses them instead.
+        for segment in segments {
+            if segment.is_empty() || *segment == "." || *segment == ".." {
+                return Err(ApiError::NotFound);
+            }
+        }
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| ApiError::Protocol)?
+            .clear()
+            .extend(segments.iter().copied());
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.clear();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        let mut request = self.http.request(method, url).timeout(self.limit);
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let mut response = request.send().await.map_err(|err| transport_error(&err))?;
+        let status = response.status().as_u16();
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > MAX_BODY {
+                        return Err(ApiError::Protocol);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => return Err(transport_error(&err)),
+            }
+        }
+        Ok((status, bytes))
+    }
+}
+
+/// Maps a transport failure to the fixed error: a certificate problem
+/// anywhere in the chain is [`ApiError::Certificate`], a refused
+/// handshake is [`ApiError::Refused`], anything else is
+/// [`ApiError::Unreachable`]. The error itself is never logged.
+fn transport_error(err: &reqwest::Error) -> ApiError {
+    let mut invalid_certificate = false;
+    let mut alert_received = false;
+    let top: &(dyn std::error::Error + 'static) = err;
+    let mut link = Some(top);
+    while let Some(current) = link {
+        note_tls_error(current, &mut invalid_certificate, &mut alert_received);
+        note_io_error(current, &mut invalid_certificate, &mut alert_received);
+        link = current.source();
+    }
+    if invalid_certificate {
+        ApiError::Certificate
+    } else if alert_received {
+        ApiError::Refused
+    } else {
+        ApiError::Unreachable
+    }
+}
+
+/// Notes a `rustls::Error` in the chain when it is one of the two
+/// kinds this crate tells apart.
+fn note_tls_error(
+    err: &(dyn std::error::Error + 'static),
+    invalid_certificate: &mut bool,
+    alert_received: &mut bool,
+) {
+    match err.downcast_ref::<rustls::Error>() {
+        Some(rustls::Error::InvalidCertificate(_)) => *invalid_certificate = true,
+        Some(rustls::Error::AlertReceived(_)) => *alert_received = true,
+        _ => {}
+    }
+}
+
+/// Looks inside an `io::Error` link: the real error hides in its ref,
+/// and its source() skips that inner error; a ref can hold another
+/// `io::Error`, so this keeps going in.
+fn note_io_error(
+    err: &(dyn std::error::Error + 'static),
+    invalid_certificate: &mut bool,
+    alert_received: &mut bool,
+) {
+    let mut inner: &(dyn std::error::Error + 'static) = match err.downcast_ref::<std::io::Error>() {
+        Some(io_err) => io_err,
+        None => return,
+    };
+    while let Some(io_err) = inner.downcast_ref::<std::io::Error>() {
+        let Some(next) = io_err.get_ref() else {
+            return;
+        };
+        note_tls_error(next, invalid_certificate, alert_received);
+        inner = next;
+    }
+}

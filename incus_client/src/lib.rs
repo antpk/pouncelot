@@ -1,15 +1,19 @@
 //! Reads the Incus client's configuration so Pouncelot can offer its
-//! remotes in the source picker (epic-spice-sources, story 1a).
+//! remotes in the source picker, and lists the virtual machines of one
+//! server (epic-spice-sources, stories 1a and 1c).
 //!
 //! The Incus client keeps one YAML file, `config.yml`, in its config
 //! folder (`~/.config/incus` by default, or the folder `INCUS_CONF`
-//! points at). Each entry under `remotes:` is one server. This crate
+//! points at). Each entry under `remotes:` is one server. [`files`]
 //! turns those entries into [`files::Remote`] values and marks the ones
-//! that cannot be used, with a reason the picker can show.
+//! that cannot be used, with a reason the picker can show; [`tls`]
+//! builds the TLS settings for one remote; [`api`] lists the virtual
+//! machines of a remote over its API.
 //!
-//! Nothing here connects to a server; it only reads the file. The
-//! caller names the server in any message that mentions it, because
-//! the reasons in this crate never carry a name or file contents.
+//! The reasons in [`files`] and the errors in [`api`] never carry a
+//! server name, an address, file contents or a server's answer; the
+//! caller names the server in any message that mentions it.
 
+pub mod api;
 pub mod files;
 pub mod tls;
