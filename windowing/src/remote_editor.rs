@@ -102,7 +102,7 @@ impl GameStreamBackend {
     /// generates an RSA key, which is why this only runs on worker threads.
     fn identity(&self) -> Result<ClientIdentity, String> {
         let Some(base_dir) = self.base_dir.as_ref() else {
-            return Err("could not determine the config directory (set $XDG_CONFIG_HOME)".to_string());
+            return Err(device_manager::app_paths::NO_CONFIG_DIR.to_string());
         };
         ClientIdentity::load_or_create(base_dir)
             .map_err(|e| format!("could not load the client identity from {}: {e}", base_dir.display()))

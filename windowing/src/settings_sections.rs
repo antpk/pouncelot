@@ -492,7 +492,7 @@ pub fn render_display(
             let response = ui.add(
                 egui::TextEdit::singleline(screenshot_buf)
                     .id(egui::Id::new("settings-screenshot-dir"))
-                    .hint_text("empty = /tmp")
+                    .hint_text(if cfg!(target_os = "linux") { "empty = /tmp" } else { "empty = temp folder" })
                     .font(FontId::proportional(21.0 * s))
                     .desired_width(380.0 * s),
             );

@@ -71,11 +71,14 @@ pub fn config_dir(incus_conf: Option<OsString>, home: Option<PathBuf>) -> Option
 }
 
 /// The config folder from the real environment (`INCUS_CONF`, `HOME`).
+/// Windows does not set `HOME`; the profile folder takes its place.
 pub fn default_config_dir() -> Option<PathBuf> {
-    config_dir(
-        std::env::var_os("INCUS_CONF"),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )
+    let home = if cfg!(windows) {
+        std::env::home_dir()
+    } else {
+        std::env::var_os("HOME").map(PathBuf::from)
+    };
+    config_dir(std::env::var_os("INCUS_CONF"), home)
 }
 
 /// Reads `dir/config.yml` and returns its remotes sorted by name. A

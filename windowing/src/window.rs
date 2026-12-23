@@ -4537,7 +4537,9 @@ impl WindowAppHandler {
                                 d.to_string()
                             }
                         })
-                        .unwrap_or_else(|| "/tmp".to_string());
+                        .unwrap_or_else(|| {
+                            device_manager::app_paths::fallback_dir().display().to_string()
+                        });
                     let path = format!("{}/pouncelot-screenshot-{}.png", dir, ts);
                     info!("Screenshot triggered (Ctrl+S) → {}", path);
                     if let Some(proxy) = &self.wm.event_loop_proxy {

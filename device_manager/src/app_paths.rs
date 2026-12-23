@@ -151,6 +151,23 @@ pub fn cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|base| base.join(APP_DIR))
 }
 
+/// Where screenshots and telemetry go when no folder is set. Linux keeps the
+/// fixed `/tmp`, whatever `$TMPDIR` says.
+pub fn fallback_dir() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+/// What to tell the user when there is no config folder at all.
+pub const NO_CONFIG_DIR: &str = if cfg!(target_os = "linux") {
+    "could not determine the config directory (set $XDG_CONFIG_HOME)"
+} else {
+    "could not determine the config directory (set POUNCELOT_HOME)"
+};
+
 /// The private password file of the file secret store (story 9.4). Follows
 /// `$XDG_CONFIG_HOME`; `None` when there is no config folder at all. It is
 /// deliberately not carried over: passwords are per-install and the user

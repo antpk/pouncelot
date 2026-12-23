@@ -75,8 +75,10 @@ impl DeviceMapping {
                             }
                         );
                         // ENXIO = gone/stale. High errno values also suggest disconnected.
-                        let disconnected = matches!(e.raw_os_error(), Some(libc::ENXIO))
-                            || (e.raw_os_error().map(|e| e > 100).unwrap_or(false));
+                        // The numbers mean other things on Windows.
+                        let disconnected = cfg!(unix)
+                            && (matches!(e.raw_os_error(), Some(libc::ENXIO))
+                                || (e.raw_os_error().map(|e| e > 100).unwrap_or(false)));
                         if disconnected {
                             DeviceState::Disconnected
                         } else {

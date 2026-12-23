@@ -74,12 +74,18 @@ impl fmt::Display for KvmError {
 /// Probe the system to determine the correct serial port group and user membership.
 /// Returns a human-readable suggestion string for permission errors.
 pub fn probe_distro_group() -> String {
+    let in_the_way = "verify CH9329 is connected and not in use by another process";
+    // Only Linux gives serial ports to a group.
+    if !cfg!(target_os = "linux") {
+        return in_the_way.to_string();
+    }
+
     let distro_group = detect_distro_group();
     let user_groups = get_user_groups();
 
     if user_groups.contains(&distro_group) {
         // User is in the right group — device might be busy or unplugged.
-        return "verify CH9329 is connected and not in use by another process".to_string();
+        return in_the_way.to_string();
     }
 
     format!(

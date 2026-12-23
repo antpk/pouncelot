@@ -2761,7 +2761,7 @@ fn run_pair(args: &[String]) -> i32 {
     // $XDG_CONFIG_HOME (dirs respects it) or ~/.config; the GameStream
     // identity and pinned host certificates live under pouncelot/gamestream.
     let Some(base_dir) = app_paths::gamestream_dir() else {
-        eprintln!("Error: could not determine the config directory (set $XDG_CONFIG_HOME)");
+        eprintln!("Error: {}", app_paths::NO_CONFIG_DIR);
         return 1;
     };
 
@@ -3576,7 +3576,7 @@ fn main() {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0);
-                                format!("/tmp/pouncelot-screenshot-{}.png", ts)
+                                format!("{}/pouncelot-screenshot-{}.png", app_paths::fallback_dir().display(), ts)
                             };
                             info!("stdin: screenshot → {}", path);
                             if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
