@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
+use pouncelot_config::KvmGesture;
 
 use crate::network_status::NetworkFeedStatus;
 
@@ -108,6 +109,9 @@ const BAR_HEIGHT: f32 = 64.0;
 /// Bar and list text sizes at scale 1.0.
 const BAR_TEXT_SIZE: f32 = 24.0;
 const BAR_SECONDARY_SIZE: f32 = 20.0;
+/// Room the bar's buttons leave for the feed name in a narrow window, at
+/// scale 1.0 (less when the name itself is shorter).
+const NAME_MIN_WIDTH: f32 = 180.0;
 /// Text size of the KVM toggle and status pills at scale 1.0.
 const PILL_TEXT_SIZE: f32 = 20.0;
 
@@ -306,7 +310,7 @@ fn kvm_status_color(status: &str) -> Color32 {
     }
 }
 
-/// Screen rectangles (in points) of the top bar and its two list buttons, as
+/// Screen rectangles (in points) of the top bar and its buttons, as
 /// drawn by the last [`Overlay::render`]. All `None` while the bar is hidden.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BarHits {
@@ -316,8 +320,32 @@ pub struct BarHits {
     pub feeds: Option<Rect>,
     /// "Apps" + "F3" hint: opens the apps list. GameStream feeds only.
     pub apps: Option<Rect>,
-    /// "Settings" + key hint at the far right: opens the settings panel.
+    /// "Settings" + key hint: opens the settings panel.
     pub settings: Option<Rect>,
+    /// "Control" + gesture hint: starts control. Only while the active
+    /// source can be controlled.
+    pub control: Option<Rect>,
+    /// "Quit" at the far right: closes the app.
+    pub quit: Option<Rect>,
+}
+
+/// How to start or stop control, in words. With the hold time it is the full
+/// instruction ("hold Right Ctrl for 1 s"); without it the short form for a
+/// button hint ("hold Right Ctrl"). The hold time does not matter for the
+/// triple press.
+pub fn gesture_words(gesture: KvmGesture, hold_seconds: Option<f64>) -> String {
+    let what = match (gesture, hold_seconds) {
+        (KvmGesture::TripleRightCtrl, Some(_)) => return "press Right Ctrl 3 times".to_string(),
+        (KvmGesture::TripleRightCtrl, None) => return "3\u{d7} Right Ctrl".to_string(),
+        (KvmGesture::HoldRightCtrl, _) => "hold Right Ctrl",
+        (KvmGesture::HoldMouseButtons, Some(_)) => "hold both mouse buttons",
+        (KvmGesture::HoldMouseButtons, None) => "hold both buttons",
+    };
+    match hold_seconds {
+        // Two decimals at most; `Display` drops a pointless ".0".
+        Some(seconds) => format!("{what} for {} s", (seconds * 100.0).round() / 100.0),
+        None => what.to_string(),
+    }
 }
 
 /// Measures the rate of frames received by the window, over windows of one
@@ -433,6 +461,14 @@ pub struct Overlay {
     feeds_key_hint: String,
     apps_key_hint: String,
     settings_key_hint: String,
+    /// Whether the active source can be controlled (draws "Control").
+    can_control: bool,
+    /// The control gesture and hold time the texts below were made from.
+    gesture: (KvmGesture, f64),
+    /// Short gesture hint next to "Control".
+    control_hint: String,
+    /// The "KVM ACTIVE" notice, with the way out.
+    active_text: String,
     /// True while no sources are configured: a centred, persistent hint is drawn.
     no_sources: bool,
     /// True while a modal screen — the settings panel or the welcome page —
@@ -491,6 +527,10 @@ impl Default for Overlay {
             feeds_key_hint: "F2".to_string(),
             apps_key_hint: "F3".to_string(),
             settings_key_hint: "F12".to_string(),
+            can_control: false,
+            gesture: (KvmGesture::default(), 1.0),
+            control_hint: gesture_words(KvmGesture::default(), None),
+            active_text: active_text(KvmGesture::default(), 1.0),
             no_sources: false,
             modal_open: false,
             capture_problem: None,
@@ -706,6 +746,21 @@ impl Overlay {
     pub fn set_settings_key_hint(&mut self, key: &str) {
         if self.settings_key_hint != key {
             self.settings_key_hint = key.to_string();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Set whether the active source can be controlled, and with which gesture
+    /// and hold time. Cheap to call every frame: allocates only on a change.
+    pub fn set_control(&mut self, can_control: bool, gesture: KvmGesture, hold_seconds: f64) {
+        if self.can_control != can_control {
+            self.can_control = can_control;
+            self.state_generation += 1;
+        }
+        if self.gesture != (gesture, hold_seconds) {
+            self.gesture = (gesture, hold_seconds);
+            self.control_hint = gesture_words(gesture, None);
+            self.active_text = active_text(gesture, hold_seconds);
             self.state_generation += 1;
         }
     }
@@ -1142,7 +1197,7 @@ impl Overlay {
 
     /// Full-width top status bar: status dot, feed name with the feeds-list
     /// hint, app title, resolution · fps · format/codec, KVM status, and the
-    /// right-aligned apps-list hint. Fades out over the last `OSD_FADE_MS` of
+    /// right-aligned buttons. Fades out over the last `OSD_FADE_MS` of
     /// the visibility window; stays opaque while a list is open.
     fn render_top_bar(&self, p: &egui::Painter, viewport: Rect) -> BarHits {
         let now = Instant::now();
@@ -1183,37 +1238,76 @@ impl Overlay {
         let caret_size = 16.0 * s;
         let caret_gap = 10.0 * s;
 
-        // Right end first: the segments on the left get whatever is left over.
-        let mut right = bar.right() - edge;
+        // Left end sizes first: the buttons must leave room for the feed name.
+        let dot_radius = 8.0 * s;
+        let name_x = bar.left() + edge + 2.0 * dot_radius + 14.0 * s;
+        let feeds_key = layout_text(ctx, &self.feeds_key_hint, small.clone(), dim_color);
+        let feeds_hint_width = 2.0 * caret_gap + caret_size + feeds_key.size().x;
+        let name_natural = layout_text(ctx, name, font.clone(), text_color).size().x;
+        let name_room = name_natural.min(NAME_MIN_WIDTH * s);
+        let button_gap = 32.0 * s;
+
+        // Right end, from the right. Each button: its text, whether it opens
+        // something (caret), its key hint, and when a narrow bar drops it
+        // (higher goes first, 0 stays).
         let mut hits = BarHits { bar: Some(bar), ..BarHits::default() };
-        // The settings hint is always present, at the very right.
-        {
-            let label = layout_text(ctx, "Settings", font.clone(), text_color);
-            let key = layout_text(ctx, &self.settings_key_hint, small.clone(), dim_color);
-            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
-            let left = right - width;
-            let x = place(left, label, text_color);
-            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
-            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
-            hits.settings = Some(Rect::from_min_max(
-                Pos2::new(left - edge / 2.0, bar.top()),
-                Pos2::new(bar.right(), bar.bottom()),
-            ));
-            right = left - 32.0 * s;
+        struct Button<'a> {
+            hit: &'a mut Option<Rect>,
+            label: &'static str,
+            caret: bool,
+            hint: &'a str,
+            drop: u8,
+            shown: bool,
         }
-        if self.apps_available {
-            let label = layout_text(ctx, "Apps", font.clone(), text_color);
-            let key = layout_text(ctx, &self.apps_key_hint, small.clone(), dim_color);
-            let width = label.size().x + 2.0 * caret_gap + caret_size + key.size().x;
-            let left = right - width;
-            let x = place(left, label, text_color);
-            paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
-            place(x + 2.0 * caret_gap + caret_size, key, dim_color);
-            hits.apps = Some(Rect::from_min_max(
-                Pos2::new(left - edge / 2.0, bar.top()),
-                Pos2::new(right + 16.0 * s, bar.bottom()),
+        let mut buttons = [
+            Button { hit: &mut hits.quit, label: "Quit", caret: false, hint: "", drop: 0, shown: true },
+            Button { hit: &mut hits.settings, label: "Settings", caret: true, hint: &self.settings_key_hint, drop: 1, shown: true },
+            Button { hit: &mut hits.apps, label: "Apps", caret: true, hint: &self.apps_key_hint, drop: 2, shown: self.apps_available },
+            Button { hit: &mut hits.control, label: "Control", caret: false, hint: &self.control_hint, drop: 0, shown: self.can_control },
+        ];
+        let text_width = |text: &str, font: &FontId| layout_text(ctx, text, font.clone(), text_color).size().x;
+        let hint_width = |b: &Button| {
+            if b.hint.is_empty() { 0.0 } else { caret_gap + text_width(b.hint, &small) }
+        };
+        let plain_width = |b: &Button| {
+            text_width(b.label, &font) + if b.caret { caret_gap + caret_size } else { 0.0 }
+        };
+        // A narrow bar loses the hints first, then whole buttons.
+        let room = bar.right() - edge - button_gap - (name_x + name_room + feeds_hint_width);
+        let shown_width = |buttons: &[Button], hints: bool| -> f32 {
+            let widths = buttons.iter().filter(|b| b.shown);
+            widths.map(|b| plain_width(b) + if hints { hint_width(b) } else { 0.0 } + button_gap).sum::<f32>()
+                - button_gap
+        };
+        let hints = shown_width(&buttons, true) <= room;
+        if !hints {
+            for level in [3, 2, 1] {
+                if shown_width(&buttons, false) <= room {
+                    break;
+                }
+                buttons.iter_mut().filter(|b| b.drop == level).for_each(|b| b.shown = false);
+            }
+        }
+        let mut right = bar.right() - edge;
+        let mut hit_right = bar.right();
+        for b in buttons.iter_mut().filter(|b| b.shown) {
+            let left = right - plain_width(b) - if hints { hint_width(b) } else { 0.0 };
+            let mut x = place(left, layout_text(ctx, b.label, font.clone(), text_color), text_color);
+            if b.caret {
+                paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
+                x += caret_gap + caret_size;
+            }
+            if hints && !b.hint.is_empty() {
+                place(x + caret_gap, layout_text(ctx, b.hint, small.clone(), dim_color), dim_color);
+            }
+            let hit_left = left - edge / 2.0;
+            *b.hit = Some(Rect::from_min_max(
+                Pos2::new(hit_left, bar.top()),
+                Pos2::new(hit_right, bar.bottom()),
             ));
-            right = left - 32.0 * s;
+            right = left - button_gap;
+            // The next button's area ends short of this one's.
+            hit_right = (right + 16.0 * s).min(hit_left);
         }
 
         // Status dot: the network status colour while a network feed is not
@@ -1223,18 +1317,15 @@ impl Overlay {
             None if has_resolution => COLOR_OK,
             None => COLOR_ERROR,
         };
-        let dot_radius = 8.0 * s;
-        let mut x = bar.left() + edge;
-        p.circle_filled(Pos2::new(x + dot_radius, mid), dot_radius, with_alpha(dot_color, fade));
-        x += 2.0 * dot_radius + 14.0 * s;
+        let dot_center = Pos2::new(bar.left() + edge + dot_radius, mid);
+        p.circle_filled(dot_center, dot_radius, with_alpha(dot_color, fade));
+        let mut x = name_x;
 
-        let key = layout_text(ctx, &self.feeds_key_hint, small.clone(), dim_color);
-        let hint_width = 2.0 * caret_gap + caret_size + key.size().x;
-        let name_max = (bar.width() * 0.32).min(right - x - hint_width).max(0.0);
+        let name_max = (bar.width() * 0.32).min(right - x - feeds_hint_width).max(0.0);
         let name_galley = layout_truncated(ctx, name, font.clone(), text_color, name_max);
         x = place(x, name_galley, text_color);
         paint_caret(p, Pos2::new(x + caret_gap + caret_size / 2.0, mid), caret_size, dim_color);
-        x = place(x + 2.0 * caret_gap + caret_size, key, dim_color);
+        x = place(x + 2.0 * caret_gap + caret_size, feeds_key, dim_color);
         hits.feeds = Some(Rect::from_min_max(
             bar.min,
             Pos2::new(x + edge / 2.0, bar.bottom()),
@@ -1295,7 +1386,7 @@ impl Overlay {
         let alpha = toggle_envelope_alpha(elapsed);
 
         let (label, tint) = match color {
-            FeedbackColor::Green => ("KVM ACTIVE", Color32::from_rgb(30, 140, 60)),
+            FeedbackColor::Green => (self.active_text.as_str(), Color32::from_rgb(30, 140, 60)),
             _ => ("KVM PASSIVE", Color32::from_rgb(180, 120, 20)),
         };
 
@@ -1456,6 +1547,12 @@ impl Overlay {
         self.kvm_toggle_flash
             .map(|(color, start)| (color, start.elapsed()))
     }
+}
+
+/// The "KVM ACTIVE" notice: control has the keyboard and mouse, so it names
+/// the way out.
+fn active_text(gesture: KvmGesture, hold_seconds: f64) -> String {
+    format!("KVM ACTIVE \u{2014} {} to stop", gesture_words(gesture, Some(hold_seconds)))
 }
 
 /// Vertical gap between stacked bottom-left elements, at scale 1.0.
@@ -1783,7 +1880,7 @@ mod tests {
                 .1
                 .x
         };
-        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12"];
+        let order = ["my-server", "F2", "Steam Big Picture", "1920×1080", "Connected", "Apps", "F3", "Settings", "F12", "Quit"];
         for pair in order.windows(2) {
             assert!(x_of(pair[0]) < x_of(pair[1]), "{} must be left of {}", pair[0], pair[1]);
         }
@@ -1794,7 +1891,8 @@ mod tests {
         let apps = hits.apps.expect("apps button");
         assert!(feeds.min.x == 0.0 && feeds.max.x < 960.0, "{feeds:?}");
         let settings = hits.settings.expect("settings button");
-        assert!(settings.max.x == 1920.0 && settings.min.x > 960.0, "{settings:?}");
+        let quit = hits.quit.expect("quit button");
+        assert!(quit.max.x == 1920.0 && settings.max.x <= quit.min.x && settings.min.x > 960.0, "{settings:?}");
         assert!(apps.min.x > 960.0 && apps.max.x <= settings.min.x + 16.0 + 1.0, "{apps:?} vs {settings:?}");
     }
 
@@ -2041,7 +2139,7 @@ mod tests {
         overlay.kvm_toggle_flash = Some((FeedbackColor::Green, Instant::now() - Duration::from_millis(200)));
         let (hits, texts) = rendered_bar(&overlay);
         let bar = hits.bar.expect("bar");
-        let pill = texts.iter().find(|(t, _, _)| t == "KVM ACTIVE").expect("pill text");
+        let pill = texts.iter().find(|(t, _, _)| t.starts_with("KVM ACTIVE")).expect("pill text");
         assert!(pill.1.y > bar.max.y, "pill text at {:?} overlaps the bar {bar:?}", pill.1);
     }
 
@@ -2824,5 +2922,105 @@ mod tests {
             rendered_circles(&error).is_empty(),
             "error states must not draw a spinner"
         );
+    }
+
+    /// Like [`rendered_bar`] at any size.
+    fn rendered_bar_at(overlay: &Overlay, w: f32, h: f32) -> (BarHits, Vec<(String, Pos2, Vec2)>) {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut hits = BarHits::default();
+        let output = ctx.run_ui(raw, |ui| hits = overlay.render(ui.ctx()));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut texts);
+        }
+        (hits, texts)
+    }
+
+    fn controllable_bar() -> Overlay {
+        let mut overlay = gamestream_bar();
+        overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
+        overlay.show_osd();
+        overlay
+    }
+
+    /// The drawn text's rectangle must lie inside the button's area.
+    fn assert_label_in(texts: &[(String, Pos2, Vec2)], label: &str, hit: Option<Rect>) {
+        let (_, pos, size) = texts.iter().find(|(t, _, _)| t == label).unwrap_or_else(|| panic!("no {label}"));
+        let hit = hit.unwrap_or_else(|| panic!("no area for {label}"));
+        assert!(hit.contains_rect(Rect::from_min_size(*pos, *size)), "{label}: {hit:?}");
+    }
+
+    #[test]
+    fn gesture_words_name_every_gesture_and_time() {
+        use KvmGesture::*;
+        assert_eq!(gesture_words(HoldRightCtrl, Some(1.0)), "hold Right Ctrl for 1 s");
+        assert_eq!(gesture_words(HoldRightCtrl, Some(1.5)), "hold Right Ctrl for 1.5 s");
+        assert_eq!(gesture_words(HoldMouseButtons, Some(0.3)), "hold both mouse buttons for 0.3 s");
+        assert_eq!(gesture_words(TripleRightCtrl, Some(2.0)), "press Right Ctrl 3 times");
+        assert_eq!(gesture_words(HoldRightCtrl, None), "hold Right Ctrl");
+        assert_eq!(gesture_words(HoldMouseButtons, None), "hold both buttons");
+        assert_eq!(gesture_words(TripleRightCtrl, None), "3× Right Ctrl");
+    }
+
+    #[test]
+    fn bar_buttons_keep_their_order_and_areas_when_wide_and_narrow() {
+        let overlay = controllable_bar();
+        for (w, h) in [(1920.0, 1080.0), (800.0, 600.0), (650.0, 600.0)] {
+            let (hits, texts) = rendered_bar_at(&overlay, w, h);
+            let areas = [hits.feeds, hits.control, hits.apps, hits.settings, hits.quit];
+            for pair in areas.windows(2) {
+                let (a, b) = (pair[0].expect("left area"), pair[1].expect("right area"));
+                assert!(a.max.x <= b.min.x, "{w}: {a:?} overlaps {b:?}");
+            }
+            assert_eq!(hits.quit.map(|r| r.max.x), Some(w));
+            assert_label_in(&texts, "my-server", hits.feeds);
+            assert_label_in(&texts, "Control", hits.control);
+            assert_label_in(&texts, "Apps", hits.apps);
+            assert_label_in(&texts, "Settings", hits.settings);
+            assert_label_in(&texts, "Quit", hits.quit);
+            let hint = texts.iter().any(|(t, _, _)| t == "hold Right Ctrl");
+            if w != 800.0 {
+                assert_eq!(hint, w > 800.0, "{w}: the hints go first in a narrow bar");
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_narrow_bar_keeps_quit_control_and_the_feed_name() {
+        let (hits, texts) = rendered_bar_at(&controllable_bar(), 400.0, 600.0);
+        assert!(hits.settings.is_none() && hits.apps.is_none(), "{hits:?}");
+        assert_label_in(&texts, "Control", hits.control);
+        assert_label_in(&texts, "Quit", hits.quit);
+        assert_label_in(&texts, "my-server", hits.feeds);
+    }
+
+    #[test]
+    fn view_only_source_has_no_control_button() {
+        let mut overlay = controllable_bar();
+        overlay.set_control(false, KvmGesture::HoldRightCtrl, 1.0);
+        let (hits, texts) = rendered_bar(&overlay);
+        assert!(hits.control.is_none() && hits.quit.is_some());
+        assert!(!texts.iter().any(|(t, _, _)| t == "Control"));
+    }
+
+    #[test]
+    fn control_texts_follow_the_gesture() {
+        let mut overlay = controllable_bar();
+        overlay.show_toggle_indicator(true);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("KVM ACTIVE — hold Right Ctrl for 1 s to stop"));
+        let generation = overlay.state_generation;
+        overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
+        assert_eq!(overlay.state_generation, generation, "no change, no redraw");
+        overlay.set_control(true, KvmGesture::TripleRightCtrl, 1.0);
+        assert!(overlay.state_generation > generation);
+        let (_, texts) = rendered_bar(&overlay);
+        assert!(joined(&texts).contains("KVM ACTIVE — press Right Ctrl 3 times to stop"));
+        assert!(joined(&texts).contains("3× Right Ctrl"));
     }
 }

@@ -1208,3 +1208,42 @@ fn welcome_page_with_vnc() {
     }
     assert!(bright > 300, "welcome VNC text is not drawn ({bright})");
 }
+
+/// The bar's buttons in a wide and a narrow window (832:
+/// the texture readback needs a multiple of 64). Writes `bar-1920.png` and
+/// `bar-832.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn bar_buttons_reach_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping bar buttons GPU render test");
+        return;
+    };
+    for (w, h) in [(1920, 1080), (832, 600)] {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("my-server", Some("HEVC"));
+        overlay.update_osd_info("my-server", 1920, 1080, true);
+        overlay.set_app_info(true, Some("Steam Big Picture"));
+        overlay.set_kvm_connection_status("Connected".to_string());
+        overlay.set_control(true, pouncelot_config::KvmGesture::HoldRightCtrl, 1.0);
+        overlay.set_bar_pinned(true);
+        overlay.show_toggle_indicator(true);
+        std::thread::sleep(Duration::from_millis(60)); // past the notice's fade-in
+        let data = render_scene(&device, &queue, &overlay, None, w, h);
+        if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("create snapshot dir");
+            write_png(&dir.join(format!("bar-{w}.png")), &data, w, h);
+        }
+        // "Quit" is at the very right end.
+        let mut bright = 0;
+        for y in 0..45 {
+            for x in w - 70..w {
+                let i = ((y * w + x) * 4) as usize;
+                if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                    bright += 1;
+                }
+            }
+        }
+        assert!(bright > 30, "{w}: Quit is not drawn ({bright})");
+    }
+}

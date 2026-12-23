@@ -301,6 +301,8 @@ pub struct WindowManager {
     feed_menu_key_hint: String,
     app_menu_key_hint: String,
     settings_key_hint: String,
+    /// Control gesture and hold time in seconds, for the overlay's texts.
+    control_gesture: (pouncelot_config::KvmGesture, f64),
     /// Where the last render drew the top bar and its list buttons (points).
     bar_hits: BarHits,
     /// Input events queued for egui (pointer buttons, list scrolling);
@@ -373,6 +375,7 @@ impl WindowManager {
         let settings_key_hint = input_config.settings_key.clone();
         let feed_menu_key_hint = input_config.feed_menu_key.clone();
         let app_menu_key_hint = input_config.app_menu_key.clone();
+        let control_gesture = (input_config.kvm_gesture, input_config.kvm_hold_seconds);
         let cursor_dot_enabled = input_config.cursor_dot;
         let cursor_dot_in_kvm = input_config.cursor_dot_in_kvm;
         let kvm_gesture = input_config.kvm_gesture;
@@ -448,6 +451,7 @@ impl WindowManager {
             feed_menu_key_hint,
             app_menu_key_hint,
             settings_key_hint,
+            control_gesture,
             bar_hits: BarHits::default(),
             pending_egui_events: Vec::new(),
             clipboard: ClipboardWorker::new(system_backend_factory()),
@@ -497,6 +501,7 @@ impl WindowManager {
         self.feed_menu_key_hint = input.feed_menu_key.clone();
         self.app_menu_key_hint = input.app_menu_key.clone();
         self.settings_key_hint = input.settings_key.clone();
+        self.control_gesture = (input.kvm_gesture, input.kvm_hold_seconds);
         self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
         self.cursor_dot.enabled = input.cursor_dot;
         self.cursor_dot.enabled_in_kvm = input.cursor_dot_in_kvm;
@@ -1388,6 +1393,8 @@ impl WindowManager {
         self.list_menu.is_open() || self.modal_open()
     }
 
+    fn can_control(&self) -> bool { self.kvm_manager.as_ref().map_or(true, |m| m.active_target_enabled()) }
+
     /// Rows of list `kind` as they should be drawn right now.
     fn list_sections(&self, kind: ListKind) -> Vec<ListSection> {
         match kind {
@@ -1595,6 +1602,7 @@ impl WindowManager {
         // Computed before the overlay borrow below: `modal_open` reads
         // `self`, and `overlay` borrows `self.overlay` mutably.
         let modal_open = self.modal_open();
+        let can_control = self.can_control();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -1606,6 +1614,8 @@ impl WindowManager {
         overlay.set_app_info(self.app_menu.feed_active, self.app_menu.current.as_deref());
         overlay.set_key_hints(&self.feed_menu_key_hint, &self.app_menu_key_hint);
         overlay.set_settings_key_hint(&self.settings_key_hint);
+        let (gesture, hold_seconds) = self.control_gesture;
+        overlay.set_control(can_control, gesture, hold_seconds);
         // The welcome page paints over the overlay, so its "No sources" hint
         // would be hidden anyway; keep it off while the page is open and
         // switch it back on once the page is skipped or dismissed.
@@ -4238,10 +4248,40 @@ impl WindowAppHandler {
         }
     }
 
+    /// Do what the bar button under a click does, if there is one and nothing
+    /// is in the way. Returns whether the click was used.
+    fn handle_bar_click(&mut self, pos: egui::Pos2) -> bool {
+        if self.wm.kvm_active_state() || self.wm.list_open() {
+            return false;
+        }
+        match bar_action_at(&self.wm.bar_hits, pos) {
+            Some(BarAction::Control) => {
+                if self.wm.can_control() {
+                    self.wm.set_kvm_state(KvmState::Active);
+                }
+            }
+            Some(BarAction::Quit) => {
+                info!("Quit clicked in the top bar - triggering graceful shutdown");
+                if let Some(proxy) = &self.wm.event_loop_proxy {
+                    let _ = proxy.send_event(WindowCommand::Shutdown);
+                }
+            }
+            None => return false,
+        }
+        self.frame_dirty = true;
+        if let Some(window) = &self.wm.window {
+            window.request_redraw();
+        }
+        true
+    }
+
     /// Act on what was clicked in the frame just drawn: a list row picks it
     /// (or opens its source in a new window, ticket 11), one of the top
     /// bar's hints does what that list's hotkey does.
     fn handle_list_click(&mut self, clicked_row: Option<ListClick>, click_pos: Option<egui::Pos2>) {
+        if click_pos.is_some_and(|pos| self.handle_bar_click(pos)) {
+            return;
+        }
         // The "Settings" hint in the top bar (KVM off only, like F2/F3).
         if let Some(pos) = click_pos {
             if self.wm.bar_hits.settings.is_some_and(|r| r.contains(pos))
@@ -5435,6 +5475,25 @@ fn bar_button_at(hits: &BarHits, pos: egui::Pos2) -> Option<ListKind> {
         Some(ListKind::Apps)
     } else if hits.feeds.is_some_and(|r| r.contains(pos)) {
         Some(ListKind::Feeds)
+    } else {
+        None
+    }
+}
+
+/// What a click on one of the bar's plain buttons does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarAction {
+    Control,
+    Quit,
+}
+
+/// The plain button in the top bar that contains `pos` (points).
+fn bar_action_at(hits: &BarHits, pos: egui::Pos2) -> Option<BarAction> {
+    let hit = |r: Option<egui::Rect>| r.is_some_and(|r| r.contains(pos));
+    if hit(hits.control) {
+        Some(BarAction::Control)
+    } else if hit(hits.quit) {
+        Some(BarAction::Quit)
     } else {
         None
     }
@@ -10610,6 +10669,70 @@ mod tests {
             "with KVM on a refusal keeps the settings key with the target"
         );
     }
+
+    // --- top bar buttons ---
+
+    fn rect(x0: f32, x1: f32) -> Option<egui::Rect> {
+        Some(egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x1, 64.0)))
+    }
+
+    /// Bar areas as the overlay reports them: feeds, a gap, then the buttons.
+    fn test_bar_hits() -> crate::overlay::BarHits {
+        crate::overlay::BarHits {
+            bar: rect(0.0, 1000.0),
+            feeds: rect(0.0, 200.0),
+            control: rect(500.0, 600.0),
+            settings: rect(700.0, 800.0),
+            quit: rect(900.0, 1000.0),
+            ..Default::default()
+        }
+    }
+
+    fn app_with_bar() -> WindowAppHandler {
+        let (mut wm, _) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.bar_hits = test_bar_hits();
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        WindowAppHandler::new(wm)
+    }
+
+    #[test]
+    fn bar_action_follows_the_drawn_areas() {
+        let hits = test_bar_hits();
+        let at = |x: f32| super::bar_action_at(&hits, egui::pos2(x, 30.0));
+        assert_eq!(at(550.0), Some(super::BarAction::Control));
+        assert_eq!(at(950.0), Some(super::BarAction::Quit));
+        assert_eq!(at(750.0), None);
+        assert_eq!(at(400.0), None);
+        assert_eq!(super::bar_action_at(&hits, egui::pos2(950.0, 100.0)), None);
+    }
+
+    #[test]
+    fn control_click_starts_control_only_with_nothing_in_the_way() {
+        let control = egui::pos2(550.0, 30.0);
+        let mut app = app_with_bar();
+        app.handle_list_click(None, Some(control));
+        assert!(app.wm.kvm_active_state());
+        assert!(!app.handle_bar_click(egui::pos2(950.0, 30.0)), "during control the bar is dead");
+
+        let mut app = app_with_bar();
+        app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+        assert!(!app.handle_bar_click(control));
+        assert!(!app.wm.kvm_active_state());
+
+        let mut app = app_with_bar();
+        app.wm.open_settings_panel(Section::Sources);
+        assert!(!app.handle_bar_click(control));
+    }
+
+    #[test]
+    fn saved_gesture_reaches_the_overlay_texts() {
+        let mut wm = wm_running(two_source_config());
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        wm.apply_saved_config(&saved_with(|c| {
+            c.input.kvm_gesture = pouncelot_config::KvmGesture::HoldMouseButtons;
+            c.input.kvm_hold_seconds = 2.5;
+        }));
+        assert_eq!(wm.control_gesture, (pouncelot_config::KvmGesture::HoldMouseButtons, 2.5));
+    }
 }
-
-
