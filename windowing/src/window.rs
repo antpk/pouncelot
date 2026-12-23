@@ -4259,6 +4259,16 @@ impl WindowAppHandler {
             WindowCommand::Hide => { self.wm.hide(); }
             WindowCommand::Show => { self.wm.show(); }
             // RedrawRequested: capture thread woke us up - process frames and render
+            // Windows hands out posted messages before input, and it paints
+            // last. Drawing here would let these wake-ups pile up when drawing
+            // is slower than the source: keys and the close button would wait
+            // behind them. The redraw request is merged with a pending one,
+            // and its handler collects the frames.
+            WindowCommand::RedrawRequested if cfg!(windows) => {
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
             WindowCommand::RedrawRequested => {
                 let redraw_start = std::time::Instant::now();
 
