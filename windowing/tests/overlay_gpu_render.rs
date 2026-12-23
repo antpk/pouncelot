@@ -1270,3 +1270,51 @@ fn source_notice_reaches_pixels() {
     assert!(bright_pixels(&data, W / 2, H - 100, W, H - 30) > 100, "notice text is not drawn");
     assert_eq!(bright_pixels(&data, 0, 0, W / 2, H), 0, "only in the corner");
 }
+
+/// The countdown of a hold, the hint after a tap and the control notices.
+/// Writes one PNG each when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn holds_and_control_notices_reach_pixels() {
+    use windowing::overlay::{HoldAction, HoldProgress};
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping hold countdown GPU render test");
+        return;
+    };
+    let hold = |action| {
+        let hold = Duration::from_millis(1500);
+        let started = std::time::Instant::now().checked_sub(Duration::from_millis(800)).expect("uptime");
+        move |o: &mut Overlay| o.set_hold_progress(Some(HoldProgress { action, started, hold }))
+    };
+    let middle = (W / 2 - 300, H / 2 - 80, W / 2 + 300, H / 2 + 80);
+    let top = (W / 2 - 400, 48, W / 2 + 400, 110);
+    let scenes: [(&str, Box<dyn Fn(&mut Overlay)>, (u32, u32, u32, u32)); 8] = [
+        ("hold-quit", Box::new(hold(HoldAction::Quit)), middle),
+        ("hold-start-control", Box::new(hold(HoldAction::StartControl)), middle),
+        ("hold-stop-control", Box::new(hold(HoldAction::StopControl)), middle),
+        ("hold-quit-no-sources", Box::new(move |o| {
+            o.set_no_sources(true);
+            hold(HoldAction::Quit)(o);
+        }), middle),
+        ("tap-hint", Box::new(|o| o.show_quit_hint("Esc")), middle),
+        ("control-on", Box::new(|o| o.show_toggle_indicator(true)), top),
+        ("control-off", Box::new(|o| o.show_toggle_indicator(false)), top),
+        ("control-lost", Box::new(|o| o.show_control_lost("Mac mini")), top),
+    ];
+    for (name, set_up, (x0, y0, x1, y1)) in scenes {
+        let mut overlay = Overlay::default();
+        overlay.set_feed("Mac mini", None);
+        overlay.update_osd_info("Mac mini", 1920, 1080, true);
+        overlay.set_control(true, pouncelot_config::KvmGesture::HoldRightCtrl, 1.0);
+        overlay.set_bar_pinned(true);
+        set_up(&mut overlay);
+        std::thread::sleep(Duration::from_millis(60)); // past the notices' fade-in
+        let data = render(&device, &queue, &overlay);
+        if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("create snapshot dir");
+            write_png(&dir.join(format!("{name}.png")), &data, W, H);
+        }
+        let bright = bright_pixels(&data, x0, y0, x1, y1);
+        assert!(bright > 100, "{name} is not drawn ({bright})");
+    }
+}

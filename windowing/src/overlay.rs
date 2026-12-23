@@ -546,8 +546,10 @@ pub struct Overlay {
     gesture: (KvmGesture, f64),
     /// Short gesture hint next to "Control".
     control_hint: String,
-    /// The "KVM ACTIVE" notice, with the way out.
+    /// The "Control on" notice, with the way out.
     active_text: String,
+    /// The notice that control was lost, naming the source.
+    lost_text: String,
     /// The source notice's text for a source that can be controlled.
     start_text: String,
     source_notice: Option<SourceNotice>,
@@ -572,7 +574,8 @@ pub struct Overlay {
     hold_progress: Option<HoldProgress>,
     /// A list is open: the bar stays fully visible regardless of the timer.
     bar_pinned: bool,
-    /// KVM toggle flash — brief labelled pill at top-centre on state change.
+    /// KVM toggle flash — brief labelled pill at top-centre when control
+    /// starts (green), stops (amber) or is lost (red).
     kvm_toggle_flash: Option<(FeedbackColor, Instant)>,
     /// KVM connection status displayed in the bottom-left of the screen.
 
@@ -616,6 +619,7 @@ impl Default for Overlay {
             gesture: (KvmGesture::default(), 1.0),
             control_hint: gesture_words(KvmGesture::default(), None),
             active_text: active_text(KvmGesture::default(), 1.0),
+            lost_text: String::new(),
             start_text: start_text(KvmGesture::default(), 1.0),
             source_notice: None,
             no_sources: false,
@@ -1569,8 +1573,9 @@ impl Overlay {
         hits
     }
 
-    /// Top-centre pill, below the top bar, announcing KVM state changes: "KVM ACTIVE" (green tint)
-    /// or "KVM PASSIVE" (amber tint), with a fade-in/hold/fade-out alpha envelope.
+    /// Top-centre pill, below the top bar, saying that control started
+    /// (green), stopped (amber) or was lost (red), with a fade-in/hold/fade-out
+    /// alpha envelope.
     fn render_toggle_indicator(&self, p: &egui::Painter, viewport: Rect) {
         let (color, start) = match self.kvm_toggle_flash {
             Some(v) => v,
@@ -1586,12 +1591,15 @@ impl Overlay {
 
         let (label, tint) = match color {
             FeedbackColor::Green => (self.active_text.as_str(), Color32::from_rgb(30, 140, 60)),
-            _ => ("KVM PASSIVE", Color32::from_rgb(180, 120, 20)),
+            FeedbackColor::Red => (self.lost_text.as_str(), Color32::from_rgb(180, 35, 35)),
+            _ => ("Control off", Color32::from_rgb(180, 120, 20)),
         };
 
         let s = ui_scale(viewport);
-        let galley = layout_text(p.ctx(), label, FontId::proportional(PILL_TEXT_SIZE * s), with_alpha(Color32::WHITE, alpha));
         let pad = Vec2::new(18.0, 9.0) * s;
+        let max_width = (viewport.width() - 2.0 * (OVERLAY_MARGIN + pad.x)).max(0.0);
+        let font = FontId::proportional(PILL_TEXT_SIZE * s);
+        let galley = layout_truncated(p.ctx(), label, font, with_alpha(Color32::WHITE, alpha), max_width);
         let size = galley.size() + pad * 2.0;
         // Below the top bar, whether or not the bar is showing right now.
         let top = viewport.min.y + bar_height(viewport) + OVERLAY_MARGIN;
@@ -1740,12 +1748,20 @@ impl Overlay {
     /// Show the toggle indicator — a brief labelled pill at top-centre on KVM
     /// state change.
     ///
-    /// Renders "KVM ACTIVE" (green tint) or "KVM PASSIVE" (amber tint) with an
+    /// Renders "Control on" (green tint) or "Control off" (amber tint) with an
     /// alpha envelope over `TOGGLE_INDICATOR_DURATION_MS`: fade in over
     /// `TOGGLE_FADE_IN_MS`, hold, then fade out over `TOGGLE_FADE_OUT_MS`.
     pub fn show_toggle_indicator(&mut self, active: bool) {
         let color = if active { FeedbackColor::Green } else { FeedbackColor::Yellow };
         self.kvm_toggle_flash = Some((color, Instant::now()));
+        self.state_generation += 1;
+    }
+
+    /// Say that the source called `name` stopped taking input during control.
+    pub fn show_control_lost(&mut self, name: &str) {
+        let name = if name.is_empty() { "the source" } else { name };
+        self.lost_text = format!("Control lost \u{2014} the connection to {name} was interrupted");
+        self.kvm_toggle_flash = Some((FeedbackColor::Red, Instant::now()));
         self.state_generation += 1;
     }
 
@@ -1774,10 +1790,10 @@ impl Overlay {
     }
 }
 
-/// The "KVM ACTIVE" notice: control has the keyboard and mouse, so it names
+/// The "Control on" notice: control has the keyboard and mouse, so it names
 /// the way out.
 fn active_text(gesture: KvmGesture, hold_seconds: f64) -> String {
-    format!("KVM ACTIVE \u{2014} {} to stop", gesture_words(gesture, Some(hold_seconds)))
+    format!("Control on \u{2014} {} to stop", gesture_words(gesture, Some(hold_seconds)))
 }
 
 /// The source notice for a source that can be controlled.
@@ -2047,7 +2063,7 @@ mod tests {
         let mut overlay = Overlay::default();
         overlay.show_toggle_indicator(true);
         let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("KVM ACTIVE"), "shapes: {texts:?}");
+        assert!(joined(&texts).contains("Control on"), "shapes: {texts:?}");
     }
 
     #[test]
@@ -2055,7 +2071,19 @@ mod tests {
         let mut overlay = Overlay::default();
         overlay.show_toggle_indicator(false);
         let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("KVM PASSIVE"), "shapes: {texts:?}");
+        assert_eq!(joined(&texts), "Control off");
+    }
+
+    #[test]
+    fn lost_control_names_the_source_and_stays_inside_the_window() {
+        let mut overlay = Overlay::default();
+        overlay.show_control_lost("Mac mini");
+        let text = joined(&rendered_texts(&overlay));
+        assert_eq!(text, "Control lost \u{2014} the connection to Mac mini was interrupted");
+        overlay.show_control_lost(&"long ".repeat(80));
+        std::thread::sleep(Duration::from_millis(40)); // past the fade-in
+        let texts = rendered_texts(&overlay);
+        assert!(texts[0].1.x >= 0.0 && texts[0].1.x + texts[0].2.x <= 1280.0, "{texts:?}");
     }
 
     #[test]
@@ -2417,7 +2445,7 @@ mod tests {
         overlay.kvm_toggle_flash = Some((FeedbackColor::Green, Instant::now() - Duration::from_millis(200)));
         let (hits, texts) = rendered_bar(&overlay);
         let bar = hits.bar.expect("bar");
-        let pill = texts.iter().find(|(t, _, _)| t.starts_with("KVM ACTIVE")).expect("pill text");
+        let pill = texts.iter().find(|(t, _, _)| t.starts_with("Control on")).expect("pill text");
         assert!(pill.1.y > bar.max.y, "pill text at {:?} overlaps the bar {bar:?}", pill.1);
     }
 
@@ -3292,14 +3320,14 @@ mod tests {
         let mut overlay = controllable_bar();
         overlay.show_toggle_indicator(true);
         let (_, texts) = rendered_bar(&overlay);
-        assert!(joined(&texts).contains("KVM ACTIVE — hold Right Ctrl for 1 s to stop"));
+        assert!(joined(&texts).contains("Control on — hold Right Ctrl for 1 s to stop"));
         let generation = overlay.state_generation;
         overlay.set_control(true, KvmGesture::HoldRightCtrl, 1.0);
         assert_eq!(overlay.state_generation, generation, "no change, no redraw");
         overlay.set_control(true, KvmGesture::TripleRightCtrl, 1.0);
         assert!(overlay.state_generation > generation);
         let (_, texts) = rendered_bar(&overlay);
-        assert!(joined(&texts).contains("KVM ACTIVE — press Right Ctrl 3 times to stop"));
+        assert!(joined(&texts).contains("Control on — press Right Ctrl 3 times to stop"));
         assert!(joined(&texts).contains("3× Right Ctrl"));
     }
 

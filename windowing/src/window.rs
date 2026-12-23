@@ -1935,6 +1935,21 @@ impl WindowManager {
         }
     }
 
+    /// The target's channel is gone: send it nothing more until control starts
+    /// again or it reconnects. Says so once per loss, and only while control
+    /// is on.
+    fn mark_target_unavailable(&mut self) {
+        if self.kvm_target_unavailable {
+            return;
+        }
+        self.kvm_target_unavailable = true;
+        if self.kvm_active_state() {
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.show_control_lost(&self.device_name);
+            }
+        }
+    }
+
     /// Transition to Active: enable forwarding and notify the input forwarder.
     fn toggle_to_active(&mut self) {
         // The release of a held button now goes to the source.
@@ -1987,16 +2002,19 @@ impl WindowManager {
                 Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.pending_toggle_forward = None;
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                 }
             }
         } else {
             warn!("KVM: no sender available for ToggleForward(true) — forwarding cannot be enabled");
         }
-        // Green pulse overlay to confirm active state.
-        if let Some(ref mut overlay) = self.overlay {
-            overlay.show_pulse(crate::overlay::FeedbackColor::Green);
-            overlay.show_toggle_indicator(true);
+        // Green pulse overlay to confirm active state, unless the target
+        // turned out to be gone: then the red notice stays.
+        if !self.kvm_target_unavailable {
+            if let Some(ref mut overlay) = self.overlay {
+                overlay.show_pulse(crate::overlay::FeedbackColor::Green);
+                overlay.show_toggle_indicator(true);
+            }
         }
         self.update_kvm_connection_status();
     }
@@ -2027,7 +2045,7 @@ impl WindowManager {
                 Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.pending_toggle_forward = None;
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                 }
             }
         }
@@ -2044,7 +2062,7 @@ impl WindowManager {
                 }
                 Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                 }
             }
         }
@@ -2146,7 +2164,7 @@ impl WindowManager {
             }
             Err(SinkError::Disconnected) => {
                 warn!("KVM mouse channel DISCONNECTED — target unavailable");
-                self.kvm_target_unavailable = true;
+                self.mark_target_unavailable();
                 self.kvm_pending_mouse_dx = 0;
                 self.kvm_pending_mouse_dy = 0;
             }
@@ -2187,7 +2205,7 @@ impl WindowManager {
             }
             Err(SinkError::Disconnected) => {
                 warn!("KVM: pre-click motion channel DISCONNECTED — target unavailable");
-                self.kvm_target_unavailable = true;
+                self.mark_target_unavailable();
                 self.pre_click_motion = (0, 0);
             }
         }
@@ -2364,7 +2382,7 @@ impl WindowManager {
             }
             Err(SinkError::Disconnected) => {
                 warn!("KVM: deferred wheel channel DISCONNECTED — target unavailable");
-                self.kvm_target_unavailable = true;
+                self.mark_target_unavailable();
                 self.pending_wheel = 0;
             }
         }
@@ -2455,7 +2473,7 @@ impl WindowManager {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
                     self.clear_pending_button_queue();
                     self.pre_click_motion = (0, 0);
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                 }
             }
         }
@@ -2707,7 +2725,7 @@ impl WindowManager {
 
         // Update flags after borrow is released
         if got_disconnected || self.kvm_target_unavailable {
-            self.kvm_target_unavailable = true;
+            self.mark_target_unavailable();
             // The target is gone: clear every pending mouse item so the
             // "nothing is pending when the target is unavailable" invariant
             // holds — a later re-activation starts from a clean slate.
@@ -2770,7 +2788,7 @@ impl WindowManager {
                 }
                 Some(Err(SinkError::Disconnected)) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                     self.pending_release_all = false;
                     self.pending_key_release = false;
                 }
@@ -2788,7 +2806,7 @@ impl WindowManager {
                 }
                 Some(Err(SinkError::Disconnected)) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                     self.pending_release_all = false;
                     self.pending_key_release = false;
                 }
@@ -2817,7 +2835,7 @@ impl WindowManager {
             Some(Ok(true)) => true,
             Some(Err(SinkError::Disconnected)) => {
                 warn!("KVM: channel DISCONNECTED — target unavailable");
-                self.kvm_target_unavailable = true;
+                self.mark_target_unavailable();
                 false
             }
             _ => false,
@@ -2862,7 +2880,7 @@ impl WindowManager {
                 }
                 Err(SinkError::Disconnected) => {
                     warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.kvm_target_unavailable = true;
+                    self.mark_target_unavailable();
                 }
             }
         }
@@ -5191,7 +5209,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                             }
                             Err(SinkError::Disconnected) => {
                                 warn!("KVM: channel DISCONNECTED — target unavailable");
-                                self.wm.kvm_target_unavailable = true;
+                                self.wm.mark_target_unavailable();
                             }
                         }
                     }
@@ -7827,7 +7845,7 @@ mod tests {
     use crate::input_sink::fake::{Call, RecordingSink};
     use crate::input_sink::KeyText;
     use crate::kvm_gesture::{Held, QuitKey};
-    use crate::overlay::HoldAction;
+    use crate::overlay::{FeedbackColor, HoldAction};
     use crate::settings_panel::{ConfirmChoice, Section};
     use pouncelot_config::KvmGesture;
     use remote_input::InputRegistry;
@@ -8980,6 +8998,42 @@ mod tests {
         app.wm.open_settings_panel(Section::Sources);
         assert!(!hold_fires(&mut app.wm, t + HOLD));
         assert_eq!(app.wm.hold_gesture.running(), None);
+    }
+
+    #[test]
+    fn a_lost_target_is_told_once_per_loss_and_only_during_control() {
+        let (mut wm, sink) = wm_with_fake_sink();
+        wm.kvm_active = false;
+        wm.device_name = "Mac mini".to_string();
+        wm.overlay = Some(crate::overlay::Overlay::default());
+        // The colour of the notice shown since the last look.
+        let shown = |wm: &mut WindowManager| {
+            let overlay = wm.overlay.replace(crate::overlay::Overlay::default());
+            overlay.and_then(|o| o.get_kvm_toggle_flash()).map(|(color, _)| color)
+        };
+        wm.mark_target_unavailable();
+        assert_eq!(shown(&mut wm), None, "control is off");
+
+        for round in ["first", "after a restart"] {
+            wm.set_kvm_state(KvmState::Active);
+            assert_eq!(shown(&mut wm), Some(FeedbackColor::Green), "{round}");
+            sink.fail_next(SinkError::Disconnected);
+            wm.forward_kvm_key_press(KeyCode::KeyA, KeyText::NoCharacter);
+            assert_eq!(shown(&mut wm), Some(FeedbackColor::Red), "{round}");
+            // Every later failure is the same loss.
+            sink.fail_next(SinkError::Disconnected);
+            wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
+            wm.mark_target_unavailable();
+            assert_eq!(shown(&mut wm), None, "{round}");
+            sink.fail_next(SinkError::Disconnected);
+            wm.set_kvm_state(KvmState::Passive);
+            assert_eq!(shown(&mut wm), Some(FeedbackColor::Yellow), "{round}");
+        }
+
+        // Gone already when control starts: no "Control on" over it.
+        sink.fail_next(SinkError::Disconnected);
+        wm.set_kvm_state(KvmState::Active);
+        assert_eq!(shown(&mut wm), Some(FeedbackColor::Red));
     }
 
     #[test]
