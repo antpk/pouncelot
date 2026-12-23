@@ -28,6 +28,22 @@ Pouncelot was called Project X until December 2026.
 
 More pictures and details are in [Architecture](docs/architecture.md).
 
+### What it looks like
+
+**Every source in one list.** Press `F2`, choose one, pounce.
+
+![The list of sources under the top bar, with capture cards and a network source](docs/images/sources.png)
+
+**The first start.** Tick your capture cards and add other computers.
+
+![The welcome screen with two capture cards and a Sunshine computer](docs/images/welcome.png)
+
+**Settings.** Press `F12`; nothing needs to be edited by hand.
+
+![The settings page of a paired gaming PC](docs/images/settings.png)
+
+These are drawn by the app itself, with made-up computers.
+
 > **SPICE:** connect only to servers you trust. The SPICE library Pouncelot uses is not hardened against hostile servers.
 
 ## Downloads
