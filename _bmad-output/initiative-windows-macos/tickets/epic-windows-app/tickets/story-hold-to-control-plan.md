@@ -53,6 +53,23 @@ Asked for by the owner on 2026-12-23.
 - The system does the moving: under Wayland and X11 the release may never
   arrive, so the pressed state is dropped when the drag starts.
 
+## Hold to quit, and the countdown
+
+Asked for by the owner on 2026-12-23. Today one tap of Esc, or a double tap of
+Q, closes the app at once.
+
+- Holding Esc or Q quits, with the same hold time as the control gesture. It
+  replaces the tap and the double tap. Ctrl+C, the Quit button and the window's
+  own close button stay as they are.
+- A tap does not quit. It shows "Hold Esc to quit" (or Q) for two seconds. In
+  full screen a tap of Esc leaves full screen; holding on still quits.
+- Only with control off, no list, panel, welcome page or text field open, and
+  no modifier held. Another key, a click, the wheel or losing focus cancels.
+- While any hold runs, a small notice in the middle of the window counts down
+  with a filling bar: "Quitting in 0.6 s", "Control in 0.6 s", "Stopping
+  control in 0.6 s". It appears after 0.2 s, so taps and Ctrl+C do not flash it,
+  and goes at once when the hold is cancelled.
+
 ## Notice after switching source
 
 Asked for by the owner on 2026-12-23. For about two seconds after a switch, and
@@ -72,4 +89,5 @@ and gives way to an error or password message. It stays hidden during control.
 4. Notice after switching source (Qwen).
 5. Full screen: key, button, double click (Qwen).
 6. Dragging by the bar (Qwen).
-7. Review by Helium and Opus, full tests on Linux and Windows, try-out.
+7. Hold to quit and the countdown.
+8. Review by Helium and Opus, full tests on Linux and Windows, try-out.
