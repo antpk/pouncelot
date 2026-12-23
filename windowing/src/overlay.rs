@@ -468,6 +468,10 @@ impl HoldProgress {
         if elapsed < COUNTDOWN_DELAY {
             return None;
         }
+        if self.action == HoldAction::Quit && elapsed >= self.hold {
+            // Quitting waits for the key to come up.
+            return Some(("Let go to quit".to_string(), 1.0));
+        }
         let what = match self.action {
             HoldAction::Quit => "Quitting",
             HoldAction::StartControl => "Control",
@@ -2291,7 +2295,8 @@ mod tests {
         assert_eq!(at(HoldAction::Quit, 400), Some(("Quitting in 0.6 s".to_string(), 0.4)));
         assert_eq!(at(HoldAction::StartControl, 401).map(|c| c.0).as_deref(), Some("Control in 0.6 s"));
         assert_eq!(at(HoldAction::StopControl, 999).map(|c| c.0).as_deref(), Some("Stopping control in 0.1 s"));
-        assert_eq!(at(HoldAction::Quit, 1016), Some(("Quitting in 0.0 s".to_string(), 1.0)));
+        assert_eq!(at(HoldAction::Quit, 1016), Some(("Let go to quit".to_string(), 1.0)));
+        assert_eq!(at(HoldAction::StartControl, 1016).map(|c| c.0).as_deref(), Some("Control in 0.0 s"));
     }
 
     #[test]

@@ -31,7 +31,7 @@ use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
 use crate::input_sink::{key_text, Ch9329Sink, InputSink, KeyText, SinkError};
-use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, Held, HoldGesture, KvmState, QuitKey};
+use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, Held, HoldGesture, KvmState, LetGo, QuitKey};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, HoldAction, HoldProgress, Overlay};
 use crate::renderer::Renderer;
@@ -2965,10 +2965,10 @@ impl WindowManager {
     }
 
     /// Check the hold timer; called from `about_to_wait`, which the event
-    /// loop runs on every ~16 ms wake-up. A completed hold flips the KVM
-    /// state or quits. Returns what was done, and keeps the overlay's
-    /// countdown current.
-    fn poll_hold_gesture(&mut self, now: Instant) -> Option<Held> {
+    /// loop runs on every ~16 ms wake-up. A completed control hold flips the
+    /// KVM state; a quit key quits when it is let go. Returns whether the
+    /// state flipped, and keeps the overlay's countdown current.
+    fn poll_hold_gesture(&mut self, now: Instant) -> bool {
         let done = self.finish_hold(now);
         let progress = self.hold_progress();
         if let Some(overlay) = self.overlay.as_mut() {
@@ -2977,29 +2977,26 @@ impl WindowManager {
         done
     }
 
-    fn finish_hold(&mut self, now: Instant) -> Option<Held> {
+    fn finish_hold(&mut self, now: Instant) -> bool {
         if !self.focused || self.list_open() {
             // An open list cancels the hold (focus loss resets the detector
             // in set_focused); nothing toggles while either is the case.
             self.hold_gesture.cancel();
-            return None;
+            return false;
         }
-        let held = self.hold_gesture.poll(now)?;
-        if let Held::Quit(key) = held {
-            info!("{} held - triggering graceful shutdown", key.name());
-            self.request_shutdown();
-        } else {
-            let new_state = match self.get_kvm_state() {
-                KvmState::Passive => KvmState::Active,
-                KvmState::Active => KvmState::Passive,
-            };
-            // The source may have become view only during the hold.
-            if new_state == KvmState::Active && !self.can_control() {
-                return None;
-            }
-            self.set_kvm_state(new_state);
+        if !self.hold_gesture.poll(now) {
+            return false;
         }
-        Some(held)
+        let new_state = match self.get_kvm_state() {
+            KvmState::Passive => KvmState::Active,
+            KvmState::Active => KvmState::Passive,
+        };
+        // The source may have become view only during the hold.
+        if new_state == KvmState::Active && !self.can_control() {
+            return false;
+        }
+        self.set_kvm_state(new_state);
+        true
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -4564,9 +4561,17 @@ impl WindowAppHandler {
         true
     }
 
-    /// A quit key was let go of too early: Esc leaves full screen, anything
-    /// else says how to quit.
-    fn quit_key_tapped(&mut self, key: QuitKey) {
+    /// A quit key was let go: after the hold time that quits. Too early, Esc
+    /// leaves full screen and anything else says how to quit.
+    fn quit_key_let_go(&mut self, let_go: LetGo) {
+        let key = match let_go {
+            LetGo::Quit(key) => {
+                info!("{} held - triggering graceful shutdown", key.name());
+                self.wm.request_shutdown();
+                return;
+            }
+            LetGo::Tapped(key) => key,
+        };
         if tap_leaves_fullscreen(key, self.wm.is_fullscreen()) {
             self.wm.toggle_fullscreen();
         } else if let Some(overlay) = self.wm.overlay.as_mut() {
@@ -4887,14 +4892,14 @@ impl WindowAppHandler {
             PhysicalKey::Unidentified(_) => None,
         };
         let gesture_may_start = self.wm.hold_may_start();
-        let tapped = self.wm.hold_gesture.on_key(
+        let let_go = self.wm.hold_gesture.on_key(
             gesture_code,
             event.state == winit::event::ElementState::Pressed,
             gesture_may_start,
             Instant::now(),
         );
-        if let Some(key) = tapped {
-            self.quit_key_tapped(key);
+        if let Some(let_go) = let_go {
+            self.quit_key_let_go(let_go);
             return;
         }
 
@@ -5599,9 +5604,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         }
 
         // Hold timer: the loop wakes every ~16 ms, so the hold time is
-        // checked here. A completed hold toggles KVM or quits, and repaints
+        // checked here. A completed control hold toggles KVM and repaints
         // (the toggle pulse overlay).
-        if self.wm.poll_hold_gesture(Instant::now()).is_some() {
+        if self.wm.poll_hold_gesture(Instant::now()) {
             self.frame_dirty = true;
         }
 
@@ -7911,7 +7916,7 @@ mod tests {
 
     use crate::input_sink::fake::{Call, RecordingSink};
     use crate::input_sink::KeyText;
-    use crate::kvm_gesture::{Held, QuitKey};
+    use crate::kvm_gesture::{LetGo, QuitKey};
     use crate::overlay::{FeedbackColor, HoldAction};
     use crate::settings_panel::{ConfirmChoice, Section};
     use pouncelot_config::KvmGesture;
@@ -8974,7 +8979,7 @@ mod tests {
 
     /// Whether the hold fires at `now`: due at one poll, fired at the next.
     fn hold_fires(wm: &mut WindowManager, now: Instant) -> bool {
-        wm.poll_hold_gesture(now).or_else(|| wm.poll_hold_gesture(now)).is_some()
+        wm.poll_hold_gesture(now) || wm.poll_hold_gesture(now)
     }
 
     /// Hold Right Ctrl from `t` on.
@@ -9003,13 +9008,15 @@ mod tests {
             let mut app = app_with_bar();
             app.wm.focused = true;
             assert!(app.quit_hotkey(Some(code), &logical, t));
-            assert_eq!(app.wm.poll_hold_gesture(t + HOLD), None, "only due");
-            assert_eq!(app.wm.poll_hold_gesture(t + HOLD), Some(Held::Quit(key)));
+            assert!(!hold_fires(&mut app.wm, t + HOLD), "waits for the release");
+            assert!(app.wm.hold_progress().is_some(), "and still says so");
+            let let_go = app.wm.hold_gesture.on_key(Some(code), false, true, t + HOLD);
+            assert_eq!(let_go, Some(LetGo::Quit(key)));
 
             assert!(app.quit_hotkey(Some(code), &logical, t));
-            let tapped = app.wm.hold_gesture.on_key(Some(code), false, true, t + HOLD / 2);
-            assert_eq!(tapped, Some(key));
-            app.quit_key_tapped(key);
+            let let_go = app.wm.hold_gesture.on_key(Some(code), false, true, t + HOLD / 2);
+            assert_eq!(let_go, Some(LetGo::Tapped(key)));
+            app.quit_key_let_go(LetGo::Tapped(key));
             let hint = format!("Hold {} to quit", key.name());
             assert_eq!(app.wm.overlay.as_ref().and_then(|o| o.notice()), Some(hint.as_str()));
             assert!(!hold_fires(&mut app.wm, t + HOLD + HOLD));

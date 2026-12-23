@@ -61,6 +61,9 @@ Q, closes the app at once.
 - Holding Esc or Q quits, with the same hold time as the control gesture. It
   replaces the tap and the double tap. Ctrl+C, the Quit button and the window's
   own close button stay as they are.
+- When the time is up, the notice says "Let go to quit" and Pouncelot closes on
+  the release. Closing earlier typed the key's repeats into the next app (found
+  by the owner on 2026-12-23).
 - A tap does not quit. It shows "Hold Esc to quit" (or Q) for two seconds. In
   full screen a tap of Esc leaves full screen; holding on still quits.
 - Only with control off, no list, panel, welcome page or text field open, and
