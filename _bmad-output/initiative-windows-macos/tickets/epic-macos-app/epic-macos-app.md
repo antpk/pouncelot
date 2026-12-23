@@ -29,7 +29,8 @@ The owner opens Pouncelot.app on the Mac and works on the same network sources.
 
 - Libraries: Homebrew for development on Apple Silicon. On Intel, our own builds of FFmpeg and a small spice-gtk, with SPICE as an optional feature so VNC and GameStream do not wait for it.
 - macOS keeps Cmd+Tab and other system shortcuts unless the user grants Accessibility rights. The first version does not ask for them.
-- Socket paths on macOS are limited to about 104 bytes and the temp folder there is long; the Incus bridge already refuses paths over 100. Check this first.
+- The Incus bridge refuses socket paths of 100 bytes or more. The usual macOS temp folder gives about 70, so it should fit.
+- GLib runs on its own thread and must never start GTK. GLib and GStreamer must not load plugins from outside the app.
 
 ## Boundaries
 

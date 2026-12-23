@@ -27,7 +27,9 @@ The owner unpacks Pouncelot on Windows, adds a source and works on it.
 ## Design
 
 - **First goal:** a plain folder with `pouncelot.exe` and its DLLs, tried in the `w11` VM. The VM may have no graphics card, so wgpu may use Windows' software renderer: good for function, useless for speed.
-- **Incus:** GLib and spice-gtk can use a socket handed over with `spice_session_open_fd`. Candidate: a loopback TCP pair made by Pouncelot itself, checked to be its own two ends, so nothing keeps listening. The spike decides; the alternative is a Windows Unix socket.
+- **Incus:** GLib and spice-gtk can use a socket handed over with `spice_session_open_fd`. SPICE opens one connection per channel, so every channel needs its own socket, through the `open-fd` signal. Candidate: for each channel a loopback pair made by Pouncelot, where any connection that is not our own other end is dropped and the listener closes at once. The library expects a Winsock handle and takes ownership of it. The alternative is a Windows Unix socket, which GLib supports but tokio does not. The spike decides.
+- **Private files:** the Windows part of `private_file.rs` creates files with an access list for the user only, and refuses a file whose list is wider.
+- **Plugins:** GLib and GStreamer must not load plugins from other programs, as `appimage_env.rs` prevents on Linux.
 - **System keys:** a low-level keyboard hook on its own thread, installed only while needed. It belongs behind the existing `InhibitBackend`.
 - **Private DLLs:** MSYS2's spice-gtk brings GTK, USB and smartcard libraries. If they cannot simply be left out, build our own small version with the options in `scripts/build-spice-gtk.sh`.
 

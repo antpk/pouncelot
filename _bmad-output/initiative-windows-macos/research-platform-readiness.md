@@ -13,20 +13,30 @@ Method: reading the code at 15abf5a, `cargo tree --target`, and the public packa
 | gamestream_client | `identity.rs` (file modes) | none found | |
 | moonlight_sys | `build.rs` links `pthread` and `m`, not `ws2_32` and `winmm` | none found | The C library itself supports both; expat and OpenSSL are found with pkg-config |
 | incus_client | compiles through its stub, does nothing | none found, untested | tokio has no Unix socket listener on Windows |
-| spice_client | none found | none found | Needs GLib, GStreamer and spice-gtk on the target |
+| spice_client | none found | none found | Needs GLib, GStreamer and spice-gtk on the target. SPICE opens one connection per channel |
 | windowing | `window.rs:5236` uses winit's Wayland extension without a gate | same | Restart, shortcut inhibit and monitor name already have other-system branches |
 | cli_interface | `main.rs:3651` uses `signal_hook::iterator`, which does not exist on Windows | none found | |
+
+Tests with ungated Unix code: `device_manager/src/{lib,monitor,config,app_paths,secret_store}.rs`, `gamestream_client/src/identity.rs:376`, `cli_interface/tests/carry_over.rs:72`, `incus_client/tests/bridge.rs:8`.
+
+`core_pipeline/src/benchmark.rs:194` (a default feature) also opens V4L2, through `VideoCapture::new_v4l2`.
 
 `windowing` lists `glib` as a dependency, but its source never names it.
 
 ## Compiles, but does the wrong thing
 
 - Passwords: Secret Service (D-Bus) only. Windows has Credential Manager, macOS has Keychain. `keyring-core`, already used, has a store crate for each: `windows-native-keyring-store` 1.1.0, `apple-native-keyring-store` 1.0.3.
-- Private files (password file, GameStream key): protected by Unix modes, which Windows lacks.
+- The Secret Service crates compile everywhere, so without a gate the default store fails with a D-Bus error on Windows and macOS.
+- Private files (password file, GameStream key): protected by Unix modes, which Windows lacks. `dirs::config_dir()` on Windows is the *roaming* folder, which company networks copy to a server.
 - Settings folder: `config.yaml` goes to `~/.config`, but keys and passwords go to `dirs::config_dir()`. On Linux that is the same folder. On Windows and macOS it would be two.
 - Capture card list, serial port list, sound card matching: read `/dev/v4l/by-id`, `/dev/serial/by-id`, `/proc/asound`, `/sys`.
-- `incus_client/files.rs` finds the home folder through `HOME`, which Windows does not set.
-- Screenshots fall back to `/tmp` (`window.rs:4540`).
+- `incus_client/files.rs` finds the home folder through `HOME`, which Windows does not set. Incus 7.2 and later reportedly keep their settings in `%APPDATA%\incus` there (from the review, check it in 2.6).
+- Without a local socket the Incus source retries for ever with "a local socket could not be made" (`incus_wait.rs`), instead of saying it is not supported.
+- `claims.rs` turns only `/` into `_` for lock names; Windows device paths hold more forbidden characters, and callers carry on unclaimed after the error.
+- `device_manager/src/device.rs:70` reads Unix error numbers, which mean other things on Windows.
+- `input_forwarder/src/error.rs:95` gives Linux group advice for serial errors.
+- Tests hide the real settings with `XDG_CONFIG_HOME`, which `dirs` ignores on Windows and macOS: **run there today, some tests would touch the real settings.**
+- `/tmp` as a fallback: `window.rs:4540`, `cli_interface/src/main.rs:3579`, `cli_interface/src/lib.rs:60`.
 - System shortcuts (Alt+Tab, Win, Cmd) are not grabbed.
 
 ## Libraries on each system
@@ -34,7 +44,7 @@ Method: reading the code at 15abf5a, `cargo tree --target`, and the public packa
 | | FFmpeg 9.x | spice-gtk | Notes |
 |---|---|---|---|
 | Linux image today | 9.x (libavcodec 63) | 0.43, own build | OpenSSL 4.1.1, GLib 2.90 |
-| Windows, MSYS2 UCRT64 | 9.1 | 0.43 | OpenSSL 4.1.1, GLib 2.90.3: nearly the same set as the Linux image. MSYS2's spice-gtk also pulls in GTK, USB and smartcard parts |
+| Windows, MSYS2 (UCRT64 and CLANG64) | 9.1 | 0.43 | OpenSSL 4.1.1, GLib 2.90.3: nearly the same set as the Linux image. MSYS2's spice-gtk also pulls in GTK, USB and smartcard parts |
 | Windows, MSVC with vcpkg | not checked | no ready package known | We would have to build GLib, GStreamer and spice-gtk with MSVC |
 | macOS, Apple Silicon, Homebrew | 9.1 | 0.43 | Ready-made packages |
 | macOS, Intel, Homebrew | no package | no package | Intel is Tier 3 since September 2026: everything compiles from source, and Homebrew ends Intel support in or after September 2027 |
@@ -55,17 +65,22 @@ Yes.
 
 | Target | From this workstation | Needs something of the owner's |
 |---|---|---|
-| Windows, `x86_64-pc-windows-gnu` | Full compile and link in a separate podman image: Arch's MinGW compiler, the Rust target, and MSYS2's libraries unpacked as files | Running it: the `w11` VM on my-incus-host (stopped now). Speed and graphics need a real PC |
+| Windows, `x86_64-pc-windows-gnullvm` | Full compile and link should be possible with the clang and lld this workstation already has, plus the Rust target and MSYS2's CLANG64 files unpacked in a cache folder. Rust 1.95 ships this target | Running it: the `w11` VM on my-incus-host (stopped now). Speed and graphics need a real PC |
+| Windows, `-gnu` | Same idea, but Rust's target uses the old C runtime (msvcrt) and MSYS2's UCRT64 the new one. Mixing them is asking for trouble | as above |
 | Windows, `-msvc` | Needs Microsoft's SDK and libraries we would build ourselves | as above |
 | macOS, either processor | Only crates without C code can be checked. The rest compiles C against Apple's SDK, which is licensed for Apple hardware | A Mac, over SSH, or a GitHub macOS runner |
 
-GitHub runners: the repository is private, so minutes come from the account's monthly allowance. Third-party price lists give about $0.010 a minute for Windows and $0.062 for macOS; check GitHub's own page before relying on this. GitHub retires its Intel macOS runner in autumn 2027.
+GitHub runners: the repository is private, so minutes come from the account's monthly allowance. Third-party price lists give about $0.010 a minute for Windows and $0.062 for macOS; check GitHub's own page before relying on this. GitHub retires its last Intel macOS runner (`macos-15-intel`) in autumn 2027.
+
+## Reviews
+
+Reviewed 2026-12-23 by Helium (platform facts) and Opus (fit with the code). Their findings are worked into this file and the tickets.
 
 ## Sources
 
 - https://docs.brew.sh/Support-Tiers and https://brew.sh/2026/09/13/homebrew-7.0.0/
 - https://formulae.brew.sh/api/formula/spice-gtk.json (and `ffmpeg`, `glib`), read 2026-12-23
-- https://repo.msys2.org/mingw/ucrt64/ package index, read 2026-12-23
+- https://repo.msys2.org/mingw/ucrt64/ and `/clang64/` package indexes, read 2026-12-23
 - https://ports.macports.org/api/v1/ports/ffmpeg8/ and `/ffmpeg9/`, read 2026-12-23
 - https://blog.rust-lang.org/2025/08/19/demoting-x86-64-apple-darwin-to-tier-2-with-host-tools
 - https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/

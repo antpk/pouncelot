@@ -4,12 +4,12 @@
 id = 1
 type = "story"
 title = "Pouncelot starts on Windows and shows a VNC machine"
-description = "A folder build that starts in the w11 VM, shows the welcome page, and watches and controls a VNC server."
+description = "A folder build that starts in the w11 VM, shows the welcome page, and watches and controls a VNC server without a password (passwords come with 2 and 10)."
 verify = "In the VM: first start, add a VNC source, type, click, restart from the settings panel, open a second window, close. Then the owner tries it on a real PC."
 covers = ["P2-REQ-01", "P2-REQ-02"]
 invariants = ["INV-4", "INV-5"]
 # needs the owner's answer to D3
-after = ["1.8"]
+after = ["1.14", 9]
 hitl = true
 risk = "high"
 
@@ -32,7 +32,8 @@ description = "Pair, watch, control and hear a Sunshine host."
 verify = "The owner pairs with a PIN and checks picture, sound, input and reconnect."
 covers = ["P2-REQ-02"]
 invariants = ["INV-3", "INV-5"]
-after = [1]
+# needs 10: the pairing key is a private file
+after = [1, 10]
 hitl = true
 risk = "medium"
 
@@ -52,7 +53,7 @@ id = 5
 type = "spike"
 title = "How does Windows carry an Incus screen?"
 description = "Decide between a checked loopback pair handed to spice-gtk and a Windows Unix socket."
-verify = "A picture from a fake Incus server in the VM, and a written answer on who else could connect."
+verify = "All channels (picture, pointer, keys) work against a fake Incus server in the VM; a foreign program that connects first is dropped."
 covers = ["P2-REQ-05"]
 invariants = ["INV-3"]
 after = [4]
@@ -63,7 +64,7 @@ id = 6
 type = "story"
 title = "Incus VMs on Windows"
 description = "Build the bridge the spike chose in place of the stub."
-verify = "The bridge tests of incus_client run on Windows; the owner watches a VM boot."
+verify = "The bridge tests, rewritten to run without Unix sockets, pass on both systems; the owner watches a VM boot."
 covers = ["P2-REQ-05"]
 invariants = ["INV-1", "INV-3"]
 after = [5]
@@ -87,8 +88,32 @@ id = 8
 type = "story"
 title = "A Windows package"
 description = "One make target gives a zip with the DLLs that are really used, licences and the icon."
-verify = "It runs on a clean Windows without MSYS2; the size and DLL list are recorded."
+verify = "It runs on a clean Windows without MSYS2, and ignores GStreamer plugins installed by other programs; the size and DLL list are recorded."
 covers = ["P2-REQ-07"]
 after = [3, 4]
 hitl = true
 risk = "medium"
+
+[[entry]]
+id = 9
+type = "story"
+title = "The tests pass on Windows"
+description = "Run the test suite in the w11 VM and fix or adapt what fails. Known: claims.rs reads a locked file, app_paths.rs expects ~/.config, pouncelot-config uses /tmp/ca.pem as an absolute path."
+verify = "All tests that apply to Windows pass there, the skipped ones are listed with a reason, and the VM's real Pouncelot folder is untouched."
+covers = ["P2-REQ-01"]
+invariants = ["INV-1"]
+# needs the owner's answer to D3
+after = ["1.14"]
+hitl = true
+risk = "medium"
+
+[[entry]]
+id = 10
+type = "story"
+title = "Private files on Windows"
+description = "private_file.rs creates files with an owner-only access list and refuses wider ones."
+verify = "In the VM a second user cannot read the password file or the GameStream key; a file with wider rights is refused."
+covers = ["P2-REQ-03"]
+invariants = ["INV-3"]
+after = [9]
+risk = "high"

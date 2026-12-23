@@ -8,7 +8,7 @@ title = "Does the workspace build on the chosen Mac?"
 description = "Build and test on the Mac; list the real errors, the library route and the time it takes."
 verify = "A build log and a list of failures; a decision on SPICE as an optional feature."
 covers = ["P3-REQ-01"]
-after = ["1.8"]
+after = ["1.14"]
 hitl = true
 risk = "high"
 

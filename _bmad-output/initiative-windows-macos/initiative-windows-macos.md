@@ -19,7 +19,7 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 
 ## Requirements
 
-- R1: The whole workspace compiles for Windows and macOS, and a check fails when a change breaks that.
+- R1: The whole workspace compiles for Windows and macOS. A check catches breaks: the full workspace for Windows, and for macOS the crates without C code (the rest can only be compiled on a Mac).
 - R2: On Windows, VNC and GameStream sources can be added, watched and controlled.
 - R3: On Windows, SPICE servers and Incus VMs can be added, watched and controlled.
 - R4: On macOS, VNC and GameStream sources can be added, watched and controlled.
@@ -48,22 +48,23 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 ## Decisions for the owner
 
 - **D1 — Which Mac?** The Mac mini is Intel. Recommended: build for Apple Silicon only if there is, or will be, such a Mac; otherwise do Windows first and leave epic 3 until then. An Intel build is possible, but we would build and maintain every library ourselves for a processor Apple, Homebrew and GitHub are all dropping.
-- **D2 — Tools:** may the agent build a separate podman image holding a Windows compiler, the Rust targets and MSYS2's libraries? Nothing is installed on the workstation itself; it needs a few GB of disk. Epic 1 cannot be checked without it.
-- **D3 — Windows test machine:** may the agent start the `w11` VM and run test builds in it, and is there a real Windows PC for judging speed?
-- **D4 — GitHub:** may a Windows check run on GitHub for every pull request? It would use the Linux runner and the image from D2, so it costs ordinary Linux minutes.
+- **D2 — Tools:** may the agent add the Rust targets for Windows and macOS (rustup), and unpack MSYS2's Windows libraries into `~/.cache/pouncelot-dev/`? No system packages, no sudo; the compiler is already there. Without this the Linux half of epic 1 can be built, but nothing proves that it compiles for Windows.
+- **D3 — Windows test machine:** may the agent start the `w11` VM and run test builds in it? Is there a real Windows PC for judging speed, and may a test build create its settings there?
+- **D4 — GitHub:** may a Windows check run on GitHub for every pull request? It runs on a Linux runner. The cost in minutes is measured first (story 1.15), so this can wait.
 - **D5 — Signing (later, epics 2 and 3):** without paid certificates, Windows and macOS warn on first start. Recommended: unsigned while only the owner uses it.
+- **D6 — What comes first:** epic 1 here, or story 1 of epic 11 (one interface for RDP and the other sources)? Both change the start code in `cli_interface`, so not at the same time. Recommended: epic 1 here first, since it is smaller and epic 11 is then written portable from the start.
 
 ## Design choices
 
-- **Windows toolchain: `x86_64-pc-windows-gnu` with MSYS2 UCRT64 libraries, not MSVC.** All the C libraries exist there in the versions we already use, and it builds from Linux. Story 1.1 proves that Rust 1.95's target and the UCRT libraries link together; if not, the fallback is `x86_64-pc-windows-gnullvm` with MSYS2's CLANG64 set.
+- **Windows toolchain: `x86_64-pc-windows-gnullvm` with MSYS2 CLANG64 libraries.** All the C libraries exist there in the versions we already use, both sides use the same C runtime, and clang and lld build it from Linux. Not `-gnu`: its C runtime differs from MSYS2's. Not MSVC: no ready GLib and spice-gtk set. Story 1.1 proves it.
 - **Gate, do not abstract.** Linux code keeps its files and gets a `cfg`. A small stub or a per-system function sits beside it only where a caller needs one. No new "platform" crate.
-- **One settings folder per system.** Linux keeps its paths. Elsewhere everything lives under `dirs::config_dir()/pouncelot`.
+- **One settings folder per system.** Linux keeps its paths. Windows uses `%LOCALAPPDATA%\Pouncelot`, which is never copied to a server; macOS uses `~/Library/Application Support/pouncelot`.
 - **SPICE stays a normal dependency** as long as every target has the library. It becomes an optional feature only if D1 chooses an Intel Mac.
 
 ## Constraints
 
 - This work sits on top of epic 10 (SPICE and Incus), which is not merged. It merges after epic 10.
-- Story 1 of epic 11 (one interface for network sources) rewrites the same parts of `cli_interface`. Finish epic 1 here before that story starts, or the other way round; never both at once.
+- Story 1 of epic 11 (one interface for network sources) rewrites the same parts of `cli_interface`. Never both at once; the order is D6.
 - `Cargo.lock`: `bindgen` must keep using `syn` 2.0.117. Check the lock file after every dependency change.
 
 ## Done when
@@ -75,3 +76,4 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 ## Notes
 
 - 2026-12-23: created. Research: `research-platform-readiness.md`. The order "network sources first" was checked, not assumed.
+- 2026-12-23: revised after two reviews: Windows toolchain changed to gnullvm, epic 1 split into smaller tickets with corrected order, secrets fail closed on Windows until story 2.10.

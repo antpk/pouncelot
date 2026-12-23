@@ -1,14 +1,14 @@
 # Epic 1: Portable Code. Requirements and design: ../epic-portable-code.md
 # Each entry is one Qwen task unless it says otherwise.
+# 2-12 can be built and proven on Linux now; 1 and 13-16 need the owner's answer to D2.
 
 [[entry]]
 id = 1
 type = "spike"
 title = "Can we build for Windows from Linux?"
-description = "A separate image with MinGW, Rust 1.95's Windows target and MSYS2 UCRT64 libraries (pinned versions and checksums). Answer whether FFmpeg, OpenSSL, moonlight-common-c, Opus and spice-gtk are found, compiled against and linked, and list every real compile error. Adds the image file and `make check-windows`."
-verify = "A small program calling FFmpeg, OpenSSL and spice-gtk links for Windows; the list of compile errors is written into the research file; the normal pouncelot-build image is unchanged."
+description = "`make check-windows` with x86_64-pc-windows-gnullvm, clang, lld and MSYS2 CLANG64 files (pinned versions and checksums) in a cache folder. Answer how each build script finds its library and list every real compile error. Known traps: ffmpeg-sys-next compiles its check program for the host with the target's headers; CMake does not use pkg-config for OpenSSL and expat, so it needs a toolchain file or explicit paths; MSYS2's .pc files have a fixed prefix; bindgen needs the target and sysroot; PKG_CONFIG_ALLOW_CROSS must be set. Not a Qwen task."
+verify = "The real crates ffmpeg-next, openssl, opus and spice-client-glib link into one Windows program; the error list is in the research file; the Linux build is unchanged."
 covers = ["P1-REQ-01"]
-# needs the owner's answer to D2
 after = []
 hitl = true
 risk = "high"
@@ -17,8 +17,8 @@ risk = "high"
 id = 2
 type = "story"
 title = "Device claims without libc"
-description = "claims.rs uses std's file lock; the lock folder has a Windows and macOS location. About 80 lines, claims.rs and app_paths.rs."
-verify = "Existing claim tests pass; a new test holds a raw flock and sees Busy, and the other way round; Linux lock paths are unchanged."
+description = "claims.rs uses std's file lock, and lock names are safe off Linux. About 100 lines, one file."
+verify = "Existing claim tests pass; new tests hold a raw flock and see Busy, and the other way round; Linux lock names and folder are unchanged; COM3 and a Windows device path give valid names."
 covers = ["P1-REQ-03"]
 invariants = ["INV-1"]
 after = []
@@ -27,77 +27,153 @@ risk = "medium"
 [[entry]]
 id = 3
 type = "story"
-title = "Settings paths and carry-over per system"
-description = "app_paths.rs: one settings folder off Linux; folder modes and carry-over only where they apply. About 100 lines, one file."
-verify = "Existing path and carry-over tests pass unchanged; new tests cover the path choice as a pure function for all three systems."
-covers = ["P1-REQ-05"]
+title = "One settings folder off Linux"
+description = "app_paths.rs: the folder choice as a pure function, POUNCELOT_HOME off Linux, claims folder, folder modes and carry-over only where they apply. About 150 lines, one file."
+verify = "Existing path and carry-over tests pass unchanged; the pure function is tested for all three systems."
+covers = ["P1-REQ-03", "P1-REQ-05"]
 invariants = ["INV-1"]
 after = [2]
-risk = "low"
+risk = "medium"
 
 [[entry]]
 id = 4
 type = "story"
-title = "Private files on every system"
-description = "secret_store.rs and identity.rs keep their Unix mode checks on Unix and use the profile-folder rule on Windows. About 120 lines, two files."
-verify = "Existing mode tests pass; the rule for a folder outside the profile is tested as a pure function; no secret appears in any error."
+title = "Private files in one place"
+description = "Move the private-file code of secret_store.rs and identity.rs into private_file.rs; off Unix it fails closed. About 200 lines, three files."
+verify = "Existing mode tests pass; file and folder modes on Linux are unchanged; no secret appears in any error."
 covers = ["P1-REQ-04"]
 invariants = ["INV-1", "INV-3"]
 after = [3]
-risk = "medium"
+risk = "high"
 
 [[entry]]
 id = 5
 type = "story"
+title = "Secret Service only on Linux"
+description = "The two D-Bus crates become Linux-only dependencies; elsewhere the keyring store answers that it does not work on this system yet. About 80 lines, secret_store.rs and Cargo.toml."
+verify = "Linux tests and Cargo.lock's Linux tree are unchanged; the message is tested."
+covers = ["P1-REQ-08"]
+invariants = ["INV-1", "INV-3", "INV-4"]
+after = [4]
+risk = "medium"
+
+[[entry]]
+id = 6
+type = "story"
 title = "Neutral capture types in their own file"
-description = "Move the platform-neutral types and helpers out of v4l2_capture.rs into capture_types.rs, re-exported. A pure move, no behaviour change."
-verify = "make native-test passes; the diff shows moved lines only."
+description = "Move TargetSpec, V4l2Controls, SupportedFormat, FrameSize, Fraction, flatten_modes, pixelformat_to_name and the constants it needs into capture_types.rs, re-exported."
+verify = "make ci-local passes; the diff shows moved lines, imports and visibility only."
 covers = ["P1-REQ-02"]
 invariants = ["INV-1"]
 after = []
 risk = "low"
 
 [[entry]]
-id = 6
+id = 7
 type = "story"
 title = "V4L2 only on Linux"
-description = "Gate the module, return a clear error elsewhere, and use neutral types and the mode query from cli_interface through that seam. About 120 lines, core_pipeline/lib.rs and cli_interface/main.rs."
-verify = "make native-test passes; make check-windows gets past core_pipeline; the error text is tested."
-covers = ["P1-REQ-02"]
+description = "Gate the module; new_v4l2, new_v4l2_with_config, new_auto and the mode query return a clear error elsewhere; the benchmark skips its device probe; cli_interface uses the neutral types. About 150 lines, three files."
+verify = "make ci-local passes; the error text is tested; a real-card test goes on the owner's list."
+covers = ["P1-REQ-02", "P1-REQ-08"]
 invariants = ["INV-1", "INV-4"]
-after = [1, 5]
+after = [6]
 risk = "medium"
 
 [[entry]]
-id = 7
+id = 8
+type = "story"
+title = "Incus says when it is not supported"
+description = "A separate error for systems without the bridge, which stops and says so instead of retrying. About 60 lines, error type and incus_wait.rs."
+verify = "The new error parks with its own text; a failed local socket on Linux still retries as before."
+covers = ["P1-REQ-08"]
+invariants = ["INV-1", "INV-4"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 9
+type = "story"
+title = "Window name and signals per system"
+description = "Gate winit's Wayland name call and the signal thread; drop windowing's unused glib dependency. About 40 lines, two source files."
+verify = "make ci-local passes; SIGTERM still closes the Linux app cleanly."
+covers = ["P1-REQ-06"]
+invariants = ["INV-1"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 10
+type = "story"
+title = "Temp, home and Incus folders per system"
+description = "The three /tmp fallbacks use the system's temp folder off Linux; the Incus settings folder and the screenshot folder no longer need HOME; error texts name the right setting. About 80 lines, four files, one line or two in each."
+verify = "make native-test passes; Linux still uses /tmp and the same texts."
+covers = ["P1-REQ-05"]
+invariants = ["INV-1"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 11
+type = "story"
+title = "Linux error numbers and advice stay on Linux"
+description = "device.rs reads Unix error numbers only on Unix; input_forwarder's group advice only on Linux. No protocol or worker code is touched. About 40 lines, two files."
+verify = "Existing tests pass; no change in input_forwarder outside error.rs."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1", "INV-2"]
+after = []
+risk = "low"
+
+[[entry]]
+id = 12
+type = "story"
+title = "Unix-only tests are marked, and tests cannot reach real settings"
+description = "cfg(unix) on the tests named in the research file; carry_over.rs only on Linux; the VNC end-to-end tests also set POUNCELOT_HOME. About 60 lines, mechanical."
+verify = "The number of tests run on Linux is the same before and after."
+covers = ["P1-REQ-01"]
+invariants = ["INV-1"]
+after = [3, 4]
+risk = "low"
+
+[[entry]]
+id = 13
 type = "story"
 title = "moonlight_sys builds for Windows"
-description = "build.rs links ws2_32 and winmm on Windows, pthread and m elsewhere, and passes the target to CMake and bindgen. About 40 lines."
-verify = "make check-windows links gamestream_client's tests; the Linux link line is unchanged."
+description = "build.rs links ws2_32 and winmm on Windows and pthread and m elsewhere, and gives CMake and bindgen what the spike found they need. About 60 lines."
+verify = "moonlight_sys's tests link for Windows; the Linux link line is unchanged."
 covers = ["P1-REQ-01"]
 invariants = ["INV-1"]
 after = [1]
 risk = "medium"
 
 [[entry]]
-id = 8
+id = 14
 type = "story"
-title = "Window and program start on every system"
-description = "Gate winit's Wayland name call, the signal thread and AppImage handling; use the system's temp folder off Linux; drop windowing's unused glib dependency; find the Incus settings without HOME. About 80 lines."
-verify = "make native-test passes; make check-windows compiles and links the whole workspace, tests included."
-covers = ["P1-REQ-01", "P1-REQ-06"]
+title = "The whole workspace links for Windows"
+description = "Fix what the compiler still finds, in small steps. Then build the AppImage for the owner's list."
+verify = "make check-windows links every crate, tests included; make ci-local passes; the AppImage builds."
+covers = ["P1-REQ-01"]
 invariants = ["INV-1"]
-after = [1, 6, 7]
+after = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
+risk = "medium"
+
+[[entry]]
+id = 15
+type = "story"
+title = "The Windows check runs on pull requests"
+description = "A CI job runs make check-windows, with the downloaded files cached."
+verify = "A deliberate Windows-only compile error fails it locally; its run time is measured before the owner answers D4."
+covers = ["P1-REQ-07"]
+after = [14]
+hitl = true
 risk = "low"
 
 [[entry]]
-id = 9
+id = 16
 type = "story"
-title = "The Windows check runs on pull requests"
-description = "A CI job builds the check image and runs make check-windows."
-verify = "Reviewed locally; the owner pushes and sees it run. A deliberate Windows-only compile error fails it locally."
-covers = ["P1-REQ-07"]
-# needs the owner's answer to D4
-after = [8]
+title = "A macOS check for crates without C code"
+description = "make check-macos runs cargo check for pouncelot-config, remote_input, input_forwarder and device_manager on the Apple targets."
+verify = "It passes, and a deliberate Linux-only call in device_manager fails it."
+covers = ["P1-REQ-01"]
+after = [5, 11]
 hitl = true
 risk = "low"
