@@ -11,6 +11,16 @@ log = "0.4"
 libc = "0.2"
 dirs = "6"
 pouncelot-config = { path = "../pouncelot-config" }
+# The labelled entry (Entry::new_in_store_with_modifiers) and the error
+# variants; already in the tree via zbus-secret-service-keyring-store.
+keyring-core = "1.0"
+# "serde" so the file store can read and write its map directly into
+# Zeroizing strings (review G).
+zeroize = { version = "1.9", features = ["serde"] }
+thiserror = "2.0"
+rand = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # The Secret Service store for the password store (story 9.4). Built and
 # held by the store itself (review E): keyring's "v1" feature caches the
 # one-time connection in a process-wide LazyLock, so a keyring that was not
@@ -18,17 +28,9 @@ pouncelot-config = { path = "../pouncelot-config" }
 # API only: no tokio runtime is pulled in (checked with
 # `cargo tree -p device_manager -i tokio`).
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
-# The labelled entry (Entry::new_in_store_with_modifiers) and the error
-# variants; already in the tree via zbus-secret-service-keyring-store.
-keyring-core = "1.0"
 # Named directly only so the error classification can downcast to
 # secret_service::Error; it is already in the tree via keyring, same version.
 secret-service = { version = "5.2", default-features = false }
-# "serde" so the file store can read and write its map directly into
-# Zeroizing strings (review G).
-zeroize = { version = "1.9", features = ["serde"] }
-thiserror = "2.0"
-rand = "0.9"
 
 [dev-dependencies]
 tempfile = "3"

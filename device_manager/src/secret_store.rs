@@ -162,9 +162,9 @@ pub struct SecretStore {
     /// built on the first keyring operation and kept for later ones
     /// (review E).
     keyring: OnceLock<Arc<KeyringStore>>,
-    /// Builds the Secret Service connection on demand. A plain function
+    /// Builds the keyring connection on demand. A plain function
     /// pointer so a test can count attempts without D-Bus (review E);
-    /// [`connect_secret_service`] is the real builder.
+    /// [`connect_keyring`] is the real builder.
     connect: fn() -> Result<Arc<KeyringStore>, SecretError>,
 }
 
@@ -183,7 +183,7 @@ impl SecretStore {
                 kind,
                 file_path: None,
                 keyring: OnceLock::new(),
-                connect: connect_secret_service,
+                connect: connect_keyring,
             }),
             SecretStoreKind::File => {
                 let path = app_paths::secrets_path().ok_or(SecretError::NoConfigDir)?;
@@ -191,7 +191,7 @@ impl SecretStore {
                     kind,
                     file_path: Some(path),
                     keyring: OnceLock::new(),
-                    connect: connect_secret_service,
+                    connect: connect_keyring,
                 })
             }
         }
@@ -205,7 +205,7 @@ impl SecretStore {
             kind: SecretStoreKind::File,
             file_path: Some(path),
             keyring: OnceLock::new(),
-            connect: connect_secret_service,
+            connect: connect_keyring,
         }
     }
 
@@ -327,19 +327,38 @@ impl SecretStore {
 // Keyring store
 // ============================================================
 
-/// The Secret Service store, built and held by the [`SecretStore`] itself
-/// (review E). keyring's `v1` feature caches the one-time store connection
-/// in a process-wide `LazyLock`, so a keyring that was not running at first
-/// use would stay "unavailable" until restart; connecting here keeps a
-/// successful connection in the store and lets a later operation connect
-/// again after a failure.
-type KeyringStore = zbus_secret_service_keyring_store::Store;
+/// The system's keyring store, built and held by the [`SecretStore`] itself
+/// (review E) — today only the Linux Secret Service. keyring's `v1` feature
+/// caches the one-time store connection in a process-wide `LazyLock`, so a
+/// keyring that was not running at first use would stay "unavailable" until
+/// restart; connecting here keeps a successful connection in the store and
+/// lets a later operation connect again after a failure.
+type KeyringStore = keyring_core::CredentialStore;
 
-/// Connect to the Secret Service on the session bus — the real connection
-/// builder. A failure is an error the caller shows; the store never falls
-/// back to a file (E09-REQ-16).
-fn connect_secret_service() -> Result<Arc<KeyringStore>, SecretError> {
-    KeyringStore::new().map_err(classify)
+/// Connect to the system keyring — the real connection builder. A failure
+/// is an error the caller shows; the store never falls back to a file
+/// (E09-REQ-16).
+#[cfg(target_os = "linux")]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    let store = zbus_secret_service_keyring_store::Store::new().map_err(classify)?;
+    Ok(store)
+}
+
+/// No keyring on this system yet: the Secret Service crates are Linux-only,
+/// so other systems get a clear "not yet" error instead of a panic.
+#[cfg(not(target_os = "linux"))]
+fn connect_keyring() -> Result<Arc<KeyringStore>, SecretError> {
+    Err(no_keyring_yet())
+}
+
+/// The error the non-Linux keyring stub returns. Compiled wherever it is
+/// used: on Linux only in tests (the real builder never calls it), on other
+/// systems by [`connect_keyring`] itself.
+#[cfg(any(test, not(target_os = "linux")))]
+fn no_keyring_yet() -> SecretError {
+    SecretError::KeyringUnavailable {
+        reason: "passwords cannot be kept in this system's keyring yet".to_string(),
+    }
 }
 
 /// Map a keyring error onto a [`SecretError`] that says whether the keyring
@@ -370,28 +389,38 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
             reason: other.to_string(),
         },
     };
-    match source.downcast_ref::<secret_service::Error>() {
-        Some(secret_service::Error::Locked) => SecretError::KeyringLocked,
-        Some(secret_service::Error::Prompt) | Some(secret_service::Error::PromptDisconnected) => {
-            SecretError::KeyringRefused
+    #[cfg(target_os = "linux")]
+    {
+        match source.downcast_ref::<secret_service::Error>() {
+            Some(secret_service::Error::Locked) => SecretError::KeyringLocked,
+            Some(secret_service::Error::Prompt)
+            | Some(secret_service::Error::PromptDisconnected) => SecretError::KeyringRefused,
+            // NoResult is what secret-service 5.2 returns when there is no
+            // default collection: there is nothing to store in, so the keyring
+            // is missing/unusable, not locked (review C). Unavailable: no
+            // provider answered on the bus. A transport-level zbus error (the
+            // bus or the provider did not answer at all — secret-service maps
+            // only some connection failures to Unavailable, missing e.g.
+            // zbus::Error::Connection) is the same: the keyring is not there.
+            Some(secret_service::Error::NoResult)
+            | Some(secret_service::Error::Unavailable)
+            | Some(secret_service::Error::Zbus(_)) => SecretError::KeyringUnavailable {
+                reason: source.to_string(),
+            },
+            // Anything else the store wrapped: the keyring refused the request
+            // for a reason we do not know (review J).
+            _ => SecretError::KeyringFailed {
+                reason: source.to_string(),
+            },
         }
-        // NoResult is what secret-service 5.2 returns when there is no
-        // default collection: there is nothing to store in, so the keyring
-        // is missing/unusable, not locked (review C). Unavailable: no
-        // provider answered on the bus. A transport-level zbus error (the
-        // bus or the provider did not answer at all — secret-service maps
-        // only some connection failures to Unavailable, missing e.g.
-        // zbus::Error::Connection) is the same: the keyring is not there.
-        Some(secret_service::Error::NoResult)
-        | Some(secret_service::Error::Unavailable)
-        | Some(secret_service::Error::Zbus(_)) => SecretError::KeyringUnavailable {
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // No secret-service error to downcast to on this system: the wrapped
+        // error keeps its own reason as a plain refusal.
+        SecretError::KeyringFailed {
             reason: source.to_string(),
-        },
-        // Anything else the store wrapped: the keyring refused the request
-        // for a reason we do not know (review J).
-        _ => SecretError::KeyringFailed {
-            reason: source.to_string(),
-        },
+        }
     }
 }
 
@@ -807,7 +836,7 @@ mod tests {
                 kind: SecretStoreKind::File,
                 file_path: None,
                 keyring: OnceLock::new(),
-                connect: connect_secret_service,
+                connect: connect_keyring,
             }
             .load("id-a")
             .expect_err("no path must fail"),
@@ -844,6 +873,15 @@ mod tests {
             assert!(!debug.contains(&token), "error Debug leaked: {debug}");
             assert!(!display.contains(&token), "error Display leaked: {display}");
         }
+    }
+
+    // The non-Linux keyring stub's error text, word for word.
+    #[test]
+    fn no_keyring_yet_display_text() {
+        assert_eq!(
+            no_keyring_yet().to_string(),
+            "keyring unavailable: passwords cannot be kept in this system's keyring yet"
+        );
     }
 
     // Review I: the locked/refused/unavailable mapping of the wrapped
