@@ -70,6 +70,16 @@ Q, closes the app at once.
   control in 0.6 s". It appears after 0.2 s, so taps and Ctrl+C do not flash it,
   and goes at once when the hold is cancelled.
 
+## Notices when control starts, stops or is lost
+
+Asked for by the owner on 2026-12-23. The two existing notices get plain words,
+and the third is new:
+
+- start (green): "Control on — hold Right Ctrl for 1 s to stop";
+- stop (amber): "Control off";
+- the source stops taking input during control (red): "Control lost — the
+  connection to NAME was interrupted". Once per loss, not on every failed key.
+
 ## Notice after switching source
 
 Asked for by the owner on 2026-12-23. For about two seconds after a switch, and
