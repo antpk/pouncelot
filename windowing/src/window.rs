@@ -161,6 +161,9 @@ pub struct WindowManager {
     device_count: usize,
     /// Whether the cursor is currently visible.
     cursor_visible: bool,
+    /// The see-through pointer shown while controlling a source.
+    #[cfg(windows)]
+    blank_cursor: Option<winit::window::CustomCursor>,
     /// Time when the cursor was last in an edge zone.
     last_edge_time: Option<Instant>,
     /// Cursor hide timeout - cursor hides after this duration without edge proximity.
@@ -424,6 +427,8 @@ impl WindowManager {
             pending_capture_apply: None,
             device_count,
             cursor_visible: true,
+            #[cfg(windows)]
+            blank_cursor: None,
             last_edge_time: None,
             cursor_hide_timeout_ms: 500,
             last_mouse_pos: None,
@@ -1992,7 +1997,17 @@ impl WindowManager {
         info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
         // Capture cursor to window during KVM Active so mouse input reaches target.
         if let Some(ref window) = self.window {
+            // winit pins a hidden confined pointer to the middle of the window
+            // on Windows, so there it only gets a see-through picture.
+            #[cfg(windows)]
+            {
+                window.set_cursor_visible(true);
+                if let Some(cursor) = &self.blank_cursor {
+                    window.set_cursor(cursor.clone());
+                }
+            }
             let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            #[cfg(not(windows))]
             window.set_cursor_visible(false);
         }
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
@@ -2038,6 +2053,8 @@ impl WindowManager {
         // Release cursor capture — mouse returns to host OS control.
         if let Some(ref window) = self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
+            #[cfg(windows)]
+            window.set_cursor(winit::window::CursorIcon::Default);
             window.set_cursor_visible(true);
         }
         // Send ToggleForward(false) to stop relaying input to target.
@@ -3895,6 +3912,13 @@ impl WindowAppHandler {
 
         // Explicitly show the cursor. On Wayland, decorationless windows often hide it by default.
         window.set_cursor_visible(true);
+        #[cfg(windows)]
+        {
+            self.wm.blank_cursor = winit::window::CustomCursor::from_rgba(vec![0; 32 * 32 * 4], 32, 32, 0, 0)
+                .map(|source| event_loop.create_custom_cursor(source))
+                .map_err(|e| warn!("No see-through pointer, it stays visible while controlling: {e}"))
+                .ok();
+        }
 
         // Create instance - use env-based config (display handle tricky with Arc)
         let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -5712,6 +5736,12 @@ impl WindowManager {
 
     /// Apply cursor visibility to the winit window.
     fn apply_cursor_visibility(&mut self) {
+        // While controlling, `toggle_to_active` has already made the pointer
+        // see-through; hiding it as well would pin it (see there).
+        #[cfg(windows)]
+        if self.kvm_active_state() {
+            return;
+        }
         if let Some(ref window) = self.window {
             window.set_cursor_visible(self.cursor_visible);
         }
