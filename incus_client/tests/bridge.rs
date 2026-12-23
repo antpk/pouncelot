@@ -373,3 +373,38 @@ fn an_old_connection_does_not_cut_the_last_one() {
     }
     assert_eq!(fake.recorded().len(), 400);
 }
+
+/// The server ends the console while a channel is still being opened.
+#[test]
+fn a_half_open_channel_is_cut_with_the_console() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    fake.set_silent(true);
+    let mut stream = connect(&bridge);
+    std::thread::sleep(Duration::from_millis(200));
+    fake.close_control();
+    stream.set_read_timeout(Some(Duration::from_secs(1))).expect("the read timeout");
+    assert_eq!(stream.read(&mut [0u8; 16]).expect("the end within a second"), 0);
+    assert_eq!(bridge.error(), None);
+}
+
+/// A client that connects, writes and goes right before the drop.
+#[test]
+fn a_connection_made_right_before_the_drop_is_carried() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    fake.set_data(DataMode::Record { delay: Duration::ZERO });
+    for round in 1..=40 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fake.console_open() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+            .expect("the bridge opens");
+        connect(&bridge).write_all(b"x").expect("the write");
+        drop(bridge);
+        assert_eq!(fake.recorded().len(), round, "round {round}");
+    }
+}

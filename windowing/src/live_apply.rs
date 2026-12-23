@@ -218,7 +218,7 @@ fn sources_apply_live(running: &AppConfig, new: &AppConfig) -> bool {
         });
         // Removed sources carry no KVM requirement (the serial check above
         // already excluded the dangerous ones).
-        kept.is_none_or(|n| o.kvm == n.kvm || spice_kvm_switched(o, n))
+        kept.is_none_or(|n| o.kvm == n.kvm || only_spice_kvm_switched(o, n))
     })
 }
 
@@ -563,6 +563,16 @@ fn spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
     let is_spice = |d: &ConfigDevice| matches!(d.kind(), SourceKind::Spice(_));
     is_spice(a) && is_spice(b) && kvm_on(a) != kvm_on(b)
+}
+
+/// [`spice_kvm_switched`] and no other KVM field changed: those keep their
+/// own restart reason. No KVM block at all is one with every default.
+fn only_spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    let rest = |d: &ConfigDevice| pouncelot_config::KvmConfig {
+        enabled: false,
+        ..d.kvm.clone().unwrap_or_default()
+    };
+    spice_kvm_switched(a, b) && rest(a) == rest(b)
 }
 
 /// True when the id of a VNC or SPICE source changed, which a first saved
@@ -1690,6 +1700,14 @@ mod tests {
             let p = plan_with(&with(false, from), &with(false, to), true);
             assert_eq!(p.restart_reasons, vec!["KVM port of \"VM\"".to_string()]);
         }
+        // Another KVM field changed along with the switch: a restart, as
+        // when it changes alone.
+        let mut new = with(true, Some(false));
+        if let Some(kvm) = new.devices.last_mut().and_then(|d| d.kvm.as_mut()) {
+            kvm.baud_rate += 1;
+        }
+        let p = plan_with(&with(true, Some(true)), &new, true);
+        assert!(!p.restart_reasons.is_empty());
     }
 
     // Story 10.5 task 5b: a SPICE source's KVM on/off state decides how

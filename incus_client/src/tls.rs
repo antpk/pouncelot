@@ -96,7 +96,12 @@ fn server_pin(dir: &Path, remote: &str) -> Result<Option<CertificateDer<'static>
     let path = dir.join("servercerts").join(format!("{remote}.crt"));
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // A link that leads nowhere is a broken pin, not a missing one.
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&path).is_err() =>
+        {
+            return Ok(None)
+        }
         Err(err) => return Err(TlsFilesError::Read(SERVER_CERT, err.kind())),
     };
     match CertificateDer::pem_slice_iter(&bytes).next() {
@@ -310,6 +315,17 @@ mod tests {
             let err = config_err(dir.path(), REMOTE);
             assert!(matches!(err, TlsFilesError::Damaged(name) if name == SERVER_CERT), "{err:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_cert_link_to_nowhere_is_an_error() {
+        let dir = folder(&self_signed());
+        let pin = dir.path().join("servercerts").join(format!("{REMOTE}.crt"));
+        let _ = fs::remove_file(&pin);
+        std::os::unix::fs::symlink("nowhere", &pin).expect("link");
+        let err = config_err(dir.path(), REMOTE);
+        assert!(matches!(err, TlsFilesError::Read(name, _) if name == SERVER_CERT), "{err:?}");
     }
 
     #[test]

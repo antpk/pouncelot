@@ -184,7 +184,7 @@ impl SpiceTarget {
                 // path fits in the OS limit of 108 bytes with room to
                 // spare (plan task 3).
                 match path.to_str() {
-                    Some(text) if !text.is_empty() && text.len() < 100 => {}
+                    Some(text) if !text.is_empty() && text.len() < 100 && !text.contains('\0') => {}
                     _ => {
                         return Err(SpiceError::Protocol(
                             "the local socket's path cannot be used".to_string(),
@@ -366,6 +366,7 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
             // Empty, not valid UTF-8, or 100 bytes or longer cannot be used.
             (None, None, PathBuf::from(""), false),
             (None, None, unix_path(b"bad\xff\xfe"), false),
+            (None, None, unix_path(b"/run/x\0y"), false),
             (None, None, unix_path(&[b'a'; 99]), true),
             (None, None, unix_path(&[b'a'; 100]), false),
         ];

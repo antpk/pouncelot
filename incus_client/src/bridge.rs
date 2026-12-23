@@ -175,8 +175,13 @@ impl Bridge {
         &self.socket_path
     }
 
-    /// The first error any data channel met, if one was met.
+    /// The first error any data channel met, if one was met. `None` once
+    /// the server ended the console: channels it refuses on the way down
+    /// say nothing about the VM.
     pub fn error(&self) -> Option<ApiError> {
+        if self.has_ended() {
+            return None;
+        }
         let guard = self
             .error
             .lock()
@@ -197,11 +202,11 @@ const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How long the channels get to finish what they hold (plan row O8).
 #[cfg(unix)]
-const CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+const CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_millis(650);
 
 /// How long the control websocket gets to answer its close (plan row O8).
 #[cfg(unix)]
-const CONTROL_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const CONTROL_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a drop waits for the end thread (plan row O8).
 #[cfg(unix)]
@@ -357,19 +362,15 @@ async fn accept_loop(
             Either::Right((Err(_), _)) => break,
         }
     }
-    // The loop's accept futures borrowed the listener; with the loop
-    // gone it is free. Drain the connections already queued so no
-    // established connection loses its bytes; a zero timeout accepts
-    // what is waiting and ends once the queue is empty.
-    if drained {
-        loop {
-            let next =
-                tokio::time::timeout(std::time::Duration::ZERO, listener.accept()).await;
-            match next {
-                Ok(Ok((stream, _))) => {
-                    spawn_channel(stream, &console, &error, &stage_rx, &running, &chan_done);
-                }
-                _ => break,
+    // Connections still queued hold bytes that must go out. They are taken
+    // from the kernel itself: tokio may not have heard of them yet.
+    if let (true, Ok(listener)) = (drained, listener.into_std()) {
+        while let Ok((stream, _)) = listener.accept() {
+            let stream = stream
+                .set_nonblocking(true)
+                .and_then(|()| tokio::net::UnixStream::from_std(stream));
+            if let Ok(stream) = stream {
+                spawn_channel(stream, &console, &error, &stage_rx, &running, &chan_done);
             }
         }
     }
@@ -389,7 +390,7 @@ fn spawn_channel(
     running: &Arc<AtomicUsize>,
     chan_done: &mpsc::Sender<()>,
 ) {
-    use futures_util::future::select;
+    use futures_util::future::{select, Either};
     let console = Arc::clone(console);
     let error = Arc::clone(error);
     let stage_rx = stage_rx.clone();
@@ -405,7 +406,16 @@ fn spawn_channel(
         if *stage_rx.borrow() == Stage::Cut {
             return;
         }
-        let channel = match console.open_channel().await {
+        // A server that ends the console also ends a half-open channel.
+        let opened = {
+            let opening = std::pin::pin!(console.open_channel());
+            let cut = std::pin::pin!(stage_rx.wait_for(|stage| *stage == Stage::Cut));
+            match select(opening, cut).await {
+                Either::Left((opened, _)) => opened,
+                Either::Right(_) => return,
+            }
+        };
+        let channel = match opened {
             Ok(channel) => channel,
             Err(failed) => {
                 // The first error of any channel decides the status
@@ -473,8 +483,14 @@ async fn control_task(
     if by_server {
         log::debug!("the control websocket ended; cutting every connection");
         ended.store(true, Ordering::SeqCst);
-        stage_tx
-            .send_modify(|stage| *stage = (*stage).max(Stage::Cut));
+        // Once the bridge is dropped its end thread decides when to cut.
+        stage_tx.send_if_modified(|stage| {
+            let running = *stage == Stage::Run;
+            if running {
+                *stage = Stage::Cut;
+            }
+            running
+        });
     }
     // Answer any close with a close frame, then go; the end thread
     // waits for this message (plan row O8).
@@ -508,19 +524,19 @@ async fn carry(stream: tokio::net::UnixStream, channel: Socket) {
                 }
             }
             // Everything read has been sent.
-            let _ = sink.send(Message::Close(None)).await;
+            let _ = tokio::time::timeout(CLOSE_LIMIT, sink.send(Message::Close(None))).await;
         });
         let down = std::pin::pin!(async {
+            let mut socket_open = true;
             while let Some(Ok(message)) = messages.next().await {
                 let bytes = match message {
                     Message::Binary(bytes) => bytes,
                     Message::Close(_) => break,
                     _ => continue,
                 };
-                if sock_write.write_all(&bytes).await.is_err() {
-                    // The socket is gone: `up` ends by itself.
-                    return std::future::pending().await;
-                }
+                // With the socket gone `up` ends by itself; until then the
+                // server must not get stuck on what nobody reads.
+                socket_open = socket_open && sock_write.write_all(&bytes).await.is_ok();
             }
             let _ = sock_write.shutdown().await;
         });

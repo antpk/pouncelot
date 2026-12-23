@@ -147,7 +147,17 @@ fn network_access(addr: Option<&str>, last_working: Option<&str>) -> Access {
         return Access::Unusable(Reason::BadAddress);
     };
     match url::Url::parse(chosen) {
-        Ok(url) if url.scheme() == "https" && url.host().is_some() => Access::Usable { url },
+        // A user name, password or fragment has no place here and would
+        // otherwise show up wherever the address does.
+        Ok(url)
+            if url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none() =>
+        {
+            Access::Usable { url }
+        }
         _ => Access::Unusable(Reason::BadAddress),
     }
 }
@@ -253,6 +263,8 @@ remotes:
     auth_type: ''
   broken:
     addr: nonsense
+  login:
+    addr: https://user:secret@login.example.com
 ";
 
     #[test]
@@ -262,7 +274,7 @@ remotes:
         let remotes = read_remotes(dir.path()).expect("read remotes");
         let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
         // Sorted by name; the public simplestreams server is left out.
-        assert_eq!(names, ["broken", "browser", "local", "moved", "plain", "quiet", "six", "web"]);
+        assert_eq!(names, ["broken", "browser", "local", "login", "moved", "plain", "quiet", "six", "web"]);
         let by_name = |name: &str| remotes.iter().find(|r| r.name == name).expect("remote present");
         assert_eq!(by_name("web").project, "team-a");
         assert_eq!(by_name("web").access, usable("https://incus.example.com:8443"));
@@ -282,6 +294,7 @@ remotes:
             _ => panic!("plain should be usable"),
         }
         assert_eq!(by_name("broken").access, Access::Unusable(Reason::BadAddress));
+        assert_eq!(by_name("login").access, Access::Unusable(Reason::BadAddress));
     }
 
     #[test]
