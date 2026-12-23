@@ -55,7 +55,7 @@ The owner opens Pouncelot on a Windows PC or a Mac and watches and controls the 
 - **D5 — Signing (later, epics 2 and 3):** without paid certificates, Windows and macOS warn on first start. Recommended: unsigned while only the owner uses it.
 - **D6 — What comes first:** epic 1 here, or story 1 of epic 11 (one interface for RDP and the other sources)? Both change the start code in `cli_interface`, so not at the same time. Recommended: epic 1 here first, since it is smaller and epic 11 is then written portable from the start.
 
-Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: Intel first, on the owner's Mac mini; renting an Apple Silicon Mac waits. Open: which Mac Pouncelot is for in the end. D4 and D5 are open.
+Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1: Intel first, on the owner's Mac mini; renting an Apple Silicon Mac waits. Pouncelot is for a newer Mac in the end (owner, 2026-12-23); the mini is for building and testing. D4 and D5 are open.
 
 ## Design choices
 
