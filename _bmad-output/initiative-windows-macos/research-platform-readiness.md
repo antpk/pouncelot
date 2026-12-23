@@ -90,10 +90,14 @@ The programs need 141 of the DLLs, 174 MB (`scripts/windows-dlls.sh` lists them)
 
 ### First run on Windows (2026-12-23, `w11` VM, Windows 11, software graphics)
 
-- The app starts, draws the welcome page through DirectX 12 (the VM has no Vulkan driver) and closes cleanly. No real source has been opened yet, and speed was not judged.
+- The app starts, draws the welcome page through DirectX 12 (the VM has no Vulkan driver) and closes cleanly.
 - `scripts/test-windows.sh user@host` builds the tests, copies them over SSH and runs them. First run: 1651 passed, 45 failed. After stories 2.9 and 2.10 none fail.
 - One real fault: Windows wakes a sleeping program every 15.6 ms, which held a 60 fps VNC source at about 33. A VNC session now asks for 1 ms.
 - Story 1.2's open question is settled: a lock taken with `File::try_lock` works between two openers with write or read access. But a locked file cannot be read, so "in use" does not name the other process on Windows.
+- GameStream (story 2.3): paired with a Sunshine host and showed its 1080p60 HEVC desktop. The release build decodes all 60 frames a second and draws about 30 on software graphics, using 3 of the VM's 4 cores. Sound started but nobody listened; control was not tried. Speed on a real graphics card is still unknown.
+- Fault found while streaming: each frame was drawn inside the message that announced it, so when drawing was slower than the source, input and the close button waited behind a growing queue. On Windows the message now only asks for a redraw. Linux has the same code and could queue up in the same way on very slow graphics; not changed.
+- Fault found on both systems: a source that failed at once could report it before the window was listening, which left a black window without the password request. The capture thread now waits for the window.
+- When the session drops frames it asks the host for a key frame each time, about 40 a second on a slow computer. Worth limiting; not changed.
 - Private files (story 2.10) carry an access list for the user, SYSTEM and administrators from the moment they are created. Helium and Opus both reviewed it. Left as it is: a Samba share set to `nt acl support = no` can report a list it does not keep.
 
 GitHub runners: the repository is private, so minutes come from the account's monthly allowance. Third-party price lists give about $0.010 a minute for Windows and $0.062 for macOS; check GitHub's own page before relying on this. GitHub retires its last Intel macOS runner (`macos-15-intel`) in autumn 2027.
