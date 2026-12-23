@@ -185,6 +185,7 @@ pub(crate) fn claims_dir() -> PathBuf {
     }
 }
 
+#[cfg(any(unix, test))]
 fn claims_dir_for(runtime_dir: Option<&str>, uid: u32) -> PathBuf {
     match runtime_dir {
         Some(dir) if !dir.is_empty() => Path::new(dir).join(OLD_APP_DIR).join("claims"),
