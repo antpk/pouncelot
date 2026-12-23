@@ -71,6 +71,8 @@ mod spice_start;
 mod spice_e2e;
 #[cfg(all(test, unix))]
 mod incus_start;
+#[cfg(all(test, unix))]
+mod incus_e2e;
 
 use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
 use remote_input::InputRegistry;

@@ -3,7 +3,7 @@
 //! temporary folder stands in for the user's Incus config folder.
 
 #[path = "../../incus_client/tests/fake_incus/mod.rs"]
-mod fake_incus;
+pub(crate) mod fake_incus;
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -52,7 +52,7 @@ fn start(fake: &FakeIncus) -> (VideoCapture, DriverErrorHandle) {
     (started.capture, handle)
 }
 
-fn vm(name: &str, status_code: u16) -> FakeVm {
+pub(crate) fn vm(name: &str, status_code: u16) -> FakeVm {
     FakeVm {
         name: name.to_string(),
         project: "default".to_string(),
@@ -61,7 +61,7 @@ fn vm(name: &str, status_code: u16) -> FakeVm {
     }
 }
 
-fn console_requests(fake: &FakeIncus) -> usize {
+pub(crate) fn console_requests(fake: &FakeIncus) -> usize {
     let requests = fake.requests();
     let asked = requests
         .iter()
