@@ -94,7 +94,7 @@ jobs:
     name: Mac app (Apple processors)
     # By hand and for releases only: Mac minutes count ten times.
     if: startsWith(github.ref, 'refs/tags/v') || inputs.only == 'all' || inputs.only == 'macos'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       POUNCELOT_DEV: ${{ github.workspace }}/.mac
