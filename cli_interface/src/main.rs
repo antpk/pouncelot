@@ -69,6 +69,8 @@ mod vnc_e2e;
 mod spice_start;
 #[cfg(test)]
 mod spice_e2e;
+#[cfg(all(test, unix))]
+mod incus_start;
 
 use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
 use remote_input::InputRegistry;
