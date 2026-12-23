@@ -97,7 +97,7 @@ test-windowing: ensure-volumes
 # too little disk for debug info and incremental files; panics still name their
 # file and line without them.
 ci-local: ensure-volumes
-	podman run --rm $(if $(CI),-e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0) \
+	podman run --rm --init $(if $(CI),-e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0) \
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
