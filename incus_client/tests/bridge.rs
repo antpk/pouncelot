@@ -90,7 +90,7 @@ fn two_connections_echo_at_once() {
 }
 
 #[test]
-fn a_mebibit_flows_both_ways_and_comes_back_the_same() {
+fn a_mebibyte_flows_both_ways_and_comes_back_the_same() {
     let fake = start_fake();
     fake.set_vms(vec![vm("test-vm", 103)]);
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
@@ -188,4 +188,37 @@ fn the_folder_is_gone_after_the_bridge_is_dropped() {
     drop(bridge);
     assert!(!socket_path.exists(), "the socket is gone");
     assert!(!folder.exists(), "the folder is gone");
+}
+
+/// The client reads no pictures; its input still arrives, also what it
+/// writes right before it goes.
+#[test]
+fn input_arrives_while_pictures_wait() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let folder = tempfile::tempdir().expect("temp dir");
+    let path = folder.path().join("machine");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    fake.set_data(DataMode::Unix(path));
+    let mut client = connect(&bridge);
+    client.write_all(b"hello").expect("the write");
+    let (mut machine, _) = listener.accept().expect("the machine side");
+    machine.set_read_timeout(Some(WAIT)).expect("the read timeout");
+    let mut pictures = machine.try_clone().expect("the second handle");
+    let sender = std::thread::spawn(move || {
+        // Far more than every buffer on the way holds; ends with the client.
+        let _ = pictures.write_all(&vec![7u8; 32 * 1024 * 1024]);
+    });
+    assert_eq!(read_until(&mut machine, 5), b"hello");
+    std::thread::sleep(Duration::from_millis(500));
+    client.write_all(b"key").expect("the write");
+    assert_eq!(read_until(&mut machine, 3), b"key");
+    client.write_all(b"last").expect("the write");
+    drop(client);
+    assert_eq!(read_until(&mut machine, 4), b"last");
+    drop(machine);
+    drop(bridge);
+    sender.join().expect("the picture sender");
 }

@@ -200,51 +200,55 @@ async fn accept_loop(
     }
 }
 
-/// Carries one connection both ways: socket bytes become one binary
-/// message each, and every binary message is written to the socket.
-/// Neither direction is cut while it still holds bytes it has read.
+/// How long the server gets to answer the close frame.
+#[cfg(unix)]
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Carries one connection both ways: socket bytes become binary messages,
+/// binary messages are written to the socket. The directions run side by
+/// side, so a slow reader on one side never holds up the other direction.
 #[cfg(unix)]
 async fn carry(stream: tokio::net::UnixStream, channel: Socket) {
-    use futures_util::{select, FutureExt, SinkExt, StreamExt};
+    use futures_util::future::{select, Either};
+    use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::{Bytes, Message};
 
     let (mut sock_read, mut sock_write) = tokio::io::split(stream);
-    let (mut sink, mut stream) = StreamExt::split(channel);
-    let mut buf = vec![0u8; MAX_CHUNK];
-    loop {
-        // The fuse keeps each future to one poll, as `select!` wants;
-        // the winner is handled and the other dropped at once.
-        select! {
-            read = sock_read.read(&mut buf).fuse() => match read {
-                // The socket side ended: everything read before is
-                // sent; the close frame ends the websocket too.
-                Ok(0) | Err(_) => {
-                    let _ = sink.send(Message::Close(None)).await;
-                    break;
+    let (mut sink, mut messages) = channel.split();
+    let finished = {
+        let up = std::pin::pin!(async {
+            let mut buf = vec![0u8; MAX_CHUNK];
+            while let Ok(size @ 1..) = sock_read.read(&mut buf).await {
+                let message = Message::Binary(Bytes::copy_from_slice(&buf[..size]));
+                if sink.send(message).await.is_err() {
+                    return;
                 }
-                Ok(size) => {
-                    let message = Message::Binary(Bytes::copy_from_slice(&buf[..size]));
-                    if sink.send(message).await.is_err() {
-                        break;
-                    }
+            }
+            // Everything read has been sent.
+            let _ = sink.send(Message::Close(None)).await;
+        });
+        let down = std::pin::pin!(async {
+            while let Some(Ok(message)) = messages.next().await {
+                let bytes = match message {
+                    Message::Binary(bytes) => bytes,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                if sock_write.write_all(&bytes).await.is_err() {
+                    // The socket is gone: `up` ends by itself.
+                    return std::future::pending().await;
                 }
-            },
-            message = stream.next().fuse() => match message {
-                Some(Ok(Message::Binary(bytes))) => {
-                    if sock_write.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                // The websocket ended: the socket is shut down and
-                // both directions stop.
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                    let _ = sock_write.shutdown().await;
-                    break;
-                }
-                Some(Ok(_)) => {}
-            },
-        }
+            }
+            let _ = sock_write.shutdown().await;
+        });
+        matches!(select(up, down).await, Either::Left(_))
+    };
+    if finished {
+        // Closing TCP with unread pictures would reset the connection, and
+        // the server could lose the last input: read until it answers.
+        let rest = async { while let Some(Ok(_)) = messages.next().await {} };
+        let _ = tokio::time::timeout(CLOSE_LIMIT, rest).await;
     }
 }
 
