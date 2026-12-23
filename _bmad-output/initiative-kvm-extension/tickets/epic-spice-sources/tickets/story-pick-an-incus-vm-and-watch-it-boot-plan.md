@@ -79,9 +79,9 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 ## Tasks & Acceptance
 
 - [x] 1a. Crate `incus_client`, `files.rs`: N1-N3; the address parsed with `url` (IPv6, missing port); certificate file rules.
-- [ ] 1b. `tests/fake_incus/mod.rs`: TLS with a required client certificate (`rcgen`), list, console, websockets; refuses a second console until the control websocket has closed.
-- [ ] 1c. `api.rs`, list and pinning: N4, N5; right pin, wrong pin, damaged pin file, no pin file.
-- [ ] 1d. `api.rs`, open: errors `Unreachable`, `Certificate`, `Refused`, `NotFound`, `Stopped`, `Paused`, `InUse`, `Protocol`; name and project percent-encoded; O2, O4, O6, O9. Hand-written `Debug` where secrets live; server bodies and websocket addresses never go into an error. In `main`, `tungstenite` and `tokio_tungstenite` are held at `Info` whatever `RUST_LOG` says. Test at trace level that no secret or key appears.
+- [x] 1b. `tests/fake_incus/mod.rs`: TLS with a required client certificate (`rcgen`), list, console, websockets; refuses a second console until the control websocket has closed.
+- [x] 1c. `api.rs`, list and pinning: N4, N5; right pin, wrong pin, damaged pin file, no pin file.
+- [x] 1d. `api.rs`, open: errors `Unreachable`, `Certificate`, `Refused`, `NotFound`, `Stopped`, `Paused`, `InUse`, `Protocol`; name and project percent-encoded; O2, O4, O6, O9. Hand-written `Debug` where secrets live; server bodies and websocket addresses never go into an error. In `main`, `tungstenite` and `tokio_tungstenite` are held at `Info` whatever `RUST_LOG` says. Test at trace level that no secret or key appears.
 - [ ] 2. `bridge.rs`: folder made at once with mode 0700, path under 100 bytes; one websocket per connection; first error kept in a shared slot; O7, O8 with a slow websocket (all bytes written before the close arrive), O10. Its runtime ends with `shutdown_background()`.
 - [ ] 3. `spice_client`: `endpoint: Tcp { .. } | Unix(PathBuf)`; for `Unix` no secure channels, password or CA, empty proxy, path must be UTF-8 and under 100 bytes, and an `ErrorConnect` without text is `ConnectionLost`, not `EncryptionRequired`. QEMU test (ignored): the fake server in front of a real QEMU `-spice unix=on`.
 - [ ] 4a. Config (F1, F2), source key for an Incus route, statuses `VmStopped`, `VmPaused`, `ConsoleInUse`, `ConsoleKeepsClosing`, `VmNotFound`, `IncusRefused` in `network_status.rs` and `overlay.rs`.

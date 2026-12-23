@@ -2727,8 +2727,10 @@ fn main() {
     // Initialize logging, dropping the records that carry a console
     // secret whatever RUST_LOG says (task 1d-3).
     let inner = env_logger::Builder::from_default_env().build();
+    // The level is what RUST_LOG asks for, so skipped lines cost nothing.
+    let level = inner.filter();
     if log::set_boxed_logger(Box::new(QuietLogger { inner })).is_ok() {
-        log::set_max_level(log::LevelFilter::Trace);
+        log::set_max_level(level);
     }
     info!("Pouncelot — GPU-Accelerated Frame Pipeline");
 
