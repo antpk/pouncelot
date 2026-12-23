@@ -105,6 +105,15 @@ pub struct IncusPicker {
     lister: Lister,
 }
 
+impl std::fmt::Debug for IncusPicker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncusPicker")
+            .field("rows", &self.rows.len())
+            .field("loading", &self.loading)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for IncusPicker {
     fn default() -> Self {
         Self::with_lister(Arc::new(|| {
@@ -118,7 +127,7 @@ impl Default for IncusPicker {
 }
 
 impl IncusPicker {
-    fn with_lister(lister: Lister) -> Self {
+    pub(crate) fn with_lister(lister: Lister) -> Self {
         let (tx, rx) = channel();
         Self {
             rows: Vec::new(),

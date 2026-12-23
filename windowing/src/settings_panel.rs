@@ -10,6 +10,7 @@
 //! pure pieces they need (settings-key matching, winit -> egui key mapping)
 //! live here so they can be unit-tested.
 
+use crate::incus_picker::{vm_label, IncusPicker, PickerRow};
 use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use pouncelot_config::{AppConfig, FieldError, SourceKind};
 use winit::keyboard::KeyCode;
@@ -181,6 +182,8 @@ pub struct SettingsPanel {
     /// shown under the CA field. The file itself is checked on a worker
     /// thread, never on the event loop (INV-1).
     ca: crate::ca_check::CaChecker,
+    /// The VM list of the add chooser's Incus tab.
+    incus: IncusPicker,
     /// Fire-and-forget password removals for removed sources
     /// (E09-REQ-05). Lives outside [`crate::password_editor::PasswordEditor`] so a
     /// removal survives the editor reset that a source-list edit triggers.
@@ -505,6 +508,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.close_add_chooser();
         self.sections.cancel();
         self.confirming = false;
         self.close_after_save = false;
@@ -591,7 +595,7 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
-        self.sources.adding = None;
+        self.close_add_chooser();
         // Story 9.2 review B: the edited copy is replaced — queued removals
         // referred to sources that are back; drop the queue.
         self.secret_jobs.clear();
@@ -642,7 +646,7 @@ impl SettingsPanel {
         self.sources.confirm_remove = false;
         self.sources.name_for = None;
         self.sources.name_error = None;
-        self.sources.adding = None;
+        self.close_add_chooser();
         // Story 9.2 review B: the edits are thrown away — the removed
         // sources are back with their passwords; drop the queued removals.
         self.secret_jobs.clear();
@@ -770,6 +774,7 @@ impl SettingsPanel {
     pub fn render(&mut self, ctx: &egui::Context) -> PanelAction {
         // Apply any pending device-picker reply off the render path.
         self.picker.poll();
+        self.incus.poll(&self.working.devices);
         // Apply any pending card-mode reply off the render path.
         self.modes.poll();
         self.remote.poll();
@@ -1134,6 +1139,7 @@ pub enum AddChooserTab {
     RemotePc,
     Vnc,
     Spice,
+    Incus,
 }
 
 /// State of the add-source chooser shown in the Sources detail pane: the
@@ -1156,6 +1162,8 @@ pub struct AddChooser {
     spice_host: String,
     /// Port buffer of the SPICE tab (starts at the standard SPICE port).
     spice_port: u16,
+    /// Highlighted VM of the Incus tab: remote, project, instance.
+    selected_vm: Option<(String, String, String)>,
 }
 
 impl Default for AddChooser {
@@ -1169,6 +1177,7 @@ impl Default for AddChooser {
             vnc_port: crate::vnc_editor::DEFAULT_VNC_PORT,
             spice_host: String::new(),
             spice_port: crate::spice_editor::DEFAULT_SPICE_PORT,
+            selected_vm: None,
         }
     }
 }
@@ -1180,6 +1189,8 @@ enum AddChooserAction {
     SelectTab(AddChooserTab),
     /// Highlight the capture card with this by-id.
     SelectCard(String),
+    /// Highlight the VM with this remote, project and instance.
+    SelectVm(String, String, String),
     Refresh,
     Add,
     Cancel,
@@ -1189,6 +1200,38 @@ const PRESENT_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
 const ABSENT_COLOR: Color32 = Color32::from_gray(110);
 /// Height of one source row at ui scale 1.
 const SOURCE_ROW_HEIGHT: f32 = 40.0;
+
+/// Draw one row of an add chooser list into its allocated rect.
+fn paint_chooser_row(
+    ui: &egui::Ui,
+    (rect, response): (egui::Rect, &egui::Response),
+    label: String,
+    (selectable, is_selected, dim): (bool, bool, bool),
+    s: f32,
+) {
+    let radius = 8.0 * s;
+    if response.hovered() && selectable {
+        ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
+    }
+    if is_selected {
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(2.0 * s, ACCENT), StrokeKind::Inside);
+    }
+    let color = if is_selected {
+        Color32::WHITE
+    } else if dim {
+        OVERLAY_TEXT_DIM
+    } else {
+        OVERLAY_TEXT
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 16.0 * s, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(21.0 * s),
+        color,
+    );
+}
 
 // Sources section (epic 8, story "Sources list"). Kept in its own impl block
 // so the other sections' rendering stays out of its way.
@@ -1258,6 +1301,7 @@ impl SettingsPanel {
                 self.sources.confirm_remove = false;
                 // Showing another source closes the add chooser.
                 self.sources.adding = None;
+                self.incus.close();
                 edited = false;
                 // K3: the selection moved — a paste in flight belongs to the
                 // row it was asked in.
@@ -1352,12 +1396,29 @@ impl SettingsPanel {
             AddChooserAction::SelectTab(tab) => {
                 if let Some(chooser) = self.sources.adding.as_mut() {
                     chooser.tab = tab;
+                    // First selection since the list was closed.
+                    if tab == AddChooserTab::Incus
+                        && self.incus.rows().is_empty()
+                        && self.incus.message().is_none()
+                    {
+                        self.incus.refresh();
+                    }
+                }
+            }
+            AddChooserAction::SelectVm(remote, project, instance) => {
+                if let Some(chooser) = self.sources.adding.as_mut() {
+                    chooser.selected_vm = Some((remote, project, instance));
                 }
             }
             AddChooserAction::SelectCard(by_id) => {
                 if let Some(chooser) = self.sources.adding.as_mut() {
                     chooser.selected_card = Some(by_id);
                 }
+            }
+            AddChooserAction::Refresh
+                if self.sources.adding.as_ref().is_some_and(|c| c.tab == AddChooserTab::Incus) =>
+            {
+                self.incus.refresh();
             }
             AddChooserAction::Refresh => {
                 let by_ids: Vec<String> = self
@@ -1370,8 +1431,22 @@ impl SettingsPanel {
                 self.picker.refresh(by_ids);
             }
             AddChooserAction::Add => self.add_from_chooser(),
-            AddChooserAction::Cancel => self.sources.adding = None,
+            AddChooserAction::Cancel => self.close_add_chooser(),
         }
+    }
+
+    /// Leave the add chooser and forget the VM list.
+    fn close_add_chooser(&mut self) {
+        self.sources.adding = None;
+        self.incus.close();
+    }
+
+    /// The selected VM is still listed and no source shows it.
+    fn vm_addable(&self, selected: &(String, String, String)) -> bool {
+        self.incus.rows().iter().any(|row| {
+            matches!(row, PickerRow::Vm { remote, project, instance, added_as: None, .. }
+                if (remote, project, instance) == (&selected.0, &selected.1, &selected.2))
+        })
     }
 
     /// Build the device the chooser describes, append it, select it, close
@@ -1417,9 +1492,23 @@ impl SettingsPanel {
                     None => return,
                 }
             }
+            AddChooserTab::Incus => {
+                let Some(vm) = chooser.selected_vm.as_ref() else {
+                    return;
+                };
+                // It may have been added since the list arrived.
+                self.incus.mark_added(&self.working.devices);
+                if !self.vm_addable(vm) {
+                    return;
+                }
+                match crate::source_editor::new_incus_source(&vm.0, &vm.1, &vm.2, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
         };
         // Only close the chooser once the device was actually built.
-        self.sources.adding = None;
+        self.close_add_chooser();
         self.working.devices.push(device);
         self.sources.selected = self.working.devices.len() - 1;
         self.after_sources_edit();
@@ -1433,6 +1522,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.incus.mark_added(&self.working.devices);
         // K3: the list changed — a paste in flight must not land in another
         // source (removing, moving, duplicating or undoing a row shifts the
         // rows under it).
@@ -1860,6 +1950,7 @@ impl SettingsPanel {
                 (AddChooserTab::RemotePc, "Remote PC"),
                 (AddChooserTab::Vnc, "VNC"),
                 (AddChooserTab::Spice, "SPICE"),
+                (AddChooserTab::Incus, "Incus VM"),
             ] {
                 let active = self
                     .sources
@@ -1909,18 +2000,6 @@ impl SettingsPanel {
                         let selectable = card.connected && card.configured_as.is_none();
                         let is_selected =
                             selectable && selected_card.as_deref() == Some(card.by_id.as_str());
-                        let radius = 8.0 * s;
-                        if response.hovered() && selectable {
-                            ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
-                        }
-                        if is_selected {
-                            ui.painter().rect_stroke(
-                                rect,
-                                radius,
-                                Stroke::new(2.0 * s, ACCENT),
-                                StrokeKind::Inside,
-                            );
-                        }
                         let tail = card.by_id.rsplit('/').next().unwrap_or(card.by_id.as_str());
                         let mut label = format!("{} — {}", card.display_name, tail);
                         let dim = match card.configured_as {
@@ -1934,20 +2013,7 @@ impl SettingsPanel {
                             }
                             None => false,
                         };
-                        let color = if is_selected {
-                            Color32::WHITE
-                        } else if dim {
-                            OVERLAY_TEXT_DIM
-                        } else {
-                            OVERLAY_TEXT
-                        };
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 16.0 * s, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(21.0 * s),
-                            color,
-                        );
+                        paint_chooser_row(ui, (rect, &response), label, (selectable, is_selected, dim), s);
                         if selectable && response.clicked() {
                             card_click = Some(card.by_id.clone());
                         }
@@ -2086,6 +2152,73 @@ impl SettingsPanel {
             }
         }
 
+        let on_incus_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::Incus);
+        if on_incus_tab {
+            if self.incus.is_loading() {
+                ui.label(
+                    egui::RichText::new("Asking the Incus servers…")
+                        .size(18.0 * s)
+                        .color(OVERLAY_TEXT_DIM),
+                );
+                // The reply arrives on a channel; repaint so it shows without input.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            if let Some(message) = self.incus.message() {
+                ui.label(egui::RichText::new(message).size(18.0 * s).color(OVERLAY_TEXT_DIM));
+            }
+            let selected_vm = self
+                .sources
+                .adding
+                .as_ref()
+                .and_then(|chooser| chooser.selected_vm.as_ref());
+            let row_h = SOURCE_ROW_HEIGHT * s;
+            let mut vm_click = None;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-add-vms")
+                .max_height(300.0 * s)
+                .show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    for row in self.incus.rows() {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let vm = match row {
+                            PickerRow::Vm { remote, project, instance, added_as: None, .. } => {
+                                Some((remote, project, instance))
+                            }
+                            _ => None,
+                        };
+                        let selectable = vm.is_some();
+                        let is_selected = vm.is_some_and(|(r, p, i)| {
+                            selected_vm.is_some_and(|sel| (&sel.0, &sel.1, &sel.2) == (r, p, i))
+                        });
+                        paint_chooser_row(
+                            ui,
+                            (rect, &response),
+                            vm_label(row),
+                            (selectable, is_selected, !selectable),
+                            s,
+                        );
+                        if let Some((r, p, i)) = vm.filter(|_| response.clicked()) {
+                            vm_click =
+                                Some(AddChooserAction::SelectVm(r.clone(), p.clone(), i.clone()));
+                        }
+                    }
+                });
+            if vm_click.is_some() {
+                action = vm_click;
+            }
+            if ui
+                .button(egui::RichText::new("Refresh").size(18.0 * s))
+                .clicked()
+            {
+                action = Some(AddChooserAction::Refresh);
+            }
+        }
+
         // Add / Cancel.
         ui.add_space(8.0 * s);
         let can_add = match self.sources.adding.as_ref() {
@@ -2098,6 +2231,9 @@ impl SettingsPanel {
                 AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
                 AddChooserTab::Vnc => !chooser.vnc_host.trim().is_empty(),
                 AddChooserTab::Spice => !chooser.spice_host.trim().is_empty(),
+                AddChooserTab::Incus => {
+                    chooser.selected_vm.as_ref().is_some_and(|vm| self.vm_addable(vm))
+                }
             },
             None => false,
         };
@@ -3153,6 +3289,91 @@ mod tests {
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");
+    }
+
+    /// The Incus tab over one VM, `app` on `lab`, already listed.
+    fn incus_tab(panel: &mut SettingsPanel) {
+        use incus_client::api::{Vm, VmState};
+        use incus_client::files::{Access, Remote};
+        panel.incus = IncusPicker::with_lister(std::sync::Arc::new(|| {
+            let remote = Remote {
+                name: "lab".to_string(),
+                project: "default".to_string(),
+                access: Access::Usable {
+                    url: "https://example.invalid:8443".parse().expect("url"),
+                },
+            };
+            let vm = Vm {
+                name: "app".to_string(),
+                project: "default".to_string(),
+                state: VmState::Stopped,
+            };
+            Ok(vec![(remote, Some(Ok(vec![vm])))])
+        }));
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Incus));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !panel.incus.poll(&panel.working.devices) {
+            assert!(std::time::Instant::now() < end, "no reply");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn select_app() -> AddChooserAction {
+        AddChooserAction::SelectVm("lab".into(), "default".into(), "app".into())
+    }
+
+    #[test]
+    fn chooser_adds_an_incus_source_from_the_list() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some(), "nothing selected");
+        panel.apply_add_chooser_action(select_app());
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_none());
+        assert!(panel.incus.rows().is_empty(), "the picker is closed");
+        let added = &panel.working().devices[3];
+        let incus = added.spice.as_ref().and_then(|spice| spice.incus.as_ref()).expect("incus");
+        assert_eq!((incus.remote.as_str(), incus.instance.as_str()), ("lab", "app"));
+        assert_eq!(panel.selected_source(), 3);
+        assert!(panel.is_dirty());
+    }
+
+    #[test]
+    fn chooser_makes_no_copy_of_an_added_vm() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(select_app());
+        let copy = crate::source_editor::new_incus_source("lab", "default", "app", &[]);
+        panel.working.devices.push(copy.expect("source"));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        assert_eq!(panel.working().devices.len(), 4);
+    }
+
+    #[test]
+    fn chooser_cancel_closes_the_incus_picker() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(AddChooserAction::Cancel);
+        assert!(panel.sources.adding.is_none());
+        assert!(panel.incus.rows().is_empty() && !panel.incus.is_loading());
+    }
+
+    #[test]
+    fn refresh_on_the_incus_tab_does_not_rescan_cards() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.picker.loading {
+            assert!(std::time::Instant::now() < end, "no card scan reply");
+            panel.picker.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Refresh);
+        assert!(panel.incus.is_loading());
+        assert!(!panel.picker.loading);
     }
 
     // Story 9.2 review C applies to every kind with a password section;
