@@ -10,8 +10,10 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
@@ -22,7 +24,13 @@ use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::{
+    tungstenite::{handshake::derive_accept_key, protocol::Role, Message},
+    WebSocketStream,
+};
+use url::form_urlencoded;
 
 /// At most this many bytes of a request head are read.
 const MAX_HEAD: usize = 16 * 1024;
@@ -38,12 +46,53 @@ pub struct FakeVm {
     pub status_code: u16,
 }
 
+/// What a data websocket does once it is open (story 1d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataMode {
+    /// Every binary message is sent back.
+    Echo,
+    /// The data websocket is refused with 403 instead of 101.
+    Refuse,
+}
+
+/// One console operation the fake server has opened.
+#[derive(Clone)]
+struct Console {
+    id: String,
+    data_secret: String,
+    control_secret: String,
+}
+
+/// One request as read from a connection.
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
 /// The fake server's changing behaviour, shared by all connections.
 struct State {
     requests: Vec<(String, String)>,
     vms: Vec<FakeVm>,
     reply: Option<(u16, String)>,
     silent: bool,
+    /// The console operation that is open, if any; `None` once its
+    /// control websocket has closed. The fake holds one console at a
+    /// time, like a single viewer.
+    console: Option<Console>,
+    /// Counts the console operations, for the `op-N` ids and secrets.
+    console_seq: u32,
+    /// What the data websockets do.
+    data_mode: DataMode,
+    /// How many data websockets have been opened.
+    data_opened: AtomicUsize,
+    /// Set when the test ends a console through `close_control`.
+    closing: AtomicBool,
+    /// Wakes the control websocket when `close_control` is called.
+    control_notify: Arc<Notify>,
+    /// The body of the last POST, for the tests.
+    last_post_body: String,
 }
 
 /// A fake Incus server: a config folder in `dir` that
@@ -78,6 +127,13 @@ impl FakeIncus {
             vms: Vec::new(),
             reply: None,
             silent: false,
+            console: None,
+            console_seq: 0,
+            data_mode: DataMode::Echo,
+            data_opened: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            control_notify: Arc::new(Notify::new()),
+            last_post_body: String::new(),
         }));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -123,6 +179,34 @@ impl FakeIncus {
     /// The `(method, target)` of every request read so far.
     pub fn requests(&self) -> Vec<(String, String)> {
         lock(&self.state).requests.clone()
+    }
+
+    /// Whether a console operation is open right now.
+    pub fn console_open(&self) -> bool {
+        lock(&self.state).console.is_some()
+    }
+
+    /// Ends the open console the way the server would when its control
+    /// websocket goes away; the control task closes the connection.
+    pub fn close_control(&self) {
+        let state = lock(&self.state);
+        state.closing.store(true, Ordering::SeqCst);
+        state.control_notify.notify_one();
+    }
+
+    /// The body of the last POST the server read.
+    pub fn body_of_last_post(&self) -> String {
+        lock(&self.state).last_post_body.clone()
+    }
+
+    /// How many data websockets have been opened so far.
+    pub fn data_opened(&self) -> usize {
+        lock(&self.state).data_opened.load(Ordering::SeqCst)
+    }
+
+    /// Sets what the data websockets do; the default is [`DataMode::Echo`].
+    pub fn set_data(&self, mode: DataMode) {
+        lock(&self.state).data_mode = mode;
     }
 }
 
@@ -240,14 +324,24 @@ async fn accept_loop(
     }
 }
 
-/// Reads one request, records it and answers once, then closes.
+/// Reads one request, records it and routes it: the console POST and
+/// the websocket GET keep their connection (story 1d); everything else
+/// is answered once and closed.
 async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<Mutex<State>>) {
-    let Some((method, target)) = read_request(&mut tls).await else {
+    let Some(Request { method, target, headers, body }) = read_request(&mut tls).await else {
         return;
     };
+    lock(&state).requests.push((method.clone(), target.clone()));
+    if method == "POST" && is_console_post(&target) {
+        serve_console_post(tls, &state, &target, &body).await;
+        return;
+    }
+    if method == "GET" && is_websocket_get(&target) {
+        serve_websocket(tls, &state, &target, &headers).await;
+        return;
+    }
     let answer = {
-        let mut state = lock(&state);
-        state.requests.push((method.clone(), target.clone()));
+        let state = lock(&state);
         if state.silent {
             None
         } else if let Some((status, body)) = &state.reply {
@@ -263,6 +357,15 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
         drain(&mut tls).await;
         return;
     };
+    write_simple(&mut tls, status, &body).await;
+}
+
+/// Writes one short answer with a body, then closes the connection.
+async fn write_simple(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    status: u16,
+    body: &str,
+) {
     let head = format!(
         "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         status,
@@ -272,6 +375,80 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
     let _ = tls.write_all(head.as_bytes()).await;
     let _ = tls.write_all(body.as_bytes()).await;
     let _ = tls.shutdown().await;
+}
+
+/// The JSON error body Incus uses, with the text a later task tests
+/// against.
+fn error_answer(status: u16, text: &str) -> String {
+    serde_json::json!({
+        "type": "error",
+        "error": text,
+        "error_code": status,
+    })
+    .to_string()
+}
+
+/// `POST /1.0/instances/<name>/console`: opens a console operation.
+async fn serve_console_post(
+    mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+    state: &Arc<Mutex<State>>,
+    target: &str,
+    body: &[u8],
+) {
+    let Some(name) = console_name(target) else {
+        let _ = write_simple(&mut tls, 400, &error_answer(400, "Bad request")).await;
+        return;
+    };
+    let project = console_project(target);
+    let answer = {
+        let mut state = lock(state);
+        match state
+            .vms
+            .iter()
+            .find(|vm| vm.name == name && vm.project == project)
+        {
+            None => (404, error_answer(404, "Instance not found")),
+            Some(vm) => match vm.status_code {
+                102 => (400, error_answer(400, "Instance is not running")),
+                110 => (400, error_answer(400, "Instance is frozen")),
+                _ => {
+                    if state.console.is_some() {
+                        (400, error_answer(400, "This console is already connected"))
+                    } else {
+                        state.console_seq += 1;
+                        let seq = state.console_seq;
+                        let console = Console {
+                            id: format!("op-{seq}"),
+                            data_secret: format!("data-secret-{seq}"),
+                            control_secret: format!("control-secret-{seq}"),
+                        };
+                        state.closing.store(false, Ordering::SeqCst);
+                        state.last_post_body = String::from_utf8_lossy(body).into_owned();
+                        let created = serde_json::json!({
+                            "type": "async",
+                            "status": "Operation created",
+                            "status_code": 100,
+                            "operation": format!("/1.0/operations/{}", console.id),
+                            "metadata": {
+                                "id": console.id,
+                                "class": "websocket",
+                                "metadata": {
+                                    "fds": {
+                                        "0": console.data_secret,
+                                        "control": console.control_secret,
+                                    }
+                                }
+                            }
+                        })
+                        .to_string();
+                        state.console = Some(console);
+                        (202, created)
+                    }
+                }
+            },
+        }
+    };
+    let _ = write_simple(&mut tls, answer.0, &answer.1).await;
 }
 
 /// Reads and drops everything the peer sends, answering nothing.
@@ -285,9 +462,9 @@ async fn drain(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) {
     }
 }
 
-/// Reads the request head and its body; returns the method and target.
-/// `None` when the peer closes early or the head passes `MAX_HEAD`.
-async fn read_request(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Option<(String, String)> {
+/// Reads the request head and its body into a [`Request`]. `None`
+/// when the peer closes early or the head passes `MAX_HEAD`.
+async fn read_request(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Option<Request> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 1024];
     let head_end = loop {
@@ -307,12 +484,16 @@ async fn read_request(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) -> O
     let mut words = lines.next()?.split_whitespace();
     let method = words.next()?.to_owned();
     let target = words.next()?.to_owned();
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length = 0usize;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
+            let name = name.to_owned();
+            let value = value.trim().to_owned();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+                content_length = value.parse().unwrap_or(0);
             }
+            headers.push((name, value));
         }
     }
     let mut body = buf[head_end..].to_vec();
@@ -323,7 +504,7 @@ async fn read_request(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) -> O
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
-    Some((method, target))
+    Some(Request { method, target, headers, body })
 }
 
 /// Whether the target is the instance list: that exact path with both
@@ -373,10 +554,170 @@ fn status_text(status_code: u16) -> &'static str {
 /// A short reason phrase for a status code.
 fn reason(status: u16) -> &'static str {
     match status {
+        101 => "Switching Protocols",
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "Status",
+    }
+}
+
+/// The path part of a target, without its query.
+fn path_of(target: &str) -> &str {
+    target.split_once('?').map_or(target, |parts| parts.0)
+}
+
+/// Whether the target is `POST /1.0/instances/<name>/console`.
+fn is_console_post(target: &str) -> bool {
+    let path = path_of(target);
+    path.starts_with("/1.0/instances/") && path.ends_with("/console")
+}
+
+/// The percent-decoded instance name from a console POST target.
+fn console_name(target: &str) -> Option<String> {
+    let name = path_of(target)
+        .strip_prefix("/1.0/instances/")?
+        .strip_suffix("/console")?;
+    // form_urlencoded is the percent decoder in the tree; Incus
+    // percent-encodes "=" and "&" inside a path segment, so the name
+    // arrives on the key side of the parse.
+    let (decoded, _) = form_urlencoded::parse(name.as_bytes()).next()?;
+    Some(decoded.into_owned())
+}
+
+/// The percent-decoded project from a console POST target; empty
+/// when the query has none.
+fn console_project(target: &str) -> String {
+    query_value(target, "project").unwrap_or_default()
+}
+
+/// One query value by name, percent-decoded, or `None`.
+fn query_value(target: &str, name: &str) -> Option<String> {
+    let query = target.split_once('?').map_or("", |parts| parts.1);
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// Whether the target is `GET /1.0/operations/<id>/websocket`.
+fn is_websocket_get(target: &str) -> bool {
+    let path = path_of(target);
+    path.starts_with("/1.0/operations/") && path.ends_with("/websocket")
+}
+
+/// The operation id from a websocket GET target.
+fn operation_id(target: &str) -> Option<String> {
+    let id = path_of(target)
+        .strip_prefix("/1.0/operations/")?
+        .strip_suffix("/websocket")?;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// `GET /1.0/operations/<id>/websocket?secret=<s>`: the control and
+/// data websockets of an open console (story 1d).
+async fn serve_websocket(
+    mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+    state: &Arc<Mutex<State>>,
+    target: &str,
+    headers: &[(String, String)],
+) {
+    let key = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+        .map(|(_, value)| value.clone());
+    let Some(key) = key else {
+        let _ = write_simple(&mut tls, 400, &error_answer(400, "Bad request")).await;
+        return;
+    };
+    let secret = query_value(target, "secret").unwrap_or_default();
+    let console = lock(state).console.clone();
+    let Some(console) = console.filter(|console| console.id == operation_id(target).unwrap_or_default())
+    else {
+        let _ = write_simple(&mut tls, 403, &error_answer(403, "Forbidden")).await;
+        return;
+    };
+    if secret == console.control_secret {
+        upgrade_and_serve(tls, state, &key, console.id.clone(), false).await;
+    } else if secret == console.data_secret {
+        let refuse = lock(state).data_mode == DataMode::Refuse;
+        if refuse {
+            let _ = write_simple(&mut tls, 403, &error_answer(403, "Forbidden")).await;
+            return;
+        }
+        lock(state).data_opened.fetch_add(1, Ordering::SeqCst);
+        upgrade_and_serve(tls, state, &key, console.id, true).await;
+    } else {
+        let _ = write_simple(&mut tls, 403, &error_answer(403, "Forbidden")).await;
+    }
+}
+
+/// Answers 101 by hand, then runs the control or the data websocket
+/// on the raw stream.
+async fn upgrade_and_serve(
+    mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+    state: &Arc<Mutex<State>>,
+    key: &str,
+    console_id: String,
+    data: bool,
+) {
+    let head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {}\r\n\r\n",
+        derive_accept_key(key.as_bytes())
+    );
+    if tls.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut ws = WebSocketStream::from_raw_socket(tls, Role::Server, None).await;
+    if data {
+        serve_data(&mut ws).await;
+    } else {
+        serve_control(&mut ws, state, &console_id).await;
+    }
+}
+
+/// The control websocket: kept open until the peer closes or
+/// `close_control()` is called; then the console counts as closed.
+async fn serve_control(
+    ws: &mut WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    state: &Arc<Mutex<State>>,
+    console_id: &str,
+) {
+    let notify = Arc::clone(&lock(state).control_notify);
+    loop {
+        tokio::select! {
+            msg = ws.next() => match msg {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            },
+            _ = notify.notified() => {
+                // A stale permit from an earlier close must not end a
+                // newer console; the closing flag tells them apart.
+                if lock(state).closing.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+    // Only this console's end closes the console; a newer one stays.
+    let mut state = lock(state);
+    if state.console.as_ref().map(|console| console.id.as_str()) == Some(console_id) {
+        state.console = None;
+    }
+}
+
+/// The data websocket: every binary message is sent back.
+async fn serve_data(ws: &mut WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>) {
+    while let Some(msg) = ws.next().await {
+        match msg {
+            Ok(Message::Binary(bytes)) => {
+                if ws.send(Message::Binary(bytes)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
     }
 }

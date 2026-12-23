@@ -1,0 +1,309 @@
+//! Console and websocket tests for the fake Incus server (story 1d,
+//! task 1d-1a). The 400 texts and the secret names stay exactly as the
+//! plan writes them; later tasks test against them.
+//!
+//! Never connects to a real Incus server: everything runs against the
+//! fake server in a temporary folder.
+
+mod fake_incus;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fake_incus::{DataMode, FakeIncus, FakeVm};
+use futures_util::{SinkExt, StreamExt};
+use incus_client::tls::client_config;
+use tokio_tungstenite::{tungstenite::{Bytes, Message}, WebSocketStream};
+
+/// A console POST body, kept as one constant so the tests can check
+/// that the server recorded it.
+const CONSOLE_BODY: &str = "{\"type\":\"vga\",\"width\":0,\"height\":0}";
+
+/// Starts the fake server on its own thread: `start()` builds its own
+/// runtime, and a `#[tokio::test]` thread already carries one.
+fn start_fake() -> FakeIncus {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(FakeIncus::start)
+            .join()
+            .expect("the fake server starts")
+    })
+}
+
+fn vm(name: &str, status_code: u16) -> FakeVm {
+    FakeVm {
+        name: name.to_owned(),
+        project: "default".to_owned(),
+        kind: "virtual-machine".to_owned(),
+        status_code,
+    }
+}
+
+/// A client that trusts the fake server and sends its client
+/// certificate, like the app does through `client_config`.
+fn client(fake: &FakeIncus) -> reqwest::Client {
+    let config = client_config(fake.dir.path(), "fake").expect("client config");
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(config)
+        .no_proxy()
+        .build()
+        .expect("client")
+}
+
+/// The parsed JSON body of an answer; reqwest's `json` feature is off,
+/// so the text is parsed by hand.
+async fn answer_json(response: reqwest::Response) -> serde_json::Value {
+    let text = response.text().await.expect("the answer is text");
+    serde_json::from_str(&text).expect("the answer is JSON")
+}
+
+fn console_url(fake: &FakeIncus, name: &str) -> String {
+    format!(
+        "https://127.0.0.1:{}/1.0/instances/{}/console?project=default",
+        fake.port, name
+    )
+}
+
+/// Opens a console; asserts the 202 and returns its parsed answer.
+async fn open_console(
+    fake: &FakeIncus,
+    client: &reqwest::Client,
+    name: &str,
+) -> serde_json::Value {
+    let response = client
+        .post(console_url(fake, name))
+        .body(CONSOLE_BODY)
+        .send()
+        .await
+        .expect("the console POST");
+    assert_eq!(response.status(), 202);
+    answer_json(response).await
+}
+
+/// Connects one websocket of an open console by its secret, over
+/// tokio-rustls and `client_async`, and asserts the 101.
+async fn connect_ws(
+    fake: &FakeIncus,
+    op: &str,
+    secret: &str,
+) -> WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>
+{
+    let config = client_config(fake.dir.path(), "fake").expect("client config");
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", fake.port))
+        .await
+        .expect("connect");
+    let server_name =
+        rustls::pki_types::ServerName::try_from("127.0.0.1").expect("the server name");
+    let tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .expect("the TLS handshake in time")
+        .expect("the TLS stream");
+    let url = format!(
+        "wss://127.0.0.1:{}/1.0/operations/{}/websocket?secret={}",
+        fake.port, op, secret
+    );
+    let (ws, response) =
+        tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::client_async(&url, tls))
+            .await
+            .expect("the websocket handshake in time")
+            .expect("the handshake succeeds");
+    assert_eq!(response.status(), 101);
+    ws
+}
+
+#[tokio::test]
+async fn open_console_returns_the_operation_and_echoes() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    let answer = open_console(&fake, &client, "test-vm").await;
+    assert_eq!(answer["operation"].as_str(), Some("/1.0/operations/op-1"));
+    assert_eq!(answer["status_code"].as_u64(), Some(100));
+    let fds = &answer["metadata"]["metadata"]["fds"];
+    assert_eq!(fds["0"].as_str(), Some("data-secret-1"));
+    assert_eq!(fds["control"].as_str(), Some("control-secret-1"));
+    assert_eq!(fake.body_of_last_post(), CONSOLE_BODY);
+    assert!(fake.console_open());
+
+    let control = connect_ws(&fake, "op-1", "control-secret-1").await;
+    let mut data = connect_ws(&fake, "op-1", "data-secret-1").await;
+    assert_eq!(fake.data_opened(), 1);
+
+    data.send(Message::Binary(Bytes::from_static(b"hello")))
+        .await
+        .expect("the send");
+    let echoed = tokio::time::timeout(Duration::from_secs(5), data.next())
+        .await
+        .expect("the echo in time")
+        .expect("a message arrives")
+        .expect("the message is well formed");
+    assert_eq!(echoed, Message::Binary(Bytes::from_static(b"hello")));
+    drop(control);
+    drop(data);
+}
+
+#[tokio::test]
+async fn a_second_console_while_one_is_open_is_refused() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    open_console(&fake, &client, "test-vm").await;
+    let control = connect_ws(&fake, "op-1", "control-secret-1").await;
+    let response = client
+        .post(console_url(&fake, "test-vm"))
+        .body(CONSOLE_BODY)
+        .send()
+        .await
+        .expect("the second POST");
+    assert_eq!(response.status(), 400);
+    let body = answer_json(response).await;
+    assert_eq!(
+        body["error"].as_str(),
+        Some("This console is already connected")
+    );
+    assert_eq!(body["error_code"].as_u64(), Some(400));
+    drop(control);
+}
+
+#[tokio::test]
+async fn after_close_control_a_new_console_works() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    open_console(&fake, &client, "test-vm").await;
+    let control = connect_ws(&fake, "op-1", "control-secret-1").await;
+    fake.close_control();
+    // The server ends the console when it sees the close; the next POST
+    // works within a second.
+    let mut answer = None;
+    for _ in 0..20 {
+        let response = client
+            .post(console_url(&fake, "test-vm"))
+            .body(CONSOLE_BODY)
+            .send()
+            .await
+            .expect("the POST after the close");
+        if response.status() == 400 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        assert_eq!(response.status(), 202);
+        answer = Some(answer_json(response).await);
+        break;
+    }
+    let answer = answer.expect("a new console opened within a second");
+    assert_eq!(answer["operation"].as_str(), Some("/1.0/operations/op-2"));
+    drop(control);
+}
+
+#[tokio::test]
+async fn a_wrong_secret_gives_an_error() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    open_console(&fake, &client, "test-vm").await;
+    let url = format!(
+        "https://127.0.0.1:{}/1.0/operations/op-1/websocket?secret=wrong",
+        fake.port
+    );
+    let response = client
+        .get(&url)
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .expect("the GET");
+    assert_eq!(response.status(), 403);
+    let url = format!(
+        "https://127.0.0.1:{}/1.0/operations/op-999/websocket?secret=control-secret-1",
+        fake.port
+    );
+    let response = client
+        .get(&url)
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .expect("the GET");
+    assert_eq!(response.status(), 403);
+}
+
+#[tokio::test]
+async fn a_stopped_or_frozen_or_unknown_instance_is_refused() {
+    let fake = start_fake();
+    fake.set_vms(vec![
+        FakeVm {
+            name: "stopped".to_owned(),
+            project: "default".to_owned(),
+            kind: "virtual-machine".to_owned(),
+            status_code: 102,
+        },
+        FakeVm {
+            name: "frozen".to_owned(),
+            project: "default".to_owned(),
+            kind: "virtual-machine".to_owned(),
+            status_code: 110,
+        },
+    ]);
+    let client = client(&fake);
+    for (name, text) in [
+        ("stopped", "Instance is not running"),
+        ("frozen", "Instance is frozen"),
+        ("ghost", "Instance not found"),
+    ] {
+        let status = if text == "Instance not found" { 404 } else { 400 };
+        let response = client
+            .post(console_url(&fake, name))
+            .body(CONSOLE_BODY)
+            .send()
+            .await
+            .expect("the console POST");
+        assert_eq!(response.status(), status, "for {name}");
+        let body = answer_json(response).await;
+        assert_eq!(body["error"].as_str(), Some(text), "for {name}");
+    }
+}
+
+#[tokio::test]
+async fn a_percent_encoded_name_finds_its_instance() {
+    let fake = start_fake();
+    fake.set_vms(vec![FakeVm {
+        name: "my vm".to_owned(),
+        project: "default".to_owned(),
+        kind: "virtual-machine".to_owned(),
+        status_code: 103,
+    }]);
+    let client = client(&fake);
+    let response = client
+        .post(format!(
+            "https://127.0.0.1:{}/1.0/instances/my%20vm/console?project=default",
+            fake.port
+        ))
+        .body(CONSOLE_BODY)
+        .send()
+        .await
+        .expect("the console POST");
+    assert_eq!(response.status(), 202);
+}
+
+#[tokio::test]
+async fn a_refused_data_websocket_gets_no_101() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let client = client(&fake);
+    open_console(&fake, &client, "test-vm").await;
+    let control = connect_ws(&fake, "op-1", "control-secret-1").await;
+    fake.set_data(DataMode::Refuse);
+    let url = format!(
+        "https://127.0.0.1:{}/1.0/operations/op-1/websocket?secret=data-secret-1",
+        fake.port
+    );
+    let response = client
+        .get(&url)
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .expect("the GET");
+    assert_eq!(response.status(), 403);
+    assert_eq!(fake.data_opened(), 0);
+    drop(control);
+}
