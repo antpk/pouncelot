@@ -2015,6 +2015,7 @@ impl WindowManager {
         self.clear_pending_button_queue();
         self.pre_click_motion = (0, 0);
         self.pending_wheel = 0;
+        self.wheel_steps = WheelSteps::default();
     }
 
     /// Force-flush ALL pending coalesced mouse motion (past the headroom
@@ -2997,6 +2998,7 @@ impl WindowManager {
         self.kvm_pending_mouse_dy = 0;
         self.kvm_last_mouse_pos = None;
         self.kvm_target_unavailable = false;
+        self.wheel_steps = WheelSteps::default();
 
         // Rebuild the window's view of the source list.
         self.device_count = new_rt.len();
@@ -7666,6 +7668,14 @@ mod tests {
             .switch_target(1)
             .expect("the SPICE target is valid");
         assert_eq!(wm.kvm_wheel_value(&step, 1.0), 4);
+
+        // A leftover fraction dies with the connection.
+        assert_eq!(wm.kvm_wheel_value(&nudge, 1.0), 0);
+        wm.reset_kvm_mouse_state();
+        let rest = winit::event::MouseScrollDelta::PixelDelta(
+            winit::dpi::PhysicalPosition::new(0.0, 14.0),
+        );
+        assert_eq!(wm.kvm_wheel_value(&rest, 1.0), 0);
     }
 
     #[test]

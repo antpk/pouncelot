@@ -192,7 +192,8 @@ fn runtime_list_changed(running: &AppConfig, new: &AppConfig) -> bool {
 /// - no added or removed source uses serial KVM (those restart until the
 ///   CH9329 worker lifecycle is tested on real hardware);
 /// - every kept source (same name, or a renamed pair) keeps its KVM block —
-///   a KVM change keeps its own restart reason.
+///   a KVM change keeps its own restart reason. Only SPICE sources may switch
+///   KVM on or off: their session is simply opened again.
 fn sources_apply_live(running: &AppConfig, new: &AppConfig) -> bool {
     let diff = diff_sources(&running.devices, &new.devices, None);
     let in_new = |name: &str| new.devices.iter().find(|d| d.name == name);
@@ -217,7 +218,7 @@ fn sources_apply_live(running: &AppConfig, new: &AppConfig) -> bool {
         });
         // Removed sources carry no KVM requirement (the serial check above
         // already excluded the dangerous ones).
-        kept.is_none_or(|n| o.kvm == n.kvm)
+        kept.is_none_or(|n| o.kvm == n.kvm || spice_kvm_switched(o, n))
     })
 }
 
@@ -553,15 +554,15 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     rest.kvm = a.kvm.clone();
     rest.audio_enabled = a.audio_enabled;
     rest.audio_input_device = a.audio_input_device.clone();
-    // Story 10.5 task 5b: for two SPICE sources the KVM on/off state is a
-    // pipeline field — it decides whether the session claims an input slot.
-    if matches!(a.kind(), SourceKind::Spice(_)) && matches!(b.kind(), SourceKind::Spice(_)) {
-        let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
-        if kvm_on(a) != kvm_on(b) {
-            return false;
-        }
-    }
-    rest == *a
+    rest == *a && !spice_kvm_switched(a, b)
+}
+
+/// True when KVM was switched on or off between two SPICE sources. It decides
+/// whether the session takes input, so the session must be opened again.
+fn spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
+    let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
+    let is_spice = |d: &ConfigDevice| matches!(d.kind(), SourceKind::Spice(_));
+    is_spice(a) && is_spice(b) && kvm_on(a) != kvm_on(b)
 }
 
 /// True when the id of a VNC or SPICE source changed, which a first saved
@@ -1660,6 +1661,35 @@ mod tests {
         assert!(same_pipeline_config(&a, &b));
         b.target_fps = Some(1);
         assert!(!same_pipeline_config(&a, &b));
+    }
+
+    // Saving Settings with KVM switched on or off for a running SPICE source
+    // applies at once; for a VNC source it still asks for a restart.
+    #[test]
+    fn switching_kvm_of_a_spice_source_applies_live() {
+        let with = |spice: bool, on: Option<bool>| {
+            let mut c = base();
+            let mut d = dev("VM", "");
+            if spice {
+                d.spice = Some(pouncelot_config::SpiceConfig { host: "vm".into(), ..Default::default() });
+            } else {
+                d.vnc = Some(pouncelot_config::VncConfig { host: "vm".into(), ..Default::default() });
+            }
+            d.kvm = on.map(|enabled| KvmConfig { enabled, ..Default::default() });
+            c.devices.push(d);
+            c
+        };
+        for (from, to) in [(None, Some(true)), (Some(false), Some(true)), (Some(true), Some(false))] {
+            let (running, new) = (with(true, from), with(true, to));
+            let p = plan_with(&running, &new, true);
+            assert_eq!(p.live, vec![LiveChange::Sources], "{from:?} → {to:?}");
+            assert!(p.restart_reasons.is_empty(), "{:?}", p.restart_reasons);
+            let merged = merge_live_with(&running, &new, true);
+            assert_eq!(merged.devices, new.devices, "{from:?} → {to:?}");
+
+            let p = plan_with(&with(false, from), &with(false, to), true);
+            assert_eq!(p.restart_reasons, vec!["KVM port of \"VM\"".to_string()]);
+        }
     }
 
     // Story 10.5 task 5b: a SPICE source's KVM on/off state decides how

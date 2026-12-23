@@ -277,8 +277,8 @@ pub(crate) mod tests {
             wait_end_of_stream(&mut started.capture, "a closed port must end the session");
             let gen = started.registry.slot_for(&key).current_gen();
             assert_eq!(
-                gen > 0,
-                claims,
+                gen,
+                u64::from(claims),
                 "{what}: the slot's generation is {gen} — claim expected: {claims}"
             );
         }

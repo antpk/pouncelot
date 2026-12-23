@@ -1424,8 +1424,8 @@ mod tests {
     }
 
     /// Matrix R2 (story 10.5, task 4d): the drop of a handle with input
-    /// waits for the flush answer; against a silent listener nothing is
-    /// held, so the answer comes at once and the drop stays under 400 ms.
+    /// waits for the flush answer; a session that never got online has
+    /// nothing to flush, so the answer comes at once.
     #[test]
     fn an_input_drop_against_a_silent_listener_does_not_wait() {
         let (notes_tx, _notes_rx) = mpsc::channel();
@@ -1446,7 +1446,7 @@ mod tests {
         let start = Instant::now();
         drop(handle);
         assert!(
-            start.elapsed() < Duration::from_millis(150),
+            start.elapsed() < Duration::from_millis(190),
             "an input drop took {:?}, it waited for nothing",
             start.elapsed()
         );

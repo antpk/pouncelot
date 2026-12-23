@@ -787,33 +787,14 @@ impl KvmManager {
                 None => targets.push(Self::build_target(device, idx, factory, &self.registry)),
             }
         }
-        // Story 9.3 review C3 (extended to SPICE in story 10.5): the keys a
-        // NEW network input target will claim. A removed target's registry
-        // entry is only dropped when no target in the new list reuses the
-        // key — a renamed source, or a second feed to the same address, must
-        // keep the live slot instead of orphaning it until restart.
-        let new_slot_keys: Vec<String> = new
-            .iter()
-            .filter_map(|d| TargetKind::of_device(d).slot_key().map(str::to_string))
-            .collect();
+        // A removed target's input slot stays in the registry: the capture
+        // thread may still use it, and a source that comes back must share
+        // one slot with it.
         let removed: Vec<RemovedTarget> = pool
             .into_iter()
             .flatten()
             .filter(|(_, _, t)| t.enabled)
-            .map(|(name, kind, t)| {
-                // A removed VNC or SPICE target's registry entry goes with
-                // it: the slot is never handed to a new target. The old sink
-                // keeps its Arc, so the window's pending release-all still
-                // reaches the old connection (plan P1). Unless a new target
-                // reuses the key (story 9.3 review C3), in which case the
-                // entry must survive for the renamed / shared target.
-                if let Some(key) = kind.slot_key() {
-                    if !new_slot_keys.iter().any(|k| k == key) {
-                        self.registry.remove(key);
-                    }
-                }
-                RemovedTarget { name, sink: t.sender, kvm_state: t.kvm_state }
-            })
+            .map(|(name, _, t)| RemovedTarget { name, sink: t.sender, kvm_state: t.kvm_state })
             .collect();
 
         info!(
@@ -1765,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_removes_a_vnc_targets_registry_entry() {
+    fn reconcile_keeps_the_slot_of_a_removed_vnc_target() {
         let rec = Recorder::new();
         let factory = rec.factory();
         let registry = test_registry();
@@ -1778,24 +1759,23 @@ mod tests {
         let gen = old_slot.begin_connection();
         let mut rx = old_slot.go_online(gen).expect("online");
 
-        // Reconcile the VNC target away. The new list is empty, so nothing
-        // reuses its key and the entry is dropped (story 9.3 review C3).
+        // Reconcile the VNC target away.
         let mut removed = m.reconcile_with_factory(&[d.clone()], &[], None, &factory);
         assert_eq!(removed.len(), 1, "the removed VNC target is handed back for release_all");
         assert!(rec.nothing_sent(), "a VNC target must never open a serial worker");
 
-        // The removed target's sink still reaches the OLD slot: its Arc
-        // keeps the slot alive after the registry entry is gone.
+        // The removed target's sink still reaches the slot.
         assert_eq!(removed[0].sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
         match rx.try_recv().expect("the press on the old slot") {
             remote_input::RemoteInput::Key { code: keysym, down: true } => assert_eq!(keysym, 0x61),
             other => panic!("expected a Key press, got {other:?}"),
         }
 
-        // A later `slot_for` for the same key builds a FRESH slot — the
-        // removed one is never handed out again.
-        let fresh = registry.slot_for(key);
-        assert!(!Arc::ptr_eq(&fresh, &old_slot));
+        // The source comes back: window and capture thread still share the
+        // slot, even when the capture thread never saw it leave.
+        m.reconcile_with_factory(&[], std::slice::from_ref(&d), None, &factory);
+        assert!(Arc::ptr_eq(&registry.slot_for(key), &old_slot));
+        assert_eq!(m.targets[0].sender.clone_sink().key_up(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
     }
 
     // Story 9.3 review C3: renaming a VNC source — or adding a second feed to
@@ -1841,11 +1821,9 @@ mod tests {
         }
     }
 
-    // Story 10.5 task 5a: a removed SPICE target's registry entry goes
-    // with it, and its sink still reaches the old slot (mirror of the VNC
-    // test above).
+    // Mirror of the VNC test above.
     #[test]
-    fn reconcile_removes_a_spice_targets_registry_entry() {
+    fn reconcile_keeps_the_slot_of_a_removed_spice_target() {
         let rec = Recorder::new();
         let factory = rec.factory();
         let registry = test_registry();
@@ -1857,8 +1835,7 @@ mod tests {
         let gen = old_slot.begin_connection();
         let mut rx = old_slot.go_online(gen).expect("online");
 
-        // Reconcile the SPICE target away: nothing reuses its key, so the
-        // entry is dropped.
+        // Reconcile the SPICE target away.
         let mut removed = m.reconcile_with_factory(std::slice::from_ref(&d), &[], None, &factory);
         assert_eq!(removed.len(), 1, "the removed SPICE target is handed back for release_all");
         assert!(rec.nothing_sent(), "a SPICE target must never open a serial worker");
@@ -1871,9 +1848,11 @@ mod tests {
             other => panic!("expected a Key press, got {other:?}"),
         }
 
-        // A later `slot_for` for the same key builds a FRESH slot.
-        let fresh = registry.slot_for(key);
-        assert!(!Arc::ptr_eq(&fresh, &old_slot));
+        // The source comes back: window and capture thread still share the
+        // slot, even when the capture thread never saw it leave.
+        m.reconcile_with_factory(&[], std::slice::from_ref(&d), None, &factory);
+        assert!(Arc::ptr_eq(&registry.slot_for(key), &old_slot));
+        assert_eq!(m.targets[0].sender.clone_sink().key_up(winit::keyboard::KeyCode::KeyA, 0), Ok(true));
     }
 
     // Story 10.5 task 5a: renaming a SPICE source keeps its registry

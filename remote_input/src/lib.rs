@@ -481,9 +481,9 @@ impl Drop for ConnectionGuard {
 
 /// The source-key → slot map both sides of a VNC source share (plan P1):
 /// one slot per source, keyed by the source's stable key (`device.id`,
-/// falling back to `host:port`). A slot that was removed (target gone) is
-/// never handed to a new target; its last holder's releases drain on their
-/// own and nothing else enters its channel.
+/// falling back to `host:port`). A slot stays for the life of the program, so
+/// both sides always agree on it; what a dead connection left pressed is
+/// released by the next one.
 #[derive(Debug, Default)]
 pub struct InputRegistry {
     slots: Mutex<HashMap<String, Arc<InputSlot>>>,
@@ -504,14 +504,6 @@ impl InputRegistry {
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(InputSlot::new()))
             .clone()
-    }
-
-    /// Remove and return the slot for `key` (`None` when it was already
-    /// gone). The removed slot stays alive through any `Arc` clones the
-    /// old target still holds; nothing new reaches it.
-    pub fn remove(&self, key: &str) -> Option<Arc<InputSlot>> {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.remove(key)
     }
 }
 
@@ -830,15 +822,5 @@ mod tests {
         let b = registry.slot_for("source-b");
         assert!(Arc::ptr_eq(&a1, &a2), "same key, same slot");
         assert!(!Arc::ptr_eq(&a1, &b), "different keys, different slots");
-
-        // A removed target's entry is gone; a new source with the same key
-        // gets a fresh slot, never the removed one's state.
-        let removed = registry.remove("source-a").expect("entry existed");
-        assert!(registry.remove("source-a").is_none(), "removed twice");
-        let a3 = registry.slot_for("source-a");
-        assert!(!Arc::ptr_eq(&removed, &a3), "a removed slot is never reused");
-        // The removed slot still answers its own holder — its releases
-        // drain on their own (INV-2, two-source row).
-        assert!(removed.held_state(removed.begin_connection()).is_some());
     }
 }
