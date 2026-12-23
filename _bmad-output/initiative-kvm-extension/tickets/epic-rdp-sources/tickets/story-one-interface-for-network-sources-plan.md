@@ -38,6 +38,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-rdp-sour
 **Never:**
 - No RDP code or config (11.2), runtime plugins, or merging the per-kind retry rules into one rule.
 - No kind check hidden behind a new name: a capability describes behaviour and has a caller.
+- No other clean-up on the way: the later list in `deferred-work.md` stays for after RDP.
 - No change inside `vnc_client`, `spice_client`, `incus_client` or `gamestream_client`.
 
 ## I/O & Edge-Case Matrix
@@ -55,11 +56,14 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-rdp-sour
 | REQ-01 I | App pick queued | VNC or SPICE retrying | pick ignored, retries go on, feed not parked | — |
 | INV-4 J | Switch to a card that is in use | network source running | old source keeps playing, reason shown | — |
 | INV-4 K | Switch to a network source | GameStream running | GameStream stopped before the new source opens | — |
+| INV-4 M | Top bar | GameStream with a pinned codec / any other source | codec shown / nothing | — |
 | INV-2 L | Reconnect with a key held | VNC, SPICE | released first; old input never arrives | — |
 
 </frozen-after-approval>
 
 ## Code Map
+
+Line numbers are from before task 1.
 
 - `pouncelot-config/src/lib.rs:229` `SourceKind`, `:418` `input_slot_key` -- stay; per-kind matching is allowed here.
 - `cli_interface/src/main.rs` -- `:372` `create_capture_for_feed`, `:662` `try_start_gamestream`, `:773` `try_start_vnc`, `:850` `start_incus`, `:915` `try_start_spice`, `:1036` `try_start_driver`, `:1177` and `:1298` the two reconnect loops, `:1396` `switch_capture_for_feed`, `:1660-2620` capture thread. State to replace: `network_feed`, `driver_error`, `driver_session_live`, `spice_session`, `incus_sessions`, `incus_waiting`.
@@ -72,30 +76,34 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-rdp-sour
 ## Tasks & Acceptance
 
 **Execution** (one at a time; estimates include tests):
-- [ ] 1. `pouncelot-config/src/source_caps.rs` -- `SourceCaps`, `ConfigDevice::caps()`, and a table test for card, GameStream, VNC, SPICE, Incus -- 2 files, ~150 lines
-- [ ] 2. `windowing/src/live_apply.rs`, `cli_interface/src/main.rs` (audio only), `device_manager/src/config.rs:213` -- ask `caps()` -- ~120
-- [ ] 3. `windowing/src/kvm_manager.rs`, `remote_sink.rs` -- `TargetKind::Slot { key, dialect }` replaces Vnc and Spice; `Protocol` becomes `InputDialect` -- ~200, mostly renames
-- [ ] 4. `windowing/src/feed_menu.rs`, `live_apply.rs`, `window.rs` -- `FeedKind` becomes card or network with an optional address; endpoint identity and address come from the config crate -- ~200
-- [ ] 5. `cli_interface/src/main.rs` tests -- pin rows A, D, F, I, J, K as far as today's code can be driven; list what cannot be -- ~200
-- [ ] 6. `cli_interface/src/source_driver.rs` -- the trait, `Session`, `OpenContext`, and a scripted fake driver for tests -- ~200
-- [ ] 7. `cli_interface/src/vnc_feed.rs` -- VNC as a `SourceDriver` with unit tests; not used by the loop yet -- ~180
-- [ ] 8. `cli_interface/src/spice_feed.rs` -- SPICE direct, the same way, owning its timeline -- ~200
-- [ ] 9. `cli_interface/src/spice_feed.rs`, `incus_feed.rs` -- the Incus route, waiting status and short sessions -- ~150
-- [ ] 10. `cli_interface/src/drivers.rs`, `main.rs` -- `driver_for(device)`; the loop runs VNC, SPICE and Incus through the trait and their old state goes -- ~300, alone, not for Qwen
-- [ ] 11. `cli_interface/src/network_feed.rs` -- GameStream as a `SourceDriver`: apps, audio, stop -- ~200
-- [ ] 12. `cli_interface/src/main.rs` -- GameStream through the trait; the second start and reconnect path goes -- ~250, alone, not for Qwen
-- [ ] 13. fake-driver tests of the capture loop for every row of the matrix not yet covered -- ~250, two tasks
-- [ ] 14. `scripts/check-source-kinds.sh`, run by `make ci-local` -- fails on `SourceKind::` or a driver crate's name outside the allowed files -- ~40
+- [ ] 1. `cli_interface/src/capture_loop.rs` -- `main.rs:287-2709` moves there word for word, with the smallest `use` and visibility changes; checked with `git diff --color-moved` -- ~2,400 moved lines, 0 changed logic, by script
+- [ ] 2. `pouncelot-config/src/source_caps.rs` -- `SourceCaps`, `ConfigDevice::caps()`, and a table test for card, GameStream, VNC, SPICE, Incus -- 2 files, ~150 lines
+- [ ] 3. `windowing/src/live_apply.rs`, `capture_loop.rs` and `main.rs` (audio only), `device_manager/src/config.rs:213` -- ask `caps()` -- ~120
+- [ ] 4. `windowing/src/kvm_manager.rs`, `remote_sink.rs` -- `TargetKind::Slot { key, dialect }` replaces Vnc and Spice; `Protocol` becomes `InputDialect` -- ~200, mostly renames
+- [ ] 5. `windowing/src/feed_menu.rs`, `live_apply.rs`, `window.rs` -- `FeedKind` becomes card or network with an optional address and codec; endpoint identity and address come from the config crate -- ~200
+- [ ] 6. `windowing/src/network_status.rs`, `overlay.rs` -- one new status, `Message { text, tone, request }`, so a driver brings its own words; `tone` picks the existing colours, `request` is the centred text. Existing statuses stay -- ~120
+- [ ] 7. capture-loop tests -- pin rows A, D, F, I, J, K as far as today's code can be driven; list what cannot be -- ~200
+- [ ] 8. `cli_interface/src/source_driver.rs` -- the trait, `Session`, `OpenContext`, and a scripted fake driver for tests -- ~200
+- [ ] 9. `cli_interface/src/vnc_feed.rs` -- VNC as a `SourceDriver` with unit tests; not used by the loop yet -- ~180
+- [ ] 10. `cli_interface/src/spice_feed.rs` -- SPICE direct, the same way, owning its timeline -- ~200
+- [ ] 11. `cli_interface/src/spice_feed.rs`, `incus_feed.rs` -- the Incus route, waiting status and short sessions -- ~150
+- [ ] 12. `cli_interface/src/drivers.rs`, `capture_loop.rs` -- `driver_for(device)`; the loop runs VNC, SPICE and Incus through the trait and their old state goes -- ~300, alone, not for Qwen
+- [ ] 13. `cli_interface/src/network_feed.rs` -- GameStream as a `SourceDriver`: apps, stop, and the stream audio of `sync_network_audio` with its silent placeholder, also built without the `audio` feature -- ~200
+- [ ] 14. `cli_interface/src/capture_loop.rs` -- GameStream through the trait; the second start and reconnect path goes; the state left over becomes one struct -- ~250, alone, not for Qwen
+- [ ] 15. fake-driver tests of the capture loop for every row of the matrix not yet covered -- ~250, two tasks
+- [ ] 16. `scripts/check-source-kinds.sh`, run by `make ci-local` -- fails on `SourceKind::` or a driver crate's name outside the allowed files -- ~40
 
 **Acceptance Criteria:**
 - E11-REQ-01: WHEN any network source is opened, watched, ended or reconnected, the capture loop shall reach it only through `SourceDriver`.
-- E11-REQ-02: The check of task 14 shall find no kind check outside config, editors, labels and `drivers.rs` with its per-kind feed files.
+- E11-REQ-02: The check of task 16 shall find no kind check outside config, editors, labels and `drivers.rs` with its per-kind feed files.
 - INV-4: All tests that pass on the baseline shall pass, on Linux and with `make check-windows` and `make check-macos`.
 - INV-4: WHEN the owner tries one source of each kind, it shall show a picture, take keyboard and mouse, and reconnect as in v0.1.0.
 
 ## Implementation Notes
 
 ## Plan Change Log
+
+- 2026-12-23, before building: the owner asked for a look at the whole project's structure first. Gemini Helium and Qwen studied it separately, then a party session. Added: the capture loop moves out of `main.rs` first (1), drivers bring their own status words (6), codec and stream audio named (5, 13), how a certificate is trusted. Everything else found is on the later list.
 
 ## Review Triage Log
 
@@ -120,7 +128,9 @@ struct Session { video: Box<dyn VideoCaptureProvider>, fps: u32, live_on_open: b
 - `SourceCaps`: `local_device` (claim, presence, own audio and colour settings, no reconnect), `app_list`, `saved_password`, `reopen_on_kvm_switch`, `input` (`Serial`, `GameStream`, `Slot(InputDialect)`). Dialects are `Keysyms` and `Scancodes`; RDP can use the second.
 - The three GameStream-only hooks are kept on purpose: without them the loop would have to ask for the kind.
 - The trait lives in `cli_interface`, not the driver crates, which know nothing of our config, passwords or statuses. A new kind is then its crate, its config block, its editor and label, one feed file and one line in `drivers.rs`.
-- Checked against IronRDP 0.19.0 / client 0.3.0: opens asynchronously, gives whole pictures, takes scancodes. It fits without a new hook.
+- Checked against IronRDP 0.19.0 / client 0.3.0: opens asynchronously, gives whole pictures, takes scancodes.
+- Trusting a certificate (E11-REQ-04) needs no hook either. It follows the missing-password path: the unknown certificate ends the attempt, `ended` parks with a `Message` that asks the user, the editor shows the fingerprint and saves it, and the existing `RetrySource` command starts the source again. No connection waits on a question.
+- `reopen_on_kvm_switch` means "the session settles its input when it opens".
 
 ## Verification
 
