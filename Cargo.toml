@@ -5,6 +5,7 @@ members = [
     "cli_interface",
     "device_manager",
     "gamestream_client",
+    "incus_client",
     "input_forwarder",
     "moonlight_sys",
     "pouncelot-config",

@@ -2126,6 +2126,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "incus_client"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_yaml_ng",
+ "tempfile",
+ "thiserror 2.0.18",
+ "url",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

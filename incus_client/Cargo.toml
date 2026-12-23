@@ -1,0 +1,19 @@
+[package]
+name = "incus_client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Incus source picker (story 1a): reads the Incus client's config.yml and lists its remotes"
+
+[dependencies]
+# Same version as the rest of the workspace uses.
+serde = { version = "1", features = ["derive"] }
+# The maintained serde_yaml fork; the Incus config is plain YAML.
+serde_yaml_ng = "0.10"
+thiserror = "2.0"
+# Address parsing with the same rules the incus command uses (IPv6, default port).
+url = "2"
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
