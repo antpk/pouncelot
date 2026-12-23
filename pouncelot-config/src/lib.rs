@@ -2806,6 +2806,9 @@ kvm:
         assert!(result.is_err(), "the block must not accept a password key");
     }
 
+    /// A path the system the tests run on calls absolute.
+    const ABSOLUTE_CA: &str = if cfg!(windows) { "C:/ca.pem" } else { "/tmp/ca.pem" };
+
     #[test]
     fn spice_config_validate_table() {
         // (config, expected validation messages) — all failures at once.
@@ -2830,7 +2833,7 @@ kvm:
                 SpiceConfig {
                     host: "h".into(),
                     port: Some(5900),
-                    ca_file: Some("/tmp/ca.pem".into()),
+                    ca_file: Some(ABSOLUTE_CA.into()),
                     ..SpiceConfig::default()
                 },
                 vec!["ca_file needs a tls_port"],
@@ -2866,7 +2869,7 @@ kvm:
                     host: "h".into(),
                     port: Some(5900),
                     tls_port: Some(5901),
-                    ca_file: Some("/tmp/ca.pem".into()),
+                    ca_file: Some(ABSOLUTE_CA.into()),
                     login: SpiceLoginKind::Password,
                     incus: None,
                 },

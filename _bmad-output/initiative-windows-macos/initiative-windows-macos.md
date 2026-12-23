@@ -80,3 +80,4 @@ Answers of 2026-12-23: D2, D3 and D6 yes (epic 1 here comes before epic 11). D1:
 - 2026-12-23: created. Research: `research-platform-readiness.md`. The order "network sources first" was checked, not assumed.
 - 2026-12-23: revised after two reviews: Windows toolchain changed to gnullvm, epic 1 split into smaller tickets with corrected order, secrets fail closed on Windows until story 2.10.
 - 2026-12-23: stories 1.1, 1.13, 1.14 (all but the AppImage) and 1.16 done: the whole workspace links for Windows. Result in the research file.
+- 2026-12-23: the app runs on Windows. Stories 2.9 and the private-file part of 2.10 done ahead of 2.1, because the tests asked for them; 2.1 still needs a real VNC machine.

@@ -142,6 +142,9 @@ mod tests {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // On Windows it inherits the listener's
+                            // non-blocking mode.
+                            stream.set_nonblocking(false).expect("blocking stream");
                             // One thread per connection (story 9.3): a
                             // real VNC server serves several clients at
                             // once, and the stale-driver test needs a

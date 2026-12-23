@@ -568,7 +568,12 @@ mod tests {
     fn test_format_devices_empty() {
         let devices: Vec<DiscoveredDevice> = vec![];
         let output = format_devices_for_output(&devices);
-        assert!(output.contains("No V4L2 devices detected"));
+        let expected = if cfg!(target_os = "linux") {
+            "No V4L2 devices detected"
+        } else {
+            "do not work on this system yet"
+        };
+        assert!(output.contains(expected), "{output}");
     }
 
     #[test]

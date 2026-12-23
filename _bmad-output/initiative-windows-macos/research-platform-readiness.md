@@ -72,7 +72,7 @@ Yes.
 
 ### Result of story 1.1 (2026-12-23): yes, everything links
 
-`make check-windows` compiles and links the whole workspace, `pouncelot.exe` and all test programs included. No code of our own failed to compile; every problem was in finding libraries. Nothing has been run on Windows yet. A full build takes about a minute on this workstation. `make check-macos` passes for `pouncelot-config`, `remote_input`, `input_forwarder` and `device_manager`. A deliberate Linux-only call in `device_manager` fails both.
+`make check-windows` compiles and links the whole workspace, `pouncelot.exe` and all test programs included. No code of our own failed to compile; every problem was in finding libraries. What happened when it ran is below. A full build takes about a minute on this workstation. `make check-macos` passes for `pouncelot-config`, `remote_input`, `input_forwarder` and `device_manager`. A deliberate Linux-only call in `device_manager` fails both.
 
 What each build script needed (`scripts/cargo-windows.sh` and `scripts/windows-tools/`):
 
@@ -87,6 +87,14 @@ What each build script needed (`scripts/cargo-windows.sh` and `scripts/windows-t
 | moonlight_sys | Linked `pthread` and `m` | `ws2_32` and `winmm` on Windows |
 
 The programs need 141 of the DLLs, 174 MB (`scripts/windows-dlls.sh` lists them). A smaller FFmpeg would cut most of that; epic 2 decides.
+
+### First run on Windows (2026-12-23, `w11` VM, Windows 11, software graphics)
+
+- The app starts, draws the welcome page through DirectX 12 (the VM has no Vulkan driver) and closes cleanly. No real source has been opened yet, and speed was not judged.
+- `scripts/test-windows.sh user@host` builds the tests, copies them over SSH and runs them. First run: 1651 passed, 45 failed. After stories 2.9 and 2.10 none fail.
+- One real fault: Windows wakes a sleeping program every 15.6 ms, which held a 60 fps VNC source at about 33. A VNC session now asks for 1 ms.
+- Story 1.2's open question is settled: a lock taken with `File::try_lock` works between two openers with write or read access. But a locked file cannot be read, so "in use" does not name the other process on Windows.
+- Private files (story 2.10) carry an access list for the user, SYSTEM and administrators from the moment they are created. Helium and Opus both reviewed it. Left as it is: a Samba share set to `nt acl support = no` can report a list it does not keep.
 
 GitHub runners: the repository is private, so minutes come from the account's monthly allowance. Third-party price lists give about $0.010 a minute for Windows and $0.062 for macOS; check GitHub's own page before relying on this. GitHub retires its last Intel macOS runner (`macos-15-intel`) in autumn 2027.
 

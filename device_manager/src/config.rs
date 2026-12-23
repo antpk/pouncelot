@@ -483,6 +483,9 @@ mod tests {
     use crate::registry::DeviceRegistry;
     use std::io::Write;
 
+    /// The shipped sample, compiled in: the tests may run on another computer.
+    const SAMPLE: &str = include_str!("../../sample_config.yaml");
+
     fn write_config(dir: &tempfile::TempDir, yaml: &str) -> String {
         let path = dir.path().join("config.yaml");
         let mut file = std::fs::File::create(&path).expect("create temp config");
@@ -611,8 +614,9 @@ mod tests {
     #[test]
     fn load_config_repo_sample_config_parses_and_validates() {
         // The shipped sample config must keep loading unchanged (R2 backward compat).
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample_config.yaml");
-        let config = load_config(path).expect("repo sample_config.yaml must load");
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = write_config(&dir, SAMPLE);
+        let config = load_config(&path).expect("repo sample_config.yaml must load");
         assert!(!config.devices.is_empty());
         for device in &config.devices {
             assert!(
@@ -790,7 +794,8 @@ mod tests {
         // `spice:` examples, which are known sources now.)
         let yaml = format!(
             "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    rdp:\n      host: \"10.0.0.1\"\n",
-            by_id.display()
+            // A backslash starts an escape in a quoted YAML text.
+            by_id.display().to_string().replace('\\', "/")
         );
         let path = write_config(&dir, &yaml);
 
@@ -834,8 +839,9 @@ mod tests {
     fn load_config_repo_sample_config_has_no_unknown_keys() {
         // Story 9.1: every device in the shipped sample config uses only
         // keys this version knows — the unknown map must be empty for all.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample_config.yaml");
-        let config = load_config(path).expect("repo sample_config.yaml must load");
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = write_config(&dir, SAMPLE);
+        let config = load_config(&path).expect("repo sample_config.yaml must load");
         assert!(!config.devices.is_empty());
         for device in &config.devices {
             assert!(
@@ -904,8 +910,8 @@ mod tests {
     fn save_config_round_trips_repo_sample_config() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("config.yaml");
-        let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample_config.yaml");
-        let loaded = load_config(sample).expect("sample config must load");
+        let sample_dir = tempfile::TempDir::new().expect("tempdir");
+        let loaded = load_config(&write_config(&sample_dir, SAMPLE)).expect("sample config must load");
 
         save_config(&path, &loaded).expect("save_config must succeed on a valid sample");
 

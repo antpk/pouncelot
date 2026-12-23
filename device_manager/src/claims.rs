@@ -103,7 +103,8 @@ fn portable_lock_name(device_path: &str) -> String {
 }
 
 /// Read the holder pid from a lock file, if the file is present and holds a
-/// parseable pid.
+/// parseable pid. Always `None` for a held lock on Windows, where a locked
+/// file cannot be read.
 fn read_holder_pid(lock: &Path) -> Option<u32> {
     let text = fs::read_to_string(lock).ok()?;
     text.trim().parse().ok()
@@ -247,7 +248,8 @@ mod tests {
         let err = try_claim_in(dir.path(), CARD).expect_err("second claim must be busy");
         match err {
             ClaimError::Busy { pid } => {
-                assert_eq!(pid, Some(std::process::id()), "holder pid must be reported");
+                let expected = (!cfg!(windows)).then(std::process::id);
+                assert_eq!(pid, expected, "holder pid must be reported");
             }
             other => panic!("expected Busy, got {:?}", other),
         }
@@ -299,6 +301,8 @@ mod tests {
     /// pid; the new probe must leave the lock file content untouched — both
     /// for a held device and (apart from creating the missing file) for a
     /// free one.
+    // Windows does not let anyone read a locked file.
+    #[cfg(not(windows))]
     #[test]
     fn probe_leaves_the_lock_file_content_untouched() {
         let dir = tmp_dir();

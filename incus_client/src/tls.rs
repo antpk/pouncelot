@@ -332,10 +332,15 @@ mod tests {
     fn a_folder_where_a_file_must_be_is_a_read_error() {
         let dir = tempfile::tempdir().expect("temp dir");
         fs::create_dir(dir.path().join(CLIENT_CRT)).expect("folder");
+        let expected = if cfg!(windows) {
+            io::ErrorKind::PermissionDenied
+        } else {
+            io::ErrorKind::IsADirectory
+        };
         let err = config_err(dir.path(), REMOTE);
         assert!(
             matches!(err, TlsFilesError::Read(name, kind)
-                if name == CLIENT_CRT && kind == io::ErrorKind::IsADirectory),
+                if name == CLIENT_CRT && kind == expected),
             "{err:?}"
         );
     }
