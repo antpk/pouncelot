@@ -285,18 +285,24 @@ impl Guest {
     fn connect_with_input(&self) -> (SpiceProvider, Arc<InputSlot>, u64) {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
-        let provider = SpiceProvider::connect_with_input(
+        let provider = self.connect_with_slot(self.spice_port, Arc::clone(&slot), gen);
+        (provider, slot, gen)
+    }
+
+    /// Connect with `slot` at generation `gen` on `port` (task 6b: r4
+    /// brings a second connection online on the same slot).
+    fn connect_with_slot(&self, port: u16, slot: Arc<InputSlot>, gen: u64) -> SpiceProvider {
+        SpiceProvider::connect_with_input(
             SpiceTarget {
                 host: "127.0.0.1".to_string(),
-                port: Some(self.spice_port),
+                port: Some(port),
                 tls_port: None,
                 password: None,
                 ca_file: None,
                 max_fps: 30,
             },
-            Some((Arc::clone(&slot), gen)),
-        );
-        (provider, slot, gen)
+            Some((slot, gen)),
+        )
     }
 }
 
@@ -1434,4 +1440,96 @@ fn k2_extended_keys_reach_the_guest() {
             &[&press, &release],
         )]);
     }
+}
+
+/// Pump frames until the slot is online at generation `gen` in `mode` —
+/// the wait [`online_guest`] does, for connections that did not go
+/// through it (task 6b).
+fn wait_online(provider: &mut SpiceProvider, slot: &InputSlot, gen: u64, mode: PointerMode) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while slot.queue_load(gen).is_none() || slot.pointer_mode() != mode {
+        assert!(
+            Instant::now() < deadline,
+            "not online as {mode:?}: {:?}, session: {:?}",
+            slot.pointer_mode(),
+            provider.last_error()
+        );
+        let _ = provider.next_frame_rgba();
+    }
+    std::thread::sleep(KEYBOARD_SETTLE);
+}
+
+/// R5 (task 6b): ReleaseAll lifts every held input on the live
+/// connection, and the connection stays online.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn r5_release_all_lifts_every_held_input() {
+    let (guest, _provider, slot, gen) = online_guest(TABLET, "USB Tablet", PointerMode::Absolute);
+
+    // Hold Ctrl, A and the left button; the guest logs the presses.
+    let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+    slot.try_send(gen, RemoteInput::Key { code: 0x1d, down: true })
+        .expect("the online slot takes the Ctrl press");
+    slot.try_send(gen, RemoteInput::Key { code: 0x1e, down: true })
+        .expect("the online slot takes the A press");
+    slot.try_send(gen, buttons(1)).expect("the online slot takes the button press");
+    wait_for_serial(&guest, "KEY 29 1", Duration::from_secs(5));
+    wait_for_serial(&guest, "KEY 30 1", Duration::from_secs(5));
+    wait_for_serial(&guest, "KEY 272 1", Duration::from_secs(5));
+
+    // ReleaseAll releases all three; the other lines it sends (the
+    // position and the modifier releases) do not matter here.
+    slot.try_send(gen, RemoteInput::ReleaseAll).expect("the online slot takes ReleaseAll");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let lines = input_lines(&guest, from);
+        let released = ["KEY 29 0", "KEY 30 0", "KEY 272 0"]
+            .iter()
+            .all(|needle| lines.iter().any(|line| line == needle));
+        if released {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ReleaseAll left something held: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The connection is still online, and a new key still arrives.
+    assert!(slot.queue_load(gen).is_some(), "ReleaseAll took the connection offline");
+    assert_eq!(slot.pointer_mode(), PointerMode::Absolute);
+    send_and_expect(&guest, &slot, gen, &[(
+        &[RemoteInput::Key { code: 0x1e, down: true }, RemoteInput::Key { code: 0x1e, down: false }],
+        &["KEY 30 1", "KEY 30 0"],
+    )]);
+}
+
+/// R4 (task 6b): a second connection with a newer number comes online
+/// on the same slot; dropping the first provider afterwards leaves the
+/// newer connection open, and its keys still arrive.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn r4_a_second_connection_takes_over_the_slot() {
+    let (guest, provider1, slot, _gen1) = online_guest(TABLET, "USB Tablet", PointerMode::Absolute);
+
+    // A newer connection begins on the same slot and comes online.
+    let gen2 = slot.begin_connection();
+    let mut provider2 = guest.connect_with_slot(guest.spice_port, Arc::clone(&slot), gen2);
+    wait_online(&mut provider2, &slot, gen2, PointerMode::Absolute);
+
+    // The first provider's drop ends its stale generation only: the
+    // newer connection stays online.
+    drop(provider1);
+    assert_eq!(slot.current_gen(), gen2, "the drop moved the generation");
+    assert!(
+        slot.queue_load(gen2).is_some(),
+        "the first provider's drop ended the newer connection"
+    );
+
+    // Keys still arrive on the newer connection.
+    send_and_expect(&guest, &slot, gen2, &[(
+        &[RemoteInput::Key { code: 0x1e, down: true }, RemoteInput::Key { code: 0x1e, down: false }],
+        &["KEY 30 1", "KEY 30 0"],
+    )]);
 }
