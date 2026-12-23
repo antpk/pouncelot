@@ -12,6 +12,9 @@ pub(crate) struct Context<'a> {
     pub was_open: bool,
     pub password_given: bool,
     pub tls: bool,
+    /// The session runs on a local Unix socket: it has no TLS to ask
+    /// for, so a bare connect error is a lost connection (plan task 3).
+    pub local: bool,
     /// The text of `Channel::error()`, if there is one.
     pub reason: Option<String>,
 }
@@ -29,6 +32,12 @@ pub(crate) fn session_error(event: ChannelEvent, context: Context<'_>) -> Option
             reason: "the server did not accept the password".to_string(),
         },
         ChannelEvent::ErrorAuth => SpiceError::PasswordRequired { host },
+        // A local socket has no TLS to ask for: the same event that
+        // means "encryption required" over TCP is a connection that
+        // ended (plan task 3).
+        ChannelEvent::ErrorConnect if context.reason.is_none() && context.local => {
+            SpiceError::ConnectionLost { host }
+        }
         // No reason means the server asked for encryption (row T5), for all
         // channels or, with the main one already open, for this one.
         ChannelEvent::ErrorConnect if context.reason.is_none() && !context.tls => {
@@ -48,8 +57,12 @@ mod tests {
     use super::*;
 
     fn error(event: ChannelEvent, was_open: bool, password_given: bool, tls: bool, reason: Option<&str>) -> Option<SpiceError> {
+        error_local(event, was_open, password_given, tls, false, reason)
+    }
+
+    fn error_local(event: ChannelEvent, was_open: bool, password_given: bool, tls: bool, local: bool, reason: Option<&str>) -> Option<SpiceError> {
         let reason = reason.map(str::to_string);
-        session_error(event, Context { host: "h", was_open, password_given, tls, reason })
+        session_error(event, Context { host: "h", was_open, password_given, tls, local, reason })
     }
 
     #[test]
@@ -80,5 +93,32 @@ mod tests {
         for silent in [Closed, ErrorLink, ErrorIo] {
             assert!(matches!(error(silent, false, true, false, Option::None), Some(SpiceError::Protocol(_))), "{silent:?}");
         }
+    }
+
+    #[test]
+    fn a_local_socket_never_asks_for_encryption() {
+        use ChannelEvent::*;
+        // Plan task 3: over a Unix socket a bare ErrorConnect is a lost
+        // connection, not EncryptionRequired — with the main channel
+        // open or not.
+        let lost = || SpiceError::ConnectionLost { host: "h".to_string() };
+        assert_eq!(
+            error_local(ErrorConnect, false, false, false, true, Option::None),
+            Some(lost())
+        );
+        assert_eq!(
+            error_local(ErrorConnect, true, false, false, true, Option::None),
+            Some(lost())
+        );
+        // With a reason the OS text still decides: it is a reach problem.
+        assert!(matches!(
+            error_local(ErrorConnect, false, false, false, true, Some("no such file")),
+            Some(SpiceError::CannotReachHost { .. })
+        ));
+        // The other events keep their meaning on a local socket.
+        assert!(matches!(error_local(ErrorAuth, false, false, false, true, Option::None), Some(SpiceError::PasswordRequired { .. })));
+        assert!(matches!(error_local(ErrorTls, false, false, false, true, Option::None), Some(SpiceError::UntrustedCertificate { .. })));
+        // A Closed before the main channel opened is no answer, as over TCP.
+        assert!(matches!(error_local(Closed, false, false, false, true, Option::None), Some(SpiceError::Protocol(_))));
     }
 }

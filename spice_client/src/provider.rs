@@ -257,6 +257,7 @@ impl VideoCaptureProvider for SpiceProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::Endpoint;
     use device_manager::secret_store::Password;
     use std::io::Read;
     use std::net::TcpListener;
@@ -267,8 +268,10 @@ mod tests {
     fn target(port: u16) -> SpiceTarget {
         SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(port),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(port),
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -331,8 +334,10 @@ mod tests {
     fn no_port_set_fails_at_once() {
         let target = SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: None,
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: None,
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -452,8 +457,10 @@ mod tests {
         let secret = "p4ss-w0rd-∆-never-logged-9271";
         let target = SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(closed_port()),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(closed_port()),
+                tls_port: None,
+            },
             password: Some(Password::new(secret)),
             ca_file: None,
             max_fps: 30,

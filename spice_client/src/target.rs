@@ -18,21 +18,35 @@ use crate::picture::PictureError;
 /// The largest SPICE password, in bytes (plan L5).
 const MAX_PASSWORD_BYTES: usize = 60;
 
+/// Where the session connects (plan task 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A TCP host and port; at least one port must be set, and
+    /// [`SpiceTarget::check`] says so before connecting.
+    Tcp {
+        /// The plain SPICE port; `None` when only TLS is used.
+        port: Option<u16>,
+        /// The TLS port; with it set, every channel uses TLS and
+        /// encryption is never dropped silently.
+        tls_port: Option<u16>,
+    },
+    /// A local Unix domain socket. [`SpiceTarget::host`] is only the
+    /// name in messages then; no TLS, password or CA file goes with it.
+    Unix(PathBuf),
+}
+
 /// Where to connect and how: one SPICE source (plan, Decisions).
 ///
-/// At least one of [`SpiceTarget::port`] and [`SpiceTarget::tls_port`]
-/// must be set; [`SpiceTarget::check`] says so before connecting. The
-/// password is held as [`Password`], redacted in `Debug` and `Display`
-/// (INV-3).
+/// The [`Endpoint`] says TCP or a local socket; [`SpiceTarget::check`]
+/// runs every rule before connecting. The password is held as
+/// [`Password`], redacted in `Debug` and `Display` (INV-3).
 #[derive(Debug)]
 pub struct SpiceTarget {
-    /// The host name or address of the SPICE server.
+    /// The host name or address of the SPICE server; for a local socket
+    /// only the name in messages.
     pub host: String,
-    /// The plain SPICE port; `None` when only TLS is used.
-    pub port: Option<u16>,
-    /// The TLS port; with it set, every channel uses TLS and encryption
-    /// is never dropped silently.
-    pub tls_port: Option<u16>,
+    /// TCP ports or a local socket path (plan task 3).
+    pub endpoint: Endpoint,
     /// The login password, when the server has one (plan L1-L5).
     pub password: Option<Password>,
     /// A file of PEM certificates to trust instead of the system's; with
@@ -40,6 +54,24 @@ pub struct SpiceTarget {
     pub ca_file: Option<PathBuf>,
     /// The frame rate cap of the session (plan P6, clamped to 1-120).
     pub max_fps: u32,
+}
+
+impl SpiceTarget {
+    /// The plain SPICE port; `None` for a local socket.
+    pub(crate) fn port(&self) -> Option<u16> {
+        match &self.endpoint {
+            Endpoint::Tcp { port, .. } => *port,
+            Endpoint::Unix(_) => None,
+        }
+    }
+
+    /// The TLS port; `None` for a local socket.
+    pub(crate) fn tls_port(&self) -> Option<u16> {
+        match &self.endpoint {
+            Endpoint::Tcp { tls_port, .. } => *tls_port,
+            Endpoint::Unix(_) => None,
+        }
+    }
 }
 
 /// Why a SPICE session ended or could not start.
@@ -136,8 +168,30 @@ impl SpiceTarget {
     /// silently falls back to the system certificates when it cannot load
     /// the file itself.
     pub(crate) fn check(&self) -> Result<Option<Vec<u8>>, SpiceError> {
-        if self.port.is_none() && self.tls_port.is_none() {
-            return Err(SpiceError::Protocol("no port is set".to_string()));
+        match &self.endpoint {
+            Endpoint::Tcp { .. } => {
+                if self.port().is_none() && self.tls_port().is_none() {
+                    return Err(SpiceError::Protocol("no port is set".to_string()));
+                }
+            }
+            Endpoint::Unix(path) => {
+                if self.password.is_some() || self.ca_file.is_some() {
+                    return Err(SpiceError::Protocol(
+                        "a local socket takes no password or CA file".to_string(),
+                    ));
+                }
+                // The library carries the path as a string, and a socket
+                // path fits in the OS limit of 108 bytes with room to
+                // spare (plan task 3).
+                match path.to_str() {
+                    Some(text) if !text.is_empty() && text.len() < 100 => {}
+                    _ => {
+                        return Err(SpiceError::Protocol(
+                            "the local socket's path cannot be used".to_string(),
+                        ));
+                    }
+                }
+            }
         }
         if let Some(password) = &self.password {
             let text = password.expose();
@@ -156,7 +210,7 @@ impl SpiceTarget {
         }
         // Without this the session would run unencrypted and never look at
         // the file.
-        if let (Some(path), None) = (&self.ca_file, self.tls_port) {
+        if let (Some(path), None) = (&self.ca_file, self.tls_port()) {
             return Err(SpiceError::CaFile {
                 path: path.to_string_lossy().into_owned(),
                 reason: "it is only used with a TLS port, and none is set".to_string(),
@@ -219,11 +273,21 @@ mod tests {
     fn target() -> SpiceTarget {
         SpiceTarget {
             host: "guest".to_string(),
-            port: Some(5900),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(5900),
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
+        }
+    }
+
+    /// A target on a local Unix socket at `path`.
+    fn unix_target(path: PathBuf) -> SpiceTarget {
+        SpiceTarget {
+            endpoint: Endpoint::Unix(path),
+            ..target()
         }
     }
 
@@ -263,16 +327,74 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
     #[test]
     fn check_rejects_missing_ports() {
         let mut t = target();
-        t.port = None;
+        t.endpoint = Endpoint::Tcp {
+            port: None,
+            tls_port: None,
+        };
         assert_eq!(
             t.check(),
             Err(SpiceError::Protocol("no port is set".to_string()))
         );
         // Either port alone is enough.
         let mut t = target();
-        t.port = None;
-        t.tls_port = Some(5901);
+        t.endpoint = Endpoint::Tcp {
+            port: None,
+            tls_port: Some(5901),
+        };
         assert_eq!(t.check(), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_unix_socket_rules() {
+        // Table-driven: (password, ca_file, path, accepted).
+        let cases: Vec<(Option<&str>, Option<PathBuf>, PathBuf, bool)> = vec![
+            (None, None, PathBuf::from("/run/x/s0"), true),
+            // A password or a CA file never goes with a local socket.
+            (
+                Some("s3cret"),
+                None,
+                PathBuf::from("/run/x/s0"),
+                false,
+            ),
+            (
+                None,
+                Some(PathBuf::from("/ca.pem")),
+                PathBuf::from("/run/x/s0"),
+                false,
+            ),
+            // Empty, not valid UTF-8, or 100 bytes or longer cannot be used.
+            (None, None, PathBuf::from(""), false),
+            (None, None, unix_path(b"bad\xff\xfe"), false),
+            (None, None, unix_path(&[b'a'; 99]), true),
+            (None, None, unix_path(&[b'a'; 100]), false),
+        ];
+        for (password, ca_file, path, accepted) in cases {
+            let mut t = unix_target(path.clone());
+            t.password = password.map(Password::new);
+            // Which rule must fire, before the value moves into the target.
+            let has_secret = password.is_some() || ca_file.is_some();
+            t.ca_file = ca_file;
+            let result = t.check();
+            if accepted {
+                assert_eq!(result, Ok(None), "path {}", path.to_string_lossy());
+            } else {
+                let expected = if has_secret {
+                    SpiceError::Protocol("a local socket takes no password or CA file".to_string())
+                } else {
+                    SpiceError::Protocol("the local socket's path cannot be used".to_string())
+                };
+                assert_eq!(result, Err(expected), "path {}", path.to_string_lossy());
+            }
+        }
+    }
+
+    /// A path from raw bytes, valid or not; the non-UTF-8 case only
+    /// exists on unix, so the table test above is unix-only too.
+    #[cfg(unix)]
+    fn unix_path(bytes: &[u8]) -> PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
     }
 
     #[test]
@@ -337,7 +459,10 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
         for (text, reason) in cases {
             let file = write_file(text);
             let mut t = target();
-            t.tls_port = Some(5901);
+            t.endpoint = Endpoint::Tcp {
+                port: None,
+                tls_port: Some(5901),
+            };
             t.ca_file = Some(file.path().to_path_buf());
             assert_eq!(
                 t.check(),
@@ -353,7 +478,10 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
         let missing = std::env::temp_dir().join("pouncelot-spice-missing-ca.pem");
         let _ = std::fs::remove_file(&missing);
         let mut t = target();
-        t.tls_port = Some(5901);
+        t.endpoint = Endpoint::Tcp {
+            port: None,
+            tls_port: Some(5901),
+        };
             t.ca_file = Some(missing.clone());
         match t.check() {
             Err(SpiceError::CaFile { path, reason }) => {
@@ -367,7 +495,10 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
         // which the library could stumble over, do not.
         let file = write_file(&format!("a note\n{KEY_PEM}{CERT_PEM}"));
         let mut t = target();
-        t.tls_port = Some(5901);
+        t.endpoint = Endpoint::Tcp {
+            port: None,
+            tls_port: Some(5901),
+        };
             t.ca_file = Some(file.path().to_path_buf());
         assert_eq!(t.check(), Ok(Some(CERT_PEM.as_bytes().to_vec())));
     }
@@ -390,7 +521,10 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
         let path = dir.path().join(name);
         std::fs::write(&path, CERT_PEM).expect("write");
         let mut t = target();
-        t.tls_port = Some(5901);
+        t.endpoint = Endpoint::Tcp {
+            port: None,
+            tls_port: Some(5901),
+        };
             t.ca_file = Some(path.clone());
         match t.check() {
             Err(SpiceError::CaFile { path: named, reason }) => {

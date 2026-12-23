@@ -12,7 +12,7 @@ mod server;
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use device_manager::Password;
 use server::{Server, SECRET};
-use spice_client::{SpiceError, SpiceProvider, SpiceTarget};
+use spice_client::{Endpoint, SpiceError, SpiceProvider, SpiceTarget};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,10 @@ fn target(
 ) -> SpiceTarget {
     SpiceTarget {
         host: host.to_string(),
-        port: Some(server.port),
-        tls_port,
+        endpoint: Endpoint::Tcp {
+            port: Some(server.port),
+            tls_port,
+        },
         password: password.map(Password::new),
         ca_file,
         max_fps: 30,
@@ -178,8 +180,10 @@ fn encryption_required() {
         let server = Server::start(options, true);
         let demanded = outcome(SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(server.port),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(server.port),
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,

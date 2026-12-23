@@ -30,4 +30,4 @@ mod surface;
 pub mod target;
 
 pub use provider::{SpiceErrorHandle, SpiceProvider};
-pub use target::{SpiceError, SpiceTarget};
+pub use target::{Endpoint, SpiceError, SpiceTarget};

@@ -12,7 +12,7 @@
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use remote_input::{InputSendError, InputSlot, PointerMode, RemoteInput};
-use spice_client::{SpiceError, SpiceProvider, SpiceTarget};
+use spice_client::{Endpoint, SpiceError, SpiceProvider, SpiceTarget};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -272,8 +272,10 @@ impl Guest {
     fn connect(&self) -> SpiceProvider {
         SpiceProvider::connect(SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(self.spice_port),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(self.spice_port),
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -295,8 +297,10 @@ impl Guest {
         SpiceProvider::connect_with_input(
             SpiceTarget {
                 host: "127.0.0.1".to_string(),
-                port: Some(port),
-                tls_port: None,
+                endpoint: Endpoint::Tcp {
+                    port: Some(port),
+                    tls_port: None,
+                },
                 password: None,
                 ca_file: None,
                 max_fps: 30,
@@ -1224,8 +1228,10 @@ fn r2_exit_child() {
     let mut provider = SpiceProvider::connect_with_input(
         SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(port),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(port),
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,

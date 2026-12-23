@@ -30,7 +30,7 @@ use crate::pacing::Pace;
 use crate::picture::{Monitor, Rect};
 use crate::screen::{Frame, Screen};
 use crate::surface::{set_pointer_shape, with_primary};
-use crate::target::{SpiceError, SpiceTarget};
+use crate::target::{Endpoint, SpiceError, SpiceTarget};
 
 /// The call the session ends with, once, on the `spice-glib` thread.
 type OnEnd = Box<dyn FnOnce(SpiceError) + Send>;
@@ -110,6 +110,8 @@ struct Inner {
     host: String,
     password_given: bool,
     tls: bool,
+    /// The session runs on a local Unix socket (plan task 3).
+    local: bool,
     limits: Limits,
     closed: Cell<bool>,
     main_open: Cell<bool>,
@@ -195,15 +197,28 @@ fn start_session(
 ) {
     let host = target.host.clone();
     let session = Session::new();
-    session.set_host(Some(&host));
-    let tls = target.tls_port.is_some();
-    if let Some(port) = target.tls_port {
-        // With TLS every channel goes through it; the plain port stays
-        // unset then (plan Decisions).
-        session.set_tls_port(Some(&port.to_string()));
-        session.set_secure_channels(&["all"]);
-    } else if let Some(port) = target.port {
-        session.set_port(Some(&port.to_string()));
+    let local = matches!(target.endpoint, Endpoint::Unix(_));
+    let tls = target.tls_port().is_some();
+    match &target.endpoint {
+        Endpoint::Unix(path) => {
+            // A local socket carries every channel: no host, port, TLS
+            // port or secure channels, and an empty proxy so the
+            // environment's SPICE_PROXY is not applied (plan task 3).
+            // The path is valid UTF-8: the target's check said so.
+            session.set_unix_path(Some(&path.to_string_lossy()));
+            session.set_proxy(Some(""));
+        }
+        Endpoint::Tcp { .. } => {
+            session.set_host(Some(&host));
+            if let Some(port) = target.tls_port() {
+                // With TLS every channel goes through it; the plain
+                // port stays unset then (plan Decisions).
+                session.set_tls_port(Some(&port.to_string()));
+                session.set_secure_channels(&["all"]);
+            } else if let Some(port) = target.port() {
+                session.set_port(Some(&port.to_string()));
+            }
+        }
     }
     let password_given = target.password.as_ref().is_some_and(|p| !p.expose().is_empty());
     if let Some(password) = &target.password {
@@ -233,6 +248,7 @@ fn start_session(
         host,
         password_given,
         tls,
+        local,
         limits,
         closed: Cell::new(false),
         main_open: Cell::new(false),
@@ -754,6 +770,7 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
         was_open: inner.main_open.get(),
         password_given: inner.password_given,
         tls: inner.tls,
+        local: inner.local,
         reason: ChannelExt::error(channel).map(|error| error.message().to_string()),
     };
     if let Some(error) = session_error(event, context) {
@@ -1186,8 +1203,10 @@ mod tests {
     fn target(port: u16) -> SpiceTarget {
         SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(port),
-            tls_port: None,
+            endpoint: Endpoint::Tcp {
+                port: Some(port),
+                tls_port: None,
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -1198,8 +1217,10 @@ mod tests {
     fn tls_target(port: u16) -> SpiceTarget {
         SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: None,
-            tls_port: Some(port),
+            endpoint: Endpoint::Tcp {
+                port: None,
+                tls_port: Some(port),
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -1530,8 +1551,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let both = SpiceTarget {
             host: "127.0.0.1".to_string(),
-            port: Some(plain_port),
-            tls_port: Some(tls_port),
+            endpoint: Endpoint::Tcp {
+                port: Some(plain_port),
+                tls_port: Some(tls_port),
+            },
             password: None,
             ca_file: None,
             max_fps: 30,
@@ -1601,6 +1624,50 @@ mod tests {
         drop(handle);
     }
 
+    /// A Unix socket that accepts and closes at once ends the session
+    /// within 5 s, and the end is neither EncryptionRequired nor
+    /// UntrustedCertificate (plan task 3). The test runs with
+    /// SPICE_PROXY unset, as in a normal environment, and never changes
+    /// it: the session sets an empty proxy of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_that_closes_at_once_ends_the_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("s0");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let accept = std::thread::spawn(move || {
+            // Accept one connection and close it at once.
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let target = SpiceTarget {
+            host: "guest".to_string(),
+            endpoint: Endpoint::Unix(path),
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        };
+        let handle =
+            open(target, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+                let _ = tx.send(error);
+            })
+            .expect("the session opens");
+        let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
+        assert!(
+            !matches!(
+                error,
+                SpiceError::EncryptionRequired { .. } | SpiceError::UntrustedCertificate { .. }
+            ),
+            "a local socket ended with {error:?}"
+        );
+        drop(handle);
+        // The accept thread is left detached, as the listener threads
+        // of the other tests: it ends once the connection came.
+        drop(accept);
+    }
+
     #[test]
     fn the_session_is_freed_after_a_drop_while_connecting() {
         let (notes_tx, _notes_rx) = mpsc::channel();
@@ -1645,6 +1712,7 @@ mod tests {
             host: "test".to_string(),
             password_given: false,
             tls: false,
+            local: false,
             limits: Limits::default(),
             closed: Cell::new(false),
             main_open: Cell::new(false),
@@ -1728,6 +1796,7 @@ mod tests {
             host: "test".to_string(),
             password_given: false,
             tls: false,
+            local: false,
             limits: Limits {
                 input: input_limit,
                 ..Limits::default()

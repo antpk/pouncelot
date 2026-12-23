@@ -68,7 +68,7 @@ mod spice_start;
 #[cfg(test)]
 mod spice_e2e;
 
-use spice_client::{SpiceProvider, SpiceTarget};
+use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
 use remote_input::InputRegistry;
 use vnc_client::{VncProvider, VncTarget};
 use driver_feed::{
@@ -849,8 +849,12 @@ fn try_start_spice(
 
     let target = SpiceTarget {
         host: spice.host.trim().to_string(),
-        port: spice.port,
-        tls_port: spice.tls_port,
+        // The config carries TCP ports only; a local socket reaches the
+        // driver through another route (plan task 3).
+        endpoint: Endpoint::Tcp {
+            port: spice.port,
+            tls_port: spice.tls_port,
+        },
         password,
         ca_file: spice.ca_file.clone(),
         // Story 9.2 review R2, as VNC: pace the driver's frames at the
