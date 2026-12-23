@@ -5804,7 +5804,7 @@ const SECOND_CLICK_WINDOW: Duration = Duration::from_millis(300);
 
 /// How long the full screen key stays ignored after its last event when its
 /// release never arrives.
-const FULLSCREEN_KEY_QUIET: Duration = Duration::from_millis(500);
+const FULLSCREEN_KEY_QUIET: Duration = Duration::from_millis(1000);
 
 /// The key a hotkey is compared with. A key that types an ASCII letter counts
 /// as that letter wherever the layout has it; any other key, also a letter
@@ -11387,15 +11387,15 @@ mod tests {
         };
         // Repeats that look like fresh presses: each one keeps it held.
         let mut app = held();
-        for at in [400, 800, 1200] {
+        for at in [700, 1400, 2100] {
             assert!(app.fullscreen_key_still_held(f, true, ms(at)), "{at}");
         }
-        assert!(!app.fullscreen_key_still_held(Code(KeyCode::KeyG), true, ms(1201)), "another key");
+        assert!(!app.fullscreen_key_still_held(Code(KeyCode::KeyG), true, ms(2101)), "another key");
         // Its release frees it.
-        assert!(!app.fullscreen_key_still_held(f, false, ms(1210)));
-        assert!(!app.fullscreen_key_still_held(f, true, ms(1220)));
+        assert!(!app.fullscreen_key_still_held(f, false, ms(2110)));
+        assert!(!app.fullscreen_key_still_held(f, true, ms(2120)));
         // And so does silence, when the release was lost.
-        assert!(!held().fullscreen_key_still_held(f, true, ms(500)));
+        assert!(!held().fullscreen_key_still_held(f, true, ms(1000)));
         // During control the key is the source's.
         let mut app = held();
         app.wm.kvm_active = true;
