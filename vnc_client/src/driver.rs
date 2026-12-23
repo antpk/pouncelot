@@ -948,6 +948,7 @@ async fn stream_session(
     // between refresh requests and the minimum gap between frames, so the
     // pull runs at the rate Pouncelot displays at instead of a fixed 30/s.
     let interval = session_interval(max_fps);
+    let _precision = crate::timer_precision::TimerPrecision::start();
     let mut last_frame = Instant::now()
         .checked_sub(interval)
         .unwrap_or_else(Instant::now);
