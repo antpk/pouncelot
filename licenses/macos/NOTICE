@@ -7,6 +7,30 @@ OpenSSL 4.1.1, by the OpenSSL Project Authors
   Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0
   https://github.com/openssl/openssl/releases/tag/openssl-4.1.1
 
-How they are built: scripts/build-macos-libs.sh in the Pouncelot source.
+For SPICE and Incus (their texts are in Libraries-licences, next to this file):
+
+spice-gtk 0.43 with spice-common, by Red Hat, Inc. and the spice-gtk authors
+  GNU Lesser General Public License, version 2.1 or later
+  https://www.spice-space.org/download/gtk/spice-gtk-0.43.tar.xz
+GLib 2.90.3 and JSON-GLib 1.10.8, by their authors
+  GNU Lesser General Public License, version 2.1 or later
+  https://download.gnome.org/sources/glib/2.90/glib-2.90.3.tar.xz
+  https://download.gnome.org/sources/json-glib/1.10/json-glib-1.10.8.tar.xz
+proxy-libintl 0.5, by Tor Lillqvist and others
+  GNU Library General Public License, version 2 or later
+  https://github.com/frida-forks/proxy-libintl/tree/0.5
+GStreamer 1.28.10 and its base libraries, by the GStreamer developers
+  GNU Lesser General Public License, version 2.1 or later
+  https://gstreamer.freedesktop.org/src/gstreamer/gstreamer-1.28.10.tar.xz
+  https://gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-1.28.10.tar.xz
+libjpeg-turbo 3.2.2, by the Independent JPEG Group and the libjpeg-turbo authors
+  IJG License and BSD 3-Clause License
+  This software is based in part on the work of the Independent JPEG Group.
+LZ4 1.11.1, by Yann Collet: BSD 2-Clause License
+PCRE2 10.50, by the University of Cambridge and others: BSD 3-Clause License
+Pixman 0.46.4, by its authors: MIT License
+
+How they are built: scripts/build-macos-libs.sh and scripts/build-macos-spice.sh
+in the Pouncelot source. The SPICE options are those of build-spice-gtk.sh.
 Pouncelot itself is under the GNU General Public License, version 3 or later;
 its text is in Pouncelot-LICENSE.txt, next to this file.

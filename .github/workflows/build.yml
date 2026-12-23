@@ -109,11 +109,29 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.95 --profile minimal && rustup default 1.95
 
-      - name: Keep the built libraries
-        uses: actions/cache@v4
+      - name: Fetch the libraries of an earlier build
+        id: libs
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/.mac/libs
-          key: mac-libs-${{ runner.arch }}-${{ hashFiles('scripts/macos-libs.lock', 'scripts/build-macos-libs.sh') }}
+          key: mac-libs-${{ runner.arch }}-${{ hashFiles('scripts/macos-libs.lock', 'scripts/build-macos-libs.sh', 'scripts/macos-spice.lock', 'scripts/build-macos-spice.sh') }}
+          restore-keys: mac-libs-${{ runner.arch }}-
+
+      - name: Build the libraries
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: scripts/build-macos-spice.sh "$(scripts/build-macos-libs.sh)"
+
+      - name: Why a library failed
+        if: failure()
+        run: tail -n 40 .mac/libs-build/*/*.log || true
+
+      # Before the tests: a failure there must not cost the libraries.
+      - name: Keep the libraries
+        if: steps.libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.mac/libs
+          key: ${{ steps.libs.outputs.cache-primary-key }}
 
       - name: Run the tests
         run: |
@@ -157,4 +175,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: pouncelot-*
+          # Published by hand, once the files have been tried.
+          draft: true
           generate_release_notes: true

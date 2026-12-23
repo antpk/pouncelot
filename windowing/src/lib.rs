@@ -18,6 +18,8 @@ pub mod renderer;
 pub mod window_surface;
 #[cfg(target_os = "macos")]
 mod mac_gl;
+#[cfg(target_os = "macos")]
+mod mac_quit;
 pub mod overlay;
 pub mod network_status;
 pub mod cursor_dot;

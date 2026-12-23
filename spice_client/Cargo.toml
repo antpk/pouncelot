@@ -8,6 +8,11 @@ description = "SPICE source driver (epic 10, ticket 4): kept RGBA screen picture
 [dependencies]
 # Same version as vnc_client uses.
 thiserror = "2.0"
+# The SPICE library needs GLib's default main context (plan task 2).
+glib = "0.22"
+# The raw display surface and cursor shape (plan task 3c); their own
+# slices are unsafe to use, so surface.rs reads the raw structs.
+spice-client-glib = "0.8"
 log = "0.4"
 # Passwords are held as device_manager's Password (plan task 3a).
 device_manager = { path = "../device_manager" }
@@ -25,14 +30,6 @@ core_pipeline = { path = "../core_pipeline" }
 # PoolBuffer — the trait's next_frame return type.
 pouncelot-types = { path = "../pouncelot-types" }
 ffmpeg-next = "9.1"
-
-# Not on macOS yet: the SPICE library must first be built there.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-# The SPICE library needs GLib's default main context (plan task 2).
-glib = "0.22"
-# The raw display surface and cursor shape (plan task 3c); their own
-# slices are unsafe to use, so surface.rs reads the raw structs.
-spice-client-glib = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

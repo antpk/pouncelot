@@ -3789,6 +3789,8 @@ impl WindowManager {
         // still usable — recover it instead of panicking the event-loop
         // setup path (no .unwrap() in production code).
         *super::SIGNAL_PROXY.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.clone());
+        #[cfg(target_os = "macos")]
+        crate::mac_quit::install();
         // Config watcher (ticket 12): applies settings saved in another
         // window. Started here because it needs the event-loop proxy; the
         // config path was set before run(). A failed watch must not stop the
