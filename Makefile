@@ -78,9 +78,11 @@ test-windowing: ensure-volumes
 
 # Pre-PR check; .github/workflows/ci.yml runs this same target. Fails on a
 # clippy error or a failing test. Clippy warnings and `cargo fmt --check` are
-# not gated: the code has a backlog of both.
+# not gated: the code has a backlog of both. GitHub's machines (CI is set) have
+# too little disk for debug info and incremental files; panics still name their
+# file and line without them.
 ci-local: ensure-volumes
-	podman run --rm \
+	podman run --rm $(if $(CI),-e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0) \
 		-v $(CARGO_REGISTRY_VOL):/usr/local/cargo/registry:Z \
 		-v $(CARGO_GIT_VOL):/usr/local/cargo/git:Z \
 		-v $(PWD):/app:Z \
