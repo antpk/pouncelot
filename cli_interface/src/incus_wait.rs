@@ -51,7 +51,8 @@ pub fn after_open_failed(error: &ApiError, ours: bool) -> Next {
         | ApiError::Refused
         | ApiError::NotFound
         | ApiError::Protocol
-        | ApiError::LocalSocket => Next::End(error_action(error)),
+        | ApiError::LocalSocket
+        | ApiError::Unsupported => Next::End(error_action(error)),
     }
 }
 
@@ -65,6 +66,7 @@ pub fn error_action(error: &ApiError) -> DriverFeedAction {
         ApiError::Unreachable => Retry(NetworkFeedStatus::HostUnreachable),
         ApiError::Protocol => Retry(failed(REASON_PROTOCOL)),
         ApiError::LocalSocket => Retry(failed("a local socket could not be made")),
+        ApiError::Unsupported => Park(failed("Incus VMs do not work on this system yet")),
         ApiError::Certificate => Park(NetworkFeedStatus::CertificateNotTrusted),
         ApiError::Refused => Park(NetworkFeedStatus::IncusRefused),
         ApiError::NotFound => Park(NetworkFeedStatus::VmNotFound),
@@ -139,11 +141,12 @@ mod tests {
     }
 
     /// The errors that are a plain park or retry, with their action.
-    fn plain_errors() -> [(ApiError, DriverFeedAction); 7] {
+    fn plain_errors() -> [(ApiError, DriverFeedAction); 8] {
         [
             (ApiError::Unreachable, Retry(Status::HostUnreachable)),
             (ApiError::Protocol, Retry(failed(REASON_PROTOCOL))),
             (ApiError::LocalSocket, Retry(failed("a local socket could not be made"))),
+            (ApiError::Unsupported, Park(failed("Incus VMs do not work on this system yet"))),
             (ApiError::Certificate, Park(Status::CertificateNotTrusted)),
             (ApiError::Refused, Park(Status::IncusRefused)),
             (ApiError::NotFound, Park(Status::VmNotFound)),
