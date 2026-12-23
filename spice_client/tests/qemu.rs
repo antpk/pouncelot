@@ -1533,3 +1533,41 @@ fn r4_a_second_connection_takes_over_the_slot() {
         &["KEY 30 1", "KEY 30 0"],
     )]);
 }
+
+/// I5 (task 6b-2): the guest has Num Lock on; connecting with input and
+/// reconnecting must not toggle it. The library sends its stored lock
+/// state (0) when the inputs channel opens, and the guest keeps Num Lock:
+/// no KEY 69 line appears after the tap.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn i5_num_lock_survives_connect_and_reconnect() {
+    let mut guest = Guest::start();
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+
+    // Num Lock on in the guest; the tap is logged, then the log is marked
+    // after it so only what the connects add is counted. QEMU 11.2 lists a
+    // `send-key` QMP command but never replies to it, so the HMP `sendkey`
+    // through `human-monitor-command` toggles Num Lock instead.
+    guest.qmp(r#"{"execute":"human-monitor-command","arguments":{"command-line":"sendkey num_lock"}}"#);
+    wait_for_serial(&guest, "KEY 69 1", Duration::from_secs(5));
+    wait_for_serial(&guest, "KEY 69 0", Duration::from_secs(5));
+    let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+
+    // Connect with input and come online: the first connect.
+    let (mut provider1, slot, gen1) = guest.connect_with_input();
+    wait_online(&mut provider1, &slot, gen1, PointerMode::Absolute);
+
+    // Disconnect, then reconnect on the same slot with a newer number.
+    drop(provider1);
+    let gen2 = slot.begin_connection();
+    let mut provider2 = guest.connect_with_slot(guest.spice_port, Arc::clone(&slot), gen2);
+    wait_online(&mut provider2, &slot, gen2, PointerMode::Absolute);
+
+    // No KEY 69 line after the first connect: the stored lock state the
+    // library sends on open did not toggle the guest's Num Lock.
+    let toggles: Vec<String> = input_lines(&guest, from)
+        .into_iter()
+        .filter(|line| line.starts_with("KEY 69"))
+        .collect();
+    assert!(toggles.is_empty(), "Num Lock was toggled: {toggles:?}");
+}
