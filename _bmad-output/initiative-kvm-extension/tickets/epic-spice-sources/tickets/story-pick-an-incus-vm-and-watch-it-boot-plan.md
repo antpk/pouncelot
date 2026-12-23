@@ -3,7 +3,7 @@ title: 'Pick an Incus VM and watch it boot'
 type: feature
 ticket: 3
 created: '2026-12-22'
-status: ready
+status: in-progress
 baseline_revision: ''
 route: full
 route_source: pinned
@@ -85,8 +85,9 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 - [ ] 2. `bridge.rs`: folder made at once with mode 0700, path under 100 bytes; one websocket per connection; first error kept in a shared slot; O7, O8 with a slow websocket (all bytes written before the close arrive), O10. Its runtime ends with `shutdown_background()`.
 - [ ] 3. `spice_client`: `endpoint: Tcp { .. } | Unix(PathBuf)`; for `Unix` no secure channels, password or CA, empty proxy, path must be UTF-8 and under 100 bytes, and an `ErrorConnect` without text is `ConnectionLost`, not `EncryptionRequired`. QEMU test (ignored): the fake server in front of a real QEMU `-spice unix=on`.
 - [ ] 4a. Config (F1, F2), source key for an Incus route, statuses `VmStopped`, `VmPaused`, `ConsoleInUse`, `ConsoleKeepsClosing`, `VmNotFound`, `IncusRefused` in `network_status.rs` and `overlay.rs`.
-- [ ] 4b. Pure decisions: `RetryEvery { status, delay }`, which leaves the backoff alone and keeps its text; O2, O4, O5 with the time as an argument.
-- [ ] 4c. Capture thread: the old session is dropped before the same VM is opened again; the console is opened on a worker and awaited in 100 ms steps that watch for shutdown and a switch; a console that opens too late is closed. Tests: switch away from a silent server and back within 300 ms; stopped for a while, still asked every 2 s; O1-O10.
+- [ ] 4b. `cli_interface/src/incus_wait.rs`, pure decisions with the time as an argument: what a failed opening means (wait 2 s as stopped or paused; wait 10 s as in use, or 500 ms as "Connecting…" within 5 s of the end of our own session on that VM; or end the session with a status), and the count for O5.
+- [ ] 4c. `cli_interface/src/incus_feed.rs`, a capture provider: a worker thread opens the bridge, waits and asks again as 4b says, then starts the `SpiceProvider` on the bridge's socket. Until then the provider has no frame, so the capture loop, its switch and its shutdown work as for any quiet source. Dropping it cancels the wait at once, drops the SPICE provider before the bridge, and closes a console that opens too late. Tests with a fake opener: switch away from a silent server and back within 300 ms; stopped for a while, still asked every 2 s.
+- [ ] 4d. `main.rs`: the provider is used for an Incus route, its waiting status is published from the idle branch, a bridge error decides the end of the session before the SPICE driver's. Tests: O1-O10 through the capture path with the fake server.
 - [ ] 5. Settings picker (F3, F4), listing on a worker, and the read-only editor block for such a source.
 - [ ] 6. End to end (ignored): fake server and QEMU through the capture path; QEMU killed and started again for O3 with a key held.
 
@@ -95,3 +96,4 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 ## Change Log
 
 - 2026-12-22: Helium and Opus plan reviews folded in; the rule for a second console checked in the Incus source.
+- 2026-12-23: waiting for a VM moved from the capture loop's backoff (`RetryEvery`) into the provider, so the capture loop stays nearly unchanged; 4b-4c rewritten as 4b-4d.
