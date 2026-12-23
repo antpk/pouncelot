@@ -759,9 +759,16 @@ pub struct ListMenu {
     selected: usize,
     /// The selection moved since the last frame: scroll it into view.
     scroll_to_selected: bool,
+    /// Right end of the bar's "Apps" button; `None`: the right end of the bar.
+    apps_right: Option<f32>,
 }
 
 impl ListMenu {
+    /// Where the apps list ends on the right, to open under its button.
+    pub fn set_apps_right(&mut self, x: Option<f32>) {
+        self.apps_right = x;
+    }
+
     pub fn open_kind(&self) -> Option<ListKind> {
         self.open
     }
@@ -810,7 +817,7 @@ impl ListMenu {
         // The list may have shrunk under the selection (new app list).
         self.selected = self.selected.min(row_count(sections).saturating_sub(1));
         let scroll = std::mem::take(&mut self.scroll_to_selected);
-        render_list(ctx, kind, sections, self.selected, scroll)
+        render_list(ctx, kind, sections, self.selected, scroll, self.apps_right)
     }
 }
 
@@ -832,8 +839,8 @@ fn dot_color(dot: Availability) -> Color32 {
     }
 }
 
-/// Paint list `kind` as a drop-down under its end of the top bar: feeds on
-/// the left, apps on the right. Returns what the user clicked (display
+/// Paint list `kind` as a drop-down under its button in the top bar: feeds on
+/// the left, apps ending at `apps_right`. Returns what the user clicked (display
 /// order, headers not counted): a row, or that row's "open in new window"
 /// button (ticket 11).
 pub fn render_list(
@@ -842,6 +849,7 @@ pub fn render_list(
     sections: &[ListSection],
     selected: usize,
     scroll_to_selected: bool,
+    apps_right: Option<f32>,
 ) -> Option<ListClick> {
     let viewport = ctx.content_rect();
     let s = overlay::ui_scale(viewport);
@@ -875,7 +883,12 @@ pub fn render_list(
 
     let (id, pivot, x) = match kind {
         ListKind::Feeds => ("feeds-list", egui::Align2::LEFT_TOP, viewport.min.x + margin),
-        ListKind::Apps => ("apps-list", egui::Align2::RIGHT_TOP, viewport.max.x - margin),
+        ListKind::Apps => {
+            // Under its button, but always wholly in view.
+            let (least, most) = (viewport.min.x + margin + width + 2.0 * pad, viewport.max.x - margin);
+            let x = apps_right.unwrap_or(most).max(least).min(most);
+            ("apps-list", egui::Align2::RIGHT_TOP, x)
+        }
     };
 
     let mut clicked = None;
@@ -1705,6 +1718,21 @@ mod tests {
         clicked
     }
 
+    // The bar has more buttons to the right of "Apps".
+    #[test]
+    fn apps_list_opens_under_its_button() {
+        let mut menu = ListMenu::default();
+        let sections = app_sections(&apps(&["Steam"], ""));
+        menu.open(ListKind::Apps, &sections);
+        menu.set_apps_right(Some(1400.0));
+        // The list spans 924..1400: its old place at the right end is empty.
+        assert_eq!(click_at(&mut menu, &sections, Pos2::new(1700.0, 100.0)), None);
+        assert_eq!(click_at(&mut menu, &sections, Pos2::new(1200.0, 100.0)), Some(ListClick::Row(0)));
+        // A button too far left cannot push the list out of view.
+        menu.set_apps_right(Some(100.0));
+        assert_eq!(click_at(&mut menu, &sections, Pos2::new(300.0, 100.0)), Some(ListClick::Row(0)));
+    }
+
     // R6-07/R6-08: a queued press + release on a row is a click on that row.
     // Row geometry at 1080p: list top 70, padding 8, title row 32, gap 2,
     // header 38, rows 48, gap 2.
@@ -1754,7 +1782,7 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run_ui(raw, |ui| {
-                let _ = render_list(ui.ctx(), kind, sections, 0, false);
+                let _ = render_list(ui.ctx(), kind, sections, 0, false, None);
             });
             texts.clear();
             for clipped in &output.shapes {

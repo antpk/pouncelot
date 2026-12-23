@@ -87,12 +87,12 @@ const SOURCE_NOTICE_MS: u64 = 2000;
 const OSD_FADE_MS: u64 = 300;
 
 /// Total duration for the toggle indicator (fade-in + hold + fade-out).
-pub const TOGGLE_INDICATOR_DURATION_MS: u64 = 1500;
+pub const TOGGLE_INDICATOR_DURATION_MS: u64 = 3000;
 
 /// Toggle indicator alpha envelope: fade-in, hold, fade-out (sums to
 /// `TOGGLE_INDICATOR_DURATION_MS`).
 const TOGGLE_FADE_IN_MS: u64 = 30;
-const TOGGLE_HOLD_MS: u64 = 1400;
+const TOGGLE_HOLD_MS: u64 = 2900;
 const TOGGLE_FADE_OUT_MS: u64 = 70;
 
 /// Shared overlay styling: margins, corner radius, panel fill and text colors.
@@ -2403,7 +2403,7 @@ mod tests {
         assert_eq!(toggle_envelope_alpha(ms(1_000)), 1.0);
         // Fade-out: 70 ms ramp ending at TOGGLE_INDICATOR_DURATION_MS.
         let half_out = toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS - 35));
-        assert!((half_out - 0.5).abs() < 1e-3, "1465 ms alpha {half_out}");
+        assert!((half_out - 0.5).abs() < 1e-3, "half-way out alpha {half_out}");
         // Finished.
         assert_eq!(toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS)), 0.0);
         assert_eq!(toggle_envelope_alpha(ms(TOGGLE_INDICATOR_DURATION_MS + 100)), 0.0);

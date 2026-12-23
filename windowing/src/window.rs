@@ -1404,8 +1404,6 @@ impl WindowManager {
         self.list_menu.is_open() || self.modal_open()
     }
 
-    fn can_control(&self) -> bool { self.kvm_manager.as_ref().map_or(true, |m| m.active_target_enabled()) }
-
     /// Rows of list `kind` as they should be drawn right now.
     fn list_sections(&self, kind: ListKind) -> Vec<ListSection> {
         match kind {
@@ -2857,11 +2855,10 @@ impl WindowManager {
             if activated && self.hold_gesture.gesture() == KvmGesture::HoldMouseButtons {
                 // The two held buttons are now the target's: queue far-away
                 // releases so egui never counts a click at the real spot.
-                let far = egui::pos2(-10000.0, -10000.0);
-                self.pending_egui_events.push(egui::Event::PointerMoved(far));
+                self.pending_egui_events.push(egui::Event::PointerMoved(FAR_AWAY));
                 for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
                     self.pending_egui_events.push(egui::Event::PointerButton {
-                        pos: far,
+                        pos: FAR_AWAY,
                         button,
                         pressed: false,
                         modifiers: egui::Modifiers::default(),
@@ -4063,6 +4060,7 @@ impl WindowAppHandler {
                         overlay.render_active_edges(ctx, viewport, active_edges);
                     }
                     // Story 5.5: the feeds or apps drop-down under the bar.
+                    self.wm.list_menu.set_apps_right(bar_hits.apps.map(|r| r.right()));
                     clicked_row = self.wm.list_menu.render(ctx, &self.wm.list_sections_cache);
                     // Settings panel (epic 8): drawn above the lists.
                     panel_action = self.wm.settings_panel.render(ctx);
@@ -5648,7 +5646,7 @@ enum BarPress {
 /// window. Below egui's own click tolerance of 6.
 const BAR_DRAG_THRESHOLD: f32 = 4.0;
 
-/// Where egui is told a window drag ended: on nothing.
+/// Where egui is told a window drag or a mouse hold ended: on nothing.
 const FAR_AWAY: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
 
 /// What a click on one of the bar's plain buttons does.
