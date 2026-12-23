@@ -15,6 +15,8 @@ pub mod modes;
 pub mod monitor;
 pub mod pickers;
 pub mod private_file;
+#[cfg(windows)]
+mod windows_acl;
 pub mod registry;
 pub mod secret_store;
 

@@ -32,6 +32,16 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rus
 # secret_service::Error; it is already in the tree via keyring, same version.
 secret-service = { version = "5.2", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Access lists of the private files. Already in the tree in this version.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 

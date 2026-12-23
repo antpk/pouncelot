@@ -129,8 +129,13 @@ pub enum SecretError {
 
     /// The password file exists with permissions wider than 0600. Refused,
     /// never fixed silently.
-    #[error(
-        "password file {path} has permissions {mode:o}, wider than 0600; refusing to use it"
+    #[cfg_attr(
+        unix,
+        error("password file {path} has permissions {mode:o}, wider than 0600; refusing to use it")
+    )]
+    #[cfg_attr(
+        windows,
+        error("other users of this computer can use the password file {path}; refusing to use it")
     )]
     FileMode { path: PathBuf, mode: u32 },
 
