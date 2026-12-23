@@ -12,3 +12,4 @@
 //! the reasons in this crate never carry a name or file contents.
 
 pub mod files;
+pub mod tls;

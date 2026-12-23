@@ -2130,6 +2130,9 @@ name = "incus_client"
 version = "0.1.0"
 dependencies = [
  "log",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_yaml_ng",
  "tempfile",
