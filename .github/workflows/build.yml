@@ -7,6 +7,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      only:
+        description: What to build
+        type: choice
+        options: [all, linux, windows, macos]
+        default: all
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +20,7 @@ env:
 jobs:
   linux:
     name: Linux AppImage
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -39,6 +46,7 @@ jobs:
 
   windows:
     name: Windows zip
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
     # Built on Linux: Windows minutes cost more and nothing here needs Windows.
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -85,7 +93,7 @@ jobs:
   macos:
     name: Mac app (Apple processors)
     # By hand and for releases only: Mac minutes count ten times.
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.only == 'all' || inputs.only == 'macos'
     runs-on: macos-26
     timeout-minutes: 60
     env:

@@ -27,4 +27,11 @@ run_one() {
     return "$code"
 }
 export -f run_one
-sed -n 's/^ *Executable .*(\(.*\))$/\1/p' "$1" | xargs -P 3 -I{} bash -c 'run_one {}'
+# Cargo may colour its messages and name the programs from the source folder.
+programs="$(sed $'s/\x1b\\[[0-9;]*m//g' "$1" | sed -n 's/^ *Executable .*(\(.*\))$/\1/p' |
+    sed "s#^\([^/]\)#$source/\1#")"
+if [ -z "$programs" ]; then
+    echo "no test programs named in $1" >&2
+    exit 1
+fi
+echo "$programs" | xargs -P 3 -I{} bash -c 'run_one {}'
