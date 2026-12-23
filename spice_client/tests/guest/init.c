@@ -104,8 +104,8 @@ int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755);
     mount("proc", "/proc", "proc", 0, ""); mount("sys", "/sys", "sysfs", 0, "");
     setvbuf(stdout, 0, _IOLBF, 0);
-    const char *mods[] = {"drm_exec", "ttm", "drm_ttm_helper", "virtio_dma_buf", "qxl", "virtio-gpu"};
-    for (int i = 0; i < 6; i++) load(mods[i]);
+    const char *mods[] = {"drm_exec", "ttm", "drm_ttm_helper", "virtio_dma_buf", "qxl", "virtio-gpu", "psmouse"};
+    for (int i = 0; i < 7; i++) load(mods[i]);
     for (int i = 0; i < 50 && fd < 0; i++) { fd = open("/dev/dri/card0", O_RDWR); if (fd < 0) fd = open("/dev/dri/card1", O_RDWR); if (fd < 0) usleep(100000); }
     if (fd < 0) { printf("no card\n"); for (;;) pause(); }
     uint32_t crtcs[8], conns[16];
@@ -158,19 +158,28 @@ int main(void) {
             command(line, modes, con.count_modes);
         }
         int moved = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; ) {
             struct input_event ev;
-            while (read(p[i].fd, &ev, sizeof ev) == sizeof ev) {
-                if (ev.type == EV_KEY) printf("KEY %d %d\n", ev.code, ev.value);
-                else if (ev.type == EV_REL) {
-                    printf("REL %d %d\n", ev.code, ev.value);
-                    if (ev.code == REL_X) { cx += ev.value; moved = 1; }
-                    if (ev.code == REL_Y) { cy += ev.value; moved = 1; }
-                } else if (ev.type == EV_ABS) {
-                    printf("ABS %d %d\n", ev.code, ev.value);
-                    if (ev.code == ABS_X) { cx = ev.value * w / 32768; moved = 1; }
-                    if (ev.code == ABS_Y) { cy = ev.value * h / 32768; moved = 1; }
-                }
+            ssize_t got = read(p[i].fd, &ev, sizeof ev);
+            if (got < 0 && errno != EAGAIN) {
+                // The device is gone: close it and forget it, so a device
+                // plugged in again under the same number is opened again.
+                close(p[i].fd);
+                printf("INPUT GONE %d\n", ids[i]);
+                for (int k = i; k + 1 < n; k++) { p[k] = p[k + 1]; ids[k] = ids[k + 1]; }
+                n--;
+                continue;
+            }
+            if (got != sizeof ev) { i++; continue; }
+            if (ev.type == EV_KEY) printf("KEY %d %d\n", ev.code, ev.value);
+            else if (ev.type == EV_REL) {
+                printf("REL %d %d\n", ev.code, ev.value);
+                if (ev.code == REL_X) { cx += ev.value; moved = 1; }
+                if (ev.code == REL_Y) { cy += ev.value; moved = 1; }
+            } else if (ev.type == EV_ABS) {
+                printf("ABS %d %d\n", ev.code, ev.value);
+                if (ev.code == ABS_X) { cx = ev.value * w / 32768; moved = 1; }
+                if (ev.code == ABS_Y) { cy = ev.value * h / 32768; moved = 1; }
             }
         }
         if (moved) {

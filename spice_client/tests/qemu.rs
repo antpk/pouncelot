@@ -96,6 +96,12 @@ impl Guest {
     /// Boot the guest with `spice_options` replacing the part of the
     /// `-spice` argument after `addr=127.0.0.1` (plan task 4b).
     fn start_with(spice_options: &str) -> Guest {
+        Guest::start_with_devices(spice_options, &["qemu-xhci", "usb-tablet"])
+    }
+
+    /// Boot the guest with the given `-device` values in place of the
+    /// usual xhci and tablet (story 10.5, task 6a).
+    fn start_with_devices(spice_options: &str, devices: &[&str]) -> Guest {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let kernel = manifest.join("tests/guest/out/vmlinuz");
         let initrd = manifest.join("tests/guest/out/initrd");
@@ -122,32 +128,38 @@ impl Guest {
         let serial = dir.path().join("serial.log");
         let qemu_log = dir.path().join("qemu.log");
         let log = File::create(&qemu_log).expect("create the QEMU output file");
-        let mut child = Command::new("qemu-system-x86_64")
+        let mut cmd = Command::new("qemu-system-x86_64");
+        // Without vmport=off QEMU's PC has a VMware mouse, which turns
+        // absolute as soon as the guest's psmouse driver finds it.
+        cmd.args([
+            "-enable-kvm",
+            "-machine",
+            "vmport=off",
+            "-cpu",
+            "host",
+            "-m",
+            "256",
+            "-display",
+            "none",
+            "-nodefaults",
+            "-vga",
+            "qxl",
+            "-kernel",
+            kernel.to_str().expect("kernel path is UTF-8"),
+            "-initrd",
+            initrd.to_str().expect("initrd path is UTF-8"),
+            "-append",
+            "console=ttyS0 quiet loglevel=3",
+            "-serial",
+            format!("file:{}", serial.display()).as_str(),
+            "-serial",
+            format!("tcp:127.0.0.1:{cmd_port},server=on,wait=off").as_str(),
+        ]);
+        for device in devices {
+            cmd.arg("-device").arg(*device);
+        }
+        let mut child = cmd
             .args([
-                "-enable-kvm",
-                "-cpu",
-                "host",
-                "-m",
-                "256",
-                "-display",
-                "none",
-                "-nodefaults",
-                "-vga",
-                "qxl",
-                "-kernel",
-                kernel.to_str().expect("kernel path is UTF-8"),
-                "-initrd",
-                initrd.to_str().expect("initrd path is UTF-8"),
-                "-append",
-                "console=ttyS0 quiet loglevel=3",
-                "-serial",
-                format!("file:{}", serial.display()).as_str(),
-                "-serial",
-                format!("tcp:127.0.0.1:{cmd_port},server=on,wait=off").as_str(),
-                "-device",
-                "qemu-xhci",
-                "-device",
-                "usb-tablet",
                 "-spice",
                 format!("port={spice_port},addr=127.0.0.1,{spice_options}").as_str(),
                 "-qmp",
@@ -1304,4 +1316,122 @@ fn r2_exit_the_releases_arrive_when_the_process_ends_at_once() {
     // has already ended.
     wait_for_serial(&guest, "KEY 29 0", Duration::from_secs(2));
     wait_for_serial(&guest, "KEY 272 0", Duration::from_secs(2));
+}
+
+/// Boot a guest, connect, and wait until the input is online in `mode` and
+/// the guest has its pointing device (`device` in the log) and a free
+/// keyboard queue.
+fn online_guest(devices: &[&str], device: &str, mode: PointerMode) -> (Guest, SpiceProvider, Arc<InputSlot>, u64) {
+    let guest = Guest::start_with_devices(DEFAULT_SPICE_OPTIONS, devices);
+    wait_for_serial(&guest, device, Duration::from_secs(15));
+    let (mut provider, slot, gen) = guest.connect_with_input();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.queue_load(gen).is_none() || slot.pointer_mode() != mode {
+        assert!(Instant::now() < deadline, "not online as {mode:?}: {:?}", slot.pointer_mode());
+        let _ = provider.next_frame_rgba();
+    }
+    std::thread::sleep(KEYBOARD_SETTLE);
+    (guest, provider, slot, gen)
+}
+
+/// The input lines (KEY, REL 0/1/8, ABS) the guest logged after byte `from`.
+fn input_lines(guest: &Guest, from: usize) -> Vec<String> {
+    let log = std::fs::read(&guest.serial).expect("read the serial log");
+    String::from_utf8_lossy(&log[from..])
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| ["KEY ", "REL 0 ", "REL 1 ", "REL 8 ", "ABS "].iter().any(|p| line.starts_with(p)))
+        .collect()
+}
+
+/// For each row: send the messages at once, then the guest logs exactly
+/// these input lines, in this order.
+fn send_and_expect(guest: &Guest, slot: &InputSlot, gen: u64, rows: &[(&[RemoteInput], &[&str])]) {
+    for (messages, expected) in rows {
+        let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+        for message in *messages {
+            slot.try_send(gen, message.clone()).expect("the online slot takes the message");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while input_lines(guest, from).len() < expected.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Time for a line too many to show up.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(&input_lines(guest, from), expected, "after {messages:?}");
+    }
+}
+
+const TABLET: &[&str] = &["qemu-xhci", "usb-tablet"];
+
+fn buttons(rfb_mask: u8) -> RemoteInput {
+    RemoteInput::Buttons { rfb_mask, pointer: None }
+}
+
+/// M2: without a tablet the pointer is relative; motion arrives, a
+/// position does nothing.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn m2_a_guest_without_a_tablet_gets_relative_motion() {
+    let (guest, _provider, slot, gen) = online_guest(&["qemu-xhci"], "Mouse", PointerMode::Relative);
+    let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+    slot.try_send(gen, RemoteInput::Pointer { x: 9, y: 9, ref_w: 100, ref_h: 100 }).expect("sent");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(input_lines(&guest, from), Vec::<String>::new(), "a position moved the mouse");
+
+    slot.try_send(gen, RemoteInput::Motion { dx: 5, dy: -3 }).expect("sent");
+    std::thread::sleep(Duration::from_millis(500));
+    let lines = input_lines(&guest, from);
+    // The server may split the motion, so the sums count.
+    let sum = |axis: &str| -> i32 {
+        lines.iter().filter_map(|l| l.strip_prefix(axis)?.parse::<i32>().ok()).sum()
+    };
+    assert_eq!((sum("REL 0 "), sum("REL 1 ")), (5, -3), "{lines:?}");
+}
+
+/// M6, M7: every button and the wheel arrive as themselves.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn m6_m7_buttons_and_wheel() {
+    let (guest, _provider, slot, gen) = online_guest(TABLET, "USB Tablet", PointerMode::Absolute);
+    send_and_expect(&guest, &slot, gen, &[
+        (&[buttons(1), buttons(0)], &["KEY 272 1", "KEY 272 0"]),
+        (&[buttons(4), buttons(0)], &["KEY 273 1", "KEY 273 0"]),
+        (&[buttons(2), buttons(0)], &["KEY 274 1", "KEY 274 0"]),
+        (&[RemoteInput::Wheel { notches: 2 }], &["REL 8 1", "REL 8 1"]),
+        (&[RemoteInput::Wheel { notches: -1 }], &["REL 8 -1"]),
+    ]);
+}
+
+/// M8: a click right after a move lands at the new position.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn m8_a_click_follows_its_move() {
+    let (guest, _provider, slot, gen) = online_guest(TABLET, "USB Tablet", PointerMode::Absolute);
+    let from = std::fs::metadata(&guest.serial).expect("the serial log").len() as usize;
+    let (x, y) = (256, 192);
+    slot.try_send(gen, RemoteInput::Pointer { x, y, ref_w: 1024, ref_h: 768 }).expect("sent");
+    slot.try_send(gen, buttons(1)).expect("sent");
+    wait_for_serial(&guest, "KEY 272 1", Duration::from_secs(3));
+    let lines = input_lines(&guest, from);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, axis) in lines.iter().zip(["ABS 0 ", "ABS 1 "]) {
+        let value: i32 = line.strip_prefix(axis).and_then(|v| v.parse().ok()).expect(line);
+        assert!((value - 8192).abs() < 64, "not a quarter of the way: {line}");
+    }
+    assert_eq!(lines[2], "KEY 272 1");
+}
+
+/// K2: keys with a second scancode byte arrive as themselves.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn k2_extended_keys_reach_the_guest() {
+    let (guest, _provider, slot, gen) = online_guest(TABLET, "USB Tablet", PointerMode::Absolute);
+    for (code, linux) in [(0x11d, 97), (0x148, 103), (0x15b, 125), (0x11c, 96)] {
+        let (press, release) = (format!("KEY {linux} 1"), format!("KEY {linux} 0"));
+        send_and_expect(&guest, &slot, gen, &[(
+            &[RemoteInput::Key { code, down: true }, RemoteInput::Key { code, down: false }],
+            &[&press, &release],
+        )]);
+    }
 }
