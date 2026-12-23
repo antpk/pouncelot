@@ -38,6 +38,9 @@
 //! POUNCELOT_MOCK=1 cargo run --bin pouncelot
 //! ```
 
+// The released Windows program opens no text window beside its own.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use core_pipeline::{
     benchmark_yuv420_to_rgb24,
     cli_discovery,
@@ -59,6 +62,8 @@ use windowing::{kvm_manager::KvmManager, NetworkFeedStatus, WindowManager};
 
 #[cfg(target_os = "linux")]
 mod appimage_env;
+#[cfg(windows)]
+mod windows_start;
 mod network_feed;
 mod driver_feed;
 mod incus_feed;
@@ -104,9 +109,16 @@ fn resolve_config_path() -> PathBuf {
 /// them would show an empty setup and create a new client identity.
 fn carry_over_settings_or_exit() {
     if let Err(e) = app_paths::carry_over_settings() {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
+        cannot_start(&format!("Error: {e}"));
     }
+}
+
+/// Say why Pouncelot cannot start, then exit.
+fn cannot_start(text: &str) -> ! {
+    eprintln!("{text}");
+    #[cfg(windows)]
+    windows_start::show_error(text);
+    std::process::exit(1);
 }
 
 /// Ensure the config directory exists.
@@ -2900,7 +2912,16 @@ fn main() {
 
     // Initialize logging, dropping the records that carry a console
     // secret whatever RUST_LOG says (task 1d-3).
+    #[cfg(not(windows))]
     let inner = env_logger::Builder::from_default_env().build();
+    // Without a text window the log is a file, and there it says more than
+    // errors unless RUST_LOG asks for something else.
+    #[cfg(windows)]
+    let inner = if windows_start::prepare(&std::env::args().collect::<Vec<_>>()) {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build()
+    } else {
+        env_logger::Builder::from_default_env().build()
+    };
     // The level is what RUST_LOG asks for, so skipped lines cost nothing.
     let level = inner.filter();
     if log::set_boxed_logger(Box::new(QuietLogger { inner })).is_ok() {
@@ -2997,8 +3018,7 @@ fn main() {
 
     // Ensure config directory exists
     if let Err(e) = ensure_config_dir(&config_path) {
-        eprintln!("Failed to create config directory: {}", e);
-        std::process::exit(1);
+        cannot_start(&format!("Failed to create config directory: {}", e));
     }
 
     // --generate-config: write the commented sample config for hand editing
@@ -3028,8 +3048,7 @@ fn main() {
     let config_str = config_path
         .to_str()
         .unwrap_or_else(|| {
-            eprintln!("Config path contains invalid UTF-8");
-            std::process::exit(1);
+            cannot_start("Config path contains invalid UTF-8");
         });
 
     // Fingerprint taken just before loading: the settings panel warns when the
@@ -3047,24 +3066,23 @@ fn main() {
             cfg
         }
         Err(ConfigError::FileNotFound(path)) => {
-            eprintln!("Config file not found: {}", path.display());
-            eprintln!("Create one at ~/.config/pouncelot/config.yaml");
-            std::process::exit(1);
+            cannot_start(&format!(
+                "Config file not found: {}\nCreate one at ~/.config/pouncelot/config.yaml",
+                path.display()
+            ));
         }
         Err(ConfigError::IoError(msg)) => {
-            eprintln!("Config I/O error: {}", msg);
-            std::process::exit(1);
+            cannot_start(&format!("Config I/O error: {}", msg));
         }
         Err(ConfigError::ParseError(msg)) => {
-            eprintln!("Config parse error: {}", msg);
-            std::process::exit(1);
+            cannot_start(&format!("Config parse error: {}", msg));
         }
         Err(ConfigError::ValidationError(errors)) => {
-            eprintln!("Config validation errors:");
+            let mut text = "Config validation errors:".to_string();
             for error in &errors {
-                eprintln!("  - {}", error);
+                text.push_str(&format!("\n  - {}", error));
             }
-            std::process::exit(1);
+            cannot_start(&text);
         }
     };
 
@@ -3777,6 +3795,8 @@ fn main() {
     if run_result.is_err() {
         // The event loop failed (reported above); shutdown completed, but
         // the run error still means a non-zero exit.
+        #[cfg(windows)]
+        windows_start::show_error("Pouncelot stopped because of a problem with its window. The log file says more.");
         std::process::exit(1);
     }
 

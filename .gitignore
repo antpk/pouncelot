@@ -9,6 +9,7 @@ target/
 
 # AppImage build artifacts
 *.AppImage
+/pouncelot-*-windows-*.zip
 
 # AppImage build tools (downloaded, not source)
 tools/

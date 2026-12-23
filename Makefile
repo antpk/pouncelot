@@ -12,7 +12,7 @@ define ensure_volume
 	fi
 endef
 
-.PHONY: build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes submodules \
+.PHONY: windows-zip build test dev-test check ci-local clean clean-appimage appimage dist release ensure-volumes submodules \
 	native-check native-test native-build native-release check-windows check-macos
 
 # Native (host) builds — for hosts with rustup and the system FFmpeg 9.x
@@ -116,6 +116,10 @@ clean-appimage:
 
 appimage:
 	bash scripts/build-appimage.sh
+
+# The Windows download, built on Linux.
+windows-zip: submodules
+	scripts/build-windows-zip.sh
 
 dist: appimage  # appimage already ensures container image exists
 

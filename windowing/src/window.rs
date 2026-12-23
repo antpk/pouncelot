@@ -5774,6 +5774,13 @@ impl WindowManager {
         };
         #[cfg(not(target_os = "linux"))]
         let attrs = winit::window::WindowAttributes::default();
+        // The icon that cli_interface/build.rs puts into the program.
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            let icon = winit::window::Icon::from_resource(1, None).ok();
+            attrs.with_window_icon(icon.clone()).with_taskbar_icon(icon)
+        };
         let mut attrs = attrs
             .with_title(window_title(&self.config.title))
             .with_decorations(!self.config.decorationless)
