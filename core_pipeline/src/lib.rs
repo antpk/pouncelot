@@ -18,6 +18,7 @@ pub mod mock_capture;
 pub mod buffer_pool;
 pub mod config;
 pub mod frame_converter;
+pub mod capture_types;
 pub mod v4l2_capture;
 pub mod cli_discovery;
 
