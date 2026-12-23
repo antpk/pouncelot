@@ -50,6 +50,12 @@ pub enum FeedKind {
         /// The host's SPICE TCP port.
         port: u16,
     },
+    /// SPICE console of an Incus instance; no address, so never probed.
+    Incus {
+        remote: String,
+        project: String,
+        instance: String,
+    },
 }
 
 /// One configured feed, in config order. Passed to the window at startup.
@@ -132,7 +138,7 @@ impl FeedTable {
                 FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } | FeedKind::Spice { host, port } => {
                     Some((host, *port))
                 }
-                FeedKind::Capture => None,
+                FeedKind::Capture | FeedKind::Incus { .. } => None,
             };
             if let Some((host, port)) = target {
                 if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
@@ -186,7 +192,7 @@ impl FeedTable {
                     FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } | FeedKind::Spice { host, port } => {
                         Some((host, *port))
                     }
-                    FeedKind::Capture => None,
+                    FeedKind::Capture | FeedKind::Incus { .. } => None,
                 };
                 if let Some((host, port)) = target {
                     if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
@@ -258,6 +264,10 @@ fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
         (FeedKind::Spice { host: ha, port: pa }, FeedKind::Spice { host: hb, port: pb }) => {
             ha == hb && pa == pb
         }
+        (
+            FeedKind::Incus { remote: ra, project: pa, instance: ia },
+            FeedKind::Incus { remote: rb, project: pb, instance: ib },
+        ) => ra == rb && pa == pb && ia == ib,
         // Cross-kind pairs, no catch-all: a new kind fails to compile.
         (FeedKind::Capture, FeedKind::Network { .. }) | (FeedKind::Network { .. }, FeedKind::Capture) => false,
         (FeedKind::Capture, FeedKind::Vnc { .. }) | (FeedKind::Vnc { .. }, FeedKind::Capture) => false,
@@ -265,6 +275,14 @@ fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
         (FeedKind::Network { .. }, FeedKind::Vnc { .. }) | (FeedKind::Vnc { .. }, FeedKind::Network { .. }) => false,
         (FeedKind::Network { .. }, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Network { .. }) => false,
         (FeedKind::Vnc { .. }, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Vnc { .. }) => false,
+        (
+            FeedKind::Incus { .. },
+            FeedKind::Capture | FeedKind::Network { .. } | FeedKind::Vnc { .. } | FeedKind::Spice { .. },
+        )
+        | (
+            FeedKind::Capture | FeedKind::Network { .. } | FeedKind::Vnc { .. } | FeedKind::Spice { .. },
+            FeedKind::Incus { .. },
+        ) => false,
     }
 }
 
@@ -597,7 +615,10 @@ pub fn feed_sections(
             // VNC, GameStream and SPICE feeds are all network feeds; they
             // share the neutral "Network" section (story 9.2, task 4: the
             // header used to say "Network (Sunshine)", which mislabelled VNC).
-            FeedKind::Network { .. } | FeedKind::Vnc { .. } | FeedKind::Spice { .. } => network.push(row),
+            FeedKind::Network { .. }
+            | FeedKind::Vnc { .. }
+            | FeedKind::Spice { .. }
+            | FeedKind::Incus { .. } => network.push(row),
         }
     }
     let mut sections = Vec::new();
@@ -1333,6 +1354,40 @@ mod tests {
         assert!(same_target(&spice("10.0.0.1", 5900), &spice("10.0.0.1", 5900)));
         assert!(!same_target(&spice("10.0.0.1", 5900), &spice("10.0.0.1", 5901)));
         assert!(!same_target(&spice("10.0.0.1", 5900), &vnc));
+    }
+
+    fn incus(remote: &str, project: &str, instance: &str) -> FeedKind {
+        FeedKind::Incus {
+            remote: remote.to_string(),
+            project: project.to_string(),
+            instance: instance.to_string(),
+        }
+    }
+
+    #[test]
+    fn same_target_compares_all_incus_fields() {
+        let a = incus("lab", "default", "vm");
+        assert!(same_target(&a, &a.clone()));
+        for other in [
+            incus("x", "default", "vm"),
+            incus("lab", "x", "vm"),
+            incus("lab", "default", "x"),
+            FeedKind::Capture,
+        ] {
+            assert!(!same_target(&a, &other) && !same_target(&other, &a), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn an_incus_feed_is_listed_under_network_and_never_probed() {
+        let feed = FeedInfo { name: "I".to_string(), kind: incus("lab", "default", "vm") };
+        let mut table = table_with_status(vec![feed.clone()]);
+        assert!(table.probes.is_empty());
+        table.reconfigure(vec![feed.clone()]);
+        assert!(table.probes.is_empty());
+
+        let sections = feed_sections(&[feed], &[Availability::Unknown], &[false], 0, None);
+        assert_eq!(summary(&sections), vec![(Some("Network"), vec![(Some(1), "I")])]);
     }
 
     // A SPICE feed gets its availability from reachability events, like the

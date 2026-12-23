@@ -515,13 +515,18 @@ fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
         (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
             !va.host.is_empty() && va.host == vb.host && va.port == vb.port
         }
-        // Two SPICE sources: same non-empty host and both ports.
-        (SourceKind::Spice(sa), SourceKind::Spice(sb)) => {
-            !sa.host.is_empty()
-                && sa.host == sb.host
-                && sa.port == sb.port
-                && sa.tls_port == sb.tls_port
-        }
+        // Two SPICE sources: the same Incus instance, or the same non-empty
+        // host and both ports.
+        (SourceKind::Spice(sa), SourceKind::Spice(sb)) => match (&sa.incus, &sb.incus) {
+            (Some(ia), Some(ib)) => ia == ib,
+            (None, None) => {
+                !sa.host.is_empty()
+                    && sa.host == sb.host
+                    && sa.port == sb.port
+                    && sa.tls_port == sb.tls_port
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        },
         // Different kinds are never the same source.
         (SourceKind::Capture, SourceKind::GameStream(_))
         | (SourceKind::GameStream(_), SourceKind::Capture)
@@ -698,9 +703,16 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
         },
         // A SPICE source has no session yet; the probe/list port is the TLS
         // port when set, else the plain one.
-        SourceKind::Spice(spice) => FeedKind::Spice {
-            host: spice.host.clone(),
-            port: spice.endpoint_port().unwrap_or(0),
+        SourceKind::Spice(spice) => match &spice.incus {
+            Some(incus) => FeedKind::Incus {
+                remote: incus.remote.clone(),
+                project: incus.project.clone(),
+                instance: incus.instance.clone(),
+            },
+            None => FeedKind::Spice {
+                host: spice.host.clone(),
+                port: spice.endpoint_port().unwrap_or(0),
+            },
         },
     };
     FeedInfo { name: device.name.clone(), kind }
@@ -1758,6 +1770,28 @@ mod tests {
 
     #[test]
     fn same_endpoint_spice_table() {
+        fn incus(remote: &str, project: &str, instance: &str) -> ConfigDevice {
+            let mut d = dev("I", "");
+            d.spice = Some(pouncelot_config::SpiceConfig {
+                incus: Some(pouncelot_config::SpiceIncusConfig {
+                    remote: remote.into(),
+                    project: project.into(),
+                    instance: instance.into(),
+                }),
+                ..Default::default()
+            });
+            d
+        }
+        let vm = incus("lab", "default", "vm");
+        assert!(same_endpoint(&vm, &incus("lab", "default", "vm")));
+        for other in [incus("x", "default", "vm"), incus("lab", "x", "vm"), incus("lab", "default", "x")] {
+            assert!(!same_endpoint(&vm, &other));
+        }
+        assert_eq!(
+            feed_info(&vm).kind,
+            FeedKind::Incus { remote: "lab".into(), project: "default".into(), instance: "vm".into() }
+        );
+
         fn spice(host: &str, port: Option<u16>, tls_port: Option<u16>) -> ConfigDevice {
             let mut d = dev("S", "");
             d.spice = Some(pouncelot_config::SpiceConfig {
@@ -1769,6 +1803,7 @@ mod tests {
             d
         }
         let a = spice("192.0.2.9", Some(5900), None);
+        assert!(!same_endpoint(&a, &vm) && !same_endpoint(&vm, &a));
         // Equal SPICE sources: same host and both ports.
         assert!(same_endpoint(&a, &spice("192.0.2.9", Some(5900), None)));
         // Different port, tls_port or host — and an empty host — differ.

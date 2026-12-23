@@ -827,6 +827,14 @@ fn try_start_spice(
         }
     };
 
+    // An Incus source has no address to connect to; connecting to its
+    // server is not built yet.
+    if spice.incus.is_some() {
+        return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: "Incus sources cannot be connected yet".to_string(),
+        }));
+    }
+
     // The password lives in the secret store, keyed by the source's
     // stable id (story 9.4). A device without an id cannot have one
     // stored; a `none` login never touches the store at all. The
