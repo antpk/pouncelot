@@ -78,7 +78,7 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-spice-so
 
 ## Tasks & Acceptance
 
-- [ ] 1a. Crate `incus_client`, `files.rs`: N1-N3; the address parsed with `url` (IPv6, missing port); certificate file rules.
+- [x] 1a. Crate `incus_client`, `files.rs`: N1-N3; the address parsed with `url` (IPv6, missing port); certificate file rules.
 - [ ] 1b. `tests/fake_incus/mod.rs`: TLS with a required client certificate (`rcgen`), list, console, websockets; refuses a second console until the control websocket has closed.
 - [ ] 1c. `api.rs`, list and pinning: N4, N5; right pin, wrong pin, damaged pin file, no pin file.
 - [ ] 1d. `api.rs`, open: errors `Unreachable`, `Certificate`, `Refused`, `NotFound`, `Stopped`, `Paused`, `InUse`, `Protocol`; name and project percent-encoded; O2, O4, O6, O9. Hand-written `Debug` where secrets live; server bodies and websocket addresses never go into an error. In `main`, `tungstenite` and `tokio_tungstenite` are held at `Info` whatever `RUST_LOG` says. Test at trace level that no secret or key appears.
