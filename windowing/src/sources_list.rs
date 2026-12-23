@@ -25,6 +25,8 @@ pub enum SourceTag {
     Vnc,
     /// Network SPICE host (`spice`).
     Spice,
+    /// The screen of a VM on an Incus server (`spice.incus`).
+    Incus,
 }
 
 impl SourceTag {
@@ -34,6 +36,7 @@ impl SourceTag {
             SourceTag::Remote => "Remote",
             SourceTag::Vnc => "VNC",
             SourceTag::Spice => "SPICE",
+            SourceTag::Incus => "Incus",
         }
     }
 }
@@ -43,6 +46,7 @@ pub fn tag(device: &ConfigDevice) -> SourceTag {
         SourceKind::GameStream(_) => SourceTag::Remote,
         SourceKind::Capture => SourceTag::Card,
         SourceKind::Vnc(_) => SourceTag::Vnc,
+        SourceKind::Spice(spice) if spice.incus.is_some() => SourceTag::Incus,
         SourceKind::Spice(_) => SourceTag::Spice,
     }
 }
@@ -239,6 +243,28 @@ mod tests {
         assert_eq!(tag(&d), SourceTag::Remote);
         assert_eq!(SourceTag::Card.label(), "Card");
         assert_eq!(SourceTag::Remote.label(), "Remote");
+    }
+
+    #[test]
+    fn a_spice_source_is_tagged_by_how_it_connects() {
+        let spice = pouncelot_config::SpiceConfig::default();
+        let incus = pouncelot_config::SpiceConfig {
+            incus: Some(pouncelot_config::SpiceIncusConfig {
+                remote: "lab".to_string(),
+                project: "default".to_string(),
+                instance: "vm1".to_string(),
+            }),
+            ..Default::default()
+        };
+        for (block, expected, label) in [
+            (spice, SourceTag::Spice, "SPICE"),
+            (incus, SourceTag::Incus, "Incus"),
+        ] {
+            let mut d = dev("A", "");
+            d.spice = Some(block);
+            assert_eq!(tag(&d), expected);
+            assert_eq!(expected.label(), label);
+        }
     }
 
     #[test]

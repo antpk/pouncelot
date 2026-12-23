@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use egui::Color32;
-use pouncelot_config::{ConfigDevice, SecretStoreKind, SpiceConfig, SpiceLoginKind};
+use pouncelot_config::{ConfigDevice, SecretStoreKind, SpiceConfig, SpiceIncusConfig, SpiceLoginKind};
 
 use crate::ca_check::{CaCheck, CaChecker};
 use crate::overlay::OVERLAY_TEXT_DIM;
@@ -28,6 +28,7 @@ const ERROR_COLOR: Color32 = Color32::from_rgb(240, 80, 80);
 
 /// F7: with a TLS port set the connection is encrypted or it fails.
 const ENCRYPTED_TEXT: &str = "Encrypted (TLS)";
+const INCUS_TEXT: &str = "Connects through the Incus server. Remove this source and add it again to choose another VM.";
 
 /// The unencrypted-connection warning, as VNC's (F5).
 const UNENCRYPTED_WARNING: &str = "Not encrypted. Use this source only on a trusted network, a VPN, or an SSH tunnel.";
@@ -100,6 +101,29 @@ pub fn encryption_text(cfg: &SpiceConfig) -> &'static str {
     }
 }
 
+/// The page of a source reached through an Incus server: what it shows,
+/// read only. The connection itself comes from the Incus config.
+fn render_incus_page(ui: &mut egui::Ui, s: f32, incus: &SpiceIncusConfig) {
+    egui::Grid::new("spice-editor-incus")
+        .num_columns(2)
+        .spacing([12.0 * s, 6.0 * s])
+        .show(ui, |ui| {
+            for (label, value) in [
+                ("Server", &incus.remote),
+                ("Project", &incus.project),
+                ("VM", &incus.instance),
+            ] {
+                ui.label(egui::RichText::new(label).size(20.0 * s));
+                ui.label(egui::RichText::new(value).size(20.0 * s));
+                ui.end_row();
+            }
+        });
+    for (text, gap) in [(INCUS_TEXT, 6.0), (ENCRYPTED_TEXT, 10.0)] {
+        ui.add_space(gap * s);
+        ui.label(egui::RichText::new(text).size(16.0 * s).color(OVERLAY_TEXT_DIM));
+    }
+}
+
 /// Render the SPICE editor for source `index`. Returns true when the user
 /// changed the config (host, ports, CA file, login, the store choice, or a
 /// first-time id assignment). `ca` is the panel's CA file checker (task 3c):
@@ -116,6 +140,11 @@ pub fn render_spice_editor(
 ) -> bool {
     let mut changed = false;
     editor.sync_for(index);
+    if let Some(incus) = dev.spice.as_ref().and_then(|spice| spice.incus.as_ref()) {
+        crate::settings_sections::apply_form_style(ui, s);
+        render_incus_page(ui, s, incus);
+        return false;
+    }
     // S6: ask about the CA file the editor shows; the checker starts a
     // worker only when the path changed (never on the event loop itself).
     ca.want(index, dev.spice.as_ref().and_then(|spice| spice.ca_file.as_deref()));
@@ -397,6 +426,22 @@ mod tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    #[test]
+    fn the_incus_page_names_the_vm_and_changes_nothing() {
+        let mut dev = crate::source_editor::new_incus_source("lab", "web", "build-vm", &[])
+            .expect("source");
+        assert!(!storage_offered(&dev));
+        let before = dev.clone();
+        let texts = rendered_texts(&mut dev);
+        assert_eq!(dev, before);
+        for shown in ["Server", "lab", "Project", "web", "VM", "build-vm", INCUS_TEXT, ENCRYPTED_TEXT] {
+            assert!(texts.iter().any(|t| t == shown), "{shown}: {texts:?}");
+        }
+        for hidden in ["Host", "Port", "TLS port", "CA file", "Login", UNENCRYPTED_WARNING] {
+            assert!(!texts.iter().any(|t| t.contains(hidden) && t != INCUS_TEXT), "{hidden}: {texts:?}");
         }
     }
 
