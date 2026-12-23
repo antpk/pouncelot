@@ -46,7 +46,7 @@ use core_pipeline::{
 };
 #[cfg(feature = "telemetry")]
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
-use core_pipeline::v4l2_capture::{TargetSpec as V4l2TargetSpec, V4l2Controls};
+use core_pipeline::capture_types::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
 use pouncelot_config::{SourceKind, SpiceLoginKind, VncLoginKind};
@@ -3343,8 +3343,8 @@ fn main() {
     // The capture card editor lists the modes each card reports. Runs on the
     // panel's worker thread; the panel never queries a card that is streaming.
     wm.set_mode_query(Some(std::sync::Arc::new(|path: &str| {
-        let formats = core_pipeline::v4l2_capture::query_device_modes(path)?;
-        Ok(core_pipeline::v4l2_capture::flatten_modes(&formats)
+        let formats = core_pipeline::query_device_modes(path)?;
+        Ok(core_pipeline::capture_types::flatten_modes(&formats)
             .into_iter()
             .map(|(format, width, height, fps)| device_manager::CardMode { format, width, height, fps })
             .collect())
