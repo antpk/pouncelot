@@ -18,7 +18,10 @@ use ffmpeg_next as ffmpeg;
 use pouncelot_types::PoolBuffer;
 use remote_input::{ConnectionGuard, InputSlot};
 
+#[cfg(not(target_os = "macos"))]
 use crate::screen::Frame;
+#[cfg(target_os = "macos")]
+use crate::session::Frame;
 use crate::session::{self, Limits, SessionHandle};
 use crate::target::{SpiceError, SpiceTarget};
 
@@ -254,7 +257,7 @@ impl VideoCaptureProvider for SpiceProvider {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::target::Endpoint;

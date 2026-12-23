@@ -71,13 +71,13 @@ mod incus_wait;
 mod spice_session;
 #[cfg(test)]
 mod vnc_e2e;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod spice_start;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod spice_e2e;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "macos")))]
 mod incus_start;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "macos")))]
 mod incus_e2e;
 
 use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
@@ -932,6 +932,12 @@ fn try_start_spice(
             }));
         }
     };
+
+    if !spice_client::AVAILABLE {
+        return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+            reason: "SPICE and Incus sources do not work on this system yet".to_string(),
+        }));
+    }
 
     // The password lives in the secret store, keyed by the source's
     // stable id (story 9.4). A device without an id cannot have one

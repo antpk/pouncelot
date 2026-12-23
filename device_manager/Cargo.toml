@@ -32,6 +32,14 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rus
 # secret_service::Error; it is already in the tree via keyring, same version.
 secret-service = { version = "5.2", default-features = false }
 
+# macOS keychain: "keychain" is the login keychain, the only one a program
+# without a paid Apple signature can use.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", default-features = false, features = ["keychain"] }
+# Only for its error type, to tell a locked keychain from a refusal; already
+# in the tree via the store above, same version.
+security-framework = "3.7"
+
 [target.'cfg(windows)'.dependencies]
 # Windows Credential Manager for the password store (P2-REQ-03). Without its
 # default "search", which only adds a listing nothing here uses.

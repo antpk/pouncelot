@@ -15,19 +15,34 @@
 // every size and pointer before it makes a slice.
 #![deny(unsafe_code)]
 
+#[cfg(not(target_os = "macos"))]
 mod events;
+#[cfg(not(target_os = "macos"))]
 pub mod glib_thread;
+#[cfg(not(target_os = "macos"))]
 mod input;
+#[cfg(not(target_os = "macos"))]
 mod pacing;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub mod picture;
+#[cfg(not(target_os = "macos"))]
 pub mod pointer;
 mod provider;
+#[cfg(not(target_os = "macos"))]
 mod screen;
+#[cfg(not(target_os = "macos"))]
+mod session;
+#[cfg(target_os = "macos")]
+#[path = "no_session.rs"]
 mod session;
 // The only module with `unsafe`.
+#[cfg(not(target_os = "macos"))]
 #[allow(unsafe_code)]
 mod surface;
 pub mod target;
+
+/// Whether this build can show SPICE at all: macOS has no SPICE library yet.
+pub const AVAILABLE: bool = cfg!(not(target_os = "macos"));
 
 pub use provider::{SpiceErrorHandle, SpiceProvider};
 pub use target::{Endpoint, SpiceError, SpiceTarget};
