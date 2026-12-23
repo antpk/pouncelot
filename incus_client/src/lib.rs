@@ -13,7 +13,10 @@
 //! The reasons in [`files`] and the errors in [`api`] never carry a
 //! server name, an address, file contents or a server's answer; the
 //! caller names the server in any message that mentions it.
+//! [`bridge`] carries one console's websockets over a private local
+//! socket for the SPICE driver.
 
 pub mod api;
+pub mod bridge;
 pub mod files;
 pub mod tls;

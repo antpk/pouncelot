@@ -59,6 +59,9 @@ pub enum ApiError {
     /// The server sent something this crate cannot read.
     #[error("the server sent an answer that cannot be read")]
     Protocol,
+    /// No local socket could be given to the source (plan rows O7, O8).
+    #[error("could not be given a local socket")]
+    LocalSocket,
 }
 
 /// The body of a console request: a VGA console, sized by the server.

@@ -1,0 +1,191 @@
+//! Bridge tests (story 2, task 2a) against the fake server; nothing
+//! here ever touches a real Incus server or the real config folder.
+
+mod fake_incus;
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+use fake_incus::{DataMode, FakeIncus, FakeVm};
+use incus_client::api::{ApiError, Server};
+use incus_client::bridge::Bridge;
+use incus_client::files::{Access, Remote};
+
+/// How long a test waits for bytes or an error.
+const WAIT: Duration = Duration::from_secs(5);
+
+fn start_fake() -> FakeIncus {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(FakeIncus::start)
+            .join()
+            .expect("the fake server starts")
+    })
+}
+
+fn vm(name: &str, status_code: u16) -> FakeVm {
+    FakeVm {
+        name: name.to_owned(),
+        project: "default".to_owned(),
+        kind: "virtual-machine".to_owned(),
+        status_code,
+    }
+}
+
+/// A [`Server`] for the fake server, built from its config folder.
+fn server_for(fake: &FakeIncus) -> Server {
+    let remote = Remote {
+        name: "fake".to_owned(),
+        project: "default".to_owned(),
+        access: Access::Usable {
+            url: url::Url::parse(&format!("https://127.0.0.1:{}", fake.port))
+                .expect("the address parses"),
+        },
+    };
+    Server::new(fake.dir.path(), &remote).expect("the server builds")
+}
+
+/// Connects to the bridge's socket; reads time out after five seconds.
+fn connect(bridge: &Bridge) -> UnixStream {
+    let stream = UnixStream::connect(bridge.socket_path()).expect("the bridge socket");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("the read timeout");
+    stream
+}
+
+/// Reads until `want` bytes arrived; a timeout or an early end fails.
+fn read_until(stream: &mut UnixStream, want: usize) -> Vec<u8> {
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    while got.len() < want {
+        let read = stream.read(&mut chunk).expect("the read within five seconds");
+        assert!(read > 0, "the stream ended after {} bytes", got.len());
+        got.extend_from_slice(&chunk[..read]);
+    }
+    got
+}
+
+#[test]
+fn two_connections_echo_at_once() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let first = connect(&bridge);
+    let second = connect(&bridge);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let mut stream = second;
+            stream.write_all(b"second").expect("the write");
+            assert_eq!(read_until(&mut stream, 6).as_slice(), b"second");
+        });
+        let mut stream = first;
+        stream.write_all(b"first!").expect("the write");
+        assert_eq!(read_until(&mut stream, 6).as_slice(), b"first!");
+        handle.join().expect("the second connection");
+    });
+}
+
+#[test]
+fn a_mebibit_flows_both_ways_and_comes_back_the_same() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let writer = connect(&bridge);
+    let mut reader = writer.try_clone().expect("the second handle");
+    let sent: Vec<u8> = (0..1024 * 1024).map(|byte| (byte % 251) as u8).collect();
+    let expected = sent.clone();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let mut stream = writer;
+            stream.write_all(&sent).expect("the write");
+        });
+        assert_eq!(
+            read_until(&mut reader, expected.len()).as_slice(),
+            expected.as_slice()
+        );
+        handle.join().expect("the writer");
+    });
+}
+
+#[test]
+fn the_folder_is_private() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let folder = bridge.socket_path().parent().expect("the folder");
+    let mode = std::fs::metadata(folder)
+        .expect("the folder metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn a_refused_data_channel_ends_the_connection_and_keeps_the_error() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    fake.set_data(DataMode::Refuse);
+    let mut stream = connect(&bridge);
+    // The connection ends without a byte; the error says why.
+    assert_eq!(stream.read(&mut [0u8; 16]).expect("the end"), 0);
+    assert_eq!(bridge.error(), Some(ApiError::Refused));
+}
+
+#[test]
+fn every_byte_is_sent_before_the_client_goes() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    fake.set_data(DataMode::Record {
+        delay: Duration::from_millis(20),
+    });
+    let mut stream = connect(&bridge);
+    let mut expected = Vec::new();
+    for number in 0..50u8 {
+        let message = format!("message-{number}");
+        expected.extend_from_slice(message.as_bytes());
+        stream.write_all(message.as_bytes()).expect("the write");
+    }
+    // The socket goes at once; every byte still arrives.
+    drop(stream);
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if fake.recorded() == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the recorded bytes never arrived");
+}
+
+#[test]
+fn a_stopped_vm_gives_stopped() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 102)]);
+    let error = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .err()
+        .expect("the stopped VM gives an error");
+    assert_eq!(error, ApiError::Stopped);
+}
+
+#[test]
+fn the_folder_is_gone_after_the_bridge_is_dropped() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+        .expect("the bridge opens");
+    let socket_path = bridge.socket_path().to_path_buf();
+    let folder = socket_path.parent().expect("the folder").to_path_buf();
+    drop(bridge);
+    assert!(!socket_path.exists(), "the socket is gone");
+    assert!(!folder.exists(), "the folder is gone");
+}
