@@ -4,7 +4,7 @@ Asked for by the owner on 2026-12-23: GitHub Actions builds the download for eac
 
 ## Facts (checked 2026-12-23)
 
-- The AppImage is built on Arch and needs glibc 2.44 (`objdump -T` on the program, libavutil and libavfilter; most other libraries need 2.43). It uses the computer's own glibc, so it starts only on systems as new as that: not on current Ubuntu LTS or Debian stable.
+- Before story 5.1 the AppImage was built on Arch and needed glibc 2.44 (`objdump -T` on the program, libavutil and libavfilter; most other libraries need 2.43). It uses the computer's own glibc, so it started only on systems as new as that: not on current Ubuntu LTS or Debian stable.
 - `make windows-zip` builds the Windows download on Linux (76 MB, 141 DLLs). So GitHub needs no Windows computer for it.
 - The repository is private, so Actions minutes are limited, and macOS minutes count ten times. GitHub's Macs can build and run the automatic tests, but nobody can look at the picture there. Intel images are expected to end in 2027.
 
@@ -21,7 +21,7 @@ Asked for by the owner on 2026-12-23: GitHub Actions builds the download for eac
 - Mac jobs run by hand and for version tags only, because of the minutes.
 - Unsigned (D5): the Mac app is signed "ad hoc", and the README says how to open it.
 
-## Open for the owner
+## Decided by the owner (2026-12-23)
 
-- D7: may the branch be pushed, so that the workflow can be tried?
-- D8: does the friend's Mac have an Apple or an Intel processor, and which macOS?
+- D7: yes, this branch may be pushed and built on GitHub. Pull requests still need asking.
+- D8: a friend tests the Mac app later. Their Mac has an Apple processor and probably macOS Tahoe or newer.
