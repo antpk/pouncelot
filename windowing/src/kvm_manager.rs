@@ -11,14 +11,14 @@
 use crossbeam::channel::{Receiver, Sender};
 use input_forwarder::{CH9329Message, Worker, WorkerError};
 use log::{debug, error, info, warn};
-use pouncelot_config::{ConfigDevice, SourceKind};
+use pouncelot_config::{ConfigDevice, InputDialect, InputRoute};
 use std::sync::Arc;
 use remote_input::InputRegistry;
 
 use crate::gamestream_sink::GameStreamSink;
 use crate::input_sink::{Ch9329Sink, InputSink};
 use crate::kvm_gesture::KvmState;
-use crate::remote_sink::{Protocol, RemoteSink};
+use crate::remote_sink::RemoteSink;
 
 /// Creates the command/error channels for one target's CH9329 connection and
 /// starts the worker thread. Returns the channels plus whether the worker was
@@ -429,14 +429,9 @@ enum TargetKind {
     SeeOnly,
     /// GameStream network input.
     GameStream,
-    /// VNC network input (story 9.3): the sink queues into the registry
-    /// slot keyed by `key` (the source's stable id, else `host:port`).
-    /// Two targets with the same key share one slot.
-    Vnc { key: String },
-    /// SPICE network input (story 10.5 task 5a): the sink queues into the
-    /// registry slot keyed by `key` (the source's `spice:`-prefixed key).
-    /// Same sharing rule as [`TargetKind::Vnc`].
-    Spice { key: String },
+    /// A network source that takes input through its registry slot; targets
+    /// with the same key share one slot.
+    Slot { key: String, dialect: InputDialect },
     /// CH9329 over this serial port at this baud rate.
     Serial { port: String, baud: u32 },
 }
@@ -445,35 +440,25 @@ impl TargetKind {
     /// The kind [`KvmManager::build_target`] produces for `device`.
     fn of_device(device: &ConfigDevice) -> Self {
         let kvm = device.kvm.as_ref();
-        match device.kind() {
-            SourceKind::Capture => match kvm {
+        match device.caps().input {
+            InputRoute::Serial => match kvm {
                 Some(k) if k.enabled => match k.serial_port.as_deref() {
                     Some(port) if !port.is_empty() => Self::Serial { port: port.to_string(), baud: k.baud_rate },
                     _ => Self::SeeOnly,
                 },
                 Some(_) | None => Self::SeeOnly,
             },
-            SourceKind::GameStream(_) => {
+            InputRoute::GameStream => {
                 if kvm.is_some_and(|k| k.enabled) { Self::GameStream } else { Self::SeeOnly }
             }
-            // VNC targets forward input over the VNC input slot (story
-            // 9.3) when KVM is enabled; see-only otherwise. The key is
-            // total for VNC devices — the `vnc` block is what makes the
-            // kind Vnc, so `host:port` is the fallback.
-            SourceKind::Vnc(_) => {
+            // Network sources forward input over their registry slot
+            // (stories 9.3 and 10.5) when KVM is enabled; see-only
+            // otherwise. The key is total for slot sources — the block
+            // that makes a source a network source is what supplies the
+            // `host:port` fallback.
+            InputRoute::Slot(dialect) => {
                 if kvm.is_some_and(|k| k.enabled) {
-                    Self::Vnc { key: device.input_slot_key().unwrap_or_default() }
-                } else {
-                    Self::SeeOnly
-                }
-            }
-            // SPICE targets forward input over the SPICE input slot
-            // (story 10.5) when KVM is enabled; see-only otherwise. The
-            // key is total for SPICE devices — the `spice` block is what
-            // makes the kind Spice, so the host:port fallback exists.
-            SourceKind::Spice(_) => {
-                if kvm.is_some_and(|k| k.enabled) {
-                    Self::Spice { key: device.input_slot_key().unwrap_or_default() }
+                    Self::Slot { key: device.input_slot_key().unwrap_or_default(), dialect }
                 } else {
                     Self::SeeOnly
                 }
@@ -488,15 +473,6 @@ impl TargetKind {
             Self::SeeOnly
         } else {
             target.kind.clone()
-        }
-    }
-
-    /// The registry slot key when this kind owns one (VNC or SPICE);
-    /// `None` for see-only, GameStream and serial targets.
-    fn slot_key(&self) -> Option<&str> {
-        match self {
-            Self::Vnc { key } | Self::Spice { key } => Some(key),
-            Self::SeeOnly | Self::GameStream | Self::Serial { .. } => None,
         }
     }
 }
@@ -569,21 +545,21 @@ impl KvmManager {
         factory: WorkerFactory,
         registry: &InputRegistry,
     ) -> TargetKvmState {
-        match device.kind() {
-            // VNC and SPICE targets forward input over their network input
-            // slot (stories 9.3 and 10.5): the sink queues into the slot's
+        match device.caps().input {
+            // Network sources forward input over their registry slot
+            // (stories 9.3 and 10.5): the sink queues into the slot's
             // current connection, which the capture thread replaces on every
             // reconnect. No serial worker is opened and `kvm.serial_port` is
             // ignored.
-            SourceKind::Vnc(_) => {
+            InputRoute::Slot(dialect) => {
                 if device.kvm.as_ref().is_some_and(|k| k.enabled) {
                     let key = device.input_slot_key().unwrap_or_default();
-                    Self::build_network_target(device, Protocol::Vnc, "VNC", key, registry)
+                    Self::build_network_target(device, dialect, key, registry)
                 } else {
                     TargetKvmState::disabled(&device.name)
                 }
             }
-            SourceKind::GameStream(_) => {
+            InputRoute::GameStream => {
                 // Network feeds forward input over GameStream, never CH9329:
                 // `kvm.serial_port` is ignored for them (see sample_config.yaml).
                 if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
@@ -621,15 +597,7 @@ impl KvmManager {
                     TargetKvmState::disabled(&device.name)
                 }
             }
-            SourceKind::Spice(_) => {
-                if device.kvm.as_ref().is_some_and(|k| k.enabled) {
-                    let key = device.input_slot_key().unwrap_or_default();
-                    Self::build_network_target(device, Protocol::Spice, "SPICE", key, registry)
-                } else {
-                    TargetKvmState::disabled(&device.name)
-                }
-            }
-            SourceKind::Capture => match device.kvm.as_ref() {
+            InputRoute::Serial => match device.kvm.as_ref() {
                 Some(kvm) if kvm.enabled && !kvm.serial_port.as_ref().map_or(true, |p| p.is_empty()) => {
                     let target = TargetKvmState::new_from_config_with(device, idx, factory);
                     info!(
@@ -655,37 +623,27 @@ impl KvmManager {
         }
     }
 
-    /// Build one network input target (VNC or SPICE): a [`RemoteSink`] on
-    /// the registry slot for `key`. No serial worker is opened, and a
-    /// `serial_port` in the kvm block is warned about and ignored. `label`
-    /// names the feed in the log lines. Only call this when KVM is enabled.
+    /// Build one network input target: a [`RemoteSink`] speaking `dialect`
+    /// on the registry slot for `key`. No serial worker is opened, and a
+    /// `serial_port` in the kvm block is warned about and ignored. Only call
+    /// this when KVM is enabled.
     fn build_network_target(
         device: &ConfigDevice,
-        protocol: Protocol,
-        label: &str,
+        dialect: InputDialect,
         key: String,
         registry: &InputRegistry,
     ) -> TargetKvmState {
         if device.kvm.as_ref().is_some_and(|k| k.serial_port.is_some()) {
-            warn!(
-                "Target '{}' is a {} feed — ignoring kvm.serial_port",
-                device.name, label
-            );
+            warn!("Target '{}' is a network source — ignoring kvm.serial_port", device.name);
         }
         let slot = registry.slot_for(&key);
-        info!(
-            "Target '{}' KVM: {} network input (source key '{}')",
-            device.name, label, key
-        );
+        info!("Target '{}' KVM: network input (source key '{}')", device.name, key);
         let (_error_tx, error_rx) = crossbeam::channel::unbounded::<WorkerError>();
-        let kind = match protocol {
-            Protocol::Vnc => TargetKind::Vnc { key },
-            Protocol::Spice => TargetKind::Spice { key },
-        };
+        let kind = TargetKind::Slot { key, dialect };
         TargetKvmState::new(
             String::new(),
             0,
-            Box::new(RemoteSink::new(slot, protocol)),
+            Box::new(RemoteSink::new(slot, dialect)),
             error_rx,
             true,
             // Network input has no serial port to claim.
@@ -932,14 +890,14 @@ impl KvmManager {
         }
     }
 
-    /// Whether the currently active target is a network input feed (VNC or
-    /// SPICE, stories 9.3 and 10.5): the window clears its input latch when
+    /// Whether the currently active target is a network input feed (a slot
+    /// source, stories 9.3 and 10.5): the window clears its input latch when
     /// such a feed reports Streaming (E09-REQ-13); GameStream is unaffected
     /// (plan P7).
     pub fn active_target_is_driver(&self) -> bool {
         self.active_feed
             .and_then(|idx| self.targets.get(idx))
-            .is_some_and(|t| matches!(t.kind, TargetKind::Vnc { .. } | TargetKind::Spice { .. }))
+            .is_some_and(|t| matches!(t.kind, TargetKind::Slot { .. }))
     }
 
     /// Drop every target (and with it each worker's command sender), then wait
@@ -1605,7 +1563,7 @@ mod tests {
         let mut gs = make_test_device("G", false);
         gs.gamestream = Some(Default::default());
         gs.kvm = Some(KvmConfig { enabled: true, ..KvmConfig::default() });
-        // Story 9.3: a VNC feed with KVM is the Vnc kind; without KVM it
+        // Story 9.3: a VNC feed with KVM is the Slot kind; without KVM it
         // stays see-only.
         let vnc_on = vnc_dev("V", "10.0.0.9", 5901, true);
         let vnc_off = vnc_dev("V0", "10.0.0.9", 5900, false);
@@ -1651,7 +1609,7 @@ mod tests {
         }
     }
 
-    // Story 9.3 task 5: a VNC feed with KVM enabled gets the Vnc kind and a
+    // Story 9.3 task 5: a VNC feed with KVM enabled gets the Slot kind and a
     // RemoteSink on the registry slot; no CH9329 worker is opened and
     // `kvm.serial_port` is ignored.
     #[test]
@@ -1665,9 +1623,12 @@ mod tests {
 
         assert_eq!(
             TargetKind::of_device(&d),
-            TargetKind::Vnc { key: "10.0.0.9:5901".to_string() }
+            TargetKind::Slot { key: "10.0.0.9:5901".to_string(), dialect: InputDialect::Keysyms }
         );
-        assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::Vnc { key: "10.0.0.9:5901".to_string() });
+        assert_eq!(
+            TargetKind::of_state(&m.targets[0]),
+            TargetKind::Slot { key: "10.0.0.9:5901".to_string(), dialect: InputDialect::Keysyms }
+        );
         assert!(m.targets[0].enabled);
         assert!(
             m.targets[0].sender.as_any().downcast_ref::<RemoteSink>().is_some(),
@@ -1700,7 +1661,7 @@ mod tests {
         assert_eq!(TargetKind::of_state(&m.targets[0]), TargetKind::SeeOnly);
     }
 
-    // Story 10.5 task 5a: KVM on gives the SPICE target a Spice kind and
+    // Story 10.5 task 5a: KVM on gives the SPICE target a Slot kind and
     // an enabled RemoteSink — never a serial worker; KVM off or no kvm
     // block gives SeeOnly (matrix row I2).
     #[test]
@@ -1712,7 +1673,7 @@ mod tests {
         let registry = test_registry();
         let m = KvmManager::new_with_factory(&[d.clone()], Arc::clone(&registry), &factory);
 
-        let expected = TargetKind::Spice { key: "spice:192.0.2.60:5900:".to_string() };
+        let expected = TargetKind::Slot { key: "spice:192.0.2.60:5900:".to_string(), dialect: InputDialect::Scancodes };
         assert_eq!(TargetKind::of_device(&d), expected);
         assert_eq!(TargetKind::of_state(&m.targets[0]), expected);
         assert!(m.targets[0].enabled);

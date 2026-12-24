@@ -6,9 +6,9 @@
 //! driver drains the channel and sends the RFB requests; this file only
 //! decides *what* goes in and *what* the window is told back.
 //!
-//! The [`Protocol`] picks the wire dialect: VNC sends keysyms and absolute
-//! positions, SPICE sends PC set 1 scancodes and, in server mouse mode,
-//! relative motion.
+//! The [`InputDialect`] picks the wire dialect: keysyms (VNC) send keysyms
+//! and absolute positions, scancodes (SPICE) send PC set 1 scancodes and, in
+//! server mouse mode, relative motion.
 //!
 //! A SPICE report is all or nothing: the whole report (motion, buttons,
 //! wheel) must fit the slot before any of it is sent, so the window's retry
@@ -44,6 +44,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use log::debug;
+use pouncelot_config::InputDialect;
 use remote_input::{PointerMode, PointerPos, RemoteInput, InputSendError, InputSlot};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
@@ -51,17 +52,6 @@ use winit::keyboard::KeyCode;
 use crate::input_sink::{InputSink, KeyText, SinkError};
 use crate::pc_scancode::pc_scancode;
 use crate::vnc_keysym::keysym_for_press;
-
-/// The wire dialect a [`RemoteSink`] speaks: VNC (keysyms, absolute
-/// positions) or SPICE (PC set 1 scancodes, relative motion in server mouse
-/// mode). Story 10.5, task 3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol {
-    /// VNC: keysyms and absolute pointer positions.
-    Vnc,
-    /// SPICE: PC set 1 scancodes; pointer mode from the slot.
-    Spice,
-}
 
 /// The left and right Shift bits of the HID modifier byte; the other bits
 /// are Ctrl, Alt and Super.
@@ -118,9 +108,9 @@ pub struct RemoteSink {
     /// before the key comes up, and the release must name the code the
     /// server holds.
     owed_keys: Vec<(KeyCode, u32)>,
-    /// The wire dialect: the only place the protocols differ is the press
+    /// The wire dialect: the only place the dialects differ is the press
     /// number and the relative-motion path.
-    protocol: Protocol,
+    dialect: InputDialect,
     /// The HID-order button mask of the last accepted report, for the diff
     /// that decides whether a `Buttons` message is due.
     last_mask: u8,
@@ -131,16 +121,16 @@ pub struct RemoteSink {
 }
 
 impl RemoteSink {
-    /// A sink on `slot` speaking `protocol`. No generation is passed: the
+    /// A sink on `slot` speaking `dialect`. No generation is passed: the
     /// capture thread owns the generation (it calls `begin_connection` per
     /// connection), and the sink follows the slot's current one.
-    pub fn new(slot: Arc<InputSlot>, protocol: Protocol) -> Self {
+    pub fn new(slot: Arc<InputSlot>, dialect: InputDialect) -> Self {
         let gen_seen = slot.current_gen();
         Self {
             slot,
             gen_seen,
             owed_keys: Vec::new(),
-            protocol,
+            dialect,
             last_mask: 0,
             last_position: None,
         }
@@ -197,13 +187,13 @@ impl RemoteSink {
         modifiers: u8,
         key_text: Option<KeyText>,
     ) -> Result<bool, SinkError> {
-        let code = match self.protocol {
-            Protocol::Vnc => {
+        let code = match self.dialect {
+            InputDialect::Keysyms => {
                 let shift = modifiers & HID_SHIFT_MASK != 0;
                 let shortcut = modifiers & !HID_SHIFT_MASK != 0;
                 keysym_for_press(key_code, key_text, shift, shortcut)
             }
-            Protocol::Spice => pc_scancode(key_code),
+            InputDialect::Scancodes => pc_scancode(key_code),
         };
         let Some(code) = code else {
             debug!("remote input: unmapped key {:?} — nothing sent", key_code);
@@ -469,12 +459,12 @@ impl InputSink for RemoteSink {
     /// SPICE in server mouse mode (relative): the deltas are the whole
     /// report (matrix row M2).
     fn mouse_move_relative(&mut self, dx: i8, dy: i8) -> Result<bool, SinkError> {
-        match self.protocol {
-            Protocol::Vnc => Ok(false),
-            Protocol::Spice if self.slot.pointer_mode() == PointerMode::Relative => {
+        match self.dialect {
+            InputDialect::Keysyms => Ok(false),
+            InputDialect::Scancodes if self.slot.pointer_mode() == PointerMode::Relative => {
                 self.send_mouse_report(self.last_mask, dx, dy, 0)
             }
-            Protocol::Spice => Ok(false),
+            InputDialect::Scancodes => Ok(false),
         }
     }
 
@@ -494,7 +484,7 @@ impl InputSink for RemoteSink {
             return Ok(false);
         }
         let pos = PointerPos { x, y, ref_w: width, ref_h: height };
-        if self.protocol == Protocol::Spice && self.slot.pointer_mode() == PointerMode::Relative {
+        if self.dialect == InputDialect::Scancodes && self.slot.pointer_mode() == PointerMode::Relative {
             self.last_position = Some(pos);
             return Ok(true);
         }
@@ -582,9 +572,9 @@ impl InputSink for RemoteSink {
     fn send_mouse_report(&mut self, buttons: u8, dx: i8, dy: i8, wheel: i8) -> Result<bool, SinkError> {
         // Reset the diff when a newer connection replaced the old one.
         self.current_gen();
-        match self.protocol {
-            Protocol::Vnc => self.send_mouse_report_vnc(buttons, wheel),
-            Protocol::Spice => self.send_mouse_report_spice(buttons, dx, dy, wheel),
+        match self.dialect {
+            InputDialect::Keysyms => self.send_mouse_report_vnc(buttons, wheel),
+            InputDialect::Scancodes => self.send_mouse_report_spice(buttons, dx, dy, wheel),
         }
     }
 
@@ -633,14 +623,14 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let rx = slot.go_online(gen).expect("slot online");
-        (RemoteSink::new(slot, Protocol::Vnc), rx)
+        (RemoteSink::new(slot, InputDialect::Keysyms), rx)
     }
 
     /// A sink on a slot whose connection is down (no `go_online`).
     fn offline_sink() -> RemoteSink {
         let slot = Arc::new(InputSlot::new());
         slot.begin_connection();
-        RemoteSink::new(slot, Protocol::Vnc)
+        RemoteSink::new(slot, InputDialect::Keysyms)
     }
 
     #[test]
@@ -820,7 +810,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
+        let mut sink = RemoteSink::new(Arc::clone(&slot), InputDialect::Keysyms);
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         let _ = rx.try_recv(); // drain the press
@@ -912,7 +902,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink2 = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
+        let mut sink2 = RemoteSink::new(Arc::clone(&slot), InputDialect::Keysyms);
         assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Ok(true));
         assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
         slot.end(gen); // the connection died with left still down
@@ -978,7 +968,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
+        let mut sink = RemoteSink::new(Arc::clone(&slot), InputDialect::Keysyms);
 
         // Fill to exactly half (32 of 64): still allowed.
         for i in 0..32u16 {
@@ -1019,7 +1009,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
+        let mut sink = RemoteSink::new(Arc::clone(&slot), InputDialect::Keysyms);
         assert_eq!(sink.queue_load(), Some((0, 64)));
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(sink.queue_load(), Some((1, 64)));
@@ -1073,7 +1063,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         let mut rx = slot.go_online(gen).expect("online");
-        let mut sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
+        let mut sink = RemoteSink::new(Arc::clone(&slot), InputDialect::Keysyms);
 
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
         assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
@@ -1113,12 +1103,12 @@ mod tests {
     #[test]
     fn clone_shares_the_slot_and_same_channel_agrees() {
         let slot = Arc::new(InputSlot::new());
-        let sink = RemoteSink::new(Arc::clone(&slot), Protocol::Vnc);
+        let sink = RemoteSink::new(Arc::clone(&slot), InputDialect::Keysyms);
         let clone = sink.clone_sink();
         assert!(sink.same_channel(clone.as_ref()));
         // A different slot is a different channel.
         let other_slot = Arc::new(InputSlot::new());
-        let other = RemoteSink::new(other_slot, Protocol::Vnc);
+        let other = RemoteSink::new(other_slot, InputDialect::Keysyms);
         assert!(!sink.same_channel(&other));
     }
 
@@ -1157,7 +1147,7 @@ mod tests {
         let gen = slot.begin_connection();
         let rx = slot.go_online(gen).expect("slot online");
         slot.set_pointer_mode(gen, mode);
-        (RemoteSink::new(Arc::clone(&slot), Protocol::Spice), rx, slot, gen)
+        (RemoteSink::new(Arc::clone(&slot), InputDialect::Scancodes), rx, slot, gen)
     }
 
     /// Row K1: A goes as scancode 0x1e down, up — and the character a local
@@ -1391,7 +1381,7 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         let gen = slot.begin_connection();
         slot.set_pointer_mode(gen, PointerMode::Relative);
-        let mut sink = RemoteSink::new(slot.clone(), Protocol::Spice);
+        let mut sink = RemoteSink::new(slot.clone(), InputDialect::Scancodes);
         // A key press on a dead channel latches.
         assert_eq!(sink.key_down(KeyCode::KeyA, 0), Err(SinkError::Disconnected));
         // The release settles.
@@ -1415,7 +1405,7 @@ mod tests {
         let gen2 = slot2.begin_connection();
         slot2.set_pointer_mode(gen2, PointerMode::Relative);
         let mut rx2 = slot2.go_online(gen2).expect("online");
-        let mut sink2 = RemoteSink::new(Arc::clone(&slot2), Protocol::Spice);
+        let mut sink2 = RemoteSink::new(Arc::clone(&slot2), InputDialect::Scancodes);
         assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Ok(true));
         assert!(matches!(rx2.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
         slot2.end(gen2); // the connection died with left still down
