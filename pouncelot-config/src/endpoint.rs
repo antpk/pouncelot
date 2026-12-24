@@ -5,7 +5,7 @@ use crate::{ConfigDevice, GameStreamCodec, SourceKind};
 
 impl ConfigDevice {
     /// What a reachability check connects to: the host and port of a
-    /// GameStream or VNC source, or of a SPICE source — its TLS port when
+    /// GameStream, VNC or RDP source, or of a SPICE source — its TLS port when
     /// it has one, else its plain port, else 0. `None` for a capture card
     /// and for an Incus VM, which is reached through its Incus server and
     /// has no address of its own to check.
@@ -13,6 +13,7 @@ impl ConfigDevice {
         match self.kind() {
             SourceKind::GameStream(gs) => Some((&gs.host, gs.port)),
             SourceKind::Vnc(vnc) => Some((&vnc.host, vnc.port)),
+            SourceKind::Rdp(rdp) => Some((&rdp.host, rdp.port)),
             SourceKind::Spice(spice) => match &spice.incus {
                 Some(_) => None,
                 None => Some((&spice.host, spice.endpoint_port().unwrap_or(0))),
@@ -38,6 +39,7 @@ impl ConfigDevice {
     /// Two enabled sources with the same key are the same source under
     /// another name. The key names the endpoint, never the name: a
     /// GameStream `gamestream:{host}:{port}`, a VNC `vnc:{host}:{port}`,
+    /// an RDP `rdp:{host}:{port}`,
     /// a SPICE `spice:{host}:{port:?}:{tls_port:?}` (a missing port as
     /// `None`), an Incus VM `incus:{remote}/{project}/{instance}` and a
     /// capture card `card:{by_id}`. `None` when the source has nothing to
@@ -51,6 +53,9 @@ impl ConfigDevice {
             SourceKind::Vnc(vnc) if !vnc.host.is_empty() => {
                 Some(format!("vnc:{}:{}", vnc.host, vnc.port))
             }
+            SourceKind::Rdp(rdp) if !rdp.host.is_empty() => {
+                Some(format!("rdp:{}:{}", rdp.host, rdp.port))
+            }
             SourceKind::Spice(spice) => {
                 if let Some(incus) = &spice.incus {
                     Some(format!("incus:{}/{}/{}", incus.remote, incus.project, incus.instance))
@@ -62,7 +67,10 @@ impl ConfigDevice {
             }
             SourceKind::Capture if !self.by_id.is_empty() => Some(format!("card:{}", self.by_id)),
             // An empty host or by-id names no endpoint.
-            SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_) => None,
+            SourceKind::Capture
+            | SourceKind::GameStream(_)
+            | SourceKind::Vnc(_)
+            | SourceKind::Rdp(_) => None,
         }
     }
 }
@@ -70,7 +78,7 @@ impl ConfigDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GameStreamConfig, SpiceConfig, SpiceIncusConfig, VncConfig};
+    use crate::{GameStreamConfig, RdpConfig, SpiceConfig, SpiceIncusConfig, VncConfig};
 
     fn card(by_id: &str) -> ConfigDevice {
         ConfigDevice::with_defaults("C", by_id)
@@ -85,6 +93,12 @@ mod tests {
     fn vnc(host: &str, port: u16) -> ConfigDevice {
         let mut d = ConfigDevice::with_defaults("V", "");
         d.vnc = Some(VncConfig { host: host.to_string(), port, ..VncConfig::default() });
+        d
+    }
+
+    fn rdp(host: &str, port: u16) -> ConfigDevice {
+        let mut d = ConfigDevice::with_defaults("R", "");
+        d.rdp = Some(RdpConfig { host: host.to_string(), port, ..RdpConfig::default() });
         d
     }
 
@@ -114,6 +128,7 @@ mod tests {
             (card("/dev/v4l/by-id/usb-card"), None),
             (gamestream("10.0.0.9", 47989), Some(("10.0.0.9", 47989))),
             (vnc("10.0.0.9", 5900), Some(("10.0.0.9", 5900))),
+            (rdp("10.0.0.9", 3389), Some(("10.0.0.9", 3389))),
             // SPICE: the plain port when there is no TLS port...
             (spice("10.0.0.9", Some(5900), None), Some(("10.0.0.9", 5900))),
             // ...the TLS port when there is one, and neither at all is 0.
@@ -137,6 +152,8 @@ mod tests {
             (gamestream("", 47989), None),
             (vnc("10.0.0.9", 5900), Some("vnc:10.0.0.9:5900")),
             (vnc("", 5900), None),
+            (rdp("10.0.0.9", 3389), Some("rdp:10.0.0.9:3389")),
+            (rdp("", 3389), None),
             (spice("10.0.0.9", Some(5900), None), Some("spice:10.0.0.9:Some(5900):None")),
             (spice("10.0.0.9", None, Some(5901)), Some("spice:10.0.0.9:None:Some(5901)")),
             (spice("", Some(5900), None), None),

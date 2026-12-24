@@ -8116,6 +8116,7 @@ mod tests {
                 ..Default::default()
             }),
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let mut gs_device = vnc_device.clone();
@@ -8207,6 +8208,7 @@ mod tests {
                 ..Default::default()
             }),
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
 
@@ -8300,6 +8302,7 @@ mod tests {
                 ..Default::default()
             }),
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let mut spice_device = vnc_device.clone();
@@ -8382,6 +8385,7 @@ mod tests {
             gamestream: None,
             vnc: None,
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let mut manager = KvmManager::new(&[card], Arc::new(InputRegistry::new()));

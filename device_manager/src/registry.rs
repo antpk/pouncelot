@@ -62,6 +62,7 @@ impl DeviceRegistry {
                     gamestream: None,
                     vnc: None,
                     spice: None,
+                    rdp: None,
                     // Registry mappings carry no unrecognised keys.
                     unknown: serde_yaml_ng::Mapping::new(),
                 })

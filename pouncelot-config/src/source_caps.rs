@@ -60,6 +60,14 @@ impl ConfigDevice {
                 reopen_on_kvm_switch: true,
                 input: InputRoute::Slot(InputDialect::Scancodes),
             },
+            // Takes input at any time, so nothing to reopen.
+            SourceKind::Rdp(_) => SourceCaps {
+                local_device: false,
+                app_list: false,
+                saved_password: true,
+                reopen_on_kvm_switch: false,
+                input: InputRoute::Slot(InputDialect::Scancodes),
+            },
         }
     }
 }
@@ -92,6 +100,7 @@ mod tests {
             gamestream: None,
             vnc: None,
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let caps = card.caps();
@@ -182,6 +191,14 @@ mod tests {
         assert!(!caps.app_list);
         assert!(caps.saved_password);
         assert!(caps.reopen_on_kvm_switch);
+        assert_eq!(caps.input, InputRoute::Slot(InputDialect::Scancodes));
+
+        let rdp = ConfigDevice { rdp: Some(crate::RdpConfig::default()), ..card.clone() };
+        let caps = rdp.caps();
+        assert!(!caps.local_device);
+        assert!(!caps.app_list);
+        assert!(caps.saved_password);
+        assert!(!caps.reopen_on_kvm_switch);
         assert_eq!(caps.input, InputRoute::Slot(InputDialect::Scancodes));
     }
 }

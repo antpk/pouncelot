@@ -1442,7 +1442,7 @@ mod tests {
             name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
-            vnc: _, spice: _, unknown: _,
+            vnc: _, spice: _, rdp: _, unknown: _,
         } = dev("x", "y");
     }
 

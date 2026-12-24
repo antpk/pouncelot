@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub mod endpoint;
+mod rdp_config;
+pub use rdp_config::RdpConfig;
 pub mod source_caps;
 pub use source_caps::{InputDialect, InputRoute, SourceCaps};
 
@@ -239,6 +241,8 @@ pub enum SourceKind<'a> {
     Vnc(&'a VncConfig),
     /// A network feed configured by a `spice` block (story 10).
     Spice(&'a SpiceConfig),
+    /// A network feed configured by an `rdp` block (epic 11).
+    Rdp(&'a RdpConfig),
 }
 
 /// Format unrecognised device keys for error messages, e.g.
@@ -323,6 +327,9 @@ pub struct ConfigDevice {
     /// in `device_manager::load_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spice: Option<SpiceConfig>,
+    /// RDP network feed config (epic 11), the fifth kind of source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp: Option<RdpConfig>,
     /// Keys in this device's YAML block that this version of Pouncelot does
     /// not recognise (e.g. a block written by a newer version).
     /// Captured by `flatten` so a load-save-load cycle writes them back
@@ -376,6 +383,7 @@ impl ConfigDevice {
             gamestream: None,
             vnc: None,
             spice: None,
+            rdp: None,
             unknown: serde_yaml_ng::Mapping::new(),
         }
     }
@@ -392,19 +400,21 @@ impl ConfigDevice {
     /// The feed source kind of this device: [`SourceKind::GameStream`] when
     /// a `gamestream` block is present, [`SourceKind::Vnc`] when a `vnc`
     /// block is present, [`SourceKind::Spice`] when a `spice` block is
-    /// present, else [`SourceKind::Capture`]. Validation still rejects
+    /// present, [`SourceKind::Rdp`] when an `rdp` block is, else
+    /// [`SourceKind::Capture`]. Validation still rejects
     /// devices with more than one source or none, so on a validated config
     /// the result is well-defined.
     pub fn kind(&self) -> SourceKind<'_> {
-        match (&self.gamestream, &self.vnc, &self.spice) {
-            (Some(gs), _, _) => SourceKind::GameStream(gs),
-            (None, Some(vnc), _) => SourceKind::Vnc(vnc),
-            (None, None, Some(spice)) => SourceKind::Spice(spice),
+        match (&self.gamestream, &self.vnc, &self.spice, &self.rdp) {
+            (Some(gs), ..) => SourceKind::GameStream(gs),
+            (None, Some(vnc), ..) => SourceKind::Vnc(vnc),
+            (None, None, Some(spice), _) => SourceKind::Spice(spice),
+            (None, None, None, Some(rdp)) => SourceKind::Rdp(rdp),
             // Validation rejects several-or-none before the runtime sees a
             // config; these arms keep the function total. GameStream wins
-            // over Vnc, Vnc over Spice, so a config holding several keeps
-            // its oldest kind.
-            (None, None, None) => SourceKind::Capture,
+            // over Vnc, Vnc over Spice, Spice over Rdp, so a config holding
+            // several keeps its oldest kind.
+            (None, None, None, None) => SourceKind::Capture,
         }
     }
 
@@ -444,6 +454,10 @@ impl ConfigDevice {
                     ))
                 }
             },
+            SourceKind::Rdp(rdp) => Some(match id {
+                Some(id) => format!("rdp:{id}"),
+                None => format!("rdp:{}:{}", rdp.host.trim(), rdp.port),
+            }),
             // Capture and GameStream keep the bare id; None without one.
             SourceKind::Capture | SourceKind::GameStream(_) => id.map(str::to_string),
         }
@@ -1774,6 +1788,15 @@ impl AppConfig {
                 }
             }
 
+            if let Some(ref rdp) = device.rdp {
+                if let Err(messages) = rdp.validate() {
+                    errors.extend(messages.into_iter().map(|message| FieldError {
+                        path: format!("devices[{}].rdp", i),
+                        message,
+                    }));
+                }
+            }
+
             if let Some(res) = device.target_resolution {
                 if res.width == 0 || res.height == 0 {
                     errors.push(FieldError {
@@ -1805,20 +1828,22 @@ impl AppConfig {
             let has_gamestream = device.gamestream.is_some();
             let has_vnc = device.vnc.is_some();
             let has_spice = device.spice.is_some();
+            let has_rdp = device.rdp.is_some();
             let source_count = usize::from(has_by_id)
                 + usize::from(has_gamestream)
                 + usize::from(has_vnc)
-                + usize::from(has_spice);
+                + usize::from(has_spice)
+                + usize::from(has_rdp);
             if source_count != 1 {
                 let message = if source_count > 1 {
-                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc or spice — not more than one".to_string()
+                    "specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc, spice or rdp — not more than one".to_string()
                 } else if device.unknown.is_empty() {
-                    "missing feed source — set by_id (V4L2 capture card), a gamestream block, a vnc block or a spice block".to_string()
+                    "missing feed source — set by_id (V4L2 capture card), a gamestream, vnc, spice or rdp block".to_string()
                 } else {
                     // Settings this version does not know explain the
                     // missing feed source — name them (E09-REQ-04).
                     format!(
-                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream, vnc or spice",
+                        "missing feed source — unrecognised setting{} {} found; this version of Pouncelot supports by_id (capture card), gamestream, vnc, spice or rdp",
                         if device.unknown.len() == 1 { "" } else { "s" },
                         format_unknown_keys(device.unknown.keys()),
                     )
@@ -2694,13 +2719,13 @@ gamestream:
         // and written back on save; every known field behaves exactly as
         // before (defaults, Option fields, kvm, gamestream, vnc, spice).
         // (`vnc:` was the unknown-key example before story 9.2 made it a
-        // known source, `spice:` before story 10 — `rdp:` takes its place.)
+        // known source, `spice:` before story 10 — `nx:` takes its place.)
         let yaml = r#"
 name: "Mac"
 by_id: "/dev/v4l/by-id/mac"
 enabled: false
 future_setting: 3
-rdp:
+nx:
   host: "192.168.1.99"
   port: 5900
 controls:
@@ -2733,13 +2758,13 @@ kvm:
             device.unknown["future_setting"],
             serde_yaml_ng::from_str::<serde_yaml_ng::Value>("3").unwrap()
         );
-        assert!(device.unknown["rdp"].is_mapping());
+        assert!(device.unknown["nx"].is_mapping());
 
         // Round trip: the unknown keys and values survive to_string and
         // from_str unchanged, and so does everything else.
         let serialized = serde_yaml_ng::to_string(&device).unwrap();
         assert!(serialized.contains("future_setting: 3"), "got:\n{}", serialized);
-        assert!(serialized.contains("rdp:"), "got:\n{}", serialized);
+        assert!(serialized.contains("nx:"), "got:\n{}", serialized);
         let reparsed: ConfigDevice = serde_yaml_ng::from_str(&serialized).unwrap();
         assert_eq!(reparsed, device);
         assert_eq!(reparsed.unknown, device.unknown);
@@ -2777,10 +2802,10 @@ kvm:
     #[test]
     fn validate_all_missing_source_names_unknown_keys() {
         // E09-REQ-04: only an unknown block → the error names the block.
-        // (`rdp:` stands in for the pre-9.2 `vnc:` and pre-story-10 `spice:`
+        // (`nx:` stands in for the pre-9.2 `vnc:` and pre-story-10 `spice:`
         // examples, which are known sources now.)
         let device: ConfigDevice =
-            serde_yaml_ng::from_str("name: \"Mac\"\nrdp:\n  host: \"192.168.1.99\"\n").unwrap();
+            serde_yaml_ng::from_str("name: \"Mac\"\nnx:\n  host: \"192.168.1.99\"\n").unwrap();
         let mut config = AppConfig::default();
         config.devices.push(device);
         let errors = config.validate_all();
@@ -2788,12 +2813,12 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        assert!(err.message.contains("rdp"), "must name the setting: {}", err.message);
+        assert!(err.message.contains("nx"), "must name the setting: {}", err.message);
         assert!(err.message.contains("by_id"), "must name what is supported: {}", err.message);
 
         // Several unknown keys are all named.
         let device: ConfigDevice = serde_yaml_ng::from_str(
-            "name: \"Mac\"\nteradici:\n  host: x\nrdp:\n  host: y\nfuture_setting: 3\n",
+            "name: \"Mac\"\nteradici:\n  host: x\nnx:\n  host: y\nfuture_setting: 3\n",
         )
         .unwrap();
         let mut config = AppConfig::default();
@@ -2803,7 +2828,7 @@ kvm:
             .iter()
             .find(|e| e.path == "devices[0]")
             .unwrap_or_else(|| panic!("device error, got: {:?}", errors));
-        for key in ["teradici", "rdp", "future_setting"] {
+        for key in ["teradici", "nx", "future_setting"] {
             assert!(err.message.contains(key), "must name {}: {}", key, err.message);
         }
 
@@ -3161,6 +3186,21 @@ kvm:
     }
 
     #[test]
+    fn an_rdp_block_is_a_source_of_its_own() {
+        let mut config = AppConfig::default();
+        config.devices.push(ConfigDevice::with_defaults("Windows", ""));
+        config.devices[0].rdp = Some(RdpConfig { host: "pc".into(), user: "me".into(), ..RdpConfig::default() });
+        assert!(matches!(config.devices[0].kind(), SourceKind::Rdp(_)));
+        assert_eq!(config.validate_all(), []);
+
+        config.devices[0].vnc = Some(VncConfig { host: "pc".into(), ..VncConfig::default() });
+        assert!(config.validate_all().iter().any(|e| e.path == "devices[0]"));
+        config.devices[0].vnc = None;
+        config.devices[0].rdp = Some(RdpConfig::default());
+        assert!(config.validate_all().iter().all(|e| e.path == "devices[0].rdp"));
+    }
+
+    #[test]
     fn kind_is_vnc_for_vnc_devices() {
         let mut feed = ConfigDevice::with_defaults("Mac", "");
         let vnc = VncConfig {
@@ -3196,6 +3236,13 @@ kvm:
             d
         }
 
+        fn rdp_dev(id: Option<&str>) -> ConfigDevice {
+            let mut d = test_device("r", "");
+            d.id = id.map(str::to_string);
+            d.rdp = Some(RdpConfig { host: "10.0.0.9".to_string(), ..Default::default() });
+            d
+        }
+
         // (what, device, expected key)
         let rows: Vec<(&str, ConfigDevice, Option<String>)> = vec![
             ("incus with id", incus_dev(Some("abc123")), Some("spice:abc123".to_string())),
@@ -3208,6 +3255,8 @@ kvm:
             ("spice both ports", spice_dev(None, Some(5900), Some(5901)), Some("spice:10.0.0.9:5900:5901".to_string())),
             // A missing port is an empty string.
             ("spice tls port only", spice_dev(None, None, Some(5901)), Some("spice:10.0.0.9::5901".to_string())),
+            ("rdp with id", rdp_dev(Some("abc123")), Some("rdp:abc123".to_string())),
+            ("rdp without id", rdp_dev(None), Some("rdp:10.0.0.9:3389".to_string())),
             // Other kinds: the bare id, None without one.
             ("capture without id", test_device("c", ""), None),
         ];

@@ -1100,6 +1100,7 @@ mod tests {
             gamestream: None,
             vnc: None,
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         if kvm_enabled {
