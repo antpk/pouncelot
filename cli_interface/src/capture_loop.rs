@@ -1202,22 +1202,19 @@ pub(crate) fn switch_capture_for_feed(
             if let Some(device) = app_config.devices.get(idx) {
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
-                    match device.kind() {
+                    if !device.caps().local_device {
                         // GameStream, VNC and SPICE network feeds have no
                         // local audio path — play silence under the video.
-                        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => {
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                    } else {
+                        if let Err(e) = audio.set_active_device(device_name) {
+                            warn!("Failed to switch audio to '{}': {}", device_name, e);
+                            // A card added while running has no audio stream
+                            // registered until restart: play silence rather than
+                            // leave the previous feed's audio under this video.
                             network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                        }
-                        SourceKind::Capture => {
-                            if let Err(e) = audio.set_active_device(device_name) {
-                                warn!("Failed to switch audio to '{}': {}", device_name, e);
-                                // A card added while running has no audio stream
-                                // registered until restart: play silence rather than
-                                // leave the previous feed's audio under this video.
-                                network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                            } else {
-                                debug!("Audio switched to '{}' (feed {})", device_name, idx);
-                            }
+                        } else {
+                            debug!("Audio switched to '{}' (feed {})", device_name, idx);
                         }
                     }
                 }
@@ -1590,22 +1587,19 @@ pub(crate) fn spawn_capture_thread(
             if let Some(device) = app_config.devices.get(current_feed) {
                 let device_name = device.name.as_str();
                 if let Ok(mut audio) = audio_pipeline.lock() {
-                    match device.kind() {
+                    if !device.caps().local_device {
                         // GameStream, VNC and SPICE network feeds have no
                         // local audio path — play silence under the video.
-                        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => {
+                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
+                    } else {
+                        if let Err(e) = audio.set_active_device(device_name) {
+                            warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
+                            // A card added while running has no audio stream
+                            // registered until restart: play silence rather than
+                            // leave the previous feed's audio under this video.
                             network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                        }
-                        SourceKind::Capture => {
-                            if let Err(e) = audio.set_active_device(device_name) {
-                                warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
-                                // A card added while running has no audio stream
-                                // registered until restart: play silence rather than
-                                // leave the previous feed's audio under this video.
-                                network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                            } else {
-                                info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
-                            }
+                        } else {
+                            info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
                         }
                     }
                 }
@@ -1779,13 +1773,9 @@ pub(crate) fn spawn_capture_thread(
                         // a network feed whose session has died (GameStream
                         // or VNC): that reconnects — and un-parks a feed a
                         // refused login or a missing password parked.
-                        let feed_is_network = match app_config.devices.get(new_feed) {
-                            Some(d) => match d.kind() {
-                                SourceKind::Capture => false,
-                                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
-                            },
-                            None => false,
-                        };
+                        let feed_is_network = app_config.devices.get(new_feed)
+                            .map(|d| !d.caps().local_device)
+                            .unwrap_or(false);
                         // Story 9.2 review A: the dead-session test reads the
                         // feed's own liveness — the session slot for
                         // GameStream, the thread's flag for VNC. The old
@@ -1920,18 +1910,10 @@ pub(crate) fn spawn_capture_thread(
                         None => continue,
                     };
                     // R6-06: only GameStream feeds may switch apps.
-                    let feed_is_network = match app_config.devices.get(current_feed) {
-                        Some(d) => match d.kind() {
-                            SourceKind::Capture => false,
-                            SourceKind::GameStream(_) => true,
-                            // VNC feeds have no app list to switch in.
-                            SourceKind::Vnc(_) => false,
-                            // SPICE feeds have no app list to switch in.
-                            SourceKind::Spice(_) => false,
-                        },
-                        None => false,
-                    };
-                    if !feed_is_network {
+                    let feed_has_apps = app_config.devices.get(current_feed)
+                        .map(|d| d.caps().app_list)
+                        .unwrap_or(false);
+                    if !feed_has_apps {
                         debug!(
                             "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
                             app_title, current_feed
@@ -2003,10 +1985,7 @@ pub(crate) fn spawn_capture_thread(
                 // reconnects with backoff instead of staying black. Pending feed
                 // switches go first — reconnect_network_feed bails out on them.
                 let feed_is_network = match app_config.devices.get(current_feed) {
-                    Some(d) => match d.kind() {
-                        SourceKind::Capture => false,
-                        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
-                    },
+                    Some(d) => !d.caps().local_device,
                     None => false,
                 };
                 let feed_is_driver =

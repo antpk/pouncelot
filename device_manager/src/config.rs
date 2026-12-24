@@ -210,9 +210,8 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     // Optional: warn if device paths don't exist (skip network feeds —
     // gamestream, vnc and spice devices have no local V4L2 path)
     for device in &config.devices {
-        match device.kind() {
-            SourceKind::Capture => {}
-            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
+        if !device.caps().local_device {
+            continue;
         }
         if !std::path::PathBuf::from(&device.by_id).exists() {
             log::warn!(

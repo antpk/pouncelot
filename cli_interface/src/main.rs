@@ -49,7 +49,7 @@ use core_pipeline::{
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
 use log::{debug, error, info, warn};
-use pouncelot_config::SourceKind;
+
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -761,15 +761,12 @@ fn main() {
             // path — skip them. GameStream stream audio is registered at
             // runtime by the capture thread (network_feed::sync_network_audio)
             // once connected; VNC audio arrives with its driver.
-            match device.kind() {
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => {
-                    debug!(
-                        "Skipping audio pre-mapping for network feed '{}' (stream audio starts when it connects)",
-                        device.name
-                    );
-                    continue;
-                }
-                SourceKind::Capture => {}
+            if !device.caps().local_device {
+                debug!(
+                    "Skipping audio pre-mapping for network feed '{}' (stream audio starts when it connects)",
+                    device.name
+                );
+                continue;
             }
 
             let is_audio_enabled = config.audio_enabled_for(device);
@@ -839,9 +836,8 @@ fn main() {
             // Network feeds (GameStream, VNC and SPICE) were skipped in the
             // mapping loop above; their stream audio is registered at runtime
             // by the capture thread.
-            match device.kind() {
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
-                SourceKind::Capture => {}
+            if !device.caps().local_device {
+                continue;
             }
             if !config.audio_enabled_for(device) {
                 continue;

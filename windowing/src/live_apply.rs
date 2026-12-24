@@ -125,11 +125,8 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             let Some(d) = new.devices.iter().find(|d| d.name == name) else {
                 continue;
             };
-            let is_capture = match d.kind() {
-                SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
-            };
-            if is_capture && d.is_audio_enabled() {
+            let is_local = d.caps().local_device;
+            if is_local && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
                 new_audio.push(name);
             }
@@ -154,11 +151,8 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 /// Opening or closing such a worker live is not proven on hardware yet, so
 /// adding or removing one of these still needs a restart.
 fn serial_kvm(d: &ConfigDevice) -> bool {
-    let is_capture = match d.kind() {
-        SourceKind::Capture => true,
-        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
-    };
-    is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
+    let is_local = d.caps().local_device;
+    is_local && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
 
 /// Does the capture thread's view of the source list actually change: a
@@ -284,11 +278,8 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // no audio stream until restart; it plays silence. Record audio
             // as off in the running baseline so the restart reason persists
             // across later saves instead of vanishing after one.
-            let dev_is_capture = match dev.kind() {
-                SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
-            };
-            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
+            let dev_is_local = dev.caps().local_device;
+            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_local && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
             }
             let Some(rd) = rd else {
@@ -574,8 +565,8 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 /// whether the session takes input, so the session must be opened again.
 fn spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
-    let is_spice = |d: &ConfigDevice| matches!(d.kind(), SourceKind::Spice(_));
-    is_spice(a) && is_spice(b) && kvm_on(a) != kvm_on(b)
+    let needs_reopen = |d: &ConfigDevice| d.caps().reopen_on_kvm_switch;
+    needs_reopen(a) && needs_reopen(b) && kvm_on(a) != kvm_on(b)
 }
 
 /// [`spice_kvm_switched`] and no field changed that needs a restart of its
@@ -599,10 +590,7 @@ fn only_spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 /// password does. The capture thread finds the password and the input slot
 /// by that id, so the source must be started again with the new one.
 fn driver_id_changed(a: &ConfigDevice, b: &ConfigDevice) -> bool {
-    match b.kind() {
-        SourceKind::Vnc(_) | SourceKind::Spice(_) => a.id != b.id,
-        SourceKind::Capture | SourceKind::GameStream(_) => false,
-    }
+    b.caps().saved_password && a.id != b.id
 }
 
 /// Compare two device lists (only enabled sources count, in order). `active`
