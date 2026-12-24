@@ -1556,8 +1556,7 @@ mod tests {
         let config = device_manager::load_config(path.to_str().unwrap()).unwrap();
         let feeds: Vec<_> = config.devices.iter().map(feed_info).collect();
         let network = |host: &str, port, codec: Option<&str>| windowing::FeedKind::Network {
-            host: host.to_string(),
-            port,
+            address: Some((host.to_string(), port)),
             codec: codec.map(str::to_string),
         };
         assert_eq!(feeds[0].name, "Card");

@@ -25,8 +25,7 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, GameStreamCodec, KVM_HOLD_SECONDS_RANGE, SourceKind, YuvColorMatrix,
-    YuvColorRange,
+    AppConfig, ConfigDevice, GameStreamCodec, KVM_HOLD_SECONDS_RANGE, YuvColorMatrix, YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -655,37 +654,22 @@ pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRa
     }
 }
 
-/// Name and kind of one configured feed, as the overlay's feeds list shows it.
+/// Name and kind of one configured feed, as the overlay's feeds list shows
+/// it: a card, or a network source with the address a reachability check
+/// would connect to and the codec pinned in the settings.
 pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
-    let kind = match device.kind() {
-        SourceKind::Capture => FeedKind::Capture,
-        SourceKind::GameStream(gs) => FeedKind::Network {
-            host: gs.host.clone(),
-            port: gs.port,
-            codec: match gs.codec {
+    let kind = if device.caps().local_device {
+        FeedKind::Capture
+    } else {
+        FeedKind::Network {
+            address: device.address().map(|(host, port)| (host.to_string(), port)),
+            codec: device.gamestream.as_ref().and_then(|gs| match gs.codec {
                 GameStreamCodec::Auto => None,
                 GameStreamCodec::H264 => Some("H.264".to_string()),
                 GameStreamCodec::Hevc => Some("HEVC".to_string()),
                 GameStreamCodec::Av1 => Some("AV1".to_string()),
-            },
-        },
-        SourceKind::Vnc(vnc) => FeedKind::Vnc {
-            host: vnc.host.clone(),
-            port: vnc.port,
-        },
-        // A SPICE source has no session yet; the probe/list port is the TLS
-        // port when set, else the plain one.
-        SourceKind::Spice(spice) => match &spice.incus {
-            Some(incus) => FeedKind::Incus {
-                remote: incus.remote.clone(),
-                project: incus.project.clone(),
-                instance: incus.instance.clone(),
-            },
-            None => FeedKind::Spice {
-                host: spice.host.clone(),
-                port: spice.endpoint_port().unwrap_or(0),
-            },
-        },
+            }),
+        }
     };
     FeedInfo { name: device.name.clone(), kind }
 }
@@ -1797,10 +1781,8 @@ mod tests {
         for other in [incus("x", "default", "vm"), incus("lab", "x", "vm"), incus("lab", "default", "x")] {
             assert!(!same_endpoint(&vm, &other));
         }
-        assert_eq!(
-            feed_info(&vm).kind,
-            FeedKind::Incus { remote: "lab".into(), project: "default".into(), instance: "vm".into() }
-        );
+        // An Incus VM is a network feed with no address to check.
+        assert_eq!(feed_info(&vm).kind, FeedKind::Network { address: None, codec: None });
 
         fn spice(host: &str, port: Option<u16>, tls_port: Option<u16>) -> ConfigDevice {
             let mut d = dev("S", "");
@@ -1843,7 +1825,8 @@ mod tests {
         let mut g = gs("G", "host", 47989);
         g.gamestream.as_mut().unwrap().codec = GameStreamCodec::Hevc;
         match feed_info(&g).kind {
-            FeedKind::Network { host, port, codec } => {
+            FeedKind::Network { address, codec } => {
+                let (host, port) = address.expect("a GameStream feed has an address");
                 assert_eq!((host.as_str(), port, codec.as_deref()), ("host", 47989, Some("HEVC")));
             }
             other => panic!("unexpected {other:?}"),
