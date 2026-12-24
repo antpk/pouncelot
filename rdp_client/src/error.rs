@@ -50,6 +50,11 @@ pub enum RdpError {
         /// Why, as far as the server tells.
         reason: EndReason,
     },
+    /// The connection ended somewhere in the login, without a reason. Some
+    /// servers do that after a wrong password, so trying again could lock
+    /// the account.
+    #[error("the login broke off ({0})")]
+    LoginBrokeOff(String),
     /// The connection broke, or the machine went away or is restarting.
     #[error("the connection to the RDP server was lost ({0})")]
     ConnectionLost(String),
@@ -175,11 +180,12 @@ pub(crate) fn from_connector(error: &ConnectorError, phase: Phase) -> RdpError {
             }
         }
         ConnectorErrorKind::Credssp(sspi) => {
-            if let Some(status) = sspi.nstatus {
-                return RdpError::LoginRefused {
-                    reason: login_refusal(status),
-                };
-            }
+            // Also without a status: trying again could lock the account.
+            let reason = sspi.nstatus.map_or_else(
+                || LoginRefusal::Other(sspi.description.clone()),
+                login_refusal,
+            );
+            return RdpError::LoginRefused { reason };
         }
         // While the session is being set up, the library passes the server's
         // error on as its text only.
@@ -196,6 +202,16 @@ pub(crate) fn from_connector(error: &ConnectorError, phase: Phase) -> RdpError {
     match io_cause(error) {
         Some(io) => from_io(io),
         None => RdpError::Protocol(describe(error)),
+    }
+}
+
+/// An error after the password may have been sent.
+pub(crate) fn during_login(error: RdpError) -> RdpError {
+    match error {
+        RdpError::ConnectionLost(reason) | RdpError::Protocol(reason) => {
+            RdpError::LoginBrokeOff(reason)
+        }
+        other => other,
     }
 }
 
@@ -300,6 +316,11 @@ mod tests {
         ] {
             assert_eq!(credssp(status), RdpError::LoginRefused { reason });
         }
+        // Servers other than Windows may give no status.
+        let error = sspi::Error::new(sspi::ErrorKind::LogonDenied, "no");
+        let error = ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(error));
+        let reason = LoginRefusal::Other("no".to_string());
+        assert_eq!(from_connector(&error, Phase::Login), RdpError::LoginRefused { reason });
     }
 
     #[test]

@@ -34,9 +34,10 @@ impl SourceDriver for RdpDriver {
         let SourceKind::Rdp(rdp) = device.kind() else {
             return Err(cannot_open(format!("device '{}' has no RDP config", device.name)));
         };
-        // An unknown certificate is the first thing to settle, so without one
-        // the driver may go ahead: it stops before it sends any login.
-        if rdp.certificate.is_some() && rdp.user.trim().is_empty() {
+        // Without a trusted certificate the driver stops before the login, so
+        // it needs neither the user, the password nor the keyboard.
+        let trusted = rdp.certificate.is_some();
+        if trusted && rdp.user.trim().is_empty() {
             return Err(Park(message(
                 "Needs a user name",
                 StatusTone::NeedsUser,
@@ -44,14 +45,14 @@ impl SourceDriver for RdpDriver {
             )));
         }
         let size = |side: u32| u16::try_from(side).unwrap_or(u16::MAX);
-        // A source without an id cannot have a stored password.
         let stored = match device.id.as_deref() {
+            _ if !trusted => Ok(Some(Password::new(""))),
             Some(id) => load_password_fallback(ctx.config.secrets.store, id, load_stored_password),
+            // A source without an id cannot have a stored password.
             None => Ok(None),
         };
         let password = match stored {
             Ok(Some(password)) => password,
-            Ok(None) if rdp.certificate.is_none() => Password::new(""),
             Ok(None) => return Err(missing_password_action()),
             Err(_) => return Err(store_failed_action()),
         };
@@ -65,7 +66,7 @@ impl SourceDriver for RdpDriver {
             height: size(rdp.resolution.height),
             max_fps: ctx.config.pipeline.fps,
             certificate: rdp.certificate.clone(),
-            input: ctx.claim_input(device),
+            input: if trusted { ctx.claim_input(device) } else { None },
         });
         self.error = Some(provider.error_handle());
         info!("Feed '{}': RDP network feed active — {}:{}", device.name, rdp.host, rdp.port);
@@ -156,6 +157,14 @@ fn end_action(error: Option<&RdpError>) -> DriverFeedAction {
             }
             LoginRefusal::Other(_) => failed("Login refused by the machine"),
         }),
+        Some(RdpError::LoginBrokeOff(_)) => Park(message(
+            "The login broke off",
+            StatusTone::Failed,
+            Some(
+                "The machine ended the login without saying why.\n\
+                 Choose this source again to retry, or check its password first.",
+            ),
+        )),
         Some(RdpError::TakenOver) => Park(failed("Someone else has logged in to this machine")),
         Some(RdpError::EndedByServer { reason }) => Park(failed(match reason {
             EndReason::SignedOut => "The user signed out",
@@ -192,6 +201,7 @@ mod tests {
             (Some(refused(LoginRefusal::WrongPassword)), true, "check the password"),
             (Some(refused(LoginRefusal::AccountLocked)), true, "locked"),
             (Some(refused(LoginRefusal::NotAllowed)), true, "may not use Remote Desktop"),
+            (Some(RdpError::LoginBrokeOff("x".into())), true, "broke off"),
             (Some(RdpError::TakenOver), true, "Someone else"),
             (Some(ended(EndReason::SignedOut)), true, "signed out"),
             (Some(ended(EndReason::Administrator)), true, "ended on the machine"),
@@ -202,6 +212,29 @@ mod tests {
             let shown = action.status().display();
             assert!(shown.contains(words), "{error:?} shows '{shown}'");
         }
+    }
+
+    /// Row G: what is missing is asked for before anything is tried.
+    #[test]
+    fn a_trusted_machine_still_needs_a_user_and_a_password() {
+        let mut device = device_manager::ConfigDevice::with_defaults("PC", "");
+        device.rdp = Some(pouncelot_config::RdpConfig {
+            host: "pc".into(),
+            certificate: Some(format!("sha256:{}", "0".repeat(64))),
+            ..Default::default()
+        });
+        let mut config = device_manager::AppConfig { devices: vec![device], ..Default::default() };
+        let input = remote_input::InputRegistry::new();
+        let mut open = |config: &device_manager::AppConfig| {
+            let ctx = OpenContext { config, index: 0, input: &input, app: None };
+            RdpDriver::default().open(&ctx).err().expect("nothing to log in with")
+        };
+        let action = open(&config);
+        assert!(action.parks() && action.status().display().contains("user name"), "{action:?}");
+        if let Some(rdp) = &mut config.devices[0].rdp {
+            rdp.user = "me".into();
+        }
+        assert_eq!(open(&config), Park(NetworkFeedStatus::PasswordNeeded));
     }
 
     #[test]

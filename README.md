@@ -45,7 +45,7 @@ More pictures and details are in [Architecture](docs/architecture.md).
 
 These are drawn by the app itself, with made-up computers.
 
-> **Windows (RDP):** needs Remote Desktop switched on, which the Home editions do not have. Before the first login you check and trust the machine's certificate in the settings. Whoever is logged in there with the same account loses the screen to you.
+> **Windows (RDP):** needs Remote Desktop switched on, which the Home editions do not have. Before the first login you check and trust the machine's certificate in the settings. While you are connected, the machine's own screen is locked. Trust only machines you know: the RDP library sets no limit on how much memory a hostile server can use.
 
 > **SPICE:** connect only to servers you trust. The SPICE library Pouncelot uses is not hardened against hostile servers.
 

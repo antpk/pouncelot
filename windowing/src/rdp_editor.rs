@@ -22,6 +22,8 @@ const UNCHECKED_TEXT: &str =
 const TRUST_TEXT: &str = "Trust it only if you are sure this is your machine, for example on your own network.";
 const CHANGED_TEXT: &str =
     "The machine shows a different certificate than the one you trusted. Trust it only if you know why.";
+const LOCK_TEXT: &str =
+    "While you are connected, the machine's own screen is locked.";
 const SAME_TEXT: &str = "The machine shows the certificate you trust.";
 
 /// The line under the certificate, its colour, and the fingerprint the Trust
@@ -73,6 +75,8 @@ pub fn render_rdp_editor(
     let mut changed = render_connection(ui, s, rdp);
     changed |= render_certificate(ui, s, index, rdp, check);
     changed |= render_password_section(ui, s, dev, store, editor, true);
+    ui.add_space(6.0 * s);
+    ui.label(RichText::new(LOCK_TEXT).size(16.0 * s).color(OVERLAY_TEXT_DIM));
     changed
 }
 

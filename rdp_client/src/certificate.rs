@@ -133,10 +133,27 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, RdpError> {
         port,
         reason,
     };
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+    let connecting = async {
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| unreachable(e.to_string()))?
+            .collect();
+        // One that never answers must leave time for the others: many names
+        // have an IPv6 and an IPv4 address.
+        let share = CONNECT_TIMEOUT / u32::try_from(addresses.len().max(1)).unwrap_or(u32::MAX);
+        let mut failed = unreachable("the name has no address".to_string());
+        for address in addresses {
+            match tokio::time::timeout(share, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => failed = unreachable(e.to_string()),
+                Err(_) => failed = no_answer(host, port, share),
+            }
+        }
+        Err(failed)
+    };
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
         .await
-        .map_err(|_| no_answer(host, port, CONNECT_TIMEOUT))?
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|_| no_answer(host, port, CONNECT_TIMEOUT))??;
     let options = || {
         stream.set_nodelay(true)?;
         // A still screen sends nothing, so without these a machine that

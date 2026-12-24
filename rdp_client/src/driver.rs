@@ -40,10 +40,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_rustls::client::TlsStream;
 
 use crate::certificate::{check, no_answer, secure};
-use crate::error::{describe, from_connector, from_error_info, from_io, EndReason, Phase, RdpError};
+use crate::error::{describe, during_login, from_connector, from_error_info, from_io, EndReason, Phase, RdpError};
 use crate::input::{Batch, Translator};
 use crate::{arrow, Frame, RdpErrorHandle, RdpTarget};
 
+/// The largest desktop side of the protocol.
+const MAX_SIDE: u16 = 8192;
 /// Until the connection is encrypted.
 const SECURE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The login, and the same again when the server changes the desktop. A slow
@@ -131,8 +133,8 @@ impl Frames {
 pub(crate) fn anonymous_connector(width: u16, height: u16) -> ClientConnector {
     // The size limits of the protocol; an odd width is not allowed.
     let desktop_size = DesktopSize {
-        width: width.clamp(200, 8192) & !1,
-        height: height.clamp(200, 8192),
+        width: width.clamp(200, MAX_SIDE) & !1,
+        height: height.clamp(200, MAX_SIDE),
     };
     #[expect(deprecated, reason = "the field has no default; audio_playback_mode decides")]
     let config = Config {
@@ -229,7 +231,7 @@ async fn run(
         () = stopped(&mut stop) => return Ok(()),
         result = log_in(target) => result?,
     };
-    let mut session = Session::new(reader, writer, connection, max_fps);
+    let mut session = Session::new(reader, writer, connection, max_fps)?;
 
     // The guard closes the slot however the session ends.
     let mut _guard = None;
@@ -281,8 +283,8 @@ async fn log_in(target: RdpTarget) -> Result<(Reader, Writer, ConnectionResult),
     );
     let outcome = tokio::time::timeout(LOGIN_TIMEOUT, login)
         .await
-        .map_err(|_| RdpError::ConnectionLost("the login took too long".to_string()))?
-        .map_err(|e| from_connector(&e, Phase::Login))?;
+        .map_err(|_| RdpError::LoginBrokeOff("it took too long".to_string()))?
+        .map_err(|e| during_login(from_connector(&e, Phase::Login)))?;
     match outcome {
         ConnectionOutcome::Connected(connection) => {
             let (reader, writer) = split_tokio_framed(framed);
@@ -326,8 +328,22 @@ struct Session {
     drawn: bool,
 }
 
+/// A black screen of the server's size. The library takes up to 32766 on each
+/// side, which is 4 GB.
+fn black(width: u16, height: u16) -> Result<DecodedImage, RdpError> {
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(RdpError::Unsupported(format!("a desktop of {width}x{height}")));
+    }
+    Ok(DecodedImage::new(PixelFormat::RgbA32, width, height))
+}
+
 impl Session {
-    fn new(reader: Reader, writer: Writer, connection: ConnectionResult, max_fps: u32) -> Self {
+    fn new(
+        reader: Reader,
+        writer: Writer,
+        connection: ConnectionResult,
+        max_fps: u32,
+    ) -> Result<Self, RdpError> {
         let DesktopSize { width, height } = connection.desktop_size;
         info!("RDP desktop is {width}x{height}");
         let stage = ActiveStageBuilder {
@@ -341,11 +357,11 @@ impl Session {
             pointer_software_rendering: connection.pointer_software_rendering,
         }
         .build();
-        Self {
+        Ok(Self {
             reader,
             writer,
             stage,
-            image: DecodedImage::new(PixelFormat::RgbA32, width, height),
+            image: black(width, height)?,
             activation: connection.activation_factory,
             arrow: arrow::pixels(),
             takes_input: takes_input(connection.input_flags),
@@ -354,7 +370,7 @@ impl Session {
             interval: Duration::from_secs(1) / max_fps.clamp(1, 120),
             dirty: false,
             drawn: false,
-        }
+        })
     }
 
     fn size(&self) -> (u16, u16) {
@@ -508,9 +524,13 @@ impl Session {
                     ..
                 } => {
                     info!("RDP desktop is now {width}x{height}");
-                    self.image = DecodedImage::new(PixelFormat::RgbA32, width, height);
+                    self.image = black(width, height)?;
                     self.drawn = false;
                     self.takes_input = takes_input(input_flags);
+                    if !self.takes_input {
+                        // The window sees the closed queue and stops sending.
+                        self.input = None;
+                    }
                     if !self.stage.reactivate(
                         activation.io_channel_id(),
                         activation.user_channel_id(),
@@ -579,7 +599,13 @@ impl Session {
         if data.is_empty() {
             return Ok(());
         }
-        tokio::time::timeout(WRITE_TIMEOUT, self.writer.write_all(data))
+        let write = async {
+            self.writer.write_all(data).await?;
+            // TLS keeps what the socket did not take; without this a key
+            // release could wait there for the next write.
+            self.writer.get_inner_mut().0.flush().await
+        };
+        tokio::time::timeout(WRITE_TIMEOUT, write)
             .await
             .map_err(|_| RdpError::ConnectionLost("the server stopped reading".to_string()))?
             .map_err(|e| from_io(&e))

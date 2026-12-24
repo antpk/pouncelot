@@ -11,7 +11,9 @@ use core_pipeline::VideoCaptureProvider as _;
 use device_manager::Password;
 use rdp_client::{fetch_certificate, RdpError, RdpProvider, RdpTarget};
 use tokio_rustls::rustls::crypto::ring;
-use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
+use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::rustls::{ServerConfig, ServerConnection, Stream};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +44,10 @@ struct Server {
 
 impl Server {
     fn start(answer: &'static [u8]) -> Self {
+        Self::start_with(answer, tls_config())
+    }
+
+    fn start_with(answer: &'static [u8], config: Arc<ServerConfig>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = std::thread::spawn(move || {
@@ -51,7 +57,7 @@ impl Server {
             socket.write_all(answer).unwrap();
             let mut encrypted = Vec::new();
             if answer == USE_CREDSSP {
-                let mut tls = ServerConnection::new(tls_config()).unwrap();
+                let mut tls = ServerConnection::new(config).unwrap();
                 let mut stream = Stream::new(&mut tls, &mut socket);
                 let mut buffer = [0; 4096];
                 // Ends with the connection, or with the first message.
@@ -80,16 +86,44 @@ fn read_message(socket: &mut TcpStream) -> Vec<u8> {
 
 /// A new self-signed certificate every time, like another machine.
 fn tls_config() -> Arc<ServerConfig> {
-    let certified = rcgen::generate_simple_self_signed(["machine".to_string()]).unwrap();
-    let key = PrivateKeyDer::try_from(certified.key_pair.serialize_der()).unwrap();
+    let (certificate, key) = certificate_and_key();
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .with_single_cert(vec![certificate], key)
         .unwrap();
+    Arc::new(config)
+}
+
+fn certificate_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let certified = rcgen::generate_simple_self_signed(["machine".to_string()]).unwrap();
+    let key = PrivateKeyDer::try_from(certified.key_pair.serialize_der()).unwrap();
+    (certified.cert.der().clone(), key)
+}
+
+/// Someone who copied a machine's certificate, which is public, but does not
+/// have its key.
+#[derive(Debug)]
+struct Impostor(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Impostor {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn impostor_config(copied: CertificateDer<'static>) -> Arc<ServerConfig> {
+    let (_, own_key) = certificate_and_key();
+    let provider = Arc::new(ring::default_provider());
+    let key = provider.key_provider.load_private_key(own_key).unwrap();
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Impostor(Arc::new(CertifiedKey::new(vec![copied], key)))));
     Arc::new(config)
 }
 
@@ -153,6 +187,30 @@ fn a_changed_certificate_ends_it_before_anything_is_sent() {
     let seen = server.seen();
     assert!(seen.encrypted.is_empty());
     assert!(!String::from_utf8_lossy(&seen.clear).contains("somebody"));
+}
+
+#[test]
+fn a_copied_certificate_without_its_key_is_no_proof() {
+    let (certificate, _) = certificate_and_key();
+    let server = Server::start_with(USE_CREDSSP, impostor_config(certificate));
+    let error = fetch_certificate("127.0.0.1", server.port, TIMEOUT).unwrap_err();
+    assert!(!matches!(error, RdpError::UnknownCertificate { .. }), "{error:?}");
+    assert!(server.seen().encrypted.is_empty());
+}
+
+/// Row D: only the trusted machine gets a login. One that then hangs up
+/// without a word may have refused the password, so that is no lost
+/// connection, which would be tried again.
+#[test]
+fn a_trusted_machine_gets_the_login_and_may_break_it_off() {
+    let config = tls_config();
+    let server = Server::start_with(USE_CREDSSP, Arc::clone(&config));
+    let fingerprint = fetch_certificate("127.0.0.1", server.port, TIMEOUT).unwrap();
+    server.seen();
+    let server = Server::start_with(USE_CREDSSP, config);
+    let error = error_of(target(server.port, Some(fingerprint)));
+    assert!(matches!(error, RdpError::LoginBrokeOff(_)), "{error:?}");
+    assert!(!server.seen().encrypted.is_empty());
 }
 
 #[test]
