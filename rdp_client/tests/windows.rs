@@ -235,11 +235,15 @@ fn a_second_connection_takes_over() {
 /// Keeps every line in memory; nothing is printed.
 struct Lines(Mutex<Vec<String>>);
 
+/// As in the app: everything but the lines it drops.
 impl log::Log for Lines {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
     }
     fn log(&self, record: &log::Record) {
+        if record.level() > log::Level::Info && rdp_client::is_login_target(record.target()) {
+            return;
+        }
         let line = format!("{} {} {}", record.level(), record.target(), record.args());
         self.0.lock().unwrap().push(line);
     }

@@ -16,7 +16,7 @@ mod certificate;
 mod driver;
 mod error;
 mod input;
-mod quiet_login;
+mod login_log;
 mod timer_precision;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +31,7 @@ use remote_input::InputSlot;
 use tokio::sync::watch;
 
 pub use certificate::fetch_certificate;
+pub use login_log::is_login_target;
 pub use error::{EndReason, LoginRefusal, RdpError};
 
 /// How long [`RdpProvider::next_frame_rgba`] waits before reporting "no

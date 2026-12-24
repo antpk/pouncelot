@@ -7,7 +7,7 @@
 
 use pouncelot_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
-    SpiceConfig, SpiceIncusConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
+    RdpConfig, SpiceConfig, SpiceIncusConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -341,7 +341,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             SourceKind::Capture => {}
             // Network feeds never use a serial port: GameStream input goes
             // over the stream, VNC and SPICE input over their connections.
-            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
+            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
             continue;
@@ -360,7 +360,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             }
             match other.kind() {
                 SourceKind::Capture => {}
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => continue,
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
                 continue;
@@ -453,6 +453,19 @@ pub fn new_spice_source(host: &str, port: u16, existing: &[String]) -> Option<Co
         port: Some(port),
         ..Default::default()
     });
+    Some(device)
+}
+
+/// Build a new RDP source: trims the host, refuses an empty one. The user
+/// name and the certificate come from the editor.
+pub fn new_rdp_source(host: &str, port: u16, existing: &[String]) -> Option<ConfigDevice> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(host, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.rdp = Some(RdpConfig { host: host.to_string(), port, ..Default::default() });
     Some(device)
 }
 
@@ -1102,6 +1115,8 @@ enum KvmBlockKind {
     Vnc,
     /// SPICE feed: input goes over the SPICE connection (story 10.5).
     Spice,
+    /// RDP feed: input goes over the RDP connection.
+    Rdp,
 }
 
 /// Render the KVM forwarding block for one source. Returns true when the
@@ -1120,6 +1135,7 @@ pub fn render_kvm_block(
         SourceKind::GameStream(_) => KvmBlockKind::Stream,
         SourceKind::Vnc(_) => KvmBlockKind::Vnc,
         SourceKind::Spice(_) => KvmBlockKind::Spice,
+        SourceKind::Rdp(_) => KvmBlockKind::Rdp,
     };
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
@@ -1141,13 +1157,14 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     }
 
-    if matches!(kvm_kind, KvmBlockKind::Stream | KvmBlockKind::Vnc | KvmBlockKind::Spice) {
+    if kvm_kind != KvmBlockKind::Serial {
         // Network feeds (stories 9.3 and 10.5): input goes over the
         // network, no serial port, baud or mouse mode — but the toggle
         // gesture still gates forwarding.
         let text = match kvm_kind {
             KvmBlockKind::Vnc => "Input goes over the VNC connection; no serial port needed",
             KvmBlockKind::Spice => "Input goes over the SPICE connection; no serial port needed",
+            KvmBlockKind::Rdp => "Input goes over the RDP connection; no serial port needed",
             // Stream (Serial is guarded out above): over the stream.
             _ => "Input goes over the stream; no serial port needed",
         };
@@ -1353,7 +1370,7 @@ fn kvm_overview_rows(devices: &[ConfigDevice]) -> Vec<(&str, String, String, Str
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
                 // VNC and SPICE input go over the connection (stories 9.3
                 // and 10.5).
-                SourceKind::Vnc(_) | SourceKind::Spice(_) => "network".to_string(),
+                SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => "network".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()

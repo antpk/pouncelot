@@ -25,6 +25,8 @@ pub enum SourceTag {
     Vnc,
     /// Network SPICE host (`spice`).
     Spice,
+    /// A Windows machine (`rdp`).
+    Rdp,
     /// The screen of a VM on an Incus server (`spice.incus`).
     Incus,
 }
@@ -36,6 +38,7 @@ impl SourceTag {
             SourceTag::Remote => "Remote",
             SourceTag::Vnc => "VNC",
             SourceTag::Spice => "SPICE",
+            SourceTag::Rdp => "RDP",
             SourceTag::Incus => "Incus",
         }
     }
@@ -48,6 +51,7 @@ pub fn tag(device: &ConfigDevice) -> SourceTag {
         SourceKind::Vnc(_) => SourceTag::Vnc,
         SourceKind::Spice(spice) if spice.incus.is_some() => SourceTag::Incus,
         SourceKind::Spice(_) => SourceTag::Spice,
+        SourceKind::Rdp(_) => SourceTag::Rdp,
     }
 }
 

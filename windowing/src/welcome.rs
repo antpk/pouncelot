@@ -6,7 +6,7 @@
 //! worker thread via [`crate::source_editor::PickerCache`] — never on the
 //! winit render thread.
 
-use crate::source_editor::{new_remote_source, new_spice_source, new_vnc_source, PickerCache};
+use crate::source_editor::{new_rdp_source, new_remote_source, new_spice_source, new_vnc_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
 use log::warn;
 use pouncelot_config::{AppConfig, ConfigDevice};
@@ -19,11 +19,12 @@ const DEFAULT_VNC_PORT: u16 = 5900;
 const DEFAULT_SPICE_PORT: u16 = 5900;
 
 /// The kinds offered in the add-remote row, in display order.
-fn remote_kinds() -> [WelcomeRemoteKind; 3] {
+fn remote_kinds() -> [WelcomeRemoteKind; 4] {
     [
         WelcomeRemoteKind::GameStream,
         WelcomeRemoteKind::Vnc,
         WelcomeRemoteKind::Spice,
+        WelcomeRemoteKind::Rdp,
     ]
 }
 
@@ -33,6 +34,7 @@ fn remote_kind_label(kind: WelcomeRemoteKind) -> &'static str {
         WelcomeRemoteKind::GameStream => "Sunshine / GameStream",
         WelcomeRemoteKind::Vnc => "VNC",
         WelcomeRemoteKind::Spice => "SPICE",
+        WelcomeRemoteKind::Rdp => "Windows (RDP)",
     }
 }
 
@@ -42,6 +44,7 @@ fn default_port_for(kind: WelcomeRemoteKind) -> u16 {
         WelcomeRemoteKind::GameStream => DEFAULT_GAMESTREAM_PORT,
         WelcomeRemoteKind::Vnc => DEFAULT_VNC_PORT,
         WelcomeRemoteKind::Spice => DEFAULT_SPICE_PORT,
+        WelcomeRemoteKind::Rdp => crate::rdp_editor::DEFAULT_RDP_PORT,
     }
 }
 
@@ -52,6 +55,7 @@ fn port_range_for(kind: WelcomeRemoteKind) -> (u16, u16) {
         WelcomeRemoteKind::GameStream => (6, 65535),
         WelcomeRemoteKind::Vnc => (1, 65535),
         WelcomeRemoteKind::Spice => (1, 65535),
+        WelcomeRemoteKind::Rdp => (1, 65535),
     }
 }
 
@@ -141,6 +145,7 @@ pub enum WelcomeRemoteKind {
     Vnc,
     /// SPICE (story 10, task 3d, row F4).
     Spice,
+    Rdp,
 }
 
 /// One manually added remote PC.
@@ -365,6 +370,7 @@ impl WelcomeScreen {
                 }
                 WelcomeRemoteKind::Vnc => new_vnc_source(&remote.host, remote.port, &names),
                 WelcomeRemoteKind::Spice => new_spice_source(&remote.host, remote.port, &names),
+                WelcomeRemoteKind::Rdp => new_rdp_source(&remote.host, remote.port, &names),
             };
             if let Some(device) = device {
                 names.push(device.name.clone());

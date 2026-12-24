@@ -31,7 +31,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use remote_input::{RemoteInput, InputRegistry};
     use crate::driver_feed::TEST_SETTINGS_FOLDER;
-    use crate::test_support::{TestFeed, TestLoop};
+    use crate::test_support::{SettingsFolder, TestFeed, TestLoop};
 
     /// The standard RFB 3.8 version string.
     const VERSION: &[u8; 12] = b"RFB 003.008\n";
@@ -547,48 +547,13 @@ mod tests {
     // Story 9.2 review P: the password-save retry at capture-loop level
     // ------------------------------------------------------------------
 
-    /// The variables that move the settings folder: the first on Linux, the
-    /// second elsewhere.
-    const FOLDER_VARS: [&str; 2] = ["XDG_CONFIG_HOME", "POUNCELOT_HOME"];
-
-    /// Restores [`FOLDER_VARS`] when the test ends (even on panic): the
-    /// file secret store resolves through them, and the variables are
-    /// process-wide (tests run single-threaded).
-    struct XdgGuard {
-        saved: [Option<std::ffi::OsString>; 2],
-    }
-
-    impl XdgGuard {
-        /// Point the settings folder at `dir` for the duration.
-        fn set(dir: &std::path::Path) -> Self {
-            let saved = FOLDER_VARS.map(|name| std::env::var_os(name));
-            for name in FOLDER_VARS {
-                std::env::set_var(name, dir);
-            }
-            TEST_SETTINGS_FOLDER.store(true, Ordering::SeqCst);
-            Self { saved }
-        }
-    }
-
-    impl Drop for XdgGuard {
-        fn drop(&mut self) {
-            TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
-            for (name, saved) in FOLDER_VARS.iter().zip(&self.saved) {
-                match saved {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn the_file_store_is_empty_until_the_settings_folder_is_moved() {
         use pouncelot_config::SecretStoreKind::File;
         let load = || crate::driver_feed::load_stored_password(File, "review-11").expect("load");
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
         device_manager::SecretStore::new(File)
             .and_then(|store| store.save("review-11", &device_manager::Password::new("secret")))
             .expect("save");
@@ -670,7 +635,7 @@ mod tests {
         // The file store resolves through $XDG_CONFIG_HOME: point it at a
         // temp dir so the test never touches the real config directory.
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
 
         // 1. The fake server: no auth, 64x48, one known picture.
         let pixels = pattern(64, 48);
@@ -741,7 +706,7 @@ mod tests {
     #[test]
     fn a_password_saved_during_a_refused_login_is_tried() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
         let auth = Auth::VncAuth { accept: Arc::new(AtomicBool::new(false)) };
         let server = FakeServer::start_with_auth(64, 48, pattern(64, 48), auth);
         let store = pouncelot_config::SecretStoreKind::File;
@@ -780,7 +745,7 @@ mod tests {
     #[test]
     fn password_save_signal_retries_a_feed_parked_on_a_refused_login() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
 
         // 1. The server refuses VNC auth until the test says otherwise.
         let accept = Arc::new(AtomicBool::new(false));
@@ -890,7 +855,7 @@ mod tests {
     #[test]
     fn e5b_config_and_password_saves_in_either_order_connect_only_after_the_second() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
         let pixels = pattern(64, 48);
 
         // ---- Order A: the config save lands first ------------------------

@@ -35,6 +35,8 @@ pub mod vnc_editor;
 pub mod password_editor;
 pub mod ca_check;
 pub mod spice_editor;
+pub mod rdp_editor;
+pub mod certificate_check;
 pub mod incus_picker;
 pub mod vnc_keysym;
 pub mod pc_scancode;

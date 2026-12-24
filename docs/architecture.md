@@ -19,7 +19,7 @@ The capture thread and the main thread are joined by a channel with room for one
 
 ![GameStream, NV12 and YUYV become separate brightness and colour and a shader turns them into RGB. VNC, SPICE, Incus and other card formats arrive as RGBA.](../assets/diagram-picture.svg)
 
-- **VNC, SPICE and Incus** deliver RGBA8 pictures directly (`next_frame_rgba`).
+- **VNC, SPICE, Incus and RDP** deliver RGBA8 pictures directly (`next_frame_rgba`).
 - **GameStream and NV12 cards** deliver Y and UV planes. **YUYV cards** are split into the same planes without `swscale`. The WGSL fragment shader turns both into RGB.
 - **Other card formats** are converted on the processor with `swscale`.
 
@@ -27,7 +27,7 @@ The capture thread and the main thread are joined by a channel with room for one
 
 ![Input goes from the window to an input sink and from there, depending on the source, to the other computer.](../assets/diagram-control.svg)
 
-The window talks to every kind of target through one trait, `InputSink` (`windowing/src/input_sink.rs`). None of its calls wait. VNC and SPICE share the queue in `remote_input`.
+The window talks to every kind of target through one trait, `InputSink` (`windowing/src/input_sink.rs`). None of its calls wait. VNC, SPICE and RDP share the queue in `remote_input`.
 
 ## Crates
 
@@ -44,8 +44,9 @@ The window talks to every kind of target through one trait, `InputSink` (`window
 | `moonlight_sys` | Raw FFI bindings to the vendored `moonlight-common-c` submodule (built via CMake). |
 | `pouncelot-config` | Shared configuration structs, defaults and validation rules. |
 | `pouncelot-types` | Shared `BufferPool`, `FrameHandle` and `PoolBuffer` types. |
-| `remote_input` | Synchronous window-to-driver input channel registry shared by VNC and SPICE sources. |
+| `remote_input` | Synchronous window-to-driver input channel registry shared by VNC, SPICE and RDP sources. |
 | `spice_client` | SPICE source driver built on `spice-client-glib` (runs GLib on its own thread). |
+| `rdp_client` | RDP source driver built on the IronRDP crates, one connection per thread. |
 | `vnc_client` | VNC source driver (uses `vnc-rs`) running one connection per thread. |
 | `windowing` | `winit` window, `wgpu` renderer (GPU YUV shader + `Rgba8Unorm`), `egui` overlay, settings panel, welcome screen, hotkeys and gestures. |
 
@@ -74,6 +75,7 @@ pouncelot/
 ├── pouncelot-types/            # BufferPool, FrameHandle, PoolBuffer
 ├── remote_input/               # Window-to-driver input registry
 ├── spice_client/               # SPICE driver (spice-client-glib)
+├── rdp_client/                 # RDP driver (IronRDP)
 ├── vnc_client/                 # VNC driver (vnc-rs)
 ├── windowing/                  # winit + wgpu + egui UI, settings, welcome screen
 ├── scripts/                    # Packaging, cross-build and SSH test scripts

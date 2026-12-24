@@ -9,9 +9,10 @@ cd "$(dirname "$0")/.."
 # The config itself, its validation, the editors and labels, and the one list
 # of drivers.
 kinds='^(pouncelot-config/src/|device_manager/src/config\.rs|windowing/src/(settings_panel|source_editor|sources_list)\.rs|cli_interface/src/(drivers|[a-z]+_feed)\.rs)'
-# The parts of a driver, their tests, pairing (the command and the panel) and
+# The parts of a driver, their tests, pairing (the command and the panel), the
+# check of a certificate and
 # the Incus list in the settings.
-crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start|[a-z]+_e2e|main)\.rs|windowing/src/(gamestream_sink|incus_picker|remote_editor|settings_panel|window|vnc_keysym)\.rs)'
+crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start|[a-z]+_e2e|main)\.rs|windowing/src/(certificate_check|gamestream_sink|incus_picker|remote_editor|settings_panel|window|vnc_keysym)\.rs)'
 
 failed=0
 check() { # what to look for, files where it is fine, what to say

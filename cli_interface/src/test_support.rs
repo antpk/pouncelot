@@ -18,7 +18,7 @@ use crate::capture_loop::{
     create_capture_for_feed, forget_sent, open_network_source, sent_to, spawn_capture_thread,
     LatestFrameSender, Opened, Sent, Shared, WindowProxy,
 };
-use crate::driver_feed::DriverFeedAction;
+use crate::driver_feed::{DriverFeedAction, TEST_SETTINGS_FOLDER};
 use crate::source_driver::{DriverFactory, News, OpenContext, SourceDriver};
 
 /// A window that does not exist: publishing to it does nothing.
@@ -183,5 +183,40 @@ impl TestLoop {
     pub(crate) fn stop(self) {
         drop(self.stop);
         self.thread.join().expect("the capture thread ends cleanly");
+    }
+}
+
+/// The variables that move the settings folder: the first on Linux, the
+/// second elsewhere.
+const FOLDER_VARS: [&str; 2] = ["XDG_CONFIG_HOME", "POUNCELOT_HOME"];
+
+/// Restores [`FOLDER_VARS`] when the test ends (even on panic): the
+/// file secret store resolves through them, and the variables are
+/// process-wide (tests run single-threaded).
+pub(crate) struct SettingsFolder {
+    saved: [Option<std::ffi::OsString>; 2],
+}
+
+impl SettingsFolder {
+    /// Point the settings folder at `dir` for the duration.
+    pub(crate) fn set(dir: &std::path::Path) -> Self {
+        let saved = FOLDER_VARS.map(|name| std::env::var_os(name));
+        for name in FOLDER_VARS {
+            std::env::set_var(name, dir);
+        }
+        TEST_SETTINGS_FOLDER.store(true, Ordering::SeqCst);
+        Self { saved }
+    }
+}
+
+impl Drop for SettingsFolder {
+    fn drop(&mut self) {
+        TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
+        for (name, saved) in FOLDER_VARS.iter().zip(&self.saved) {
+            match saved {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 }

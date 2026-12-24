@@ -20,7 +20,7 @@ pub(crate) const REASON_CONNECTION_LOST: &str = "the connection was lost";
 // connection or protocol as the retry reason of a dead session.
 pub(crate) const REASON_PROTOCOL: &str = "the host sent an invalid protocol response";
 const REASON_SCREEN_TOO_LARGE: &str = "the host's screen size is not supported";
-const REASON_UNSUPPORTED: &str = "the server uses something Pouncelot cannot show";
+pub(crate) const REASON_UNSUPPORTED: &str = "the server uses something Pouncelot cannot show";
 const REASON_STORE_UNAVAILABLE: &str = "the password store is unavailable";
 
 /// What the capture thread does when a VNC feed cannot deliver video:
@@ -324,6 +324,11 @@ pub fn load_password_fallback(
 #[cfg(test)]
 pub static TEST_SETTINGS_FOLDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A password for one source id that only exists in memory: for tests with a
+/// real login, which must not end up in a file.
+#[cfg(test)]
+pub(crate) static TEST_PASSWORD: std::sync::Mutex<Option<(&str, Password)>> = std::sync::Mutex::new(None);
+
 /// The password for `id` in the real `kind` store. In this crate's tests the
 /// system's own store is always empty, and so is the file store until a test
 /// moves the settings folder: no test can reach the user's passwords.
@@ -331,6 +336,12 @@ pub fn load_stored_password(
     kind: SecretStoreKind,
     id: &str,
 ) -> Result<Option<Password>, SecretError> {
+    #[cfg(test)]
+    if let Some((_, password)) =
+        TEST_PASSWORD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(own, _)| *own == id)
+    {
+        return Ok(Some(Password::new(password.expose())));
+    }
     #[cfg(test)]
     if kind == SecretStoreKind::Keyring || !TEST_SETTINGS_FOLDER.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);

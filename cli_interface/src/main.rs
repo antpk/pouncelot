@@ -71,6 +71,7 @@ mod drivers;
 mod gamestream_feed;
 mod vnc_feed;
 mod spice_feed;
+mod rdp_feed;
 mod network_feed;
 mod driver_feed;
 mod incus_feed;
@@ -82,6 +83,8 @@ mod test_support;
 mod loop_tests;
 #[cfg(test)]
 mod vnc_e2e;
+#[cfg(test)]
+mod rdp_e2e;
 #[cfg(test)]
 mod spice_start;
 #[cfg(test)]
@@ -435,17 +438,19 @@ fn run_pair(args: &[String]) -> i32 {
     }
 }
 
-/// True for a tungstenite target at a level below Info; targets below
-/// count with "::" (task 1d-3).
+/// True for a line below Info from a library that writes secrets there:
+/// tungstenite (task 1d-3) and the RDP login. Targets below a library count
+/// with "::".
 fn quiet(target: &str, level: log::Level) -> bool {
     let tungstenite = target == "tungstenite"
         || target == "tokio_tungstenite"
         || target.starts_with("tungstenite::")
         || target.starts_with("tokio_tungstenite::");
-    tungstenite && matches!(level, log::Level::Debug | log::Level::Trace)
+    (tungstenite || rdp_client::is_login_target(target))
+        && matches!(level, log::Level::Debug | log::Level::Trace)
 }
 
-/// A logger that drops the records `quiet` flags, so a console secret
+/// A logger that drops the records `quiet` flags, so a secret
 /// never reaches the log whatever RUST_LOG says (task 1d-3).
 struct QuietLogger {
     inner: env_logger::Logger,
@@ -1434,6 +1439,8 @@ mod tests {
             ("tokio_tungstenite::client_async", log::Level::Debug, true),
             ("tungstenite_other", log::Level::Trace, false),
             ("tokio_tungstenite_x", log::Level::Trace, false),
+            ("sspi::credssp", log::Level::Trace, true),
+            ("sspi::credssp", log::Level::Info, false),
             ("other", log::Level::Trace, false),
         ];
         for (target, level, expected) in rows {

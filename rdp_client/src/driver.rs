@@ -42,7 +42,6 @@ use tokio_rustls::client::TlsStream;
 use crate::certificate::{check, no_answer, secure};
 use crate::error::{describe, from_connector, from_error_info, from_io, EndReason, Phase, RdpError};
 use crate::input::{Batch, Translator};
-use crate::quiet_login::QuietLogin;
 use crate::{arrow, Frame, RdpErrorHandle, RdpTarget};
 
 /// Until the connection is encrypted.
@@ -261,7 +260,6 @@ async fn log_in(target: RdpTarget) -> Result<(Reader, Writer, ConnectionResult),
             .unwrap_or_else(|_| Err(no_answer(&target.host, target.port, SECURE_TIMEOUT)))?;
     check(&secured.fingerprint, target.certificate.as_deref())?;
 
-    let _quiet = QuietLogin::start();
     // The library takes plain strings and keeps them for the login.
     connector.config.credentials = Credentials::UsernamePassword {
         username: target.user,

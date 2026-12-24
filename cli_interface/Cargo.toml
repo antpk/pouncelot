@@ -34,6 +34,8 @@ vnc_client = { path = "../vnc_client" }
 # SPICE network feeds (story 10): the driver, provider and error handle
 # the capture thread wires in main.rs (task 2b).
 spice_client = { path = "../spice_client" }
+# RDP network feeds (story 11.2).
+rdp_client = { path = "../rdp_client" }
 # Incus sources: the API errors the capture thread decides on.
 incus_client = { path = "../incus_client" }
 # Network-feed wiring (story 3): the IDR-recovery closure calls

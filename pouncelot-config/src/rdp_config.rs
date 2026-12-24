@@ -11,7 +11,8 @@ use crate::TargetResolution;
 pub struct RdpConfig {
     pub host: String,
     pub port: u16,
-    /// The account's name; Windows wants one before it shows anything.
+    /// The account's name. Empty in a new source, which asks for it when it
+    /// starts; Windows shows nothing without one.
     pub user: String,
     /// The Windows domain of the account, for company networks.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,9 +47,6 @@ impl RdpConfig {
         }
         if self.port == 0 {
             errors.push("port must be between 1 and 65535".to_string());
-        }
-        if self.user.trim().is_empty() {
-            errors.push("user must not be empty".to_string());
         }
         // The limits of the protocol.
         let sizes = 200..=8192;
@@ -105,7 +103,7 @@ mod tests {
         let size = |width, height| TargetResolution { width, height };
         let rows = [
             (valid(), vec![]),
-            (RdpConfig::default(), vec!["host", "user"]),
+            (RdpConfig::default(), vec!["host"]),
             (RdpConfig { host: " ".into(), port: 0, ..valid() }, vec!["host", "port"]),
             (RdpConfig { resolution: size(199, 1080), ..valid() }, vec!["resolution"]),
             (RdpConfig { resolution: size(1920, 8193), ..valid() }, vec!["resolution"]),

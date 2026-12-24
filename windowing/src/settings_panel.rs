@@ -104,10 +104,12 @@ enum SourceEditorKind {
     Vnc,
     /// SPICE network feed (story 10, task 3b).
     Spice,
+    /// A Windows machine over RDP.
+    Rdp,
 }
 
 /// Whether the editor for this kind renders the shared password section
-/// (VNC and SPICE do). Exhaustive on the kind, so a new source kind cannot
+/// (VNC, SPICE and RDP do). Exhaustive on the kind, so a new source kind cannot
 /// be forgotten — review C tracks the passwords these kinds save.
 fn has_password_section(kind: SourceEditorKind) -> bool {
     match kind {
@@ -115,6 +117,7 @@ fn has_password_section(kind: SourceEditorKind) -> bool {
         SourceEditorKind::Remote => false,
         SourceEditorKind::Vnc => true,
         SourceEditorKind::Spice => true,
+        SourceEditorKind::Rdp => true,
     }
 }
 
@@ -182,6 +185,9 @@ pub struct SettingsPanel {
     /// shown under the CA field. The file itself is checked on a worker
     /// thread, never on the event loop (INV-1).
     ca: crate::ca_check::CaChecker,
+    /// The certificate question of the RDP editor, asked on a thread of its
+    /// own (INV-1).
+    certificate: crate::certificate_check::CertificateCheck,
     /// The VM list of the add chooser's Incus tab.
     incus: IncusPicker,
     /// Fire-and-forget password removals for removed sources
@@ -406,6 +412,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -508,6 +515,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         self.close_add_chooser();
         self.sections.cancel();
         self.confirming = false;
@@ -607,6 +615,7 @@ impl SettingsPanel {
         self.editor_ui = Default::default();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         // K3: the whole list was replaced — a paste in flight must not land.
         self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
@@ -658,6 +667,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         // K3: the list reverted to the original — a paste in flight must not
         // land in whatever row number the edit had moved things to.
@@ -1139,6 +1149,7 @@ pub enum AddChooserTab {
     RemotePc,
     Vnc,
     Spice,
+    Rdp,
     Incus,
 }
 
@@ -1162,6 +1173,10 @@ pub struct AddChooser {
     spice_host: String,
     /// Port buffer of the SPICE tab (starts at the standard SPICE port).
     spice_port: u16,
+    /// Host buffer of the Windows tab.
+    rdp_host: String,
+    /// Port buffer of the Windows tab.
+    rdp_port: u16,
     /// Highlighted VM of the Incus tab: remote, project, instance.
     selected_vm: Option<(String, String, String)>,
 }
@@ -1177,6 +1192,8 @@ impl Default for AddChooser {
             vnc_port: crate::vnc_editor::DEFAULT_VNC_PORT,
             spice_host: String::new(),
             spice_port: crate::spice_editor::DEFAULT_SPICE_PORT,
+            rdp_host: String::new(),
+            rdp_port: crate::rdp_editor::DEFAULT_RDP_PORT,
             selected_vm: None,
         }
     }
@@ -1492,6 +1509,12 @@ impl SettingsPanel {
                     None => return,
                 }
             }
+            AddChooserTab::Rdp => {
+                match crate::source_editor::new_rdp_source(&chooser.rdp_host, chooser.rdp_port, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
             AddChooserTab::Incus => {
                 let Some(vm) = chooser.selected_vm.as_ref() else {
                     return;
@@ -1522,6 +1545,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         self.incus.mark_added(&self.working.devices);
         // K3: the list changed — a paste in flight must not land in another
         // source (removing, moving, duplicating or undoing a row shifts the
@@ -1844,6 +1868,7 @@ impl SettingsPanel {
             SourceKind::GameStream(_) => SourceEditorKind::Remote,
             SourceKind::Vnc(_) => SourceEditorKind::Vnc,
             SourceKind::Spice(_) => SourceEditorKind::Spice,
+            SourceKind::Rdp(_) => SourceEditorKind::Rdp,
         };
         let avail_height = ui.available_height();
         let mut changed = false;
@@ -1856,6 +1881,7 @@ impl SettingsPanel {
             remote,
             password,
             ca,
+            certificate,
             ..
         } = self;
         let dev = &mut working.devices[index];
@@ -1895,6 +1921,17 @@ impl SettingsPanel {
                             &mut working.secrets.store,
                             password,
                             ca,
+                        );
+                    }
+                    SourceEditorKind::Rdp => {
+                        changed |= crate::rdp_editor::render_rdp_editor(
+                            ui,
+                            s,
+                            index,
+                            dev,
+                            &mut working.secrets.store,
+                            password,
+                            certificate,
                         );
                     }
                 }
@@ -1950,6 +1987,7 @@ impl SettingsPanel {
                 (AddChooserTab::RemotePc, "Remote PC"),
                 (AddChooserTab::Vnc, "VNC"),
                 (AddChooserTab::Spice, "SPICE"),
+                (AddChooserTab::Rdp, "Windows (RDP)"),
                 (AddChooserTab::Incus, "Incus VM"),
             ] {
                 let active = self
@@ -2152,6 +2190,45 @@ impl SettingsPanel {
             }
         }
 
+        let on_rdp_tab = self
+            .sources
+            .adding
+            .as_ref()
+            .is_some_and(|chooser| chooser.tab == AddChooserTab::Rdp);
+        if on_rdp_tab {
+            let mut rdp_host = String::new();
+            let mut rdp_port = crate::rdp_editor::DEFAULT_RDP_PORT;
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                rdp_host = std::mem::take(&mut chooser.rdp_host);
+                rdp_port = chooser.rdp_port;
+            }
+            egui::Grid::new("settings-add-rdp")
+                .num_columns(2)
+                .spacing([12.0 * s, 8.0 * s])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Host").size(18.0 * s));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut rdp_host)
+                            .id(egui::Id::new("settings-add-rdp-host"))
+                            .hint_text("hostname or IP")
+                            .desired_width(320.0 * s),
+                    );
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Port").size(18.0 * s));
+                    ui.add(
+                        egui::DragValue::new(&mut rdp_port)
+                            .range(1..=65535)
+                            .speed(1.0)
+                            .prefix(" "),
+                    );
+                    ui.end_row();
+                });
+            if let Some(chooser) = self.sources.adding.as_mut() {
+                chooser.rdp_host = rdp_host;
+                chooser.rdp_port = rdp_port;
+            }
+        }
+
         let on_incus_tab = self
             .sources
             .adding
@@ -2231,6 +2308,7 @@ impl SettingsPanel {
                 AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
                 AddChooserTab::Vnc => !chooser.vnc_host.trim().is_empty(),
                 AddChooserTab::Spice => !chooser.spice_host.trim().is_empty(),
+                AddChooserTab::Rdp => !chooser.rdp_host.trim().is_empty(),
                 AddChooserTab::Incus => {
                     chooser.selected_vm.as_ref().is_some_and(|vm| self.vm_addable(vm))
                 }
@@ -3251,6 +3329,26 @@ mod tests {
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");
+    }
+
+    #[test]
+    fn chooser_adds_a_windows_machine_and_refuses_empty_host() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Rdp));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.rdp_host = " Office ".to_string();
+            assert_eq!(chooser.rdp_port, 3389);
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        let added = &panel.working().devices[3];
+        let rdp = added.rdp.as_ref().expect("rdp block");
+        assert_eq!((added.name.as_str(), rdp.host.as_str(), rdp.port), ("Office", "Office", 3389));
+        assert_eq!(rdp.certificate, None, "nothing is trusted unasked");
+        assert!(panel.errors().is_empty(), "it does not block saving other changes");
+        assert!(has_password_section(SourceEditorKind::Rdp));
     }
 
     // Story 10, task 3b: the chooser grows a SPICE tab beside Capture

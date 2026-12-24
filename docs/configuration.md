@@ -4,7 +4,7 @@
 
 The easiest way to configure Pouncelot is in the app itself:
 
-1. Start Pouncelot with no config file. The **welcome screen** lets you tick detected capture cards and add remote PCs (Sunshine/GameStream, VNC or SPICE). Click **Save and start** to write `config.yaml` and restart.
+1. Start Pouncelot with no config file. The **welcome screen** lets you tick detected capture cards and add remote PCs (Sunshine/GameStream, VNC, SPICE or Windows). Click **Save and start** to write `config.yaml` and restart.
 2. Press **`F12`** (or click **Settings** on the top bar) anytime to add, edit, disable or remove sources and adjust global options.
 
 If you prefer editing YAML by hand:
@@ -43,7 +43,7 @@ All fields have defaults unless marked required. Most sections reject unknown fi
 
 ### `devices`
 
-Every entry needs a unique (case-sensitive) `name` and **exactly one** source: `by_id`, `gamestream`, `vnc` or `spice`.
+Every entry needs a unique (case-sensitive) `name` and **exactly one** source: `by_id`, `gamestream`, `vnc`, `spice` or `rdp`.
 
 Common fields:
 
@@ -105,6 +105,17 @@ Common fields:
 | `incus` | object | none | `{ remote, project, instance }` (`project` defaults to `"default"`). Cannot be combined with `host`, `port`, `tls_port`, `ca_file` or `login`. |
 
 \* Not used when `incus` is set.
+
+**`rdp`:** (passwords are never stored in YAML; save them in **Settings > Sources**)
+
+| Field | Type | Default | Allowed values / notes |
+|---|---|---|---|
+| `host` | string | required | Hostname or IP address |
+| `port` | int | `3389` | `1`–`65535` |
+| `user` | string | `""` | Windows account name; Pouncelot asks for it before it connects |
+| `domain` | string | none | Only in company networks |
+| `resolution` | object | `{ width: 1920, height: 1080 }` | Desktop size to ask for, `200`–`8192` each; the machine may choose another one |
+| `certificate` | string | none | `sha256:` and 64 hex digits. Written by **Trust this certificate** in **Settings > Sources**; without it nothing is sent to the machine |
 
 **`kvm` (per device):**
 
