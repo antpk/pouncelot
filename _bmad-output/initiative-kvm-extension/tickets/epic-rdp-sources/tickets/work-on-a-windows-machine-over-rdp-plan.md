@@ -101,6 +101,7 @@ Known limits: a picture can be half updated for a moment; no input on servers wi
 ## Review Triage Log
 
 - 2026-12-24, Gemini Helium and Opus, separately: no way found to send a login before the certificate is trusted. Fixed: a login that breaks off without a reason is not repeated (it could lock the account), desktops over 8192 are refused, keys are flushed through TLS at once, a dead address leaves time for the next one, no input after a server withdraws it, the notice of row L, and tests for a copied certificate, the first login and row G. Left: the library's missing memory limits, to report upstream.
+- 2026-12-24, Qwen, the settings page and the adapter: after a change of the address the page still said "Trusted" for the old machine's certificate. Fixed: a new address starts without a trusted certificate. Threads, saving and parking found fine.
 
 ## Design Notes
 

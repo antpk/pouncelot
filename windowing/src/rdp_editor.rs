@@ -66,18 +66,28 @@ pub fn render_rdp_editor(
     let Some(rdp) = dev.rdp.as_mut() else {
         return false;
     };
-    check.sync(index, &rdp.host, rdp.port);
     if editor.is_busy() || *check.state() == CertificateState::Asking {
         // Results arrive on a channel; repaint so they show without input.
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
     crate::settings_sections::apply_form_style(ui, s);
+    let before = (rdp.host.clone(), rdp.port);
     let mut changed = render_connection(ui, s, rdp);
+    forget_other_machine(rdp, &before);
+    check.sync(index, &rdp.host, rdp.port);
     changed |= render_certificate(ui, s, index, rdp, check);
     changed |= render_password_section(ui, s, dev, store, editor, true);
     ui.add_space(6.0 * s);
     ui.label(RichText::new(LOCK_TEXT).size(16.0 * s).color(OVERLAY_TEXT_DIM));
     changed
+}
+
+/// Trust belongs to one machine: after a change of the address, the
+/// certificate of the machine there has to be checked again.
+fn forget_other_machine(rdp: &mut RdpConfig, before: &(String, u16)) {
+    if (rdp.host.trim(), rdp.port) != (before.0.trim(), before.1) {
+        rdp.certificate = None;
+    }
 }
 
 fn render_connection(ui: &mut egui::Ui, s: f32, rdp: &mut RdpConfig) -> bool {
@@ -170,6 +180,21 @@ mod tests {
         for (trusted, state, line, offered) in rows {
             let (text, _, accepts) = certificate_line(trusted, &state);
             assert_eq!((text.as_str(), accepts.as_deref()), (line, offered), "{trusted:?} {state:?}");
+        }
+    }
+
+    #[test]
+    fn trust_does_not_move_to_another_address() {
+        let trusted = RdpConfig {
+            host: "pc".to_string(),
+            certificate: Some("sha256:aa".to_string()),
+            ..Default::default()
+        };
+        let port = trusted.port;
+        for (host, before_port, kept) in [("pc", port, true), ("pc ", port, true), ("other", port, false), ("pc", 1, false)] {
+            let mut rdp = trusted.clone();
+            forget_other_machine(&mut rdp, &(host.to_string(), before_port));
+            assert_eq!(rdp.certificate.is_some(), kept, "{host}:{before_port}");
         }
     }
 
