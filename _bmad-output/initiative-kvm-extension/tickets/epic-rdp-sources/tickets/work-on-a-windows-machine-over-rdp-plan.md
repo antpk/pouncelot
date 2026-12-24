@@ -3,8 +3,8 @@ title: 'Work on a Windows machine over RDP'
 type: feature
 ticket: 2
 created: '2026-12-24'
-status: ready-for-dev
-baseline_revision: ''
+status: in-review
+baseline_revision: '700cc20'
 route: full
 route_source: auto
 risk: medium
@@ -70,11 +70,11 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-rdp-sour
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] 1. `rdp_client/` -- the crate: connect, certificate check, login, picture with pointer, input, end reasons, `fetch_certificate` for the editor; unit tests and an ignored test against a real machine -- ~1,200 lines, separate worktree, not for Qwen
-- [ ] 2. `pouncelot-config` -- `rdp` block (`host`, `port` 3389, `user`, `domain`, `resolution` 1920x1080, `certificate`), `SourceKind::Rdp`, `caps()`, slot key, validation, round-trip tests -- ~250
-- [ ] 3. `cli_interface/src/rdp_feed.rs`, `drivers.rs` -- the driver and the words for every end reason -- ~250
-- [ ] 4. `windowing` -- add tab, editor, certificate check and trust button, labels, lock notice -- ~450, two tasks
-- [ ] 5. End-to-end tests against the Windows VM; `make check-windows`, `check-macos`, `ci-local`; README and list of files changed outside the allowed places -- ~150
+- [x] 1. `rdp_client/` -- the crate: connect, certificate check, login, picture with pointer, input, end reasons, `fetch_certificate` for the editor; unit tests and an ignored test against a real machine -- ~1,200 lines, separate worktree, not for Qwen
+- [x] 2. `pouncelot-config` -- `rdp` block (`host`, `port` 3389, `user`, `domain`, `resolution` 1920x1080, `certificate`), `SourceKind::Rdp`, `caps()`, slot key, validation, round-trip tests -- ~250
+- [x] 3. `cli_interface/src/rdp_feed.rs`, `drivers.rs` -- the driver and the words for every end reason -- ~250
+- [x] 4. `windowing` -- add tab, editor, certificate check and trust button, labels, lock notice -- ~450, two tasks
+- [x] 5. End-to-end tests against the Windows VM; `make check-windows`, `check-macos`, `ci-local`; README and list of files changed outside the allowed places -- ~150
 
 **Acceptance Criteria:**
 - Every matrix row has a test, or a check against the real Windows machine noted below.
@@ -82,11 +82,25 @@ context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-rdp-sour
 
 ## Implementation Notes
 
+Changed outside the crate, config, editor and labels, `drivers.rs` and `rdp_feed.rs`:
+
+- `cli_interface/src/main.rs`: the debug lines of the login libraries are left out of the log, because they show the password.
+- `cli_interface/src/driver_feed.rs`: a constant made visible, and a test-only password that is never stored.
+- `windowing/src/renderer.rs`: an older bug. Ctrl+S ended the program on sources that deliver RGBA pictures.
+- `windowing/src/{window,kvm_manager,live_apply}.rs`, `device_manager/src/registry.rs`: only `rdp: None` in tests and one constructor.
+- `cli_interface/src/{test_support,vnc_e2e}.rs`: a test helper moved.
+
+Checked against the real Windows machine: rows A, B, D, E (keys and pointer), G (wrong password), H (connection cut and back, in the real program), I. Rows F, J, K and L have tests or were checked in the code only; buttons and wheel are tested without Windows. Row H with a key held down, and row C with the button in the editor, are for the owner's test.
+
+Known limits: a picture can be half updated for a moment; no input on servers without fast-path input; Num Lock and Caps Lock are not synchronised; no sound; about 13 s to notice a dead network; no memory limit in the library against a hostile server that was trusted.
+
 ## Plan Change Log
 
 - 2026-12-24: the owner asked to go on to RDP overnight and allowed the use of the Windows VM.
 
 ## Review Triage Log
+
+- 2026-12-24, Gemini Helium and Opus, separately: no way found to send a login before the certificate is trusted. Fixed: a login that breaks off without a reason is not repeated (it could lock the account), desktops over 8192 are refused, keys are flushed through TLS at once, a dead address leaves time for the next one, no input after a server withdraws it, the notice of row L, and tests for a copied certificate, the first login and row G. Left: the library's missing memory limits, to report upstream.
 
 ## Design Notes
 
