@@ -3,13 +3,13 @@ title: 'One interface for network sources'
 type: refactor
 ticket: 1
 created: '2026-12-23'
-status: in-progress
+status: in-review
 baseline_revision: 'ad9114dbb642c1ecc970817493c2f9e30abb5138'
 route: full
 route_source: auto
 risk: high
-review: ''
-review_source: ''
+review: quick
+review_source: pinned
 lenses_ran: []
 review_loop_iteration: 0
 context: [AGENTS.md, _bmad-output/initiative-kvm-extension/tickets/epic-rdp-sources/epic-rdp-sources.md, _bmad-output/initiative-kvm-extension/proposal-connection-source-plugins.md]
@@ -76,22 +76,22 @@ Line numbers are from before task 1.
 ## Tasks & Acceptance
 
 **Execution** (one at a time; estimates include tests):
-- [ ] 1. `cli_interface/src/capture_loop.rs` -- `main.rs:287-2709` moves there word for word, with the smallest `use` and visibility changes; checked with `git diff --color-moved` -- ~2,400 moved lines, 0 changed logic, by script
-- [ ] 2. `pouncelot-config/src/source_caps.rs` -- `SourceCaps`, `ConfigDevice::caps()`, and a table test for card, GameStream, VNC, SPICE, Incus -- 2 files, ~150 lines
-- [ ] 3. `windowing/src/live_apply.rs`, `capture_loop.rs` and `main.rs` (audio only), `device_manager/src/config.rs:213` -- ask `caps()` -- ~120
-- [ ] 4. `windowing/src/kvm_manager.rs`, `remote_sink.rs` -- `TargetKind::Slot { key, dialect }` replaces Vnc and Spice; `Protocol` becomes `InputDialect` -- ~200, mostly renames
-- [ ] 5. `windowing/src/feed_menu.rs`, `live_apply.rs`, `window.rs` -- `FeedKind` becomes card or network with an optional address and codec; endpoint identity and address come from the config crate -- ~200
-- [ ] 6. `windowing/src/network_status.rs`, `overlay.rs` -- one new status, `Message { text, tone, request }`, so a driver brings its own words; `tone` picks the existing colours, `request` is the centred text. Existing statuses stay -- ~120
-- [ ] 7. capture-loop tests -- pin rows A, D, F, I, J, K as far as today's code can be driven; list what cannot be -- ~200
-- [ ] 8. `cli_interface/src/source_driver.rs` -- the trait, `Session`, `OpenContext`, and a scripted fake driver for tests -- ~200
-- [ ] 9. `cli_interface/src/vnc_feed.rs` -- VNC as a `SourceDriver` with unit tests; not used by the loop yet -- ~180
-- [ ] 10. `cli_interface/src/spice_feed.rs` -- SPICE direct, the same way, owning its timeline -- ~200
-- [ ] 11. `cli_interface/src/spice_feed.rs`, `incus_feed.rs` -- the Incus route, waiting status and short sessions -- ~150
-- [ ] 12. `cli_interface/src/drivers.rs`, `capture_loop.rs` -- `driver_for(device)`; the loop runs VNC, SPICE and Incus through the trait and their old state goes -- ~300, alone, not for Qwen
-- [ ] 13. `cli_interface/src/network_feed.rs` -- GameStream as a `SourceDriver`: apps, stop, and the stream audio of `sync_network_audio` with its silent placeholder, also built without the `audio` feature -- ~200
-- [ ] 14. `cli_interface/src/capture_loop.rs` -- GameStream through the trait; the second start and reconnect path goes; the state left over becomes one struct -- ~250, alone, not for Qwen
-- [ ] 15. fake-driver tests of the capture loop for every row of the matrix not yet covered -- ~250, two tasks
-- [ ] 16. `scripts/check-source-kinds.sh`, run by `make ci-local` -- fails on `SourceKind::` or a driver crate's name outside the allowed files -- ~40
+- [x] 1. `cli_interface/src/capture_loop.rs` -- `main.rs:287-2709` moves there word for word, with the smallest `use` and visibility changes; checked with `git diff --color-moved` -- ~2,400 moved lines, 0 changed logic, by script
+- [x] 2. `pouncelot-config/src/source_caps.rs` -- `SourceCaps`, `ConfigDevice::caps()`, and a table test for card, GameStream, VNC, SPICE, Incus -- 2 files, ~150 lines
+- [x] 3. `windowing/src/live_apply.rs`, `capture_loop.rs` and `main.rs` (audio only), `device_manager/src/config.rs:213` -- ask `caps()` -- ~120
+- [x] 4. `windowing/src/kvm_manager.rs`, `remote_sink.rs` -- `TargetKind::Slot { key, dialect }` replaces Vnc and Spice; `Protocol` becomes `InputDialect` -- ~200, mostly renames
+- [x] 5. `windowing/src/feed_menu.rs`, `live_apply.rs`, `window.rs` -- `FeedKind` becomes card or network with an optional address and codec; endpoint identity and address come from the config crate -- ~200
+- [x] 6. `windowing/src/network_status.rs`, `overlay.rs` -- one new status, `Message { text, tone, request }`, so a driver brings its own words; `tone` picks the existing colours, `request` is the centred text. Existing statuses stay -- ~120
+- [x] 7. capture-loop tests -- pin rows A, D, F, I, J, K as far as today's code can be driven; list what cannot be -- ~200
+- [x] 8. `cli_interface/src/source_driver.rs` -- the trait, `Session`, `OpenContext`, and a scripted fake driver for tests -- ~200
+- [x] 9. `cli_interface/src/vnc_feed.rs` -- VNC as a `SourceDriver` with unit tests; not used by the loop yet -- ~180
+- [x] 10. `cli_interface/src/spice_feed.rs` -- SPICE direct, the same way, owning its timeline -- ~200
+- [x] 11. `cli_interface/src/spice_feed.rs`, `incus_feed.rs` -- the Incus route, waiting status and short sessions -- ~150
+- [x] 12. `cli_interface/src/drivers.rs`, `capture_loop.rs` -- `driver_for(device)`; the loop runs VNC, SPICE and Incus through the trait and their old state goes -- ~300, alone, not for Qwen
+- [x] 13. `cli_interface/src/network_feed.rs` -- GameStream as a `SourceDriver`: apps, stop, and the stream audio of `sync_network_audio` with its silent placeholder, also built without the `audio` feature -- ~200
+- [x] 14. `cli_interface/src/capture_loop.rs` -- GameStream through the trait; the second start and reconnect path goes; the state left over becomes one struct -- ~250, alone, not for Qwen
+- [x] 15. fake-driver tests of the capture loop for every row of the matrix not yet covered -- ~250, two tasks
+- [x] 16. `scripts/check-source-kinds.sh`, run by `make ci-local` -- fails on `SourceKind::` or a driver crate's name outside the allowed files -- ~40
 
 **Acceptance Criteria:**
 - E11-REQ-01: WHEN any network source is opened, watched, ended or reconnected, the capture loop shall reach it only through `SourceDriver`.
@@ -101,11 +101,22 @@ Line numbers are from before task 1.
 
 ## Implementation Notes
 
+Small differences from v0.1.0, accepted:
+
+- A command already waiting when a session ends is handled first, so the first wait can be "attempt 1, 1 s" where it was "attempt 2, 2 s".
+- "Connecting" shows before the old session is stopped, and the sound of a stream goes away as soon as its session ends.
+- The end of a test video ends the capture thread for every kind of source (tests only).
+- A source that keeps its name and address but changes its protocol keeps its last reachability until the next check.
+
 ## Plan Change Log
 
 - 2026-12-23, before building: the owner asked for a look at the whole project's structure first. Gemini Helium and Qwen studied it separately, then a party session. Added: the capture loop moves out of `main.rs` first (1), drivers bring their own status words (6), codec and stream audio named (5, 13), how a certificate is trusted. Everything else found is on the later list.
+- 2026-12-24: tasks 7-15 landed as one commit. The new loop replaces both old paths at once, so the steps in between would have been code that was never used. A second commit holds the fixes of its review.
 
 ## Review Triage Log
+
+- 2026-12-24, the capture loop, Gemini Helium and Opus: no serious change of behaviour, deadlock or new panic. Fixed: the time of a picture was taken before the wait for it, and several tests were missing. Left: one guard that cannot be reached, the order of two statuses, small allocations.
+
 
 ## Design Notes
 

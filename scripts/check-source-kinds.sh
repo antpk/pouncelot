@@ -1,0 +1,27 @@
+#!/bin/bash
+# Fails when code outside the listed files asks which kind a source is, or
+# uses a source's own crate. Everything else asks ConfigDevice::caps() or goes
+# through SourceDriver, so that a new kind of source does not need changes all
+# over the app.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The config itself, its validation, the editors and labels, and the one list
+# of drivers.
+kinds='^(pouncelot-config/src/|device_manager/src/config\.rs|windowing/src/(settings_panel|source_editor|sources_list)\.rs|cli_interface/src/(drivers|[a-z]+_feed)\.rs)'
+# The parts of a driver, their tests, pairing (the command and the panel) and
+# the Incus list in the settings.
+crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start|[a-z]+_e2e|main)\.rs|windowing/src/(gamestream_sink|incus_picker|remote_editor|settings_panel|window|vnc_keysym)\.rs)'
+
+failed=0
+check() { # what to look for, files where it is fine, what to say
+	local found
+	found=$(git grep -nE "$1" -- 'cli_interface/src/*.rs' 'windowing/src/*.rs' 'device_manager/src/*.rs' 'pouncelot-config/src/*.rs' | grep -vE "$2" || true)
+	if [ -n "$found" ]; then
+		printf '%s:\n%s\n\n' "$3" "$found"
+		failed=1
+	fi
+}
+check 'SourceKind::' "$kinds" 'Asks which kind a source is (use ConfigDevice::caps(), or add the file to this script)'
+check '\b(gamestream|vnc|spice|incus|rdp)_client::' "$crates" "Uses a source's own crate (go through SourceDriver)"
+exit $failed
