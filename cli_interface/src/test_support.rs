@@ -1,0 +1,175 @@
+//! What the tests of the network sources share: one source started the way
+//! the capture loop starts it, and the whole loop on its own thread.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use core_pipeline::VideoCapture;
+use crossbeam::channel::{bounded, Receiver, Sender};
+use device_manager::AppConfig;
+use remote_input::InputRegistry;
+use windowing::live_apply::CaptureCommand;
+use windowing::NetworkFeedStatus;
+
+use crate::capture_loop::{
+    create_capture_for_feed, forget_statuses, open_network_source, published_statuses, spawn_capture_thread,
+    LatestFrameSender, Opened, Shared, WindowProxy,
+};
+use crate::driver_feed::DriverFeedAction;
+use crate::source_driver::{DriverFactory, News, OpenContext, SourceDriver};
+
+/// A window that does not exist: publishing to it does nothing.
+pub(crate) fn no_window() -> WindowProxy {
+    let window = Arc::new(Mutex::new(None));
+    forget_statuses(&window);
+    window
+}
+
+pub(crate) fn with_shared<R>(
+    window: &WindowProxy,
+    input: &InputRegistry,
+    run: impl FnOnce(&Shared<'_>) -> R,
+) -> R {
+    #[cfg(feature = "telemetry")]
+    let telemetry = Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new()));
+    run(&Shared {
+        window,
+        input,
+        driver_for: crate::drivers::driver_for,
+        #[cfg(feature = "telemetry")]
+        telemetry: &telemetry,
+    })
+}
+
+/// One started source. Dropping it ends its session, as a switch does.
+pub(crate) struct TestFeed {
+    pub(crate) capture: VideoCapture,
+    pub(crate) driver: Box<dyn SourceDriver>,
+    pub(crate) live: bool,
+    pub(crate) parks: bool,
+}
+
+impl TestFeed {
+    /// Starts source `index` with the call the capture loop makes.
+    pub(crate) fn start(config: &AppConfig, index: usize, input: &InputRegistry) -> Self {
+        let opened = with_shared(&no_window(), input, |shared| {
+            create_capture_for_feed(config, index, &mut None, &HashMap::new(), shared)
+        });
+        Self::new(opened.expect("a network source never fails the switch itself"))
+    }
+
+    /// Starts the first source with `driver`, a new one or the one of an
+    /// earlier session.
+    pub(crate) fn start_with(
+        driver: Box<dyn SourceDriver>,
+        config: &AppConfig,
+        input: &InputRegistry,
+    ) -> Self {
+        let ctx = OpenContext { config, index: 0, input, app: None };
+        Self::new(with_shared(&no_window(), input, |shared| {
+            open_network_source(driver, &ctx, "test", shared)
+        }))
+    }
+
+    fn new(opened: Opened) -> Self {
+        assert!(opened.claimed.claim.is_none(), "a network source never claims a device");
+        Self {
+            capture: opened.claimed.capture,
+            driver: opened.driver.expect("a network source has a driver"),
+            live: opened.live,
+            parks: opened.parks,
+        }
+    }
+
+    /// What the driver makes of the end of the session.
+    pub(crate) fn end_action(&mut self) -> DriverFeedAction {
+        let end = self.driver.ended(Instant::now());
+        let status = end.status.expect("this kind of source says why it ended");
+        if end.parks {
+            DriverFeedAction::Park(status)
+        } else {
+            DriverFeedAction::Retry(status)
+        }
+    }
+
+    pub(crate) fn idle(&mut self) -> News {
+        self.driver.on_idle(Instant::now())
+    }
+}
+
+/// Ends the thread of a test that failed: it would go on beside the next one.
+pub(crate) struct StopOnDrop(Arc<AtomicBool>);
+
+impl StopOnDrop {
+    /// For a test that ends the thread itself.
+    pub(crate) fn disarm(mut self) -> Arc<AtomicBool> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The capture thread without a window.
+pub(crate) struct TestLoop {
+    pub(crate) thread: JoinHandle<()>,
+    pub(crate) commands: Sender<CaptureCommand>,
+    pub(crate) app_picks: Sender<String>,
+    pub(crate) frames: Receiver<windowing::IncomingFrame>,
+    pub(crate) input: Arc<InputRegistry>,
+    window: WindowProxy,
+    pub(crate) stop: StopOnDrop,
+}
+
+impl TestLoop {
+    pub(crate) fn start(config: AppConfig, feed: usize) -> Self {
+        Self::start_with(config, feed, crate::drivers::driver_for)
+    }
+
+    pub(crate) fn start_with(config: AppConfig, feed: usize, driver_for: DriverFactory) -> Self {
+        // RUST_LOG shows the thread's log while debugging a test.
+        let _ = env_logger::Builder::from_default_env().try_init();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (frame_tx, frames) = bounded(2);
+        let (commands, command_rx) = bounded(16);
+        let (app_picks, app_pick_rx) = bounded(1);
+        let input = Arc::new(InputRegistry::new());
+        let window = no_window();
+        let thread = spawn_capture_thread(
+            LatestFrameSender::new(frame_tx, frames.clone()),
+            config,
+            feed,
+            shutdown.clone(),
+            Arc::new(AtomicU64::new(0)),
+            window.clone(),
+            command_rx,
+            app_pick_rx,
+            input.clone(),
+            driver_for,
+            #[cfg(feature = "audio")]
+            Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
+                core_pipeline::audio::AudioConfig::default(),
+            ))),
+            #[cfg(feature = "telemetry")]
+            Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
+        );
+        Self { thread, commands, app_picks, frames, input, window, stop: StopOnDrop(shutdown) }
+    }
+
+    /// Every status the window was sent, in order; `None` is "no network
+    /// source".
+    pub(crate) fn statuses(&self) -> Vec<Option<NetworkFeedStatus>> {
+        published_statuses(&self.window)
+    }
+
+    pub(crate) fn stop(self) {
+        drop(self.stop);
+        self.thread.join().expect("the capture thread ends cleanly");
+    }
+}

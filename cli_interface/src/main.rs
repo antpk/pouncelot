@@ -48,7 +48,7 @@ use core_pipeline::{
 #[cfg(feature = "telemetry")]
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -66,11 +66,20 @@ mod app_start;
 #[path = "mac_start.rs"]
 mod app_start;
 mod capture_loop;
+mod source_driver;
+mod drivers;
+mod gamestream_feed;
+mod vnc_feed;
+mod spice_feed;
 mod network_feed;
 mod driver_feed;
 mod incus_feed;
 mod incus_wait;
 mod spice_session;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod loop_tests;
 #[cfg(test)]
 mod vnc_e2e;
 #[cfg(test)]
@@ -82,19 +91,13 @@ mod incus_start;
 #[cfg(all(test, unix))]
 mod incus_e2e;
 
-use capture_loop::{feed_info, spawn_capture_thread, use_mock_capture, LatestFrameSender};
-use gamestream_client::SessionEvent;
+use capture_loop::{feed_info, spawn_capture_thread, LatestFrameSender};
 use remote_input::InputRegistry;
 #[cfg(test)]
 use capture_loop::{
-    create_capture_for_feed, create_capture_for_feed_in, idle_sleep_after_no_frame,
-    setup_failure_parks_reconnect, start_incus, switch_capture_for_feed, wait_for_window,
-    ClaimedCapture, NETWORK_STATUSES_PUBLISHED,
+    create_capture_for_feed, idle_sleep_after_no_frame, published_statuses,
+    switch_capture_for_feed, use_mock_capture, wait_for_window, ClaimedCapture, Current, Opened,
 };
-#[cfg(test)]
-use driver_feed::{DriverErrorHandle, DriverFeedAction};
-#[cfg(test)]
-use network_feed::{NetworkFeedError, ReconnectBackoff};
 #[cfg(test)]
 use core_pipeline::VideoCapture;
 
@@ -533,7 +536,7 @@ fn main() {
 
         #[cfg(feature = "benchmark")]
         {
-            let use_mock = use_mock_capture();
+            let use_mock = capture_loop::use_mock_capture();
             let target_fps: u32 = args
                 .iter()
                 .position(|a| a == "--fps")
@@ -762,7 +765,7 @@ fn main() {
             // runtime by the capture thread (network_feed::sync_network_audio)
             // once connected; VNC audio arrives with its driver.
             if !device.caps().local_device {
-                debug!(
+                log::debug!(
                     "Skipping audio pre-mapping for network feed '{}' (stream audio starts when it connects)",
                     device.name
                 );
@@ -772,7 +775,7 @@ fn main() {
             let is_audio_enabled = config.audio_enabled_for(device);
 
             if !is_audio_enabled {
-                debug!(
+                log::debug!(
                     "Audio disabled for device '{}' (audio.enabled={}, audio_enabled={:?}, per_device={:?})",
                     device.name,
                     config.audio.enabled,
@@ -800,7 +803,7 @@ fn main() {
                                     Some(alsa_dev)
                                 }
                                 None => {
-                                    debug!(
+                                    log::debug!(
                                         "Could not auto-detect ALSA device for '{}' (path: {})",
                                         device.name, path
                                     );
@@ -1129,11 +1132,6 @@ fn main() {
             .expect("Failed to spawn telemetry reporter thread");
     }
 
-    // GameStream session status channel (story 3): the capture thread's
-    // network-feed pump forwards SessionEvents here; the capture thread
-    // drains and logs them (story 5.1).
-    let (status_tx, status_rx) = crossbeam::channel::bounded::<SessionEvent>(64);
-
     // VNC input registry (story 9.3): one slot per VNC source, shared
     // between the capture thread (the driver side) and the window's
     // KvmManager (the sink side). Both compute a source's key with
@@ -1152,9 +1150,8 @@ fn main() {
         redraw_proxy_holder.clone(),
         feed_switch_rx,
         app_switch_rx,
-        status_tx,
-        status_rx,
         Arc::clone(&input_registry),
+        drivers::driver_for,
         #[cfg(feature = "audio")]
         audio_pipeline.as_ref().expect("audio pipeline should be initialized").clone(),
         #[cfg(feature = "telemetry")]
@@ -1403,8 +1400,8 @@ mod tests {
             instance: "vm".to_string(),
         };
         let mut provider =
-            super::start_incus(Some(dir.path().to_path_buf()), &incus, 30, None);
-        let handle = super::DriverErrorHandle::Incus(provider.handle());
+            crate::spice_feed::start_incus(Some(dir.path().to_path_buf()), &incus, 30, None);
+        let handle = provider.handle();
         for _ in 0..50 {
             provider.next_frame_rgba();
             if provider.is_end_of_stream() {
@@ -1413,12 +1410,13 @@ mod tests {
         }
         assert!(provider.is_end_of_stream());
         assert_eq!(
-            handle.session_end_action(),
-            super::DriverFeedAction::Park(windowing::NetworkFeedStatus::VmNotFound)
+            handle.end_action(),
+            crate::driver_feed::DriverFeedAction::Park(windowing::NetworkFeedStatus::VmNotFound)
         );
     }
 
     use super::*;
+    use crate::test_support::TestLoop;
     use std::env;
 
     #[test]
@@ -1447,22 +1445,6 @@ mod tests {
     fn test_resolve_config_path_default() {
         let path = resolve_config_path();
         assert!(path.ends_with("config.yaml"));
-    }
-
-    #[test]
-    fn test_setup_failure_parks_reconnect() {
-        // An unpaired host is terminal: park the auto-reconnect immediately
-        // instead of flashing "Reconnecting" for one doomed round.
-        assert!(setup_failure_parks_reconnect(&NetworkFeedError::NotPaired { host: "desktop".into() }));
-        // Everything else is retryable with backoff.
-        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::Identity("no cert".into())));
-        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::Http("timeout".into())));
-        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::AppNotFound {
-            app: "Steam Big Picture".into(),
-            available: vec!["Desktop".into()],
-        }));
-        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::Launch("refused".into())));
-        assert!(!setup_failure_parks_reconnect(&NetworkFeedError::SessionStart("pump died".into())));
     }
 
     #[test]
@@ -1832,59 +1814,9 @@ mod tests {
 
         env::set_var("POUNCELOT_MOCK", "1");
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let drop_counter = Arc::new(AtomicU64::new(0));
-
-        let (frame_tx, frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
-        let (_feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(1);
-        let (_app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(1);
-        let (status_tx, status_rx) =
-            crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
-        let app_config = device_manager::AppConfig { devices: vec![], ..Default::default() };
-        let redraw_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
-            Arc::new(Mutex::new(None));
-
-        // Build thread arguments matching spawn_capture_thread's signature.
-        // With default features (audio), we need AudioPipeline — construct a minimal one.
-        #[cfg(feature = "audio")]
-        {
-            let audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>> =
-                Arc::new(std::sync::Mutex::new(
-                    core_pipeline::audio::AudioPipeline::new(core_pipeline::audio::AudioConfig::default())
-                ));
-            #[cfg(feature = "telemetry")]
-            let telemetry_logger = Arc::new(Mutex::new(
-                core_pipeline::telemetry::LatencyLogger::new()
-            ));
-
-            let handle = spawn_capture_thread(
-                LatestFrameSender::new(frame_tx, frame_rx), app_config.clone(), 0, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
-            );
-
-            std::thread::sleep(Duration::from_millis(300));
-            shutdown.store(true, Ordering::Relaxed);
-            let result = handle.join();
-            assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
-        }
-
-        #[cfg(not(feature = "audio"))]
-        {
-            #[cfg(feature = "telemetry")]
-            let telemetry_logger = Arc::new(Mutex::new(
-                core_pipeline::telemetry::LatencyLogger::new()
-            ));
-
-            let handle = spawn_capture_thread(
-                LatestFrameSender::new(frame_tx, frame_rx), app_config.clone(), 0, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), #[cfg(feature = "telemetry")] telemetry_logger,
-            );
-
-            std::thread::sleep(Duration::from_millis(300));
-            shutdown.store(true, Ordering::Relaxed);
-            let result = handle.join();
-            assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
-        }
+        let running = TestLoop::start(device_manager::AppConfig::default(), 0);
+        std::thread::sleep(Duration::from_millis(300));
+        running.stop();
 
         env::remove_var("POUNCELOT_MOCK");
     }
@@ -1901,54 +1833,9 @@ mod tests {
         crossbeam::channel::Receiver<windowing::IncomingFrame>,
         Arc<AtomicBool>,
     ) {
-        // Let RUST_LOG surface capture-thread logs while debugging these
-        // tests; try_init is a no-op when a logger is already installed.
-        let _ = env_logger::Builder::from_default_env().try_init();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let drop_counter = Arc::new(AtomicU64::new(0));
-        let (frame_tx, frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
-        let (cmd_tx, feed_switch_rx) =
-            crossbeam::channel::bounded::<windowing::live_apply::CaptureCommand>(16);
-        let (_app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(1);
-        let (status_tx, status_rx) =
-            crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
-        let app_config = device_manager::AppConfig { devices, ..Default::default() };
-        let redraw_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
-            Arc::new(Mutex::new(None));
-
-        // Build thread arguments matching spawn_capture_thread's signature.
-        // With default features (audio), we need AudioPipeline — construct a minimal one.
-        #[cfg(feature = "audio")]
-        {
-            let audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>> =
-                Arc::new(std::sync::Mutex::new(
-                    core_pipeline::audio::AudioPipeline::new(core_pipeline::audio::AudioConfig::default())
-                ));
-            #[cfg(feature = "telemetry")]
-            let telemetry_logger = Arc::new(Mutex::new(
-                core_pipeline::telemetry::LatencyLogger::new()
-            ));
-
-            let handle = spawn_capture_thread(
-                LatestFrameSender::new(frame_tx, frame_rx.clone()), app_config, initial_feed, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), audio_pipeline, #[cfg(feature = "telemetry")] telemetry_logger,
-            );
-            (handle, cmd_tx, frame_rx, shutdown)
-        }
-
-        #[cfg(not(feature = "audio"))]
-        {
-            #[cfg(feature = "telemetry")]
-            let telemetry_logger = Arc::new(Mutex::new(
-                core_pipeline::telemetry::LatencyLogger::new()
-            ));
-
-            let handle = spawn_capture_thread(
-                LatestFrameSender::new(frame_tx, frame_rx.clone()), app_config, initial_feed, shutdown.clone(), drop_counter,
-                redraw_holder, feed_switch_rx, app_switch_rx, status_tx, status_rx, Arc::new(InputRegistry::new()), #[cfg(feature = "telemetry")] telemetry_logger,
-            );
-            (handle, cmd_tx, frame_rx, shutdown)
-        }
+        let config = device_manager::AppConfig { devices, ..Default::default() };
+        let running = TestLoop::start(config, initial_feed);
+        (running.thread, running.commands, running.frames, running.stop.disarm())
     }
 
     #[test]
@@ -2403,29 +2290,10 @@ fn test_pre_held_claim_makes_startup_busy() {
     let mut config = device_manager::AppConfig::default();
     config.devices.push(device_manager::ConfigDevice::with_defaults("Claimed card", &claimed_path));
 
-    // A None proxy is the poison-free "no window" case: publishing is a
-    // no-op, and the Busy text still travels back as the Err.
-    let proxy = Arc::new(Mutex::new(None));
-    let (status_tx, _status_rx) = crossbeam::channel::unbounded();
-    let mut network_feed = None;
-    let mut driver_error = None;
-    let app_overrides = std::collections::HashMap::new();
-    let mut park_reconnect = false;
-    let mut driver_session_live = false;
-    let result = create_capture_for_feed(
-        &config,
-        0,
-        &mut network_feed,
-        &InputRegistry::new(),
-        &mut driver_error,
-        &status_tx,
-        &proxy,
-        &app_overrides,
-        &mut park_reconnect,
-        &mut driver_session_live,
-        #[cfg(feature = "telemetry")]
-        Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
-    );
+    let mut current = None;
+    let result = test_support::with_shared(&test_support::no_window(), &InputRegistry::new(), |shared| {
+        create_capture_for_feed(&config, 0, &mut current, &Default::default(), shared)
+    });
     drop(held);
 
     // The startup Err path turns this into idle + the overlay problem line;
@@ -2454,49 +2322,34 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     // The old feed is a mock capture; switching to the claimed feed must
     // fail and leave the old capture, its claim slot and the feed index
     // untouched.
-    let mut claimed = ClaimedCapture {
-        capture: VideoCapture::new_mock(10000),
-        claim: None,
-    };
-    let mut current_feed = 0;
-    let mut network_feed = None;
-    let mut driver_error = None;
-    let proxy = Arc::new(Mutex::new(None));
-    let (status_tx, _status_rx) = crossbeam::channel::unbounded();
-    let app_overrides = std::collections::HashMap::new();
-    let mut reconnect_parked = false;
-    let mut reconnect_backoff = ReconnectBackoff::default();
-    let mut frame_accumulator = Duration::ZERO;
-    let mut errors = 0;
-    let mut driver_session_live = false;
+    let mut current = Current::new(
+        0,
+        Opened {
+            claimed: ClaimedCapture { capture: VideoCapture::new_mock(10000), claim: None },
+            driver: None,
+            live: false,
+            streaming_shown: false,
+            parks: false,
+        },
+    );
+    let window = test_support::no_window();
     #[cfg(feature = "audio")]
     let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
         core_pipeline::audio::AudioConfig::default(),
     )));
-    let published = NETWORK_STATUSES_PUBLISHED.get();
-    let result = switch_capture_for_feed(
-        &config,
-        1,
-        42, // switch_seq
-        7,  // capture_epoch
-        &mut claimed,
-        &mut current_feed,
-        &mut network_feed,
-        &InputRegistry::new(),
-        &mut driver_error,
-        &status_tx,
-        &proxy,
-        &app_overrides,
-        &mut reconnect_parked,
-        &mut reconnect_backoff,
-        &mut frame_accumulator,
-        &mut errors,
-        &mut driver_session_live,
-        #[cfg(feature = "audio")]
-        &audio_pipeline,
-        #[cfg(feature = "telemetry")]
-        &Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
-    );
+    let result = test_support::with_shared(&window, &InputRegistry::new(), |shared| {
+        switch_capture_for_feed(
+            &config,
+            1,
+            42, // switch_seq
+            7,  // capture_epoch
+            &mut current,
+            &Default::default(),
+            shared,
+            #[cfg(feature = "audio")]
+            &audio_pipeline,
+        )
+    });
     drop(held);
 
     let rej = result.unwrap_err();
@@ -2508,13 +2361,13 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     assert_eq!(rej.epoch, 7);
     assert_eq!(rej.active, 0);
     // The old feed's status (a missing password, say) was left alone.
-    assert_eq!(NETWORK_STATUSES_PUBLISHED.get(), published);
+    assert!(published_statuses(&window).is_empty());
     // The old feed keeps playing: same index, no claim taken, and the mock
     // capture was never replaced or stopped. (The SwitchRejected event the
     // failure path sends back to the window is a no-op with this None proxy;
     // the window-side restore is covered by the windowing crate's
     // switch_rejected_* tests.)
-    assert_eq!(current_feed, 0);
-    assert!(claimed.claim.is_none());
-    assert!(matches!(claimed.capture.next_frame(), Ok(Some(_))));
+    assert_eq!(current.feed, 0);
+    assert!(current.source.claimed.claim.is_none());
+    assert!(matches!(current.source.claimed.capture.next_frame(), Ok(Some(_))));
 }

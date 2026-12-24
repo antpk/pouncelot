@@ -8,32 +8,28 @@ use core_pipeline::{
 use core_pipeline::capture_types::{TargetSpec as V4l2TargetSpec, V4l2Controls};
 use device_manager::app_paths;
 use log::{debug, error, info, warn};
-use pouncelot_config::{SourceKind, SpiceLoginKind, VncLoginKind};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windowing::NetworkFeedStatus;
 
-use spice_client::{Endpoint, SpiceProvider, SpiceTarget};
+use crossbeam::channel::Receiver;
+#[cfg(feature = "audio")]
+use pouncelot_config::ConfigDevice;
 use remote_input::InputRegistry;
-use vnc_client::{VncProvider, VncTarget};
-use incus_client::api::ApiError;
-use incus_client::bridge::Bridge;
-use crate::incus_feed::{IncusProvider, OpenConsole, Screen};
-use crate::incus_wait::ShortSessions;
-use crate::driver_feed::{
-    missing_password_action, session_end_action, store_failed_action, DriverErrorHandle,
-    DriverFeedAction,
-};
-use crate::spice_session::{SessionNews, SpiceSession};
+use windowing::live_apply::CaptureCommand;
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
-use gamestream_client::{GameStreamProvider, SessionEvent};
-use crate::network_feed::{IdleProvider, NetworkFeed, NetworkFeedError, ReconnectBackoff};
-use crate::driver_feed;
+
+use crate::driver_feed::{self, DriverFeedAction};
+use crate::network_feed::{IdleProvider, ReconnectBackoff};
 #[cfg(feature = "audio")]
 use crate::network_feed;
+use crate::source_driver::{DriverFactory, OpenContext, SourceDriver};
+
+/// The way to the window; empty until its event loop runs.
+pub(crate) type WindowProxy =
+    Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>;
 
 /// Determine whether to use mock capture (for testing without hardware).
 pub(crate) fn use_mock_capture() -> bool {
@@ -45,15 +41,6 @@ pub(crate) fn feed_info(device: &pouncelot_config::ConfigDevice) -> windowing::F
     windowing::live_apply::feed_info(device)
 }
 
-/// Whether a GameStream setup failure is terminal for the automatic
-/// reconnect (story 5.1): an unpaired host can never be fixed by retrying,
-/// so the capture loop should park immediately instead of flashing
-/// "Reconnecting" for one round only to park again. Every other failure
-/// (offline host, TLS, launch refusal, ...) is worth retrying.
-pub(crate) fn setup_failure_parks_reconnect(err: &NetworkFeedError) -> bool {
-    matches!(err, NetworkFeedError::NotPaired { .. })
-}
-
 /// A capture and its exclusive device claim (ticket 10), kept in one struct
 /// so the claim can never outlive the capture: struct fields drop in
 /// declaration order, so the capture (and its V4L2 fd) closes BEFORE the
@@ -61,218 +48,128 @@ pub(crate) fn setup_failure_parks_reconnect(err: &NetworkFeedError) -> bool {
 /// declaration order and release the claim while the fd is still open.
 pub(crate) struct ClaimedCapture {
     pub(crate) capture: VideoCapture,
+    /// Held, never read.
+    #[allow(dead_code)]
     pub(crate) claim: Option<device_manager::claims::DeviceClaim>,
 }
 
-/// Create a VideoCapture for a specific device index (feed).
-/// This is the primary function used by both initial capture and feed switching.
+/// What the parts of the loop that open a source share.
+pub(crate) struct Shared<'a> {
+    pub(crate) window: &'a WindowProxy,
+    pub(crate) input: &'a InputRegistry,
+    pub(crate) driver_for: DriverFactory,
+    #[cfg(feature = "telemetry")]
+    pub(crate) telemetry: &'a Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+}
+
+impl Shared<'_> {
+    fn capture(
+        &self,
+        video: Box<dyn core_pipeline::VideoCaptureProvider>,
+        pool: FramePool,
+        fps: u32,
+    ) -> VideoCapture {
+        #[allow(unused_mut)]
+        let mut capture = VideoCapture::new_with_provider(video, pool, fps);
+        #[cfg(feature = "telemetry")]
+        capture.set_logger(self.telemetry.clone());
+        capture
+    }
+
+    /// Never gives a picture and never ends, so the loop keeps running while
+    /// a source is away.
+    fn idle_capture(&self, fps: u32) -> VideoCapture {
+        self.capture(Box::new(IdleProvider), FramePool::new(DEFAULT_POOL_CAPACITY), fps)
+    }
+}
+
+/// A source the loop has switched to.
+pub(crate) struct Opened {
+    pub(crate) claimed: ClaimedCapture,
+    /// `None` for a device on this computer.
+    pub(crate) driver: Option<Box<dyn SourceDriver>>,
+    /// The driver has a session; it may still be connecting.
+    pub(crate) live: bool,
+    /// The window was told that this session streams.
+    pub(crate) streaming_shown: bool,
+    /// Trying again by itself is pointless.
+    pub(crate) parks: bool,
+}
+
+/// Opens a session of `driver` and tells the window about it. Returns the
+/// capture and whether the stream already runs.
+fn open_session(
+    driver: &mut dyn SourceDriver,
+    ctx: &OpenContext<'_>,
+    shared: &Shared<'_>,
+) -> Result<(VideoCapture, bool), DriverFeedAction> {
+    let session = driver.open(ctx)?;
+    let capture = shared.capture(session.video, session.pool, driver.fps(ctx));
+    match session.apps {
+        Some(list) => publish_app_list(shared.window, true, list.apps, Some(list.current)),
+        None => publish_app_list(shared.window, false, Vec::new(), None),
+    }
+    // Otherwise the first picture is the proof.
+    if session.live_on_open {
+        publish_network_status(shared.window, Some(NetworkFeedStatus::Streaming));
+    }
+    Ok((capture, session.live_on_open))
+}
+
+/// Opens the source at `feed_index`, at start-up and on every switch.
 ///
-/// Returns the capture together with its exclusive device claim (ticket 10)
-/// as a [`ClaimedCapture`]: the caller holds the
-/// [`DeviceClaim`](device_manager::claims::DeviceClaim) exactly as long as
-/// the capture and drops it with it (feed switch, Recreate, idle, shutdown).
-/// On `Err` the claim — if one was taken — is already dropped again, and the
-/// error text is the line the overlay shows (Busy: "<name> is in use in
-/// another Pouncelot window", other open failures: "Can't open <name>:
-/// <error>").
-///
-/// `park_reconnect` is set to `true` when the setup failed in a way that
-/// retrying cannot fix — GameStream: the host is not paired (see
-/// [`setup_failure_parks_reconnect`]); a driver source: no password is
-/// saved for it. The caller should then park the automatic reconnect.
-///
-/// `driver_error` is the driver error-handle slot (story 9.2):
-/// [`try_start_driver`] stores the handle of the provider it starts
-/// there, and the capture loop reads it back when a driver session ends
-/// — the handle outlives the boxed provider (plan Change Log C1).
-#[allow(unused_mut)]
+/// A network source never fails here: when it cannot start, the loop gets an
+/// idle picture and the window the reason, because the source before it may
+/// already be stopped. A capture card that cannot be opened is an error, and
+/// the running source (`current`) then goes on untouched. The error text is
+/// what the overlay shows.
 pub(crate) fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
-    network_feed: &mut Option<NetworkFeed>,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    status_tx: &crossbeam::channel::Sender<SessionEvent>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    current: &mut Option<Box<dyn SourceDriver>>,
     app_overrides: &std::collections::HashMap<String, String>,
-    park_reconnect: &mut bool,
-    // Story 9.2 review A: the capture thread's VNC session-liveness flag.
-    // Set true when this call installs a live VNC provider, false on every
-    // other successful install (and on a VNC start failure). The Err path
-    // leaves it untouched — the caller keeps the OLD capture there, so the
-    // old session (and the flag) stays as it was.
-    driver_session_live: &mut bool,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<ClaimedCapture, String> {
-    create_capture_for_feed_in(
-        None,
-        app_config,
-        feed_index,
-        network_feed,
-        input_registry,
-        driver_error,
-        status_tx,
-        proxy,
-        app_overrides,
-        park_reconnect,
-        driver_session_live,
-        #[cfg(feature = "telemetry")]
-        telemetry_logger,
-    )
-}
-
-/// [`create_capture_for_feed`] with the Incus config folder given, so tests
-/// can point it elsewhere; `None` is the user's own.
-#[allow(unused_mut, clippy::too_many_arguments)]
-pub(crate) fn create_capture_for_feed_in(
-    incus_dir: Option<PathBuf>,
-    app_config: &device_manager::AppConfig,
-    feed_index: usize,
-    network_feed: &mut Option<NetworkFeed>,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    status_tx: &crossbeam::channel::Sender<SessionEvent>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    app_overrides: &std::collections::HashMap<String, String>,
-    park_reconnect: &mut bool,
-    // Story 9.2 review A: the capture thread's VNC session-liveness flag.
-    // Set true when this call installs a live VNC provider, false on every
-    // other successful install (and on a VNC start failure). The Err path
-    // leaves it untouched — the caller keeps the OLD capture there, so the
-    // old session (and the flag) stays as it was.
-    driver_session_live: &mut bool,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<ClaimedCapture, String> {
+    shared: &Shared<'_>,
+) -> Result<Opened, String> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
-    // The network status of the feed that runs now is cleared only once a
-    // local capture is open: when this fails on a switch, that feed goes on,
-    // and its status (a missing password, a countdown) must stay. The network
-    // branches below publish their own status.
-    // Ticket 10: a new start attempt clears the previous capture-problem
-    // line; the Busy / open-failure paths below report their own reason.
+    let proxy = shared.window;
+    // A new attempt clears the line about the last capture problem. The
+    // network status stays until the new source is open: when this fails, the
+    // old one goes on and its status must stay.
     publish_capture_problem(proxy, None);
+    let device = app_config.devices.get(feed_index);
     if use_mock_capture() {
         info!("Using mock capture (POUNCELOT_MOCK set)");
+        #[allow(unused_mut)]
         let mut capture = VideoCapture::new_mock(10000);
         #[cfg(feature = "telemetry")]
-        capture.set_logger(telemetry_logger);
-        // Story 5.2: a mock feed is not a GameStream feed — clear the menu.
+        capture.set_logger(shared.telemetry.clone());
         publish_app_list(proxy, false, Vec::new(), None);
-        stop_session_if_any(network_feed);
-        // Story 9.2 review A: a mock capture is never a live VNC session.
-        *driver_session_live = false;
+        *current = None;
         publish_network_status(proxy, None);
-        return Ok(ClaimedCapture { capture, claim: None });
+        return Ok(Opened {
+            claimed: ClaimedCapture { capture, claim: None },
+            driver: device.and_then(shared.driver_for),
+            live: false,
+            streaming_shown: false,
+            parks: true,
+        });
     }
 
-    let device = app_config.devices.get(feed_index)
+    let device = device
         .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
 
-    // GameStream network feed (story 3): build the session on this thread
-    // and wrap it in a GameStreamProvider. Never return Err from here — an
-    // Err on a feed switch would keep the OLD feed active even though its
-    // session was just stopped below, freezing the last frame; the error
-    // path returns an idle capture instead (R3-a/R3-b/R3-c).
-    match device.kind() {
-        SourceKind::GameStream(gs) => {
-            // Story 5.1: the overlay shows the connection state from here on.
-            publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
-            match try_start_gamestream(
-                app_config,
-                feed_index,
-                network_feed,
-                status_tx,
-                app_overrides,
-                proxy,
-                #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-            ) {
-                Ok(capture) => {
-                    publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
-                    // Story 9.2 review A: a GameStream session is not a VNC
-                    // session — the VNC gates must read "dead".
-                    *driver_session_live = false;
-                    return Ok(ClaimedCapture { capture, claim: None });
-                }
-                Err(e) => {
-                    // R3-a/R3-b/R3-c: log the actionable error and fall back to
-                    // an idle capture — the switch still succeeds, the capture
-                    // thread keeps running, and no frames are shown.
-                    error!("GameStream feed '{}' setup failed: {}", device.name, e);
-                    // Story 5.2: no session, no menu — clear the app list.
-                    publish_app_list(proxy, false, Vec::new(), None);
-                    publish_network_status(proxy, Some(e.status()));
-                    // Story 5.1: tell the caller when retrying is pointless so
-                    // it can park the auto-reconnect right away.
-                    *park_reconnect = setup_failure_parks_reconnect(&e);
-                    // Story 9.2 review A: no VNC session here either.
-                    *driver_session_live = false;
-                    return Ok(ClaimedCapture {
-                        capture: idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger),
-                        claim: None,
-                    });
-                }
-            }
+    if let Some(driver) = (shared.driver_for)(device) {
+        publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
+        if let Some(current) = current {
+            current.stop();
         }
-        SourceKind::Capture => {}
-        // Story 9.2: VNC and SPICE are driver sources — the driver
-        // connects on its own thread and a failure is asynchronous, so
-        // this never returns Err either (an Err on a feed switch would
-        // keep the OLD feed active even though its session was just
-        // stopped below, freezing the last frame). Setup-time failures
-        // are credential problems only; publish the status and fall back
-        // to an idle capture, exactly like the GameStream branch.
-        SourceKind::Vnc(_) | SourceKind::Spice(_) => {
-            // Stop a live GameStream session from the previous feed first
-            // (same as the mock and V4L2 paths): switching away must drop
-            // the session, not leave it running (R3-d).
-            stop_session_if_any(network_feed);
-            publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
-            match try_start_driver(
-                incus_dir,
-                app_config,
-                feed_index,
-                input_registry,
-                driver_error,
-                proxy,
-                #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-            ) {
-                Ok(capture) => {
-                    // Story 9.2 review A: a live driver provider is
-                    // installed — the reconnect/switch/retarget gates must
-                    // read "live". Story 9.2 review D: NO Streaming status
-                    // here — the provider connects asynchronously; the
-                    // status stays Connecting until the first frame
-                    // arrives (the capture loop's Frame arm publishes
-                    // Streaming once).
-                    *driver_session_live = true;
-                    return Ok(ClaimedCapture { capture, claim: None });
-                }
-                Err(action) => {
-                    // R3-a/R3-b/R3-c pattern: log the actionable reason
-                    // and fall back to an idle capture — the switch still
-                    // succeeds, the capture thread keeps running, and no
-                    // frames are shown.
-                    error!("feed '{}' could not start: {}", device.name, action.status().display());
-                    // A driver source has no app menu — clear any list a
-                    // previous feed published (story 5.2).
-                    publish_app_list(proxy, false, Vec::new(), None);
-                    publish_network_status(proxy, Some(action.status().clone()));
-                    // A missing password parks the auto-reconnect right
-                    // away — retrying cannot fix a credential that was
-                    // never saved; a broken store retries instead.
-                    *park_reconnect = action.parks();
-                    // Story 9.2 review A: the start failed — no live session.
-                    *driver_session_live = false;
-                    return Ok(ClaimedCapture {
-                        capture: idle_capture(
-                            app_config.pipeline.fps,
-                            #[cfg(feature = "telemetry")] telemetry_logger,
-                        ),
-                        claim: None,
-                    });
-                }
-            }
-        }
+        let ctx = OpenContext {
+            config: app_config,
+            index: feed_index,
+            input: shared.input,
+            app: app_overrides.get(&device.name).map(String::as_str),
+        };
+        return Ok(open_network_source(driver, &ctx, &device.name, shared));
     }
 
     // Prefer the persistent by-id symlink over the /dev/videoN node: node
@@ -346,6 +243,7 @@ pub(crate) fn create_capture_for_feed_in(
     };
 
     // Try V4L2 first with full config, fall back to auto-detection
+    #[allow(unused_mut)]
     let mut capture = match VideoCapture::new_v4l2_with_config(device_path, target, controls) {
         Ok(capture) => {
             info!("V4L2 capture initialized successfully");
@@ -363,663 +261,197 @@ pub(crate) fn create_capture_for_feed_in(
 
     // Share telemetry logger for cross-thread frame correlation (FR14)
     #[cfg(feature = "telemetry")]
-    capture.set_logger(telemetry_logger);
+    capture.set_logger(shared.telemetry.clone());
 
-    // Story 5.2: a V4L2 feed is not a GameStream feed — clear the menu.
     publish_app_list(proxy, false, Vec::new(), None);
-    stop_session_if_any(network_feed);
-    // Story 9.2 review A: switching to a local feed drops any VNC session.
-    *driver_session_live = false;
+    // Only now that the card is open does the old session end.
+    *current = None;
     publish_network_status(proxy, None);
-    Ok(ClaimedCapture { capture, claim: device_claim })
+    Ok(Opened {
+        claimed: ClaimedCapture { capture, claim: device_claim },
+        driver: None,
+        live: false,
+        streaming_shown: false,
+        parks: false,
+    })
 }
 
-/// R3-d/R3-f: stop any active GameStream session when switching to a local
-/// (V4L2/mock) feed. Dropping the slot runs `NetworkFeed::Drop` →
-/// `Session::stop` (LiStopConnection, never `/cancel` — the host app keeps
-/// running so switching back resumes fast). Called only after the new
-/// capture is built successfully, so a failed V4L2 open keeps the old feed —
-/// session included — alive instead of freezing it (an `Err` on switch keeps
-/// the old feed active; see the design note on the gamestream branch).
-pub(crate) fn stop_session_if_any(network_feed: &mut Option<NetworkFeed>) {
-    if network_feed.take().is_some() {
-        info!("Stopped GameStream session — switching to a local capture feed");
+pub(crate) fn open_network_source(
+    mut driver: Box<dyn SourceDriver>,
+    ctx: &OpenContext<'_>,
+    name: &str,
+    shared: &Shared<'_>,
+) -> Opened {
+    let (capture, live, streaming_shown, parks) = match open_session(driver.as_mut(), ctx, shared) {
+        Ok((capture, streams)) => (capture, true, streams, false),
+        Err(action) => {
+            error!("feed '{}' could not start: {}", name, action.status().display());
+            // No session, no menu.
+            publish_app_list(shared.window, false, Vec::new(), None);
+            publish_network_status(shared.window, Some(action.status().clone()));
+            (shared.idle_capture(driver.fps(ctx)), false, false, action.parks())
+        }
+    };
+    Opened {
+        claimed: ClaimedCapture { capture, claim: None },
+        driver: Some(driver),
+        live,
+        streaming_shown,
+        parks,
     }
 }
 
-/// Idle capture for the GameStream error path (R3-a/R3-b/R3-c): an
-/// [`IdleProvider`] never produces frames, so the capture loop treats every
-/// iteration as retryable `NoFrameYet` — the thread keeps running, pacing
-/// sleeps normally, and the error budget never trips.
-#[allow(unused_mut)]
-pub(crate) fn idle_capture(
-    fps: u32,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> VideoCapture {
-    let mut capture = VideoCapture::new_with_provider(
-        Box::new(IdleProvider),
-        FramePool::new(DEFAULT_POOL_CAPACITY),
-        fps,
-    );
-    #[cfg(feature = "telemetry")]
-    capture.set_logger(telemetry_logger);
-    capture
-}
-
-/// Start a fresh GameStream session for `device_index` and wrap it in a
-/// capture (story 5.1). Shared by [`create_capture_for_feed`] (initial
-/// capture and feed switch) and [`reconnect_network_feed`], so reconnect
-/// re-runs the full feed lifecycle — `NetworkFeed::start` already does
-/// resume-if-running-else-launch. Stops any previous session first (Session
-/// has a single-session guard; dropping the slot runs `Session::stop` —
-/// never `/cancel`, R3-d).
-#[allow(unused_mut)]
-pub(crate) fn try_start_gamestream(
-    app_config: &device_manager::AppConfig,
-    device_index: usize,
-    network_feed: &mut Option<NetworkFeed>,
-    status_tx: &crossbeam::channel::Sender<SessionEvent>,
-    app_overrides: &std::collections::HashMap<String, String>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<VideoCapture, NetworkFeedError> {
-    let device = app_config.devices.get(device_index).ok_or_else(|| {
-        NetworkFeedError::Identity(format!("feed index {} out of range", device_index))
-    })?;
-    let gs = match device.kind() {
-        SourceKind::GameStream(gs) => gs,
-        SourceKind::Capture => {
-            return Err(NetworkFeedError::Identity(format!(
-                "device '{}' has no gamestream config",
-                device.name
-            )));
-        }
-        SourceKind::Vnc(_) => {
-            // Defensive: the capture loop only routes GameStream feeds
-            // here (VNC starts through try_start_vnc).
-            return Err(NetworkFeedError::Identity(format!(
-                "device '{}' is a VNC feed — not a GameStream feed",
-                device.name
-            )));
-        }
-        SourceKind::Spice(_) => {
-            // Defensive: SPICE sources never open a session yet (task 2b).
-            return Err(NetworkFeedError::Identity(format!(
-                "device '{}' is a SPICE feed — not a GameStream feed",
-                device.name
-            )));
-        }
-    };
-
-    // Stop the previous session before starting a new one (Session has
-    // a single-session guard). Dropping the slot runs NetworkFeed::Drop
-    // → Session::stop — never /cancel (R3-d), so the host app keeps
-    // running and switching back resumes fast.
-    if network_feed.take().is_some() {
-        info!("Stopped previous GameStream session before starting feed '{}'", device.name);
-    }
-
-    // Identity + pinned host certificates live under pouncelot/gamestream
-    // (the same directory `pouncelot pair` writes to).
-    let identity_dir = app_paths::gamestream_dir().ok_or_else(|| {
-        NetworkFeedError::Identity(
-            "no config directory available — cannot load client identity".to_string(),
-        )
-    })?;
-
-    // Story 5.2: the user's menu pick for this feed (sticky in memory;
-    // never written to config) wins over the configured default app.
-    let app_override = app_overrides.get(&device.name).map(|s| s.as_str());
-    let feed = NetworkFeed::start(gs, &device.name, &identity_dir, status_tx.clone(), app_override)?;
-
-    // Story 5.2: publish the host's app list for the overlay menu —
-    // filtered/ordered per gs.apps; names the host lacks are skipped and
-    // logged. Runs on this (capture) thread; the window only stores the
-    // latest list.
-    let app_items: Vec<windowing::AppMenuItem> = feed
-        .apps
-        .iter()
-        .map(|a| windowing::AppMenuItem { app_id: a.id, title: a.title.clone() })
-        .collect();
-    let (menu_apps, skipped) = windowing::app_menu::filter_and_order(&app_items, &gs.apps);
-    if !skipped.is_empty() {
-        warn!(
-            "Feed '{}': configured gs.apps not offered by the host, skipped in menu: {}",
-            device.name,
-            skipped.join(", ")
-        );
-    }
-    let current_title = feed.app.title.clone();
-
-    let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
-    let provider = GameStreamProvider::new(
-        feed.session.video_receiver(),
-        pool.clone(),
-        // Ask the host for a keyframe when the decoder hits an error
-        // (channel overflow, lost IDR) — R3 recovery path.
-        || unsafe { moonlight_sys::LiRequestIdrFrame() },
-    );
-    let mut capture = VideoCapture::new_with_provider(Box::new(provider), pool, gs.fps);
-    #[cfg(feature = "telemetry")]
-    capture.set_logger(telemetry_logger);
-    *network_feed = Some(feed);
-    publish_app_list(proxy, true, menu_apps, Some(current_title.clone()));
-    info!("Feed '{}': GameStream network feed active — app '{}'", device.name, current_title);
-    Ok(capture)
-}
-
-/// Start a VNC feed for `device_index` (story 9.2): load the source's
-/// password from the secret store ON THIS THREAD (the keyring is an
-/// external call — never on the winit event loop), build the target and
-/// hand the provider to a fresh [`VideoCapture`].
-///
-/// The connection itself is asynchronous — the driver reports failures
-/// later through `CaptureOutcome::EndOfStream`, decided by
-/// [`session_end_action`]. The only setup-time failures are credentials:
-/// a missing password parks ([`missing_password_action`]), a
-/// secret-store failure retries ([`store_failed_action`]).
-///
-/// Plan Change Log C1: the [`DriverErrorHandle`] MUST be taken BEFORE the
-/// provider is boxed into the capture — afterwards the provider belongs
-/// to the capture, and the handle is the only way to read why a session
-/// ended. The password never enters a log line or a status (INV-3).
-#[allow(unused_mut)]
-pub(crate) fn try_start_vnc(
-    app_config: &device_manager::AppConfig,
-    device_index: usize,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<VideoCapture, DriverFeedAction> {
-    let device = app_config.devices.get(device_index).ok_or_else(|| {
-        DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-            reason: "feed index out of range".to_string(),
-        })
-    })?;
-    let vnc = match device.kind() {
-        SourceKind::Vnc(vnc) => vnc,
-        // Defensive: the caller matched the kind before calling.
-        _ => {
-            return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-                reason: format!("device '{}' has no VNC config", device.name),
-            }));
-        }
-    };
-
-    // The password lives in the secret store, keyed by the source's
-    // stable id (story 9.4). A device without an id cannot have one
-    // stored; a `none` login never touches the store at all (story 9.2
-    // review F — driver_feed::login_outcome would ignore it anyway). The
-    // configured store is tried first and the other one second (story
-    // 9.2 review E): the store choice does not move existing passwords,
-    // so one may sit in either.
-    let stored = match device.id.as_deref() {
-        Some(id) if vnc.login != VncLoginKind::None => driver_feed::load_password_fallback(
-            app_config.secrets.store,
-            id,
-            driver_feed::load_stored_password,
-        ),
-        _ => Ok(None),
-    };
-    let login = match driver_feed::login_outcome(vnc.login, &vnc.user, stored) {
-        driver_feed::VncLoginOutcome::Ready(login) => login,
-        driver_feed::VncLoginOutcome::MissingPassword => return Err(missing_password_action()),
-        driver_feed::VncLoginOutcome::StoreFailed => return Err(store_failed_action()),
-    };
-
-    let target = VncTarget {
-        host: vnc.host.clone(),
-        port: vnc.port,
-        login,
-        // Story 9.2 review R2: pace the driver's refresh requests and
-        // frames at the rate Pouncelot displays at, not a fixed 30/s.
-        max_fps: app_config.pipeline.fps,
-        // Story 9.3 task 6: claim this source's input slot. The driver
-        // releases everything a previous connection may have left held,
-        // brings this generation online, and drains the window's input
-        // from here (plan P12). A source with no registry key (no id and
-        // no vnc block — defensive only) stays view-only.
-        input: match device.input_slot_key() {
-            Some(key) => {
-                let slot = input_registry.slot_for(&key);
-                let gen = slot.begin_connection();
-                Some((slot, gen))
-            }
-            None => None,
-        },
-    };
-    let provider = VncProvider::connect(target);
-    // Plan Change Log C1: take the error handle BEFORE boxing — from
-    // here on the provider belongs to the capture, and this handle is
-    // the only way to read why a session ended.
-    *driver_error = Some(DriverErrorHandle::Vnc(provider.error_handle()));
-
-    let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
-    let mut capture =
-        VideoCapture::new_with_provider(Box::new(provider), pool, app_config.pipeline.fps);
-    #[cfg(feature = "telemetry")]
-    capture.set_logger(telemetry_logger);
-    // VNC has no app menu — clear any list a previous feed published.
-    publish_app_list(proxy, false, Vec::new(), None);
-    info!("Feed '{}': VNC network feed active — {}:{}", device.name, vnc.host, vnc.port);
-    Ok(capture)
-}
-
-/// The capture source of an Incus VM. Everything that touches the config
-/// folder or the server happens in the opener, on the provider's thread.
-pub(crate) fn start_incus(
-    incus_dir: Option<PathBuf>,
-    incus: &pouncelot_config::SpiceIncusConfig,
-    max_fps: u32,
-    input: Option<(Arc<remote_input::InputSlot>, u64)>,
-) -> IncusProvider {
-    let (remote, project, instance) =
-        (incus.remote.clone(), incus.project.clone(), incus.instance.clone());
-    info!("Opening the console of Incus VM '{instance}' (server '{remote}', project '{project}')");
-    let vm = format!("{remote}/{project}/{instance}");
-    let host = format!("{instance} on {remote}");
-    let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
-        let dir = incus_dir
-            .clone()
-            .or_else(incus_client::files::default_config_dir)
-            .ok_or(ApiError::NotFound)?;
-        let remotes = incus_client::files::read_remotes(&dir).map_err(|error| {
-            warn!("{error}");
-            ApiError::Files(incus_client::tls::TlsFilesError::Damaged("config.yml"))
-        })?;
-        let found = remotes
-            .iter()
-            .find(|found| found.name == remote)
-            .filter(|found| matches!(found.access, incus_client::files::Access::Usable { .. }))
-            .ok_or(ApiError::NotFound)?;
-        let bridge = Bridge::open(&dir, found, &project, &instance)?;
-        Ok(Box::new(bridge))
-    };
-    let start_screen = move |socket: &Path| -> Box<dyn Screen> {
-        let target = SpiceTarget {
-            host,
-            endpoint: Endpoint::Unix(socket.to_path_buf()),
-            password: None,
-            ca_file: None,
-            max_fps,
-        };
-        Box::new(SpiceProvider::connect_with_input(target, input))
-    };
-    IncusProvider::start(vm, open, start_screen)
-}
-
-/// Start a SPICE feed for `device_index` (story 10): load the source's
-/// password from the secret store ON THIS THREAD (the keyring is an
-/// external call — never on the winit event loop), build the target and
-/// hand the provider to a fresh [`VideoCapture`].
-///
-/// The connection itself is asynchronous — the driver reports failures
-/// later through `CaptureOutcome::EndOfStream`, decided by
-/// [`spice_session_end_action`]. The only setup-time failures are
-/// credentials: a missing password parks ([`missing_password_action`]),
-/// a secret-store failure retries ([`store_failed_action`]).
-///
-/// Plan Change Log C1: the [`DriverErrorHandle`] MUST be taken BEFORE the
-/// provider is boxed into the capture — afterwards the provider belongs
-/// to the capture, and the handle is the only way to read why a session
-/// ended. The password never enters a log line or a status (INV-3).
-#[allow(unused_mut)]
-pub(crate) fn try_start_spice(
-    incus_dir: Option<PathBuf>,
-    app_config: &device_manager::AppConfig,
-    device_index: usize,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<VideoCapture, DriverFeedAction> {
-    let device = app_config.devices.get(device_index).ok_or_else(|| {
-        DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-            reason: "feed index out of range".to_string(),
-        })
-    })?;
-    let spice = match device.kind() {
-        SourceKind::Spice(spice) => spice,
-        // Defensive: the caller matched the kind before calling.
-        _ => {
-            return Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-                reason: format!("device '{}' has no SPICE config", device.name),
-            }));
-        }
-    };
-
-    // The password lives in the secret store, keyed by the source's
-    // stable id (story 9.4). A device without an id cannot have one
-    // stored; a `none` login never touches the store at all. The
-    // configured store is tried first and the other one second (story
-    // 9.2 review E): the store choice does not move existing passwords,
-    // so one may sit in either.
-    // An Incus source has no password of its own.
-    let stored = match device.id.as_deref() {
-        Some(id) if spice.incus.is_none() && spice.login == SpiceLoginKind::Password => driver_feed::load_password_fallback(
-            app_config.secrets.store,
-            id,
-            driver_feed::load_stored_password,
-        ),
-        _ => Ok(None),
-    };
-    let password = if spice.incus.is_some() {
-        None
-    } else {
-        match driver_feed::spice_login_outcome(spice.login, stored) {
-            driver_feed::SpiceLoginOutcome::Ready(password) => password,
-            driver_feed::SpiceLoginOutcome::MissingPassword => return Err(missing_password_action()),
-            driver_feed::SpiceLoginOutcome::StoreFailed => return Err(store_failed_action()),
-        }
-    };
-
-    // Story 10.5 task 5b (row I2): with KVM on, claim this source's input
-    // slot and hand it to the driver; without KVM the session stays
-    // view-only. A source with no registry key is defensive only.
-    let input = if device.kvm.as_ref().is_some_and(|k| k.enabled) {
-        match device.input_slot_key() {
-            Some(key) => {
-                let slot = input_registry.slot_for(&key);
-                let gen = slot.begin_connection();
-                Some((slot, gen))
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-    // Plan Change Log C1: take the error handle BEFORE boxing — from
-    // here on the provider belongs to the capture, and this handle is
-    // the only way to read why a session ended.
-    let provider: Box<dyn core_pipeline::VideoCaptureProvider> = if let Some(incus) = &spice.incus {
-        let provider = start_incus(incus_dir, incus, app_config.pipeline.fps, input);
-        *driver_error = Some(DriverErrorHandle::Incus(provider.handle()));
-        Box::new(provider)
-    } else {
-        let target = SpiceTarget {
-            host: spice.host.trim().to_string(),
-            // The config carries TCP ports only; a local socket reaches the
-            // driver through another route (plan task 3).
-            endpoint: Endpoint::Tcp {
-                port: spice.port,
-                tls_port: spice.tls_port,
-            },
-            password,
-            ca_file: spice.ca_file.clone(),
-            // Story 9.2 review R2, as VNC: pace the driver's frames at the
-            // rate Pouncelot displays at.
-            max_fps: app_config.pipeline.fps,
-        };
-        let provider = SpiceProvider::connect_with_input(target, input);
-        *driver_error = Some(DriverErrorHandle::Spice(provider.error_handle()));
-        Box::new(provider)
-    };
-
-    let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
-    let mut capture =
-        VideoCapture::new_with_provider(provider, pool, app_config.pipeline.fps);
-    #[cfg(feature = "telemetry")]
-    capture.set_logger(telemetry_logger);
-    // SPICE has no app menu — clear any list a previous feed published.
-    publish_app_list(proxy, false, Vec::new(), None);
-    // An Incus source has said where it connects when it started.
-    if spice.incus.is_some() {
-        return Ok(capture);
-    }
-    // The log names the endpoint the session uses: the TLS port when
-    // set, else the plain port. The encryption is the TLS port's
-    // presence — never the password (INV-3).
-    let endpoint = match spice.endpoint_port() {
-        Some(port) => port.to_string(),
-        None => "no port".to_string(),
-    };
-    let encryption = if spice.tls_port.is_some() { "encrypted" } else { "not encrypted" };
-    info!(
-        "Feed '{}': SPICE network feed active — {}:{} ({})",
-        device.name, spice.host, endpoint, encryption
-    );
-    Ok(capture)
-}
-
-/// Start any driver feed (VNC or SPICE) for `device_index`: an
-/// exhaustive match on the device kind, so a new kind fails to compile
-/// here instead of being silently misrouted. Capture cards and
-/// GameStream feeds are not driver sources — reaching them here is a
-/// caller bug, reported as a parking stream failure.
-pub(crate) fn try_start_driver(
-    incus_dir: Option<PathBuf>,
-    app_config: &device_manager::AppConfig,
-    device_index: usize,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<VideoCapture, DriverFeedAction> {
-    let device = app_config.devices.get(device_index).ok_or_else(|| {
-        DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-            reason: "feed index out of range".to_string(),
-        })
-    })?;
-    match device.kind() {
-        SourceKind::Vnc(_) => try_start_vnc(
-            app_config,
-            device_index,
-            input_registry,
-            driver_error,
-            proxy,
-            #[cfg(feature = "telemetry")]
-            telemetry_logger,
-        ),
-        SourceKind::Spice(_) => try_start_spice(
-            incus_dir,
-            app_config,
-            device_index,
-            input_registry,
-            driver_error,
-            proxy,
-            #[cfg(feature = "telemetry")]
-            telemetry_logger,
-        ),
-        SourceKind::Capture | SourceKind::GameStream(_) => {
-            Err(DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
-                reason: "not a driver source".to_string(),
-            }))
-        }
-    }
-}
-
+/// Every status sent to a window, for the tests: the window's address first.
 #[cfg(test)]
-thread_local! {
-    /// How many statuses this thread published, for the tests.
-    pub(crate) static NETWORK_STATUSES_PUBLISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+static PUBLISHED: Mutex<Vec<(usize, Option<NetworkFeedStatus>)>> = Mutex::new(Vec::new());
+
+/// Forgets what was sent to an earlier window at the same address.
+#[cfg(test)]
+pub(crate) fn forget_statuses(window: &WindowProxy) {
+    let address = Arc::as_ptr(window) as usize;
+    PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(to, _)| *to != address);
 }
 
-/// Push a network feed status to the overlay via the event-loop proxy
-/// (story 5.1). Only the capture thread calls this. The capture thread owns all network-feed I/O; the overlay
-/// only ever reads the latest status from its own field — no I/O and no
-/// allocation on the winit hot path (INV-1). Send failures mean the event
-/// loop is gone (app shutting down): nothing to do.
-pub(crate) fn publish_network_status(
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    status: Option<NetworkFeedStatus>,
-) {
-    #[cfg(test)]
-    NETWORK_STATUSES_PUBLISHED.set(NETWORK_STATUSES_PUBLISHED.get() + 1);
-    // Poison-safe: a poisoned lock only means another thread panicked while
-    // holding it; dropping the status is strictly better than unwinding.
-    let holder = match proxy.lock() {
-        Ok(h) => h,
-        Err(_) => {
-            debug!("publish_network_status: proxy lock poisoned — status dropped");
-            return;
-        }
+/// The statuses sent to `window` so far.
+#[cfg(test)]
+pub(crate) fn published_statuses(window: &WindowProxy) -> Vec<Option<NetworkFeedStatus>> {
+    let address = Arc::as_ptr(window) as usize;
+    let published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    published.iter().filter(|(to, _)| *to == address).map(|(_, status)| status.clone()).collect()
+}
+
+/// Sends a command to the window, which only stores what it gets: no I/O on
+/// its thread (INV-1). Without a window, or when the app is closing, there is
+/// nothing to do.
+fn send_to_window(window: &WindowProxy, command: windowing::WindowCommand) {
+    let Ok(holder) = window.lock() else {
+        debug!("the way to the window is poisoned — command dropped");
+        return;
     };
     if let Some(proxy) = holder.as_ref() {
-        if let Err(e) = proxy.send_event(windowing::WindowCommand::SetNetworkStatus(status)) {
-            debug!("publish_network_status: send_event failed: {}", e);
+        if let Err(e) = proxy.send_event(command) {
+            debug!("the window is gone: {}", e);
         }
     }
 }
 
-/// Push the host's app list (or a clear) to the overlay via the event-loop
-/// proxy (story 5.2). Same poison-safe pattern as [`publish_network_status`]:
-/// the window only ever stores the latest list — no I/O on the winit thread.
-/// `active` gates the menu: only GameStream feeds may open it (R6-06).
+/// Shows how the network source is doing; `None` for a source that is none.
+pub(crate) fn publish_network_status(window: &WindowProxy, status: Option<NetworkFeedStatus>) {
+    #[cfg(test)]
+    PUBLISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((Arc::as_ptr(window) as usize, status.clone()));
+    send_to_window(window, windowing::WindowCommand::SetNetworkStatus(status));
+}
+
+/// Fills the app menu. `active` says whether it can be opened at all (R6-06).
 pub(crate) fn publish_app_list(
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    window: &WindowProxy,
     active: bool,
     apps: Vec<windowing::AppMenuItem>,
     current: Option<String>,
 ) {
-    let holder = match proxy.lock() {
-        Ok(h) => h,
-        Err(_) => {
-            debug!("publish_app_list: proxy lock poisoned — app list dropped");
-            return;
-        }
-    };
-    if let Some(proxy) = holder.as_ref() {
-        if let Err(e) = proxy.send_event(windowing::WindowCommand::SetAppList { active, apps, current }) {
-            debug!("publish_app_list: send_event failed: {}", e);
-        }
-    }
+    send_to_window(window, windowing::WindowCommand::SetAppList { active, apps, current });
 }
 
-/// Push a capture-problem line (or clear it) to the overlay via the
-/// event-loop proxy (ticket 10). Same poison-safe pattern as
-/// [`publish_network_status`]: the window only ever stores the latest line —
-/// no I/O on the winit thread. `None` clears the line.
-pub(crate) fn publish_capture_problem(
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    problem: Option<String>,
-) {
-    let holder = match proxy.lock() {
-        Ok(h) => h,
-        Err(_) => {
-            debug!("publish_capture_problem: proxy lock poisoned — problem dropped");
-            return;
-        }
-    };
-    if let Some(proxy) = holder.as_ref() {
-        if let Err(e) = proxy.send_event(windowing::WindowCommand::SetCaptureProblem(problem)) {
-            debug!("publish_capture_problem: send_event failed: {}", e);
-        }
-    }
+/// Shows why a capture card cannot be used, or clears that line.
+pub(crate) fn publish_capture_problem(window: &WindowProxy, problem: Option<String>) {
+    send_to_window(window, windowing::WindowCommand::SetCaptureProblem(problem));
 }
 
-/// Automatically reconnect the active network feed with exponential
-/// backoff (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; the
-/// counter resets after a successful connection. Runs ONLY on the capture
-/// thread — never on the winit event loop.
-///
-/// Stops retrying when the user switches to another feed (the pending
-/// switch is left in the channel for the capture loop to handle), when the
-/// app shuts down, or when the host is unpaired — pairing needs
-/// `pouncelot pair <host>` and no amount of retrying fixes it.
-///
-/// Returns the new capture on success, or `None` when interrupted or
-/// terminal. While waiting, publishes a `Reconnecting` status once per
-/// elapsed second so the overlay shows a live countdown.
-/// Failed reconnect attempts with a menu-picked app before falling back to
-/// the feed's configured app (see [`reconnect_network_feed`]).
+/// Failed attempts with an app picked from the menu before going back to the
+/// configured one. Every attempt with a pick ends whatever the host runs, and
+/// that must not go on for ever.
 pub(crate) const OVERRIDE_RETRY_LIMIT: u32 = 3;
 
-#[allow(unused_mut)]
-pub(crate) fn reconnect_network_feed(
+/// The waits and counters around a source that is being opened again.
+struct Retry<'a> {
+    shutdown: &'a AtomicBool,
+    commands: &'a Receiver<CaptureCommand>,
+    app_picks: &'a Receiver<String>,
+    backoff: &'a mut ReconnectBackoff,
+}
+
+/// Opens the current network source again: 1, 2, 4, 8, 16, then every 30
+/// seconds, with a countdown in the overlay. Runs on the capture thread.
+///
+/// Gives up when the app closes, a command waits (it stays in the channel for
+/// the loop), an app was picked in a source that has apps, or trying again
+/// has become pointless. The backoff starts over only when the stream already
+/// runs; other sources have to prove themselves first.
+///
+/// Returns the capture and whether the stream already runs.
+fn reconnect(
+    driver: &mut dyn SourceDriver,
     app_config: &device_manager::AppConfig,
     current_feed: usize,
-    network_feed: &mut Option<NetworkFeed>,
-    status_tx: &crossbeam::channel::Sender<SessionEvent>,
     app_overrides: &mut std::collections::HashMap<String, String>,
-    shutdown: &AtomicBool,
-    feed_switch_rx: &crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
-    app_switch_rx: &crossbeam::channel::Receiver<String>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    backoff: &mut ReconnectBackoff,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Option<VideoCapture> {
-    // Not a network feed (config changed under us?) — nothing to reconnect.
+    shared: &Shared<'_>,
+    retry: Retry<'_>,
+) -> Option<(VideoCapture, bool)> {
     let device = app_config.devices.get(current_feed)?;
-    match device.kind() {
-        SourceKind::Capture => return None,
-        SourceKind::GameStream(_) => {}
-        // Defensive: driver feeds reconnect through
-        // reconnect_driver_feed — the capture loop routes by kind.
-        SourceKind::Vnc(_) => return None,
-        SourceKind::Spice(_) => return None,
-    }
-
+    let has_apps = device.caps().app_list;
+    let interrupted = || {
+        if retry.shutdown.load(Ordering::Relaxed) {
+            Some("shutdown requested")
+        } else if !retry.commands.is_empty() {
+            Some("command pending")
+        } else if has_apps && !retry.app_picks.is_empty() {
+            // A stale pick must not stop the retries of a source without apps.
+            Some("app switch pending")
+        } else {
+            None
+        }
+    };
     loop {
-        // Wait out the current backoff delay in ≤1s steps so shutdown and
-        // feed switches are honored quickly, publishing the countdown once
-        // per elapsed second.
-        let delay = backoff.next_delay();
-        let attempt = backoff.attempt();
-        let mut remaining = delay;
+        let mut remaining = retry.backoff.next_delay();
+        let attempt = retry.backoff.attempt();
         while !remaining.is_zero() {
-            if shutdown.load(Ordering::Relaxed) {
-                info!("Feed {}: reconnect aborted — shutdown requested", current_feed);
-                return None;
-            }
-            if !feed_switch_rx.is_empty() {
-                info!("Feed {}: reconnect aborted — command pending", current_feed);
-                return None;
-            }
-            // A new app pick supersedes this retry; the capture loop handles
-            // it (and un-parks) as soon as we return.
-            if !app_switch_rx.is_empty() {
-                info!("Feed {}: reconnect aborted — app switch pending", current_feed);
+            if let Some(why) = interrupted() {
+                info!("Feed {}: reconnect aborted — {}", current_feed, why);
                 return None;
             }
             publish_network_status(
-                proxy,
+                shared.window,
                 Some(NetworkFeedStatus::Reconnecting {
                     attempt,
                     retry_in_secs: remaining.as_secs().max(1),
                 }),
             );
             let step = remaining.min(Duration::from_secs(1));
-            std::thread::sleep(step);
+            // The tests count the same seconds, only faster.
+            std::thread::sleep(if cfg!(test) { step / 10 } else { step });
             remaining -= step;
         }
 
-        match try_start_gamestream(
-            app_config,
-            current_feed,
-            network_feed,
-            status_tx,
-            app_overrides,
-            proxy,
-            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-        ) {
-            Ok(new_capture) => {
-                // A successful connection resets the backoff (story 5.1).
-                backoff.reset();
-                publish_network_status(proxy, Some(NetworkFeedStatus::Streaming));
-                info!("Feed {}: GameStream reconnect succeeded", current_feed);
-                return Some(new_capture);
+        let ctx = OpenContext {
+            config: app_config,
+            index: current_feed,
+            input: shared.input,
+            app: app_overrides.get(&device.name).map(String::as_str),
+        };
+        match open_session(driver, &ctx, shared) {
+            Ok((capture, streams)) => {
+                if streams {
+                    retry.backoff.reset();
+                }
+                info!("Feed {}: reconnected", current_feed);
+                return Some((capture, streams));
             }
-            Err(NetworkFeedError::NotPaired { host }) => {
-                // Terminal: retrying cannot fix a missing pairing.
-                error!(
-                    "Feed {}: host '{}' is not paired — run `pouncelot pair {}`; not retrying",
-                    current_feed, host, host
-                );
-                publish_network_status(proxy, Some(NetworkFeedStatus::NotPaired { host }));
-                return None;
-            }
-            Err(e) => {
+            Err(action) => {
                 warn!(
-                    "Feed {}: reconnect attempt {} failed: {}",
-                    current_feed, attempt, e
+                    "Feed {}: reconnect attempt {} failed: {}{}",
+                    current_feed,
+                    attempt,
+                    action.status().display(),
+                    if action.parks() { " — not retrying" } else { "" }
                 );
-                publish_network_status(proxy, Some(e.status()));
-                // A menu pick counts as an explicit choice, so every attempt
-                // with it /cancels whatever the host runs. Don't do that
-                // forever: after a few failures fall back to the configured
-                // app, which resumes a running app instead of cancelling it.
-                if attempt >= OVERRIDE_RETRY_LIMIT {
+                publish_network_status(shared.window, Some(action.status().clone()));
+                if action.parks() {
+                    return None;
+                }
+                if has_apps && attempt >= OVERRIDE_RETRY_LIMIT {
                     if let Some(pick) = app_overrides.remove(&device.name) {
                         warn!(
                             "Feed {}: '{}' failed {} times — falling back to the configured app",
@@ -1032,103 +464,6 @@ pub(crate) fn reconnect_network_feed(
     }
 }
 
-/// Automatically reconnect the active driver feed (VNC or SPICE) with the
-/// same exponential backoff as GameStream (story 9.2): wait out
-/// `backoff.next_delay()` in ≤1s steps — publishing the `Reconnecting`
-/// countdown — then start a fresh provider through [`try_start_driver`].
-///
-/// The driver connects asynchronously, so a new provider is a success
-/// even if it fails right after; a session that dies before its first
-/// frame comes back as `EndOfStream` and is decided by
-/// [`session_end_action`]. The backoff counter is NOT reset here — the
-/// capture loop resets it once the first frame proves the session works.
-///
-/// Stops retrying when the user switches to another feed (the pending
-/// switch is left in the channel for the capture loop to handle), when
-/// the app shuts down, or when a retry turns up a parking failure (the
-/// password was deleted mid-loop). Returns the new capture, or `None`
-/// when interrupted or terminal.
-pub(crate) fn reconnect_driver_feed(
-    app_config: &device_manager::AppConfig,
-    current_feed: usize,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    shutdown: &AtomicBool,
-    feed_switch_rx: &crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    backoff: &mut ReconnectBackoff,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Option<VideoCapture> {
-    loop {
-        // Wait out the current backoff delay in ≤1s steps so shutdown and
-        // feed switches are honored quickly, publishing the countdown once
-        // per elapsed second (same shape as reconnect_network_feed).
-        let delay = backoff.next_delay();
-        let attempt = backoff.attempt();
-        let mut remaining = delay;
-        while !remaining.is_zero() {
-            if shutdown.load(Ordering::Relaxed) {
-                info!("Feed {}: driver reconnect aborted — shutdown requested", current_feed);
-                return None;
-            }
-            if !feed_switch_rx.is_empty() {
-                info!("Feed {}: driver reconnect aborted — command pending", current_feed);
-                return None;
-            }
-            publish_network_status(
-                proxy,
-                Some(NetworkFeedStatus::Reconnecting {
-                    attempt,
-                    retry_in_secs: remaining.as_secs().max(1),
-                }),
-            );
-            let step = remaining.min(Duration::from_secs(1));
-            std::thread::sleep(step);
-            remaining -= step;
-        }
-
-        match try_start_driver(
-            None,
-            app_config,
-            current_feed,
-            input_registry,
-            driver_error,
-            proxy,
-            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-        ) {
-            Ok(new_capture) => {
-                // A provider is up; the backoff resets once its first
-                // frame arrives (the capture loop's Frame arm). Story 9.2
-                // review D: no Streaming status here either — the status
-                // stays Reconnecting until the first frame.
-                info!("Feed {}: driver reconnect succeeded", current_feed);
-                return Some(new_capture);
-            }
-            Err(action) => {
-                warn!(
-                    "Feed {}: driver reconnect attempt {} failed: {}",
-                    current_feed, attempt, action.status().display()
-                );
-                publish_network_status(proxy, Some(action.status().clone()));
-                if action.parks() {
-                    // Terminal for now (the password was deleted mid-loop):
-                    // retrying cannot fix it; re-selecting the feed tries
-                    // again.
-                    return None;
-                }
-                // Transient: loop into the next backoff step.
-            }
-        }
-    }
-}
-
-/// (Re)start the capture for feed `idx` — the exact steps a feed switch
-/// takes: create the capture for the feed, reset the reconnect state and
-/// pacing, and switch the audio. `capture`, `current_feed` and the
-/// pacing/reconnect state are updated in place on success. Returns the
-/// error message when the new capture could not be created; the caller
-/// decides what to keep (a plain switch keeps the old capture, a live
-/// recreate goes idle).
 /// Why a feed switch was rejected and what the window needs to know about
 /// it: the feed the capture thread is still on (`active`), plus the switch's
 /// sequence number and the applied source-list epoch, echoed back on the
@@ -1141,121 +476,137 @@ pub(crate) struct SwitchRejection {
     pub(crate) epoch: u64,
 }
 
-pub(crate) fn switch_capture_for_feed(
-    app_config: &device_manager::AppConfig,
-    idx: usize,
-    // Sequence number the window stamped on this switch, and the source-list
-    // epoch the capture thread has applied; both are echoed back on a
-    // rejection so the window can tell a stale one apart (review fix).
-    switch_seq: u64,
-    capture_epoch: u64,
-    // Ticket 10: the running capture together with the outgoing device claim.
-    // Both are replaced with the new feed's on success (or left untouched
-    // when the switch fails).
-    claimed: &mut ClaimedCapture,
-    current_feed: &mut usize,
-    network_feed: &mut Option<NetworkFeed>,
-    input_registry: &InputRegistry,
-    driver_error: &mut Option<DriverErrorHandle>,
-    status_tx: &crossbeam::channel::Sender<SessionEvent>,
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    app_overrides: &std::collections::HashMap<String, String>,
-    reconnect_parked: &mut bool,
-    reconnect_backoff: &mut ReconnectBackoff,
-    frame_accumulator: &mut Duration,
-    errors: &mut u64,
-    // Story 9.2 review A: the capture thread's VNC session-liveness flag,
-    // forwarded to create_capture_for_feed (which sets it for the feed the
-    // switch installs). On a rejected switch the old capture — and the flag
-    // — stay untouched.
-    driver_session_live: &mut bool,
-    #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
-    #[cfg(feature = "telemetry")] telemetry_logger: &Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
-) -> Result<(), SwitchRejection> {
-    info!("Feed switch requested: {} → {}", *current_feed, idx);
-    #[cfg(feature = "telemetry")]
-    let telemetry_clone = telemetry_logger.clone();
-    let mut park_reconnect = false;
-    match create_capture_for_feed(app_config, idx, network_feed, input_registry, driver_error, status_tx, proxy, app_overrides, &mut park_reconnect, driver_session_live, #[cfg(feature = "telemetry")] telemetry_clone) {
-        Ok(ClaimedCapture { capture: new_capture, claim: new_claim }) => {
-            // Ticket 10: replace the capture FIRST, then the claim — the old
-            // card's claim is released only once the old capture (and its
-            // V4L2 fd) is gone.
-            claimed.capture = new_capture;
-            claimed.claim = new_claim;
-            *current_feed = idx;
-            // A setup failure that retrying cannot fix (unpaired host,
-            // VNC source without a saved password) parks the
-            // auto-reconnect right away.
-            *reconnect_parked = use_mock_capture() || park_reconnect;
-            reconnect_backoff.reset();
-            // Reset pacing accumulator on feed switch — debt from old feed's
-            // frame timing would corrupt pacing for the new feed's fps target.
-            *frame_accumulator = Duration::ZERO;
-            // Reset the error budget on feed switch — the old feed's
-            // accumulated errors must not kill the thread after a switch.
-            *errors = 0;
-            info!("Capture reinitialized for feed {}", *current_feed);
+/// The source the loop shows and everything that starts over with it.
+pub(crate) struct Current {
+    pub(crate) feed: usize,
+    pub(crate) source: Opened,
+    /// Automatic reconnecting gave up. Any (re)start by the user clears it.
+    pub(crate) parked: bool,
+    pub(crate) backoff: ReconnectBackoff,
+    pub(crate) frame_accumulator: Duration,
+    /// Errors in a row; too many end the thread.
+    pub(crate) errors: u64,
+}
 
-            // Switch audio to match the new video feed
-            #[cfg(feature = "audio")]
-            if let Some(device) = app_config.devices.get(idx) {
-                let device_name = device.name.as_str();
-                if let Ok(mut audio) = audio_pipeline.lock() {
-                    if !device.caps().local_device {
-                        // GameStream, VNC and SPICE network feeds have no
-                        // local audio path — play silence under the video.
-                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                    } else {
-                        if let Err(e) = audio.set_active_device(device_name) {
-                            warn!("Failed to switch audio to '{}': {}", device_name, e);
-                            // A card added while running has no audio stream
-                            // registered until restart: play silence rather than
-                            // leave the previous feed's audio under this video.
-                            network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                        } else {
-                            debug!("Audio switched to '{}' (feed {})", device_name, idx);
-                        }
-                    }
-                }
-            }
-            Ok(())
+impl Current {
+    pub(crate) fn new(feed: usize, source: Opened) -> Self {
+        Self {
+            feed,
+            parked: source.parks,
+            source,
+            backoff: ReconnectBackoff::default(),
+            frame_accumulator: Duration::ZERO,
+            errors: 0,
         }
-        Err(e) => {
-            // Ticket 10 review: the window already moved its state to the
-            // requested feed (switch_feed ran before the capture thread saw
-            // the command). Tell it which feed actually still runs — with
-            // this switch's seq and the applied epoch so a late rejection
-            // cannot revert a newer switch — so it can restore its state;
-            // the error itself becomes the overlay line in the caller.
-            publish_switch_rejected(proxy, *current_feed, switch_seq, capture_epoch);
-            Err(SwitchRejection { reason: e, active: *current_feed, seq: switch_seq, epoch: capture_epoch })
+    }
+
+    /// A new session of the same source took over.
+    fn session_opened(&mut self, capture: VideoCapture, streams: bool) {
+        self.source.claimed.capture = capture;
+        self.source.live = true;
+        self.source.streaming_shown = streams;
+        self.frame_accumulator = Duration::ZERO;
+        self.errors = 0;
+    }
+
+    /// The session is gone; an idle picture stands in for it.
+    fn session_gone(&mut self, idle: VideoCapture) {
+        self.source.claimed.capture = idle;
+        self.source.live = false;
+        self.source.streaming_shown = false;
+        self.frame_accumulator = Duration::ZERO;
+    }
+
+    fn take_news(&mut self, news: crate::source_driver::News, window: &WindowProxy) {
+        if news.settled {
+            self.backoff.reset();
+        }
+        if news.status.is_some() {
+            publish_network_status(window, news.status);
         }
     }
 }
 
-/// Tell the window a feed switch was rejected and the capture thread is
-/// still on `active` (device index, 0-based): the window restores its feed
-/// state to that feed (ticket 10 review). Same poison-safe pattern as
-/// [`publish_capture_problem`]: fire-and-forget, no I/O on either thread.
-pub(crate) fn publish_switch_rejected(
-    proxy: &Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
-    active: usize,
-    seq: u64,
-    epoch: u64,
-) {
-    let holder = match proxy.lock() {
-        Ok(h) => h,
-        Err(_) => {
-            debug!("publish_switch_rejected: proxy lock poisoned — rejection dropped");
-            return;
+/// Switches to feed `idx`. When its device cannot be opened, `current` goes on
+/// as it was and the caller gets the reason.
+///
+/// `switch_seq` is the number the window gave this switch and `capture_epoch`
+/// the source list it is about; both go back with a rejection so that the
+/// window can tell a stale one apart.
+pub(crate) fn switch_capture_for_feed(
+    app_config: &device_manager::AppConfig,
+    idx: usize,
+    switch_seq: u64,
+    capture_epoch: u64,
+    current: &mut Current,
+    app_overrides: &std::collections::HashMap<String, String>,
+    shared: &Shared<'_>,
+    #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+) -> Result<(), SwitchRejection> {
+    info!("Feed switch requested: {} → {}", current.feed, idx);
+    match create_capture_for_feed(app_config, idx, &mut current.source.driver, app_overrides, shared) {
+        Ok(source) => {
+            *current = Current::new(idx, source);
+            info!("Capture reinitialized for feed {}", idx);
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(idx) {
+                switch_audio(audio_pipeline, device);
+            }
+            Ok(())
         }
-    };
-    if let Some(proxy) = holder.as_ref() {
-        if let Err(e) = proxy.send_event(windowing::WindowCommand::SwitchRejected { active, seq, epoch }) {
-            debug!("publish_switch_rejected: send_event failed: {}", e);
+        Err(e) => {
+            // The window has already moved to the requested feed: tell it
+            // which one still runs, so that it can go back.
+            publish_switch_rejected(shared.window, current.feed, switch_seq, capture_epoch);
+            Err(SwitchRejection { reason: e, active: current.feed, seq: switch_seq, epoch: capture_epoch })
         }
     }
+}
+
+/// Lets the sound follow the picture. A network source starts silent; its own
+/// sound, if it has any, comes with the stream.
+#[cfg(feature = "audio")]
+fn switch_audio(
+    pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
+    device: &ConfigDevice,
+) {
+    let name = device.name.as_str();
+    let Ok(mut audio) = pipeline.lock() else {
+        return;
+    };
+    if !device.caps().local_device {
+        network_feed::activate_network_audio_placeholder(&mut audio, name);
+    } else if let Err(e) = audio.set_active_device(name) {
+        warn!("Failed to switch audio to '{}': {}", name, e);
+        // A card added while running has no sound until a restart: silence
+        // rather than the sound of the source before it.
+        network_feed::activate_network_audio_placeholder(&mut audio, name);
+    } else {
+        info!("Audio switched to '{}'", name);
+    }
+}
+
+/// No source at all: no status, no app menu, no sound.
+fn publish_no_source(
+    window: &WindowProxy,
+    #[cfg(feature = "audio")] network_audio: &mut Option<network_feed::NetworkAudio>,
+    #[cfg(feature = "audio")] pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
+) {
+    publish_network_status(window, None);
+    publish_app_list(window, false, Vec::new(), None);
+    #[cfg(feature = "audio")]
+    {
+        network_feed::sync_network_audio(None, network_audio, pipeline);
+        if let Ok(mut audio) = pipeline.lock() {
+            network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
+        }
+    }
+}
+
+/// Tells the window that a switch failed and which feed still runs, so that it
+/// goes back to that one.
+pub(crate) fn publish_switch_rejected(window: &WindowProxy, active: usize, seq: u64, epoch: u64) {
+    send_to_window(window, windowing::WindowCommand::SwitchRejected { active, seq, epoch });
 }
 
 /// Sends frames to the window, always keeping the newest picture.
@@ -1379,16 +730,13 @@ pub(crate) fn spawn_capture_thread(
     initial_feed: usize,
     shutdown: Arc<AtomicBool>,
     drop_counter: Arc<AtomicU64>,
-    redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>,
+    redraw_proxy_holder: WindowProxy,
     feed_switch_rx: crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
     app_switch_rx: crossbeam::channel::Receiver<String>,
-    status_tx: crossbeam::channel::Sender<SessionEvent>,
-    // Session events from the network-feed pump — drained and logged each
-    // loop iteration (story 5.1). Reconnect is driven by EndOfStream.
-    status_rx: crossbeam::channel::Receiver<SessionEvent>,
-    // VNC input registry (story 9.3): shared with the window's KvmManager;
-    // every VNC start claims the source's slot and hands it to the driver.
+    // Shared with the window's KvmManager: a session claims its source's
+    // slot here and takes the window's input from it.
     input_registry: Arc<InputRegistry>,
+    driver_for: DriverFactory,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
@@ -1399,7 +747,13 @@ pub(crate) fn spawn_capture_thread(
         // The runtime source list can be replaced live (Stage B2): keep the
         // config mutable so an ApplySources command updates it in place.
         let mut app_config = app_config;
-        // Create the capture source using the full app config
+        let shared = Shared {
+            window: &redraw_proxy_holder,
+            input: &input_registry,
+            driver_for,
+            #[cfg(feature = "telemetry")]
+            telemetry: &telemetry_logger,
+        };
         let mut current_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
         // Source-list epoch the newest applied ApplySources carried (0 before
         // the first apply); echoed back on SwitchRejected so the window can
@@ -1410,48 +764,6 @@ pub(crate) fn spawn_capture_thread(
         // idle; the idle loop below then waits for a command that brings
         // sources back.
         let mut need_start = false;
-        // Live GameStream session slot (story 3): switching to a network
-        // feed starts one here; switching away drops it (Session::stop,
-        // never /cancel — R3-d). Owned by this thread so provider setup and
-        // session lifecycle never touch the winit event-loop thread.
-        let mut network_feed: Option<NetworkFeed> = None;
-        // VNC error-handle slot (story 9.2): try_start_vnc stores the
-        // handle of the provider it starts; when a VNC session ends the
-        // handle outlives the boxed provider, so the loop can still read
-        // why it died (plan Change Log C1). Owned by this thread.
-        let mut driver_error: Option<DriverErrorHandle> = None;
-        // Story 9.2 review A: whether the CURRENT capture holds a live VNC
-        // session. A VNC provider lives inside the capture, so the
-        // `network_feed` slot stays None while it runs — this flag is the
-        // VNC gates' liveness signal (the reconnect gate, the switch gate's
-        // dead-session test and the Retarget un-park all read it through
-        // driver_feed::session_is_live). Set true on every try_start_vnc
-        // success, false on VNC end of stream, failed start, Recreate/Idle
-        // and switching away; cleared with driver_error on the same paths.
-        let mut driver_session_live = false;
-        // Story 10 task 2b-3: the SPICE session timeline (S8, S11, S13) —
-        // one per capture thread, fed by the Frame, NoFrameYet and
-        // EndOfStream arms. Declared before 'run so it lives across the
-        // loop's restarts: a reselect resets it, a session end clears
-        // everything but the quick-loss count.
-        let mut spice_session = SpiceSession::default();
-        // Incus feeds end by their own rule (O5).
-        let mut incus_sessions = ShortSessions::default();
-        // The waiting status last published for this session's Incus console.
-        let mut incus_waiting: Option<NetworkFeedStatus>;
-        // A password was saved while the driver session runs; see
-        // driver_feed::after_password_saved. Cleared with that session.
-        let mut password_saved_while_live = false;
-        // Story 9.2 review D: whether the CURRENT VNC session already
-        // published its Streaming status. The status stays Connecting /
-        // Reconnecting until the first frame arrives; the Frame arm then
-        // publishes Streaming exactly once per session (and the backoff
-        // reset runs on every frame, as before). Reset false whenever a
-        // session (re)starts or dies, so the next session publishes again.
-        // (Uninitialized on purpose: every path that can reach the Frame
-        // arm installs a capture first — startup Ok / switch success — and
-        // both reset the flag there.)
-        let mut driver_streaming_published: bool;
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
         // to config (R6-07).
@@ -1479,7 +791,6 @@ pub(crate) fn spawn_capture_thread(
                 while !shutdown.load(Ordering::Relaxed) {
                     // Keep the channels drained so senders never see them full.
                     while app_switch_rx.try_recv().is_ok() {}
-                    while status_rx.try_recv().is_ok() {}
                     // Drain the whole command batch at once: an apply
                     // replaces the list, then any switch sent after it (and
                     // within range) picks the active feed. Leaving the idle
@@ -1522,87 +833,31 @@ pub(crate) fn spawn_capture_thread(
                 // index: the startup path below opens the capture.
                 need_start = false;
             }
-            // Exponential backoff for automatic network-feed reconnects
-            // (story 5.1): 1s, 2s, 4s, 8s, 16s, then capped at 30s; reset
-            // after a successful connection.
-            let mut reconnect_backoff = ReconnectBackoff::default();
-            #[cfg(feature = "telemetry")]
-            let telemetry_clone = telemetry_logger.clone();
-            let mut park_reconnect = false;
-            // Ticket 10: the device claim lives next to the capture in a
-            // ClaimedCapture and is dropped with it — the capture (and its
-            // V4L2 fd) closes first, then the claim — on a feed switch, on
-            // Recreate (`continue 'run` drops both at the end of the
-            // iteration, before the reopen) and on idle/shutdown.
-            let mut claimed = match create_capture_for_feed(&app_config, current_feed, &mut network_feed, &input_registry, &mut driver_error, &status_tx, &redraw_proxy_holder, &app_overrides, &mut park_reconnect, &mut driver_session_live, #[cfg(feature = "telemetry")] telemetry_clone) {
-                Ok(pair) => {
-                    // Story 9.2 review D: a fresh session has not published
-                    // Streaming yet — the first frame will.
-                    driver_streaming_published = false;
-                    incus_waiting = None;
-                    pair
-                }
+            let mut current = match create_capture_for_feed(&app_config, current_feed, &mut None, &app_overrides, &shared) {
+                Ok(source) => Current::new(current_feed, source),
                 Err(e) => {
                     error!("Failed to create capture: {}", e);
-                    // Ticket 10: report why (Busy / "Can't open …" / a config
-                    // problem). The line stays while idle until a feed starts
-                    // — the next attempt clears it.
+                    // The reason stays on screen until the next attempt. The
+                    // thread goes idle and waits for a command that can start
+                    // a source.
                     publish_capture_problem(&redraw_proxy_holder, Some(e));
-                    // Do not kill the thread: go idle and wait for a command
-                    // that can restart the capture with a (re)saved source list.
-                    network_feed = None;
-                    // Story 9.2 review A: no capture was installed — no live
-                    // VNC session either.
-                    driver_session_live = false;
-                    publish_network_status(&redraw_proxy_holder, None);
-                    publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
-                    #[cfg(feature = "audio")]
-                    {
-                        network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
-                        if let Ok(mut audio) = audio_pipeline.lock() {
-                            network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
-                        }
-                    }
+                    publish_no_source(
+                        &redraw_proxy_holder,
+                        #[cfg(feature = "audio")]
+                        &mut network_audio,
+                        #[cfg(feature = "audio")]
+                        &audio_pipeline,
+                    );
                     need_start = true;
                     continue 'run;
                 }
             };
-            // Set when automatic reconnect gave up (unpaired host, or interrupted
-            // by a feed switch/shutdown). Cleared by any user-driven (re)start of
-            // the feed, so re-selecting it or picking an app tries again.
-            // Mock capture never opens a session, so it must not auto-reconnect.
-            // An unpaired host at startup parks immediately too: retrying cannot
-            // fix a missing pairing (story 5.1); same for a VNC source whose
-            // password was never saved (story 9.2).
-            let mut reconnect_parked = use_mock_capture() || park_reconnect;
-
-            // Share the telemetry logger with this capture for cross-thread correlation (FR14)
-            #[cfg(feature = "telemetry")]
-            claimed.capture.set_logger(telemetry_logger.clone());
 
             info!("Capture thread initialized for feed {}", current_feed);
 
-            // Start audio for the initial feed
             #[cfg(feature = "audio")]
             if let Some(device) = app_config.devices.get(current_feed) {
-                let device_name = device.name.as_str();
-                if let Ok(mut audio) = audio_pipeline.lock() {
-                    if !device.caps().local_device {
-                        // GameStream, VNC and SPICE network feeds have no
-                        // local audio path — play silence under the video.
-                        network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                    } else {
-                        if let Err(e) = audio.set_active_device(device_name) {
-                            warn!("Failed to start audio for initial feed '{}': {}", device_name, e);
-                            // A card added while running has no audio stream
-                            // registered until restart: play silence rather than
-                            // leave the previous feed's audio under this video.
-                            network_feed::activate_network_audio_placeholder(&mut audio, device_name);
-                        } else {
-                            info!("Audio started for initial feed '{}' ({})", device_name, current_feed);
-                        }
-                    }
-                }
+                switch_audio(&audio_pipeline, device);
             }
 
             let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
@@ -1610,14 +865,12 @@ pub(crate) fn spawn_capture_thread(
             // sleep_time = target_interval - accumulated_frame_time, which corrects systematic
             // drift over time — unlike naive `frame_interval - elapsed` that resets every iteration.
             // Capped at 2× frame_interval to prevent unbounded growth from sustained slow frames.
-            let mut frame_accumulator = Duration::ZERO;
             let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
             let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
             let mut send_count: u64 = 0;   // Increments only on successful channel sends
             // No drop tracking needed here — frames are swapped, never blocked
             // on: a full channel means the newest frame replaces the unread one
             // (see `LatestFrameSender`), and every swap is counted in `drop_counter`.
-            let mut errors: u64 = 0;
             // Ticket 10: a rejected switch shows its capture-problem line
             // briefly (~3 s) while the old feed keeps playing; startup
             // problems persist until the next attempt clears them.
@@ -1633,25 +886,11 @@ pub(crate) fn spawn_capture_thread(
                     }
                 }
                 #[cfg(feature = "audio")]
-                network_feed::sync_network_audio(network_feed.as_ref(), &mut network_audio, &audio_pipeline);
-                // Drain GameStream session events forwarded by the feed pump
-                // (story 5.1). Log-only — automatic reconnect is driven by
-                // EndOfStream, not by individual events.
-                while let Ok(event) = status_rx.try_recv() {
-                    match event {
-                        SessionEvent::ConnectionTerminated { code } => {
-                            warn!("GameStream session terminated (code {})", code);
-                        }
-                        SessionEvent::StageFailed { stage, code } => {
-                            warn!("GameStream stage {} failed (code {})", stage, code);
-                        }
-                        SessionEvent::ConnectionStarted => {
-                            debug!("GameStream connection started");
-                        }
-                        _ => {}
-                    }
-                }
-
+                network_feed::sync_network_audio(
+                    current.source.driver.as_ref().and_then(|driver| driver.audio()),
+                    &mut network_audio,
+                    &audio_pipeline,
+                );
                 // Handle pending capture commands (non-blocking — check between
                 // frames): take the whole batch at once. latest_apply keeps only
                 // the newest ApplySources and the Switches sent after it; the
@@ -1677,7 +916,7 @@ pub(crate) fn spawn_capture_thread(
                     if let Some((epoch, devices, active)) = apply {
                         let step = windowing::live_apply::plan_capture_apply(
                             &app_config.devices,
-                            Some(current_feed),
+                            Some(current.feed),
                             &devices,
                             active,
                         );
@@ -1698,68 +937,43 @@ pub(crate) fn spawn_capture_thread(
                         match step {
                             windowing::live_apply::CaptureApply::Retarget(i) => {
                                 // The running pipeline is still the right one —
-                                // only its index moved. Touch nothing else.
-                                current_feed = i;
-                                // GameStream only: an unpaired host may be
-                                // paired by now. A driver feed is parked on
-                                // purpose (login, certificate, another
-                                // viewer), and an unrelated change must not
-                                // start it; an interrupted retry is not
-                                // parked and goes on by itself.
-                                if !driver_feed::is_driver_feed(app_config.devices.get(i))
-                                    && network_feed.is_none()
-                                {
-                                    reconnect_parked = use_mock_capture();
+                                // only its index moved. A parked source stays
+                                // parked on purpose (login, certificate, another
+                                // viewer) unless it says that settings may help.
+                                current.feed = i;
+                                let retries = current
+                                    .source
+                                    .driver
+                                    .as_ref()
+                                    .is_some_and(|driver| driver.retries_after_settings_change());
+                                if retries && !current.source.live {
+                                    current.parked = use_mock_capture();
                                 }
                             }
                             windowing::live_apply::CaptureApply::Recreate(i) => {
-                                // Reopen the capture from the top of 'run: the
-                                // old capture still holds the same V4L2 device
-                                // (editing the active card's resolution/fps/format
-                                // reopens the same path) and must be dropped
-                                // first, so switch_capture_for_feed would EBUSY.
-                                // The startup path opens a fresh capture with new
-                                // backoff/pacing/error locals and restarts audio.
+                                // Start over from the top of 'run. The old
+                                // capture holds the same device and must be gone
+                                // before it is opened again; its session ends
+                                // first.
                                 current_feed = i;
-                                network_feed = None;
-                                driver_error = None;
-                                // Story 9.2 review A: the old capture (and any
-                                // VNC session in it) goes away with this apply.
-                                driver_session_live = false;
-                                // Story 10 (S14): the source was edited or
-                                // re-picked — the SPICE timeline starts fresh.
-                                spice_session.reselected();
-                                incus_sessions.reselected();
-                                password_saved_while_live = false;
-                                // Tear down the old session's stream audio now,
-                                // before the startup path registers the new
-                                // feed's placeholder under the same name.
+                                current.source.driver = None;
+                                // Its sound too, before the new source registers
+                                // under the same name.
                                 #[cfg(feature = "audio")]
                                 network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
                                 need_start = false;
                                 continue 'run;
                             }
                             windowing::live_apply::CaptureApply::Idle => {
-                                // Empty list: drop the running capture and its
-                                // session; the idle state takes over.
-                                network_feed = None;
-                                driver_error = None;
-                                // Story 9.2 review A: no capture, no VNC session.
-                                driver_session_live = false;
-                                // Story 10 (S14): the sources went away — the
-                                // SPICE timeline starts fresh with the next one.
-                                spice_session.reselected();
-                                incus_sessions.reselected();
-                                password_saved_while_live = false;
-                                publish_network_status(&redraw_proxy_holder, None);
-                                publish_app_list(&redraw_proxy_holder, false, Vec::new(), None);
-                                #[cfg(feature = "audio")]
-                                {
-                                    network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
-                                    if let Ok(mut audio) = audio_pipeline.lock() {
-                                        network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
-                                    }
-                                }
+                                // Empty list: the idle state takes over.
+                                current.source.driver = None;
+                                publish_no_source(
+                                    &redraw_proxy_holder,
+                                    #[cfg(feature = "audio")]
+                                    &mut network_audio,
+                                    #[cfg(feature = "audio")]
+                                    &audio_pipeline,
+                                );
                                 need_start = true;
                                 continue 'run;
                             }
@@ -1769,291 +983,139 @@ pub(crate) fn spawn_capture_thread(
                     // ApplySources) run against the new list. Only the switch
                     // actually attempted reports its seq on a rejection.
                     for (new_feed, seq) in switches {
-                        // Re-selecting the current feed is a no-op, except for
-                        // a network feed whose session has died (GameStream
-                        // or VNC): that reconnects — and un-parks a feed a
-                        // refused login or a missing password parked.
-                        let feed_is_network = app_config.devices.get(new_feed)
-                            .map(|d| !d.caps().local_device)
-                            .unwrap_or(false);
-                        // Story 9.2 review A: the dead-session test reads the
-                        // feed's own liveness — the session slot for
-                        // GameStream, the thread's flag for VNC. The old
-                        // `network_feed.is_none()` test was always true for
-                        // VNC, so re-selecting a LIVE feed tore its provider
-                        // down and restarted it every time.
-                        let feed_is_driver =
-                            driver_feed::is_driver_feed(app_config.devices.get(new_feed));
-                        let reconnect = new_feed == current_feed
-                            && feed_is_network
-                            && driver_feed::reselect_restarts(
-                                feed_is_driver,
-                                network_feed.is_some(),
-                                driver_session_live,
-                            );
-                        if (new_feed != current_feed || reconnect) && new_feed < app_config.devices.len() {
-                            if let Err(rej) = switch_capture_for_feed(
-                                &app_config,
-                                new_feed,
-                                seq,
-                                current_epoch,
-                                &mut claimed,
-                                &mut current_feed,
-                                &mut network_feed,
-                                &input_registry,
-                                &mut driver_error,
-                                &status_tx,
-                                &redraw_proxy_holder,
-                                &app_overrides,
-                                &mut reconnect_parked,
-                                &mut reconnect_backoff,
-                                &mut frame_accumulator,
-                                &mut errors,
-                                &mut driver_session_live,
-                                #[cfg(feature = "audio")]
-                                &audio_pipeline,
-                                #[cfg(feature = "telemetry")]
-                                &telemetry_logger,
-                            ) {
-                                error!(
-                                    "Failed to switch to feed {}: {} — capture still on feed {} (rejection seq {}, epoch {})",
-                                    new_feed, rej.reason, rej.active, rej.seq, rej.epoch
-                                );
-                                // Ticket 10: the rejected switch keeps the old
-                                // feed playing; show the reason (Busy /
-                                // "Can't open …") briefly instead of letting
-                                // it persist over the running feed.
-                                publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
-                                problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                            } else {
-                                // Story 9.2 review D: the new session has not
-                                // published Streaming yet — the first frame
-                                // will. A rejected switch keeps the old
-                                // capture (and its flag) untouched.
-                                driver_streaming_published = false;
-                                incus_waiting = None;
-                                // Story 10 (S14): the user chose this source
-                                // again — the SPICE timeline starts fresh.
-                                spice_session.reselected();
-                                incus_sessions.reselected();
-                                password_saved_while_live = false;
-                            }
-                        }
-                    }
-                    // Story 9.2 review P: a VNC password was just saved for
-                    // the source a feed shows — the window matched the saved
-                    // source against the feed it is showing. A password save
-                    // changes nothing in the runtime source list (the id is
-                    // not pipeline-relevant), so no apply ever reached the
-                    // capture thread; a feed parked on the missing password
-                    // would stay parked until the app restarts. Un-park the
-                    // current feed when its source owns the saved id and let
-                    // the auto-reconnect gate below restart it through the
-                    // usual reconnect path.
-                    for (id, name) in retries {
-                        let Some(device) = app_config.devices.get(current_feed) else {
+                        let Some(device) = app_config.devices.get(new_feed) else {
                             continue;
                         };
-                        let feed_is_driver = driver_feed::is_driver_source(device.kind());
+                        // Choosing the current source again does nothing, except
+                        // for a network source without a session: that starts
+                        // over, also when it was parked.
+                        let restarts = !device.caps().local_device && !current.source.live;
+                        if new_feed == current.feed && !restarts {
+                            continue;
+                        }
+                        if let Err(rej) = switch_capture_for_feed(
+                            &app_config,
+                            new_feed,
+                            seq,
+                            current_epoch,
+                            &mut current,
+                            &app_overrides,
+                            &shared,
+                            #[cfg(feature = "audio")]
+                            &audio_pipeline,
+                        ) {
+                            error!(
+                                "Failed to switch to feed {}: {} — capture still on feed {} (rejection seq {}, epoch {})",
+                                new_feed, rej.reason, rej.active, rej.seq, rej.epoch
+                            );
+                            // The old source keeps playing, so the reason is
+                            // shown only briefly.
+                            publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
+                            problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                        }
+                    }
+                    // A password was saved. That changes nothing in the source
+                    // list, so the current source has to be woken here if the
+                    // password is its own.
+                    for (id, name) in retries {
+                        let Some(device) = app_config.devices.get_mut(current.feed) else {
+                            continue;
+                        };
                         if !driver_feed::password_saved_restarts(
-                            feed_is_driver,
+                            device.caps().saved_password,
                             (device.id.as_deref(), &device.name),
                             (&id, &name),
                         ) {
                             continue;
                         }
-                        // The id was only just assigned by this very save (the
-                        // first password save assigns it) and the runtime list
-                        // has not seen it: attach it — the password is stored
-                        // under it and the driver start looks it up by the id.
-                        if let Some(device) = app_config.devices.get_mut(current_feed) {
-                            device.id = Some(id);
-                        }
-                        // Un-park and let the auto-reconnect gate below
-                        // restart the feed through the usual reconnect path
-                        // — the reset backoff makes the retry immediate. A
-                        // live session is NOT interrupted (the new password
-                        // takes effect on its next start); the gate only
-                        // restarts dead or parked feeds.
-                        //
-                        // A live session keeps its error handle and its
-                        // timeline. It may be failing its login right now,
-                        // with the old password: the flag turns that park
-                        // into a retry.
-                        let live = driver_feed::session_is_live(
-                            feed_is_driver,
-                            network_feed.is_some(),
-                            driver_session_live,
-                        );
-                        reconnect_parked = false;
-                        reconnect_backoff.reset();
-                        password_saved_while_live = live;
-                        if !live {
-                            driver_error = None;
-                            spice_session.reselected();
-                            incus_sessions.reselected();
-                            info!(
-                                "Password saved for feed {} — un-parking and retrying",
-                                current_feed
-                            );
+                        // The first save has only just given the source its id,
+                        // and the password is stored under it.
+                        device.id = Some(id);
+                        current.parked = false;
+                        current.backoff.reset();
+                        if current.source.live {
+                            // Not interrupted. It may be failing its login with
+                            // the old password right now, though.
+                            if let Some(driver) = &mut current.source.driver {
+                                driver.password_saved();
+                            }
+                        } else {
+                            // A fresh driver: the user asked for a new start.
+                            current.source.driver = (shared.driver_for)(device);
+                            info!("Password saved for feed {} — un-parking and retrying", current.feed);
                         }
                     }
                 }
 
-                // Story 5.2: drain app-switch requests from the overlay app menu.
-                // The /cancel + /launch + session restart happen HERE, off the
-                // winit event-loop thread. The picked app is sticky per feed
-                // (in memory only) until the user picks another.
+                // Apps picked in the menu. A pick is remembered per source, in
+                // memory only, until the next one.
                 while let Ok(app_title) = app_switch_rx.try_recv() {
-                    let device_name = match app_config.devices.get(current_feed) {
-                        Some(d) => d.name.clone(),
-                        None => continue,
-                    };
-                    // R6-06: only GameStream feeds may switch apps.
-                    let feed_has_apps = app_config.devices.get(current_feed)
-                        .map(|d| d.caps().app_list)
-                        .unwrap_or(false);
-                    if !feed_has_apps {
-                        debug!(
-                            "App menu: ignoring pick '{}' — feed {} is not a GameStream feed",
-                            app_title, current_feed
-                        );
+                    let Some(device) = app_config.devices.get(current.feed) else {
                         continue;
-                    }
-                    info!("Feed {} app switch requested: '{}'", current_feed, app_title);
-                    reconnect_parked = use_mock_capture();
-                    reconnect_backoff.reset();
-                    app_overrides.insert(device_name.clone(), app_title.clone());
+                    };
+                    let driver = match &mut current.source.driver {
+                        Some(driver) if device.caps().app_list => driver,
+                        _ => {
+                            debug!("App menu: ignoring pick '{}' — feed {} has no apps", app_title, current.feed);
+                            continue;
+                        }
+                    };
+                    info!("Feed {} app switch requested: '{}'", current.feed, app_title);
+                    current.parked = use_mock_capture();
+                    current.backoff.reset();
+                    app_overrides.insert(device.name.clone(), app_title.clone());
                     publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Connecting));
-                    // /cancel the running app (best effort — the host may already
-                    // have stopped it). LiStopConnection in try_start_gamestream
-                    // stops the session; it never replaces /cancel during a switch.
-                    if let Some(feed) = network_feed.as_ref() {
-                        if let Err(e) = feed.cancel_current() {
-                            warn!(
-                                "Feed '{}': /cancel failed ({e}); continuing with the launch",
-                                device_name
+                    driver.cancel_app();
+                    let ctx = OpenContext {
+                        config: &app_config,
+                        index: current.feed,
+                        input: &input_registry,
+                        app: Some(&app_title),
+                    };
+                    match open_session(driver.as_mut(), &ctx, &shared) {
+                        Ok((capture, streams)) => {
+                            current.session_opened(capture, streams);
+                            info!("Feed {} switched to app '{}'", current.feed, app_title);
+                        }
+                        Err(action) => {
+                            error!(
+                                "Feed {}: app switch to '{}' failed: {}",
+                                current.feed, app_title, action.status().display()
                             );
-                        }
-                    }
-                    // Restart the session with the new app through the existing
-                    // feed lifecycle: try_start_gamestream stops the old session
-                    // and runs resume-or-launch (the override is now recorded).
-                    #[cfg(feature = "telemetry")]
-                    let telemetry_clone = telemetry_logger.clone();
-                    match try_start_gamestream(
-                        &app_config,
-                        current_feed,
-                        &mut network_feed,
-                        &status_tx,
-                        &app_overrides,
-                        &redraw_proxy_holder,
-                        #[cfg(feature = "telemetry")] telemetry_clone,
-                    ) {
-                        Ok(new_capture) => {
-                            claimed.capture = new_capture;
-                            frame_accumulator = Duration::ZERO;
-                            errors = 0;
-                            publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
-                            info!("Feed {} switched to app '{}'", current_feed, app_title);
-                        }
-                        Err(e) => {
-                            error!("Feed {}: app switch to '{}' failed: {}", current_feed, app_title, e);
-                            // Keep the thread alive with an idle capture rather
-                            // than killing video.
-                            if let Some(gs) = app_config.devices.get(current_feed).and_then(|d| d.gamestream.as_ref()) {
-                                claimed.capture = idle_capture(gs.fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
-                            }
-                            frame_accumulator = Duration::ZERO;
-                            // Keep the app list published (unlike a failed feed
-                            // setup): the host and its apps are known, and the
-                            // user must be able to pick another app while the
-                            // retry below runs — it yields to a pending pick.
-                            publish_network_status(&redraw_proxy_holder, Some(e.status()));
-                            // A failed switch is usually transient: Sunshine
-                            // stops answering HTTP while it runs the old app's
-                            // undo command (e.g. closing Big Picture). The
-                            // auto-reconnect below retries it with backoff — the
-                            // pick is recorded, so each attempt cancels and
-                            // launches it.
+                            // The app list stays: the user must be able to pick
+                            // another one while the retries below run. Such a
+                            // failure usually passes, because the host is busy
+                            // closing the old app.
+                            let idle = shared.idle_capture(driver.fps(&ctx));
+                            current.session_gone(idle);
+                            publish_network_status(&redraw_proxy_holder, Some(action.status().clone()));
                         }
                     }
                 }
 
-                // Story 5.1: a GameStream feed with no live session (setup
-                // failed at startup or on a switch, or an app switch failed)
-                // reconnects with backoff instead of staying black. Pending feed
-                // switches go first — reconnect_network_feed bails out on them.
-                let feed_is_network = match app_config.devices.get(current_feed) {
-                    Some(d) => !d.caps().local_device,
-                    None => false,
-                };
-                let feed_is_driver =
-                    driver_feed::is_driver_feed(app_config.devices.get(current_feed));
-                // Story 9.2 review A: the gate reads the feed's own liveness —
-                // the session slot for GameStream, the thread's flag for VNC.
-                // `network_feed.is_none()` alone was always true for VNC: the
-                // gate tore the live provider down and reconnected on every
-                // loop pass, so a VNC picture never showed.
-                if feed_switch_rx.is_empty()
+                // A network source without a session opens again by itself,
+                // unless it was parked. Waiting commands go first.
+                if !current.source.live
+                    && !current.parked
+                    && feed_switch_rx.is_empty()
                     && !shutdown.load(Ordering::Relaxed)
-                    && feed_is_network
-                    && driver_feed::should_auto_reconnect(
-                        feed_is_driver,
-                        network_feed.is_some(),
-                        driver_session_live,
-                        reconnect_parked,
-                    )
                 {
-                    // GameStream and VNC reconnect through their own
-                    // helpers (story 9.2): the same backoff, the same
-                    // Reconnecting countdown, different start paths.
-                    let result = if feed_is_driver {
-                        reconnect_driver_feed(
-                            &app_config,
-                            current_feed,
-                            &input_registry,
-                            &mut driver_error,
-                            &shutdown,
-                            &feed_switch_rx,
-                            &redraw_proxy_holder,
-                            &mut reconnect_backoff,
-                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                        )
-                    } else {
-                        reconnect_network_feed(
-                            &app_config,
-                            current_feed,
-                            &mut network_feed,
-                            &status_tx,
-                            &mut app_overrides,
-                            &shutdown,
-                            &feed_switch_rx,
-                            &app_switch_rx,
-                            &redraw_proxy_holder,
-                            &mut reconnect_backoff,
-                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                        )
-                    };
-                    match result {
-                        Some(new_capture) => {
-                            claimed.capture = new_capture;
-                            frame_accumulator = Duration::ZERO;
-                            errors = 0;
-                            // Story 9.2 review A: a successful VNC reconnect
-                            // installs a live session again. Story 9.2 review
-                            // D: the new session publishes Streaming on its
-                            // first frame.
-                            if feed_is_driver {
-                                driver_session_live = true;
-                                driver_streaming_published = false;
-                                incus_waiting = None;
+                    if let Some(driver) = &mut current.source.driver {
+                        let retry = Retry {
+                            shutdown: &shutdown,
+                            commands: &feed_switch_rx,
+                            app_picks: &app_switch_rx,
+                            backoff: &mut current.backoff,
+                        };
+                        match reconnect(driver.as_mut(), &app_config, current.feed, &mut app_overrides, &shared, retry) {
+                            Some((capture, streams)) => {
+                                current.session_opened(capture, streams);
+                                info!("Capture reinitialized for feed {} after reconnect", current.feed);
                             }
-                            info!("Capture reinitialized for feed {} after reconnect", current_feed);
+                            // A waiting command only interrupts the retries: when
+                            // it is a switch that then fails, they must go on.
+                            None => current.parked = feed_switch_rx.is_empty(),
                         }
-                        // A waiting command only interrupts the retries: when
-                        // it is a switch that then fails, they must go on.
-                        None => reconnect_parked = feed_switch_rx.is_empty(),
                     }
                 }
 
@@ -2067,41 +1129,21 @@ pub(crate) fn spawn_capture_thread(
 
                 // Phase A: Capture + split planes
                 let t_phase_a = std::time::Instant::now();
-                match core_pipeline::capture_and_split_planes(&mut claimed.capture) {
+                match core_pipeline::capture_and_split_planes(&mut current.source.claimed.capture) {
                     Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane)) => {
                         capture_count += 1;
                         // A successful frame clears the consecutive-error budget.
                         // Without this, `errors` accumulated over the whole thread
                         // lifetime and the >10 check below killed the thread after
                         // 11 cumulative (not consecutive) errors.
-                        errors = 0;
+                        current.errors = 0;
 
-                        // Story 9.2: a frame from the driver feed proves the
-                        // session actually works. VNC resets the reconnect
-                        // backoff at every frame; SPICE (story 10, S8) resets
-                        // it once the session SETTLES — 10 s of live session —
-                        // not at the first picture. (The reconnect helpers do
-                        // NOT reset on provider creation: a provider that
-                        // dies before its first frame must keep the
-                        // backoff growing.) Story 9.2 review D: the first
-                        // frame also publishes Streaming (once per session)
-                        // — the status stays Connecting / Reconnecting until
-                        // a real frame proves the session works.
-                        let feed_device = app_config.devices.get(current_feed);
-                        if driver_feed::is_driver_feed(feed_device) {
-                            if driver_feed::is_spice_feed(feed_device) {
-                                if spice_session.frame(std::time::Instant::now()) == SessionNews::Settled {
-                                    reconnect_backoff.reset();
-                                }
-                            } else {
-                                reconnect_backoff.reset();
+                        if current.source.live {
+                            if !std::mem::replace(&mut current.source.streaming_shown, true) {
+                                publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
                             }
-                            if driver_feed::take_first_frame_publish(&mut driver_streaming_published) {
-                                publish_network_status(
-                                    &redraw_proxy_holder,
-                                    Some(NetworkFeedStatus::Streaming),
-                                );
-                            }
+                            let news = current.source.driver.as_mut().map(|driver| driver.on_frame(frame_start));
+                            current.take_news(news.unwrap_or_default(), &redraw_proxy_holder);
                         }
 
                         let phase_a_elapsed = t_phase_a.elapsed();
@@ -2181,45 +1223,10 @@ pub(crate) fn spawn_capture_thread(
                             "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
                             capture_count, send_count
                         );
-                        // An Incus source says what it waits for (O2, O4).
-                        if driver_session_live && !driver_streaming_published {
-                            let waiting = driver_error.as_ref().and_then(|h| h.waiting_status());
-                            if waiting != incus_waiting {
-                                // The server answers: earlier failures count no more.
-                                if waiting.as_ref().is_some_and(|w| *w != NetworkFeedStatus::Connecting) {
-                                    reconnect_backoff.reset();
-                                }
-                                publish_network_status(
-                                    &redraw_proxy_holder,
-                                    Some(waiting.clone().unwrap_or(NetworkFeedStatus::Connecting)),
-                                );
-                                incus_waiting = waiting;
-                            }
-                        }
-                        // Story 10 (S13, S8): a SPICE feed with no frame yet —
-                        // feed the session timeline while the session runs;
-                        // the error handle says whether the display channel
-                        // opened. Settled resets the backoff; NoPicture is
-                        // published once and the session is kept — the first
-                        // frame afterwards publishes Streaming as before.
-                        if driver_session_live
-                            && driver_feed::is_spice_feed(app_config.devices.get(current_feed))
-                        {
-                            let connected =
-                                driver_error.as_ref().is_some_and(|h| h.is_connected());
-                            match spice_session.idle(std::time::Instant::now(), connected) {
-                                SessionNews::Settled => reconnect_backoff.reset(),
-                                SessionNews::NoPicture => {
-                                    // 10 s of live session, as Settled (S8).
-                                    reconnect_backoff.reset();
-                                    info!("Feed {}: connected, but the machine shows no picture", current_feed);
-                                    publish_network_status(
-                                        &redraw_proxy_holder,
-                                        Some(NetworkFeedStatus::NoPicture),
-                                    );
-                                }
-                                SessionNews::Nothing => {}
-                            }
+                        if current.source.live {
+                            let now = std::time::Instant::now();
+                            let news = current.source.driver.as_mut().map(|driver| driver.on_idle(now));
+                            current.take_news(news.unwrap_or_default(), &redraw_proxy_holder);
                         }
                         // Real V4L2 devices already block ~1s inside dqbuf before
                         // reporting no frame; this short sleep only prevents a busy
@@ -2229,147 +1236,35 @@ pub(crate) fn spawn_capture_thread(
                         // reads — sleeping on top would only add latency, so
                         // skip it (E09-REQ-02). A card without signal keeps the
                         // sleep as before (INV-4).
-                        frame_accumulator = Duration::ZERO;
-                        if let Some(sleep) = idle_sleep_after_no_frame(claimed.capture.waits_for_frames()) {
+                        current.frame_accumulator = Duration::ZERO;
+                        if let Some(sleep) = idle_sleep_after_no_frame(current.source.claimed.capture.waits_for_frames()) {
                             std::thread::sleep(sleep);
                         }
                         continue;
                     }
-                    Ok(CaptureOutcome::EndOfStream) if network_feed.is_some() => {
-                        // The GameStream session died mid-stream (host reboot,
-                        // network drop). Unlike a file/mock EOF this must NOT end
-                        // the capture thread — that would freeze the window and
-                        // turn every later feed switch into a no-op. Stop the dead
-                        // session, show no signal, then reconnect automatically
-                        // with exponential backoff (story 5.1). The reconnect
-                        // helper stops if the user switches feeds or the app shuts
-                        // down; re-selecting this feed also reconnects manually.
-                        warn!(
-                            "Feed {}: GameStream session ended (host disconnected?) — reconnecting",
-                            current_feed
-                        );
-                        network_feed.take();
-                        let fps = app_config
-                            .devices
-                            .get(current_feed)
-                            .and_then(|d| d.gamestream.as_ref())
-                            .map(|g| g.fps)
-                            .unwrap_or(60);
-                        claimed.capture = idle_capture(fps, #[cfg(feature = "telemetry")] telemetry_logger.clone());
-                        frame_accumulator = Duration::ZERO;
-                        if let Some(new_capture) = reconnect_network_feed(
-                            &app_config,
-                            current_feed,
-                            &mut network_feed,
-                            &status_tx,
-                            &mut app_overrides,
-                            &shutdown,
-                            &feed_switch_rx,
-                            &app_switch_rx,
-                            &redraw_proxy_holder,
-                            &mut reconnect_backoff,
-                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                        ) {
-                            claimed.capture = new_capture;
-                            frame_accumulator = Duration::ZERO;
-                            errors = 0;
-                            info!("Capture reinitialized for feed {} after reconnect", current_feed);
-                        } else {
-                            // As above: only a real give-up parks.
-                            reconnect_parked = feed_switch_rx.is_empty();
-                        }
-                        continue;
-                    }
-                    Ok(CaptureOutcome::EndOfStream)
-                        if driver_feed::is_driver_feed(app_config.devices.get(current_feed)) =>
-                    {
-                        // The driver session ended (host reboot, network
-                        // drop, the server closed). Read the driver's
-                        // error through the handle taken before the
-                        // provider was boxed (plan Change Log C1) and
-                        // decide: login failures and an unsupported
-                        // screen size park, everything else retries with
-                        // the same backoff as GameStream (story 9.2).
-                        let handle = driver_error.take();
-                        let mut action = match handle.as_ref() {
-                            Some(h) => h.session_end_action(),
-                            None => session_end_action(None),
-                        };
-                        if std::mem::take(&mut password_saved_while_live) {
-                            action = driver_feed::after_password_saved(action);
-                        }
-                        // Story 10 (S11, S8): for a SPICE feed the session
-                        // timeline decides the end — three quick losses park
-                        // (ScreenBusy); everything else passes through. Runs
-                        // before the log line and the status publish, so a
-                        // park parks like every other Park.
-                        // An Incus feed counts short sessions instead (O5).
-                        if let Some(DriverErrorHandle::Incus(incus)) = &handle {
-                            let now = std::time::Instant::now();
-                            action = incus_sessions.ended(
-                                spice_session.since_first_picture(now),
-                                incus.waited(),
-                                action,
+                    Ok(CaptureOutcome::EndOfStream) if current.source.live => {
+                        // The session ended (host restarted, network gone, login
+                        // refused). The thread goes on: the driver says whether
+                        // to park, and otherwise the next pass opens it again.
+                        if let Some(driver) = &mut current.source.driver {
+                            let end = driver.ended(std::time::Instant::now());
+                            warn!(
+                                "Feed {}: session ended ({}) — {}",
+                                current.feed,
+                                end.reason,
+                                if end.parks { "not retrying" } else { "reconnecting" }
                             );
-                            spice_session.reselected();
-                        } else if driver_feed::is_spice_feed(app_config.devices.get(current_feed)) {
-                            action = spice_session.ended(std::time::Instant::now(), action);
-                        }
-                        warn!(
-                            "Feed {}: session ended ({}) — {}",
-                            current_feed,
-                            handle
-                                .as_ref()
-                                .and_then(|h| h.last_error_text())
-                                .unwrap_or_else(|| "connection lost".to_string()),
-                            if action.parks() {
-                                "not retrying"
-                            } else {
-                                "reconnecting"
+                            let fps = driver.fps(&OpenContext {
+                                config: &app_config,
+                                index: current.feed,
+                                input: &input_registry,
+                                app: None,
+                            });
+                            current.session_gone(shared.idle_capture(fps));
+                            if end.status.is_some() {
+                                publish_network_status(&redraw_proxy_holder, end.status);
                             }
-                        );
-                        claimed.capture = idle_capture(
-                            app_config.pipeline.fps,
-                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                        );
-                        frame_accumulator = Duration::ZERO;
-                        // Story 9.2 review A: the session is dead — the gates
-                        // must read "dead" from here on (the reconnect below
-                        // re-arms it on success). Story 9.2 review D: the next
-                        // session publishes Streaming on its first frame.
-                        driver_session_live = false;
-                        driver_streaming_published = false;
-                        incus_waiting = None;
-                        publish_network_status(&redraw_proxy_holder, Some(action.status().clone()));
-                        if action.parks() {
-                            reconnect_parked = true;
-                            continue;
-                        }
-                        if let Some(new_capture) = reconnect_driver_feed(
-                            &app_config,
-                            current_feed,
-                            &input_registry,
-                            &mut driver_error,
-                            &shutdown,
-                            &feed_switch_rx,
-                            &redraw_proxy_holder,
-                            &mut reconnect_backoff,
-                            #[cfg(feature = "telemetry")] telemetry_logger.clone(),
-                        ) {
-                            claimed.capture = new_capture;
-                            frame_accumulator = Duration::ZERO;
-                            errors = 0;
-                            // Story 9.2 review A: the reconnect installed a
-                            // live session again. Story 9.2 review D: the
-                            // new session publishes Streaming on its first
-                            // frame.
-                            driver_session_live = true;
-                            driver_streaming_published = false;
-                            incus_waiting = None;
-                            info!("Capture reinitialized for feed {} after reconnect", current_feed);
-                        } else {
-                            // As above: only a real give-up parks.
-                            reconnect_parked = feed_switch_rx.is_empty();
+                            current.parked = end.parks;
                         }
                         continue;
                     }
@@ -2384,9 +1279,9 @@ pub(crate) fn spawn_capture_thread(
                         break;
                     }
                     Err(e) => {
-                        errors += 1;
-                        error!("CaptureThread ERROR (#{}): {}", errors, e);
-                        if errors > 10 {
+                        current.errors += 1;
+                        error!("CaptureThread ERROR (#{}): {}", current.errors, e);
+                        if current.errors > 10 {
                             warn!("Too many consecutive errors, stopping capture thread");
                             break;
                         }
@@ -2394,7 +1289,7 @@ pub(crate) fn spawn_capture_thread(
                         // Reset accumulator to prevent error-retry sleep (100ms) from corrupting
                         // pacing when the next frame succeeds — the 100ms would otherwise be
                         // added as elapsed time, causing sleep starvation.
-                        frame_accumulator = Duration::ZERO;
+                        current.frame_accumulator = Duration::ZERO;
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
@@ -2407,27 +1302,27 @@ pub(crate) fn spawn_capture_thread(
                 // Without this cap, sustained slow frames (e.g., GC pauses) cause the
                 // accumulator to grow monotonically — once it exceeds frame_interval,
                 // sleep_time is always zero and throttling never recovers.
-                if frame_accumulator > max_accumulator {
-                    frame_accumulator = max_accumulator;
+                if current.frame_accumulator > max_accumulator {
+                    current.frame_accumulator = max_accumulator;
                 }
 
                 let elapsed = frame_start.elapsed();
                 if capture_count % 60 == 0 {
                     debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
                 }
-                frame_accumulator += elapsed;
-                let sleep_time = frame_interval.saturating_sub(frame_accumulator);
+                current.frame_accumulator += elapsed;
+                let sleep_time = frame_interval.saturating_sub(current.frame_accumulator);
                 if sleep_time > Duration::from_millis(1) {
                     std::thread::sleep(sleep_time);
                     // Reset only after spending credit — keeps accumulated drift
                     // available for future slow frames to consume.
-                    frame_accumulator = Duration::ZERO;
+                    current.frame_accumulator = Duration::ZERO;
                 }
             }
 
             info!(
                 "Capture thread exiting: {} captures, {} sent, {} errors",
-                capture_count, send_count, errors
+                capture_count, send_count, current.errors
             );
             // The main loop only breaks on terminal conditions (shutdown, end of
             // stream, exhausted error budget) — the thread is done. A live apply

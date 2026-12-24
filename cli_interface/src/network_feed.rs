@@ -181,6 +181,17 @@ pub struct NetworkAudio {
     worker: Option<gamestream_client::audio::OpusDecoderWorker>,
 }
 
+/// The sound a session brings along, as its driver hands it out.
+#[cfg(feature = "audio")]
+pub struct StreamAudio<'a> {
+    /// The source's name, under which the pipeline knows the sound.
+    pub name: &'a str,
+    /// Opus packets; the channel also tells one session from the next.
+    pub packets: crossbeam::channel::Receiver<Vec<u8>>,
+    /// `None` until the connection is made.
+    pub opus_config: Option<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>,
+}
+
 /// Switch the pipeline's audio for a network feed that is not streaming
 /// audio yet: register a silent placeholder under the feed name and make it
 /// active, so the previous feed's (capture-card) audio stops at once.
@@ -207,14 +218,12 @@ pub fn activate_network_audio_placeholder(
 ///   make it the active audio source.
 #[cfg(feature = "audio")]
 pub fn sync_network_audio(
-    feed: Option<&NetworkFeed>,
+    feed: Option<StreamAudio<'_>>,
     state: &mut Option<NetworkAudio>,
     pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
 ) {
-    let current_rx = feed.map(|f| f.session.audio_receiver());
-
-    let stale = match (state.as_ref(), current_rx.as_ref()) {
-        (Some(st), Some(rx)) => !rx.same_channel(&st.rx),
+    let stale = match (state.as_ref(), feed.as_ref()) {
+        (Some(st), Some(feed)) => !feed.packets.same_channel(&st.rx),
         (Some(_), None) => true,
         (None, _) => false,
     };
@@ -233,29 +242,26 @@ pub fn sync_network_audio(
     if state.is_some() {
         return;
     }
-    let (Some(feed), Some(rx)) = (feed, current_rx) else {
-        return;
-    };
-    let Some(opus_config) = feed.session.opus_config() else {
-        return; // not connected yet
+    let Some(StreamAudio { name, packets: rx, opus_config: Some(opus_config) }) = feed else {
+        return; // no sound, or not connected yet
     };
     match gamestream_client::audio::OpusDecoderWorker::start(rx.clone(), opus_config) {
         Ok(worker) => {
             if let Ok(mut p) = pipeline.lock() {
                 // Replace the silent placeholder (remove first: set_active_device
                 // is a no-op when the name is already active).
-                p.remove_external_source(&feed.name);
-                p.add_external_source(&feed.name, worker.ring_buffer());
-                if let Err(e) = p.set_active_device(&feed.name) {
-                    warn!("Feed '{}': could not switch audio to the stream: {}", feed.name, e);
+                p.remove_external_source(name);
+                p.add_external_source(name, worker.ring_buffer());
+                if let Err(e) = p.set_active_device(name) {
+                    warn!("Feed '{}': could not switch audio to the stream: {}", name, e);
                 }
             }
-            info!("Feed '{}': stream audio started", feed.name);
-            *state = Some(NetworkAudio { name: feed.name.clone(), rx, worker: Some(worker) });
+            info!("Feed '{}': stream audio started", name);
+            *state = Some(NetworkAudio { name: name.to_string(), rx, worker: Some(worker) });
         }
         Err(e) => {
-            warn!("Feed '{}': stream audio unavailable: {}", feed.name, e);
-            *state = Some(NetworkAudio { name: feed.name.clone(), rx, worker: None });
+            warn!("Feed '{}': stream audio unavailable: {}", name, e);
+            *state = Some(NetworkAudio { name: name.to_string(), rx, worker: None });
         }
     }
 }

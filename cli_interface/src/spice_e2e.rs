@@ -24,10 +24,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use core_pipeline::{CaptureOutcome, VideoCapture};
+    use remote_input::InputRegistry;
     use windowing::NetworkFeedStatus;
 
     use crate::driver_feed::{DriverFeedAction, REASON_CONNECTION_LOST};
+    use crate::source_driver::SourceDriver;
+    use crate::spice_feed::SpiceDriver;
     use crate::spice_start::tests::{spice_config, start, wait_end_of_stream};
+    use crate::test_support::TestFeed;
 
     use super::server::Server;
 
@@ -71,9 +75,6 @@ mod tests {
             server.port
         ));
         let mut started = start(&config);
-        let handle = started
-            .driver_error
-            .expect("the handle was taken at start");
         // SPICE frames are RGBA. The first one may still be blank: wait for
         // one whose pixels differ.
         let deadline = Instant::now() + FRAME_DEADLINE;
@@ -85,10 +86,11 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "only blank pictures arrived");
         }
-        assert!(handle.is_connected(), "the display channel must be open");
         assert_eq!(
-            handle.last_error_text(),
-            None,
+            started.end_action(),
+            DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                reason: REASON_CONNECTION_LOST.to_string()
+            }),
             "a live session recorded an error"
         );
     }
@@ -126,11 +128,7 @@ mod tests {
         ));
         let mut started = start(&config);
         wait_end_of_stream(&mut started.capture, "S5 with another CA");
-        let action = started
-            .driver_error
-            .as_ref()
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
@@ -147,11 +145,7 @@ mod tests {
         ));
         let mut started = start(&config);
         wait_end_of_stream(&mut started.capture, "S5 with the wrong name");
-        let action = started
-            .driver_error
-            .as_ref()
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
@@ -175,11 +169,7 @@ mod tests {
             &mut started.capture,
             "S3b against a server that wants a password",
         );
-        let action = started
-            .driver_error
-            .as_ref()
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Park(NetworkFeedStatus::PasswordNeeded),
@@ -205,11 +195,7 @@ mod tests {
             &mut started.capture,
             "S10 against a server that demands encryption",
         );
-        let action = started
-            .driver_error
-            .as_ref()
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Park(NetworkFeedStatus::EncryptionRequired),
@@ -235,11 +221,7 @@ mod tests {
         // The kill: dropping the server kills QEMU and waits for it.
         drop(server);
         wait_end_of_stream(&mut started.capture, "S8 after the kill");
-        let action = started
-            .driver_error
-            .as_ref()
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
@@ -264,16 +246,17 @@ mod tests {
             "    spice:\n      host: 127.0.0.1\n      port: {}\n      login: none\n",
             server.port
         ));
-        let mut session = crate::spice_session::SpiceSession::default();
+        let registry = InputRegistry::new();
+        let mut driver: Box<dyn SourceDriver> = Box::<SpiceDriver>::default();
         for loss in 1..=3 {
-            let mut ours = start(&config);
+            let mut ours = TestFeed::start_with(driver, &config, &registry);
             wait_frame(&mut ours.capture, "S11, our session");
-            session.frame(Instant::now());
+            ours.driver.on_frame(Instant::now());
             let mut other = start(&config);
             wait_frame(&mut other.capture, "S11, the other viewer");
             wait_end_of_stream(&mut ours.capture, "S11, our session after the other one");
-            let end = ours.driver_error.expect("the handle was taken at start").session_end_action();
-            let action = session.ended(Instant::now(), end);
+            let action = ours.end_action();
+            driver = ours.driver;
             assert_eq!(action.parks(), loss == 3, "loss {loss}: {action:?}");
             if loss == 3 {
                 assert_eq!(action, DriverFeedAction::Park(NetworkFeedStatus::ScreenBusy));
@@ -295,12 +278,17 @@ mod tests {
         let config = spice_config(&format!(
             "    spice:\n      host: 127.0.0.1\n      port: {port}\n      login: none\n"
         ));
-        let started = start(&config);
+        let mut started = start(&config);
         // Let the session reach the handshake, so the drop happens
         // against a live, unanswered connection.
         std::thread::sleep(Duration::from_millis(300));
-        let handle = started.driver_error.as_ref().expect("the handle was taken at start");
-        assert_eq!(handle.last_error_text(), None, "the session must still be connecting");
+        assert!(
+            matches!(
+                core_pipeline::capture_and_split_planes(&mut started.capture),
+                Ok(CaptureOutcome::NoFrameYet)
+            ),
+            "the session must still be connecting"
+        );
         let begin = Instant::now();
         drop(started.capture);
         let elapsed = begin.elapsed();

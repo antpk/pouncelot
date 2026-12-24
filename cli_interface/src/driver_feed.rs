@@ -1,24 +1,16 @@
-//! VNC feed decisions for the capture thread (story 9.2, task 3).
+//! What the VNC and SPICE drivers decide: which login a source needs, and
+//! which errors are worth another try.
 //!
-//! The VNC driver connects asynchronously: [`VncProvider::connect`] returns
-//! at once and the session fails later, on the driver thread. The capture
-//! loop therefore decides what to do with a dead session from the error the
-//! driver recorded — read through the [`VncErrorHandle`] taken BEFORE the
-//! provider was boxed into a `VideoCapture` (plan Change Log C1).
-//!
-//! Everything in this module is a pure decision: no I/O, no threads, no
-//! state. The caller (`main.rs`) does the store reads, the reconnect waits
-//! and the status publishing. The password never enters a status, a log
-//! line or a decision — only the secret store and the driver touch it
-//! (INV-3).
+//! Both connect on their own thread and fail there later, so the decision is
+//! made from the error the session left behind. Apart from
+//! [`load_stored_password`] everything here is a pure decision. The password
+//! never enters a status, a log line or a decision (INV-3).
 
 use device_manager::{Password, SecretError};
-use pouncelot_config::{ConfigDevice, SecretStoreKind, SourceKind, SpiceLoginKind, VncLoginKind};
-use spice_client::{SpiceError, SpiceErrorHandle};
-use vnc_client::{VncError, VncErrorHandle, VncLogin};
+use pouncelot_config::{SecretStoreKind, SpiceLoginKind, VncLoginKind};
+use spice_client::SpiceError;
+use vnc_client::{VncError, VncLogin};
 use windowing::NetworkFeedStatus;
-
-use crate::incus_feed::IncusHandle;
 
 /// Short overlay reasons (INV: the full text goes to the log, the pill
 /// shows one line). None of them may ever contain a password.
@@ -59,100 +51,6 @@ impl DriverFeedAction {
     /// Whether the auto-reconnect must park (retrying cannot fix it).
     pub fn parks(&self) -> bool {
         matches!(self, Self::Park(_))
-    }
-}
-
-/// A driver source is one whose session lives inside the capture
-/// provider, on the driver's own thread: the `network_feed` slot stays
-/// `None` while its session runs, and the capture thread tracks a
-/// liveness flag for it instead. Capture cards and GameStream feeds are
-/// not driver sources.
-///
-/// The match is exhaustive on purpose — no catch-all — so a new
-/// [`SourceKind`] variant fails to compile here instead of being
-/// silently classified.
-pub fn is_driver_source(kind: SourceKind<'_>) -> bool {
-    match kind {
-        SourceKind::Vnc(_) | SourceKind::Spice(_) => true,
-        SourceKind::Capture | SourceKind::GameStream(_) => false,
-    }
-}
-
-/// [`is_driver_source`] for the config-lookup call sites: `None` (an
-/// index past the end of the device list) is not a driver source.
-pub fn is_driver_feed(device: Option<&ConfigDevice>) -> bool {
-    device.is_some_and(|d| is_driver_source(d.kind()))
-}
-
-/// [`is_driver_feed`] narrowed to SPICE: the capture thread's SPICE
-/// session timeline ([`crate::spice_session`], task 2b-3) runs for
-/// these feeds only. The match is exhaustive on purpose, like
-/// [`is_driver_source`].
-pub fn is_spice_feed(device: Option<&ConfigDevice>) -> bool {
-    match device {
-        Some(device) => match device.kind() {
-            SourceKind::Spice(_) => true,
-            SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_) => false,
-        },
-        None => false,
-    }
-}
-
-/// The error handle of a driver session, stored in the capture thread's
-/// `driver_error` slot (plan Change Log C1): it is taken before the
-/// provider is boxed into the capture, so it outlives the provider and
-/// the loop can still read why a session ended.
-#[derive(Debug, Clone)]
-pub enum DriverErrorHandle {
-    /// A VNC session: the driver's last error (never the password,
-    /// INV-3).
-    Vnc(VncErrorHandle),
-    /// A SPICE session: the driver's last error (never the password,
-    /// INV-3).
-    Spice(SpiceErrorHandle),
-    /// The SPICE screen of an Incus VM, its console opening included.
-    Incus(IncusHandle),
-}
-
-impl DriverErrorHandle {
-    /// The error that ended the session, as its Display text, if there
-    /// was one — for the log line only, never a status (INV-3).
-    pub fn last_error_text(&self) -> Option<String> {
-        match self {
-            Self::Vnc(handle) => handle.last_error().map(|err| err.to_string()),
-            Self::Spice(handle) => handle.last_error().map(|err| err.to_string()),
-            Self::Incus(handle) => handle.last_error_text(),
-        }
-    }
-
-    /// The capture-thread action for this session's end: the decision
-    /// [`session_end_action`] (VNC) or [`spice_session_end_action`]
-    /// (SPICE) makes from the driver's last error.
-    pub fn session_end_action(&self) -> DriverFeedAction {
-        match self {
-            Self::Vnc(handle) => session_end_action(handle.last_error().as_ref()),
-            Self::Spice(handle) => spice_session_end_action(handle.last_error().as_ref()),
-            Self::Incus(handle) => handle.end_action(),
-        }
-    }
-
-    /// Whether the session's display channel opened (S13): SPICE tracks
-    /// it on the error handle; VNC does not — always false.
-    pub fn is_connected(&self) -> bool {
-        match self {
-            Self::Spice(handle) => handle.is_connected(),
-            Self::Incus(handle) => handle.is_connected(),
-            Self::Vnc(_) => false,
-        }
-    }
-
-    /// What an Incus source shows while its console is not open yet;
-    /// `None` once it is, and for VNC and SPICE.
-    pub fn waiting_status(&self) -> Option<NetworkFeedStatus> {
-        match self {
-            Self::Incus(handle) => handle.status(),
-            Self::Vnc(_) | Self::Spice(_) => None,
-        }
     }
 }
 
@@ -440,55 +338,6 @@ pub fn load_stored_password(
     device_manager::SecretStore::new(kind)?.load(id)
 }
 
-/// Which liveness signal describes the current feed's session (story 9.2
-/// review A).
-///
-/// A GameStream session IS the `network_feed` slot, so `network_feed.is_some()`
-/// is its liveness. A VNC provider lives inside the capture instead, so the
-/// slot stays `None` while the session runs — the capture thread tracks the
-/// `driver_session_live` flag for it. Reading the slot for VNC always says
-/// "dead": that is the release bug where the reconnect gate tore a live VNC
-/// session down on every loop pass and no picture ever showed.
-pub fn session_is_live(is_driver: bool, network_feed_live: bool, driver_session_live: bool) -> bool {
-    if is_driver {
-        driver_session_live
-    } else {
-        network_feed_live
-    }
-}
-
-/// The auto-reconnect gate (story 9.2 review A): reconnect only when the
-/// feed's session is dead AND nothing has parked the retry. `parked` is the
-/// capture thread's `reconnect_parked` flag; the feed-switch/shutdown
-/// checks stay at the call site (they need the live channels).
-///
-/// GameStream behaviour is unchanged: `is_driver = false` makes this exactly
-/// the old `network_feed.is_none() && !reconnect_parked`.
-pub fn should_auto_reconnect(
-    is_driver: bool,
-    network_feed_live: bool,
-    driver_session_live: bool,
-    parked: bool,
-) -> bool {
-    !session_is_live(is_driver, network_feed_live, driver_session_live) && !parked
-}
-
-/// Whether re-selecting the current feed must (re)start it (story 9.2
-/// review A). A live session is left alone; a dead one restarts — which
-/// also un-parks a feed a refused login or a missing password parked (the
-/// switch path resets the park on success).
-///
-/// GameStream behaviour is unchanged: the slot being empty WAS the dead
-/// test. VNC now uses the thread's `driver_session_live` flag instead of the
-/// always-`None` slot, so re-selecting a LIVE feed no longer restarts it.
-pub fn reselect_restarts(
-    is_driver: bool,
-    network_feed_live: bool,
-    driver_session_live: bool,
-) -> bool {
-    !session_is_live(is_driver, network_feed_live, driver_session_live)
-}
-
 /// Whether a successful password save (story 9.2 review P) must restart
 /// the current feed.
 ///
@@ -519,25 +368,9 @@ pub fn after_password_saved(action: DriverFeedAction) -> DriverFeedAction {
     }
 }
 
-/// Story 9.2 review D: the VNC status gate for the capture loop's Frame
-/// arm. Returns true exactly once per session — the first frame — so the
-/// Streaming status is published once the session actually produced a
-/// picture, and never again until the flag is reset for the next session
-/// (session start / session end reset it). Until then the status stays
-/// Connecting (initial start) or Reconnecting (reconnect backoff).
-pub fn take_first_frame_publish(published: &mut bool) -> bool {
-    if *published {
-        false
-    } else {
-        *published = true;
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pouncelot_config::{ConfigDevice, GameStreamConfig, SpiceConfig, VncConfig};
 
     fn err_login_refused() -> VncError {
         VncError::LoginRefused {
@@ -547,54 +380,6 @@ mod tests {
     }
 
     // ---- task 1b: the driver-source predicates and the error handle ----
-
-    #[test]
-    fn driver_source_table() {
-        // Table-driven over every kind the compiler knows: a new
-        // SourceKind variant breaks is_driver_source's exhaustive match
-        // instead of slipping through this table unnoticed.
-        let gs = GameStreamConfig::default();
-        let vnc = VncConfig::default();
-        let spice = SpiceConfig::default();
-        for (kind, expected) in [
-            (SourceKind::Capture, false),
-            (SourceKind::GameStream(&gs), false),
-            (SourceKind::Vnc(&vnc), true),
-            (SourceKind::Spice(&spice), true),
-        ] {
-            assert_eq!(is_driver_source(kind), expected, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn is_driver_feed_resolves_the_device_or_none() {
-        // None (index past the list) is not a driver source.
-        assert!(!is_driver_feed(None));
-        let mut device = ConfigDevice::with_defaults("cam", "");
-        assert!(!is_driver_feed(Some(&device)), "a capture card is not");
-        device.vnc = Some(VncConfig::default());
-        assert!(is_driver_feed(Some(&device)), "a VNC source is");
-        device.vnc = None;
-        device.gamestream = Some(GameStreamConfig::default());
-        assert!(!is_driver_feed(Some(&device)), "GameStream is not");
-    }
-
-    #[test]
-    fn is_spice_feed_table() {
-        // Table-driven over every kind: only a SPICE source is a SPICE
-        // feed. A new SourceKind variant breaks is_spice_feed's
-        // exhaustive match instead of slipping through this table.
-        let mut capture = ConfigDevice::with_defaults("cam", "");
-        capture.gamestream = Some(GameStreamConfig::default());
-        assert!(!is_spice_feed(None), "None is no feed");
-        assert!(!is_spice_feed(Some(&capture)), "GameStream is not SPICE");
-        capture.gamestream = None;
-        capture.vnc = Some(VncConfig::default());
-        assert!(!is_spice_feed(Some(&capture)), "VNC is not SPICE");
-        capture.vnc = None;
-        capture.spice = Some(SpiceConfig::default());
-        assert!(is_spice_feed(Some(&capture)), "SPICE is");
-    }
 
     // ---- session_end_action: which errors park, which retry (C1) ----
 
@@ -969,61 +754,6 @@ mod tests {
     // both feed kinds). GameStream must behave exactly as the old
     // `network_feed.is_none()` gate; VNC must use the thread's flag.
 
-    #[test]
-    fn session_is_live_reads_the_right_signal_per_kind() {
-        // GameStream: the session slot IS the liveness; the VNC flag is
-        // irrelevant and must not leak in.
-        assert!(session_is_live(false, true, false));
-        assert!(session_is_live(false, true, true));
-        assert!(!session_is_live(false, false, true));
-        // VNC: the thread's flag is the liveness. The slot stays None for
-        // a live VNC session — reading it would wrongly say "dead".
-        assert!(session_is_live(true, false, true));
-        assert!(!session_is_live(true, false, false));
-        assert!(!session_is_live(true, true, false));
-    }
-
-    #[test]
-    fn auto_reconnect_gamestream_unchanged_live_dead_parked() {
-        // Live session (slot Some): no reconnect — the old gate's
-        // `network_feed.is_some()` short-circuit, byte for byte.
-        assert!(!should_auto_reconnect(false, true, false, false));
-        assert!(!should_auto_reconnect(false, true, true, false));
-        // Dead session (slot None), not parked: reconnect.
-        assert!(should_auto_reconnect(false, false, false, false));
-        // Parked: no reconnect until the user re-selects or switches.
-        assert!(!should_auto_reconnect(false, false, false, true));
-        assert!(!should_auto_reconnect(false, true, false, true));
-    }
-
-    #[test]
-    fn auto_reconnect_vnc_uses_the_live_flag_not_the_slot() {
-        // THE release fix: a live VNC session keeps the slot None. The old
-        // gate read that as "dead" and tore the provider down every loop
-        // pass; the flag must win.
-        assert!(!should_auto_reconnect(true, false, true, false));
-        // Dead session, not parked: reconnect.
-        assert!(should_auto_reconnect(true, false, false, false));
-        // Parked (refused login / missing password): no reconnect.
-        assert!(!should_auto_reconnect(true, false, false, true));
-        assert!(!should_auto_reconnect(true, true, true, true));
-    }
-
-    #[test]
-    fn reselect_restarts_only_a_dead_session() {
-        // GameStream: re-selecting a live session is a no-op (the old
-        // `network_feed.is_none()` test), a dead one restarts.
-        assert!(!reselect_restarts(false, true, false));
-        assert!(!reselect_restarts(false, true, true));
-        assert!(reselect_restarts(false, false, false));
-        assert!(reselect_restarts(false, false, true));
-        // VNC: a LIVE session is left alone even though the slot is None
-        // (the fix — re-selecting it used to restart the feed); a dead
-        // one restarts, which also un-parks a refused login.
-        assert!(!reselect_restarts(true, false, true));
-        assert!(reselect_restarts(true, false, false));
-    }
-
     // ---- story 9.2 review P: the password-save retry ----
 
     #[test]
@@ -1046,19 +776,6 @@ mod tests {
         assert!(password_saved_restarts(true, (None, "PC"), ("src-1", "PC")));
         // This thread still has the id of a discarded edit.
         assert!(password_saved_restarts(true, (Some("gone"), "PC"), ("src-1", "PC")));
-    }
-
-    #[test]
-    fn first_frame_publishes_streaming_once_per_session() {
-        // Story 9.2 review D: the first frame publishes Streaming; later
-        // frames of the same session publish nothing; a reset (next
-        // session) publishes again on its first frame.
-        let mut published = false;
-        assert!(take_first_frame_publish(&mut published), "first frame publishes");
-        assert!(!take_first_frame_publish(&mut published), "second frame does not");
-        assert!(!take_first_frame_publish(&mut published), "and no later frame either");
-        published = false; // session ended / new session started
-        assert!(take_first_frame_publish(&mut published), "new session publishes again");
     }
 
     // --- story 9.2 review E: the two-store password fallback -----------

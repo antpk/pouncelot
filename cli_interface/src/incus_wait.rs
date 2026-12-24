@@ -112,11 +112,6 @@ impl ShortSessions {
         }
         action
     }
-
-    /// The user selected the source again: the count starts over.
-    pub fn reselected(&mut self) {
-        self.count = 0;
-    }
 }
 
 #[cfg(test)]
@@ -235,7 +230,7 @@ mod tests {
         let mut sessions = ShortSessions::default();
         let lost = Retry(Status::HostUnreachable);
         sessions.ended(Some(secs(1.0)), false, lost.clone());
-        sessions.reselected();
+        sessions = ShortSessions::default();
         assert_eq!(sessions.ended(Some(secs(1.0)), false, lost.clone()), lost);
     }
 }
