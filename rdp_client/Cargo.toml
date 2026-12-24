@@ -1,0 +1,47 @@
+[package]
+name = "rdp_client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "RDP driver (epic 11, story 11.2): one connection per driver thread, kept screen image, exposed as a VideoCaptureProvider"
+
+[dependencies]
+# The IronRDP building blocks, not ironrdp-client: that one reconnects by
+# itself, accepts any certificate by default and brings far more packages.
+# All pre-1.0, so pinned exactly; raise them together.
+ironrdp-connector = "=0.14.0"
+ironrdp-core = "=0.3.1"
+ironrdp-graphics = "=0.12.0"
+ironrdp-pdu = "=0.12.0"
+ironrdp-session = "=0.15.0"
+ironrdp-tokio = "=0.14.0"
+# TLS directly instead of ironrdp-tls, whose permissive mode does not check
+# the handshake signature, so a pinned certificate would prove nothing.
+# Same ring provider as gamestream_client and incus_client.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# Reads the server's public key, which CredSSP binds the login to.
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+sha2 = "0.11"
+# "macros" is select!.
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros"] }
+# Keepalive, so that a dead network is noticed. Already in the tree via tokio.
+socket2 = { version = "0.6", features = ["all"] }
+crossbeam = "0.8"
+thiserror = "2.0"
+log = "0.4"
+remote_input = { path = "../remote_input" }
+device_manager = { path = "../device_manager" }
+# VideoCaptureProvider and RgbaOutcome.
+core_pipeline = { path = "../core_pipeline" }
+pouncelot-types = { path = "../pouncelot-types" }
+# ffmpeg::Error only appears in the next_frame signature of the trait.
+ffmpeg-next = "9.1"
+
+[dev-dependencies]
+# The fake TLS server's certificates; same version as the other crates' tests.
+rcgen = "0.13"
+# The real-machine test saves the picture it received.
+png = "0.17"
+# Sends the libraries' own log lines to `log`, as in the whole app, so that
+# the test can look for the password in them.
+tracing = { version = "0.1", features = ["log"] }
