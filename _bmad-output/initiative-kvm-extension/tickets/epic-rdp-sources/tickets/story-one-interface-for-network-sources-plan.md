@@ -3,8 +3,8 @@ title: 'One interface for network sources'
 type: refactor
 ticket: 1
 created: '2026-12-23'
-status: draft
-baseline_revision: ''
+status: in-progress
+baseline_revision: 'ad9114dbb642c1ecc970817493c2f9e30abb5138'
 route: full
 route_source: auto
 risk: high
