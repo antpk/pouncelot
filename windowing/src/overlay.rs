@@ -17,7 +17,7 @@ use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 use pouncelot_config::KvmGesture;
 
-use crate::network_status::NetworkFeedStatus;
+use crate::network_status::{NetworkFeedStatus, StatusTone};
 
 /// Error state for the overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -256,27 +256,31 @@ fn paint_caret(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     ));
 }
 
+// The three pill colours, one place each (story 11.1 task 6):
+// STATUS_BLUE is the "still working toward a picture" colour
+// (Connecting, and the story 10 row S13 / Incus wait states that share
+// the Connecting blue instead of the failure red); STATUS_ORANGE is the
+// "user must act" colour (plan E1/E2: the host wants a password this
+// source has none of — nothing was refused, the credential is missing —
+// so it shares the NotPaired orange); STATUS_RED is the hard-failure
+// colour (story 10: the SPICE park states S5/S6, S10, S11 join them).
+const STATUS_BLUE: Color32 = Color32::from_rgb(120, 180, 255);
+const STATUS_ORANGE: Color32 = Color32::from_rgb(255, 140, 60);
+const STATUS_RED: Color32 = Color32::from_rgb(255, 90, 90);
+
 /// Pill color for each network feed status (story 5.1).
 fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
     match status {
         NetworkFeedStatus::Streaming => Color32::from_rgb(80, 220, 120),
-        // Story 10 row S13: connected but no picture — the session is
-        // kept, so it shares the Connecting blue, not the failure red.
-        // The Incus states the capture thread asks again about wait too.
         NetworkFeedStatus::Connecting
         | NetworkFeedStatus::NoPicture
         | NetworkFeedStatus::VmStopped
         | NetworkFeedStatus::VmPaused
-        | NetworkFeedStatus::ConsoleInUse => Color32::from_rgb(120, 180, 255),
+        | NetworkFeedStatus::ConsoleInUse => STATUS_BLUE,
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
-        // Plan E1/E2: the host wants a password this source has none of.
-        // Not a hard failure — nothing was refused, the credential is
-        // missing — so it shares the NotPaired "user must act" orange.
         NetworkFeedStatus::NotPaired { .. } | NetworkFeedStatus::PasswordNeeded => {
-            Color32::from_rgb(255, 140, 60)
+            STATUS_ORANGE
         }
-        // Hard failures that need the user to act: red like the others.
-        // Story 10: the SPICE park states (S5/S6, S10, S11) join them.
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
         | NetworkFeedStatus::LoginRefused
@@ -286,7 +290,14 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         | NetworkFeedStatus::ScreenBusy
         | NetworkFeedStatus::ConsoleKeepsClosing
         | NetworkFeedStatus::VmNotFound
-        | NetworkFeedStatus::IncusRefused => Color32::from_rgb(255, 90, 90),
+        | NetworkFeedStatus::IncusRefused => STATUS_RED,
+        // Story 11.1 task 6: a driver's own words — the tone picks the
+        // colour, the same three as the states they mirror.
+        NetworkFeedStatus::Message { tone, .. } => match tone {
+            StatusTone::Waiting => STATUS_BLUE,
+            StatusTone::NeedsUser => STATUS_ORANGE,
+            StatusTone::Failed => STATUS_RED,
+        },
     }
 }
 
@@ -1168,10 +1179,11 @@ impl Overlay {
             // Ticket 10: the centred capture-problem line. The "No sources"
             // hint wins when both are set — an empty list is the bigger problem.
             self.render_capture_problem(&p, viewport);
-            // Plan E1/E2: the centred password request. Centre priority:
-            // no sources, then the capture problem, then this.
+            // Plan E1/E2, story 11.1: the centred request — the password
+            // request, or a Message's own. Centre priority: no sources, then
+            // the capture problem, then this.
             if self.capture_problem.is_none() {
-                self.render_password_request(&p, viewport);
+                self.render_centre_request(&p, viewport);
             }
         }
         // Ticket 11: the transient "Opening … in a new window" notice. Its own
@@ -1292,22 +1304,37 @@ impl Overlay {
             .is_some_and(|s| matches!(s, NetworkFeedStatus::PasswordNeeded))
     }
 
-    /// Centred panel asking for the password (plan E1/E2), drawn while the
-    /// network status is [`NetworkFeedStatus::PasswordNeeded`] — drawn FROM
-    /// the status, like the other centred panels, so it disappears on its
-    /// own when the feed reconnects or the status changes. The caller
-    /// applies the centre priority (no sources, then capture problem).
-    fn render_password_request(&self, p: &egui::Painter, viewport: Rect) {
-        if !self.waiting_for_password() {
-            return;
+    /// The centred request text for the current status, if it has one:
+    /// the password request (plan E1/E2) while the feed waits for a
+    /// password, or a [`NetworkFeedStatus::Message`]'s own `request`
+    /// (story 11.1) — the driver's words as they are, without the
+    /// settings-key hint that belongs to the password text. Drawn FROM the
+    /// status, so the request appears and disappears with it.
+    fn centre_request_text(&self) -> Option<String> {
+        match self.network_status.as_ref()? {
+            NetworkFeedStatus::PasswordNeeded => Some(self.password_request_text()),
+            NetworkFeedStatus::Message { request: Some(request), .. } => Some(request.clone()),
+            _ => None,
         }
+    }
+
+    /// Centred panel asking the user for something (plan E1/E2, story
+    /// 11.1): the password request while the network status is
+    /// [`NetworkFeedStatus::PasswordNeeded`], or a
+    /// [`NetworkFeedStatus::Message`]'s `request` — drawn FROM the status,
+    /// like the other centred panels, so it disappears on its own when the
+    /// feed reconnects or the status changes. The caller applies the centre
+    /// priority (no sources, then capture problem).
+    fn render_centre_request(&self, p: &egui::Painter, viewport: Rect) {
+        let Some(text) = self.centre_request_text() else {
+            return;
+        };
         // R3: the settings panel and welcome page paint over the overlay —
         // the request would shine through their translucent background. The
         // error overlay has its own centred text; the two must not compete.
         if self.modal_open || self.error_visible() {
             return;
         }
-        let text = self.password_request_text();
         let s = ui_scale(viewport);
         let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
         let pad = 26.0 * s;
@@ -3016,6 +3043,93 @@ mod tests {
         overlay.set_network_status(None);
         assert_eq!(overlay.state_generation(), gen0 + 2);
         assert_eq!(overlay.network_status, None);
+    }
+
+    #[test]
+    fn message_status_table_display_and_colour() {
+        // Story 11.1 task 6: a Message shows the driver's own text in the
+        // corner, and its tone picks the pill colour — Waiting is the blue
+        // of Connecting, NeedsUser the orange of PasswordNeeded, Failed
+        // the red of LoginRefused.
+        let text = "The machine needs a gateway login";
+        let table: [(StatusTone, NetworkFeedStatus); 3] = [
+            (StatusTone::Waiting, NetworkFeedStatus::Connecting),
+            (StatusTone::NeedsUser, NetworkFeedStatus::PasswordNeeded),
+            (StatusTone::Failed, NetworkFeedStatus::LoginRefused),
+        ];
+        for (tone, reference) in table {
+            let message = NetworkFeedStatus::Message {
+                text: text.to_string(),
+                tone,
+                request: None,
+            };
+            assert_eq!(message.display(), text, "{tone:?}");
+            assert_eq!(
+                network_status_color(&message),
+                network_status_color(&reference),
+                "{tone:?} must take the reference status's colour"
+            );
+        }
+        // The three references are three different colours, so the table
+        // above is not vacuous.
+        assert_ne!(
+            network_status_color(&NetworkFeedStatus::Connecting),
+            network_status_color(&NetworkFeedStatus::PasswordNeeded)
+        );
+        assert_ne!(
+            network_status_color(&NetworkFeedStatus::PasswordNeeded),
+            network_status_color(&NetworkFeedStatus::LoginRefused)
+        );
+    }
+
+    #[test]
+    fn message_request_drawn_when_it_has_one() {
+        // Story 11.1: a Message's `request` is drawn large in the middle,
+        // like the password request — same position, font and rules — and
+        // the corner line shows the driver's text as the pill.
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Message {
+            text: "Gateway login needed".to_string(),
+            tone: StatusTone::NeedsUser,
+            request: Some("Enter your gateway login".to_string()),
+        }));
+        let texts = rendered_texts(&overlay);
+        assert!(
+            joined(&texts).contains("Enter your gateway login"),
+            "the request must show in the middle: {texts:?}"
+        );
+        assert!(
+            joined(&texts).contains("Gateway login needed"),
+            "the corner pill must show the driver's text: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn message_without_a_request_draws_none() {
+        // Story 11.1: the centred panel belongs to the `request` — a
+        // Message without one shows only its corner line, and a request
+        // disappears with the status, like the password request does.
+        let status = |request: Option<&str>| NetworkFeedStatus::Message {
+            text: "Gateway login needed".to_string(),
+            tone: StatusTone::NeedsUser,
+            request: request.map(str::to_string),
+        };
+        let mut overlay = Overlay::default();
+        // With a request the centre shows it …
+        overlay.set_network_status(Some(status(Some("Enter your gateway login"))));
+        assert!(joined(&rendered_texts(&overlay)).contains("Enter your gateway login"));
+        // … without one the centre is empty again, and the corner line
+        // stays.
+        overlay.set_network_status(Some(status(None)));
+        let texts = rendered_texts(&overlay);
+        assert!(
+            !joined(&texts).contains("Enter your gateway login"),
+            "the old request must be gone with the status: {texts:?}"
+        );
+        assert!(
+            joined(&texts).contains("Gateway login needed"),
+            "the corner line stays: {texts:?}"
+        );
     }
 
     #[test]
