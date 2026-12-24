@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub mod endpoint;
 pub mod source_caps;
 pub use source_caps::{InputDialect, InputRoute, SourceCaps};
 

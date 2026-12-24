@@ -501,41 +501,10 @@ impl SourceDiff {
     }
 }
 
-/// Same physical/network source under another name?
+/// Same physical/network source under another name? The config crate names
+/// each source's endpoint; two sources with the same key are one source.
 fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
-    match (a.kind(), b.kind()) {
-        // Two GameStream sources: same non-empty host and port.
-        (SourceKind::GameStream(ga), SourceKind::GameStream(gb)) => {
-            !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port
-        }
-        // Two capture sources: same non-empty by-id path.
-        (SourceKind::Capture, SourceKind::Capture) => !a.by_id.is_empty() && a.by_id == b.by_id,
-        // Two VNC sources: same non-empty host and port.
-        (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
-            !va.host.is_empty() && va.host == vb.host && va.port == vb.port
-        }
-        // Two SPICE sources: the same Incus instance, or the same non-empty
-        // host and both ports.
-        (SourceKind::Spice(sa), SourceKind::Spice(sb)) => match (&sa.incus, &sb.incus) {
-            (Some(ia), Some(ib)) => ia == ib,
-            (None, None) => {
-                !sa.host.is_empty()
-                    && sa.host == sb.host
-                    && sa.port == sb.port
-                    && sa.tls_port == sb.tls_port
-            }
-            (Some(_), None) | (None, Some(_)) => false,
-        },
-        // Different kinds are never the same source.
-        (SourceKind::Capture, SourceKind::GameStream(_))
-        | (SourceKind::GameStream(_), SourceKind::Capture)
-        | (SourceKind::Capture, SourceKind::Vnc(_))
-        | (SourceKind::Vnc(_), SourceKind::Capture)
-        | (SourceKind::GameStream(_), SourceKind::Vnc(_))
-        | (SourceKind::Vnc(_), SourceKind::GameStream(_))
-        | (SourceKind::Spice(_), SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_))
-        | (SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_), SourceKind::Spice(_)) => false,
-    }
+    a.endpoint_key().is_some_and(|key| b.endpoint_key() == Some(key))
 }
 
 /// True when `a` and `b` would build the identical capture/network pipeline:
@@ -674,15 +643,15 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
     }
 }
 
-/// Matrix and range the renderer should use for `device`: GameStream feeds
-/// are always decoded to limited-range BT.709, VNC and SPICE feeds arrive
-/// as RGB and bypass the YUV path (the neutral network default keeps the
-/// match exhaustive), capture cards use the configured values.
+/// Matrix and range the renderer should use for `device`: a local capture
+/// card uses the configured values; every network source gets the neutral
+/// default — GameStream feeds are decoded to limited-range BT.709, VNC and
+/// SPICE arrive as RGB and bypass the YUV path.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
-    match device.kind() {
-        SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
-        SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
-        SourceKind::Vnc(_) | SourceKind::Spice(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
+    if device.caps().local_device {
+        (device.yuv_color_matrix, device.yuv_color_range)
+    } else {
+        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
     }
 }
 
