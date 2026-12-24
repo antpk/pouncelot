@@ -17,6 +17,7 @@ use windowing::NetworkFeedStatus::{
     VmStopped,
 };
 
+use crate::capture_loop::Sent;
 use crate::driver_feed::DriverFeedAction::{self, Park, Retry};
 use crate::source_driver::{AppList, News, OpenContext, Session, SessionEnd, SourceDriver};
 use crate::test_support::TestLoop;
@@ -39,6 +40,8 @@ struct Script {
     video: Video,
     /// Whether a picture proves the session.
     settles: bool,
+    /// Whether waiting without a picture does.
+    idle_settles: bool,
     idle_status: Option<NetworkFeedStatus>,
     end: (bool, Option<NetworkFeedStatus>),
     calls: Vec<String>,
@@ -48,6 +51,7 @@ static SCRIPT: Mutex<Script> = Mutex::new(Script {
     opens: VecDeque::new(),
     video: Video::Nothing,
     settles: false,
+    idle_settles: false,
     idle_status: None,
     end: (false, None),
     calls: Vec::new(),
@@ -115,7 +119,8 @@ impl SourceDriver for Fake {
     }
 
     fn on_idle(&mut self, _now: Instant) -> News {
-        News { settled: false, status: script().idle_status.take() }
+        let mut script = script();
+        News { settled: script.idle_settles, status: script.idle_status.take() }
     }
 
     fn ended(&mut self, _now: Instant) -> SessionEnd {
@@ -172,6 +177,7 @@ fn start(devices: Vec<ConfigDevice>, prepare: impl FnOnce(&mut Script)) -> TestL
             opens: VecDeque::new(),
             video: Video::Nothing,
             settles: false,
+            idle_settles: false,
             idle_status: None,
             end: (false, None),
             calls: Vec::new(),
@@ -219,6 +225,15 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(150));
 }
 
+/// Whether the app menu could be opened, each time it was filled.
+fn apps(running: &TestLoop) -> Vec<bool> {
+    let active = |sent| match sent {
+        Sent::Apps(active) => Some(active),
+        _ => None,
+    };
+    running.sent().into_iter().filter_map(active).collect()
+}
+
 fn retrying(attempt: u32, retry_in_secs: u64) -> NetworkFeedStatus {
     Reconnecting { attempt, retry_in_secs }
 }
@@ -251,6 +266,8 @@ fn a_running_stream_shows_at_once_and_its_end_only_counts_down() {
     script().video = Video::Ended;
     wait_shown(&running, &[&first[..], &[retrying(1, 1), Streaming]].concat());
     assert_eq!(calls("game new"), 1);
+    // No menu until the source opened, and it stays over the end.
+    assert_eq!(apps(&running), [false, true, true]);
     running.stop();
 }
 
@@ -316,6 +333,20 @@ fn the_waits_grow_until_a_session_settles() {
     running.stop();
 }
 
+/// Row C: so does one that proved itself without a picture.
+#[test]
+fn a_session_can_settle_on_a_still_screen() {
+    let running = start(vec![desk()], |script| script.opens.push_back(Retry(VmStopped)));
+    wait_calls(&running, "desk open -", 2);
+    script().idle_settles = true;
+    settle();
+    script().video = Video::Ended;
+    wait_calls(&running, "desk open -", 3);
+    let waits = shown(&running).into_iter().filter(|status| matches!(status, Reconnecting { .. }));
+    assert_eq!(waits.collect::<Vec<_>>(), [retrying(1, 1)], "the second wait starts over");
+    running.stop();
+}
+
 /// Rows E and F: the end is shown, the same driver goes on counting, and
 /// choosing the source again makes a new one.
 #[test]
@@ -336,7 +367,7 @@ fn a_driver_lives_until_the_source_is_chosen_again() {
     // A parked source stays parked over a settings change that is not its own.
     apply(&running, vec![desk()]);
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(calls("desk open -"), 2);
+    assert_eq!((calls("desk open -"), calls("desk new")), (2, 1));
 
     switch(&running, 0);
     wait_calls(&running, "desk open -", 3);
@@ -372,11 +403,45 @@ fn a_saved_password_wakes_a_parked_source_and_leaves_a_running_one() {
     assert_eq!(calls("desk open -"), 1);
     save_password(&running);
     wait_calls(&running, "desk open -", 2);
+    assert_eq!(calls("desk new"), 2, "a new start");
     settle();
     save_password(&running);
     wait_calls(&running, "desk password", 1);
     settle();
     assert_eq!(calls("desk open -"), 2);
+    running.stop();
+}
+
+/// Row G: a password for another source, and a source without one.
+#[test]
+fn a_password_only_wakes_its_own_source() {
+    for source in [desk(), game()] {
+        let running = start(vec![source.clone()], |script| {
+            script.opens.push_back(Park(PasswordNeeded));
+        });
+        wait_shown(&running, &[Connecting, PasswordNeeded]);
+        let name = if source.name == DESK { "other" } else { GAME };
+        let command = CaptureCommand::RetrySource { id: "other-id".into(), name: name.into() };
+        running.commands.send(command).expect("the loop runs");
+        settle();
+        assert_eq!(calls(&format!("{} open -", source.name)), 1);
+        running.stop();
+    }
+}
+
+/// Row G: the retries do not wait out their countdown.
+#[test]
+fn a_saved_password_cuts_the_countdown_short() {
+    let running = start(vec![desk()], |script| {
+        script.opens.extend(vec![Retry(VmStopped); 4]);
+    });
+    wait("a long wait", &running, || shown(&running).contains(&retrying(4, 8)));
+    save_password(&running);
+    wait("a new start", &running, || calls("desk new") == 2);
+    wait_calls(&running, "desk open -", 5);
+    let statuses = shown(&running);
+    assert!(!statuses.contains(&retrying(4, 1)), "{statuses:?}");
+    assert_eq!(statuses.last(), Some(&retrying(1, 1)));
     running.stop();
 }
 
@@ -401,6 +466,8 @@ fn a_picked_app_replaces_the_running_one_and_gives_up_after_three_tries() {
     ];
     assert_eq!(script().calls, expected);
     wait("the stream", &running, || shown(&running).last() == Some(&Streaming));
+    // The menu stayed all the time, so that another app could be picked.
+    assert_eq!(apps(&running), [true, true]);
     running.stop();
 }
 
@@ -433,6 +500,7 @@ fn an_app_pick_does_not_stop_the_retries_of_a_source_without_apps() {
     running.app_picks.send("Chess".to_string()).expect("the loop runs");
     wait_calls(&running, "desk open -", 2);
     assert_eq!(calls("desk cancel"), 0);
+    assert_eq!(shown(&running), [Connecting, VmStopped, retrying(1, 1)]);
     running.stop();
 }
 
@@ -453,6 +521,10 @@ fn a_switch_that_fails_leaves_the_source_as_it_was() {
     wait("pictures", &running, || running.frames.try_iter().count() > 0);
     assert_eq!(running.statuses(), [Some(Connecting), Some(Streaming)]);
     assert_eq!(calls("game stop"), 0);
+    let sent = running.sent();
+    let reason = "card is in use in another Pouncelot window".to_string();
+    assert!(sent.contains(&Sent::Problem(Some(reason))), "{sent:?}");
+    assert!(sent.contains(&Sent::Rejected(0)), "{sent:?}");
 
     {
         let mut script = script();

@@ -86,13 +86,8 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "only blank pictures arrived");
         }
-        assert_eq!(
-            started.end_action(),
-            DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
-                reason: REASON_CONNECTION_LOST.to_string()
-            }),
-            "a live session recorded an error"
-        );
+        // The words for an end without an error.
+        assert_eq!(started.end().1, "connection lost", "a live session recorded an error");
     }
 
     /// Row S1 over TLS: the TLS port with the server's own CA file
@@ -289,6 +284,7 @@ mod tests {
             ),
             "the session must still be connecting"
         );
+        assert_eq!(started.end().1, "connection lost", "an error before the switch");
         let begin = Instant::now();
         drop(started.capture);
         let elapsed = begin.elapsed();

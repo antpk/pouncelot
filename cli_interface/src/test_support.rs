@@ -15,8 +15,8 @@ use windowing::live_apply::CaptureCommand;
 use windowing::NetworkFeedStatus;
 
 use crate::capture_loop::{
-    create_capture_for_feed, forget_statuses, open_network_source, published_statuses, spawn_capture_thread,
-    LatestFrameSender, Opened, Shared, WindowProxy,
+    create_capture_for_feed, forget_sent, open_network_source, sent_to, spawn_capture_thread,
+    LatestFrameSender, Opened, Sent, Shared, WindowProxy,
 };
 use crate::driver_feed::DriverFeedAction;
 use crate::source_driver::{DriverFactory, News, OpenContext, SourceDriver};
@@ -24,7 +24,7 @@ use crate::source_driver::{DriverFactory, News, OpenContext, SourceDriver};
 /// A window that does not exist: publishing to it does nothing.
 pub(crate) fn no_window() -> WindowProxy {
     let window = Arc::new(Mutex::new(None));
-    forget_statuses(&window);
+    forget_sent(&window);
     window
 }
 
@@ -86,13 +86,16 @@ impl TestFeed {
 
     /// What the driver makes of the end of the session.
     pub(crate) fn end_action(&mut self) -> DriverFeedAction {
+        self.end().0
+    }
+
+    /// The same with the reason for the log.
+    pub(crate) fn end(&mut self) -> (DriverFeedAction, String) {
         let end = self.driver.ended(Instant::now());
         let status = end.status.expect("this kind of source says why it ended");
-        if end.parks {
-            DriverFeedAction::Park(status)
-        } else {
-            DriverFeedAction::Retry(status)
-        }
+        let action =
+            if end.parks { DriverFeedAction::Park(status) } else { DriverFeedAction::Retry(status) };
+        (action, end.reason)
     }
 
     pub(crate) fn idle(&mut self) -> News {
@@ -165,7 +168,16 @@ impl TestLoop {
     /// Every status the window was sent, in order; `None` is "no network
     /// source".
     pub(crate) fn statuses(&self) -> Vec<Option<NetworkFeedStatus>> {
-        published_statuses(&self.window)
+        let status = |sent| match sent {
+            Sent::Status(status) => Some(status),
+            _ => None,
+        };
+        self.sent().into_iter().filter_map(status).collect()
+    }
+
+    /// Everything the tests can see of what the window was sent.
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        sent_to(&self.window)
     }
 
     pub(crate) fn stop(self) {

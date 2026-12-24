@@ -301,29 +301,57 @@ pub(crate) fn open_network_source(
     }
 }
 
-/// Every status sent to a window, for the tests: the window's address first.
+/// What the tests check of the commands sent to a window.
 #[cfg(test)]
-static PUBLISHED: Mutex<Vec<(usize, Option<NetworkFeedStatus>)>> = Mutex::new(Vec::new());
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Sent {
+    Status(Option<NetworkFeedStatus>),
+    /// Whether the app menu can be opened.
+    Apps(bool),
+    Problem(Option<String>),
+    /// The source that goes on after a failed switch.
+    Rejected(usize),
+}
+
+/// Everything sent to a window: the window's address first.
+#[cfg(test)]
+static SENT: Mutex<Vec<(usize, Sent)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record(window: &WindowProxy, command: &windowing::WindowCommand) {
+    use windowing::WindowCommand::{SetAppList, SetCaptureProblem, SetNetworkStatus, SwitchRejected};
+    let sent = match command {
+        SetNetworkStatus(status) => Sent::Status(status.clone()),
+        SetAppList { active, .. } => Sent::Apps(*active),
+        SetCaptureProblem(problem) => Sent::Problem(problem.clone()),
+        SwitchRejected { active, .. } => Sent::Rejected(*active),
+        _ => return,
+    };
+    let address = Arc::as_ptr(window) as usize;
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).push((address, sent));
+}
 
 /// Forgets what was sent to an earlier window at the same address.
 #[cfg(test)]
-pub(crate) fn forget_statuses(window: &WindowProxy) {
+pub(crate) fn forget_sent(window: &WindowProxy) {
     let address = Arc::as_ptr(window) as usize;
-    PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(to, _)| *to != address);
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(to, _)| *to != address);
 }
 
-/// The statuses sent to `window` so far.
+/// What was sent to `window` so far.
 #[cfg(test)]
-pub(crate) fn published_statuses(window: &WindowProxy) -> Vec<Option<NetworkFeedStatus>> {
+pub(crate) fn sent_to(window: &WindowProxy) -> Vec<Sent> {
     let address = Arc::as_ptr(window) as usize;
-    let published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
-    published.iter().filter(|(to, _)| *to == address).map(|(_, status)| status.clone()).collect()
+    let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    sent.iter().filter(|(to, _)| *to == address).map(|(_, sent)| sent.clone()).collect()
 }
 
 /// Sends a command to the window, which only stores what it gets: no I/O on
 /// its thread (INV-1). Without a window, or when the app is closing, there is
 /// nothing to do.
 fn send_to_window(window: &WindowProxy, command: windowing::WindowCommand) {
+    #[cfg(test)]
+    record(window, &command);
     let Ok(holder) = window.lock() else {
         debug!("the way to the window is poisoned — command dropped");
         return;
@@ -337,11 +365,6 @@ fn send_to_window(window: &WindowProxy, command: windowing::WindowCommand) {
 
 /// Shows how the network source is doing; `None` for a source that is none.
 pub(crate) fn publish_network_status(window: &WindowProxy, status: Option<NetworkFeedStatus>) {
-    #[cfg(test)]
-    PUBLISHED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((Arc::as_ptr(window) as usize, status.clone()));
     send_to_window(window, windowing::WindowCommand::SetNetworkStatus(status));
 }
 
@@ -754,7 +777,8 @@ pub(crate) fn spawn_capture_thread(
             #[cfg(feature = "telemetry")]
             telemetry: &telemetry_logger,
         };
-        let mut current_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
+        // Only what 'run opens next; `current.feed` is the one that is open.
+        let mut next_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
         // Source-list epoch the newest applied ApplySources carried (0 before
         // the first apply); echoed back on SwitchRejected so the window can
         // tell a rejection that predates a newer apply apart (review fix).
@@ -819,7 +843,7 @@ pub(crate) fn spawn_capture_thread(
                             chosen = Some(i);
                         }
                         if let Some(i) = chosen {
-                            current_feed = i;
+                            next_feed = i;
                             break;
                         }
                     }
@@ -833,8 +857,8 @@ pub(crate) fn spawn_capture_thread(
                 // index: the startup path below opens the capture.
                 need_start = false;
             }
-            let mut current = match create_capture_for_feed(&app_config, current_feed, &mut None, &app_overrides, &shared) {
-                Ok(source) => Current::new(current_feed, source),
+            let mut current = match create_capture_for_feed(&app_config, next_feed, &mut None, &app_overrides, &shared) {
+                Ok(source) => Current::new(next_feed, source),
                 Err(e) => {
                     error!("Failed to create capture: {}", e);
                     // The reason stays on screen until the next attempt. The
@@ -853,10 +877,10 @@ pub(crate) fn spawn_capture_thread(
                 }
             };
 
-            info!("Capture thread initialized for feed {}", current_feed);
+            info!("Capture thread initialized for feed {}", next_feed);
 
             #[cfg(feature = "audio")]
-            if let Some(device) = app_config.devices.get(current_feed) {
+            if let Some(device) = app_config.devices.get(next_feed) {
                 switch_audio(&audio_pipeline, device);
             }
 
@@ -955,7 +979,7 @@ pub(crate) fn spawn_capture_thread(
                                 // capture holds the same device and must be gone
                                 // before it is opened again; its session ends
                                 // first.
-                                current_feed = i;
+                                next_feed = i;
                                 current.source.driver = None;
                                 // Its sound too, before the new source registers
                                 // under the same name.
@@ -1142,7 +1166,9 @@ pub(crate) fn spawn_capture_thread(
                             if !std::mem::replace(&mut current.source.streaming_shown, true) {
                                 publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
                             }
-                            let news = current.source.driver.as_mut().map(|driver| driver.on_frame(frame_start));
+                            // Not frame_start: the read may have waited for the picture.
+                            let now = std::time::Instant::now();
+                            let news = current.source.driver.as_mut().map(|driver| driver.on_frame(now));
                             current.take_news(news.unwrap_or_default(), &redraw_proxy_holder);
                         }
 
@@ -1189,9 +1215,7 @@ pub(crate) fn spawn_capture_thread(
                         // have drained the channel between the take and the
                         // re-send, so its earlier wake could have found it
                         // empty.
-                        if let Some(proxy) = redraw_proxy_holder.lock().unwrap().as_ref() {
-                            let _ = proxy.send_event(windowing::WindowCommand::RedrawRequested);
-                        }
+                        send_to_window(&redraw_proxy_holder, windowing::WindowCommand::RedrawRequested);
 
                         let total_frame_time = phase_a_elapsed + phase_b_elapsed;
 

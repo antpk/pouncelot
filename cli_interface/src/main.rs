@@ -95,7 +95,7 @@ use capture_loop::{feed_info, spawn_capture_thread, LatestFrameSender};
 use remote_input::InputRegistry;
 #[cfg(test)]
 use capture_loop::{
-    create_capture_for_feed, idle_sleep_after_no_frame, published_statuses,
+    create_capture_for_feed, idle_sleep_after_no_frame, sent_to, Sent,
     switch_capture_for_feed, use_mock_capture, wait_for_window, ClaimedCapture, Current, Opened,
 };
 #[cfg(test)]
@@ -2361,7 +2361,7 @@ fn test_switch_to_claimed_feed_keeps_old_feed() {
     assert_eq!(rej.epoch, 7);
     assert_eq!(rej.active, 0);
     // The old feed's status (a missing password, say) was left alone.
-    assert!(published_statuses(&window).is_empty());
+    assert!(!sent_to(&window).iter().any(|sent| matches!(sent, Sent::Status(_))));
     // The old feed keeps playing: same index, no claim taken, and the mock
     // capture was never replaced or stopped. (The SwitchRejected event the
     // failure path sends back to the window is a no-op with this None proxy;

@@ -735,6 +735,43 @@ mod tests {
         drop(server);
     }
 
+    /// A password saved while the old one is being refused earns one more
+    /// try; without it the refusal parks.
+    #[cfg(unix)]
+    #[test]
+    fn a_password_saved_during_a_refused_login_is_tried() {
+        let xdg = tempfile::TempDir::new().expect("temp xdg dir");
+        let _xdg_guard = XdgGuard::set(xdg.path());
+        let auth = Auth::VncAuth { accept: Arc::new(AtomicBool::new(false)) };
+        let server = FakeServer::start_with_auth(64, 48, pattern(64, 48), auth);
+        let store = pouncelot_config::SecretStoreKind::File;
+        device_manager::SecretStore::new(store)
+            .and_then(|store| store.save("test-src", &device_manager::Password::new("wrong")))
+            .expect("save");
+        let mut device = device_manager::ConfigDevice::with_defaults("Fake VNC", "");
+        device.id = Some("test-src".to_string());
+        device.vnc = Some(pouncelot_config::VncConfig {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            login: pouncelot_config::VncLoginKind::Password,
+            user: String::new(),
+        });
+        let config = device_manager::AppConfig {
+            devices: vec![device],
+            secrets: pouncelot_config::SecretsConfig { store },
+            ..Default::default()
+        };
+        for saved in [false, true] {
+            let mut feed = TestFeed::start(&config, 0, &InputRegistry::new());
+            crate::spice_start::tests::wait_end_of_stream(&mut feed.capture, "a refused login");
+            if saved {
+                feed.driver.password_saved();
+            }
+            let action = feed.end_action();
+            assert_eq!(action.parks(), !saved, "{action:?}");
+        }
+    }
+
     /// Story 9.2 review P: a feed parked on a refused login (wrong
     /// password) also retries after a new password is saved — the signal
     /// un-parks it and the reconnect connects with the new credentials.

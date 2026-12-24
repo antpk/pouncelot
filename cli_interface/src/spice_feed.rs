@@ -234,3 +234,29 @@ pub(crate) fn start_incus(
     };
     IncusProvider::start(vm, open, start_screen)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Rows C and E: a still screen proves the session after ten seconds;
+    /// three sessions that are lost soon after their first picture park.
+    #[test]
+    fn only_a_lasting_session_settles_and_quick_losses_park() {
+        let mut driver = SpiceDriver::default();
+        let start = Instant::now();
+        assert!(!driver.on_frame(start).settled);
+        assert!(driver.on_idle(start + Duration::from_secs(11)).settled);
+
+        let mut driver = SpiceDriver::default();
+        for loss in 1..=3 {
+            driver.on_frame(start);
+            let end = driver.ended(start + Duration::from_secs(1));
+            assert_eq!(end.parks, loss == 3, "loss {loss}");
+            let busy = end.status == Some(NetworkFeedStatus::ScreenBusy);
+            assert_eq!(busy, loss == 3, "loss {loss}: {:?}", end.status);
+        }
+    }
+}

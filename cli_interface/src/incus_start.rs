@@ -13,6 +13,7 @@ use remote_input::InputRegistry;
 use windowing::NetworkFeedStatus;
 
 use crate::driver_feed::DriverFeedAction;
+use crate::source_driver::OpenContext;
 use crate::spice_feed::SpiceDriver;
 use crate::spice_start::tests::{spice_config, wait_end_of_stream};
 use crate::test_support::TestFeed;
@@ -59,16 +60,37 @@ fn a_stopped_vm_is_waited_for_and_asked_about_again() {
     fake.set_vms(vec![vm("vm1", 102)]);
     let mut feed = start(&fake);
     let mut shown = None;
+    let mut settled = false;
     let deadline = Instant::now() + DEADLINE;
     while console_requests(&fake) < 2 || shown != Some(NetworkFeedStatus::VmStopped) {
         assert!(matches!(
             core_pipeline::capture_and_split_planes(&mut feed.capture),
             Ok(CaptureOutcome::NoFrameYet)
         ));
-        shown = feed.idle().status.or(shown);
+        let news = feed.idle();
+        shown = news.status.or(shown);
+        settled |= news.settled;
         assert!(Instant::now() < deadline, "not asked again");
         std::thread::sleep(POLL);
     }
+    assert!(settled, "the server answered: earlier failures count no more");
+}
+
+/// Row E: a console that keeps closing soon after its first picture.
+#[test]
+fn two_short_sessions_park() {
+    let fake = FakeIncus::start();
+    let mut feed = start(&fake);
+    let mut end = || {
+        let config = spice_config("    spice:\n      incus:\n        remote: fake\n        instance: vm1");
+        let ctx = OpenContext { config: &config, index: 0, input: &InputRegistry::new(), app: None };
+        // The session is not used: only its times matter here.
+        assert!(feed.driver.open(&ctx).is_ok());
+        feed.driver.on_frame(Instant::now());
+        feed.end_action()
+    };
+    assert!(!end().parks());
+    assert_eq!(end(), DriverFeedAction::Park(NetworkFeedStatus::ConsoleKeepsClosing));
 }
 
 #[test]
