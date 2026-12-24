@@ -275,10 +275,9 @@ pub fn save_state(path: &str, active_feed: usize) -> Result<(), ConfigError> {
     let yaml = serde_yaml_ng::to_string(&state)
         .map_err(|e| ConfigError::ParseError(e.to_string()))?;
 
-    std::fs::write(&resolved, &yaml)
-        .map_err(|e| ConfigError::IoError(e.to_string()))?;
-
-    Ok(())
+    // Never an empty file in between: read then, the last feed is forgotten.
+    crate::private_file::write_whole(&resolved, yaml.as_bytes(), crate::private_file::Access::Public)
+        .map_err(|e| ConfigError::IoError(e.to_string()))
 }
 
 // ============================================================
