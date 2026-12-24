@@ -1331,7 +1331,7 @@ mod tests {
     // Every Incus feed is a network feed with no address: they are all the
     // same target, and a capture card never is.
     #[test]
-    fn same_target_compares_all_incus_fields() {
+    fn same_target_without_an_address() {
         let a = incus();
         assert!(same_target(&a, &a.clone()));
         assert!(same_target(&a, &incus()));

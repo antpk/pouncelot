@@ -16,7 +16,11 @@ crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start|[a-z]+_e2e|main)
 failed=0
 check() { # what to look for, files where it is fine, what to say
 	local found
-	found=$(git grep -nE "$1" -- 'cli_interface/src/*.rs' 'windowing/src/*.rs' 'device_manager/src/*.rs' 'pouncelot-config/src/*.rs' | grep -vE "$2" || true)
+	local status=0
+	found=$(git grep -nE "$1" -- 'cli_interface/src/*.rs' 'windowing/src/*.rs' 'device_manager/src/*.rs' 'pouncelot-config/src/*.rs') || status=$?
+	# 1 is "nothing found"; anything above is a search that did not work.
+	[ "$status" -le 1 ] || exit "$status"
+	found=$(grep -vE "$2" <<<"$found" || true)
 	if [ -n "$found" ]; then
 		printf '%s:\n%s\n\n' "$3" "$found"
 		failed=1

@@ -1,7 +1,7 @@
 //! Endpoint identity: what a reachability check connects to, and the key
 //! that says two sources are the same source under another name.
 
-use crate::{ConfigDevice, SourceKind};
+use crate::{ConfigDevice, GameStreamCodec, SourceKind};
 
 impl ConfigDevice {
     /// What a reachability check connects to: the host and port of a
@@ -18,6 +18,20 @@ impl ConfigDevice {
                 None => Some((&spice.host, spice.endpoint_port().unwrap_or(0))),
             },
             SourceKind::Capture => None,
+        }
+    }
+
+    /// The codec pinned in the settings, for the top bar. `None` when the
+    /// source has no such setting or leaves the choice to the host.
+    pub fn codec_label(&self) -> Option<&'static str> {
+        let SourceKind::GameStream(gs) = self.kind() else {
+            return None;
+        };
+        match gs.codec {
+            GameStreamCodec::Auto => None,
+            GameStreamCodec::H264 => Some("H.264"),
+            GameStreamCodec::Hevc => Some("HEVC"),
+            GameStreamCodec::Av1 => Some("AV1"),
         }
     }
 

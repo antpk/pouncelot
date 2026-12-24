@@ -106,7 +106,7 @@ Small differences from v0.1.0, accepted:
 - A command already waiting when a session ends is handled first, so the first wait can be "attempt 1, 1 s" where it was "attempt 2, 2 s".
 - "Connecting" shows before the old session is stopped, and the sound of a stream goes away as soon as its session ends.
 - The end of a test video ends the capture thread for every kind of source (tests only).
-- A source that keeps its name and address but changes its protocol keeps its last reachability until the next check.
+- A source that keeps its name and address but changes its protocol keeps its last reachability until the next check. The same goes for Incus sources, which are never checked. Two tests of `feed_menu.rs` that said otherwise were changed.
 
 ## Plan Change Log
 
@@ -116,6 +116,7 @@ Small differences from v0.1.0, accepted:
 ## Review Triage Log
 
 - 2026-12-24, the capture loop, Gemini Helium and Opus: no serious change of behaviour, deadlock or new panic. Fixed: the time of a picture was taken before the wait for it, and several tests were missing. Left: one guard that cannot be reached, the order of two statuses, small allocations.
+- 2026-12-24, the whole story, Opus (quick lens): three low findings, all fixed: the check of task 16 passed when git itself failed, the codec name was still read from the GameStream block in `live_apply.rs`, and the changed tests were not listed here.
 
 
 ## Design Notes

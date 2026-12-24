@@ -25,7 +25,7 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, GameStreamCodec, KVM_HOLD_SECONDS_RANGE, YuvColorMatrix, YuvColorRange,
+    AppConfig, ConfigDevice, KVM_HOLD_SECONDS_RANGE, YuvColorMatrix, YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -663,12 +663,7 @@ pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
     } else {
         FeedKind::Network {
             address: device.address().map(|(host, port)| (host.to_string(), port)),
-            codec: device.gamestream.as_ref().and_then(|gs| match gs.codec {
-                GameStreamCodec::Auto => None,
-                GameStreamCodec::H264 => Some("H.264".to_string()),
-                GameStreamCodec::Hevc => Some("HEVC".to_string()),
-                GameStreamCodec::Av1 => Some("AV1".to_string()),
-            }),
+            codec: device.codec_label().map(str::to_string),
         }
     };
     FeedInfo { name: device.name.clone(), kind }
@@ -1823,7 +1818,7 @@ mod tests {
         assert_eq!(feed_color_override(&d), (YuvColorMatrix::Bt709, YuvColorRange::Full));
         assert_eq!(feed_info(&d).kind, FeedKind::Capture);
         let mut g = gs("G", "host", 47989);
-        g.gamestream.as_mut().unwrap().codec = GameStreamCodec::Hevc;
+        g.gamestream.as_mut().unwrap().codec = pouncelot_config::GameStreamCodec::Hevc;
         match feed_info(&g).kind {
             FeedKind::Network { address, codec } => {
                 let (host, port) = address.expect("a GameStream feed has an address");
