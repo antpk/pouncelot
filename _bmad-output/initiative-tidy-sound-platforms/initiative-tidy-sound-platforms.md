@@ -1,7 +1,7 @@
 ---
 type: initiative
 title: "Tidy up, sound, and Windows/macOS for real (Phase 5)"
-status: approved 2026-12-26, in progress
+status: approved 2026-12-26, not started
 sources: [_bmad-output/initiative-windows-macos/initiative-windows-macos.md, _bmad-output/initiative-kvm-extension/deferred-work.md]
 risk: medium
 ---
