@@ -24,6 +24,7 @@ pub mod overlay;
 pub mod network_status;
 pub mod cursor_dot;
 mod shortcut_inhibit;
+mod video_rect;
 pub mod app_menu;
 pub mod feed_menu;
 pub mod settings_panel;
