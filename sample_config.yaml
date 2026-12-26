@@ -155,15 +155,15 @@ window:
 # Controls keyboard and mouse navigation behavior.
 input:
   # Key that opens the in-app settings panel (default F12). Like F2/F3 it is
-  # caught locally only while KVM forwarding is off. Needs an app restart.
+  # caught locally only while you are not controlling a source. Needs an app restart.
   settings_key: "F12"
 
   # Key that switches full screen on and off (default F). Caught locally only
-  # while KVM forwarding is off. If another key setting or numeric_keys.mapping
+  # while you are not controlling a source. If another key setting or numeric_keys.mapping
   # already uses F, that one keeps it.
   fullscreen_key: "F"
 
-  # How control (KVM forwarding) is started and stopped.
+  # How control (keyboard and mouse) is started and stopped.
   # Choices: hold_right_ctrl (default), hold_mouse_buttons, triple_right_ctrl.
   kvm_gesture: hold_right_ctrl
 

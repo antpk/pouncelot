@@ -59,7 +59,7 @@ impl LiveChange {
             LiveChange::InputRouting => "input routing",
             LiveChange::CursorDot => "cursor dot",
             LiveChange::ScreenshotDir => "screenshot folder",
-            LiveChange::ToggleWindow(_) => "KVM toggle window",
+            LiveChange::ToggleWindow(_) => "Right Ctrl press window",
             LiveChange::ColorSettings => "colour settings",
             LiveChange::Sources => "Sources",
         }
@@ -402,7 +402,7 @@ fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
             add_reason(&mut reasons, REASON_BRIGHTNESS_CONTRAST.to_string());
         }
         if m.kvm != n.kvm {
-            add_reason(&mut reasons, format!("KVM port of \"{}\"", m.name));
+            add_reason(&mut reasons, format!("Serial port of \"{}\"", m.name));
         }
         if m.audio_enabled != n.audio_enabled || m.audio_input_device != n.audio_input_device {
             add_reason(&mut reasons, REASON_AUDIO.to_string());
@@ -1066,12 +1066,12 @@ mod tests {
             edit(new.devices[0].kvm.as_mut().unwrap());
             let p = plan(&running, &new);
             assert!(p.live.is_empty());
-            assert_eq!(p.restart_reasons, vec!["KVM port of \"PC\"".to_string()]);
+            assert_eq!(p.restart_reasons, vec!["Serial port of \"PC\"".to_string()]);
         }
         // Adding a KVM block to a source that had none is a port change too.
         let mut new = base();
         new.devices[0].kvm = Some(KvmConfig::default());
-        assert_eq!(plan(&base(), &new).restart_reasons, vec!["KVM port of \"PC\"".to_string()]);
+        assert_eq!(plan(&base(), &new).restart_reasons, vec!["Serial port of \"PC\"".to_string()]);
     }
 
     #[test]
@@ -1690,7 +1690,7 @@ mod tests {
             assert_eq!(merged.devices, new.devices, "{from:?} → {to:?}");
 
             let p = plan_with(&with(false, from), &with(false, to), true);
-            assert_eq!(p.restart_reasons, vec!["KVM port of \"VM\"".to_string()]);
+            assert_eq!(p.restart_reasons, vec!["Serial port of \"VM\"".to_string()]);
         }
         // Another KVM field changed along with the switch: a restart, as
         // when it changes alone.

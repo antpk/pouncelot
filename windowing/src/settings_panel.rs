@@ -60,7 +60,7 @@ impl Section {
             Section::Sources => "Sources",
             Section::Display => "Display",
             Section::InputHotkeys => "Input & hotkeys",
-            Section::Kvm => "KVM",
+            Section::Kvm => "Control",
             Section::Audio => "Audio",
             Section::Advanced => "Advanced",
         }
@@ -3150,6 +3150,7 @@ mod tests {
         let added = &panel.working().devices[3];
         assert_eq!(added.name, "Elgato");
         assert_eq!(added.by_id, "/dev/v4l/by-id/usb-cam-x");
+        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled), "a card starts as watch-only");
         assert!(added.enabled);
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
@@ -3215,9 +3216,9 @@ mod tests {
         let vnc = added.vnc.as_ref().expect("vnc block");
         assert_eq!(vnc.host, "Mac mini");
         assert_eq!(vnc.port, crate::vnc_editor::DEFAULT_VNC_PORT);
-        // A fresh VNC source starts at the login defaults and KVM off.
+        // A fresh VNC source starts at the login defaults and can be controlled.
         assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
-        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert!(added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");
@@ -3273,9 +3274,9 @@ mod tests {
         assert_eq!(spice.host, "Farm");
         assert_eq!(spice.port, Some(crate::spice_editor::DEFAULT_SPICE_PORT));
         assert_eq!(spice.tls_port, None);
-        // A fresh SPICE source starts at the login defaults and KVM off.
+        // A fresh SPICE source starts at the login defaults and can be controlled.
         assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
-        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert!(added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");

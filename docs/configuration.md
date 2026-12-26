@@ -121,7 +121,7 @@ Common fields:
 
 | Field | Type | Default | Allowed values / notes |
 |---|---|---|---|
-| `enabled` | bool | `false` | Enables keyboard/mouse forwarding |
+| `enabled` | bool | `false` | **Keyboard and mouse control** in the settings. Sources of a network kind that are added in the settings or on the welcome screen get `true`; capture cards do not |
 | `serial_port` | string | none | CH9329 serial path (Linux capture cards only). Without it, `/dev/ttyUSB<number of the source, from 0>` is tried |
 | `baud_rate` | int | `9600` | `9600`, `19200`, `38400`, `57600`, `115200` |
 | `toggle_window` | float | `1.0` | `0.1`–`10.0` seconds (alias `toggle_window_sec`); used only by `triple_right_ctrl`, read from the first active source only |

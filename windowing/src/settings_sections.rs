@@ -588,9 +588,9 @@ pub fn render_display(
                 .checkbox(&mut config.input.cursor_dot, text(s, "Show while the cursor is hidden"))
                 .changed();
             ui.end_row();
-            ui.label(text(s, "Pointer dot in KVM"));
+            ui.label(text(s, "Pointer dot in control"));
             c |= ui
-                .checkbox(&mut config.input.cursor_dot_in_kvm, text(s, "Show while KVM is active"))
+                .checkbox(&mut config.input.cursor_dot_in_kvm, text(s, "Show while controlling a source"))
                 .changed();
             ui.end_row();
             c
@@ -705,7 +705,7 @@ pub fn render_input(
             if config.input.kvm_gesture == KvmGesture::TripleRightCtrl {
                 ui.label(text(s, "Press window"));
                 ui.label(
-                    RichText::new("Set per source under Sources > KVM")
+                    RichText::new("Set per source under Sources")
                         .size(21.0 * s)
                         .color(OVERLAY_TEXT_DIM),
                 );
