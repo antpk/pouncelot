@@ -40,6 +40,7 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 - Negotiate the pixel format before converting; MacroSilicon cards may lack NV12 and need the MJPEG fallback.
 - Keep the winit event-loop hot path non-blocking — no disk I/O, no per-frame allocation outside the buffer pools, cached wgpu bind groups; blocking drops frames.
 - `input_forwarder` returns structured `Result` errors; serial failures must never crash Pouncelot or stall video.
+- Menu text is never smaller than 15 points times the UI scale. egui draws unstyled widgets (input boxes, buttons, lists) at 12 to 14 points: call `settings_sections::apply_form_style` in every form and make drop-downs with `settings_sections::combo_box`. The test `no_text_in_the_settings_is_too_small` measures every settings page; add new pages and source kinds to it.
 - Config changes need an app restart, and missing fields silently fall back to defaults — check a field's default before relying on it.
 - Folder names, config paths and `POUNCELOT_*` environment names live only in `device_manager/src/app_paths.rs`; use it instead of building paths. The device lock folder there keeps its old `project-x` name on purpose, so old and new copies see each other's locks.
 

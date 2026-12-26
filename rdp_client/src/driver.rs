@@ -1,0 +1,644 @@
+//! The driver thread: one RDP connection on its own current-thread tokio
+//! runtime. All network, login and decoding work happens here (INV-1).
+//!
+//! The library keeps the screen as RGBA and draws the pointer into it. A
+//! picture goes out when something changed, at most `max_fps` a second; an
+//! unread one is replaced by the newer one.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
+use ironrdp_connector::connection_activation::ConnectionActivationState;
+use ironrdp_connector::sspi::generator::NetworkRequest;
+use ironrdp_connector::{
+    AudioPlaybackMode, BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectionResult,
+    ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize,
+};
+use ironrdp_core::WriteBuf;
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_pdu::input::mouse::PointerFlags;
+use ironrdp_pdu::input::MousePdu;
+use ironrdp_pdu::rdp::capability_sets::{
+    client_codecs_capabilities, InputFlags, MajorPlatformType, RailSupportLevel,
+};
+use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
+use ironrdp_tokio::{
+    single_sequence_step_read, split_tokio_framed, FramedWrite as _, NetworkClient, TokioFramed,
+};
+use log::{debug, info, warn};
+use remote_input::{ConnectionGuard, RemoteInput};
+use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::client::TlsStream;
+
+use crate::certificate::{check, no_answer, secure};
+use crate::error::{describe, during_login, from_connector, from_error_info, from_io, EndReason, Phase, RdpError};
+use crate::input::{Batch, Translator};
+use crate::{arrow, Frame, RdpErrorHandle, RdpTarget};
+
+/// The largest desktop side of the protocol.
+const MAX_SIDE: u16 = 8192;
+/// Until the connection is encrypted.
+const SECURE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The login, and the same again when the server changes the desktop. A slow
+/// machine takes a while to build one.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// A server that takes no data for this long is gone.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The releases and the goodbye together. Dropping the provider waits a
+/// little longer than this.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+
+type Reader = TokioFramed<ReadHalf<TlsStream<TcpStream>>>;
+type Writer = TokioFramed<WriteHalf<TlsStream<TcpStream>>>;
+
+/// The runtime of one connection.
+pub(crate) fn runtime() -> Result<Runtime, RdpError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .enable_io()
+        .build()
+        .map_err(|e| RdpError::Protocol(format!("could not start the RDP runtime: {e}")))
+}
+
+/// The driver thread and the signal it gives once its socket is closed.
+pub(crate) type Driver = (JoinHandle<()>, Receiver<()>);
+
+/// Start the driver. There is no thread when the system would not start one.
+pub(crate) fn spawn(
+    target: RdpTarget,
+    stop: watch::Receiver<bool>,
+    error: RdpErrorHandle,
+) -> (Receiver<Frame>, Option<Driver>) {
+    let (tx, rx) = bounded(1);
+    let (done_tx, done_rx) = bounded(1);
+    // The driver takes an unread picture back out to replace it.
+    let frames = Frames { tx, rx: rx.clone() };
+    let thread_error = error.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rdp-driver".to_string())
+        .spawn(move || {
+            let address = format!("{}:{}", target.host, target.port);
+            let result = runtime().and_then(|runtime| {
+                let result = runtime.block_on(run(target, &frames, stop));
+                // A name lookup may still be running; do not wait for it.
+                runtime.shutdown_background();
+                result
+            });
+            match result {
+                Ok(()) => debug!("RDP session with {address} closed"),
+                Err(e) => {
+                    warn!("RDP session with {address} ended: {e}");
+                    thread_error.record(e);
+                }
+            }
+            // Only now, so that the end of the stream comes with its reason.
+            drop(frames);
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(thread) => (rx, Some((thread, done_rx))),
+        Err(e) => {
+            error.record(RdpError::Protocol(format!("could not start the RDP thread: {e}")));
+            (rx, None)
+        }
+    }
+}
+
+/// The way to the provider: one picture, the newest.
+struct Frames {
+    tx: Sender<Frame>,
+    rx: Receiver<Frame>,
+}
+
+impl Frames {
+    fn send(&self, mut frame: Frame) {
+        while let Err(TrySendError::Full(unread)) = self.tx.try_send(frame) {
+            frame = unread;
+            let _ = self.rx.try_recv();
+        }
+    }
+}
+
+/// A connector that knows nothing about the user, for the part of the
+/// connection that is not encrypted or not trusted yet.
+pub(crate) fn anonymous_connector(width: u16, height: u16) -> ClientConnector {
+    // The size limits of the protocol; an odd width is not allowed.
+    let desktop_size = DesktopSize {
+        width: width.clamp(200, MAX_SIDE) & !1,
+        height: height.clamp(200, MAX_SIDE),
+    };
+    #[expect(deprecated, reason = "the field has no default; audio_playback_mode decides")]
+    let config = Config {
+        desktop_size,
+        monitor_layout: None,
+        desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        // Both run inside TLS; the server picks CredSSP when it can. Plain
+        // RDP security is never offered.
+        enable_tls: true,
+        enable_credssp: true,
+        enable_standard_rdp_security: false,
+        credentials: Credentials::UsernamePassword {
+            username: String::new(),
+            password: String::new(),
+        },
+        domain: None,
+        client_build: 0,
+        client_name: "pouncelot".to_string(),
+        keyboard_type: KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_functional_keys_count: 12,
+        // 0 leaves the choice to the machine.
+        keyboard_layout: 0,
+        connection_type: ConnectionType::Lan,
+        ime_file_name: String::new(),
+        bitmap: Some(BitmapConfig {
+            lossy_compression: true,
+            color_depth: 32,
+            codecs: client_codecs_capabilities(&[]).unwrap_or_default(),
+            drawing_orders: false,
+        }),
+        dig_product_id: String::new(),
+        client_dir: String::new(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        platform: MajorPlatformType::UNSPECIFIED,
+        hardware_id: None,
+        request_data: None,
+        // Without CredSSP this is what makes the machine use the password.
+        autologon: true,
+        enable_audio_playback: false,
+        enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
+        audio_playback_mode: Some(AudioPlaybackMode::Disabled),
+        // Nothing switched off: this is made for a local network.
+        performance_flags: PerformanceFlags::ENABLE_FONT_SMOOTHING
+            | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
+        compression_type: Some(CompressionType::K64),
+        enable_server_pointer: true,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+        rdp_version: RdpVersion::V5_PLUS,
+    };
+    ClientConnector::new(config, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+}
+
+/// NTLM needs no other server. Refusing keeps a Kerberos lookup from ever
+/// leaving for the network.
+struct NoOtherServers;
+
+impl NetworkClient for NoOtherServers {
+    async fn send(&mut self, _request: &NetworkRequest) -> ConnectorResult<Vec<u8>> {
+        Err(ConnectorError::general("no other server may be asked during the login"))
+    }
+}
+
+/// Resolves when the provider is dropped.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    // An error means that the provider is gone, too.
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// `Ok` when the provider stopped the session, otherwise why it ended.
+async fn run(
+    target: RdpTarget,
+    frames: &Frames,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), RdpError> {
+    let max_fps = target.max_fps;
+    let input = target.input.clone();
+    let (reader, writer, connection) = tokio::select! {
+        biased;
+        () = stopped(&mut stop) => return Ok(()),
+        result = log_in(target) => result?,
+    };
+    let mut session = Session::new(reader, writer, connection, max_fps)?;
+
+    // The guard closes the slot however the session ends.
+    let mut _guard = None;
+    if let Some((slot, gen)) = input {
+        if session.takes_input {
+            session.translator = Some(Translator::new(slot.clone(), gen, session.size()));
+            // Before going online, so that these come first.
+            session.release_all().await?;
+            session.input = slot.go_online(gen);
+            _guard = Some(ConnectionGuard::new(slot, gen));
+        } else {
+            warn!("the RDP server takes no fast-path input; this source stays view-only");
+        }
+    }
+    session.place_pointer()?;
+
+    let result = session.stream(frames, &mut stop).await;
+    session.close().await;
+    result
+}
+
+/// Connect, check the certificate, and only then log in.
+async fn log_in(target: RdpTarget) -> Result<(Reader, Writer, ConnectionResult), RdpError> {
+    let connector = anonymous_connector(target.width, target.height);
+    let (secured, mut connector) =
+        tokio::time::timeout(SECURE_TIMEOUT, secure(&target.host, target.port, connector))
+            .await
+            .unwrap_or_else(|_| Err(no_answer(&target.host, target.port, SECURE_TIMEOUT)))?;
+    check(&secured.fingerprint, target.certificate.as_deref())?;
+
+    // The library takes plain strings and keeps them for the login.
+    connector.config.credentials = Credentials::UsernamePassword {
+        username: target.user,
+        password: target.password.expose().to_string(),
+    };
+    connector.config.domain = target.domain.filter(|domain| !domain.is_empty());
+
+    let mut framed = TokioFramed::new(secured.stream);
+    let mut no_other_servers = NoOtherServers;
+    let login = ironrdp_tokio::connect_finalize(
+        secured.upgraded,
+        connector,
+        &mut framed,
+        &mut no_other_servers,
+        target.host.as_str().into(),
+        secured.public_key,
+        // None is NTLM.
+        None,
+    );
+    let outcome = tokio::time::timeout(LOGIN_TIMEOUT, login)
+        .await
+        .map_err(|_| RdpError::LoginBrokeOff("it took too long".to_string()))?
+        .map_err(|e| during_login(from_connector(&e, Phase::Login)))?;
+    match outcome {
+        ConnectionOutcome::Connected(connection) => {
+            let (reader, writer) = split_tokio_framed(framed);
+            Ok((reader, writer, connection))
+        }
+        ConnectionOutcome::Redirected(_) => Err(redirected()),
+    }
+}
+
+fn redirected() -> RdpError {
+    RdpError::Unsupported("the server sends its users on to another machine".to_string())
+}
+
+fn from_session(error: ironrdp_session::SessionError) -> RdpError {
+    RdpError::Protocol(describe(&error))
+}
+
+/// What woke the session up.
+enum Event {
+    Server(std::io::Result<(ironrdp_pdu::Action, Vec<u8>)>),
+    Input(Option<RemoteInput>),
+    FrameDue,
+}
+
+/// A logged-in connection.
+struct Session {
+    reader: Reader,
+    writer: Writer,
+    stage: ActiveStage,
+    image: DecodedImage,
+    activation: ironrdp_connector::connection_activation::ConnectionActivationFactory,
+    arrow: Vec<u8>,
+    takes_input: bool,
+    translator: Option<Translator>,
+    input: Option<mpsc::Receiver<RemoteInput>>,
+    /// Shortest time between two pictures.
+    interval: Duration,
+    /// Something changed since the last picture.
+    dirty: bool,
+    /// The server has drawn something; before that the image is only black.
+    drawn: bool,
+}
+
+/// A black screen of the server's size. The library takes up to 32766 on each
+/// side, which is 4 GB.
+fn black(width: u16, height: u16) -> Result<DecodedImage, RdpError> {
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(RdpError::Unsupported(format!("a desktop of {width}x{height}")));
+    }
+    Ok(DecodedImage::new(PixelFormat::RgbA32, width, height))
+}
+
+impl Session {
+    fn new(
+        reader: Reader,
+        writer: Writer,
+        connection: ConnectionResult,
+        max_fps: u32,
+    ) -> Result<Self, RdpError> {
+        let DesktopSize { width, height } = connection.desktop_size;
+        info!("RDP desktop is {width}x{height}");
+        let stage = ActiveStageBuilder {
+            static_channels: connection.static_channels,
+            user_channel_id: connection.user_channel_id,
+            io_channel_id: connection.io_channel_id,
+            message_channel_id: connection.message_channel_id,
+            share_id: connection.share_id,
+            compression_type: connection.compression_type,
+            enable_server_pointer: connection.enable_server_pointer,
+            pointer_software_rendering: connection.pointer_software_rendering,
+        }
+        .build();
+        Ok(Self {
+            reader,
+            writer,
+            stage,
+            image: black(width, height)?,
+            activation: connection.activation_factory,
+            arrow: arrow::pixels(),
+            takes_input: takes_input(connection.input_flags),
+            translator: None,
+            input: None,
+            interval: Duration::from_secs(1) / max_fps.clamp(1, 120),
+            dirty: false,
+            drawn: false,
+        })
+    }
+
+    fn size(&self) -> (u16, u16) {
+        (self.image.width(), self.image.height())
+    }
+
+    /// Show the pointer where it was last, and as an arrow until the server
+    /// sends a shape.
+    fn place_pointer(&mut self) -> Result<(), RdpError> {
+        let (width, height) = self.size();
+        let (x_position, y_position) = self
+            .translator
+            .as_ref()
+            .map_or((width / 2, height / 2), Translator::position);
+        let there = FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::MOVE,
+            number_of_wheel_rotation_units: 0,
+            x_position,
+            y_position,
+        });
+        self.stage
+            .process_input_pointer(&mut self.image, &[there])
+            .map_err(from_session)?;
+        self.show_arrow()
+    }
+
+    fn show_arrow(&mut self) -> Result<(), RdpError> {
+        self.stage
+            .process_pointer_update(&mut self.image, arrow::update(&self.arrow))
+            .map_err(from_session)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Run until the connection ends or the provider is dropped.
+    async fn stream(
+        &mut self,
+        frames: &Frames,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<(), RdpError> {
+        let _precision = crate::timer_precision::TimerPrecision::start();
+        let mut next_frame = Instant::now();
+        loop {
+            let due = self.dirty && self.drawn;
+            if due && Instant::now() >= next_frame {
+                frames.send(self.picture());
+                self.dirty = false;
+                next_frame = Instant::now() + self.interval;
+                continue;
+            }
+            let event = tokio::select! {
+                biased;
+                () = stopped(stop) => return Ok(()),
+                input = next_input(&mut self.input) => Event::Input(input),
+                () = tokio::time::sleep_until(next_frame.into()), if due => Event::FrameDue,
+                pdu = self.reader.read_pdu() => {
+                    Event::Server(pdu.map(|(action, pdu)| (action, pdu.to_vec())))
+                }
+            };
+            match event {
+                Event::FrameDue => {}
+                Event::Input(first) => self.forward_input(first).await?,
+                Event::Server(pdu) => {
+                    let (action, pdu) = pdu.map_err(|e| from_io(&e))?;
+                    let received_at = self.reader.last_read_at();
+                    let outputs = self
+                        .stage
+                        .process(&mut self.image, action, &pdu, received_at)
+                        .map_err(from_session)?;
+                    // The set-up of a new desktop can take seconds.
+                    tokio::select! {
+                        biased;
+                        () = stopped(stop) => return Ok(()),
+                        result = self.apply(outputs) => result?,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The screen as it is now.
+    fn picture(&self) -> Frame {
+        let mut rgba = self.image.data().to_vec();
+        // Some servers leave the unused fourth byte at zero.
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Frame {
+            width: self.image.width().into(),
+            height: self.image.height().into(),
+            rgba,
+        }
+    }
+
+    async fn apply(&mut self, outputs: Vec<ActiveStageOutput>) -> Result<(), RdpError> {
+        for output in outputs {
+            match output {
+                ActiveStageOutput::ResponseFrame(frame) => self.write(&frame).await?,
+                ActiveStageOutput::GraphicsUpdate(_) => {
+                    self.dirty = true;
+                    self.drawn = true;
+                }
+                ActiveStageOutput::PointerDefault => self.show_arrow()?,
+                ActiveStageOutput::DeactivateAll => self.reactivate().await?,
+                ActiveStageOutput::Terminate(reason) => {
+                    return Err(match (self.stage.take_server_error_info(), reason) {
+                        (Some(info), _) => from_error_info(info),
+                        // How a server says that the user signed out when it
+                        // gives no reason of its own.
+                        (None, GracefulDisconnectReason::UserInitiated) => {
+                            RdpError::EndedByServer { reason: EndReason::SignedOut }
+                        }
+                        (None, reason) => RdpError::EndedByServer {
+                            reason: EndReason::Other(reason.description()),
+                        },
+                    });
+                }
+                ActiveStageOutput::ServerRedirection(_) => return Err(redirected()),
+                // Windows shows these on the screen as well.
+                ActiveStageOutput::LogonErrors(errors) => debug!("RDP logon notice: {errors:?}"),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The server takes the desktop down and sets it up again, usually with
+    /// another size.
+    async fn reactivate(&mut self) -> Result<(), RdpError> {
+        let mut activation = self.activation.create();
+        let mut buffer = WriteBuf::new();
+        let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+        loop {
+            let step = single_sequence_step_read(&mut self.reader, &mut activation, &mut buffer);
+            let written = tokio::time::timeout_at(deadline, step)
+                .await
+                .map_err(|_| RdpError::ConnectionLost("the desktop did not come back".to_string()))?
+                .map_err(|e| from_connector(&e, Phase::Login))?;
+            if written.size().is_some() {
+                self.write(buffer.filled()).await?;
+            }
+            match activation.connection_activation_state() {
+                ConnectionActivationState::Redirected { .. } => return Err(redirected()),
+                ConnectionActivationState::Finalized {
+                    desktop_size: DesktopSize { width, height },
+                    share_id,
+                    input_flags,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                    static_channel_chunk_size,
+                    ..
+                } => {
+                    info!("RDP desktop is now {width}x{height}");
+                    self.image = black(width, height)?;
+                    self.drawn = false;
+                    self.takes_input = takes_input(input_flags);
+                    if !self.takes_input {
+                        // The window sees the closed queue and stops sending.
+                        self.input = None;
+                    }
+                    if !self.stage.reactivate(
+                        activation.io_channel_id(),
+                        activation.user_channel_id(),
+                        share_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                        static_channel_chunk_size,
+                    ) {
+                        return Err(RdpError::Protocol("invalid channel chunk size".to_string()));
+                    }
+                    if let Some(translator) = self.translator.as_mut() {
+                        translator.resize((width, height));
+                    }
+                    return self.place_pointer();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Send `first` and everything else the window has queued.
+    async fn forward_input(&mut self, first: Option<RemoteInput>) -> Result<(), RdpError> {
+        let (Some(first), Some(queue), Some(translator)) =
+            (first, self.input.as_mut(), self.translator.as_ref())
+        else {
+            // A newer connection owns the slot now.
+            self.input = None;
+            return Ok(());
+        };
+        let mut messages = vec![first];
+        while let Ok(message) = queue.try_recv() {
+            messages.push(message);
+        }
+        translator.received(messages.len());
+        let batch = translator.translate(messages);
+        self.send(&batch).await
+    }
+
+    async fn release_all(&mut self) -> Result<(), RdpError> {
+        match self.translator.as_ref().map(Translator::release_all) {
+            Some(batch) => self.send(&batch).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn send(&mut self, batch: &Batch) -> Result<(), RdpError> {
+        // Also moves the pointer in our picture, without waiting for the
+        // server.
+        let outputs = self
+            .stage
+            .process_fastpath_input(&mut self.image, &batch.events)
+            .map_err(from_session)?;
+        for output in outputs {
+            match output {
+                ActiveStageOutput::ResponseFrame(frame) => self.write(&frame).await?,
+                _ => self.dirty = true,
+            }
+        }
+        if let Some(translator) = &self.translator {
+            translator.sent(batch);
+        }
+        Ok(())
+    }
+
+    async fn write(&mut self, data: &[u8]) -> Result<(), RdpError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let write = async {
+            self.writer.write_all(data).await?;
+            // TLS keeps what the socket did not take; without this a key
+            // release could wait there for the next write.
+            self.writer.get_inner_mut().0.flush().await
+        };
+        tokio::time::timeout(WRITE_TIMEOUT, write)
+            .await
+            .map_err(|_| RdpError::ConnectionLost("the server stopped reading".to_string()))?
+            .map_err(|e| from_io(&e))
+    }
+
+    /// Release what is held and say goodbye. The session on the machine
+    /// stays logged in.
+    async fn close(mut self) {
+        // No more presses; what is still queued is dropped with the channel.
+        self.input = None;
+        let goodbye = async {
+            self.release_all().await?;
+            let (mut writer, _) = self.writer.into_inner();
+            writer.shutdown().await.map_err(|e| from_io(&e))?;
+            // Closing with unread data makes the system reset the
+            // connection, and the machine may then never see the releases.
+            while self.reader.read_pdu().await.is_ok() {}
+            Ok::<(), RdpError>(())
+        };
+        if let Ok(Err(e)) = tokio::time::timeout(CLOSE_TIMEOUT, goodbye).await {
+            debug!("RDP goodbye failed: {e}");
+        }
+    }
+}
+
+/// The next message from the window; never, when there is no input.
+async fn next_input(input: &mut Option<mpsc::Receiver<RemoteInput>>) -> Option<RemoteInput> {
+    match input {
+        Some(input) => input.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn takes_input(flags: InputFlags) -> bool {
+    flags.intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2)
+}

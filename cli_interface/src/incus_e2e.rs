@@ -4,21 +4,22 @@
 //! running the test guest of `spice_client`. The guest prints its input on
 //! a serial line. All `#[ignore]`d; dropping a `Guest` kills its QEMU.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_pipeline::{CaptureOutcome, VideoCapture};
+use core_pipeline::CaptureOutcome;
 use remote_input::{InputRegistry, InputSlot, RemoteInput};
 use tempfile::TempDir;
 use windowing::NetworkFeedStatus;
 
-use crate::driver_feed::{DriverErrorHandle, DriverFeedAction};
+use crate::driver_feed::DriverFeedAction;
 use crate::incus_start::fake_incus::{DataMode, FakeIncus};
 use crate::incus_start::{console_requests, vm};
 use crate::spice_start::tests::{spice_config, wait_end_of_stream};
+use crate::spice_feed::SpiceDriver;
+use crate::test_support::TestFeed;
 
 const POLL: Duration = Duration::from_millis(20);
 /// The wait between coming online and the first key press: the modifier
@@ -126,8 +127,9 @@ struct Rig {
 
 /// A started feed, as the capture thread holds it.
 struct Feed {
-    capture: VideoCapture,
-    handle: DriverErrorHandle,
+    source: TestFeed,
+    /// What the source last said it waits for.
+    shown: Option<NetworkFeedStatus>,
     slot: Arc<InputSlot>,
     gen: u64,
 }
@@ -156,38 +158,17 @@ impl Rig {
         self.guest.as_ref().expect("the guest runs")
     }
 
-    /// Starts the feed through `create_capture_for_feed_in`.
     fn start(&self) -> Feed {
-        let proxy = Arc::new(Mutex::new(None));
-        let (status_tx, _status_rx) = crossbeam::channel::unbounded();
-        let mut network_feed = None;
-        let mut driver_error = None;
-        let mut park_reconnect = false;
-        let mut session_live = false;
-        let started = crate::create_capture_for_feed_in(
-            Some(self.fake.dir.path().to_path_buf()),
-            &self.config,
-            0,
-            &mut network_feed,
-            &self.registry,
-            &mut driver_error,
-            &status_tx,
-            &proxy,
-            &HashMap::new(),
-            &mut park_reconnect,
-            &mut session_live,
-            #[cfg(feature = "telemetry")]
-            Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
-        )
-        .expect("the feed switch itself must succeed");
+        let driver = SpiceDriver::with_incus_dir(self.fake.dir.path().to_path_buf());
+        let source = TestFeed::start_with(Box::new(driver), &self.config, &self.registry);
         let key = self.config.devices[0]
             .input_slot_key()
             .expect("an Incus source has a slot key");
         let slot = self.registry.slot_for(&key);
         let gen = slot.current_gen();
         Feed {
-            capture: started.capture,
-            handle: driver_error.expect("an Incus source stores its handle"),
+            source,
+            shown: None,
             slot,
             gen,
         }
@@ -195,19 +176,18 @@ impl Rig {
 }
 
 impl Feed {
-    /// Waits until a picture arrived, the waiting status is gone and the
-    /// input slot takes messages.
+    /// Waits until a picture arrived and the input slot takes messages.
     fn wait_live(&mut self, within: Duration) {
         let deadline = Instant::now() + within;
         let (mut pictured, mut online) = (false, false);
-        while !(pictured && online && self.handle.waiting_status().is_none()) {
-            match core_pipeline::capture_and_split_planes(&mut self.capture) {
+        while !(pictured && online) {
+            match core_pipeline::capture_and_split_planes(&mut self.source.capture) {
                 Ok(CaptureOutcome::Frame(_, _, pixels, _)) => {
                     pictured |= pixels.iter().any(|p| *p != pixels[0]);
                 }
-                Ok(CaptureOutcome::NoFrameYet) => {}
+                Ok(CaptureOutcome::NoFrameYet) => self.shown = self.source.idle().status.or(self.shown.take()),
                 Ok(CaptureOutcome::EndOfStream) => {
-                    panic!("the session ended: {:?}", self.handle.last_error_text())
+                    panic!("the session ended: {:?}", self.source.end_action())
                 }
                 Err(e) => panic!("capture failed: {e}"),
             }
@@ -216,7 +196,7 @@ impl Feed {
                 Instant::now() < deadline,
                 "not live within {within:?}: picture {pictured}, input online {online}, \
                  waiting {:?}",
-                self.handle.waiting_status()
+                self.shown
             );
             std::thread::sleep(POLL);
         }
@@ -231,8 +211,8 @@ impl Feed {
 
     /// Waits for the end of the stream; the action must be a retry.
     fn wait_retry(&mut self, what: &str) {
-        wait_end_of_stream(&mut self.capture, what);
-        let action = self.handle.session_end_action();
+        wait_end_of_stream(&mut self.source.capture, what);
+        let action = self.source.end_action();
         assert!(matches!(action, DriverFeedAction::Retry(_)), "{what}: {action:?}");
     }
 }
@@ -266,11 +246,12 @@ fn n2_a_vm_restart_is_waited_out_without_a_stuck_key() {
 
     let mut feed = rig.start();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while feed.handle.waiting_status() != Some(NetworkFeedStatus::VmStopped) {
+    while feed.shown != Some(NetworkFeedStatus::VmStopped) {
         assert!(matches!(
-            core_pipeline::capture_and_split_planes(&mut feed.capture),
+            core_pipeline::capture_and_split_planes(&mut feed.source.capture),
             Ok(CaptureOutcome::NoFrameYet)
         ));
+        feed.shown = feed.source.idle().status.or(feed.shown.take());
         assert!(Instant::now() < deadline, "never shown as stopped");
         std::thread::sleep(POLL);
     }

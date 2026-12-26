@@ -84,6 +84,28 @@ pub enum NetworkFeedStatus {
         /// Whole seconds left in the current backoff delay.
         retry_in_secs: u64,
     },
+    /// A driver's own words, for what only its kind of source can say.
+    /// `text` is the line in the corner; `request`, if any, is shown large
+    /// in the middle of the screen.
+    Message {
+        text: String,
+        tone: StatusTone,
+        request: Option<String>,
+    },
+}
+
+/// The feeling of a [`NetworkFeedStatus::Message`]: which colour the pill
+/// takes. `Waiting` is the blue of [`NetworkFeedStatus::Connecting`],
+/// `NeedsUser` the orange of [`NetworkFeedStatus::PasswordNeeded`], and
+/// `Failed` the red of [`NetworkFeedStatus::LoginRefused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    /// Still working toward a picture — nothing has broken yet.
+    Waiting,
+    /// The user must act before the feed can continue.
+    NeedsUser,
+    /// The attempt failed — the user fixes something, or the source parks.
+    Failed,
 }
 
 impl NetworkFeedStatus {
@@ -129,6 +151,7 @@ impl NetworkFeedStatus {
                 "Reconnecting in {}s (attempt {})",
                 retry_in_secs, attempt
             ),
+            Self::Message { text, .. } => text.clone(),
         }
     }
 }

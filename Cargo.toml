@@ -10,6 +10,7 @@ members = [
     "moonlight_sys",
     "pouncelot-config",
     "pouncelot-types",
+    "rdp_client",
     "remote_input",
     "spice_client",
     "vnc_client",

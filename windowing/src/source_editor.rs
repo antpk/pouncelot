@@ -7,7 +7,7 @@
 
 use pouncelot_config::{
     CaptureFormat, ConfigDevice, GameStreamConfig, KvmConfig, KVM_VALID_BAUD_RATES, SourceKind,
-    SpiceConfig, SpiceIncusConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
+    RdpConfig, SpiceConfig, SpiceIncusConfig, TargetResolution, V4l2Controls, VncConfig, YuvColorMatrix, YuvColorRange,
 };
 use crate::card_modes::ModeState;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -341,7 +341,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             SourceKind::Capture => {}
             // Network feeds never use a serial port: GameStream input goes
             // over the stream, VNC and SPICE input over their connections.
-            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
+            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => continue,
         }
         let Some(kvm) = dev.kvm.as_ref() else {
             continue;
@@ -360,7 +360,7 @@ pub fn shared_port_warnings(devices: &[ConfigDevice]) -> Vec<(usize, String)> {
             }
             match other.kind() {
                 SourceKind::Capture => {}
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
+                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => continue,
             }
             let Some(other_kvm) = other.kvm.as_ref() else {
                 continue;
@@ -400,6 +400,14 @@ pub fn new_capture_source(
     ConfigDevice::with_defaults(&name, &candidate.by_id)
 }
 
+/// A new network source can be controlled right away: its connection carries
+/// the keyboard and mouse. A capture card needs a CH9329 dongle for that, so
+/// it starts as watch-only.
+fn controlled(mut device: ConfigDevice) -> ConfigDevice {
+    ensure_kvm(&mut device);
+    device
+}
+
 /// Build a new enabled remote (GameStream) source. `None` when `host` is
 /// empty or whitespace-only — the chooser never adds a host-less source. The
 /// name is unique against `existing`.
@@ -415,7 +423,7 @@ pub fn new_remote_source(host: &str, port: u16, existing: &[String]) -> Option<C
         port,
         ..Default::default()
     });
-    Some(device)
+    Some(controlled(device))
 }
 
 /// Build a new VNC source (story 9.2, task 4): trims the host, refuses an
@@ -434,7 +442,7 @@ pub fn new_vnc_source(host: &str, port: u16, existing: &[String]) -> Option<Conf
         port,
         ..Default::default()
     });
-    Some(device)
+    Some(controlled(device))
 }
 
 /// Build a new SPICE source (story 10, task 3b): trims the host, refuses
@@ -453,7 +461,20 @@ pub fn new_spice_source(host: &str, port: u16, existing: &[String]) -> Option<Co
         port: Some(port),
         ..Default::default()
     });
-    Some(device)
+    Some(controlled(device))
+}
+
+/// Build a new RDP source: trims the host, refuses an empty one. The user
+/// name and the certificate come from the editor.
+pub fn new_rdp_source(host: &str, port: u16, existing: &[String]) -> Option<ConfigDevice> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = device_manager::default_source_name(host, existing);
+    let mut device = ConfigDevice::with_defaults(&name, "");
+    device.rdp = Some(RdpConfig { host: host.to_string(), port, ..Default::default() });
+    Some(controlled(device))
 }
 
 /// Build a new SPICE source for a VM on an Incus server: no address and no
@@ -479,7 +500,7 @@ pub fn new_incus_source(
         ..Default::default()
     });
     device.ensure_id();
-    Some(device)
+    Some(controlled(device))
 }
 
 // ============================================================
@@ -1102,6 +1123,8 @@ enum KvmBlockKind {
     Vnc,
     /// SPICE feed: input goes over the SPICE connection (story 10.5).
     Spice,
+    /// RDP feed: input goes over the RDP connection.
+    Rdp,
 }
 
 /// Render the KVM forwarding block for one source. Returns true when the
@@ -1120,12 +1143,13 @@ pub fn render_kvm_block(
         SourceKind::GameStream(_) => KvmBlockKind::Stream,
         SourceKind::Vnc(_) => KvmBlockKind::Vnc,
         SourceKind::Spice(_) => KvmBlockKind::Spice,
+        SourceKind::Rdp(_) => KvmBlockKind::Rdp,
     };
 
     let mut enabled = dev.kvm.as_ref().map_or(false, |kvm| kvm.enabled);
     let kvm_response = ui.checkbox(
         &mut enabled,
-        egui::RichText::new("KVM forwarding").size(20.0 * s),
+        egui::RichText::new("Keyboard and mouse control").size(20.0 * s),
     );
     if kvm_response.changed() {
         if enabled {
@@ -1141,13 +1165,14 @@ pub fn render_kvm_block(
         return warn_only(ui, s, warning, changed);
     }
 
-    if matches!(kvm_kind, KvmBlockKind::Stream | KvmBlockKind::Vnc | KvmBlockKind::Spice) {
+    if kvm_kind != KvmBlockKind::Serial {
         // Network feeds (stories 9.3 and 10.5): input goes over the
         // network, no serial port, baud or mouse mode — but the toggle
         // gesture still gates forwarding.
         let text = match kvm_kind {
             KvmBlockKind::Vnc => "Input goes over the VNC connection; no serial port needed",
             KvmBlockKind::Spice => "Input goes over the SPICE connection; no serial port needed",
+            KvmBlockKind::Rdp => "Input goes over the RDP connection; no serial port needed",
             // Stream (Serial is guarded out above): over the stream.
             _ => "Input goes over the stream; no serial port needed",
         };
@@ -1190,7 +1215,7 @@ pub fn render_kvm_block(
     if kvm_serial_port(kvm).is_none() {
         ui.colored_label(
             egui::Color32::from_rgb(255, 176, 0),
-            "No serial port: KVM stays off for this source",
+            "No serial port: this source can only be watched",
         );
     }
 
@@ -1353,7 +1378,7 @@ fn kvm_overview_rows(devices: &[ConfigDevice]) -> Vec<(&str, String, String, Str
                 SourceKind::Capture => kvm_serial_port(kvm).unwrap_or("none").to_string(),
                 // VNC and SPICE input go over the connection (stories 9.3
                 // and 10.5).
-                SourceKind::Vnc(_) | SourceKind::Spice(_) => "network".to_string(),
+                SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => "network".to_string(),
             };
             let mode = if kvm.default_mode == "absolute" {
                 "Absolute".to_string()
@@ -1380,7 +1405,7 @@ fn render_kvm_overview_inner(
 
     if rows.is_empty() {
         ui.label(
-            egui::RichText::new("No source has KVM enabled.")
+            egui::RichText::new("No source can be controlled yet.")
                 .size(20.0 * s)
                 .color(overlay_text_dim()),
         );
@@ -1410,7 +1435,7 @@ fn render_kvm_overview_inner(
         ui.colored_label(egui::Color32::from_rgb(255, 176, 0), message.as_str());
     }
     ui.label(
-        egui::RichText::new("Edit KVM per source under Sources. Pouncelot never writes CH9329 settings.")
+        egui::RichText::new("Turn control on or off per source under Sources. Pouncelot never writes CH9329 settings.")
             .size(15.0 * s)
             .color(overlay_text_dim()),
     );
@@ -1509,7 +1534,7 @@ mod tests {
         assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
         assert!(vnc.user.is_empty());
         // KVM is off on a fresh VNC source (REQ-13).
-        assert!(!dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert!(dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
     }
 
     #[test]
@@ -1530,7 +1555,7 @@ mod tests {
         // Login starts at the default: no password.
         assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
         // KVM is off on a fresh source (REQ-13).
-        assert!(!dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert!(dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
     }
 
     #[test]
@@ -1545,6 +1570,22 @@ mod tests {
         let gs = dev.gamestream.expect("gamestream block");
         assert_eq!(gs.host, "Living Room");
         assert_eq!(gs.port, 47990);
+    }
+
+    #[test]
+    fn every_new_network_source_can_be_controlled() {
+        let sources = [
+            new_remote_source("pc", 47989, &[]),
+            new_vnc_source("pc", 5900, &[]),
+            new_spice_source("pc", 5900, &[]),
+            new_rdp_source("pc", 3389, &[]),
+            new_incus_source("lab", "default", "vm", &[]),
+        ];
+        for source in sources {
+            let source = source.expect("source");
+            let kvm = source.kvm.as_ref().expect("control settings");
+            assert!(kvm.enabled && kvm.serial_port.is_none(), "{:?}", source.kind());
+        }
     }
 
     #[test]

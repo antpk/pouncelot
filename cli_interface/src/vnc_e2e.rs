@@ -20,7 +20,6 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +28,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use core_pipeline::CaptureOutcome;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use remote_input::{RemoteInput, InputRegistry};
-    use crate::driver_feed::{DriverErrorHandle, TEST_SETTINGS_FOLDER};
+    use crate::driver_feed::TEST_SETTINGS_FOLDER;
+    use crate::test_support::{SettingsFolder, TestFeed, TestLoop};
 
     /// The standard RFB 3.8 version string.
     const VERSION: &[u8; 12] = b"RFB 003.008\n";
@@ -499,54 +499,11 @@ mod tests {
         .expect("the YAML config must load and validate");
         assert_eq!(config.devices.len(), 1, "the YAML holds exactly one device");
 
-        // 3. Through the capture path the app itself uses. A None proxy
-        //    is the poison-free "no window" case: publishing is a no-op.
-        let proxy = Arc::new(Mutex::new(None));
-        let (status_tx, _status_rx) = crossbeam::channel::unbounded();
-        let mut network_feed = None;
-        let mut vnc_error = None;
-        let app_overrides = HashMap::new();
-        let mut park_reconnect = false;
-        // Story 9.2 review A: the capture thread's VNC liveness flag —
-        // installing a live VNC provider must set it, or the gates read
-        // the feed as dead.
-        let mut vnc_session_live = false;
-        let vnc_registry = InputRegistry::new();
-        let crate::ClaimedCapture {
-            mut capture,
-            claim,
-        } = crate::create_capture_for_feed(
-            &config,
-            0,
-            &mut network_feed,
-            &vnc_registry,
-            &mut vnc_error,
-            &status_tx,
-            &proxy,
-            &app_overrides,
-            &mut park_reconnect,
-            &mut vnc_session_live,
-            #[cfg(feature = "telemetry")]
-            Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
-        )
-        .expect("a live VNC source must start");
-        assert!(claim.is_none(), "a network feed never takes a device claim");
-        assert!(!park_reconnect, "a live source must not park the reconnect");
-        assert!(
-            vnc_session_live,
-            "a live VNC provider must set the session-liveness flag"
-        );
-        assert!(
-            network_feed.is_none(),
-            "the VNC feed must not start a GameStream session"
-        );
-        // Plan Change Log C1: the error handle outlives the boxed
-        // provider — it was taken before the provider moved into the
-        // capture, so the capture loop can still read why a session ends.
-        assert!(
-            vnc_error.is_some(),
-            "the VNC error handle must be taken at start"
-        );
+        // 3. Through the capture path the app itself uses.
+        let TestFeed { mut capture, driver, live, parks } =
+            TestFeed::start(&config, 0, &InputRegistry::new());
+        assert!(!parks, "a live source must not park the reconnect");
+        assert!(live, "a started session counts as live");
 
         // 4. Poll the same call the capture loop makes until the frame
         //    arrives: the server's pattern, alpha forced to 255, in the
@@ -582,7 +539,7 @@ mod tests {
         //    ends on the client's hang-up or the shutdown flag. Drop the
         //    server after the capture so the hang-up is seen first.
         drop(capture);
-        drop(vnc_error);
+        drop(driver);
         drop(server);
     }
 
@@ -590,48 +547,13 @@ mod tests {
     // Story 9.2 review P: the password-save retry at capture-loop level
     // ------------------------------------------------------------------
 
-    /// The variables that move the settings folder: the first on Linux, the
-    /// second elsewhere.
-    const FOLDER_VARS: [&str; 2] = ["XDG_CONFIG_HOME", "POUNCELOT_HOME"];
-
-    /// Restores [`FOLDER_VARS`] when the test ends (even on panic): the
-    /// file secret store resolves through them, and the variables are
-    /// process-wide (tests run single-threaded).
-    struct XdgGuard {
-        saved: [Option<std::ffi::OsString>; 2],
-    }
-
-    impl XdgGuard {
-        /// Point the settings folder at `dir` for the duration.
-        fn set(dir: &std::path::Path) -> Self {
-            let saved = FOLDER_VARS.map(|name| std::env::var_os(name));
-            for name in FOLDER_VARS {
-                std::env::set_var(name, dir);
-            }
-            TEST_SETTINGS_FOLDER.store(true, Ordering::SeqCst);
-            Self { saved }
-        }
-    }
-
-    impl Drop for XdgGuard {
-        fn drop(&mut self) {
-            TEST_SETTINGS_FOLDER.store(false, Ordering::SeqCst);
-            for (name, saved) in FOLDER_VARS.iter().zip(&self.saved) {
-                match saved {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn the_file_store_is_empty_until_the_settings_folder_is_moved() {
         use pouncelot_config::SecretStoreKind::File;
         let load = || crate::driver_feed::load_stored_password(File, "review-11").expect("load");
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
         device_manager::SecretStore::new(File)
             .and_then(|store| store.save("review-11", &device_manager::Password::new("secret")))
             .expect("save");
@@ -653,19 +575,10 @@ mod tests {
         Arc<AtomicBool>,
         Arc<InputRegistry>,
     ) {
-        let _ = env_logger::Builder::from_default_env().try_init();
         // The mock switch must be off: these tests drive the real VNC
         // path. (Tests run single-threaded; other tests that use the
         // mock set or remove the variable themselves.)
         std::env::remove_var("POUNCELOT_MOCK");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let drop_counter = Arc::new(AtomicU64::new(0));
-        let (frame_tx, frame_rx) = crossbeam::channel::bounded::<windowing::IncomingFrame>(2);
-        let (cmd_tx, feed_switch_rx) =
-            crossbeam::channel::bounded::<windowing::live_apply::CaptureCommand>(16);
-        let (_app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(1);
-        let (status_tx, status_rx) =
-            crossbeam::channel::bounded::<gamestream_client::SessionEvent>(1);
         let app_config = device_manager::AppConfig {
             devices,
             // The password lives in the file store under the test's
@@ -675,37 +588,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let redraw_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
-            Arc::new(Mutex::new(None));
-        #[cfg(feature = "audio")]
-        let audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>> =
-            Arc::new(std::sync::Mutex::new(
-                core_pipeline::audio::AudioPipeline::new(core_pipeline::audio::AudioConfig::default()),
-            ));
-        #[cfg(feature = "telemetry")]
-        let telemetry_logger = Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new()));
-        // The input registry main.rs shares between the capture thread
-        // and the window's KvmManager (story 9.3): the test inspects it
-        // to see what the driver claimed and released.
-        let vnc_registry = Arc::new(InputRegistry::new());
-        let handle = crate::spawn_capture_thread(
-            crate::LatestFrameSender::new(frame_tx, frame_rx.clone()),
-            app_config,
-            0,
-            shutdown.clone(),
-            drop_counter,
-            redraw_holder,
-            feed_switch_rx,
-            app_switch_rx,
-            status_tx,
-            status_rx,
-            Arc::clone(&vnc_registry),
-            #[cfg(feature = "audio")]
-            audio_pipeline,
-            #[cfg(feature = "telemetry")]
-            telemetry_logger,
-        );
-        (handle, cmd_tx, frame_rx, shutdown, vnc_registry)
+        let running = TestLoop::start(app_config, 0);
+        (running.thread, running.commands, running.frames, running.stop.disarm(), running.input)
     }
 
     /// The server's picture as the capture loop delivers it: RGBA with
@@ -751,7 +635,7 @@ mod tests {
         // The file store resolves through $XDG_CONFIG_HOME: point it at a
         // temp dir so the test never touches the real config directory.
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
 
         // 1. The fake server: no auth, 64x48, one known picture.
         let pixels = pattern(64, 48);
@@ -816,6 +700,43 @@ mod tests {
         drop(server);
     }
 
+    /// A password saved while the old one is being refused earns one more
+    /// try; without it the refusal parks.
+    #[cfg(unix)]
+    #[test]
+    fn a_password_saved_during_a_refused_login_is_tried() {
+        let xdg = tempfile::TempDir::new().expect("temp xdg dir");
+        let _xdg_guard = SettingsFolder::set(xdg.path());
+        let auth = Auth::VncAuth { accept: Arc::new(AtomicBool::new(false)) };
+        let server = FakeServer::start_with_auth(64, 48, pattern(64, 48), auth);
+        let store = pouncelot_config::SecretStoreKind::File;
+        device_manager::SecretStore::new(store)
+            .and_then(|store| store.save("test-src", &device_manager::Password::new("wrong")))
+            .expect("save");
+        let mut device = device_manager::ConfigDevice::with_defaults("Fake VNC", "");
+        device.id = Some("test-src".to_string());
+        device.vnc = Some(pouncelot_config::VncConfig {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            login: pouncelot_config::VncLoginKind::Password,
+            user: String::new(),
+        });
+        let config = device_manager::AppConfig {
+            devices: vec![device],
+            secrets: pouncelot_config::SecretsConfig { store },
+            ..Default::default()
+        };
+        for saved in [false, true] {
+            let mut feed = TestFeed::start(&config, 0, &InputRegistry::new());
+            crate::spice_start::tests::wait_end_of_stream(&mut feed.capture, "a refused login");
+            if saved {
+                feed.driver.password_saved();
+            }
+            let action = feed.end_action();
+            assert_eq!(action.parks(), !saved, "{action:?}");
+        }
+    }
+
     /// Story 9.2 review P: a feed parked on a refused login (wrong
     /// password) also retries after a new password is saved — the signal
     /// un-parks it and the reconnect connects with the new credentials.
@@ -824,7 +745,7 @@ mod tests {
     #[test]
     fn password_save_signal_retries_a_feed_parked_on_a_refused_login() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
 
         // 1. The server refuses VNC auth until the test says otherwise.
         let accept = Arc::new(AtomicBool::new(false));
@@ -934,7 +855,7 @@ mod tests {
     #[test]
     fn e5b_config_and_password_saves_in_either_order_connect_only_after_the_second() {
         let xdg = tempfile::TempDir::new().expect("temp xdg dir");
-        let _xdg_guard = XdgGuard::set(xdg.path());
+        let _xdg_guard = SettingsFolder::set(xdg.path());
         let pixels = pattern(64, 48);
 
         // ---- Order A: the config save lands first ------------------------
@@ -1150,8 +1071,7 @@ mod tests {
 
     /// The capture-path harness for the input tests: a config loaded from
     /// YAML with one `none`-login VNC device per fake server, the input
-    /// registry main.rs shares between the window and the capture thread,
-    /// and the mutable pieces [`crate::create_capture_for_feed`] needs.
+    /// registry main.rs shares between the window and the capture thread.
     /// [`VncHarness::start`] goes through the real capture path; dropping
     /// the returned capture ends its session exactly like a feed switch
     /// does.
@@ -1160,13 +1080,6 @@ mod tests {
         _config_file: tempfile::NamedTempFile,
         config: device_manager::AppConfig,
         registry: Arc<InputRegistry>,
-        status_tx: crossbeam::channel::Sender<gamestream_client::SessionEvent>,
-        /// The receiver stays alive so the capture thread's session
-        /// events never hit a closed channel.
-        _status_rx: crossbeam::channel::Receiver<gamestream_client::SessionEvent>,
-        network_feed: Option<crate::network_feed::NetworkFeed>,
-        vnc_error: Option<DriverErrorHandle>,
-        vnc_session_live: bool,
     }
 
     impl VncHarness {
@@ -1189,38 +1102,16 @@ mod tests {
                 config_file.path().to_str().expect("temp config path is utf-8"),
             )
             .expect("the YAML config must load and validate");
-            let (status_tx, status_rx) = crossbeam::channel::unbounded();
             Self {
                 _config_file: config_file,
                 config,
                 registry: Arc::new(InputRegistry::new()),
-                status_tx,
-                _status_rx: status_rx,
-                network_feed: None,
-                vnc_error: None,
-                vnc_session_live: false,
             }
         }
 
         /// Start feed `feed_index` through the real capture path.
-        fn start(&mut self, feed_index: usize) -> crate::ClaimedCapture {
-            let app_overrides = HashMap::new();
-            let mut park_reconnect = false;
-            crate::create_capture_for_feed(
-                &self.config,
-                feed_index,
-                &mut self.network_feed,
-                &self.registry,
-                &mut self.vnc_error,
-                &self.status_tx,
-                &Arc::new(Mutex::new(None)),
-                &app_overrides,
-                &mut park_reconnect,
-                &mut self.vnc_session_live,
-                #[cfg(feature = "telemetry")]
-                Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
-            )
-            .expect("a live VNC source must start")
+        fn start(&self, feed_index: usize) -> TestFeed {
+            TestFeed::start(&self.config, feed_index, &self.registry)
         }
 
         /// The registry key of the device on `port` (no ids: `host:port`).
@@ -1254,7 +1145,7 @@ mod tests {
     fn vnc_input_drop_with_ctrl_held_releases_it() {
         let pixels = pattern(64, 48);
         let server = FakeServer::start(64, 48, pixels);
-        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let harness = VncHarness::new(&[("A".to_string(), server.port)]);
         let mut capture = harness.start(0);
         wait_for_capture_frame(&mut capture.capture);
 
@@ -1301,7 +1192,7 @@ mod tests {
     fn vnc_input_drop_mid_drag_lifts_the_button() {
         let pixels = pattern(64, 48);
         let server = FakeServer::start(64, 48, pixels);
-        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let harness = VncHarness::new(&[("A".to_string(), server.port)]);
         let mut capture = harness.start(0);
         wait_for_capture_frame(&mut capture.capture);
 
@@ -1364,7 +1255,7 @@ mod tests {
     fn vnc_input_switch_away_and_back_releases_everything() {
         let pixels = pattern(64, 48);
         let server = FakeServer::start(64, 48, pixels);
-        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let harness = VncHarness::new(&[("A".to_string(), server.port)]);
         let mut capture = harness.start(0);
         wait_for_capture_frame(&mut capture.capture);
 
@@ -1444,7 +1335,7 @@ mod tests {
         let pixels_b = pattern(64, 48);
         let server_a = FakeServer::start(64, 48, pixels_a);
         let server_b = FakeServer::start(64, 48, pixels_b);
-        let mut harness = VncHarness::new(&[
+        let harness = VncHarness::new(&[
             ("A".to_string(), server_a.port),
             ("B".to_string(), server_b.port),
         ]);
@@ -1524,7 +1415,7 @@ mod tests {
     fn vnc_input_stale_driver_cannot_close_the_new_connection() {
         let pixels = pattern(64, 48);
         let server = FakeServer::start(64, 48, pixels);
-        let mut harness = VncHarness::new(&[("A".to_string(), server.port)]);
+        let harness = VncHarness::new(&[("A".to_string(), server.port)]);
         let mut capture_a = harness.start(0);
         wait_for_capture_frame(&mut capture_a.capture);
 

@@ -1,0 +1,1357 @@
+//! The capture loop: one thread that opens the selected source, reads its
+//! pictures, sends them to the window, and switches, reconnects or parks.
+
+use core_pipeline::{
+    CaptureOutcome,
+    VideoCapture,
+};
+use core_pipeline::capture_types::{TargetSpec as V4l2TargetSpec, V4l2Controls};
+use device_manager::app_paths;
+use log::{debug, error, info, warn};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windowing::NetworkFeedStatus;
+
+use crossbeam::channel::Receiver;
+#[cfg(feature = "audio")]
+use pouncelot_config::ConfigDevice;
+use remote_input::InputRegistry;
+use windowing::live_apply::CaptureCommand;
+
+use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
+
+use crate::driver_feed::{self, DriverFeedAction};
+use crate::network_feed::{IdleProvider, ReconnectBackoff};
+#[cfg(feature = "audio")]
+use crate::network_feed;
+use crate::source_driver::{DriverFactory, OpenContext, SourceDriver};
+
+/// The way to the window; empty until its event loop runs.
+pub(crate) type WindowProxy =
+    Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>>;
+
+/// Determine whether to use mock capture (for testing without hardware).
+pub(crate) fn use_mock_capture() -> bool {
+    app_paths::ENV_MOCK.get().is_some()
+}
+
+/// Name and kind of one configured feed, as the overlay's feeds list shows it.
+pub(crate) fn feed_info(device: &pouncelot_config::ConfigDevice) -> windowing::FeedInfo {
+    windowing::live_apply::feed_info(device)
+}
+
+/// A capture and its exclusive device claim (ticket 10), kept in one struct
+/// so the claim can never outlive the capture: struct fields drop in
+/// declaration order, so the capture (and its V4L2 fd) closes BEFORE the
+/// claim's flock releases. A `(capture, claim)` tuple would drop in reverse
+/// declaration order and release the claim while the fd is still open.
+pub(crate) struct ClaimedCapture {
+    pub(crate) capture: VideoCapture,
+    /// Held, never read.
+    #[allow(dead_code)]
+    pub(crate) claim: Option<device_manager::claims::DeviceClaim>,
+}
+
+/// What the parts of the loop that open a source share.
+pub(crate) struct Shared<'a> {
+    pub(crate) window: &'a WindowProxy,
+    pub(crate) input: &'a InputRegistry,
+    pub(crate) driver_for: DriverFactory,
+    #[cfg(feature = "telemetry")]
+    pub(crate) telemetry: &'a Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+}
+
+impl Shared<'_> {
+    fn capture(
+        &self,
+        video: Box<dyn core_pipeline::VideoCaptureProvider>,
+        pool: FramePool,
+        fps: u32,
+    ) -> VideoCapture {
+        #[allow(unused_mut)]
+        let mut capture = VideoCapture::new_with_provider(video, pool, fps);
+        #[cfg(feature = "telemetry")]
+        capture.set_logger(self.telemetry.clone());
+        capture
+    }
+
+    /// Never gives a picture and never ends, so the loop keeps running while
+    /// a source is away.
+    fn idle_capture(&self, fps: u32) -> VideoCapture {
+        self.capture(Box::new(IdleProvider), FramePool::new(DEFAULT_POOL_CAPACITY), fps)
+    }
+}
+
+/// A source the loop has switched to.
+pub(crate) struct Opened {
+    pub(crate) claimed: ClaimedCapture,
+    /// `None` for a device on this computer.
+    pub(crate) driver: Option<Box<dyn SourceDriver>>,
+    /// The driver has a session; it may still be connecting.
+    pub(crate) live: bool,
+    /// The window was told that this session streams.
+    pub(crate) streaming_shown: bool,
+    /// Trying again by itself is pointless.
+    pub(crate) parks: bool,
+}
+
+/// Opens a session of `driver` and tells the window about it. Returns the
+/// capture and whether the stream already runs.
+fn open_session(
+    driver: &mut dyn SourceDriver,
+    ctx: &OpenContext<'_>,
+    shared: &Shared<'_>,
+) -> Result<(VideoCapture, bool), DriverFeedAction> {
+    let session = driver.open(ctx)?;
+    let capture = shared.capture(session.video, session.pool, driver.fps(ctx));
+    match session.apps {
+        Some(list) => publish_app_list(shared.window, true, list.apps, Some(list.current)),
+        None => publish_app_list(shared.window, false, Vec::new(), None),
+    }
+    // Otherwise the first picture is the proof.
+    if session.live_on_open {
+        publish_network_status(shared.window, Some(NetworkFeedStatus::Streaming));
+    }
+    Ok((capture, session.live_on_open))
+}
+
+/// Opens the source at `feed_index`, at start-up and on every switch.
+///
+/// A network source never fails here: when it cannot start, the loop gets an
+/// idle picture and the window the reason, because the source before it may
+/// already be stopped. A capture card that cannot be opened is an error, and
+/// the running source (`current`) then goes on untouched. The error text is
+/// what the overlay shows.
+pub(crate) fn create_capture_for_feed(
+    app_config: &device_manager::AppConfig,
+    feed_index: usize,
+    current: &mut Option<Box<dyn SourceDriver>>,
+    app_overrides: &std::collections::HashMap<String, String>,
+    shared: &Shared<'_>,
+) -> Result<Opened, String> {
+    debug!("create_capture_for_feed called for feed {}", feed_index);
+    let proxy = shared.window;
+    // A new attempt clears the line about the last capture problem. The
+    // network status stays until the new source is open: when this fails, the
+    // old one goes on and its status must stay.
+    publish_capture_problem(proxy, None);
+    let device = app_config.devices.get(feed_index);
+    if use_mock_capture() {
+        info!("Using mock capture (POUNCELOT_MOCK set)");
+        #[allow(unused_mut)]
+        let mut capture = VideoCapture::new_mock(10000);
+        #[cfg(feature = "telemetry")]
+        capture.set_logger(shared.telemetry.clone());
+        publish_app_list(proxy, false, Vec::new(), None);
+        *current = None;
+        publish_network_status(proxy, None);
+        return Ok(Opened {
+            claimed: ClaimedCapture { capture, claim: None },
+            driver: device.and_then(shared.driver_for),
+            live: false,
+            streaming_shown: false,
+            parks: true,
+        });
+    }
+
+    let device = device
+        .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
+
+    if let Some(driver) = (shared.driver_for)(device) {
+        publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
+        if let Some(current) = current {
+            current.stop();
+        }
+        let ctx = OpenContext {
+            config: app_config,
+            index: feed_index,
+            input: shared.input,
+            app: app_overrides.get(&device.name).map(String::as_str),
+        };
+        return Ok(open_network_source(driver, &ctx, &device.name, shared));
+    }
+
+    // Prefer the persistent by-id symlink over the /dev/videoN node: node
+    // numbers reorder between boots, the by-id path does not (AGENTS.md).
+    // Fall back to video_node only when by_id is unset/empty; when neither
+    // is set there is no path to open, so fail with an actionable message
+    // instead of handing an empty string down to the V4L2 open.
+    let device_path = if device.by_id.is_empty() {
+        device.video_node.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+            format!(
+                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+                device.name
+            )
+        })?
+    } else {
+        &device.by_id
+    };
+    info!(
+        "Creating capture from feed {} — device: {} ({})",
+        feed_index, device.name, device_path
+    );
+
+    // Ticket 10: one Pouncelot copy at a time per capture card. Only the
+    // stable by-id path is claimed — a video_node fallback may point at a
+    // node another copy already holds through its by-id symlink, so a
+    // node-keyed claim would protect nothing. An Io error never blocks
+    // capture: log it and carry on unclaimed.
+    let mut device_claim = None;
+    if !device.by_id.is_empty() {
+        match device_manager::claims::try_claim(device_path) {
+            Ok(claim) => device_claim = Some(claim),
+            Err(device_manager::claims::ClaimError::Busy { pid }) => {
+                // The caller turns this Err into the overlay line and the
+                // idle/keep-old-feed behaviour; the holder pid goes to the
+                // log, not the screen.
+                error!(
+                    "Capture '{}' is claimed by another Pouncelot copy (holder pid: {:?})",
+                    device.name, pid
+                );
+                return Err(format!("{} is in use in another Pouncelot window", device.name));
+            }
+            Err(device_manager::claims::ClaimError::Io(e)) => {
+                warn!("Device claim for {} failed ({}); carrying on unclaimed", device_path, e);
+            }
+        }
+    }
+
+    // Build target spec from config (or use defaults). A missing or zero
+    // target_fps falls back to 60.
+    let fps = device.target_fps.filter(|&f| f > 0).unwrap_or(60);
+    let target = if let Some(res) = &device.target_resolution {
+        V4l2TargetSpec { width: res.width, height: res.height, fps }
+    } else {
+        V4l2TargetSpec { width: 1920, height: 1080, fps }
+    };
+
+    // Build V4L2 controls from config (or use defaults)
+    let controls = if let Some(ctrls) = &device.controls {
+        debug!("Device '{}' has V4L2 controls: brightness={:?} contrast={:?}",
+            device.name, ctrls.brightness, ctrls.contrast);
+        V4l2Controls {
+            brightness: ctrls.brightness,
+            contrast: ctrls.contrast,
+            saturation: ctrls.saturation,
+            hue: ctrls.hue,
+        }
+    } else {
+        debug!("Device '{}' has no V4L2 controls in config",
+            device.name);
+        Default::default()
+    };
+
+    // Try V4L2 first with full config, fall back to auto-detection
+    #[allow(unused_mut)]
+    let mut capture = match VideoCapture::new_v4l2_with_config(device_path, target, controls) {
+        Ok(capture) => {
+            info!("V4L2 capture initialized successfully");
+            capture
+        }
+        Err(e) => {
+            warn!("V4L2 init failed, falling back: {}", e);
+            // Ticket 10: "Can't open <name>: <error>" is the overlay line
+            // for any other open failure. The claim (if taken) drops with
+            // this Err — a failed open must not hold the card.
+            VideoCapture::new_auto(device_path)
+                .map_err(|e| format!("Can't open {}: {}", device.name, e))?
+        }
+    };
+
+    // Share telemetry logger for cross-thread frame correlation (FR14)
+    #[cfg(feature = "telemetry")]
+    capture.set_logger(shared.telemetry.clone());
+
+    publish_app_list(proxy, false, Vec::new(), None);
+    // Only now that the card is open does the old session end.
+    *current = None;
+    publish_network_status(proxy, None);
+    Ok(Opened {
+        claimed: ClaimedCapture { capture, claim: device_claim },
+        driver: None,
+        live: false,
+        streaming_shown: false,
+        parks: false,
+    })
+}
+
+pub(crate) fn open_network_source(
+    mut driver: Box<dyn SourceDriver>,
+    ctx: &OpenContext<'_>,
+    name: &str,
+    shared: &Shared<'_>,
+) -> Opened {
+    let (capture, live, streaming_shown, parks) = match open_session(driver.as_mut(), ctx, shared) {
+        Ok((capture, streams)) => (capture, true, streams, false),
+        Err(action) => {
+            error!("feed '{}' could not start: {}", name, action.status().display());
+            // No session, no menu.
+            publish_app_list(shared.window, false, Vec::new(), None);
+            publish_network_status(shared.window, Some(action.status().clone()));
+            (shared.idle_capture(driver.fps(ctx)), false, false, action.parks())
+        }
+    };
+    Opened {
+        claimed: ClaimedCapture { capture, claim: None },
+        driver: Some(driver),
+        live,
+        streaming_shown,
+        parks,
+    }
+}
+
+/// What the tests check of the commands sent to a window.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Sent {
+    Status(Option<NetworkFeedStatus>),
+    /// Whether the app menu can be opened.
+    Apps(bool),
+    Problem(Option<String>),
+    /// The source that goes on after a failed switch.
+    Rejected(usize),
+}
+
+/// Everything sent to a window: the window's address first.
+#[cfg(test)]
+static SENT: Mutex<Vec<(usize, Sent)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record(window: &WindowProxy, command: &windowing::WindowCommand) {
+    use windowing::WindowCommand::{SetAppList, SetCaptureProblem, SetNetworkStatus, SwitchRejected};
+    let sent = match command {
+        SetNetworkStatus(status) => Sent::Status(status.clone()),
+        SetAppList { active, .. } => Sent::Apps(*active),
+        SetCaptureProblem(problem) => Sent::Problem(problem.clone()),
+        SwitchRejected { active, .. } => Sent::Rejected(*active),
+        _ => return,
+    };
+    let address = Arc::as_ptr(window) as usize;
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).push((address, sent));
+}
+
+/// Forgets what was sent to an earlier window at the same address.
+#[cfg(test)]
+pub(crate) fn forget_sent(window: &WindowProxy) {
+    let address = Arc::as_ptr(window) as usize;
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|(to, _)| *to != address);
+}
+
+/// What was sent to `window` so far.
+#[cfg(test)]
+pub(crate) fn sent_to(window: &WindowProxy) -> Vec<Sent> {
+    let address = Arc::as_ptr(window) as usize;
+    let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    sent.iter().filter(|(to, _)| *to == address).map(|(_, sent)| sent.clone()).collect()
+}
+
+/// Sends a command to the window, which only stores what it gets: no I/O on
+/// its thread (INV-1). Without a window, or when the app is closing, there is
+/// nothing to do.
+fn send_to_window(window: &WindowProxy, command: windowing::WindowCommand) {
+    #[cfg(test)]
+    record(window, &command);
+    let Ok(holder) = window.lock() else {
+        debug!("the way to the window is poisoned — command dropped");
+        return;
+    };
+    if let Some(proxy) = holder.as_ref() {
+        if let Err(e) = proxy.send_event(command) {
+            debug!("the window is gone: {}", e);
+        }
+    }
+}
+
+/// Shows how the network source is doing; `None` for a source that is none.
+pub(crate) fn publish_network_status(window: &WindowProxy, status: Option<NetworkFeedStatus>) {
+    send_to_window(window, windowing::WindowCommand::SetNetworkStatus(status));
+}
+
+/// Fills the app menu. `active` says whether it can be opened at all (R6-06).
+pub(crate) fn publish_app_list(
+    window: &WindowProxy,
+    active: bool,
+    apps: Vec<windowing::AppMenuItem>,
+    current: Option<String>,
+) {
+    send_to_window(window, windowing::WindowCommand::SetAppList { active, apps, current });
+}
+
+/// Shows why a capture card cannot be used, or clears that line.
+pub(crate) fn publish_capture_problem(window: &WindowProxy, problem: Option<String>) {
+    send_to_window(window, windowing::WindowCommand::SetCaptureProblem(problem));
+}
+
+/// Failed attempts with an app picked from the menu before going back to the
+/// configured one. Every attempt with a pick ends whatever the host runs, and
+/// that must not go on for ever.
+pub(crate) const OVERRIDE_RETRY_LIMIT: u32 = 3;
+
+/// The waits and counters around a source that is being opened again.
+struct Retry<'a> {
+    shutdown: &'a AtomicBool,
+    commands: &'a Receiver<CaptureCommand>,
+    app_picks: &'a Receiver<String>,
+    backoff: &'a mut ReconnectBackoff,
+}
+
+/// Opens the current network source again: 1, 2, 4, 8, 16, then every 30
+/// seconds, with a countdown in the overlay. Runs on the capture thread.
+///
+/// Gives up when the app closes, a command waits (it stays in the channel for
+/// the loop), an app was picked in a source that has apps, or trying again
+/// has become pointless. The backoff starts over only when the stream already
+/// runs; other sources have to prove themselves first.
+///
+/// Returns the capture and whether the stream already runs.
+fn reconnect(
+    driver: &mut dyn SourceDriver,
+    app_config: &device_manager::AppConfig,
+    current_feed: usize,
+    app_overrides: &mut std::collections::HashMap<String, String>,
+    shared: &Shared<'_>,
+    retry: Retry<'_>,
+) -> Option<(VideoCapture, bool)> {
+    let device = app_config.devices.get(current_feed)?;
+    let has_apps = device.caps().app_list;
+    let interrupted = || {
+        if retry.shutdown.load(Ordering::Relaxed) {
+            Some("shutdown requested")
+        } else if !retry.commands.is_empty() {
+            Some("command pending")
+        } else if has_apps && !retry.app_picks.is_empty() {
+            // A stale pick must not stop the retries of a source without apps.
+            Some("app switch pending")
+        } else {
+            None
+        }
+    };
+    loop {
+        let mut remaining = retry.backoff.next_delay();
+        let attempt = retry.backoff.attempt();
+        while !remaining.is_zero() {
+            if let Some(why) = interrupted() {
+                info!("Feed {}: reconnect aborted — {}", current_feed, why);
+                return None;
+            }
+            publish_network_status(
+                shared.window,
+                Some(NetworkFeedStatus::Reconnecting {
+                    attempt,
+                    retry_in_secs: remaining.as_secs().max(1),
+                }),
+            );
+            let step = remaining.min(Duration::from_secs(1));
+            // The tests count the same seconds, only faster.
+            std::thread::sleep(if cfg!(test) { step / 10 } else { step });
+            remaining -= step;
+        }
+
+        let ctx = OpenContext {
+            config: app_config,
+            index: current_feed,
+            input: shared.input,
+            app: app_overrides.get(&device.name).map(String::as_str),
+        };
+        match open_session(driver, &ctx, shared) {
+            Ok((capture, streams)) => {
+                if streams {
+                    retry.backoff.reset();
+                }
+                info!("Feed {}: reconnected", current_feed);
+                return Some((capture, streams));
+            }
+            Err(action) => {
+                warn!(
+                    "Feed {}: reconnect attempt {} failed: {}{}",
+                    current_feed,
+                    attempt,
+                    action.status().display(),
+                    if action.parks() { " — not retrying" } else { "" }
+                );
+                publish_network_status(shared.window, Some(action.status().clone()));
+                if action.parks() {
+                    return None;
+                }
+                if has_apps && attempt >= OVERRIDE_RETRY_LIMIT {
+                    if let Some(pick) = app_overrides.remove(&device.name) {
+                        warn!(
+                            "Feed {}: '{}' failed {} times — falling back to the configured app",
+                            current_feed, pick, attempt
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Why a feed switch was rejected and what the window needs to know about
+/// it: the feed the capture thread is still on (`active`), plus the switch's
+/// sequence number and the applied source-list epoch, echoed back on the
+/// `SwitchRejected` event so the window can ignore superseded rejections.
+#[derive(Debug)]
+pub(crate) struct SwitchRejection {
+    pub(crate) reason: String,
+    pub(crate) active: usize,
+    pub(crate) seq: u64,
+    pub(crate) epoch: u64,
+}
+
+/// The source the loop shows and everything that starts over with it.
+pub(crate) struct Current {
+    pub(crate) feed: usize,
+    pub(crate) source: Opened,
+    /// Automatic reconnecting gave up. Any (re)start by the user clears it.
+    pub(crate) parked: bool,
+    pub(crate) backoff: ReconnectBackoff,
+    pub(crate) frame_accumulator: Duration,
+    /// Errors in a row; too many end the thread.
+    pub(crate) errors: u64,
+}
+
+impl Current {
+    pub(crate) fn new(feed: usize, source: Opened) -> Self {
+        Self {
+            feed,
+            parked: source.parks,
+            source,
+            backoff: ReconnectBackoff::default(),
+            frame_accumulator: Duration::ZERO,
+            errors: 0,
+        }
+    }
+
+    /// A new session of the same source took over.
+    fn session_opened(&mut self, capture: VideoCapture, streams: bool) {
+        self.source.claimed.capture = capture;
+        self.source.live = true;
+        self.source.streaming_shown = streams;
+        self.frame_accumulator = Duration::ZERO;
+        self.errors = 0;
+    }
+
+    /// The session is gone; an idle picture stands in for it.
+    fn session_gone(&mut self, idle: VideoCapture) {
+        self.source.claimed.capture = idle;
+        self.source.live = false;
+        self.source.streaming_shown = false;
+        self.frame_accumulator = Duration::ZERO;
+    }
+
+    fn take_news(&mut self, news: crate::source_driver::News, window: &WindowProxy) {
+        if news.settled {
+            self.backoff.reset();
+        }
+        if news.status.is_some() {
+            publish_network_status(window, news.status);
+        }
+    }
+}
+
+/// Switches to feed `idx`. When its device cannot be opened, `current` goes on
+/// as it was and the caller gets the reason.
+///
+/// `switch_seq` is the number the window gave this switch and `capture_epoch`
+/// the source list it is about; both go back with a rejection so that the
+/// window can tell a stale one apart.
+pub(crate) fn switch_capture_for_feed(
+    app_config: &device_manager::AppConfig,
+    idx: usize,
+    switch_seq: u64,
+    capture_epoch: u64,
+    current: &mut Current,
+    app_overrides: &std::collections::HashMap<String, String>,
+    shared: &Shared<'_>,
+    #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+) -> Result<(), SwitchRejection> {
+    info!("Feed switch requested: {} → {}", current.feed, idx);
+    match create_capture_for_feed(app_config, idx, &mut current.source.driver, app_overrides, shared) {
+        Ok(source) => {
+            *current = Current::new(idx, source);
+            info!("Capture reinitialized for feed {}", idx);
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(idx) {
+                switch_audio(audio_pipeline, device);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // The window has already moved to the requested feed: tell it
+            // which one still runs, so that it can go back.
+            publish_switch_rejected(shared.window, current.feed, switch_seq, capture_epoch);
+            Err(SwitchRejection { reason: e, active: current.feed, seq: switch_seq, epoch: capture_epoch })
+        }
+    }
+}
+
+/// Lets the sound follow the picture. A network source starts silent; its own
+/// sound, if it has any, comes with the stream.
+#[cfg(feature = "audio")]
+fn switch_audio(
+    pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
+    device: &ConfigDevice,
+) {
+    let name = device.name.as_str();
+    let Ok(mut audio) = pipeline.lock() else {
+        return;
+    };
+    if !device.caps().local_device {
+        network_feed::activate_network_audio_placeholder(&mut audio, name);
+    } else if let Err(e) = audio.set_active_device(name) {
+        warn!("Failed to switch audio to '{}': {}", name, e);
+        // A card added while running has no sound until a restart: silence
+        // rather than the sound of the source before it.
+        network_feed::activate_network_audio_placeholder(&mut audio, name);
+    } else {
+        info!("Audio switched to '{}'", name);
+    }
+}
+
+/// No source at all: no status, no app menu, no sound.
+fn publish_no_source(
+    window: &WindowProxy,
+    #[cfg(feature = "audio")] network_audio: &mut Option<network_feed::NetworkAudio>,
+    #[cfg(feature = "audio")] pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
+) {
+    publish_network_status(window, None);
+    publish_app_list(window, false, Vec::new(), None);
+    #[cfg(feature = "audio")]
+    {
+        network_feed::sync_network_audio(None, network_audio, pipeline);
+        if let Ok(mut audio) = pipeline.lock() {
+            network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
+        }
+    }
+}
+
+/// Tells the window that a switch failed and which feed still runs, so that it
+/// goes back to that one.
+pub(crate) fn publish_switch_rejected(window: &WindowProxy, active: usize, seq: u64, epoch: u64) {
+    send_to_window(window, windowing::WindowCommand::SwitchRejected { active, seq, epoch });
+}
+
+/// Sends frames to the window, always keeping the newest picture.
+///
+/// The frame channel is bounded (capacity 1 in production): when the
+/// window is busy and has not drained the previous frame, the new frame
+/// replaces the unread one instead of the new one being dropped — the
+/// window must always be able to pick up the most recent picture.
+///
+/// The sender holds a clone of the receiver, so the channel can never
+/// report `Disconnected` while the capture thread lives; the thread ends
+/// through the shared shutdown flag instead (set as soon as the window
+/// loop returns). There is a single producer, so taking the unread frame
+/// out always leaves room for the new one and the swap ends.
+pub(crate) struct LatestFrameSender {
+    pub(crate) tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
+    pub(crate) rx: crossbeam::channel::Receiver<windowing::IncomingFrame>,
+}
+
+impl LatestFrameSender {
+    pub(crate) fn new(
+        tx: crossbeam::channel::Sender<windowing::IncomingFrame>,
+        rx: crossbeam::channel::Receiver<windowing::IncomingFrame>,
+    ) -> Self {
+        Self { tx, rx }
+    }
+
+    /// Send `frame`, replacing an unread frame when the channel is full.
+    ///
+    /// Returns the number of frames dropped to make room. The held
+    /// receiver clone rules out `Disconnected`; the degenerate branches
+    /// below are unreachable in practice and only exist to keep the send
+    /// total — no panics in the capture loop.
+    pub(crate) fn send(&self, frame: windowing::IncomingFrame) -> u64 {
+        let mut dropped = 0;
+        let mut current = frame;
+        loop {
+            match self.tx.try_send(current) {
+                Ok(()) => return dropped,
+                Err(crossbeam::channel::TrySendError::Full(returned)) => {
+                    current = returned;
+                    // Take the unread frame out: the window is busy, and
+                    // the newest picture must win.
+                    match self.rx.try_recv() {
+                        Ok(_unread) => dropped += 1,
+                        // The window drained the channel between the Full
+                        // and the take — the slot is free; retry the send.
+                        Err(crossbeam::channel::TryRecvError::Empty) => continue,
+                        // Unreachable: this sender holds a receiver clone.
+                        Err(crossbeam::channel::TryRecvError::Disconnected) => {
+                            debug!("LatestFrameSender: receiver gone — dropping frame");
+                            return dropped + 1;
+                        }
+                    }
+                }
+                // Unreachable: this sender holds a receiver clone, so the
+                // channel cannot disconnect while send() runs.
+                Err(crossbeam::channel::TrySendError::Disconnected(_)) => {
+                    debug!("LatestFrameSender: sender disconnected — dropping frame");
+                    return dropped + 1;
+                }
+            }
+        }
+    }
+}
+
+/// Idle sleep to take after a `NoFrameYet` outcome, or `None` to keep
+/// looping without sleeping.
+///
+/// Real V4L2 devices already block ~1s inside dqbuf before reporting no
+/// frame; the short sleep only prevents a busy spin on sources that return
+/// no frame immediately. Providers that wait for data themselves (network
+/// sources, `waits_for_frames`) already pace their own reads — sleeping on
+/// top would only add latency, so they get `None` (E09-REQ-02). A source
+/// that reports no frame immediately — a capture card without signal —
+/// keeps the 100 ms sleep as before (INV-4).
+pub(crate) fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Duration> {
+    if waits_for_frames {
+        None
+    } else {
+        Some(Duration::from_millis(100))
+    }
+}
+
+/// Wait until the window can receive messages, or the app is ending.
+///
+/// A source can fail at once, for example because its password is missing.
+/// Told before the window listens, that message is lost and the window stays
+/// black. The limit only keeps a window that never comes from blocking the
+/// capture thread.
+pub(crate) fn wait_for_window<T>(proxy_holder: &Mutex<Option<T>>, shutdown: &AtomicBool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy_holder.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && !shutdown.load(Ordering::Relaxed)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
+/// them through the crossbeam channel to the main thread.
+///
+/// # Arguments
+///
+/// * `frame_sender` — The latest-frame sender for the crossbeam channel.
+///   Holds a clone of the receiver: a full channel swaps the unread frame
+///   for the new one, and `Disconnected` can never end the capture thread —
+///   it ends through the `shutdown` flag instead.
+/// * `app_config` — Application configuration containing devices and pipeline settings.
+/// * `shutdown` — Shared `AtomicBool` flag. When set to `true`, the thread
+///   exits the capture loop on its next iteration.
+///
+/// # Returns
+///
+/// A `JoinHandle` for the capture thread. The caller owns the handle and
+/// should join it during shutdown.
+pub(crate) fn spawn_capture_thread(
+    frame_sender: LatestFrameSender,
+    app_config: device_manager::AppConfig,
+    initial_feed: usize,
+    shutdown: Arc<AtomicBool>,
+    drop_counter: Arc<AtomicU64>,
+    redraw_proxy_holder: WindowProxy,
+    feed_switch_rx: crossbeam::channel::Receiver<windowing::live_apply::CaptureCommand>,
+    app_switch_rx: crossbeam::channel::Receiver<String>,
+    // Shared with the window's KvmManager: a session claims its source's
+    // slot here and takes the window's input from it.
+    input_registry: Arc<InputRegistry>,
+    driver_for: DriverFactory,
+    #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        // The tests run this thread without a window.
+        #[cfg(not(test))]
+        wait_for_window(&redraw_proxy_holder, &shutdown);
+        // The runtime source list can be replaced live (Stage B2): keep the
+        // config mutable so an ApplySources command updates it in place.
+        let mut app_config = app_config;
+        let shared = Shared {
+            window: &redraw_proxy_holder,
+            input: &input_registry,
+            driver_for,
+            #[cfg(feature = "telemetry")]
+            telemetry: &telemetry_logger,
+        };
+        // Only what 'run opens next; `current.feed` is the one that is open.
+        let mut next_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };
+        // Source-list epoch the newest applied ApplySources carried (0 before
+        // the first apply); echoed back on SwitchRejected so the window can
+        // tell a rejection that predates a newer apply apart (review fix).
+        let mut current_epoch: u64 = 0;
+        // True while the thread has no capture and must not try to start
+        // one immediately: set when startup fails or a live apply goes
+        // idle; the idle loop below then waits for a command that brings
+        // sources back.
+        let mut need_start = false;
+        // Story 5.2: user app-menu picks, keyed by device name. Sticky per
+        // feed until the user picks another; in memory only — never written
+        // to config (R6-07).
+        let mut app_overrides: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        // Stream audio for that session (story 4.1), started once moonlight
+        // reports the Opus config and torn down when the session goes away.
+        #[cfg(feature = "audio")]
+        let mut network_audio: Option<network_feed::NetworkAudio> = None;
+
+        'run: loop {
+            // ---- Idle state ----
+            // Nothing to capture: wait for a command that brings a non-empty
+            // source list back instead of opening a missing device; the
+            // window shows the "No sources" hint and the settings panel.
+            // `need_start = false` below is defensively redundant (both paths
+            // that set it `continue 'run` into this idle state, and every
+            // `continue 'run` out of the frame loop sets it first), but the
+            // assignment documents the invariant that startup always runs with
+            // need_start cleared.
+            #[allow(unused_assignments)]
+            if app_config.devices.is_empty() || need_start {
+                if app_config.devices.is_empty() {
+                    info!("No sources configured — capture thread idle");
+                }
+                while !shutdown.load(Ordering::Relaxed) {
+                    // Keep the channels drained so senders never see them full.
+                    while app_switch_rx.try_recv().is_ok() {}
+                    // Drain the whole command batch at once: an apply
+                    // replaces the list, then any switch sent after it (and
+                    // within range) picks the active feed. Leaving the idle
+                    // loop requires a command that chose an index.
+                    let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
+                    if !cmds.is_empty() {
+                        // Story 9.2 review P: a password-save retry signal
+                        // while idle has no feed to restart (the window
+                        // only signals a feed it is showing) — dropped.
+                        let (switches, apply, _retries) = windowing::live_apply::latest_apply(cmds);
+                        let mut chosen: Option<usize> = None;
+                        if let Some((epoch, devices, active)) = apply {
+                            current_epoch = epoch;
+                            app_config.devices = devices;
+                            app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
+                            if !app_config.devices.is_empty() {
+                                chosen = Some(active.filter(|a| *a < app_config.devices.len()).unwrap_or(0));
+                            }
+                        }
+                        // The last in-range switch wins, matching the main
+                        // loop where surviving switches run in order and the
+                        // final index is the last valid one.
+                        if let Some((i, _seq)) =
+                            switches.into_iter().filter(|(i, _)| *i < app_config.devices.len()).last()
+                        {
+                            chosen = Some(i);
+                        }
+                        if let Some(i) = chosen {
+                            next_feed = i;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if shutdown.load(Ordering::Relaxed) {
+                    info!("Capture thread: shutdown requested while idle, exiting");
+                    return;
+                }
+                // Leaving the idle loop with a non-empty list and a chosen
+                // index: the startup path below opens the capture.
+                need_start = false;
+            }
+            let mut current = match create_capture_for_feed(&app_config, next_feed, &mut None, &app_overrides, &shared) {
+                Ok(source) => Current::new(next_feed, source),
+                Err(e) => {
+                    error!("Failed to create capture: {}", e);
+                    // The reason stays on screen until the next attempt. The
+                    // thread goes idle and waits for a command that can start
+                    // a source.
+                    publish_capture_problem(&redraw_proxy_holder, Some(e));
+                    publish_no_source(
+                        &redraw_proxy_holder,
+                        #[cfg(feature = "audio")]
+                        &mut network_audio,
+                        #[cfg(feature = "audio")]
+                        &audio_pipeline,
+                    );
+                    need_start = true;
+                    continue 'run;
+                }
+            };
+
+            info!("Capture thread initialized for feed {}", next_feed);
+
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(next_feed) {
+                switch_audio(&audio_pipeline, device);
+            }
+
+            let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
+            // Adaptive pacing accumulator: tracks total frame time across iterations.
+            // sleep_time = target_interval - accumulated_frame_time, which corrects systematic
+            // drift over time — unlike naive `frame_interval - elapsed` that resets every iteration.
+            // Capped at 2× frame_interval to prevent unbounded growth from sustained slow frames.
+            let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
+            let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
+            let mut send_count: u64 = 0;   // Increments only on successful channel sends
+            // No drop tracking needed here — frames are swapped, never blocked
+            // on: a full channel means the newest frame replaces the unread one
+            // (see `LatestFrameSender`), and every swap is counted in `drop_counter`.
+            // Ticket 10: a rejected switch shows its capture-problem line
+            // briefly (~3 s) while the old feed keeps playing; startup
+            // problems persist until the next attempt clears them.
+            let mut problem_clear_at: Option<std::time::Instant> = None;
+            info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
+
+            loop {
+                // Ticket 10: expire the brief capture-problem line.
+                if let Some(until) = problem_clear_at {
+                    if std::time::Instant::now() >= until {
+                        problem_clear_at = None;
+                        publish_capture_problem(&redraw_proxy_holder, None);
+                    }
+                }
+                #[cfg(feature = "audio")]
+                network_feed::sync_network_audio(
+                    current.source.driver.as_ref().and_then(|driver| driver.audio()),
+                    &mut network_audio,
+                    &audio_pipeline,
+                );
+                // Handle pending capture commands (non-blocking — check between
+                // frames): take the whole batch at once. latest_apply keeps only
+                // the newest ApplySources and the Switches sent after it; the
+                // apply is handled FIRST, then each surviving switch index runs
+                // the existing switch logic against the (possibly new) list.
+                let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
+                if !cmds.is_empty() {
+                    let (mut switches, mut apply, retries) = windowing::live_apply::latest_apply(cmds);
+                    if let Some((epoch, devices, _active)) = &apply {
+                        // A switch sent after the apply targets the NEW list.
+                        // The Recreate arm below `continue 'run`s (skipping the
+                        // switch loop), so fold the last in-range switch into
+                        // the apply's active feed here — otherwise a recreate
+                        // drops it.
+                        if let Some((last, _seq)) =
+                            switches.iter().copied().filter(|(i, _)| *i < devices.len()).last()
+                        {
+                            apply = Some((*epoch, devices.clone(), Some(last)));
+                        }
+                        // Out-of-range switches target nothing in the new list.
+                        switches.clear();
+                    }
+                    if let Some((epoch, devices, active)) = apply {
+                        let step = windowing::live_apply::plan_capture_apply(
+                            &app_config.devices,
+                            Some(current.feed),
+                            &devices,
+                            active,
+                        );
+                        app_config.devices = devices;
+                        // The window's epoch moved: rejections stamped with an
+                        // older epoch are stale from now on.
+                        current_epoch = epoch;
+                        // App-menu picks are keyed by device name: drop the ones
+                        // whose source is no longer configured.
+                        app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
+                        info!(
+                            "ApplySources epoch {}: {} device(s), active {:?} → {:?}",
+                            epoch,
+                            app_config.devices.len(),
+                            active,
+                            step
+                        );
+                        match step {
+                            windowing::live_apply::CaptureApply::Retarget(i) => {
+                                // The running pipeline is still the right one —
+                                // only its index moved. A parked source stays
+                                // parked on purpose (login, certificate, another
+                                // viewer) unless it says that settings may help.
+                                current.feed = i;
+                                let retries = current
+                                    .source
+                                    .driver
+                                    .as_ref()
+                                    .is_some_and(|driver| driver.retries_after_settings_change());
+                                if retries && !current.source.live {
+                                    current.parked = use_mock_capture();
+                                }
+                            }
+                            windowing::live_apply::CaptureApply::Recreate(i) => {
+                                // Start over from the top of 'run. The old
+                                // capture holds the same device and must be gone
+                                // before it is opened again; its session ends
+                                // first.
+                                next_feed = i;
+                                current.source.driver = None;
+                                // Its sound too, before the new source registers
+                                // under the same name.
+                                #[cfg(feature = "audio")]
+                                network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                                need_start = false;
+                                continue 'run;
+                            }
+                            windowing::live_apply::CaptureApply::Idle => {
+                                // Empty list: the idle state takes over.
+                                current.source.driver = None;
+                                publish_no_source(
+                                    &redraw_proxy_holder,
+                                    #[cfg(feature = "audio")]
+                                    &mut network_audio,
+                                    #[cfg(feature = "audio")]
+                                    &audio_pipeline,
+                                );
+                                need_start = true;
+                                continue 'run;
+                            }
+                        }
+                    }
+                    // Switches that survived latest_apply (sent after the kept
+                    // ApplySources) run against the new list. Only the switch
+                    // actually attempted reports its seq on a rejection.
+                    for (new_feed, seq) in switches {
+                        let Some(device) = app_config.devices.get(new_feed) else {
+                            continue;
+                        };
+                        // Choosing the current source again does nothing, except
+                        // for a network source without a session: that starts
+                        // over, also when it was parked.
+                        let restarts = !device.caps().local_device && !current.source.live;
+                        if new_feed == current.feed && !restarts {
+                            continue;
+                        }
+                        if let Err(rej) = switch_capture_for_feed(
+                            &app_config,
+                            new_feed,
+                            seq,
+                            current_epoch,
+                            &mut current,
+                            &app_overrides,
+                            &shared,
+                            #[cfg(feature = "audio")]
+                            &audio_pipeline,
+                        ) {
+                            error!(
+                                "Failed to switch to feed {}: {} — capture still on feed {} (rejection seq {}, epoch {})",
+                                new_feed, rej.reason, rej.active, rej.seq, rej.epoch
+                            );
+                            // The old source keeps playing, so the reason is
+                            // shown only briefly.
+                            publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
+                            problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                        }
+                    }
+                    // A password was saved. That changes nothing in the source
+                    // list, so the current source has to be woken here if the
+                    // password is its own.
+                    for (id, name) in retries {
+                        let Some(device) = app_config.devices.get_mut(current.feed) else {
+                            continue;
+                        };
+                        if !driver_feed::password_saved_restarts(
+                            device.caps().saved_password,
+                            (device.id.as_deref(), &device.name),
+                            (&id, &name),
+                        ) {
+                            continue;
+                        }
+                        // The first save has only just given the source its id,
+                        // and the password is stored under it.
+                        device.id = Some(id);
+                        current.parked = false;
+                        current.backoff.reset();
+                        if current.source.live {
+                            // Not interrupted. It may be failing its login with
+                            // the old password right now, though.
+                            if let Some(driver) = &mut current.source.driver {
+                                driver.password_saved();
+                            }
+                        } else {
+                            // A fresh driver: the user asked for a new start.
+                            current.source.driver = (shared.driver_for)(device);
+                            info!("Password saved for feed {} — un-parking and retrying", current.feed);
+                        }
+                    }
+                }
+
+                // Apps picked in the menu. A pick is remembered per source, in
+                // memory only, until the next one.
+                while let Ok(app_title) = app_switch_rx.try_recv() {
+                    let Some(device) = app_config.devices.get(current.feed) else {
+                        continue;
+                    };
+                    let driver = match &mut current.source.driver {
+                        Some(driver) if device.caps().app_list => driver,
+                        _ => {
+                            debug!("App menu: ignoring pick '{}' — feed {} has no apps", app_title, current.feed);
+                            continue;
+                        }
+                    };
+                    info!("Feed {} app switch requested: '{}'", current.feed, app_title);
+                    current.parked = use_mock_capture();
+                    current.backoff.reset();
+                    app_overrides.insert(device.name.clone(), app_title.clone());
+                    publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Connecting));
+                    driver.cancel_app();
+                    let ctx = OpenContext {
+                        config: &app_config,
+                        index: current.feed,
+                        input: &input_registry,
+                        app: Some(&app_title),
+                    };
+                    match open_session(driver.as_mut(), &ctx, &shared) {
+                        Ok((capture, streams)) => {
+                            current.session_opened(capture, streams);
+                            info!("Feed {} switched to app '{}'", current.feed, app_title);
+                        }
+                        Err(action) => {
+                            error!(
+                                "Feed {}: app switch to '{}' failed: {}",
+                                current.feed, app_title, action.status().display()
+                            );
+                            // The app list stays: the user must be able to pick
+                            // another one while the retries below run. Such a
+                            // failure usually passes, because the host is busy
+                            // closing the old app.
+                            let idle = shared.idle_capture(driver.fps(&ctx));
+                            current.session_gone(idle);
+                            publish_network_status(&redraw_proxy_holder, Some(action.status().clone()));
+                        }
+                    }
+                }
+
+                // A network source without a session opens again by itself,
+                // unless it was parked. Waiting commands go first.
+                if !current.source.live
+                    && !current.parked
+                    && feed_switch_rx.is_empty()
+                    && !shutdown.load(Ordering::Relaxed)
+                {
+                    if let Some(driver) = &mut current.source.driver {
+                        let retry = Retry {
+                            shutdown: &shutdown,
+                            commands: &feed_switch_rx,
+                            app_picks: &app_switch_rx,
+                            backoff: &mut current.backoff,
+                        };
+                        match reconnect(driver.as_mut(), &app_config, current.feed, &mut app_overrides, &shared, retry) {
+                            Some((capture, streams)) => {
+                                current.session_opened(capture, streams);
+                                info!("Capture reinitialized for feed {} after reconnect", current.feed);
+                            }
+                            // A waiting command only interrupts the retries: when
+                            // it is a switch that then fails, they must go on.
+                            None => current.parked = feed_switch_rx.is_empty(),
+                        }
+                    }
+                }
+
+                // Check shutdown flag each iteration — exit within ~1/fps of signal
+                if shutdown.load(Ordering::Relaxed) {
+                    info!("Capture thread: shutdown requested, exiting");
+                    break;
+                }
+
+                let frame_start = std::time::Instant::now();
+
+                // Phase A: Capture + split planes
+                let t_phase_a = std::time::Instant::now();
+                match core_pipeline::capture_and_split_planes(&mut current.source.claimed.capture) {
+                    Ok(CaptureOutcome::Frame(width, height, y_plane, uv_plane)) => {
+                        capture_count += 1;
+                        // A successful frame clears the consecutive-error budget.
+                        // Without this, `errors` accumulated over the whole thread
+                        // lifetime and the >10 check below killed the thread after
+                        // 11 cumulative (not consecutive) errors.
+                        current.errors = 0;
+
+                        if current.source.live {
+                            if !std::mem::replace(&mut current.source.streaming_shown, true) {
+                                publish_network_status(&redraw_proxy_holder, Some(NetworkFeedStatus::Streaming));
+                            }
+                            // Not frame_start: the read may have waited for the picture.
+                            let now = std::time::Instant::now();
+                            let news = current.source.driver.as_mut().map(|driver| driver.on_frame(now));
+                            current.take_news(news.unwrap_or_default(), &redraw_proxy_holder);
+                        }
+
+                        let phase_a_elapsed = t_phase_a.elapsed();
+
+                        // Capture plane sizes before moving into the channel send.
+                        let y_len = y_plane.len();
+                        let uv_len = uv_plane.len();
+
+                        // Phase B: Channel send (non-blocking — latest-frame policy)
+                        let t_phase_b = std::time::Instant::now();
+
+                        // Send through the bounded channel (capacity 1). The
+                        // sender holds a clone of the receiver: when the
+                        // channel is full it swaps the unread frame for this
+                        // one, so the window always ends up with the newest
+                        // picture and the capture loop never blocks. This
+                        // keeps the loop running continuously, preventing
+                        // V4L2 kernel ring-buffer buildup and guaranteeing
+                        // zero latency lag.
+                        let dropped = frame_sender.send(windowing::IncomingFrame {
+                            width,
+                            height,
+                            y_plane,
+                            uv_plane,
+                        });
+                        if dropped > 0 {
+                            drop_counter.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+                            let total_dropped = drop_counter.load(std::sync::atomic::Ordering::Relaxed);
+                            if total_dropped % 60 == 1 {
+                                debug!(
+                                    "CaptureDrop: frame #{} swapped out (channel full, total dropped={})",
+                                    capture_count, total_dropped
+                                );
+                            }
+                        }
+
+                        send_count += 1;
+
+                        let phase_b_elapsed = t_phase_b.elapsed();
+
+                        // Wake the event loop to process this frame
+                        // immediately — also after a swap: the window may
+                        // have drained the channel between the take and the
+                        // re-send, so its earlier wake could have found it
+                        // empty.
+                        send_to_window(&redraw_proxy_holder, windowing::WindowCommand::RedrawRequested);
+
+                        let total_frame_time = phase_a_elapsed + phase_b_elapsed;
+
+                        // Periodic detailed timing log (every 60 frames)
+                        if capture_count % 60 == 0 {
+                            debug!(
+                                "CaptureFrame: #{} {:.2}ms (capture={:.2}ms send={:.2}ms) {}x{} Y={}B UV={}B",
+                                capture_count,
+                                total_frame_time.as_secs_f64() * 1000.0,
+                                phase_a_elapsed.as_secs_f64() * 1000.0,
+                                phase_b_elapsed.as_secs_f64() * 1000.0,
+                                width, height,
+                                y_len, uv_len
+                            );
+                        }
+
+                        if send_count % 60 == 0 {
+                            debug!("Capture: {} frames sent (latest-frame non-blocking mode)", send_count);
+                        }
+                    }
+                    Ok(CaptureOutcome::NoFrameYet) => {
+                        // No frame available right now — e.g. the capture card has
+                        // no HDMI signal (target PC asleep/rebooting), which is a
+                        // normal state for a KVM tool. This is NOT an error: do not
+                        // count it toward `errors`. The loop top re-checks the
+                        // shutdown flag and feed-switch requests each iteration, so
+                        // switching away from a dead feed and quitting still work.
+                        debug!(
+                            "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
+                            capture_count, send_count
+                        );
+                        if current.source.live {
+                            let now = std::time::Instant::now();
+                            let news = current.source.driver.as_mut().map(|driver| driver.on_idle(now));
+                            current.take_news(news.unwrap_or_default(), &redraw_proxy_holder);
+                        }
+                        // Real V4L2 devices already block ~1s inside dqbuf before
+                        // reporting no frame; this short sleep only prevents a busy
+                        // spin on sources that return no frame immediately.
+                        // Providers that wait for data themselves (network
+                        // sources, `waits_for_frames`) already pace their own
+                        // reads — sleeping on top would only add latency, so
+                        // skip it (E09-REQ-02). A card without signal keeps the
+                        // sleep as before (INV-4).
+                        current.frame_accumulator = Duration::ZERO;
+                        if let Some(sleep) = idle_sleep_after_no_frame(current.source.claimed.capture.waits_for_frames()) {
+                            std::thread::sleep(sleep);
+                        }
+                        continue;
+                    }
+                    Ok(CaptureOutcome::EndOfStream) if current.source.live => {
+                        // The session ended (host restarted, network gone, login
+                        // refused). The thread goes on: the driver says whether
+                        // to park, and otherwise the next pass opens it again.
+                        if let Some(driver) = &mut current.source.driver {
+                            let end = driver.ended(std::time::Instant::now());
+                            warn!(
+                                "Feed {}: session ended ({}) — {}",
+                                current.feed,
+                                end.reason,
+                                if end.parks { "not retrying" } else { "reconnecting" }
+                            );
+                            let fps = driver.fps(&OpenContext {
+                                config: &app_config,
+                                index: current.feed,
+                                input: &input_registry,
+                                app: None,
+                            });
+                            current.session_gone(shared.idle_capture(fps));
+                            if end.status.is_some() {
+                                publish_network_status(&redraw_proxy_holder, end.status);
+                            }
+                            current.parked = end.parks;
+                        }
+                        continue;
+                    }
+                    Ok(CaptureOutcome::EndOfStream) => {
+                        // The source is permanently exhausted (file/mock EOF) —
+                        // retrying will never produce a frame again. Exit cleanly
+                        // instead of spinning forever.
+                        info!(
+                            "Capture thread: end of stream after {} captures ({} sent), exiting",
+                            capture_count, send_count
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        current.errors += 1;
+                        error!("CaptureThread ERROR (#{}): {}", current.errors, e);
+                        if current.errors > 10 {
+                            warn!("Too many consecutive errors, stopping capture thread");
+                            break;
+                        }
+                        // Brief pause before retry to avoid busy-looping on persistent errors.
+                        // Reset accumulator to prevent error-retry sleep (100ms) from corrupting
+                        // pacing when the next frame succeeds — the 100ms would otherwise be
+                        // added as elapsed time, causing sleep starvation.
+                        current.frame_accumulator = Duration::ZERO;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+
+                // Adaptive FPS throttling with drift-accumulating accumulator.
+                // Instead of naive `frame_interval - elapsed` (which resets every iteration and
+                // lets small timing errors compound), we maintain a running total so that
+                // slow frames borrow from future sleep time and fast frames accumulate spare sleep.
+                // Cap accumulator growth to prevent permanent sleep starvation.
+                // Without this cap, sustained slow frames (e.g., GC pauses) cause the
+                // accumulator to grow monotonically — once it exceeds frame_interval,
+                // sleep_time is always zero and throttling never recovers.
+                if current.frame_accumulator > max_accumulator {
+                    current.frame_accumulator = max_accumulator;
+                }
+
+                let elapsed = frame_start.elapsed();
+                if capture_count % 60 == 0 {
+                    debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
+                }
+                current.frame_accumulator += elapsed;
+                let sleep_time = frame_interval.saturating_sub(current.frame_accumulator);
+                if sleep_time > Duration::from_millis(1) {
+                    std::thread::sleep(sleep_time);
+                    // Reset only after spending credit — keeps accumulated drift
+                    // available for future slow frames to consume.
+                    current.frame_accumulator = Duration::ZERO;
+                }
+            }
+
+            info!(
+                "Capture thread exiting: {} captures, {} sent, {} errors",
+                capture_count, send_count, current.errors
+            );
+            // The main loop only breaks on terminal conditions (shutdown, end of
+            // stream, exhausted error budget) — the thread is done. A live apply
+            // going idle uses `continue 'run` instead.
+            return;
+        } // 'run
+    })
+}

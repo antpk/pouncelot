@@ -14,18 +14,19 @@
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::HashMap;
     use std::io::Write;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use core_pipeline::CaptureOutcome;
     use remote_input::InputRegistry;
 
     use crate::driver_feed::{
-        DriverErrorHandle, DriverFeedAction, REASON_PROTOCOL,
+        DriverFeedAction, REASON_PROTOCOL,
     };
+    use crate::source_driver::SourceDriver;
+    use crate::spice_feed::SpiceDriver;
+    use crate::test_support::TestFeed;
     use windowing::NetworkFeedStatus;
 
     /// How long a test waits for the session's end before failing.
@@ -50,58 +51,9 @@ pub(crate) mod tests {
         config
     }
 
-    /// What starting a feed through the real capture path produced: the
-    /// capture, the error handle and the three gate flags the capture
-    /// loop reads.
-    pub(crate) struct Started {
-        pub(crate) capture: core_pipeline::VideoCapture,
-        pub(crate) driver_error: Option<DriverErrorHandle>,
-        pub(crate) park_reconnect: bool,
-        pub(crate) session_live: bool,
-        /// The registry `start` created — a test reads the slot's
-        /// generation from it (story 10.5 task 5b).
-        pub(crate) registry: InputRegistry,
-    }
-
-    /// Start feed 0 of `config` through `create_capture_for_feed` — the
-    /// same call the capture thread makes. A None proxy is the
-    /// poison-free "no window" case: publishing is a no-op.
-    pub(crate) fn start(config: &device_manager::AppConfig) -> Started {
-        let proxy = Arc::new(Mutex::new(None));
-        let (status_tx, _status_rx) = crossbeam::channel::unbounded();
-        let mut network_feed = None;
-        let mut driver_error = None;
-        let app_overrides = HashMap::new();
-        let mut park_reconnect = false;
-        let mut session_live = false;
-        let input_registry = InputRegistry::new();
-        let crate::ClaimedCapture { capture, claim } = crate::create_capture_for_feed(
-            config,
-            0,
-            &mut network_feed,
-            &input_registry,
-            &mut driver_error,
-            &status_tx,
-            &proxy,
-            &app_overrides,
-            &mut park_reconnect,
-            &mut session_live,
-            #[cfg(feature = "telemetry")]
-            Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
-        )
-        .expect("the feed switch itself must succeed");
-        assert!(claim.is_none(), "a network feed never takes a device claim");
-        assert!(
-            network_feed.is_none(),
-            "a SPICE feed must not start a GameStream session"
-        );
-        Started {
-            capture,
-            driver_error,
-            park_reconnect,
-            session_live,
-            registry: input_registry,
-        }
+    /// Starts the first source of `config` as the capture loop does.
+    pub(crate) fn start(config: &device_manager::AppConfig) -> TestFeed {
+        TestFeed::start(config, 0, &InputRegistry::new())
     }
 
     /// Poll the same call the capture loop makes until the session ends:
@@ -140,15 +92,9 @@ pub(crate) mod tests {
         // The provider starts asynchronously: the failure arrives as
         // EndOfStream, and the handle was taken at start (plan Change
         // Log C1).
-        assert!(
-            started.driver_error.is_some(),
-            "the error handle must be taken at start"
-        );
+        assert!(started.live);
         wait_end_of_stream(&mut started.capture, "a closed port must end the session");
-        let action = started
-            .driver_error
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
@@ -179,10 +125,7 @@ pub(crate) mod tests {
         ));
         let mut started = start(&config);
         wait_end_of_stream(&mut started.capture, "a non-SPICE listener must end the session");
-        let action = started
-            .driver_error
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         match action {
             DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => {
                 assert_eq!(reason, REASON_PROTOCOL)
@@ -201,16 +144,12 @@ pub(crate) mod tests {
         );
         let mut started = start(&config);
         assert!(
-            started.park_reconnect,
+            started.parks,
             "a missing password parks the auto-reconnect right away"
         );
         assert!(
-            !started.session_live,
+            !started.live,
             "a failed start installs no live session"
-        );
-        assert!(
-            started.driver_error.is_none(),
-            "a credential failure starts no provider: no handle"
         );
         // The idle fallback stays silent: no frames, no end of stream.
         let deadline = Instant::now() + Duration::from_millis(200);
@@ -237,10 +176,7 @@ pub(crate) mod tests {
         ));
         let mut started = start(&config);
         wait_end_of_stream(&mut started.capture, "a missing CA file must end the session");
-        let action = started
-            .driver_error
-            .expect("the handle was taken at start")
-            .session_end_action();
+        let action = started.end_action();
         assert_eq!(
             action,
             DriverFeedAction::Park(NetworkFeedStatus::CertificateNotTrusted),
@@ -273,9 +209,10 @@ pub(crate) mod tests {
             let key = config.devices[0]
                 .input_slot_key()
                 .expect("a SPICE source always has a slot key");
-            let mut started = start(&config);
+            let registry = InputRegistry::new();
+            let mut started = TestFeed::start(&config, 0, &registry);
             wait_end_of_stream(&mut started.capture, "a closed port must end the session");
-            let gen = started.registry.slot_for(&key).current_gen();
+            let gen = registry.slot_for(&key).current_gen();
             assert_eq!(
                 gen,
                 u64::from(claims),
@@ -302,30 +239,21 @@ pub(crate) mod tests {
         let config = spice_config(&format!(
             "    spice:\n      host: 127.0.0.1\n      port: {port}\n      login: none\n"
         ));
-        let mut spice_session = crate::spice_session::SpiceSession::default();
+        let mut driver: Box<dyn SourceDriver> = Box::<SpiceDriver>::default();
         for attempt in 1..=3 {
-            let mut started = start(&config);
+            let mut started = TestFeed::start_with(driver, &config, &InputRegistry::new());
             wait_end_of_stream(
                 &mut started.capture,
                 "a listener that closes must end the session",
             );
-            let action = started
-                .driver_error
-                .expect("the handle was taken at start")
-                .session_end_action();
+            let action = started.end_action();
             match &action {
                 DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed { reason }) => {
                     assert_eq!(reason, REASON_PROTOCOL)
                 }
-                other => panic!("a frameless loss must retry, not park: {other:?}"),
+                other => panic!("loss {attempt} without a picture must retry, not park: {other:?}"),
             }
-            // The state machine passes a frameless loss through
-            // unchanged — it never counts and never parks (S11).
-            assert_eq!(
-                spice_session.ended(Instant::now(), action.clone()),
-                action,
-                "loss {attempt} before a first frame must pass through unchanged"
-            );
+            driver = started.driver;
         }
     }
 }

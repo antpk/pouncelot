@@ -942,6 +942,8 @@ impl Renderer {
     /// Update the persistent frame texture with new RGBA data.
     /// Allocates the texture on first call; subsequent calls update in-place.
     pub fn update_frame_texture(&mut self, width: u32, height: u32, rgba_bytes: &[u8]) {
+        // The planes of an earlier source must not end up in a screenshot.
+        self.yuv_size = (0, 0);
         // Allocate or realloc if dimensions changed
         let needs_realloc = self.frame_texture.is_none() || self.frame_size != (width, height);
         if needs_realloc {
@@ -964,7 +966,8 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                // COPY_SRC: a screenshot reads it back.
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             // Option replaces old texture via take() — safe, no UB

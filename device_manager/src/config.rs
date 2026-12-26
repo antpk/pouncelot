@@ -137,14 +137,16 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
         let has_gamestream = device.gamestream.is_some();
         let has_vnc = device.vnc.is_some();
         let has_spice = device.spice.is_some();
+        let has_rdp = device.rdp.is_some();
         let source_count = usize::from(has_by_id)
             + usize::from(has_gamestream)
             + usize::from(has_vnc)
-            + usize::from(has_spice);
+            + usize::from(has_spice)
+            + usize::from(has_rdp);
 
         if source_count > 1 {
             return Err(ConfigError::ValidationError(vec![format!(
-                "device '{}': specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc or spice — not more than one",
+                "device '{}': specify exactly one feed source — by_id (V4L2 capture card), gamestream (network feed), vnc, spice or rdp — not more than one",
                 device.name
             )]));
         }
@@ -154,12 +156,12 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
             // source is missing.
             let message = if device.unknown.is_empty() {
                 format!(
-                    "device '{}': missing feed source — set by_id (V4L2 capture card), a gamestream block, a vnc block or a spice block",
+                    "device '{}': missing feed source — set by_id (V4L2 capture card), a gamestream, vnc, spice or rdp block",
                     device.name
                 )
             } else {
                 format!(
-                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card), gamestream, vnc or spice",
+                    "device '{}': unrecognised setting{} {} — this version of Pouncelot supports by_id (capture card), gamestream, vnc, spice or rdp",
                     device.name,
                     if device.unknown.len() == 1 { "" } else { "s" },
                     format_unknown_keys(device.unknown.keys()),
@@ -194,6 +196,15 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
                 )]));
             }
         }
+        if let Some(ref rdp) = device.rdp {
+            if let Err(errors) = rdp.validate() {
+                return Err(ConfigError::ValidationError(vec![format!(
+                    "device '{}': invalid rdp config: {}",
+                    device.name,
+                    errors.join(", ")
+                )]));
+            }
+        }
         // E09-REQ-20: a known source plus unrecognised keys loads fine —
         // warn once per device, naming the keys. The keys are kept and
         // written back on save by `ConfigDevice::unknown`.
@@ -210,9 +221,8 @@ pub fn load_config(path: &str) -> Result<AppConfig, ConfigError> {
     // Optional: warn if device paths don't exist (skip network feeds —
     // gamestream, vnc and spice devices have no local V4L2 path)
     for device in &config.devices {
-        match device.kind() {
-            SourceKind::Capture => {}
-            SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => continue,
+        if !device.caps().local_device {
+            continue;
         }
         if !std::path::PathBuf::from(&device.by_id).exists() {
             log::warn!(
@@ -265,10 +275,9 @@ pub fn save_state(path: &str, active_feed: usize) -> Result<(), ConfigError> {
     let yaml = serde_yaml_ng::to_string(&state)
         .map_err(|e| ConfigError::ParseError(e.to_string()))?;
 
-    std::fs::write(&resolved, &yaml)
-        .map_err(|e| ConfigError::IoError(e.to_string()))?;
-
-    Ok(())
+    // Never an empty file in between: read then, the last feed is forgotten.
+    crate::private_file::write_whole(&resolved, yaml.as_bytes(), crate::private_file::Access::Public)
+        .map_err(|e| ConfigError::IoError(e.to_string()))
 }
 
 // ============================================================
@@ -671,12 +680,12 @@ mod tests {
 
     #[test]
     fn load_config_with_only_unknown_source_block_fails_and_names_it() {
-        // E09-REQ-04: `rdp: {host: x}` with no by_id, gamestream, vnc or
+        // E09-REQ-04: `nx: {host: x}` with no by_id, gamestream, vnc or
         // spice → load fails; the error names the device and the
-        // unrecognised setting. (`rdp:` stands in for the pre-9.2 `vnc:`
+        // unrecognised setting. (`nx:` stands in for the pre-9.2 `vnc:`
         // and pre-story-10 `spice:` examples, which are known sources now.)
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let yaml = "devices:\n  - name: \"Mac\"\n    rdp:\n      host: \"192.168.1.99\"\n";
+        let yaml = "devices:\n  - name: \"Mac\"\n    nx:\n      host: \"192.168.1.99\"\n";
         let path = write_config(&dir, yaml);
         let err =
             load_config(&path).expect_err("a device with only an unknown source block must fail");
@@ -684,7 +693,7 @@ mod tests {
             ConfigError::ValidationError(errors) => {
                 assert_eq!(errors.len(), 1, "got: {:?}", errors);
                 assert!(errors[0].contains("'Mac'"), "must name the device: {}", errors[0]);
-                assert!(errors[0].contains("rdp"), "must name the unrecognised setting: {}", errors[0]);
+                assert!(errors[0].contains("nx"), "must name the unrecognised setting: {}", errors[0]);
                 assert!(errors[0].contains("unrecognised setting"), "must say what the key is: {}", errors[0]);
                 assert!(errors[0].contains("by_id"), "must name what is supported: {}", errors[0]);
             }
@@ -790,10 +799,10 @@ mod tests {
         // unknown-keys warning stays the only one.
         let by_id = dir.path().join("fake-by-id");
         std::fs::write(&by_id, b"").expect("write fake by_id target");
-        // (`rdp:` stands in for the pre-9.2 `vnc:` and pre-story-10
+        // (`nx:` stands in for the pre-9.2 `vnc:` and pre-story-10
         // `spice:` examples, which are known sources now.)
         let yaml = format!(
-            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    rdp:\n      host: \"10.0.0.1\"\n",
+            "devices:\n  - name: \"Cam\"\n    by_id: \"{}\"\n    future_setting: 3\n    nx:\n      host: \"10.0.0.1\"\n",
             // A backslash starts an escape in a quoted YAML text.
             by_id.display().to_string().replace('\\', "/")
         );
@@ -823,7 +832,7 @@ mod tests {
             .collect();
         assert_eq!(mine.len(), 1, "expected exactly one warning, got: {:?}", messages);
         assert!(mine[0].contains("future_setting"), "got: {}", mine[0]);
-        assert!(mine[0].contains("rdp"), "got: {}", mine[0]);
+        assert!(mine[0].contains("nx"), "got: {}", mine[0]);
 
         // Load → save → load keeps the keys and values.
         let saved = dir.path().join("saved.yaml");

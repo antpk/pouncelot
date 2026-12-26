@@ -35,6 +35,8 @@ pub mod vnc_editor;
 pub mod password_editor;
 pub mod ca_check;
 pub mod spice_editor;
+pub mod rdp_editor;
+pub mod certificate_check;
 pub mod incus_picker;
 pub mod vnc_keysym;
 pub mod pc_scancode;
@@ -66,7 +68,7 @@ pub use trigger_latency::{
 pub use window::DeviceStatus;
 pub use state_saver::{initial_feed_index, state_path_for, StateSaver};
 pub use overlay::{BarHits, Overlay, ErrorState, FeedbackColor, FeedbackEvent, OsdInfo};
-pub use network_status::NetworkFeedStatus;
+pub use network_status::{NetworkFeedStatus, StatusTone};
 pub use app_menu::{AppMenuItem, AppMenuState};
 pub use feed_menu::{FeedInfo, FeedKind, FeedStatusEvent};
 pub use kvm_gesture::{KvmState, CtrlGestureDetector, HoldGesture};

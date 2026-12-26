@@ -685,6 +685,7 @@ pub fn render_remote_editor(
                 changed = true;
             }
             ui.end_row();
+            crate::settings_sections::host_problem_row(ui, s, &gs.host, "remote-editor-host-field");
             ui.label(egui::RichText::new("Port").size(20.0 * s));
             if ui
                 .add(egui::DragValue::new(&mut gs.port).range(6..=65535).speed(1.0))
@@ -712,7 +713,8 @@ pub fn render_remote_editor(
             StatusPill::Unreachable(_) => pill(ui, s, "Unreachable", ERROR_COLOR),
         }
         let idle = !editor.pair_state().in_flight();
-        let can_check = !host.is_empty() && *editor.status() != StatusPill::Checking && idle;
+        let usable_host = crate::settings_sections::usable_host(&host);
+        let can_check = usable_host && *editor.status() != StatusPill::Checking && idle;
         if ui.add_enabled(can_check, egui::Button::new("Check")).clicked() {
             editor.start_probe(&host, port);
         }
@@ -729,7 +731,7 @@ pub fn render_remote_editor(
                 editor.confirm_unpair = true;
             }
         } else if ui
-            .add_enabled(!host.is_empty() && idle, egui::Button::new("Pair"))
+            .add_enabled(usable_host && idle, egui::Button::new("Pair"))
             .clicked()
         {
             editor.start_pair(&host, port);

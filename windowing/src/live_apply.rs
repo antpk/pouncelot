@@ -25,8 +25,7 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, GameStreamCodec, KVM_HOLD_SECONDS_RANGE, SourceKind, YuvColorMatrix,
-    YuvColorRange,
+    AppConfig, ConfigDevice, KVM_HOLD_SECONDS_RANGE, YuvColorMatrix, YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -60,7 +59,7 @@ impl LiveChange {
             LiveChange::InputRouting => "input routing",
             LiveChange::CursorDot => "cursor dot",
             LiveChange::ScreenshotDir => "screenshot folder",
-            LiveChange::ToggleWindow(_) => "KVM toggle window",
+            LiveChange::ToggleWindow(_) => "Right Ctrl press window",
             LiveChange::ColorSettings => "colour settings",
             LiveChange::Sources => "Sources",
         }
@@ -125,11 +124,8 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
             let Some(d) = new.devices.iter().find(|d| d.name == name) else {
                 continue;
             };
-            let is_capture = match d.kind() {
-                SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
-            };
-            if is_capture && d.is_audio_enabled() {
+            let is_local = d.caps().local_device;
+            if is_local && d.is_audio_enabled() {
                 add_reason(&mut restart_reasons, format!("audio for new source \"{name}\""));
                 new_audio.push(name);
             }
@@ -154,11 +150,8 @@ pub fn plan_with(running: &AppConfig, new: &AppConfig, live_sources: bool) -> Ap
 /// Opening or closing such a worker live is not proven on hardware yet, so
 /// adding or removing one of these still needs a restart.
 fn serial_kvm(d: &ConfigDevice) -> bool {
-    let is_capture = match d.kind() {
-        SourceKind::Capture => true,
-        SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
-    };
-    is_capture && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
+    let is_local = d.caps().local_device;
+    is_local && d.kvm.as_ref().is_some_and(|k| k.enabled && k.serial_port.is_some())
 }
 
 /// Does the capture thread's view of the source list actually change: a
@@ -284,11 +277,8 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
             // no audio stream until restart; it plays silence. Record audio
             // as off in the running baseline so the restart reason persists
             // across later saves instead of vanishing after one.
-            let dev_is_capture = match dev.kind() {
-                SourceKind::Capture => true,
-                SourceKind::GameStream(_) | SourceKind::Vnc(_) | SourceKind::Spice(_) => false,
-            };
-            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_capture && dev.is_audio_enabled() {
+            let dev_is_local = dev.caps().local_device;
+            if rd.map_or(true, |r| !r.enabled) && dev.enabled && dev_is_local && dev.is_audio_enabled() {
                 dev.audio_enabled = Some(false);
             }
             let Some(rd) = rd else {
@@ -412,7 +402,7 @@ fn restart_reasons(merged: &AppConfig, new: &AppConfig) -> Vec<String> {
             add_reason(&mut reasons, REASON_BRIGHTNESS_CONTRAST.to_string());
         }
         if m.kvm != n.kvm {
-            add_reason(&mut reasons, format!("KVM port of \"{}\"", m.name));
+            add_reason(&mut reasons, format!("Serial port of \"{}\"", m.name));
         }
         if m.audio_enabled != n.audio_enabled || m.audio_input_device != n.audio_input_device {
             add_reason(&mut reasons, REASON_AUDIO.to_string());
@@ -510,41 +500,10 @@ impl SourceDiff {
     }
 }
 
-/// Same physical/network source under another name?
+/// Same physical/network source under another name? The config crate names
+/// each source's endpoint; two sources with the same key are one source.
 fn same_endpoint(a: &ConfigDevice, b: &ConfigDevice) -> bool {
-    match (a.kind(), b.kind()) {
-        // Two GameStream sources: same non-empty host and port.
-        (SourceKind::GameStream(ga), SourceKind::GameStream(gb)) => {
-            !ga.host.is_empty() && ga.host == gb.host && ga.port == gb.port
-        }
-        // Two capture sources: same non-empty by-id path.
-        (SourceKind::Capture, SourceKind::Capture) => !a.by_id.is_empty() && a.by_id == b.by_id,
-        // Two VNC sources: same non-empty host and port.
-        (SourceKind::Vnc(va), SourceKind::Vnc(vb)) => {
-            !va.host.is_empty() && va.host == vb.host && va.port == vb.port
-        }
-        // Two SPICE sources: the same Incus instance, or the same non-empty
-        // host and both ports.
-        (SourceKind::Spice(sa), SourceKind::Spice(sb)) => match (&sa.incus, &sb.incus) {
-            (Some(ia), Some(ib)) => ia == ib,
-            (None, None) => {
-                !sa.host.is_empty()
-                    && sa.host == sb.host
-                    && sa.port == sb.port
-                    && sa.tls_port == sb.tls_port
-            }
-            (Some(_), None) | (None, Some(_)) => false,
-        },
-        // Different kinds are never the same source.
-        (SourceKind::Capture, SourceKind::GameStream(_))
-        | (SourceKind::GameStream(_), SourceKind::Capture)
-        | (SourceKind::Capture, SourceKind::Vnc(_))
-        | (SourceKind::Vnc(_), SourceKind::Capture)
-        | (SourceKind::GameStream(_), SourceKind::Vnc(_))
-        | (SourceKind::Vnc(_), SourceKind::GameStream(_))
-        | (SourceKind::Spice(_), SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_))
-        | (SourceKind::Capture | SourceKind::GameStream(_) | SourceKind::Vnc(_), SourceKind::Spice(_)) => false,
-    }
+    a.endpoint_key().is_some_and(|key| b.endpoint_key() == Some(key))
 }
 
 /// True when `a` and `b` would build the identical capture/network pipeline:
@@ -574,8 +533,8 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 /// whether the session takes input, so the session must be opened again.
 fn spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     let kvm_on = |d: &ConfigDevice| d.kvm.as_ref().is_some_and(|k| k.enabled);
-    let is_spice = |d: &ConfigDevice| matches!(d.kind(), SourceKind::Spice(_));
-    is_spice(a) && is_spice(b) && kvm_on(a) != kvm_on(b)
+    let needs_reopen = |d: &ConfigDevice| d.caps().reopen_on_kvm_switch;
+    needs_reopen(a) && needs_reopen(b) && kvm_on(a) != kvm_on(b)
 }
 
 /// [`spice_kvm_switched`] and no field changed that needs a restart of its
@@ -599,10 +558,7 @@ fn only_spice_kvm_switched(a: &ConfigDevice, b: &ConfigDevice) -> bool {
 /// password does. The capture thread finds the password and the input slot
 /// by that id, so the source must be started again with the new one.
 fn driver_id_changed(a: &ConfigDevice, b: &ConfigDevice) -> bool {
-    match b.kind() {
-        SourceKind::Vnc(_) | SourceKind::Spice(_) => a.id != b.id,
-        SourceKind::Capture | SourceKind::GameStream(_) => false,
-    }
+    b.caps().saved_password && a.id != b.id
 }
 
 /// Compare two device lists (only enabled sources count, in order). `active`
@@ -686,49 +642,29 @@ pub fn diff_sources(old: &[ConfigDevice], new: &[ConfigDevice], active: Option<&
     }
 }
 
-/// Matrix and range the renderer should use for `device`: GameStream feeds
-/// are always decoded to limited-range BT.709, VNC and SPICE feeds arrive
-/// as RGB and bypass the YUV path (the neutral network default keeps the
-/// match exhaustive), capture cards use the configured values.
+/// Matrix and range the renderer should use for `device`: a local capture
+/// card uses the configured values; every network source gets the neutral
+/// default — GameStream feeds are decoded to limited-range BT.709, VNC and
+/// SPICE arrive as RGB and bypass the YUV path.
 pub fn feed_color_override(device: &ConfigDevice) -> (YuvColorMatrix, YuvColorRange) {
-    match device.kind() {
-        SourceKind::GameStream(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
-        SourceKind::Capture => (device.yuv_color_matrix, device.yuv_color_range),
-        SourceKind::Vnc(_) | SourceKind::Spice(_) => (YuvColorMatrix::Bt709, YuvColorRange::Limited),
+    if device.caps().local_device {
+        (device.yuv_color_matrix, device.yuv_color_range)
+    } else {
+        (YuvColorMatrix::Bt709, YuvColorRange::Limited)
     }
 }
 
-/// Name and kind of one configured feed, as the overlay's feeds list shows it.
+/// Name and kind of one configured feed, as the overlay's feeds list shows
+/// it: a card, or a network source with the address a reachability check
+/// would connect to and the codec pinned in the settings.
 pub fn feed_info(device: &ConfigDevice) -> FeedInfo {
-    let kind = match device.kind() {
-        SourceKind::Capture => FeedKind::Capture,
-        SourceKind::GameStream(gs) => FeedKind::Network {
-            host: gs.host.clone(),
-            port: gs.port,
-            codec: match gs.codec {
-                GameStreamCodec::Auto => None,
-                GameStreamCodec::H264 => Some("H.264".to_string()),
-                GameStreamCodec::Hevc => Some("HEVC".to_string()),
-                GameStreamCodec::Av1 => Some("AV1".to_string()),
-            },
-        },
-        SourceKind::Vnc(vnc) => FeedKind::Vnc {
-            host: vnc.host.clone(),
-            port: vnc.port,
-        },
-        // A SPICE source has no session yet; the probe/list port is the TLS
-        // port when set, else the plain one.
-        SourceKind::Spice(spice) => match &spice.incus {
-            Some(incus) => FeedKind::Incus {
-                remote: incus.remote.clone(),
-                project: incus.project.clone(),
-                instance: incus.instance.clone(),
-            },
-            None => FeedKind::Spice {
-                host: spice.host.clone(),
-                port: spice.endpoint_port().unwrap_or(0),
-            },
-        },
+    let kind = if device.caps().local_device {
+        FeedKind::Capture
+    } else {
+        FeedKind::Network {
+            address: device.address().map(|(host, port)| (host.to_string(), port)),
+            codec: device.codec_label().map(str::to_string),
+        }
     };
     FeedInfo { name: device.name.clone(), kind }
 }
@@ -1130,12 +1066,12 @@ mod tests {
             edit(new.devices[0].kvm.as_mut().unwrap());
             let p = plan(&running, &new);
             assert!(p.live.is_empty());
-            assert_eq!(p.restart_reasons, vec!["KVM port of \"PC\"".to_string()]);
+            assert_eq!(p.restart_reasons, vec!["Serial port of \"PC\"".to_string()]);
         }
         // Adding a KVM block to a source that had none is a port change too.
         let mut new = base();
         new.devices[0].kvm = Some(KvmConfig::default());
-        assert_eq!(plan(&base(), &new).restart_reasons, vec!["KVM port of \"PC\"".to_string()]);
+        assert_eq!(plan(&base(), &new).restart_reasons, vec!["Serial port of \"PC\"".to_string()]);
     }
 
     #[test]
@@ -1506,7 +1442,7 @@ mod tests {
             name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
             brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
             target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
-            vnc: _, spice: _, unknown: _,
+            vnc: _, spice: _, rdp: _, unknown: _,
         } = dev("x", "y");
     }
 
@@ -1754,7 +1690,7 @@ mod tests {
             assert_eq!(merged.devices, new.devices, "{from:?} → {to:?}");
 
             let p = plan_with(&with(false, from), &with(false, to), true);
-            assert_eq!(p.restart_reasons, vec!["KVM port of \"VM\"".to_string()]);
+            assert_eq!(p.restart_reasons, vec!["Serial port of \"VM\"".to_string()]);
         }
         // Another KVM field changed along with the switch: a restart, as
         // when it changes alone.
@@ -1840,10 +1776,8 @@ mod tests {
         for other in [incus("x", "default", "vm"), incus("lab", "x", "vm"), incus("lab", "default", "x")] {
             assert!(!same_endpoint(&vm, &other));
         }
-        assert_eq!(
-            feed_info(&vm).kind,
-            FeedKind::Incus { remote: "lab".into(), project: "default".into(), instance: "vm".into() }
-        );
+        // An Incus VM is a network feed with no address to check.
+        assert_eq!(feed_info(&vm).kind, FeedKind::Network { address: None, codec: None });
 
         fn spice(host: &str, port: Option<u16>, tls_port: Option<u16>) -> ConfigDevice {
             let mut d = dev("S", "");
@@ -1884,9 +1818,10 @@ mod tests {
         assert_eq!(feed_color_override(&d), (YuvColorMatrix::Bt709, YuvColorRange::Full));
         assert_eq!(feed_info(&d).kind, FeedKind::Capture);
         let mut g = gs("G", "host", 47989);
-        g.gamestream.as_mut().unwrap().codec = GameStreamCodec::Hevc;
+        g.gamestream.as_mut().unwrap().codec = pouncelot_config::GameStreamCodec::Hevc;
         match feed_info(&g).kind {
-            FeedKind::Network { host, port, codec } => {
+            FeedKind::Network { address, codec } => {
+                let (host, port) = address.expect("a GameStream feed has an address");
                 assert_eq!((host.as_str(), port, codec.as_deref()), ("host", 47989, Some("HEVC")));
             }
             other => panic!("unexpected {other:?}"),

@@ -7,3 +7,18 @@
 - source_plan: `_bmad-output/initiative-kvm-extension/tickets/epic-spice-sources/tickets/story-spice-driver-view-only-plan.md`
   summary: A malicious SPICE server can crash Pouncelot, and in two cases corrupt its memory, through faults inside spice-gtk that act before our own checks. Put on the backlog by the owner on 2026-12-23; until then connect only to trusted servers.
   evidence: Found by reading the C source, not reproduced. The details are kept private until the spice-gtk developers know about them.
+- source_plan: story-one-interface-for-network-sources-plan.md
+  summary: Move `Password` and `private_file` out of `device_manager` into a small crate, so a driver no longer pulls in keyring, discovery and config code.
+  evidence: `vnc_client` and `spice_client` use only `Password`, `gamestream_client` only `private_file`. Wait for RDP, which shows what a fourth driver needs.
+- source_plan: story-one-interface-for-network-sources-plan.md
+  summary: Free `VideoCaptureProvider` from FFmpeg types for sources that deliver ready pictures.
+  evidence: `core_pipeline/src/lib.rs:53` returns `ffmpeg::Error`, so VNC and SPICE depend on FFmpeg without using it.
+- source_plan: story-one-interface-for-network-sources-plan.md
+  summary: Move the picture-placement functions `video_draw_rect` and `map_to_video_rect` from `gamestream_client/src/input.rs` to `windowing`.
+  evidence: They are used for every source and have nothing to do with GameStream. About 250 lines with their tests.
+- source_plan: story-one-interface-for-network-sources-plan.md
+  summary: Split `window.rs` a piece at a time: welcome page, then clipboard and chord memory, then pointer forwarding together with its retry queues.
+  evidence: `WindowManager` has 97 fields. Key and mouse forwarding and the retry queues depend on each other and must move as one, last. Remove the old single-target KVM fields first.
+- source_plan: story-one-interface-for-network-sources-plan.md
+  summary: Move the start-up, command-line and audio set-up parts of `cli_interface/src/main.rs` into files of their own.
+  evidence: `main()` alone is about 900 lines. No network-source work depends on it.

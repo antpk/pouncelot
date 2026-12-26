@@ -11,6 +11,7 @@ Pouncelot — say "pounce a lot" — shows your other computers in one window an
 | VNC (also a Mac's Screen Sharing) | yes | yes | yes |
 | GameStream (streaming from a PC that runs Sunshine) | yes | yes, sound not tested | yes |
 | SPICE and Incus virtual machines | yes | not tested | yes |
+| Windows machines over Remote Desktop (RDP) | yes, no sound yet | not tested | not tested |
 | Capture cards and webcams | yes | no | no |
 
 A computer on a capture card is controlled through a CH9329 USB keyboard and mouse adapter (Linux only). Pouncelot only sends input and leaves the adapter's own settings alone.
@@ -19,7 +20,7 @@ Pouncelot was called Project X until December 2026.
 
 ## What It Does
 
-- **See many machines** — capture cards, VNC, GameStream, SPICE and Incus in one list
+- **See many machines** — capture cards, VNC, GameStream, SPICE, Incus and Windows Remote Desktop in one list
 - **Switch at once** — number keys, Tab, the feeds list (`F2`), or a second window
 - **Take control** — hold Right Ctrl, or both mouse buttons (configurable), and your keyboard and mouse go to the machine you are watching
 - **Stay out of the way** — a window without a frame, low delay, and automatic reconnects for network sources
@@ -44,6 +45,8 @@ More pictures and details are in [Architecture](docs/architecture.md).
 
 These are drawn by the app itself, with made-up computers.
 
+> **Windows (RDP):** needs Remote Desktop switched on, which the Home editions do not have. Before the first login you check and trust the machine's certificate in the settings. While you are connected, the machine's own screen is locked. Trust only machines you know: the RDP library sets no limit on how much memory a hostile server can use.
+
 > **SPICE:** connect only to servers you trust. The SPICE library Pouncelot uses is not hardened against hostile servers.
 
 ## Downloads
@@ -67,7 +70,7 @@ If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy 
 
 ## First steps
 
-1. Start Pouncelot. The welcome screen lets you tick the capture cards it found and add other computers (Sunshine, VNC or SPICE).
+1. Start Pouncelot. The welcome screen lets you tick the capture cards it found and add other computers (Sunshine, VNC, SPICE or Windows).
 2. Choose **Save and start**.
 3. Press `F12`, or click **Settings** in the top bar, to add or change sources later.
 
@@ -102,7 +105,7 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 - **No capture cards listed:** Check `pouncelot --list-devices` and `ls -la /dev/v4l/by-id/`, make sure the HDMI input is active, and confirm your user is in the `video` group.
 - **Window does not open:** On Linux, make sure X11 or Wayland is running. On macOS, allow local network access if remote computers cannot be reached.
 - **Logs:** Run from a terminal with `RUST_LOG=debug`, or check `pouncelot.log` in `%LOCALAPPDATA%\Pouncelot` (Windows) or `~/Library/Application Support/pouncelot` (macOS).
-- **Config error at startup:** Check the error message (or `pouncelot.log`). Most sections reject unknown keys, and `devices[]` entries require exactly one of `by_id`, `gamestream`, `vnc` or `spice`.
+- **Config error at startup:** Check the error message (or `pouncelot.log`). Most sections reject unknown keys, and `devices[]` entries require exactly one of `by_id`, `gamestream`, `vnc`, `spice` or `rdp`.
 - **Testing without hardware:** Run with `POUNCELOT_MOCK=1`.
 
 ## Building it yourself
@@ -155,7 +158,7 @@ The history was cleaned before it was published: names and addresses of private 
 Pouncelot stands on the work of many others. Thank you to everyone behind:
 
 - **Pictures and sound:** [FFmpeg](https://ffmpeg.org), [dav1d](https://code.videolan.org/videolan/dav1d), [ffmpeg-next](https://github.com/zmwangx/rust-ffmpeg), [Opus](https://opus-codec.org), [cpal](https://github.com/RustAudio/cpal)
-- **The other computers:** [Moonlight](https://moonlight-stream.org) and its moonlight-common-c, [Sunshine](https://github.com/LizardByte/Sunshine), [SPICE](https://www.spice-space.org) and spice-gtk, [vnc-rs](https://github.com/HsuJv/vnc-rs), [Incus](https://linuxcontainers.org/incus/), and [kvm-serial](https://github.com/sjmf/kvm-serial), whose work helped us understand the CH9329 adapter
+- **The other computers:** [Moonlight](https://moonlight-stream.org) and its moonlight-common-c, [Sunshine](https://github.com/LizardByte/Sunshine), [SPICE](https://www.spice-space.org) and spice-gtk, [vnc-rs](https://github.com/HsuJv/vnc-rs), [IronRDP](https://github.com/Devolutions/IronRDP), [Incus](https://linuxcontainers.org/incus/), and [kvm-serial](https://github.com/sjmf/kvm-serial), whose work helped us understand the CH9329 adapter
 - **The window:** [wgpu](https://wgpu.rs), [winit](https://github.com/rust-windowing/winit), [egui](https://www.egui.rs)
 - **Everything underneath:** [Rust](https://www.rust-lang.org), [Tokio](https://tokio.rs), [rustls](https://github.com/rustls/rustls), [OpenSSL](https://www.openssl.org), [GLib](https://docs.gtk.org/glib/) and [GStreamer](https://gstreamer.freedesktop.org)
 - **Building and packing:** [Podman](https://podman.io), [MSYS2](https://www.msys2.org), [LLVM](https://llvm.org), [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy) and [AppImage](https://appimage.org)

@@ -28,33 +28,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// What kind of source a configured feed is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedKind {
-    /// Local V4L2 capture card.
+    /// A capture card on this computer.
     Capture,
-    /// GameStream (Sunshine) host.
+    /// A source on the network.
     Network {
-        host: String,
-        /// The host's GameStream HTTP port (47989 unless configured).
-        port: u16,
-        /// Codec pinned in the feed config; `None` when the host negotiates.
+        /// What the reachability check connects to; `None` when there is
+        /// nothing to check (a SPICE console of an Incus instance, for one).
+        address: Option<(String, u16)>,
+        /// The codec pinned in the settings, shown in the top bar.
         codec: Option<String>,
-    },
-    /// VNC host.
-    Vnc {
-        host: String,
-        /// The host's VNC TCP port (5900 unless configured).
-        port: u16,
-    },
-    /// SPICE server; its TLS port when it has one, else its plain port.
-    Spice {
-        host: String,
-        /// The host's SPICE TCP port.
-        port: u16,
-    },
-    /// SPICE console of an Incus instance; no address, so never probed.
-    Incus {
-        remote: String,
-        project: String,
-        instance: String,
     },
 }
 
@@ -131,14 +113,12 @@ impl FeedTable {
     ) -> Self {
         let mut probes = Vec::new();
         for (index, feed) in feeds.iter().enumerate() {
-            // Network feeds — GameStream, VNC and SPICE alike — get a
-            // reachability probe worker; capture cards are watched by the
-            // device monitor.
+            // Network feeds get a reachability probe worker; capture cards
+            // are watched by the device monitor. A network feed with no
+            // address (an Incus console) has nothing to probe.
             let target = match &feed.kind {
-                FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } | FeedKind::Spice { host, port } => {
-                    Some((host, *port))
-                }
-                FeedKind::Capture | FeedKind::Incus { .. } => None,
+                FeedKind::Network { address: Some((host, port)), .. } => Some((host, *port)),
+                FeedKind::Capture | FeedKind::Network { address: None, .. } => None,
             };
             if let Some((host, port)) = target {
                 if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
@@ -189,10 +169,8 @@ impl FeedTable {
         if let Some(status_tx) = &self.status_tx {
             for (index, feed) in feeds.iter().enumerate() {
                 let target = match &feed.kind {
-                    FeedKind::Network { host, port, .. } | FeedKind::Vnc { host, port } | FeedKind::Spice { host, port } => {
-                        Some((host, *port))
-                    }
-                    FeedKind::Capture | FeedKind::Incus { .. } => None,
+                    FeedKind::Network { address: Some((host, port)), .. } => Some((host, *port)),
+                    FeedKind::Capture | FeedKind::Network { address: None, .. } => None,
                 };
                 if let Some((host, port)) = target {
                     if let Some(tx) = spawn_probe_worker(index, feed.name.clone(), host.clone(), port, status_tx.clone()) {
@@ -250,39 +228,15 @@ impl FeedTable {
     }
 }
 
-/// Same place a feed points at: a capture card, or a network host and port
-/// (the codec alone does not change what is being probed).
+/// Same place a feed points at: a capture card, or a network source with
+/// the same address (the codec alone does not change what is being probed).
 fn same_target(a: &FeedKind, b: &FeedKind) -> bool {
     match (a, b) {
         (FeedKind::Capture, FeedKind::Capture) => true,
-        (FeedKind::Network { host: ha, port: pa, .. }, FeedKind::Network { host: hb, port: pb, .. }) => {
-            ha == hb && pa == pb
-        }
-        (FeedKind::Vnc { host: ha, port: pa }, FeedKind::Vnc { host: hb, port: pb }) => {
-            ha == hb && pa == pb
-        }
-        (FeedKind::Spice { host: ha, port: pa }, FeedKind::Spice { host: hb, port: pb }) => {
-            ha == hb && pa == pb
-        }
-        (
-            FeedKind::Incus { remote: ra, project: pa, instance: ia },
-            FeedKind::Incus { remote: rb, project: pb, instance: ib },
-        ) => ra == rb && pa == pb && ia == ib,
-        // Cross-kind pairs, no catch-all: a new kind fails to compile.
+        (FeedKind::Network { address: ha, .. }, FeedKind::Network { address: hb, .. }) => ha == hb,
+        // The two kinds are never the same place; no catch-all, so a new
+        // kind fails to compile.
         (FeedKind::Capture, FeedKind::Network { .. }) | (FeedKind::Network { .. }, FeedKind::Capture) => false,
-        (FeedKind::Capture, FeedKind::Vnc { .. }) | (FeedKind::Vnc { .. }, FeedKind::Capture) => false,
-        (FeedKind::Capture, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Capture) => false,
-        (FeedKind::Network { .. }, FeedKind::Vnc { .. }) | (FeedKind::Vnc { .. }, FeedKind::Network { .. }) => false,
-        (FeedKind::Network { .. }, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Network { .. }) => false,
-        (FeedKind::Vnc { .. }, FeedKind::Spice { .. }) | (FeedKind::Spice { .. }, FeedKind::Vnc { .. }) => false,
-        (
-            FeedKind::Incus { .. },
-            FeedKind::Capture | FeedKind::Network { .. } | FeedKind::Vnc { .. } | FeedKind::Spice { .. },
-        )
-        | (
-            FeedKind::Capture | FeedKind::Network { .. } | FeedKind::Vnc { .. } | FeedKind::Spice { .. },
-            FeedKind::Incus { .. },
-        ) => false,
     }
 }
 
@@ -304,9 +258,7 @@ fn apply_status_event(
             for (feed, slot) in feeds.iter().zip(status.iter_mut()) {
                 let same_target = matches!(
                     &feed.kind,
-                    FeedKind::Network { host: h, port: p, .. }
-                        | FeedKind::Vnc { host: h, port: p }
-                        | FeedKind::Spice { host: h, port: p }
+                    FeedKind::Network { address: Some((h, p)), .. }
                         if *h == host && *p == port
                 );
                 if same_target && feed.name == name {
@@ -612,13 +564,10 @@ pub fn feed_sections(
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
-            // VNC, GameStream and SPICE feeds are all network feeds; they
+            // Every source that is not a card is a network feed; they
             // share the neutral "Network" section (story 9.2, task 4: the
             // header used to say "Network (Sunshine)", which mislabelled VNC).
-            FeedKind::Network { .. }
-            | FeedKind::Vnc { .. }
-            | FeedKind::Spice { .. }
-            | FeedKind::Incus { .. } => network.push(row),
+            FeedKind::Network { .. } => network.push(row),
         }
     }
     let mut sections = Vec::new();
@@ -1109,21 +1058,21 @@ mod tests {
     fn net(name: &str) -> FeedInfo {
         FeedInfo {
             name: name.to_string(),
-            kind: FeedKind::Network { host: "127.0.0.1".to_string(), port: 47989, codec: None },
+            kind: FeedKind::Network { address: Some(("127.0.0.1".to_string(), 47989)), codec: None },
         }
     }
 
     fn vnc(name: &str) -> FeedInfo {
         FeedInfo {
             name: name.to_string(),
-            kind: FeedKind::Vnc { host: "127.0.0.1".to_string(), port: 5900 },
+            kind: FeedKind::Network { address: Some(("127.0.0.1".to_string(), 5900)), codec: None },
         }
     }
 
     fn spice(name: &str) -> FeedInfo {
         FeedInfo {
             name: name.to_string(),
-            kind: FeedKind::Spice { host: "127.0.0.1".to_string(), port: 61000 },
+            kind: FeedKind::Network { address: Some(("127.0.0.1".to_string(), 61000)), codec: None },
         }
     }
 
@@ -1358,42 +1307,40 @@ mod tests {
         assert_eq!(status, [Availability::Down, Availability::Up, Availability::Up]);
     }
 
-    // SPICE feeds are network targets like VNC: equal host and port match,
-    // a different port or another kind does not.
+    // SPICE feeds are network targets like VNC: equal addresses match, a
+    // different one does not. The protocol is gone from the feed kind, so a
+    // SPICE feed and a VNC feed on one address are the same target.
     #[test]
     fn same_target_covers_spice() {
-        let spice = |host: &str, port: u16| FeedKind::Spice { host: host.to_string(), port };
-        let vnc = FeedKind::Vnc { host: "10.0.0.1".to_string(), port: 5900 };
+        let spice = |host: &str, port: u16| {
+            FeedKind::Network { address: Some((host.to_string(), port)), codec: None }
+        };
+        let vnc = FeedKind::Network { address: Some(("10.0.0.1".to_string(), 5900)), codec: None };
         assert!(same_target(&spice("10.0.0.1", 5900), &spice("10.0.0.1", 5900)));
         assert!(!same_target(&spice("10.0.0.1", 5900), &spice("10.0.0.1", 5901)));
-        assert!(!same_target(&spice("10.0.0.1", 5900), &vnc));
+        assert!(same_target(&spice("10.0.0.1", 5900), &vnc));
     }
 
-    fn incus(remote: &str, project: &str, instance: &str) -> FeedKind {
-        FeedKind::Incus {
-            remote: remote.to_string(),
-            project: project.to_string(),
-            instance: instance.to_string(),
-        }
+    /// The feed kind of a SPICE console of an Incus instance: a network
+    /// source with no address. Its remote, project and instance are no
+    /// longer part of the kind.
+    fn incus() -> FeedKind {
+        FeedKind::Network { address: None, codec: None }
     }
 
+    // Every Incus feed is a network feed with no address: they are all the
+    // same target, and a capture card never is.
     #[test]
-    fn same_target_compares_all_incus_fields() {
-        let a = incus("lab", "default", "vm");
+    fn same_target_without_an_address() {
+        let a = incus();
         assert!(same_target(&a, &a.clone()));
-        for other in [
-            incus("x", "default", "vm"),
-            incus("lab", "x", "vm"),
-            incus("lab", "default", "x"),
-            FeedKind::Capture,
-        ] {
-            assert!(!same_target(&a, &other) && !same_target(&other, &a), "{other:?}");
-        }
+        assert!(same_target(&a, &incus()));
+        assert!(!same_target(&a, &FeedKind::Capture) && !same_target(&FeedKind::Capture, &a));
     }
 
     #[test]
     fn an_incus_feed_is_listed_under_network_and_never_probed() {
-        let feed = FeedInfo { name: "I".to_string(), kind: incus("lab", "default", "vm") };
+        let feed = FeedInfo { name: "I".to_string(), kind: incus() };
         let mut table = table_with_status(vec![feed.clone()]);
         assert!(table.probes.is_empty());
         table.reconfigure(vec![feed.clone()]);
@@ -1511,7 +1458,7 @@ mod tests {
     fn net_at(name: &str, host: &str, port: u16) -> FeedInfo {
         FeedInfo {
             name: name.to_string(),
-            kind: FeedKind::Network { host: host.to_string(), port, codec: None },
+            kind: FeedKind::Network { address: Some((host.to_string(), port)), codec: None },
         }
     }
 
@@ -1539,7 +1486,7 @@ mod tests {
         table.status = vec![Availability::Up];
         table.reconfigure(vec![FeedInfo {
             name: "B".to_string(),
-            kind: FeedKind::Network { host: "127.0.0.1".to_string(), port: 9, codec: Some("HEVC".to_string()) },
+            kind: FeedKind::Network { address: Some(("127.0.0.1".to_string(), 9)), codec: Some("HEVC".to_string()) },
         }]);
         assert_eq!(table.status(), [Availability::Up]);
     }
@@ -1647,7 +1594,7 @@ mod tests {
             card("A"),
             FeedInfo {
                 name: "B".to_string(),
-                kind: FeedKind::Network { host: "127.0.0.1".to_string(), port, codec: None },
+                kind: FeedKind::Network { address: Some(("127.0.0.1".to_string(), port)), codec: None },
             },
         ];
         let (tx, rx) = crossbeam::channel::unbounded();

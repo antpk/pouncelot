@@ -180,6 +180,7 @@ pub fn render_spice_editor(
                     changed = true;
                 }
                 ui.end_row();
+                crate::settings_sections::host_problem_row(ui, s, &spice.host, "spice-editor-host-field");
 
                 // Port and TLS port: a checkbox each, the DragValue only
                 // while the port is on. The checkbox is disabled when

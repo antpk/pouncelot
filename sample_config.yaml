@@ -69,7 +69,7 @@ devices:
   # Example: GameStream network feed (remote capture from another PC).
   # A gamestream device replaces the local V4L2 card: instead of `by_id` it
   # has a `gamestream` block. Every device needs exactly one of `by_id`,
-  # `gamestream`, `vnc` and `spice`, or config validation fails. For gamestream feeds,
+  # `gamestream`, `vnc`, `spice` and `rdp`, or config validation fails. For gamestream feeds,
   # `kvm.serial_port` is ignored (the input transport is implied by the
   # network feed).
   # - name: "Office PC"
@@ -111,6 +111,18 @@ devices:
   #       project: default       # optional
   #       instance: vm1
 
+  # Example: a Windows machine with Remote Desktop switched on (Pro editions).
+  # Check and trust its certificate and save the password in
+  # Settings > Sources; Pouncelot does not log in before that.
+  # - name: "Office PC"
+  #   rdp:
+  #     host: "192.168.1.80"
+  #     port: 3389             # optional (default 3389)
+  #     user: me
+  #     domain: WORK           # only in company networks
+  #     resolution: { width: 1920, height: 1080 }
+  #   kvm: { enabled: true }   # keyboard and mouse go over the RDP connection
+
   # Add more devices as needed...
 
 # ============================================================
@@ -143,15 +155,15 @@ window:
 # Controls keyboard and mouse navigation behavior.
 input:
   # Key that opens the in-app settings panel (default F12). Like F2/F3 it is
-  # caught locally only while KVM forwarding is off. Needs an app restart.
+  # caught locally only while you are not controlling a source. Needs an app restart.
   settings_key: "F12"
 
   # Key that switches full screen on and off (default F). Caught locally only
-  # while KVM forwarding is off. If another key setting or numeric_keys.mapping
+  # while you are not controlling a source. If another key setting or numeric_keys.mapping
   # already uses F, that one keeps it.
   fullscreen_key: "F"
 
-  # How control (KVM forwarding) is started and stopped.
+  # How control (keyboard and mouse) is started and stopped.
   # Choices: hold_right_ctrl (default), hold_mouse_buttons, triple_right_ctrl.
   kvm_gesture: hold_right_ctrl
 

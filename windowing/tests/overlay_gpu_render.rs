@@ -303,7 +303,7 @@ fn top_bar_and_lists_reach_pixels() {
         card("Spare card"),
         FeedInfo {
             name: "my-server".to_string(),
-            kind: FeedKind::Network { host: "unused".to_string(), port: 47989, codec: None },
+            kind: FeedKind::Network { address: Some(("unused".to_string(), 47989)), codec: None },
         },
     ];
     let status = [

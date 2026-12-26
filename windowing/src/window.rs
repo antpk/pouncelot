@@ -8116,6 +8116,7 @@ mod tests {
                 ..Default::default()
             }),
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let mut gs_device = vnc_device.clone();
@@ -8207,6 +8208,7 @@ mod tests {
                 ..Default::default()
             }),
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
 
@@ -8300,6 +8302,7 @@ mod tests {
                 ..Default::default()
             }),
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let mut spice_device = vnc_device.clone();
@@ -8382,6 +8385,7 @@ mod tests {
             gamestream: None,
             vnc: None,
             spice: None,
+            rdp: None,
             unknown: Default::default(),
         };
         let mut manager = KvmManager::new(&[card], Arc::new(InputRegistry::new()));
@@ -10723,14 +10727,14 @@ mod tests {
         let mut saved = running.clone();
         saved.devices[0].kvm.as_mut().unwrap().toggle_window = 2.5;
         let report = wm.apply_saved_config(&saved);
-        assert_eq!(report.applied, vec!["KVM toggle window".to_string()]);
+        assert_eq!(report.applied, vec!["Right Ctrl press window".to_string()]);
         assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
         // Source 2 gains a KVM block with its own window.
         saved.devices[1].kvm = Some(pouncelot_config::KvmConfig { toggle_window: 9.0, ..Default::default() });
         let report = wm.apply_saved_config(&saved);
         // Adding a KVM block to source 2 is a port change (restart), not a toggle change.
         assert_eq!(wm.gesture_detector.window_duration(), Duration::from_secs_f64(2.5));
-        assert_eq!(report.restart, vec!["KVM port of \"B\"".to_string()]);
+        assert_eq!(report.restart, vec!["Serial port of \"B\"".to_string()]);
     }
 
     #[test]

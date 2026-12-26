@@ -60,7 +60,7 @@ impl Section {
             Section::Sources => "Sources",
             Section::Display => "Display",
             Section::InputHotkeys => "Input & hotkeys",
-            Section::Kvm => "KVM",
+            Section::Kvm => "Control",
             Section::Audio => "Audio",
             Section::Advanced => "Advanced",
         }
@@ -104,10 +104,12 @@ enum SourceEditorKind {
     Vnc,
     /// SPICE network feed (story 10, task 3b).
     Spice,
+    /// A Windows machine over RDP.
+    Rdp,
 }
 
 /// Whether the editor for this kind renders the shared password section
-/// (VNC and SPICE do). Exhaustive on the kind, so a new source kind cannot
+/// (VNC, SPICE and RDP do). Exhaustive on the kind, so a new source kind cannot
 /// be forgotten — review C tracks the passwords these kinds save.
 fn has_password_section(kind: SourceEditorKind) -> bool {
     match kind {
@@ -115,6 +117,7 @@ fn has_password_section(kind: SourceEditorKind) -> bool {
         SourceEditorKind::Remote => false,
         SourceEditorKind::Vnc => true,
         SourceEditorKind::Spice => true,
+        SourceEditorKind::Rdp => true,
     }
 }
 
@@ -182,6 +185,9 @@ pub struct SettingsPanel {
     /// shown under the CA field. The file itself is checked on a worker
     /// thread, never on the event loop (INV-1).
     ca: crate::ca_check::CaChecker,
+    /// The certificate question of the RDP editor, asked on a thread of its
+    /// own (INV-1).
+    certificate: crate::certificate_check::CertificateCheck,
     /// The VM list of the add chooser's Incus tab.
     incus: IncusPicker,
     /// Fire-and-forget password removals for removed sources
@@ -406,6 +412,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         // Kick off off-thread device discovery for the card editor.
         let by_ids: Vec<String> = self
             .working
@@ -508,6 +515,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         self.close_add_chooser();
         self.sections.cancel();
         self.confirming = false;
@@ -607,6 +615,7 @@ impl SettingsPanel {
         self.editor_ui = Default::default();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         // K3: the whole list was replaced — a paste in flight must not land.
         self.sources_generation = self.sources_generation.wrapping_add(1);
         // The source list may have changed: refresh the off-thread caches.
@@ -658,6 +667,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         self.sources.selected = self.sources.selected.min(self.working.devices.len().saturating_sub(1));
         // K3: the list reverted to the original — a paste in flight must not
         // land in whatever row number the edit had moved things to.
@@ -1139,7 +1149,24 @@ pub enum AddChooserTab {
     RemotePc,
     Vnc,
     Spice,
+    Rdp,
     Incus,
+}
+
+impl AddChooserTab {
+    const ALL: [Self; 6] =
+        [Self::CaptureCard, Self::RemotePc, Self::Vnc, Self::Spice, Self::Rdp, Self::Incus];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::CaptureCard => "Capture card",
+            Self::RemotePc => "Remote PC (Sunshine / GameStream)",
+            Self::Vnc => "VNC",
+            Self::Spice => "SPICE",
+            Self::Rdp => "Windows (RDP)",
+            Self::Incus => "Incus VM",
+        }
+    }
 }
 
 /// State of the add-source chooser shown in the Sources detail pane: the
@@ -1162,6 +1189,10 @@ pub struct AddChooser {
     spice_host: String,
     /// Port buffer of the SPICE tab (starts at the standard SPICE port).
     spice_port: u16,
+    /// Host buffer of the Windows tab.
+    rdp_host: String,
+    /// Port buffer of the Windows tab.
+    rdp_port: u16,
     /// Highlighted VM of the Incus tab: remote, project, instance.
     selected_vm: Option<(String, String, String)>,
 }
@@ -1177,6 +1208,8 @@ impl Default for AddChooser {
             vnc_port: crate::vnc_editor::DEFAULT_VNC_PORT,
             spice_host: String::new(),
             spice_port: crate::spice_editor::DEFAULT_SPICE_PORT,
+            rdp_host: String::new(),
+            rdp_port: crate::rdp_editor::DEFAULT_RDP_PORT,
             selected_vm: None,
         }
     }
@@ -1200,6 +1233,31 @@ const PRESENT_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
 const ABSENT_COLOR: Color32 = Color32::from_gray(110);
 /// Height of one source row at ui scale 1.
 const SOURCE_ROW_HEIGHT: f32 = 40.0;
+
+/// The address of a new network source, the same form for every kind.
+fn render_add_address(
+    ui: &mut egui::Ui,
+    s: f32,
+    field: &str,
+    host: &mut String,
+    port: &mut u16,
+    lowest_port: u16,
+) {
+    egui::Grid::new((field, "form")).num_columns(2).spacing([12.0 * s, 8.0 * s]).show(ui, |ui| {
+        ui.label(egui::RichText::new("Host").size(20.0 * s));
+        ui.add(
+            egui::TextEdit::singleline(host)
+                .id(egui::Id::new(field))
+                .hint_text("hostname or IP address")
+                .desired_width(380.0 * s),
+        );
+        ui.end_row();
+        settings_sections::host_problem_row(ui, s, host, field);
+        ui.label(egui::RichText::new("Port").size(20.0 * s));
+        ui.add(egui::DragValue::new(port).range(lowest_port..=65535).speed(1.0));
+        ui.end_row();
+    });
+}
 
 /// Draw one row of an add chooser list into its allocated rect.
 fn paint_chooser_row(
@@ -1492,6 +1550,12 @@ impl SettingsPanel {
                     None => return,
                 }
             }
+            AddChooserTab::Rdp => {
+                match crate::source_editor::new_rdp_source(&chooser.rdp_host, chooser.rdp_port, &existing) {
+                    Some(device) => device,
+                    None => return,
+                }
+            }
             AddChooserTab::Incus => {
                 let Some(vm) = chooser.selected_vm.as_ref() else {
                     return;
@@ -1522,6 +1586,7 @@ impl SettingsPanel {
         self.remote.reset();
         self.password.reset();
         self.ca.reset();
+        self.certificate.reset();
         self.incus.mark_added(&self.working.devices);
         // K3: the list changed — a paste in flight must not land in another
         // source (removing, moving, duplicating or undoing a row shifts the
@@ -1647,7 +1712,12 @@ impl SettingsPanel {
                         Vec2::splat(check_size),
                     );
                     let tag_right = check_rect.left() - 12.0 * s;
-                    let tag_left = tag_right - 74.0 * s;
+                    let tag = painter.layout_no_wrap(
+                        sources_list::tag(device).label().to_string(),
+                        FontId::proportional(17.0 * s),
+                        dim(OVERLAY_TEXT_DIM),
+                    );
+                    let tag_left = tag_right - tag.size().x;
                     let has_error = self.errors.iter().any(|e| device_index_of_path(&e.path) == Some(index));
                     if has_error {
                         painter.text(
@@ -1658,24 +1728,19 @@ impl SettingsPanel {
                             ERROR_COLOR,
                         );
                     }
-                    painter.text(
-                        Pos2::new(tag_right, cy),
-                        egui::Align2::RIGHT_CENTER,
-                        sources_list::tag(device).label(),
-                        FontId::proportional(17.0 * s),
-                        dim(OVERLAY_TEXT_DIM),
-                    );
-                    let name_clip = Rect::from_min_max(
-                        Pos2::new(rect.left() + 68.0 * s, rect.top()),
-                        Pos2::new(tag_left - 28.0 * s, rect.bottom()),
-                    );
-                    painter.with_clip_rect(name_clip).text(
-                        Pos2::new(name_clip.left(), cy),
-                        egui::Align2::LEFT_CENTER,
+                    painter.galley(Pos2::new(tag_left, cy - tag.size().y / 2.0), tag, OVERLAY_TEXT_DIM);
+                    // The name gets all the room up to the tag or the mark.
+                    let name_left = rect.left() + 68.0 * s;
+                    let name_right = tag_left - if has_error { 28.0 } else { 12.0 } * s;
+                    let name = crate::overlay::layout_truncated(
+                        ui.ctx(),
                         &device.name,
                         FontId::proportional(22.0 * s),
                         dim(if is_selected { Color32::WHITE } else { OVERLAY_TEXT }),
+                        name_right - name_left,
                     );
+                    let cut_off = name.elided;
+                    painter.galley(Pos2::new(name_left, cy - name.size().y / 2.0), name, OVERLAY_TEXT);
                     // Enabled checkbox.
                     painter.rect_stroke(
                         check_rect,
@@ -1695,6 +1760,7 @@ impl SettingsPanel {
                         egui::Id::new(("settings-source-enabled", index)),
                         Sense::click(),
                     );
+                    let response = if cut_off { response.on_hover_text(&device.name) } else { response };
                     if check_hit.clicked() {
                         actions.push(SourcesAction::ToggleEnabled(index));
                     } else if response.clicked() {
@@ -1844,6 +1910,7 @@ impl SettingsPanel {
             SourceKind::GameStream(_) => SourceEditorKind::Remote,
             SourceKind::Vnc(_) => SourceEditorKind::Vnc,
             SourceKind::Spice(_) => SourceEditorKind::Spice,
+            SourceKind::Rdp(_) => SourceEditorKind::Rdp,
         };
         let avail_height = ui.available_height();
         let mut changed = false;
@@ -1856,6 +1923,7 @@ impl SettingsPanel {
             remote,
             password,
             ca,
+            certificate,
             ..
         } = self;
         let dev = &mut working.devices[index];
@@ -1897,6 +1965,17 @@ impl SettingsPanel {
                             ca,
                         );
                     }
+                    SourceEditorKind::Rdp => {
+                        changed |= crate::rdp_editor::render_rdp_editor(
+                            ui,
+                            s,
+                            index,
+                            dev,
+                            &mut working.secrets.store,
+                            password,
+                            certificate,
+                        );
+                    }
                 }
                 changed |= crate::source_editor::render_kvm_block(
                     ui,
@@ -1936,35 +2015,26 @@ impl SettingsPanel {
         }
     }
 
-    /// Render the add-source chooser: a "Capture card" tab listing the
-    /// picker's cards and a "Remote PC" tab with host/port fields, plus Add
-    /// and Cancel. Actions are applied after the widgets are laid out.
+    /// Render the add-source chooser: a list of source types, then the cards
+    /// or VMs to pick from or an address to fill in, plus Add and Cancel.
+    /// Actions are applied after the widgets are laid out.
     fn render_add_chooser(&mut self, ui: &mut egui::Ui, s: f32) {
         let mut action: Option<AddChooserAction> = None;
+        settings_sections::apply_form_style(ui, s);
 
-        // Tabs.
         ui.horizontal(|ui| {
-            let mut tab_click = None;
-            for (tab, label) in [
-                (AddChooserTab::CaptureCard, "Capture card"),
-                (AddChooserTab::RemotePc, "Remote PC"),
-                (AddChooserTab::Vnc, "VNC"),
-                (AddChooserTab::Spice, "SPICE"),
-                (AddChooserTab::Incus, "Incus VM"),
-            ] {
-                let active = self
-                    .sources
-                    .adding
-                    .as_ref()
-                    .is_some_and(|chooser| chooser.tab == tab);
-                let response = ui.selectable_label(active, egui::RichText::new(label).size(20.0 * s));
-                if response.clicked() && !active {
-                    tab_click = Some(tab);
-                }
-            }
-            if let Some(tab) = tab_click {
-                action = Some(AddChooserAction::SelectTab(tab));
-            }
+            ui.label(egui::RichText::new("Type").size(20.0 * s));
+            let shown = self.sources.adding.as_ref().map(|chooser| chooser.tab).unwrap_or_default();
+            settings_sections::combo_box("settings-add-type", s)
+                .width(380.0 * s)
+                .selected_text(shown.label())
+                .show_ui(ui, |ui| {
+                    for tab in AddChooserTab::ALL {
+                        if ui.selectable_label(tab == shown, tab.label()).clicked() && tab != shown {
+                            action = Some(AddChooserAction::SelectTab(tab));
+                        }
+                    }
+                });
         });
         ui.add_space(4.0 * s);
 
@@ -2030,125 +2100,25 @@ impl SettingsPanel {
             }
         }
 
-        let on_remote_tab = self
-            .sources
-            .adding
-            .as_ref()
-            .is_some_and(|chooser| chooser.tab == AddChooserTab::RemotePc);
-        if on_remote_tab {
-            // Move the buffers out so the widgets can borrow them locally.
-            let mut host = String::new();
-            let mut port = DEFAULT_REMOTE_PORT;
-            if let Some(chooser) = self.sources.adding.as_mut() {
-                host = std::mem::take(&mut chooser.host);
-                port = chooser.port;
-            }
-            egui::Grid::new("settings-add-remote")
-                .num_columns(2)
-                .spacing([12.0 * s, 8.0 * s])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Host").size(18.0 * s));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut host)
-                            .id(egui::Id::new("settings-add-remote-host"))
-                            .hint_text("hostname or IP")
-                            .desired_width(320.0 * s),
-                    );
-                    ui.end_row();
-                    ui.label(egui::RichText::new("Port").size(18.0 * s));
-                    ui.add(
-                        egui::DragValue::new(&mut port)
-                            .range(6..=65535)
-                            .speed(1.0)
-                            .prefix(" "),
-                    );
-                    ui.end_row();
-                });
-            if let Some(chooser) = self.sources.adding.as_mut() {
-                chooser.host = host;
-                chooser.port = port;
-            }
-        }
-
-        let on_vnc_tab = self
-            .sources
-            .adding
-            .as_ref()
-            .is_some_and(|chooser| chooser.tab == AddChooserTab::Vnc);
-        if on_vnc_tab {
-            // Same shape as the Remote PC tab: host plus port, starting at
-            // the standard VNC port.
-            let mut vnc_host = String::new();
-            let mut vnc_port = crate::vnc_editor::DEFAULT_VNC_PORT;
-            if let Some(chooser) = self.sources.adding.as_mut() {
-                vnc_host = std::mem::take(&mut chooser.vnc_host);
-                vnc_port = chooser.vnc_port;
-            }
-            egui::Grid::new("settings-add-vnc")
-                .num_columns(2)
-                .spacing([12.0 * s, 8.0 * s])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Host").size(18.0 * s));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut vnc_host)
-                            .id(egui::Id::new("settings-add-vnc-host"))
-                            .hint_text("hostname or IP")
-                            .desired_width(320.0 * s),
-                    );
-                    ui.end_row();
-                    ui.label(egui::RichText::new("Port").size(18.0 * s));
-                    ui.add(
-                        egui::DragValue::new(&mut vnc_port)
-                            .range(6..=65535)
-                            .speed(1.0)
-                            .prefix(" "),
-                    );
-                    ui.end_row();
-                });
-            if let Some(chooser) = self.sources.adding.as_mut() {
-                chooser.vnc_host = vnc_host;
-                chooser.vnc_port = vnc_port;
-            }
-        }
-
-        let on_spice_tab = self
-            .sources
-            .adding
-            .as_ref()
-            .is_some_and(|chooser| chooser.tab == AddChooserTab::Spice);
-        if on_spice_tab {
-            // Same shape as the VNC tab; the port range starts at 1 — the
-            // VNC dialog's 6 is a mistake (plan, "Fixed names").
-            let mut spice_host = String::new();
-            let mut spice_port = crate::spice_editor::DEFAULT_SPICE_PORT;
-            if let Some(chooser) = self.sources.adding.as_mut() {
-                spice_host = std::mem::take(&mut chooser.spice_host);
-                spice_port = chooser.spice_port;
-            }
-            egui::Grid::new("settings-add-spice")
-                .num_columns(2)
-                .spacing([12.0 * s, 8.0 * s])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Host").size(18.0 * s));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut spice_host)
-                            .id(egui::Id::new("settings-add-spice-host"))
-                            .hint_text("hostname or IP")
-                            .desired_width(320.0 * s),
-                    );
-                    ui.end_row();
-                    ui.label(egui::RichText::new("Port").size(18.0 * s));
-                    ui.add(
-                        egui::DragValue::new(&mut spice_port)
-                            .range(1..=65535)
-                            .speed(1.0)
-                            .prefix(" "),
-                    );
-                    ui.end_row();
-                });
-            if let Some(chooser) = self.sources.adding.as_mut() {
-                chooser.spice_host = spice_host;
-                chooser.spice_port = spice_port;
+        if let Some(chooser) = self.sources.adding.as_mut() {
+            // The lowest port: a GameStream host uses ports below its own.
+            let form = match chooser.tab {
+                AddChooserTab::RemotePc => {
+                    Some(("settings-add-remote-host", &mut chooser.host, &mut chooser.port, 6))
+                }
+                AddChooserTab::Vnc => {
+                    Some(("settings-add-vnc-host", &mut chooser.vnc_host, &mut chooser.vnc_port, 1))
+                }
+                AddChooserTab::Spice => {
+                    Some(("settings-add-spice-host", &mut chooser.spice_host, &mut chooser.spice_port, 1))
+                }
+                AddChooserTab::Rdp => {
+                    Some(("settings-add-rdp-host", &mut chooser.rdp_host, &mut chooser.rdp_port, 1))
+                }
+                AddChooserTab::CaptureCard | AddChooserTab::Incus => None,
+            };
+            if let Some((field, host, port, lowest_port)) = form {
+                render_add_address(ui, s, field, host, port, lowest_port);
             }
         }
 
@@ -2228,9 +2198,10 @@ impl SettingsPanel {
                         card.by_id == by_id && card.connected && card.configured_as.is_none()
                     })
                 }),
-                AddChooserTab::RemotePc => !chooser.host.trim().is_empty(),
-                AddChooserTab::Vnc => !chooser.vnc_host.trim().is_empty(),
-                AddChooserTab::Spice => !chooser.spice_host.trim().is_empty(),
+                AddChooserTab::RemotePc => settings_sections::usable_host(&chooser.host),
+                AddChooserTab::Vnc => settings_sections::usable_host(&chooser.vnc_host),
+                AddChooserTab::Spice => settings_sections::usable_host(&chooser.spice_host),
+                AddChooserTab::Rdp => settings_sections::usable_host(&chooser.rdp_host),
                 AddChooserTab::Incus => {
                     chooser.selected_vm.as_ref().is_some_and(|vm| self.vm_addable(vm))
                 }
@@ -3180,6 +3151,7 @@ mod tests {
         let added = &panel.working().devices[3];
         assert_eq!(added.name, "Elgato");
         assert_eq!(added.by_id, "/dev/v4l/by-id/usb-cam-x");
+        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled), "a card starts as watch-only");
         assert!(added.enabled);
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
@@ -3245,12 +3217,32 @@ mod tests {
         let vnc = added.vnc.as_ref().expect("vnc block");
         assert_eq!(vnc.host, "Mac mini");
         assert_eq!(vnc.port, crate::vnc_editor::DEFAULT_VNC_PORT);
-        // A fresh VNC source starts at the login defaults and KVM off.
+        // A fresh VNC source starts at the login defaults and can be controlled.
         assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
-        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert!(added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");
+    }
+
+    #[test]
+    fn chooser_adds_a_windows_machine_and_refuses_empty_host() {
+        let mut panel = opened_abc();
+        panel.apply_sources_action(SourcesAction::Add);
+        panel.apply_add_chooser_action(AddChooserAction::SelectTab(AddChooserTab::Rdp));
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        assert!(panel.sources.adding.is_some());
+        if let Some(chooser) = panel.sources.adding.as_mut() {
+            chooser.rdp_host = " Office ".to_string();
+            assert_eq!(chooser.rdp_port, 3389);
+        }
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        let added = &panel.working().devices[3];
+        let rdp = added.rdp.as_ref().expect("rdp block");
+        assert_eq!((added.name.as_str(), rdp.host.as_str(), rdp.port), ("Office", "Office", 3389));
+        assert_eq!(rdp.certificate, None, "nothing is trusted unasked");
+        assert!(panel.errors().is_empty(), "it does not block saving other changes");
+        assert!(has_password_section(SourceEditorKind::Rdp));
     }
 
     // Story 10, task 3b: the chooser grows a SPICE tab beside Capture
@@ -3283,9 +3275,9 @@ mod tests {
         assert_eq!(spice.host, "Farm");
         assert_eq!(spice.port, Some(crate::spice_editor::DEFAULT_SPICE_PORT));
         assert_eq!(spice.tls_port, None);
-        // A fresh SPICE source starts at the login defaults and KVM off.
+        // A fresh SPICE source starts at the login defaults and can be controlled.
         assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
-        assert!(!added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
+        assert!(added.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
         assert!(panel.errors().is_empty(), "a real host validates");
@@ -3682,6 +3674,118 @@ mod tests {
     /// popups in Order::Foreground, so dropdowns opened behind the panel.
     /// A popup-like Foreground area shown after the panel (also after a
     /// close and re-open) must be the topmost layer at the panel's centre.
+    #[test]
+    fn card_names_fit_and_longer_ones_end_in_dots() {
+        let long = "A capture card with a very long name indeed";
+        let mut config = config_abc();
+        config.devices[0].name = "MacroSilicon Camera 1".to_string();
+        config.devices[1].name = long.to_string();
+        let mut panel = SettingsPanel::default();
+        panel.open(&config, Section::Sources);
+        panel.select_source(2);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut cut_off = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                panel.render(ui.ctx());
+            });
+            cut_off = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.elided)),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(cut_off.contains(&("MacroSilicon Camera 1".to_string(), false)), "{cut_off:?}");
+        assert!(cut_off.contains(&(long.to_string(), true)), "{cut_off:?}");
+    }
+
+    /// Every text of the panel on a 4K-high screen, where the scale is 2 and
+    /// unscaled widgets stand out. The screen is extra tall, so that nothing
+    /// is scrolled out of sight.
+    fn painted(panel: &mut SettingsPanel) -> Vec<(String, f32)> {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 8000.0));
+        let mut texts = Vec::new();
+        // Twice: some widgets only know their size in the second frame.
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                panel.render(ui.ctx());
+            });
+            texts = settings_sections::painted_texts(&output);
+        }
+        texts
+    }
+
+    /// The rule for text sizes: no text in the settings is smaller than
+    /// `MIN_TEXT_SIZE` times the scale. egui draws everything that is not told
+    /// otherwise at 12 to 14 points, unreadable on a large screen. A failure
+    /// here usually means that a form does not call `apply_form_style`.
+    #[test]
+    fn no_text_in_the_settings_is_too_small() {
+        let check = |panel: &mut SettingsPanel, page: &str, must_show: &str| {
+            let texts = painted(panel);
+            assert!(texts.iter().any(|(t, _)| t.contains(must_show)), "{page}: no {must_show:?} in {texts:?}");
+            let small: Vec<_> =
+                texts.iter().filter(|(_, size)| *size < 2.0 * settings_sections::MIN_TEXT_SIZE).collect();
+            assert!(small.is_empty(), "{page}: too small: {small:?}");
+        };
+        for section in Section::ALL {
+            let mut panel = opened_abc();
+            panel.select_section(section);
+            check(&mut panel, section.label(), section.label());
+        }
+        for tab in AddChooserTab::ALL {
+            let mut panel = opened_abc();
+            if tab == AddChooserTab::Incus {
+                incus_tab(&mut panel);
+            } else {
+                panel.apply_sources_action(SourcesAction::Add);
+                panel.apply_add_chooser_action(AddChooserAction::SelectTab(tab));
+            }
+            if let Some(chooser) = panel.sources.adding.as_mut() {
+                for host in [&mut chooser.host, &mut chooser.vnc_host, &mut chooser.spice_host, &mut chooser.rdp_host] {
+                    *host = "192..168.1.20".to_string();
+                }
+            }
+            let must_show = match tab {
+                AddChooserTab::CaptureCard => "Refresh",
+                AddChooserTab::Incus => "app",
+                _ => "two dots",
+            };
+            check(&mut panel, tab.label(), must_show);
+        }
+        use crate::source_editor as new;
+        let host = "192..168.1.20";
+        let sources = [
+            (new::new_remote_source(host, 47989, &[]), "two dots"),
+            (new::new_vnc_source(host, 5900, &[]), "two dots"),
+            (new::new_spice_source(host, 5900, &[]), "two dots"),
+            (new::new_rdp_source(host, 3389, &[]), "two dots"),
+            (new::new_incus_source("lab", "web", "build-vm", &[]), "build-vm"),
+        ];
+        for (source, must_show) in sources {
+            let mut config = AppConfig::default();
+            config.devices = vec![source.expect("a source")];
+            let page = format!("{:?}", config.devices[0].kind());
+            let mut panel = SettingsPanel::default();
+            panel.open(&config, Section::Sources);
+            check(&mut panel, &page, must_show);
+        }
+    }
+
+    #[test]
+    fn a_mistyped_address_cannot_be_added() {
+        for (host, ok) in [("", false), ("192..168.1.20", false), ("192.168.1", false), ("192.168.1.20", true), ("pc", true)] {
+            assert_eq!(settings_sections::usable_host(host), ok, "{host}");
+        }
+    }
+
     #[test]
     fn popups_open_above_the_panel() {
         let ctx = egui::Context::default();
