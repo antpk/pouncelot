@@ -58,7 +58,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T2 | `refactor/split-main` | 4.4, 7.2 | `main()` only calls the start-up steps in order |
 | T3 | `refactor/split-window` | 7.3 | Welcome page, clipboard and, as the owner agreed, pointer and key forwarding are out of `window.rs` |
 | T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
-| T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back |
+| T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5, 4.7 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back; FFmpeg errors are logged with their text |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
@@ -151,6 +151,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
   - Nothing is deleted before the owner has seen the list. Tests for past bugs, stuck keys, CH9329 and passwords stay unless the owner says otherwise.
   - After T1 to T5, because those moves need the tests as a safety net; before T7, so that the updates have fewer tests to repair.
   - Also look at the 60 ignored tests: which ones still get run by anyone?
+- 4.7 Bug found by T4: FFmpeg errors are logged without their text (`CaptureThread ERROR (#1): ` and then nothing). `ffmpeg::Error` prints from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. First check what else `init()` would do and whether filling only the table is enough. A test that shows the empty text, then the fix, in its own commit.
 
 ## Step 5: Sound
 
