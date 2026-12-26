@@ -3,14 +3,14 @@ title: 'Window tests in their own file, old single-target KVM fields gone (T1: 4
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: in-progress
+status: in-review
 baseline_revision: '536bd86551857fa12f300477c52d3d21e0379692'
 route: full
 route_source: auto
 risk: medium
-review: ''
-review_source: ''
-lenses_ran: []
+review: quick
+review_source: pinned
+lenses_ran: [quick]
 review_loop_iteration: 0
 context: ['_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md', 'AGENTS.md']
 ---
@@ -62,11 +62,11 @@ context: ['_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-pl
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] T1 `window.rs`, `window_tests.rs` -- pure move, one commit (about 5,600 moved lines)
-- [ ] T2 `window_tests.rs` -- helpers `set_kvm` and `wire_ch9329`; the 24 `set_kvm_sender` places use a `KvmManager` (about 150 lines)
-- [ ] T3 `window_tests.rs` -- the fake-sink fixtures and all other uses of the old fields go through the manager; hold tests without a manager get one (about 120 lines)
-- [ ] T4 `window.rs`, `window_tests.rs` -- remove the fields, `set_kvm_sender`, `set_kvm_active` and the fallbacks; a test for the no-manager case (about 130 lines)
-- [ ] T5 plan and initiative -- tick 4.3 and 7.1
+- [x] T1 `window.rs`, `window_tests.rs` -- pure move, one commit (about 5,600 moved lines)
+- [x] T2 `window_tests.rs` -- helpers `set_kvm` and `wire_ch9329`; the 24 `set_kvm_sender` places use a `KvmManager` (about 150 lines)
+- [x] T3 `window_tests.rs` -- the fake-sink fixtures and all other uses of the old fields go through the manager; hold tests without a manager get one (about 120 lines)
+- [x] T4 `window.rs`, `window_tests.rs` -- remove the fields, `set_kvm_sender`, `set_kvm_active` and the fallbacks; a test for the no-manager case (about 130 lines)
+- [x] T5 plan and initiative -- tick 4.3 and 7.1
 
 **Acceptance Criteria:**
 - INV-3: WHEN the move commit is compared with indentation ignored, the moved text shall be identical, with 202 `#[test]`.
@@ -74,6 +74,12 @@ context: ['_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-pl
 - INV-2: WHEN T4 is done, `grep -rnE "kvm_sender|set_kvm_active"` in `windowing/` shall find nothing, and `WindowManager` shall have no `kvm_active` or `kvm_state` field.
 
 ## Implementation Notes
+
+- The move (f42a252) was compared line by line with the original: identical apart from 4 leading spaces.
+- 23 tests called `set_kvm_sender`, not 24. No test was deleted; one was added (`without_a_kvm_manager_control_cannot_be_taken`), so 903 library tests.
+- Assertions removed, because what they checked is gone: `legacy.take()` is empty in two tests (the old single sink), and two on `set_kvm_active` in `shortcut_inhibit_follows_kvm_state_focus_feed_switch_and_shutdown`.
+- `a_source_change_cancels_the_hold` ran without a manager and would have passed without testing anything, because no hold can start there now. It has a manager, and checks that the hold runs before the change and not after it.
+- Seven hold tests relied on the two old state fields disagreeing; they now start with control off.
 
 ## Plan Change Log
 
