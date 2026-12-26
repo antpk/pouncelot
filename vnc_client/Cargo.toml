@@ -38,8 +38,6 @@ core_pipeline = { path = "../core_pipeline" }
 # PoolBuffer — the trait's next_frame return type; core_pipeline uses it but
 # does not re-export it.
 pouncelot-types = { path = "../pouncelot-types" }
-# ffmpeg::Error only appears in the next_frame signature of the trait.
-ffmpeg-next = "9.1"
 
 [dev-dependencies]
 # zlib compression for the fake server's ZRLE update (story 9.5 review M).

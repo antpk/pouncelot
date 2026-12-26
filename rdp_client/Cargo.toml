@@ -34,8 +34,6 @@ device_manager = { path = "../device_manager" }
 # VideoCaptureProvider and RgbaOutcome.
 core_pipeline = { path = "../core_pipeline" }
 pouncelot-types = { path = "../pouncelot-types" }
-# ffmpeg::Error only appears in the next_frame signature of the trait.
-ffmpeg-next = "9.1"
 
 [dev-dependencies]
 # The fake TLS server's certificates; same version as the other crates' tests.
