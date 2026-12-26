@@ -463,6 +463,10 @@ mod tests {
         assert_eq!(choice.initial_feed, 1);
         assert!(!choice.source_given);
 
+        // The flag wins over the remembered feed.
+        let args = vec!["pouncelot".to_string(), "--source".to_string(), "one".to_string()];
+        assert_eq!(choose_feed(&args, &config_path, &config).initial_feed, 0);
+
         // An unknown `--source` warns and falls back to the remembered feed.
         let args = vec!["pouncelot".to_string(), "--source".to_string(), "nope".to_string()];
         let choice = choose_feed(&args, &config_path, &config);
