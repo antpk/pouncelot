@@ -3,14 +3,14 @@ title: 'T4: own error type for video sources'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: in-progress
+status: in-review
 baseline_revision: '09877264ba780d4ced39bd5a917d5c6441cbdfaa'
 route: full
 route_source: auto
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [quick-helium, quick-qwen]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -138,6 +138,16 @@ The clients still get FFmpeg indirectly. The `Ok` payload of `next_frame` is `Po
 ## Plan Change Log
 
 ## Review Triage Log
+
+Reviewers: Gemini Helium (high) and Qwen (medium), both on the whole branch. Both traced every error path and found no lost difference and no changed log text.
+
+| finding | by | verdict | evidence, outcome |
+|---|---|---|---|
+| `gamestream_client/src/lib.rs:13` still names the letterbox helpers | both | low, patch | True. Comment fixed. |
+| `test_capture_and_split_planes_error_keeps_its_text` compares empty texts for three of four errors | Helium | low, patch | True. The two tests now fill FFmpeg's table first, and one checks that no text is empty. |
+| The title of the first test commit says "logged", but no test reads the log | Helium | low, patch | True. Title changed before the push. The log lines themselves are untouched in the diff. |
+| `loop_tests.rs:589-590`: the wait for a new picture proves nothing | Qwen | false | Line 589 empties the queue while the loop sleeps 100 ms after the tenth error, so the wait needs a picture sent after the errors. |
+| `capture_error.rs` has no newline at its end | Qwen | low, patch | True. Added. |
 
 ## Verification
 
