@@ -83,6 +83,18 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 7. Tick the row's items here in the same pull request.
 8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
 
+### Saving Opus usage (from T3 on)
+
+Decided by the owner on 2026-12-26. Nearly all of the usage is reading: every step reads the whole conversation again, and about 90% of the tool output read was code, diffs and logs.
+
+1. **Model of the thread's own agent:** Sonnet for T5, T5b, T6, T7 and other simple rows; Opus for T4, T8, T9 and T13, where mistakes are harder to see. For the other rows the planning thread proposes one when it opens the thread. A Sonnet thread that gets stuck, or finds a decision with real risk, reports it instead of guessing.
+2. **Fresh start after planning:** the plan file must be complete enough to build from alone. When it is committed, building goes on in a new session that reads only the plan, the rules here and `AGENTS.md`.
+3. **Few reports:** to the planning thread only when stuck, when the owner must decide something, and when merged. No "plan ready" or "building finished".
+4. **Long output stays in files:** builds, tests and diffs write to a file; read only the result line and the errors (`tail`, `grep`, `git diff --stat`, then the risky parts of the diff). Qwen looks into failures first.
+5. **Connectors that this project does not need** are turned off by the owner, not by a thread.
+
+Not saved on: the thread's own agent still checks Qwen's diffs and every important claim in the code.
+
 ## Step 1: Test round
 
 - 1.1 Fresh Windows zip and Mac app from `main`; v0.1.0 has no RDP. No code.
