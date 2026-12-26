@@ -1,7 +1,7 @@
 ---
 type: initiative
 title: "Tidy up, sound, and Windows/macOS for real (Phase 5)"
-status: approved 2026-12-26, not started
+status: approved 2026-12-26, in progress
 sources: [_bmad-output/initiative-windows-macos/initiative-windows-macos.md, _bmad-output/initiative-kvm-extension/deferred-work.md]
 risk: medium
 ---
@@ -124,7 +124,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 
 - 4.1 One copy of `timer_precision.rs`, in `remote_input`; VNC and RDP have identical copies. 60 lines.
 - 4.2 Remove `Overlay::record_telemetry`, which only its tests call. 40 lines.
-- 4.3 Move the tests of `window.rs` (about 5,600 of 11,781 lines) to `window_tests.rs`. Pure move.
+- 4.3 Move the tests of `window.rs` (about 5,600 of 11,781 lines) to `window_tests.rs`. Pure move. **Done 2026-12-26.**
 - 4.4 Move the sound set-up out of `main()` (`main.rs`, about lines 736-871). 150 lines.
 - 4.5 Bug found by reading during T1, not yet seen happening: triple Right Ctrl with no sources hides the mouse pointer and does not give it back. First a test that shows it, then the fix, in its own commit (INV-3).
 - 4.6 Are all the tests still needed? About 2,100 test functions on 2026-12-26, 959 of them in `windowing`. They run in about 2 of the 11 minutes of a GitHub check, so the gain is less code to keep up, not speed.
@@ -161,7 +161,7 @@ Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the
 
 ## Step 7: Larger refactoring
 
-- 7.1 Remove the old single-target KVM fields from `WindowManager`; only tests set them. Split over several tasks: 24 test call sites.
+- 7.1 Remove the old single-target KVM fields from `WindowManager`; only tests set them. Split over several tasks: 24 test call sites. **Done 2026-12-26.**
 - 7.2 The rest of `main()` in pieces: command line, config start, window set-up.
 - 7.3 `window.rs`: the welcome page, then the clipboard. Pointer and key forwarding last, together.
 - 7.4 An error type of our own for `VideoCaptureProvider`, so VNC, SPICE and RDP no longer need FFmpeg. Two tasks.

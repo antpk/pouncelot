@@ -22,3 +22,6 @@
 - source_plan: story-one-interface-for-network-sources-plan.md
   summary: Move the start-up, command-line and audio set-up parts of `cli_interface/src/main.rs` into files of their own.
   evidence: `main()` alone is about 900 lines. No network-source work depends on it.
+- source_plan: `_bmad-output/plan-t1-window-tests-and-old-kvm.md`
+  summary: With the triple Right Ctrl gesture and no sources, the pointer is hidden and kept in the window, and the gesture does not give it back.
+  evidence: Found by reading, not tried. `handle_keyboard_input` calls `set_kvm_state` without asking `can_control()`, unlike the hold gesture and the bar button. With no active target the state stays Passive, so each further gesture runs `toggle_to_active` again. It was so before T1.
