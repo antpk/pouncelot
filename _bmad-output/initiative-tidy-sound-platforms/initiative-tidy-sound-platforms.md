@@ -82,7 +82,7 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
 6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass. `check-macos` does not cover `windowing`, and GitHub skips the Mac job on pull requests: for changes there, start "Build downloads" by hand for the branch with `only=macos`.
 7. Tick the row's items here in the same pull request. Before every push, search the whole diff and the commit messages for private details (names and addresses of computers, e-mail, home folders); never copy the owner's global instructions into the repository.
-8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
+8. Merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK. Pushing, opening the pull request and starting the Mac build do not (owner, 2026-12-26): the planning thread agrees to them after it has looked at the code and the reviews. The owner is asked about the merge when the checks and the Mac build are done.
 
 ### Saving Opus usage (from T3 on)
 
