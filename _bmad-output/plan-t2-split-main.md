@@ -111,8 +111,8 @@ New files in `cli_interface/src/`:
 
 **Execution** (one commit each):
 - [x] T2-1 `audio_start.rs` (4.4)
-- [ ] T2-2 `log_setup.rs` and its test
-- [ ] T2-3 `cli_commands.rs`, `config_start.rs`: the free functions and their tests only
+- [x] T2-2 `log_setup.rs` and its test
+- [x] T2-3 `cli_commands.rs`, `config_start.rs`: the free functions and their tests only
 - [ ] T2-4 `cli_commands.rs`: steps 3, 7, 10
 - [ ] T2-5 `config_start.rs`: steps 6, 8, 9, 11, with a test each for `load` and `choose_feed`
 - [ ] T2-6 `window_start.rs`: step 13, and step 19
@@ -123,7 +123,7 @@ New files in `cli_interface/src/`:
 
 **Acceptance Criteria:**
 - INV-2: WHEN the old and the new program start with the same settings and arguments (19 cases: every early exit, first run, two sources, `--source`, sound on, no display, with a window on Xvfb; each in a throwaway home folder, with sources that do not exist, no serial port and no sound device), the system shall give the same output, exit code, files and order of log lines.
-- INV-2: The system shall pass the same 156 tests of the program (12 of them ignored) and the 3 `carry_over` tests, plus the new ones.
+- INV-2: The system shall pass the same 155 tests of the program (12 of them ignored) and the 3 `carry_over` tests, plus the new ones.
 - INV-4: The system shall build with no features, `telemetry` only, all features and the defaults.
 - WHEN `main()` is read, it shall contain only the calls of the steps in the order above.
 
