@@ -165,6 +165,24 @@ fn wm_with_devices(n: usize) -> WindowManager {
     )
 }
 
+/// Set the active target's KVM state without the window's transitions.
+fn set_kvm(wm: &mut WindowManager, active: bool) {
+    wm.kvm_manager
+        .as_mut()
+        .expect("a KVM manager is installed")
+        .set_active_kvm_state(if active { KvmState::Active } else { KvmState::Passive });
+}
+
+/// Give every feed a target on the same CH9329 channel, with control on for
+/// the active one.
+fn wire_ch9329(wm: &mut WindowManager, tx: crossbeam_channel::Sender<input_forwarder::CH9329Message>) {
+    let sinks = (0..wm.device_count)
+        .map(|_| Box::new(Ch9329Sink::new(tx.clone())) as Box<dyn crate::input_sink::InputSink>)
+        .collect();
+    wm.set_kvm_manager(KvmManager::with_sinks(sinks));
+    set_kvm(wm, true);
+}
+
 #[test]
 fn zero_sources_feed_keys_and_cycling_are_noops() {
     let mut wm = wm_with_devices(0);
@@ -293,11 +311,7 @@ fn test_switch_feed_resets_held_buttons_and_flushes_release_all() {
         1.0,
         2,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // Simulate a held right button with NO pending flags set — the
     // exact state that used to slip through the old gated cleanup.
     wm.kvm_mouse_buttons = 0x02;
@@ -352,18 +366,14 @@ fn test_switch_feed_keeps_release_all_pending_when_old_channel_full() {
         1.0,
         2,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // A button is held on the old target, so switch_feed tries to flush
     // ReleaseAll — but the channel is full.
     wm.kvm_mouse_buttons = 0x01;
 
     wm.switch_feed(2); // active_feed 0 -> device index 1
 
-    // Legacy single-sender mode: the "old" and new target share this
+    // Both feeds share one CH9329: the "old" and new target use this
     // channel, so the kept release must NOT sit in the old-target list
     // (it could land after a fresh key press on the current target). It
     // is handed to the current target's must-deliver ReleaseAll instead.
@@ -444,11 +454,7 @@ fn test_flush_kvm_mouse_holds_motion_while_button_pending() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // Target holds mask 0x01; a newer press (0x03) is tracked locally
     // but its button report has not been delivered yet.
     wm.kvm_delivered_buttons = 0x01;
@@ -500,11 +506,7 @@ fn test_forward_mouse_button_flushes_motion_before_press() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // 300px of pending motion, nothing delivered yet (mask 0).
     wm.kvm_pending_mouse_dx = 300;
 
@@ -559,11 +561,7 @@ fn test_retry_pending_mouse_button_skipped_while_motion_pending() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // The pre-click snapshot (300px needs several clamped steps) plus an
     // armed button report — the exact state that used to let the button
     // overtake the motion under backpressure.
@@ -625,11 +623,7 @@ fn test_pre_click_motion_delivered_before_button_then_post_click_motion() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // Pre-click motion: 200px pending (needs two clamped steps).
     wm.kvm_pending_mouse_dx = 200;
     // Click: the channel is full, so the button report is refused, the
@@ -717,11 +711,7 @@ fn test_pending_button_queue_preserves_press_then_release_order() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
 
     // Press, then release — both refused by the full channel, both queued.
     wm.forward_mouse_button(0x01, true);
@@ -775,11 +765,7 @@ fn test_pending_button_queue_preserves_button_order_with_motion() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
 
     // Press (queued), drag motion accumulates, release (queued).
     wm.forward_mouse_button(0x01, true);
@@ -871,11 +857,7 @@ fn test_reset_kvm_mouse_state_clears_pending_button_queue() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
 
     wm.kvm_mouse_buttons = 0x07;
     wm.enqueue_pending_button_mask();
@@ -925,11 +907,7 @@ fn test_forward_mouse_button_snapshots_leftover_when_force_flush_stops_early() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
 
     // Leftover motion of 300px: the forced flush sends the clamped 127
     // and stops Full with 173 left in the bucket.
@@ -982,11 +960,7 @@ fn test_pending_release_all_holds_motion_wheel_and_buttons() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     wm.pending_release_all = true;
 
     // A button change is enqueued, not sent.
@@ -1044,11 +1018,7 @@ fn test_pre_click_motion_precedes_press_queued_behind_release_all() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     wm.pending_release_all = true;
 
     // Motion first (held behind the ReleaseAll), then the click.
@@ -1090,11 +1060,7 @@ fn test_unavailable_target_queues_no_button_or_wheel() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     wm.kvm_target_unavailable = true;
 
     wm.forward_mouse_button(0x01, true);
@@ -1122,11 +1088,7 @@ fn test_disconnect_clears_all_pending_mouse_state() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
 
     // Arm every pending mouse item, then kill the channel.
     wm.enqueue_pending_button_mask();
@@ -1170,11 +1132,7 @@ fn test_retry_pending_mouse_button_skipped_while_release_all_pending() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // No pending motion; both a ReleaseAll and a button report are armed.
     // The full channel makes the ReleaseAll retry fail, so it stays
     // pending and must gate the button report.
@@ -1226,11 +1184,7 @@ fn test_retry_sends_no_motion_while_release_all_pending() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     wm.pending_release_all = true;
     wm.kvm_pending_mouse_dx = 50;
 
@@ -1285,11 +1239,7 @@ fn test_large_move_remainder_drains_without_new_events() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     wm.kvm_pending_mouse_dx = 400;
 
     for _ in 0..8 {
@@ -1321,11 +1271,7 @@ fn test_wheel_during_pending_button_delivered_after_button() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-    wm.set_kvm_sender(tx);
+    wire_ch9329(&mut wm, tx);
     // The target holds L (0x01); the local mask is ahead (R also held,
     // report still pending).
     wm.kvm_delivered_buttons = 0x01;
@@ -1510,11 +1456,7 @@ fn test_flush_kvm_mouse_drains_large_pending_delta() {
         0.0,
         1,
     );
-    wm.set_kvm_sender(tx);
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
+    wire_ch9329(&mut wm, tx);
     wm.kvm_pending_mouse_dx = 1000;
     wm.kvm_pending_mouse_dy = -1000;
 
@@ -1613,11 +1555,7 @@ fn test_flush_kvm_mouse_skipped_when_target_unavailable() {
         0.0,
         1,
     );
-    wm.set_kvm_sender(tx);
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
+    wire_ch9329(&mut wm, tx);
     wm.kvm_target_unavailable = true;
     wm.kvm_pending_mouse_dx = 50;
 
@@ -1668,11 +1606,7 @@ fn test_flush_pending_key_releases_sends_and_clears() {
         0.0,
         1,
     );
-    wm.set_kvm_sender(tx);
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
+    wire_ch9329(&mut wm, tx);
     wm.pending_release_all = true;
     wm.pending_key_release = true;
 
@@ -1711,11 +1645,7 @@ fn test_flush_pending_key_releases_full_leaves_flags_for_retry() {
         0.0,
         1,
     );
-    wm.set_kvm_sender(tx);
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
+    wire_ch9329(&mut wm, tx);
     wm.pending_release_all = true;
 
     wm.flush_pending_key_releases();
@@ -1736,11 +1666,7 @@ fn test_flush_pending_key_releases_disconnected_latches_unavailable() {
         0.0,
         1,
     );
-    wm.set_kvm_sender(tx);
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
+    wire_ch9329(&mut wm, tx);
     wm.pending_release_all = true;
     wm.pending_key_release = true;
 
