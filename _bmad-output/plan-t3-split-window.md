@@ -3,14 +3,14 @@ title: 'T3: welcome page and clipboard out of window.rs'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: ready-for-dev
+status: built
 baseline_revision: '7b8af64'
 route: full
 route_source: auto
 risk: low
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [gemini-helium, qwen]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -60,18 +60,18 @@ New files are children of `window::tests`, declared inside `window_tests.rs` wit
 One commit per bullet, in this order. Before the first, record the test count (baseline).
 
 **Task A (welcome):**
-- [ ] A1 commit: new `welcome_flow.rs` with the five methods cut from `window.rs`, verbatim.
-- [ ] A2 commit: the four welcome tests to `welcome_flow_tests.rs`, verbatim.
+- [x] A1 commit: new `welcome_flow.rs` with the five methods cut from `window.rs`, verbatim.
+- [x] A2 commit: the four welcome tests to `welcome_flow_tests.rs`, verbatim.
 
 **Task B (clipboard code):**
-- [ ] B1 commit: extract `route_clipboard_chord` in place in `window.rs` (no file change).
-- [ ] B2 commit: new `clipboard_flow.rs` with it and the four methods, cut verbatim.
+- [x] B1 commit: extract `route_clipboard_chord` in place in `window.rs` (no file change).
+- [x] B2 commit: new `clipboard_flow.rs` with it and the four methods, cut verbatim.
 
 **Task C (clipboard tests):**
-- [ ] C1 commit: tests and helpers to `clipboard_flow_tests.rs`, verbatim.
+- [x] C1 commit: tests and helpers to `clipboard_flow_tests.rs`, verbatim.
 
 **Then (the thread's own agent):**
-- [ ] Review, checks, tick the two finished parts of 7.3 in the initiative plan, answer about pointer and key forwarding (below).
+- [x] Review, checks, tick the two finished parts of 7.3 in the initiative plan, answer about pointer and key forwarding (below).
 
 **Acceptance Criteria:**
 - WHEN the branch is built, the system shall compile with no new warnings, and `windowing` shall list the same number of tests as at 7b8af64, all passing.
@@ -101,11 +101,29 @@ Pushing (and with it the Mac build), opening the pull request, merging, showing 
 
 ## Implementation Notes
 
+- Commits: A1 `32796d3`, A2 `5cc33a1`, B1 `e395d9c`, B2 `86ef9ba`, C1 `503cf6c` (Qwen, low thinking). 963 tests in `windowing` before and after; 961 passed, 2 ignored. `window.rs` 6,069 → 5,802 lines.
+- Review is the two reviewers this thread's rules name, so `review: thorough` stays.
+
+### Pointer and key forwarding: is moving it worth it?
+
+- What: one block, `flush_kvm_mouse` to `forward_kvm_key_release` (lines 1761-2547), about 790 lines: mouse motion, wheel, buttons, key press/release and the retry queues for releases.
+- Depends on: about 20 `WindowManager` fields (input manager, KVM manager and sink, pending queues). Nearly all are used elsewhere too, so it would be a child module like the two new files; no field visibility changes.
+- Stays behind: the winit event arms, `handle_keyboard_input` (267 lines, mixed with hotkeys and dialogs), `set_kvm_state` and `flush_release_before_target_change`.
+- Result: `window.rs` about 5,000 lines. Its tests (spread through `window_tests.rs`) could stay, or follow in a second step.
+- Risk: low as a pure move (compiler and tests check it; stuck keys only threaten if logic changes). Merge risk is higher for 6.2 (Windows system keys) if done after it.
+- Advice: worth it as one pure-move task, but a smaller gain than it sounds. Do it before 6.2 or not at all. The owner decides.
+
 ## Plan Change Log
 
 ## Review Triage Log
 
+- low (Helium, Qwen): the two new flow files ended without a newline. Fixed in `1c80822`.
+- false (Qwen): `clipboard_flow_tests.rs` lacks a blank line at its end. A file must not end with a blank line; it ends with a newline.
+- false (Helium): plan items still open and no risk or advice in the forwarding answer. It read a half-written working copy; both are in the text.
+
 ## Verification
+
+2026-12-26, at `503cf6c`: `make ci-local` (image `pouncelot-build-public`) passed, 2,026 tests, none failed; `make check-windows` and `make check-macos` passed; `scripts/check-source-kinds.sh` passed. `1c80822` only adds two newlines. Still open: the Mac job of "Build downloads", after the push.
 
 - `make native-check` -- no errors, no new warnings.
 - `Xvfb :99 -screen 0 1024x768x24 & env -u WAYLAND_DISPLAY DISPLAY=:99 CARGO_TARGET_DIR=target/host cargo test -p windowing -- --test-threads=1` -- all pass, count unchanged. Never run tests on the owner's desktop: keep `env -u WAYLAND_DISPLAY`; stop the Xvfb afterwards.
