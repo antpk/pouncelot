@@ -3,7 +3,7 @@ title: 'main() only calls the start-up steps in order (T2: 4.4, 7.2)'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: in-review
+status: built
 baseline_revision: '9bb7a4ebd987e0ab1c251f3de6065c575016339a'
 route: full
 route_source: auto
@@ -138,6 +138,20 @@ New files in `cli_interface/src/`:
 ## Plan Change Log
 
 ## Review Triage Log
+
+2026-12-26, Gemini Helium (high) and Qwen4 (medium), whole branch. Verdicts: high 0, medium 0, low 2, false 1, maybe-false 0. Qwen: no findings.
+
+| Finding (Helium) | Verdict | Route |
+|---|---|---|
+| The `choose_feed` test does not show that `--source` wins over a remembered source | low | patch, af6373a: `--source one` while the state file says 1 |
+| `drop_counter` keeps one more reference until shutdown | low | rejected: a plain counter nobody waits for; nothing depends on when it is freed |
+| `config_path` is freed with the window, not at the end of `main()` | false | rejected: a path has no effect when it is freed, and nothing after the window uses it |
+
+Found by the checks, not by the reviewers:
+- `scripts/check-source-kinds.sh` allowed `main.rs` to use the GameStream, RDP and Incus crates. Those uses moved, so it now names `cli_commands`, `log_setup` and `shutdown` and no longer `main`.
+- One new unused import in the Windows test build; fixed.
+
+Checks on the final code (b3ee88a): `make ci-local` 2026 tests passed (T1: 2023), with the current image `pouncelot-build-public`; `make check-windows` and `make check-macos` passed.
 
 ## Design Notes
 
