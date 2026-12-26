@@ -1295,6 +1295,42 @@ mod tests {
         }
     }
 
+    /// A provider whose `next_frame` always fails with the same error.
+    struct FailingProvider { error: ffmpeg::Error, end_of_stream: bool }
+    impl VideoCaptureProvider for FailingProvider {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> { Err(self.error.into()) }
+        fn is_end_of_stream(&self) -> bool { self.end_of_stream }
+    }
+
+    /// An error is never NoFrameYet and never EndOfStream, also from a
+    /// source that is exhausted — and its text survives every call.
+    /// Compared with to_string(), never with fixed text: without
+    /// ffmpeg::init() the text is empty for most errors, that is known
+    /// and right.
+    #[test]
+    fn test_capture_and_split_planes_error_keeps_its_text() {
+        let errors = [
+            ffmpeg::Error::Unknown,
+            ffmpeg::Error::InvalidData,
+            ffmpeg::Error::Eof,
+            ffmpeg::Error::Other { errno: ffmpeg::error::EAGAIN },
+        ];
+        for error in errors {
+            for end_of_stream in [false, true] {
+                let mut capture = VideoCapture::new_with_provider(
+                    Box::new(FailingProvider { error, end_of_stream }),
+                    buffer_pool::FramePool::new(1),
+                    30,
+                );
+                for _ in 0..3 {
+                    let text = capture_and_split_planes(&mut capture)
+                        .expect_err("an error is never NoFrameYet and never EndOfStream");
+                    assert_eq!(text, error.to_string());
+                }
+            }
+        }
+    }
+
     /// Regression guard for the EOF case: once a finite provider (mock,
     /// file input) is exhausted it must surface as
     /// `CaptureOutcome::EndOfStream` so the capture loop exits cleanly —
