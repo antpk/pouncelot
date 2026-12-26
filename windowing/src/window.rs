@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
-use crossbeam_channel::Sender as ChannelSender;
 use gamestream_client::input::{map_to_video_rect, video_draw_rect};
 use log::{debug, error, info, warn};
 use winit::{
@@ -30,7 +29,7 @@ use crate::clipboard::{
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
-use crate::input_sink::{key_text, Ch9329Sink, InputSink, KeyText, SinkError};
+use crate::input_sink::{key_text, InputSink, KeyText, SinkError};
 use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, Held, HoldGesture, KvmState, LetGo, QuitKey};
 use crate::kvm_manager::KvmManager;
 use crate::overlay::{BarHits, ErrorState, HoldAction, HoldProgress, Overlay};
@@ -189,15 +188,6 @@ pub struct WindowManager {
     /// Per-target KVM connection manager (Story F.1).
     /// Manages one CH9329 worker per configured target, keyed by feed index.
     kvm_manager: Option<KvmManager>,
-    /// KVM input forwarding support (Story C.1). Legacy: used with single kvm_sender.
-    /// Now deprecated — use kvm_manager.active_kvm_state() instead.
-    /// KVM forwarding active flag — legacy backing field.
-    #[allow(deprecated)]
-    kvm_active: bool,
-    /// Legacy single input sink, wired by `set_kvm_sender`.
-    /// None means KVM forwarding is not wired (backward compatible, deprecated).
-    #[allow(deprecated)]
-    kvm_sender: Option<Box<dyn InputSink>>,
     /// Last known mouse position in pixels — used to calculate delta for relative movement.
     kvm_last_mouse_pos: Option<(i32, i32)>,
     /// Current tracked mouse button state bitmask (bit 0=left, bit 1=right, bit 2=middle).
@@ -259,12 +249,6 @@ pub struct WindowManager {
     pending_old_target_releases: Vec<Box<dyn InputSink>>,
     /// Set to true when the KVM target is disconnected; stops retrying pending commands.
     kvm_target_unavailable: bool,
-    /// Current KVM toggle state (passive ↔ active). Set by the configured
-    /// KVM gesture (a hold or the triple-Ctrl press).
-    /// Legacy: deprecated, use kvm_manager for per-target state tracking.
-    /// KVM toggle state — legacy backing field.
-    #[allow(deprecated)]
-    kvm_state: KvmState,
     /// Triple-Ctrl gesture detector for toggling KVM state (the
     /// TripleRightCtrl gesture only).
     gesture_detector: CtrlGestureDetector,
@@ -438,8 +422,6 @@ impl WindowManager {
             device_names: Vec::new(),
             telemetry_recorder: None,
             kvm_manager: None,
-            kvm_active: false,
-            kvm_sender: None,
             kvm_last_mouse_pos: None,
             kvm_mouse_buttons: 0,
             kvm_delivered_buttons: 0,
@@ -457,7 +439,6 @@ impl WindowManager {
             wheel_steps: WheelSteps::default(),
             pending_old_target_releases: Vec::new(),
             kvm_target_unavailable: false,
-            kvm_state: KvmState::Passive,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
             hold_gesture: HoldGesture::new(kvm_gesture, kvm_hold_seconds),
             focused: false,
@@ -1673,100 +1654,32 @@ impl WindowManager {
         self.event_loop_proxy = Some(proxy);
     }
 
-    /// Set the KVM input forwarder sender.
-    ///
-    /// # Deprecated
-    /// This is replaced by `set_kvm_manager` which supports per-target KVM connections.
-    /// The single-sender approach doesn't scale to multiple targets.
-    pub fn set_kvm_sender(&mut self, tx: ChannelSender<input_forwarder::CH9329Message>) {
-        #[allow(deprecated)]
-        {
-            self.kvm_sender = Some(Box::new(Ch9329Sink::new(tx)));
-        }
-        info!("KVM input forwarder wired (legacy single-sender, deprecated)");
-    }
-
-    /// Set the per-target KVM manager.
-    ///
-    /// This replaces the legacy single-sender approach with per-target
-    /// CH9329 workers, one for each KVM-enabled target device.
+    /// Set the per-target KVM manager: one CH9329 worker or network sink
+    /// for each source that can be controlled.
     pub fn set_kvm_manager(&mut self, kvm_manager: KvmManager) {
         self.kvm_manager = Some(kvm_manager);
         info!("KVM manager installed — multi-target support enabled");
     }
 
-    /// Get the current KVM state from the active target, falling back
-    /// to the legacy single-sender approach if KvmManager is not set.
+    /// Whether KVM forwarding is on for the active target.
     fn kvm_active_state(&self) -> bool {
-        if let Some(ref manager) = self.kvm_manager {
-            manager.active_kvm_state() == KvmState::Active
-        } else {
-            // Legacy: check the single sender + state
-            #[allow(deprecated)]
-            self.kvm_active
-        }
+        self.get_kvm_state() == KvmState::Active
     }
 
-    /// Get the KVM state enum, checking both kvm_manager and legacy fields.
+    /// The active target's KVM state; Passive when there is no target.
     fn get_kvm_state(&self) -> KvmState {
-        if let Some(ref manager) = self.kvm_manager {
-            manager.active_kvm_state()
-        } else {
-            #[allow(deprecated)]
-            self.kvm_state
-        }
+        self.kvm_manager.as_ref().map_or(KvmState::Passive, |m| m.active_kvm_state())
     }
 
-    /// Get the sink for input forwarding, preferring kvm_manager but falling
-    /// back to the legacy single-sender.
+    /// The active target's input sink; None when there is no target or it is
+    /// view only.
     fn get_kvm_sink(&self) -> Option<&dyn InputSink> {
-        // Prefer kvm_manager's active target sink
-        if let Some(ref manager) = self.kvm_manager {
-            if let Some(sink) = manager.active_sender() {
-                return Some(sink);
-            }
-        }
-        // Fall back to legacy single-sender
-        #[allow(deprecated)]
-        self.kvm_sender.as_deref()
+        self.kvm_manager.as_ref()?.active_sender()
     }
 
     /// Mutable variant of `get_kvm_sink`, for sending. Same target selection.
     fn get_kvm_sink_mut(&mut self) -> Option<&mut (dyn InputSink + 'static)> {
-        if let Some(ref mut manager) = self.kvm_manager {
-            if let Some(sink) = manager.active_sender_mut() {
-                return Some(sink);
-            }
-        }
-        #[allow(deprecated)]
-        self.kvm_sender.as_deref_mut()
-    }
-
-    /// Enable or disable KVM forwarding.
-    pub fn set_kvm_active(&mut self, active: bool) {
-        // Multi-target: update the kvm_manager's active target state.
-        if let Some(ref mut manager) = self.kvm_manager {
-            let current = manager.active_kvm_state() == KvmState::Active;
-            if current != active {
-                manager.set_active_kvm_state(if active { KvmState::Active } else { KvmState::Passive });
-                debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
-                if active {
-                    // Re-activating clears a previous disconnect latch —
-                    // one stale failure must not disable KVM forever.
-                    self.kvm_target_unavailable = false;
-                }
-            }
-        } else {
-            // Fallback: legacy single-target path.
-            if self.kvm_active != active {
-                debug!("KVM forwarding {}", if active { "enabled" } else { "disabled" });
-                self.kvm_active = active;
-                if active {
-                    self.kvm_target_unavailable = false;
-                }
-            }
-        }
-        self.sync_shortcut_inhibit();
+        self.kvm_manager.as_mut()?.active_sender_mut()
     }
 
     /// Whether KVM forwarding is currently active.
@@ -1798,18 +1711,11 @@ impl WindowManager {
         // must never bleed into the new one.
         self.wheel_steps = WheelSteps::default();
 
-        // Update kvm_manager first (per-target state)
+        // Per-target state lives in the manager.
         if let Some(ref mut manager) = self.kvm_manager {
             manager.set_kvm_state_for_active(new_state);
         }
-
-        // Also update legacy fields for backward compatibility
-        #[allow(deprecated)]
-        {
-            debug!("KVM toggle: {:?} → {:?}", self.kvm_state, new_state);
-            self.kvm_state = new_state;
-            self.kvm_active = matches!(new_state, KvmState::Active);
-        }
+        debug!("KVM toggle: {:?} → {:?}", old_state, new_state);
 
         // Dispatch the appropriate transition action based on old→new
         match (old_state, new_state) {
@@ -2923,11 +2829,10 @@ impl WindowManager {
         self.focused
     }
 
-    /// Whether control could be taken right now: with a KvmManager the
-    /// active target must be enabled; the legacy single-target path always
-    /// can. Split out so the hold-gesture tests drive the real gate.
+    /// Whether control could be taken right now: the active target must be
+    /// enabled. Split out so the hold-gesture tests drive the real gate.
     fn can_control(&self) -> bool {
-        self.kvm_manager.as_ref().map_or(true, |m| m.active_target_enabled())
+        self.kvm_manager.as_ref().is_some_and(|m| m.active_target_enabled())
     }
 
     /// Whether a hold gesture may begin now: window focused, no list open,
@@ -3534,10 +3439,10 @@ impl WindowManager {
         }
 
         // If the NEW target's channel still has an old-target release
-        // pending (switched back to it, legacy single-sender mode, or two
-        // feeds sharing one CH9329), that entry now belongs to the current
-        // target. Leaving it in the old-target list would let it land
-        // AFTER a fresh key press and release a key the user is holding.
+        // pending (switched back to it, or two feeds sharing one CH9329),
+        // that entry now belongs to the current target. Leaving it in the
+        // old-target list would let it land AFTER a fresh key press and
+        // release a key the user is holding.
         // Hand it to the current target's must-deliver ReleaseAll instead,
         // which key presses supersede.
         self.reclaim_pending_release_for_active();

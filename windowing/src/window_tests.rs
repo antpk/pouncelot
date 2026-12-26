@@ -2,11 +2,12 @@ use super::{
 
     active_edges_mask, apply_key_press_supersede, clamp_to_i8_with_remainder,
     cycle_feed_index, local_shortcut_allowed, mouse_send_allowed, next_mouse_report,
-    overlay_redraw_due, window_title, AppConfig, Ch9329Sink, KvmManager, KvmState,
+    overlay_redraw_due, window_title, AppConfig, KvmManager, KvmState,
     NetworkFeedStatus, SinkError, WindowAppHandler, WindowConfig, WheelSteps, WindowManager,
 };
 
 use crate::config::Edge;
+use crate::input_sink::Ch9329Sink;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2613,12 +2614,8 @@ fn shortcut_inhibit_follows_kvm_state_focus_feed_switch_and_shutdown() {
     wm.set_focused(true);
     assert_eq!(fake.take(), vec![Inhibit::Acquire]);
 
-    // KVM off and on through both setters.
+    // KVM off and on.
     wm.set_kvm_state(KvmState::Passive);
-    assert_eq!(fake.take(), vec![Inhibit::Release]);
-    wm.set_kvm_active(true);
-    assert_eq!(fake.take(), vec![Inhibit::Acquire]);
-    wm.set_kvm_active(false);
     assert_eq!(fake.take(), vec![Inhibit::Release]);
     wm.set_kvm_state(KvmState::Active);
     assert_eq!(fake.take(), vec![Inhibit::Acquire]);
@@ -2925,6 +2922,22 @@ fn a_source_that_became_view_only_during_the_hold_is_not_controlled() {
     assert!(!wm.can_control());
     assert!(!hold_fires(&mut wm, t + HOLD));
     assert_eq!(wm.kvm_state(), KvmState::Passive);
+}
+
+/// Without a KvmManager there is nothing to control.
+#[test]
+fn without_a_kvm_manager_control_cannot_be_taken() {
+    let mut wm = wm_with_devices(1);
+    wm.focused = true;
+    assert!(!wm.can_control());
+    assert!(!wm.hold_may_start());
+    let t = Instant::now();
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Passive);
+    assert!(!wm.kvm_active());
+    assert!(wm.get_kvm_sink().is_none());
+    assert!(wm.get_kvm_sink_mut().is_none());
 }
 
 #[test]
