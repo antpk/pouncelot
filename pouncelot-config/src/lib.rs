@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub mod endpoint;
+pub mod host_check;
 mod rdp_config;
 pub use rdp_config::RdpConfig;
 pub mod source_caps;

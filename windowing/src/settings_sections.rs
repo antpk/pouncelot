@@ -349,6 +349,34 @@ fn error_line(ui: &mut egui::Ui, s: f32, message: &str) {
     ui.label(RichText::new(message.to_string()).size(18.0 * s).color(ERROR_COLOR));
 }
 
+/// Whether it makes sense to use this host: it is there and has no typing
+/// mistake in it.
+pub(crate) fn usable_host(host: &str) -> bool {
+    !host.trim().is_empty() && pouncelot_config::host_check::host_problem(host).is_none()
+}
+
+/// The red line under a host box when what is typed cannot be an address.
+/// `typing`: the box has the focus, so a half-typed address is no mistake yet.
+pub(crate) fn host_problem_line(ui: &mut egui::Ui, s: f32, host: &str, typing: bool) {
+    if typing && pouncelot_config::host_check::is_unfinished_ip(host) {
+        return;
+    }
+    if let Some(problem) = pouncelot_config::host_check::host_problem(host) {
+        ui.label(RichText::new(problem).size(16.0 * s).color(ERROR_COLOR));
+    }
+}
+
+/// Same, as a row of its own in a two-column form.
+pub(crate) fn host_problem_row(ui: &mut egui::Ui, s: f32, host: &str, field: &str) {
+    if pouncelot_config::host_check::host_problem(host).is_none() {
+        return;
+    }
+    let typing = ui.memory(|m| m.has_focus(egui::Id::new(field)));
+    ui.label("");
+    host_problem_line(ui, s, host, typing);
+    ui.end_row();
+}
+
 /// Scale the form widget chrome (fonts, hit sizes, tick boxes, text-edit
 /// fill) to match the enlarged settings labels. Without this, DragValue,
 /// checkbox and TextEdit widgets render at egui's tiny default sizes while
@@ -430,6 +458,29 @@ fn section(
             note(ui, s, "Changes apply when you save; the footer lists any that need a restart.");
         });
     changed
+}
+
+/// The smallest text the settings and the welcome screen may show, at scale 1.
+#[cfg(test)]
+pub(crate) const MIN_TEXT_SIZE: f32 = 15.0;
+
+/// Every painted text and its smallest font size, for the tests that keep
+/// menu text readable.
+#[cfg(test)]
+pub(crate) fn painted_texts(output: &egui::FullOutput) -> Vec<(String, f32)> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+        match shape {
+            egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                let sizes = t.galley.job.sections.iter().map(|part| part.format.font_id.size);
+                out.push((t.galley.text().to_string(), sizes.fold(f32::INFINITY, f32::min)));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut out));
+    out
 }
 
 /// Two-column label/field grid.

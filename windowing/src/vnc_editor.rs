@@ -78,6 +78,7 @@ pub fn render_vnc_editor(
                     changed = true;
                 }
                 ui.end_row();
+                crate::settings_sections::host_problem_row(ui, s, &vnc.host, "vnc-editor-host-field");
                 ui.label(egui::RichText::new("Port").size(20.0 * s));
                 if ui
                     // Story 9.2 review J: the range starts at 1 — port 0 is

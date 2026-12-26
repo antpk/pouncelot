@@ -65,6 +65,9 @@ const ICON_SIZE: f32 = 56.0;
 /// The app icon, embedded so the welcome screen needs no files at runtime.
 const ICON_PNG: &[u8] = include_bytes!("../../assets/pouncelot-128.png");
 
+/// The host box of the row that adds a remote machine.
+const HOST_FIELD: &str = "welcome-host-field";
+
 /// Fixed frame size in points (the panel does not rescale with the window).
 const FRAME_W: f32 = 900.0;
 const FRAME_H: f32 = 540.0;
@@ -302,7 +305,7 @@ impl WelcomeScreen {
     /// the buffer) when the trimmed host is empty.
     pub fn add_remote(&mut self) -> bool {
         let host = self.host_buf.trim();
-        if host.is_empty() {
+        if host.is_empty() || pouncelot_config::host_check::host_problem(host).is_some() {
             return false;
         }
         self.remotes.push(WelcomeRemote {
@@ -557,6 +560,7 @@ impl WelcomeScreen {
                 });
             ui.add(
                 egui::TextEdit::singleline(&mut self.host_buf)
+                    .id(egui::Id::new(HOST_FIELD))
                     .hint_text("host or IP")
                     .desired_width(300.0),
             );
@@ -566,6 +570,8 @@ impl WelcomeScreen {
                 self.add_remote();
             }
         });
+        let typing = ui.memory(|m| m.has_focus(egui::Id::new(HOST_FIELD)));
+        crate::settings_sections::host_problem_line(ui, 1.0, &self.host_buf, typing);
         let mut remove_index = None;
         for (index, remote) in self.remotes.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -588,6 +594,7 @@ impl WelcomeScreen {
 
     /// Status line and the two buttons, pinned to the bottom of the frame.
     fn render_footer(&mut self, ui: &mut egui::Ui, action: &mut WelcomeAction) {
+        crate::settings_sections::apply_form_style(ui, 1.0);
         ui.separator();
         if self.saving {
             ui.label(RichText::new("Saving…"));
@@ -606,6 +613,7 @@ impl WelcomeScreen {
             }
             ui.label(
                 RichText::new("Skip runs without sources and writes nothing; press F12 later.")
+                    .size(16.0)
                     .weak(),
             );
         });
@@ -913,9 +921,20 @@ mod tests {
             ..Default::default()
         };
         let mut action = WelcomeAction::Start; // sentinel: render must overwrite
-        let _ = ctx.run_ui(input, |ui| {
+        screen.host_buf = "192..168.1.20".to_string();
+        assert!(!screen.add_remote(), "a mistyped address is not added");
+        // The first frame only measures the screen and paints nothing.
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            let _ = screen.render(ui.ctx());
+        });
+        let output = ctx.run_ui(input, |ui| {
             action = screen.render(ui.ctx());
         });
+        let texts = crate::settings_sections::painted_texts(&output);
+        assert!(texts.iter().any(|(text, _)| text.contains("two dots")), "{texts:?}");
+        for (text, size) in &texts {
+            assert!(*size >= crate::settings_sections::MIN_TEXT_SIZE, "too small ({size}): {text}");
+        }
         assert_eq!(action, WelcomeAction::None);
 
         // Closed screen renders nothing and stays None.

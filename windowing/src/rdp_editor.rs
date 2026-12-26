@@ -104,6 +104,7 @@ fn render_connection(ui: &mut egui::Ui, s: f32, rdp: &mut RdpConfig) -> bool {
         label(ui, "Host");
         changed |= text_field(ui, "rdp-editor-host-field", &mut rdp.host, "hostname or IP address");
         ui.end_row();
+        crate::settings_sections::host_problem_row(ui, s, &rdp.host, "rdp-editor-host-field");
         label(ui, "Port");
         changed |= ui.add(egui::DragValue::new(&mut rdp.port).range(1..=65535).speed(1.0)).changed();
         ui.end_row();
@@ -154,7 +155,8 @@ fn render_certificate(
                 changed = true;
             }
         }
-        let can_ask = !rdp.host.trim().is_empty() && *check.state() != CertificateState::Asking;
+        let can_ask = crate::settings_sections::usable_host(&rdp.host)
+            && *check.state() != CertificateState::Asking;
         if ui.add_enabled(can_ask, button("Check certificate")).clicked() {
             check.ask(index, &rdp.host, rdp.port);
         }
