@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::Receiver;
-use gamestream_client::input::video_draw_rect;
 use log::{debug, error, info, warn};
 use winit::{
     application::ApplicationHandler,
@@ -35,6 +34,7 @@ use crate::settings_panel::{self, ConfirmChoice, PanelAction, PanelKey, Section,
 use crate::shortcut_inhibit::ShortcutInhibit;
 use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
+use crate::video_rect::video_draw_rect;
 use crate::window_surface::Acquired;
 use crate::DeviceStateRequest;
 use pouncelot_config::KvmGesture;

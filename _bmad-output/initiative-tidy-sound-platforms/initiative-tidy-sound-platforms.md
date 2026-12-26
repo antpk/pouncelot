@@ -184,8 +184,8 @@ Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the
 - 7.1 Remove the old single-target KVM fields from `WindowManager`; only tests set them. Split over several tasks: 24 test call sites. **Done 2026-12-26.**
 - 7.2 The rest of `main()` in pieces: command line, config start, window set-up. **Done 2026-12-26.**
 - 7.3 `window.rs`: the welcome page, then the clipboard. Pointer and key forwarding last, together. **Done 2026-12-26.**
-- 7.4 An error type of our own for `VideoCaptureProvider`, so VNC, SPICE and RDP no longer need FFmpeg. Two tasks.
-- 7.5 Optional: move the picture-placement functions from `gamestream_client` to `windowing`.
+- 7.4 An error type of our own for `VideoCaptureProvider`, so VNC, SPICE and RDP no longer need FFmpeg. Two tasks. **Done 2026-12-26.**
+- 7.5 Optional: move the picture-placement functions from `gamestream_client` to `windowing`. **Done 2026-12-26.**
 
 Not now: a separate crate for passwords and private files; rewriting `window.rs` in one go.
 

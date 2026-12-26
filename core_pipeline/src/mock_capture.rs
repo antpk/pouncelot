@@ -1,5 +1,5 @@
 use ffmpeg_next as ffmpeg;
-use crate::{VideoCaptureProvider, buffer_pool::FramePool};
+use crate::{CaptureError, VideoCaptureProvider, buffer_pool::FramePool};
 use pouncelot_types::PoolBuffer;
 
 /// Synthetic YUV420P frame source for benchmarking without hardware.
@@ -164,7 +164,7 @@ fn fill_mock_frame(video: &mut ffmpeg::frame::Video, frame_id: u64) {
 }
 
 impl VideoCaptureProvider for MockVideoCapture {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         if self.frame_count < self.max_frames {
             self.frame_count += 1;
             // Acquire from the pool — this is the zero-copy path:

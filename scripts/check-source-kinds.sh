@@ -12,7 +12,7 @@ kinds='^(pouncelot-config/src/|device_manager/src/config\.rs|windowing/src/(sett
 # The parts of a driver, their tests, pairing (the command and the panel), the
 # check of a certificate, the Incus list in the settings, the log (which hides
 # RDP login secrets) and the shutdown (which waits for Incus consoles).
-crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start_tests|[a-z]+_e2e_tests|cli_commands|log_setup|shutdown)\.rs|windowing/src/(certificate_check|gamestream_sink|incus_picker|remote_editor|settings_panel|window|forward_flow|vnc_keysym)\.rs)'
+crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start_tests|[a-z]+_e2e_tests|cli_commands|log_setup|shutdown)\.rs|windowing/src/(certificate_check|gamestream_sink|incus_picker|remote_editor|settings_panel|vnc_keysym)\.rs)'
 
 failed=0
 check() { # what to look for, files where it is fine, what to say

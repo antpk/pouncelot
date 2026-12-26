@@ -40,11 +40,10 @@ rdp_client = { path = "../rdp_client" }
 incus_client = { path = "../incus_client" }
 # Network-feed wiring (story 3): the IDR-recovery closure calls
 # LiRequestIdrFrame directly; IdleProvider implements core_pipeline's
-# VideoCaptureProvider, whose signature names ffmpeg::Error and PoolBuffer.
+# VideoCaptureProvider, whose signature names PoolBuffer.
 # (FramePool itself comes from core_pipeline::buffer_pool — there is no
 # separate buffer_pool crate.)
 moonlight_sys = { path = "../moonlight_sys" }
-ffmpeg-next = "9.1"
 pouncelot-types = { path = "../pouncelot-types" }
 
 # SIGINT/SIGTERM handling; its iterator does not exist on Windows.

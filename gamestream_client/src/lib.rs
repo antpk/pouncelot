@@ -10,7 +10,7 @@
 //! - [`pairing`]: Sans-IO pairing state machine driver (`pair`, `generate_pin`).
 //! - [`keymap`]: pure winit KeyCode -> Windows virtual-key mapping.
 //! - [`input`]: FFI wrapper for the moonlight input queue and the pure
-//!   letterbox/mouse-report translation helpers (no session required).
+//!   mouse-report translation helpers (no session required).
 //! - [`video`]: [`GameStreamProvider`] — a [`core_pipeline::VideoCaptureProvider`]
 //!   that decodes the session's `VideoFrame` channel into NV12 `PoolBuffer`s.
 //!

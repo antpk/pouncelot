@@ -4,7 +4,7 @@ use super::{
     mouse_send_allowed, next_mouse_report,
 };
 use crate::input_sink::{KeyText, SinkError};
-use gamestream_client::input::map_to_video_rect;
+use crate::video_rect::map_to_video_rect;
 use log::{debug, warn};
 
 impl WindowManager {

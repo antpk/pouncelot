@@ -2,8 +2,8 @@
 //! over the network via moonlight-common-c's `LiSend*` functions.
 //!
 //! Dependency direction: this crate depends on `gamestream_client` (which owns
-//! the pure keymap and letterbox mapping); `gamestream_client` never depends on
-//! `windowing`, so there is no cycle.
+//! the pure keymap; the letterbox mapping is in `crate::video_rect`);
+//! `gamestream_client` never depends on `windowing`, so there is no cycle.
 //!
 //! Error policy (per the [`InputSink`] contract):
 //! * `send_mouse_report`, `release_keys`, `release_all` must return

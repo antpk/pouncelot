@@ -12,9 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
-use ffmpeg_next as ffmpeg;
 use pouncelot_types::PoolBuffer;
 use remote_input::{ConnectionGuard, InputSlot};
 
@@ -222,7 +221,7 @@ fn record(error: &Arc<Mutex<Option<SpiceError>>>, spice_error: &SpiceError) {
 }
 
 impl VideoCaptureProvider for SpiceProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         // The provider has no NV12 or generic path; the RGBA path below
         // is the only one.
         Ok(None)

@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
-use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use pouncelot_types::PoolBuffer;
 use device_manager::{AppConfig, ConfigDevice};
 use pouncelot_config::{GameStreamConfig, VncConfig};
@@ -31,6 +31,8 @@ enum Video {
     Nothing,
     Pictures,
     Ended,
+    /// That many errors, then pictures.
+    Broken(usize),
 }
 
 /// What the scripted sources do next, and what was asked of them.
@@ -74,11 +76,23 @@ impl Fake {
 struct FakeVideo;
 
 impl VideoCaptureProvider for FakeVideo {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg_next::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         Ok(None)
     }
 
     fn next_frame_rgba(&mut self) -> RgbaOutcome {
+        {
+            // One lock only: script() guards a Mutex, and locking it
+            // twice at the same time deadlocks.
+            let mut script = script();
+            if let Video::Broken(left) = script.video {
+                if left > 0 {
+                    script.video = Video::Broken(left - 1);
+                    return RgbaOutcome::Failed("scripted".to_string());
+                }
+                return RgbaOutcome::Frame(1, 1, vec![255; 4]);
+            }
+        }
         if script().video == Video::Pictures {
             return RgbaOutcome::Frame(1, 1, vec![255; 4]);
         }
@@ -559,5 +573,32 @@ fn a_refusal_while_retrying_parks() {
     wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1), LoginRefused]);
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(calls("desk open -"), 2);
+    running.stop();
+}
+
+/// Ten errors in a row are survived, and a picture starts the count over.
+#[test]
+fn ten_errors_in_a_row_are_survived_and_a_picture_starts_the_count_over() {
+    let running = start(vec![desk()], |script| script.video = Video::Broken(10));
+    wait("the first picture", &running, || running.frames.try_iter().count() > 0);
+    {
+        let mut script = script();
+        script.video = Video::Broken(10);
+    }
+    wait("the second run of errors", &running, || script().video == Video::Broken(0));
+    running.frames.try_iter().count();
+    wait("a new frame", &running, || running.frames.try_iter().count() > 0);
+    assert!(!running.thread.is_finished());
+    assert_eq!(calls("desk open -"), 1);
+    running.stop();
+}
+
+/// The eleventh error in a row ends the thread, and no frame ever came.
+#[test]
+fn the_eleventh_error_in_a_row_ends_the_thread() {
+    let running = start(vec![desk()], |script| script.video = Video::Broken(11));
+    wait("the thread to end", &running, || running.thread.is_finished());
+    assert_eq!(running.frames.try_iter().count(), 0);
+    assert_eq!(calls("desk open -"), 1);
     running.stop();
 }

@@ -23,14 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{Receiver, RecvTimeoutError};
 use device_manager::Password;
 
 use remote_input::InputSlot;
-// The trait's next_frame signature names ffmpeg::Error; core_pipeline does
-// the same alias (the ffmpeg-next package provides the `ffmpeg` library).
-use ffmpeg_next as ffmpeg;
 use pouncelot_types::PoolBuffer;
 
 /// How long [`VncProvider::next_frame_rgba`] waits for a frame before
@@ -306,7 +303,7 @@ impl Drop for VncProvider {
 }
 
 impl VideoCaptureProvider for VncProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         // The VNC source has no Video-frame path — the full-colour path
         // carries everything. Ok(None) keeps the generic loop quiet.
         Ok(None)

@@ -22,10 +22,9 @@ mod timer_precision;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{Receiver, RecvTimeoutError};
 use device_manager::Password;
-use ffmpeg_next as ffmpeg;
 use pouncelot_types::PoolBuffer;
 use remote_input::InputSlot;
 use tokio::sync::watch;
@@ -151,7 +150,7 @@ impl Drop for RdpProvider {
 }
 
 impl VideoCaptureProvider for RdpProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         // Everything goes through the full-colour path.
         Ok(None)
     }

@@ -26,8 +26,7 @@ use std::time::Duration;
 use crossbeam::channel::Sender;
 use log::{debug, info, warn};
 
-use core_pipeline::VideoCaptureProvider;
-use ffmpeg_next as ffmpeg;
+use core_pipeline::{CaptureError, VideoCaptureProvider};
 use gamestream_client::{App, ClientIdentity, HostClient, Session, SessionConfig, SessionEvent};
 use pouncelot_config::{ConfigDevice, GameStreamCodec, GameStreamConfig, YuvColorMatrix, YuvColorRange};
 use pouncelot_types::PoolBuffer;
@@ -521,7 +520,7 @@ impl Drop for NetworkFeed {
 pub struct IdleProvider;
 
 impl VideoCaptureProvider for IdleProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         Ok(None)
     }
 
