@@ -17,7 +17,6 @@ mod driver;
 mod error;
 mod input;
 mod login_log;
-mod timer_precision;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;

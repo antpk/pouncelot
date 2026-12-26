@@ -2,7 +2,7 @@
 //! more, which would cap a 60 fps source at about 32. Held while a session
 //! runs; other systems need nothing.
 
-pub(crate) struct TimerPrecision(());
+pub struct TimerPrecision(());
 
 #[cfg(windows)]
 #[link(name = "winmm")]
@@ -14,7 +14,7 @@ extern "system" {
 impl TimerPrecision {
     /// Asks for 1 ms until the value is dropped. Windows counts the requests,
     /// so several sessions can hold one each. A refusal only costs frames.
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         // SAFETY: takes a plain number and is matched by the call in `drop`.
         #[cfg(windows)]
         if unsafe { timeBeginPeriod(1) } != 0 {

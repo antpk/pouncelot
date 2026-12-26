@@ -21,6 +21,8 @@
 //! for a few instructions — the window side never awaits on the slot, and
 //! the sends it performs are `try_send` (never blocking).
 
+pub mod timer_precision;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
