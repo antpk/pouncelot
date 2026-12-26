@@ -3,7 +3,7 @@ title: 'Window tests in their own file, old single-target KVM fields gone (T1: 4
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: in-review
+status: built
 baseline_revision: '536bd86551857fa12f300477c52d3d21e0379692'
 route: full
 route_source: auto
@@ -84,6 +84,9 @@ context: ['_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-pl
 ## Plan Change Log
 
 ## Review Triage Log
+
+- 2026-12-26, Gemini Helium (medium) and Qwen4 (medium), whole branch: no findings (high 0, medium 0, low 0, false 0, maybe-false 0). Both compared the old and new state, sink and control functions for each state of the manager, and checked the changed tests for ones that no longer test anything.
+- Checks after the last code change: `make ci-local` 2023 tests passed, `make check-windows` and `make check-macos` passed.
 
 ## Design Notes
 
