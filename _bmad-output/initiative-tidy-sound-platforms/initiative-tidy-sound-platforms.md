@@ -76,12 +76,24 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 
 1. Read this plan, `AGENTS.md` and the files named in your items. Line numbers are of 2026-12-26: search for the names again.
 2. Stay inside your row. Anything else you find goes to `deferred-work.md`.
-3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work.
+3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work. From T3 on (owner, 2026-12-26), Qwen at **medium** thinking explores the code and drafts that plan; the thread's own agent checks the draft against the code at the risky places instead of reading everything itself. This saves the owner's Opus usage.
 4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
 5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
 6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass. `check-macos` does not cover `windowing`, and GitHub skips the Mac job on pull requests: for changes there, start "Build downloads" by hand for the branch with `only=macos`.
 7. Tick the row's items here in the same pull request.
 8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
+
+### Saving Opus usage (from T3 on)
+
+Decided by the owner on 2026-12-26. Nearly all of the usage is reading: every step reads the whole conversation again, and about 90% of the tool output read was code, diffs and logs.
+
+1. **Model of the thread's own agent:** Sonnet for T5, T5b, T6, T7 and other simple rows; Opus for T4, T8, T9 and T13, where mistakes are harder to see. For the other rows the planning thread proposes one when it opens the thread. A Sonnet thread that gets stuck, or finds a decision with real risk, reports it instead of guessing.
+2. **Fresh start after planning:** the plan file must be complete enough to build from alone. When it is committed, building goes on in a new session that reads only the plan, the rules here and `AGENTS.md`.
+3. **Few reports:** to the planning thread only when stuck, when the owner must decide something, and when merged. No "plan ready" or "building finished".
+4. **Long output stays in files:** builds, tests and diffs write to a file; read only the result line and the errors (`tail`, `grep`, `git diff --stat`, then the risky parts of the diff). Qwen looks into failures first.
+5. **Connectors that this project does not need** are turned off by the owner, not by a thread.
+
+Not saved on: the thread's own agent still checks Qwen's diffs and every important claim in the code.
 
 ## Step 1: Test round
 
