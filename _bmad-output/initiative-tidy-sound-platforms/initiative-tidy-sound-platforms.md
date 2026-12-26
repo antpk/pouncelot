@@ -47,6 +47,39 @@ Set by the owner on 2026-12-26. The step numbers below are names, not the order.
 
 Sizes are rough changed lines, tests included. Each numbered item is one task.
 
+## Threads
+
+Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own worktree, branch and pull request. One at a time: the next starts from the new `main` after the one before is merged, and only when the owner says so.
+
+| Thread | Branch | Items | Done when |
+|---|---|---|---|
+| T1 | `refactor/window-tests-and-old-kvm` | 4.3, then 7.1 | Tests are in their own file, the old KVM fields are gone, the same tests pass |
+| T2 | `refactor/split-main` | 4.4, 7.2 | `main()` only calls the start-up steps in order |
+| T3 | `refactor/split-window` | 7.3 | Welcome page and clipboard are out of `window.rs`. Pointer and key forwarding only if the owner agrees after seeing those |
+| T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
+| T5 | `refactor/small-cleanups` | 4.1, 4.2 | One `timer_precision.rs`; no unused telemetry call |
+| T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
+| T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
+| T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
+| T9 | `feat/sound-player` | 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
+| T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
+| T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
+| T12 | `feat/windows-system-keys` | 6.2 | Alt+Tab reaches the source and no key ever stays stuck |
+| T13 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
+
+No thread yet: 6.3 (waits for the owner's answer) and 6.4 (last, needs a card on a real PC).
+
+### Rules for every thread
+
+1. Read this plan, `AGENTS.md` and the files named in your items. Line numbers are of 2026-12-26: search for the names again.
+2. Stay inside your row. Anything else you find goes to `deferred-work.md`.
+3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work.
+4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
+5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
+6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass.
+7. Tick the row's items here in the same pull request.
+8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
+
 ## Step 1: Test round
 
 - 1.1 Fresh Windows zip and Mac app from `main`; v0.1.0 has no RDP. No code.
