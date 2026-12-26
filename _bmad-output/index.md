@@ -13,6 +13,7 @@ self-contained folder with its own PRD, architecture, tickets, and plans.
 | **KVM Extension** (Phase 2) — active | `initiative-kvm-extension/initiative-kvm-extension.md` | Forward keyboard and mouse from the Pouncelot window to the captured target through a CH9329 serial HID bridge. |
 | **Remote Stream** (Phase 3) | `initiative-remote-stream/initiative-remote-stream.md` | Make Sunshine/GameStream hosts first-class feeds: pairing, streamed video and audio, and network keyboard/mouse alongside V4L2 feeds. |
 | **Windows and macOS** (Phase 4) — planned | `initiative-windows-macos/initiative-windows-macos.md` | Build and run Pouncelot on Windows and macOS: network sources first, capture cards and the CH9329 later. |
+| **Tidy up, sound, Windows/macOS** (Phase 5) — active | `initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md` | Tidy the repository, update libraries, add SPICE/Incus/RDP sound, and close the Windows and macOS gaps. |
 
 Each initiative folder also holds its own `tickets/`, plans, research, and
 retrospectives. `initiative-capture-utility/` additionally contains

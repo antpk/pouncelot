@@ -11,6 +11,7 @@ after = ["2.1"]
 hitl = true
 risk = "high"
 
+# On hold (owner, 2026-12-26): CH9329 support is alpha and stays Linux only for now.
 [[entry]]
 id = 2
 type = "story"

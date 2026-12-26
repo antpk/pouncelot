@@ -4,3 +4,5 @@
 - (outcome) SPICE spike passed: watched testvm boot and typed 'a' in it; pure-Rust library flopped, the C-backed one won. User insists SPICE works with any server, not just Incus. Packaging on SteamOS is the next worry.
 - (moment) 2026-12-23, whole-project structure before the RDP epic: Qwen turned up as a second guest beside Helium. They clashed on moving the capture loop: Helium called it a plain move, Qwen a redesign; both were right about different things (move the function whole, never cut its insides first).
 - (outcome) Room's lean: capture loop out of main.rs first, drivers bring their own status words, window.rs left alone until RDP works. Splinter-style holdout: John still asks what the user gets from story 1. Awaiting the user's call.
+- (moment) 2026-12-26, planning tidy-up, sound and Windows/macOS: Helium wanted the crate move last, Winston won 'now' because no branch is open. John and Murat pushed a real test round on Windows and a Mac ahead of new features.
+- (outcome) 2026-12-26: draft Phase 5 plan awaits the owner. The owner called CH9329 alpha and Linux only; John still questions whether Incus on Windows is wanted at all.
