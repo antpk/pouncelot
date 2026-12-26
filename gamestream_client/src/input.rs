@@ -8,8 +8,8 @@
 //! (`LBQ_BOUND_EXCEEDED`). Callers decide how to treat those — the sink maps
 //! them onto `SinkError` semantics.
 //!
-//! The pure functions ([`map_to_video_rect`], [`hid_mod_byte_to_moonlight`],
-//! [`button_mask_bit_to_protocol`], [`wheel_to_protocol`],
+//! The pure functions ([`hid_mod_byte_to_moonlight`],
+//! [`button_mask_bit_to_protocol`], [`wheel_to_protocol`] and
 //! [`translate_mouse_report`]) have no FFI dependency and are unit tested
 //! without a session.
 
