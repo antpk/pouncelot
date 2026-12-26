@@ -58,7 +58,8 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T2 | `refactor/split-main` | 4.4, 7.2 | `main()` only calls the start-up steps in order |
 | T3 | `refactor/split-window` | 7.3 | Welcome page and clipboard are out of `window.rs`. Pointer and key forwarding only if the owner agrees after seeing those |
 | T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
-| T5 | `refactor/small-cleanups` | 4.1, 4.2 | One `timer_precision.rs`; no unused telemetry call |
+| T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back |
+| T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
 | T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
@@ -78,7 +79,7 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work.
 4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
 5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
-6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass.
+6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass. `check-macos` does not cover `windowing`, and GitHub skips the Mac job on pull requests: for changes there, start "Build downloads" by hand for the branch with `only=macos`.
 7. Tick the row's items here in the same pull request.
 8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
 
@@ -125,6 +126,12 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.2 Remove `Overlay::record_telemetry`, which only its tests call. 40 lines.
 - 4.3 Move the tests of `window.rs` (about 5,600 of 11,781 lines) to `window_tests.rs`. Pure move.
 - 4.4 Move the sound set-up out of `main()` (`main.rs`, about lines 736-871). 150 lines.
+- 4.5 Bug found by reading during T1, not yet seen happening: triple Right Ctrl with no sources hides the mouse pointer and does not give it back. First a test that shows it, then the fix, in its own commit (INV-3).
+- 4.6 Are all the tests still needed? About 2,100 test functions on 2026-12-26, 959 of them in `windowing`. They run in about 2 of the 11 minutes of a GitHub check, so the gain is less code to keep up, not speed.
+  - First only a list, crate by crate, starting with `windowing`: keep, merge (many near-copies into one table test), or delete (tests what the compiler or a library already guarantees, repeats another test, or tests code that only tests use). Every entry has a reason and, for a deletion, names the test that still covers the behaviour.
+  - Nothing is deleted before the owner has seen the list. Tests for past bugs, stuck keys, CH9329 and passwords stay unless the owner says otherwise.
+  - After T1 to T5, because those moves need the tests as a safety net; before T7, so that the updates have fewer tests to repair.
+  - Also look at the 60 ignored tests: which ones still get run by anyone?
 
 ## Step 5: Sound
 
