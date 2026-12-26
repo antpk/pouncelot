@@ -105,7 +105,7 @@ mod incus_e2e;
 
 #[cfg(test)]
 use capture_loop::LatestFrameSender;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use remote_input::InputRegistry;
 #[cfg(test)]
 use capture_loop::{
