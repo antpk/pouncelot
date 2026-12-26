@@ -1,10 +1,30 @@
 //! Start-up steps: where the settings are, and loading them.
 
-use device_manager::{app_paths, ConfigError};
+use device_manager::{app_paths, AppConfig, ConfigError, ConfigFingerprint, DeviceRegistry};
+use log::{info, warn};
 use std::path::{Path, PathBuf};
 
+/// What the settings panel needs besides the running settings.
+pub(crate) struct SettingsSeed {
+    pub(crate) config_path: PathBuf,
+    /// Every source, disabled ones included.
+    pub(crate) full_config: AppConfig,
+    pub(crate) config_snapshot: ConfigFingerprint,
+    /// No settings file yet: the window shows the welcome page.
+    pub(crate) first_run: bool,
+}
+
+/// The source to start on.
+pub(crate) struct FeedChoice {
+    pub(crate) device_names: Vec<String>,
+    pub(crate) state_path: PathBuf,
+    pub(crate) initial_feed: usize,
+    /// `--source` was given: this window does not remember its source.
+    pub(crate) source_given: bool,
+}
+
 /// Resolve the config file path from environment or default.
-pub(crate) fn resolve_config_path() -> PathBuf {
+fn resolve_config_path() -> PathBuf {
     app_paths::ENV_CONFIG
         .get()
         .map(PathBuf::from)
@@ -20,7 +40,7 @@ pub(crate) fn carry_over_settings_or_exit() {
 }
 
 /// Say why Pouncelot cannot start, then exit.
-pub(crate) fn cannot_start(text: &str) -> ! {
+fn cannot_start(text: &str) -> ! {
     eprintln!("{text}");
     #[cfg(any(windows, target_os = "macos"))]
     crate::app_start::show_error(text);
@@ -28,7 +48,7 @@ pub(crate) fn cannot_start(text: &str) -> ! {
 }
 
 /// Ensure the config directory exists.
-pub(crate) fn ensure_config_dir(path: &Path) -> Result<(), ConfigError> {
+fn ensure_config_dir(path: &Path) -> Result<(), ConfigError> {
     device_manager::ensure_config_dir(&path.to_path_buf())
         .map_err(|e| ConfigError::IoError(e.to_string()))
 }
@@ -167,6 +187,158 @@ pub(crate) fn generate_sample_config(config_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Find the settings file and make sure its folder exists.
+pub(crate) fn prepare_config_path() -> PathBuf {
+    // Resolve config path
+    let config_path = resolve_config_path();
+    info!("Config path: {}", config_path.display());
+
+    // Ensure config directory exists
+    if let Err(e) = ensure_config_dir(&config_path) {
+        cannot_start(&format!("Failed to create config directory: {}", e));
+    }
+
+    config_path
+}
+
+/// Load the settings, or stop with a message. Returns them without the disabled sources.
+pub(crate) fn load(config_path: PathBuf) -> (AppConfig, SettingsSeed) {
+    // First run: no config file yet. Start with an empty in-memory config
+    // and show the welcome screen, which writes config.yaml and restarts.
+    let first_run = !config_path.exists();
+
+    // Load configuration
+    let config_str = config_path
+        .to_str()
+        .unwrap_or_else(|| {
+            cannot_start("Config path contains invalid UTF-8");
+        });
+
+    // Fingerprint taken just before loading: the settings panel warns when the
+    // file changed since (a hand edit while the app runs).
+    let config_snapshot = device_manager::fingerprint(&config_path);
+    let loaded = if first_run {
+        info!("First run — no config at {}; showing the welcome screen", config_path.display());
+        Ok(pouncelot_config::AppConfig::default())
+    } else {
+        device_manager::load_config(config_str)
+    };
+    let mut config = match loaded {
+        Ok(cfg) => {
+            info!("Configuration loaded successfully");
+            cfg
+        }
+        Err(ConfigError::FileNotFound(path)) => {
+            cannot_start(&format!(
+                "Config file not found: {}\nCreate one at ~/.config/pouncelot/config.yaml",
+                path.display()
+            ));
+        }
+        Err(ConfigError::IoError(msg)) => {
+            cannot_start(&format!("Config I/O error: {}", msg));
+        }
+        Err(ConfigError::ParseError(msg)) => {
+            cannot_start(&format!("Config parse error: {}", msg));
+        }
+        Err(ConfigError::ValidationError(errors)) => {
+            let mut text = "Config validation errors:".to_string();
+            for error in &errors {
+                text.push_str(&format!("\n  - {}", error));
+            }
+            cannot_start(&text);
+        }
+    };
+
+    // Disabled sources (enabled: false) are dropped from the runtime device
+    // list: they keep their settings in the config file but stay absent from
+    // the feed list (F2), number keys and cycling.
+    // The settings panel edits the FULL config, disabled sources included.
+    let full_config = config.clone();
+    let total_devices = config.devices.len();
+    config.devices.retain(|d| d.enabled);
+    let skipped = total_devices - config.devices.len();
+    if skipped > 0 {
+        info!(
+            "Skipped {} disabled device(s) (enabled: false); {} active",
+            skipped,
+            config.devices.len()
+        );
+    }
+
+    let seed = SettingsSeed {
+        config_path,
+        full_config,
+        config_snapshot,
+        first_run,
+    };
+    (config, seed)
+}
+
+/// Choose the first source: `--source`, else the remembered one, else the first.
+pub(crate) fn choose_feed(args: &[String], config_path: &Path, config: &AppConfig) -> FeedChoice {
+    // Names in runtime (enabled) order — the order the feed list and number
+    // keys use; also what `--source` resolves against (ticket 11).
+    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
+
+    // Remembered feed: state.yaml sits next to the config file (the settings
+    // save worker remaps it with the same path). Clamped to the runtime
+    // (enabled) device list; anything out of range falls back to feed 0.
+    let state_path = windowing::state_path_for(config_path);
+    let saved_feed = state_path.to_str().and_then(device_manager::load_state);
+    // Ticket 11: `--source <name|number>` opens this copy on a source given
+    // by another copy's feeds list. It resolves against the runtime
+    // (enabled) device list by name (exact, then case-insensitive) or by
+    // 1-based number; an unknown value warns and falls back to the
+    // remembered feed.
+    let source = crate::cli_commands::source_flag(args);
+    let initial_feed = match source.as_deref() {
+        Some(spec) => match windowing::new_window::resolve_source(&device_names, spec) {
+            Some(index) => index,
+            None => {
+                warn!(
+                    "--source {spec:?} did not match any active source; falling back to the remembered feed"
+                );
+                windowing::initial_feed_index(saved_feed, config.devices.len())
+            }
+        },
+        None => windowing::initial_feed_index(saved_feed, config.devices.len()),
+    };
+    info!(
+        "Initial feed: {} (saved: {:?}, source: {:?}, {} active device(s))",
+        initial_feed,
+        saved_feed,
+        source,
+        config.devices.len()
+    );
+    if config.devices.is_empty() {
+        info!("No active sources — starting with the \"No sources\" screen");
+    }
+
+    FeedChoice {
+        device_names,
+        state_path,
+        initial_feed,
+        source_given: source.is_some(),
+    }
+}
+
+/// The capture cards the device monitor and the sound set-up look up.
+pub(crate) fn build_registry(config: &AppConfig) -> DeviceRegistry {
+    // Build device registry from config
+    let mut registry = DeviceRegistry::new();
+    for device in &config.devices {
+        if let Err(e) = registry.register(
+            device.name.clone(),
+            device.by_id.clone(),
+            device.video_node.clone(),
+        ) {
+            warn!("Failed to register device '{}': {}", device.name, e);
+        }
+    }
+
+    registry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +391,83 @@ mod tests {
 
         // Monitor block must only contain fields MonitorConfig accepts.
         assert_eq!(config.monitor.poll_interval_ms, 2000);
+    }
+
+    #[test]
+    fn test_load_keeps_disabled_sources_only_in_the_seed() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "devices:").unwrap();
+        writeln!(file, "  - {{ name: One, by_id: /dev/v4l/by-id/no-such-one }}").unwrap();
+        writeln!(
+            file,
+            "  - {{ name: Off, by_id: /dev/v4l/by-id/no-such-off, enabled: false }}"
+        )
+        .unwrap();
+        drop(file);
+
+        let (config, seed) = load(config_path);
+        assert!(!seed.first_run);
+        // The running config has only the enabled source ...
+        assert_eq!(config.devices.len(), 1);
+        assert_eq!(config.devices[0].name, "One");
+        // ... while the seed for the settings panel keeps both.
+        assert_eq!(seed.full_config.devices.len(), 2);
+        assert_eq!(seed.full_config.devices[0].name, "One");
+        assert_eq!(seed.full_config.devices[1].name, "Off");
+    }
+
+    #[test]
+    fn test_load_without_a_config_file_is_a_first_run() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        assert!(!config_path.exists());
+
+        let (config, seed) = load(config_path.clone());
+        assert!(seed.first_run);
+        assert!(config.devices.is_empty());
+        assert!(seed.full_config.devices.is_empty());
+        // Loading never writes: the welcome page creates the file.
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn test_choose_feed_prefers_the_source_flag_then_the_state_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let config = {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&config_path).unwrap();
+            writeln!(file, "devices:").unwrap();
+            writeln!(file, "  - {{ name: One, by_id: /dev/v4l/by-id/no-such-one }}").unwrap();
+            writeln!(file, "  - {{ name: Two, by_id: /dev/v4l/by-id/no-such-two }}").unwrap();
+            drop(file);
+            device_manager::load_config(config_path.to_str().unwrap()).unwrap()
+        };
+
+        // `--source two` names the second source.
+        let args = vec!["pouncelot".to_string(), "--source".to_string(), "two".to_string()];
+        let choice = choose_feed(&args, &config_path, &config);
+        assert_eq!(choice.initial_feed, 1);
+        assert!(choice.source_given);
+
+        // Without the flag the remembered feed wins.
+        let state_path = windowing::state_path_for(&config_path);
+        device_manager::save_state(state_path.to_str().unwrap(), 1).unwrap();
+        let args = vec!["pouncelot".to_string()];
+        let choice = choose_feed(&args, &config_path, &config);
+        assert_eq!(choice.initial_feed, 1);
+        assert!(!choice.source_given);
+
+        // An unknown `--source` warns and falls back to the remembered feed.
+        let args = vec!["pouncelot".to_string(), "--source".to_string(), "nope".to_string()];
+        let choice = choose_feed(&args, &config_path, &config);
+        assert_eq!(choice.initial_feed, 1);
+        assert!(choice.source_given);
     }
 
 }

@@ -43,7 +43,7 @@
 
 #[cfg(feature = "telemetry")]
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
-use device_manager::{app_paths, ConfigError, DeviceMonitor, DeviceRegistry};
+use device_manager::{app_paths, DeviceMonitor};
 use log::{error, info, warn};
 
 use std::io::BufRead;
@@ -158,130 +158,12 @@ fn main() {
     // Before anything creates the config directory or loads the identity.
     config_start::carry_over_settings_or_exit();
 
-    // Resolve config path
-    let config_path = config_start::resolve_config_path();
-    info!("Config path: {}", config_path.display());
-
-    // Ensure config directory exists
-    if let Err(e) = config_start::ensure_config_dir(&config_path) {
-        config_start::cannot_start(&format!("Failed to create config directory: {}", e));
-    }
-
+    let config_path = config_start::prepare_config_path();
     cli_commands::generate_config_if_requested(&args, &config_path);
-
-    // First run: no config file yet. Start with an empty in-memory config
-    // and show the welcome screen, which writes config.yaml and restarts.
-    let first_run = !config_path.exists();
-
-    // Load configuration
-    let config_str = config_path
-        .to_str()
-        .unwrap_or_else(|| {
-            config_start::cannot_start("Config path contains invalid UTF-8");
-        });
-
-    // Fingerprint taken just before loading: the settings panel warns when the
-    // file changed since (a hand edit while the app runs).
-    let config_snapshot = device_manager::fingerprint(&config_path);
-    let loaded = if first_run {
-        info!("First run — no config at {}; showing the welcome screen", config_path.display());
-        Ok(pouncelot_config::AppConfig::default())
-    } else {
-        device_manager::load_config(config_str)
-    };
-    let mut config = match loaded {
-        Ok(cfg) => {
-            info!("Configuration loaded successfully");
-            cfg
-        }
-        Err(ConfigError::FileNotFound(path)) => {
-            config_start::cannot_start(&format!(
-                "Config file not found: {}\nCreate one at ~/.config/pouncelot/config.yaml",
-                path.display()
-            ));
-        }
-        Err(ConfigError::IoError(msg)) => {
-            config_start::cannot_start(&format!("Config I/O error: {}", msg));
-        }
-        Err(ConfigError::ParseError(msg)) => {
-            config_start::cannot_start(&format!("Config parse error: {}", msg));
-        }
-        Err(ConfigError::ValidationError(errors)) => {
-            let mut text = "Config validation errors:".to_string();
-            for error in &errors {
-                text.push_str(&format!("\n  - {}", error));
-            }
-            config_start::cannot_start(&text);
-        }
-    };
-
-    // Disabled sources (enabled: false) are dropped from the runtime device
-    // list: they keep their settings in the config file but stay absent from
-    // the feed list (F2), number keys and cycling.
-    // The settings panel edits the FULL config, disabled sources included.
-    let full_config = config.clone();
-    let total_devices = config.devices.len();
-    config.devices.retain(|d| d.enabled);
-    let skipped = total_devices - config.devices.len();
-    if skipped > 0 {
-        info!(
-            "Skipped {} disabled device(s) (enabled: false); {} active",
-            skipped,
-            config.devices.len()
-        );
-    }
-
-    // Names in runtime (enabled) order — the order the feed list and number
-    // keys use; also what `--source` resolves against (ticket 11).
-    let device_names: Vec<String> = config.devices.iter().map(|d| d.name.clone()).collect();
-
-    // Remembered feed: state.yaml sits next to the config file (the settings
-    // save worker remaps it with the same path). Clamped to the runtime
-    // (enabled) device list; anything out of range falls back to feed 0.
-    let state_path = windowing::state_path_for(&config_path);
-    let saved_feed = state_path.to_str().and_then(device_manager::load_state);
-    // Ticket 11: `--source <name|number>` opens this copy on a source given
-    // by another copy's feeds list. It resolves against the runtime
-    // (enabled) device list by name (exact, then case-insensitive) or by
-    // 1-based number; an unknown value warns and falls back to the
-    // remembered feed.
-    let source = cli_commands::source_flag(&args);
-    let initial_feed = match source.as_deref() {
-        Some(spec) => match windowing::new_window::resolve_source(&device_names, spec) {
-            Some(index) => index,
-            None => {
-                warn!(
-                    "--source {spec:?} did not match any active source; falling back to the remembered feed"
-                );
-                windowing::initial_feed_index(saved_feed, config.devices.len())
-            }
-        },
-        None => windowing::initial_feed_index(saved_feed, config.devices.len()),
-    };
-    info!(
-        "Initial feed: {} (saved: {:?}, source: {:?}, {} active device(s))",
-        initial_feed,
-        saved_feed,
-        source,
-        config.devices.len()
-    );
-    if config.devices.is_empty() {
-        info!("No active sources — starting with the \"No sources\" screen");
-    }
-
+    let (config, seed) = config_start::load(config_path);
+    let choice = config_start::choose_feed(&args, &seed.config_path, &config);
     cli_commands::run_startup_benchmark_if_requested();
-
-    // Build device registry from config
-    let mut registry = DeviceRegistry::new();
-    for device in &config.devices {
-        if let Err(e) = registry.register(
-            device.name.clone(),
-            device.by_id.clone(),
-            device.video_node.clone(),
-        ) {
-            warn!("Failed to register device '{}': {}", device.name, e);
-        }
-    }
+    let registry = config_start::build_registry(&config);
 
     // Kept alive until shutdown, where it is dropped by hand.
     #[cfg(feature = "audio")]
@@ -362,22 +244,22 @@ fn main() {
 
     // Wire all device names, matrices, and ranges to WindowManager.
     // Start on the initial feed before the names are wired (the OSD name follows it).
-    wm.set_initial_feed(initial_feed);
-    if source.is_some() {
+    wm.set_initial_feed(choice.initial_feed);
+    if choice.source_given {
         // Ticket 11: a copy opened with --source is a secondary window — it
         // must not overwrite the remembered feed of the copy that spawned it.
         info!("--source given: feed switches will not be remembered (no StateSaver)");
     } else {
-        match state_path.to_str() {
+        match choice.state_path.to_str() {
             Some(p) => wm.set_state_saver(windowing::StateSaver::new(p.to_string())),
             None => warn!("state path is not valid UTF-8; active feed will not be remembered"),
         }
     }
-    wm.set_device_names(device_names.clone());
+    wm.set_device_names(choice.device_names.clone());
     // Seed for the in-app settings panel's working copy.
-    wm.set_app_config(full_config);
-    wm.set_config_path(config_path.clone(), Some(config_snapshot));
-    if first_run {
+    wm.set_app_config(seed.full_config);
+    wm.set_config_path(seed.config_path, Some(seed.config_snapshot));
+    if seed.first_run {
         wm.show_welcome();
     }
     // The capture card editor lists the modes each card reports. Runs on the
@@ -396,7 +278,7 @@ fn main() {
         .map(|d| network_feed::feed_color_override(d).1)
         .collect();
     wm.set_device_ranges(device_ranges);
-    if let Some(first_name) = device_names.get(initial_feed) {
+    if let Some(first_name) = choice.device_names.get(choice.initial_feed) {
         info!("Initial device: '{}'", first_name);
     }
 
@@ -566,7 +448,7 @@ fn main() {
     let capture_handle = spawn_capture_thread(
         LatestFrameSender::new(frame_tx, frame_rx.clone()),
         config.clone(),
-        initial_feed,
+        choice.initial_feed,
         shutdown.clone(),
         drop_counter.clone(),
         redraw_proxy_holder.clone(),
@@ -673,7 +555,7 @@ fn main() {
     // stays None, so all KVM commands are silently dropped. With no sources
     // there is no target to select.
     if !config.devices.is_empty() {
-        if let Err(e) = kvm_manager.switch_target(initial_feed) {
+        if let Err(e) = kvm_manager.switch_target(choice.initial_feed) {
             warn!("KVM: failed to initialize active feed: {}", e);
         }
     }
@@ -839,6 +721,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::TestLoop;
+    use device_manager::ConfigError;
     use std::env;
 
     #[test]
