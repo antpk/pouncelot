@@ -217,7 +217,7 @@ fn a_trusted_machine_gets_the_login_and_may_break_it_off() {
 fn fetching_the_certificate_sends_nothing_either() {
     let server = Server::start(USE_CREDSSP);
     let fingerprint = fetch_certificate("127.0.0.1", server.port, TIMEOUT).unwrap();
-    assert!(is_fingerprint(&fingerprint), "{fingerprint}");
+    assert!(is_fingerprint(&fingerprint), "sha256: and 64 hex digits");
     assert!(server.seen().encrypted.is_empty());
 }
 

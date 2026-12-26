@@ -179,9 +179,10 @@ mod tests {
             (Some("sha256:aa"), shown("sha256:bb"), CHANGED_TEXT, Some("sha256:bb")),
             (Some("sha256:aa"), CertificateState::Failed("no route".to_string()), "no route", None),
         ];
-        for (trusted, state, line, offered) in rows {
+        for (row, (trusted, state, line, offered)) in rows.into_iter().enumerate() {
             let (text, _, accepts) = certificate_line(trusted, &state);
-            assert_eq!((text.as_str(), accepts.as_deref()), (line, offered), "{trusted:?} {state:?}");
+            assert!(text == line, "row {row}: the text");
+            assert!(accepts.as_deref() == offered, "row {row}: what can be trusted");
         }
     }
 
@@ -192,7 +193,7 @@ mod tests {
             certificate: Some("sha256:aa".to_string()),
             ..Default::default()
         };
-        let port = trusted.port;
+        let port = DEFAULT_RDP_PORT;
         for (host, before_port, kept) in [("pc", port, true), ("pc ", port, true), ("other", port, false), ("pc", 1, false)] {
             let mut rdp = trusted.clone();
             forget_other_machine(&mut rdp, &(host.to_string(), before_port));

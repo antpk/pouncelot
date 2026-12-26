@@ -230,7 +230,7 @@ mod tests {
             RdpDriver::default().open(&ctx).err().expect("nothing to log in with")
         };
         let action = open(&config);
-        assert!(action.parks() && action.status().display().contains("user name"), "{action:?}");
+        assert!(action.parks() && action.status().display().contains("user name"), "asks for the user name");
         if let Some(rdp) = &mut config.devices[0].rdp {
             rdp.user = "me".into();
         }
