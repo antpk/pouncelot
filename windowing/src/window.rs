@@ -1042,6 +1042,44 @@ impl WindowManager {
             // Releases and repeats of Esc / Ctrl+S are ours too.
             return false;
         }
+        if self.route_clipboard_chord(pressed, repeat, code, logical, mods) {
+            return true;
+        }
+        let egui_mods = egui::Modifiers {
+            alt: mods.alt_key(),
+            ctrl: mods.control_key(),
+            shift: mods.shift_key(),
+            mac_cmd: false,
+            command: mods.control_key(),
+        };
+        if let Some(key) = code.and_then(settings_panel::egui_key) {
+            self.pending_egui_events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat,
+                modifiers: egui_mods,
+            });
+        }
+        // Printable text, but not control chords (Ctrl+A is a command).
+        if pressed && !mods.control_key() && !mods.alt_key() {
+            if let Some(text) = text {
+                if !text.is_empty() && !text.chars().any(char::is_control) {
+                    self.pending_egui_events.push(egui::Event::Text(text.to_string()));
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn route_clipboard_chord(
+        &mut self,
+        pressed: bool,
+        repeat: bool,
+        code: Option<winit::keyboard::KeyCode>,
+        logical: Option<&winit::keyboard::Key>,
+        mods: crate::input::ModifiersState,
+    ) -> bool {
         // Clipboard chords (plan D1-D3, D7, K2): Ctrl+V / Shift+Insert
         // paste, Ctrl+C / Ctrl+Insert copy, Ctrl+X / Shift+Delete cut; Alt
         // disarms them. C, V and X match on the logical key (any case); the
@@ -1108,31 +1146,7 @@ impl WindowManager {
                 self.consumed_chord_keys.retain(|other| *other != k);
             }
         }
-        let egui_mods = egui::Modifiers {
-            alt: mods.alt_key(),
-            ctrl: mods.control_key(),
-            shift: mods.shift_key(),
-            mac_cmd: false,
-            command: mods.control_key(),
-        };
-        if let Some(key) = code.and_then(settings_panel::egui_key) {
-            self.pending_egui_events.push(egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed,
-                repeat,
-                modifiers: egui_mods,
-            });
-        }
-        // Printable text, but not control chords (Ctrl+A is a command).
-        if pressed && !mods.control_key() && !mods.alt_key() {
-            if let Some(text) = text {
-                if !text.is_empty() && !text.chars().any(char::is_control) {
-                    self.pending_egui_events.push(egui::Event::Text(text.to_string()));
-                }
-            }
-        }
-        true
+        false
     }
 
     /// The clipboard paste token for the current context (plan D5): modal
