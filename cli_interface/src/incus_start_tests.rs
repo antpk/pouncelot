@@ -15,7 +15,7 @@ use windowing::NetworkFeedStatus;
 use crate::driver_feed::DriverFeedAction;
 use crate::source_driver::OpenContext;
 use crate::spice_feed::SpiceDriver;
-use crate::spice_start::tests::{spice_config, wait_end_of_stream};
+use crate::spice_start_tests::tests::{spice_config, wait_end_of_stream};
 use crate::test_support::TestFeed;
 use fake_incus::{FakeIncus, FakeVm};
 

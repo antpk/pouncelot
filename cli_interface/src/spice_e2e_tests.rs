@@ -7,7 +7,7 @@
 //! The QEMU is the one `spice_client/tests/login.rs` uses
 //! (`support/server.rs`, pulled in with a `#[path]` mod); the config is
 //! written as YAML and parsed through device_manager's loader with
-//! `spice_start`'s `spice_config`, and the feed starts with its `start` —
+//! `spice_start_tests`'s `spice_config`, and the feed starts with its `start` —
 //! the same path the app takes. Every test boots a local QEMU or a
 //! silent listener, so every one is `#[ignore]`d; each has a 20 s
 //! deadline. No test saves or loads a password — the store is the user's
@@ -30,7 +30,7 @@ mod tests {
     use crate::driver_feed::{DriverFeedAction, REASON_CONNECTION_LOST};
     use crate::source_driver::SourceDriver;
     use crate::spice_feed::SpiceDriver;
-    use crate::spice_start::tests::{spice_config, start, wait_end_of_stream};
+    use crate::spice_start_tests::tests::{spice_config, start, wait_end_of_stream};
     use crate::test_support::TestFeed;
 
     use super::server::Server;
