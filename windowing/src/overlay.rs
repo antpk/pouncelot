@@ -685,11 +685,6 @@ impl Overlay {
         self.state_generation += 1;
     }
 
-    /// Record a telemetry event.
-    pub fn record_telemetry(&mut self, label: &str, value: f64) {
-        self.telemetry.record(label, value);
-    }
-
     /// Set the instability indicator state.
     /// When true, a yellow border is drawn around the window edge.
     pub fn set_instability(&mut self, active: bool) {
@@ -1996,23 +1991,6 @@ impl Default for TelemetryStrip {
 }
 
 impl TelemetryStrip {
-    /// Record a telemetry value.
-    fn record(&mut self, label: &str, value: f64) {
-        // Only update once per frame (~16ms)
-        if self.last_update.elapsed() < Duration::from_millis(16) {
-            return;
-        }
-
-        let formatted = if value < 1.0 {
-            format!("{:.2}ms", value * 1000.0)
-        } else {
-            format!("{:.0}", value)
-        };
-
-        self.entries = vec![(label.to_string(), formatted)];
-        self.last_update = Instant::now();
-    }
-
     /// Render the telemetry strip using egui.
     fn render(&self, p: &egui::Painter) {
         // Same 1 s freshness gate as `Overlay::has_telemetry`: stale values
@@ -2809,10 +2787,8 @@ mod tests {
     #[test]
     fn telemetry_needs_repaint_while_fresh() {
         let mut overlay = Overlay::default();
-        // record() no-ops within 16 ms of the last update, so age the strip
-        // first to get a real entry recorded.
-        overlay.telemetry.last_update = Instant::now() - Duration::from_millis(100);
-        overlay.record_telemetry("FPS", 59.94);
+        overlay.telemetry.entries = vec![("FPS".into(), "60".into())];
+        overlay.telemetry.last_update = Instant::now();
         assert!(overlay.has_telemetry());
         assert!(overlay.needs_repaint(), "fresh telemetry needs repaint");
     }
@@ -2820,8 +2796,8 @@ mod tests {
     #[test]
     fn stale_telemetry_strips_render_no_text() {
         let mut overlay = Overlay::default();
-        overlay.telemetry.last_update = Instant::now() - Duration::from_millis(100);
-        overlay.record_telemetry("FPS", 59.94);
+        overlay.telemetry.entries = vec![("FPS".into(), "60".into())];
+        overlay.telemetry.last_update = Instant::now();
         // Age the strip past the 1 s freshness gate.
         overlay.telemetry.last_update = Instant::now() - Duration::from_secs(2);
         assert!(!overlay.has_telemetry());
