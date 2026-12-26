@@ -808,11 +808,6 @@ fn test_pending_button_queue_overflow_keeps_first_press() {
         1.0,
         1,
     );
-    #[allow(deprecated)]
-    {
-        wm.kvm_active = true;
-    }
-
     // Fill the ring with 8 distinct masks (no sender involved).
     for mask in [0x01u8, 0x03, 0x02, 0x06, 0x04, 0x0C, 0x08, 0x18] {
         wm.kvm_mouse_buttons = mask;
@@ -1699,8 +1694,9 @@ fn wm_with_fake_sink() -> (WindowManager, RecordingSink) {
         1.0,
         2,
     );
-    wm.kvm_sender = Some(Box::new(fake.clone()));
-    wm.kvm_active = true;
+    // One recording sink behind both feeds, control on.
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![Box::new(fake.clone()), Box::new(fake.clone())]));
+    set_kvm(&mut wm, true);
     (wm, fake)
 }
 
@@ -2221,7 +2217,6 @@ fn sink_receives_scroll_with_delivered_mask() {
 #[test]
 fn sink_receives_release_all_on_toggle_to_passive() {
     let (mut wm, fake) = wm_with_fake_sink();
-    wm.kvm_state = KvmState::Active;
     wm.set_kvm_state(KvmState::Passive);
     assert_eq!(fake.take(), vec![Call::SetForwarding(false), Call::ReleaseAll]);
     wm.set_kvm_state(KvmState::Active);
@@ -2231,7 +2226,6 @@ fn sink_receives_release_all_on_toggle_to_passive() {
 #[test]
 fn sink_full_on_toggle_to_passive_is_retried_in_order() {
     let (mut wm, fake) = wm_with_fake_sink();
-    wm.kvm_state = KvmState::Active;
     fake.fail_next(SinkError::Full);
     fake.fail_next(SinkError::Full);
     wm.set_kvm_state(KvmState::Passive);
@@ -2247,7 +2241,7 @@ fn sink_full_on_toggle_to_passive_is_retried_in_order() {
 #[test]
 fn sink_of_old_target_gets_release_all_retry_after_feed_switch() {
     let (old, new) = (RecordingSink::default(), RecordingSink::default());
-    let (mut wm, legacy) = wm_with_fake_sink();
+    let (mut wm, _) = wm_with_fake_sink();
     let mut manager =
         KvmManager::with_sinks(vec![Box::new(old.clone()), Box::new(new.clone())]);
     manager.set_active_kvm_state(KvmState::Active);
@@ -2262,7 +2256,6 @@ fn sink_of_old_target_gets_release_all_retry_after_feed_switch() {
     assert_eq!(old.take(), vec![Call::ReleaseAll]);
     assert!(wm.pending_old_target_releases.is_empty());
     assert_eq!(new.take(), vec![], "nothing is sent to the new target");
-    assert_eq!(legacy.take(), vec![], "the manager's target wins over the legacy sink");
 }
 
 // Ticket 10 review: when the capture thread rejects a switch (Busy / open
@@ -2274,7 +2267,7 @@ fn sink_of_old_target_gets_release_all_retry_after_feed_switch() {
 #[test]
 fn rejected_switch_restores_the_window_to_the_running_feed() {
     let (old, new) = (RecordingSink::default(), RecordingSink::default());
-    let (mut wm, legacy) = wm_with_fake_sink();
+    let (mut wm, _) = wm_with_fake_sink();
     let mut manager =
         KvmManager::with_sinks(vec![Box::new(old.clone()), Box::new(new.clone())]);
     manager.set_active_kvm_state(KvmState::Active);
@@ -2317,7 +2310,6 @@ fn rejected_switch_restores_the_window_to_the_running_feed() {
     wm.on_switch_rejected(9, wm.switch_seq, wm.capture_epoch);
     assert_eq!(wm.active_feed(), 0, "unknown indices are ignored");
     assert!(matches!(rx.try_recv(), Err(_)));
-    assert_eq!(legacy.take(), vec![], "no stray input reaches the legacy sink");
 }
 
 // Review fix: a late SwitchRejected must not revert a LATER successful
@@ -2327,7 +2319,7 @@ fn rejected_switch_restores_the_window_to_the_running_feed() {
 #[test]
 fn stale_switch_rejected_after_a_newer_switch_is_ignored() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let mut cfg = two_source_config();
     cfg.devices
         .push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
@@ -2363,7 +2355,7 @@ fn stale_switch_rejected_after_a_newer_switch_is_ignored() {
 #[test]
 fn switch_rejected_with_a_pre_apply_epoch_is_ignored() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     let (tx, _rx) = crossbeam::channel::unbounded();
@@ -2599,7 +2591,7 @@ fn shortcut_inhibit_follows_kvm_state_focus_feed_switch_and_shutdown() {
     use crate::shortcut_inhibit::tests::{Call as Inhibit, FakeBackend};
 
     let fake = FakeBackend::default();
-    let (mut wm, _legacy) = wm_with_fake_sink();
+    let (mut wm, _sink) = wm_with_fake_sink();
     wm.set_kvm_manager(KvmManager::with_sinks(vec![
         Box::new(RecordingSink::default()),
         Box::new(RecordingSink::default()),
@@ -2729,14 +2721,6 @@ fn active_edges_mask_encodes_all_four_edges() {
 
 // ---- Settings panel (epic 8, story 1) ----
 
-/// Same as `wm_with_fake_sink`, with KVM Active in both the legacy flag
-/// and the state enum (the transition code reads the enum).
-fn wm_kvm_active() -> (WindowManager, RecordingSink) {
-    let (mut wm, sink) = wm_with_fake_sink();
-    wm.kvm_state = KvmState::Active;
-    (wm, sink)
-}
-
 // ---- Hold-gesture KVM toggle (hold Right Ctrl / both mouse buttons) ----
 //
 // The real path minus the winit event: winit KeyEvent is crate-private,
@@ -2814,7 +2798,7 @@ fn quit_keys_need_nothing_in_the_way() {
     app.wm.focused = false;
     blocked(&mut app, "no focus");
     let mut app = ready();
-    app.wm.kvm_active = true;
+    set_kvm(&mut app.wm, true);
     blocked(&mut app, "control on");
     let mut app = ready();
     app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
@@ -2846,7 +2830,7 @@ fn quit_keys_need_nothing_in_the_way() {
 #[test]
 fn a_lost_target_is_told_once_per_loss_and_only_during_control() {
     let (mut wm, sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.device_name = "Mac mini".to_string();
     wm.overlay = Some(crate::overlay::Overlay::default());
     // The colour of the notice shown since the last look.
@@ -2903,35 +2887,44 @@ fn the_countdown_says_what_the_hold_does_and_goes_with_it() {
 
 #[test]
 fn a_source_change_cancels_the_hold() {
-    let mut wm = wm_with_devices(2);
+    let (mut wm, _) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let t = Instant::now();
     press_right_ctrl(&mut wm, t);
+    assert!(wm.hold_gesture.running().is_some());
     wm.switch_feed(2);
+    assert_eq!(wm.hold_gesture.running(), None);
     assert!(!hold_fires(&mut wm, t + HOLD));
     assert_eq!(wm.kvm_state(), KvmState::Passive);
 
     // The same when the source list changes under the hold.
     let mut wm = wm_running(two_source_config());
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(RecordingSink::default()),
+        Box::new(RecordingSink::default()),
+    ]));
     wm.focused = true;
     press_right_ctrl(&mut wm, t);
+    assert!(wm.hold_gesture.running().is_some());
     wm.apply_saved_config(&saved_with(|c| {
         c.devices.remove(0);
     }));
+    assert_eq!(wm.hold_gesture.running(), None);
     assert!(!hold_fires(&mut wm, t + HOLD));
 }
 
 #[test]
 fn a_source_that_became_view_only_during_the_hold_is_not_controlled() {
     let (mut wm, _) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let t = Instant::now();
     press_right_ctrl(&mut wm, t);
     wm.set_kvm_manager(KvmManager::with_sinks(Vec::new()));
     assert!(!wm.can_control());
     assert!(!hold_fires(&mut wm, t + HOLD));
-    assert_eq!(wm.kvm_state, KvmState::Passive);
+    assert_eq!(wm.kvm_state(), KvmState::Passive);
 }
 
 #[test]
@@ -2948,6 +2941,7 @@ fn the_hold_time_shown_is_the_one_used() {
 #[test]
 fn hold_right_ctrl_toggles_kvm_after_the_hold_time() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let t = Instant::now();
     wm.hold_gesture
@@ -2966,7 +2960,7 @@ fn hold_right_ctrl_toggles_kvm_after_the_hold_time() {
 
 #[test]
 fn hold_right_ctrl_again_toggles_back_to_passive() {
-    let (mut wm, sink) = wm_kvm_active();
+    let (mut wm, sink) = wm_with_fake_sink();
     wm.focused = true;
     let t = Instant::now();
     wm.hold_gesture
@@ -2979,6 +2973,7 @@ fn hold_right_ctrl_again_toggles_back_to_passive() {
 #[test]
 fn another_key_press_during_the_hold_does_not_toggle() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let t = Instant::now();
     wm.hold_gesture
@@ -2993,6 +2988,7 @@ fn another_key_press_during_the_hold_does_not_toggle() {
 #[test]
 fn focus_loss_during_the_hold_does_not_toggle() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let t = Instant::now();
     wm.hold_gesture
@@ -3011,7 +3007,7 @@ fn opening_the_settings_panel_during_the_hold_does_not_toggle() {
     let (mut wm, sink) = wm_with_fake_sink();
     // KVM off, so closing the panel does not resume it to Active and
     // confuse the assertion below.
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let t = Instant::now();
     wm.hold_gesture
@@ -3034,6 +3030,7 @@ fn opening_the_settings_panel_during_the_hold_does_not_toggle() {
 #[test]
 fn hold_mouse_buttons_toggles_and_releases_the_egui_presses() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let mut input = AppConfig::default();
     input.kvm_gesture = KvmGesture::HoldMouseButtons;
@@ -3076,6 +3073,7 @@ fn hold_mouse_buttons_toggles_and_releases_the_egui_presses() {
 #[test]
 fn hold_mouse_buttons_one_released_early_does_not_toggle() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let mut input = AppConfig::default();
     input.kvm_gesture = KvmGesture::HoldMouseButtons;
@@ -3097,6 +3095,7 @@ fn hold_mouse_buttons_one_released_early_does_not_toggle() {
 #[test]
 fn default_gesture_ignores_mouse_holds() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     assert_eq!(wm.hold_gesture.gesture(), KvmGesture::HoldRightCtrl);
     let t = Instant::now();
@@ -3113,6 +3112,7 @@ fn default_gesture_ignores_mouse_holds() {
 #[test]
 fn triple_right_ctrl_gesture_ignores_holds() {
     let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
     wm.focused = true;
     let mut input = AppConfig::default();
     input.kvm_gesture = KvmGesture::TripleRightCtrl;
@@ -3127,7 +3127,7 @@ fn triple_right_ctrl_gesture_ignores_holds() {
 
 #[test]
 fn settings_open_pauses_kvm_and_close_restores_it() {
-    let (mut wm, sink) = wm_kvm_active();
+    let (mut wm, sink) = wm_with_fake_sink();
     wm.open_settings_panel(Section::Sources);
     assert!(wm.settings_panel_open());
     assert!(!wm.kvm_active_state(), "forwarding is paused while open");
@@ -3145,7 +3145,7 @@ fn settings_open_pauses_kvm_and_close_restores_it() {
 #[test]
 fn settings_open_with_kvm_off_leaves_kvm_off_on_close() {
     let (mut wm, sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.open_settings_panel(Section::Display);
     let action = wm.settings_panel.request_close();
     wm.apply_panel_action(action);
@@ -3155,7 +3155,7 @@ fn settings_open_with_kvm_off_leaves_kvm_off_on_close() {
 
 #[test]
 fn keys_while_settings_open_never_reach_the_sink_or_quit() {
-    let (mut wm, sink) = wm_kvm_active();
+    let (mut wm, sink) = wm_with_fake_sink();
     wm.open_settings_panel(Section::Display);
     sink.take();
 
@@ -3188,7 +3188,7 @@ fn keys_while_settings_open_never_reach_the_sink_or_quit() {
 #[test]
 fn armed_capture_field_gets_raw_keys_and_esc_cancels_only_the_capture() {
     let (mut wm, sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.open_settings_panel(Section::InputHotkeys);
     wm.settings_panel.arm_capture(crate::settings_sections::Binding::AppMenu);
 
@@ -3223,7 +3223,7 @@ fn armed_capture_field_gets_raw_keys_and_esc_cancels_only_the_capture() {
 #[test]
 fn escape_closes_clean_panel_and_asks_when_dirty() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.open_settings_panel(Section::Display);
     wm.settings_panel.working_mut().input.cursor_dot = false;
     wm.settings_panel.mark_edited();
@@ -3245,7 +3245,7 @@ fn escape_closes_clean_panel_and_asks_when_dirty() {
 
 #[test]
 fn ctrl_s_requests_save_only_when_dirty_and_is_not_forwarded() {
-    let (mut wm, sink) = wm_kvm_active();
+    let (mut wm, sink) = wm_with_fake_sink();
     wm.open_settings_panel(Section::Display);
     sink.take();
     wm.input_manager_mut()
@@ -3267,7 +3267,7 @@ fn ctrl_s_requests_save_only_when_dirty_and_is_not_forwarded() {
 /// must never touch the real clipboard.
 fn wm_with_fake_clipboard() -> WindowManager {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let fake = crate::clipboard::FakeClipboard::new(Some("host".into()), None);
     let factory: crate::clipboard::BackendFactory =
         Arc::new(move || Ok(Box::new(fake.clone())));
@@ -3488,7 +3488,7 @@ fn token_moves_when_the_source_list_changes_under_the_selection() {
     // stays row 0. The token must differ even though section, source and
     // focus are unchanged.
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.open_settings_panel(Section::Sources);
     wm.settings_panel.select_source(0);
@@ -3520,7 +3520,7 @@ fn welcome_token_moves_when_the_card_rows_change() {
     // sync that changes the rows must move the token; an identical
     // rebuild must not.
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.show_welcome();
     let token_before = wm.clipboard_token();
     let card = || device_manager::CaptureCandidate {
@@ -3545,7 +3545,7 @@ fn welcome_save_bumps_the_modal_session() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(pouncelot_config::AppConfig::default());
     wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
     wm.show_welcome();
@@ -3602,7 +3602,7 @@ fn cut_is_consumed_when_the_clipboard_cannot_open() {
         })
     };
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
     wm.clipboard.prewarm_copy();
     // Wait for the first failed open: count the factory calls and poll
@@ -3689,7 +3689,7 @@ fn wm_with_spy_clipboard(
     let factory: crate::clipboard::BackendFactory =
         Arc::new(move || Ok(Box::new(fake.clone())));
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
     (wm, state)
 }
@@ -3905,7 +3905,7 @@ fn cut_during_a_blocked_open_is_consumed_and_works_after_it() {
         Ok(Box::new(crate::clipboard::FakeClipboard::empty()))
     });
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.clipboard = crate::clipboard::ClipboardWorker::new(factory);
     wm.open_settings_panel(Section::Sources);
     // The open is blocked: the cut chord is consumed, no Event::Cut.
@@ -4045,7 +4045,7 @@ fn masked_password_field_copies_nothing() {
 #[test]
 fn welcome_screen_owns_keys_and_skip_closes_it() {
     let (mut wm, sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.show_welcome();
     assert!(wm.welcome_open() && wm.modal_open() && wm.list_open());
     sink.take();
@@ -4068,7 +4068,7 @@ fn welcome_start_writes_first_config_and_requests_restart() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let mut base = pouncelot_config::AppConfig::default();
     base.input.settings_key = "F11".to_string();
     wm.set_app_config(base);
@@ -4122,7 +4122,7 @@ fn save_runs_on_worker_writes_file_and_reports_saved() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_config_path(path.clone(), None);
     // The normal copy remembers the feed: its saves remap state.yaml
@@ -4169,7 +4169,7 @@ fn temp_config_file(dir: &tempfile::TempDir) -> (std::path::PathBuf, device_mana
 #[test]
 fn config_changed_on_disk_applies_hotkey_live() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let mut cfg = pouncelot_config::AppConfig::default();
     cfg.input.settings_key = "F12".to_string();
     wm.set_app_config(cfg.clone());
@@ -4192,7 +4192,7 @@ fn config_changed_on_disk_applies_hotkey_live() {
 #[test]
 fn config_changed_on_disk_dirty_panel_keeps_edits_and_asks() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let cfg = two_source_config();
     wm.set_app_config(cfg.clone());
     wm.running_config = cfg.clone();
@@ -4223,7 +4223,7 @@ fn config_changed_on_disk_dirty_panel_keeps_edits_and_asks() {
 #[test]
 fn config_changed_on_disk_clean_panel_reloads() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let cfg = two_source_config();
     wm.set_app_config(cfg.clone());
     wm.running_config = cfg.clone();
@@ -4252,7 +4252,7 @@ fn config_changed_on_disk_is_ignored_while_welcome_is_open() {
     // and the welcome flow reports its own outcome — an external change
     // must be ignored entirely: no apply, no snapshot update.
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let cfg = two_source_config();
     wm.set_app_config(cfg.clone());
     wm.running_config = cfg.clone();
@@ -4285,7 +4285,7 @@ fn config_changed_on_disk_matching_the_known_fingerprint_is_ignored() {
     // the snapshot this window knows is our own save (or a duplicate
     // event), not an external change — ignore it.
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let cfg = two_source_config();
     wm.set_app_config(cfg.clone());
     wm.running_config = cfg.clone();
@@ -4306,7 +4306,7 @@ fn second_save_before_restart_remaps_against_the_running_order() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let mut cfg = two_source_config();
     cfg.devices.push(pouncelot_config::ConfigDevice::with_defaults("C", "/dev/v4l/by-id/c"));
     wm.set_app_config(cfg);
@@ -4350,7 +4350,7 @@ fn save_from_a_window_without_a_state_saver_does_not_write_state_yaml() {
     let state = dir.path().join("state.yaml");
     std::fs::write(&state, "active_feed: 1\n").expect("seed state");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_config_path(path, None);
     wm.open_settings_panel(Section::Sources);
@@ -4576,7 +4576,7 @@ fn live_apply_source_changes_apply_live() {
 #[test]
 fn live_source_reorder_follows_active_by_name_and_notifies_capture() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     wm.active_feed = 1; // running on B
@@ -4603,7 +4603,7 @@ fn live_source_reorder_follows_active_by_name_and_notifies_capture() {
 #[test]
 fn live_source_removal_of_the_active_source_disarms_panel_resume() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     wm.active_feed = 1; // running on B
@@ -4633,7 +4633,7 @@ fn live_source_removal_of_the_active_source_disarms_panel_resume() {
 #[test]
 fn live_source_removal_of_all_clears_the_list() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     wm.active_feed = 1;
@@ -4659,7 +4659,7 @@ fn live_source_removal_of_all_clears_the_list() {
 #[test]
 fn pending_apply_sources_is_retried_from_the_event_loop() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     // Bounded channel pre-filled: the apply cannot be sent right away.
@@ -4697,7 +4697,7 @@ fn pending_apply_sources_is_retried_from_the_event_loop() {
 #[test]
 fn switch_feed_folds_into_a_pending_apply_instead_of_overtaking() {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     let (tx, rx) = crossbeam::channel::bounded(1);
@@ -4730,7 +4730,7 @@ fn hotkey_only_save_applies_without_a_restart_prompt() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_config_path(path.clone(), None);
     wm.open_settings_panel(Section::Sources);
@@ -4749,7 +4749,7 @@ fn window_save_lists_its_reason_and_a_later_hotkey_save_keeps_it() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_config_path(path.clone(), None);
     wm.open_settings_panel(Section::Sources);
@@ -4775,7 +4775,7 @@ fn save_with_validation_errors_never_starts_a_worker() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_config_path(path.clone(), None);
     wm.open_settings_panel(Section::Sources);
@@ -4793,7 +4793,7 @@ fn external_edit_prompts_then_overwrite_saves() {
     let path = dir.path().join("config.yaml");
     std::fs::write(&path, "devices: []\n").expect("write");
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.set_app_config(two_source_config());
     wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
     wm.open_settings_panel(Section::Sources);
@@ -4821,7 +4821,7 @@ fn feeds_list_ends_with_the_add_sources_row_that_opens_settings() {
     use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind, ADD_SOURCES_LABEL};
 
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     let feeds = ["A", "B"]
         .iter()
         .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
@@ -4845,7 +4845,7 @@ fn feeds_list_ends_with_the_add_sources_row_that_opens_settings() {
 fn feeds_list_with_no_feeds_still_offers_add_sources() {
     use crate::feed_menu::{ListAction, ListKind};
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
     assert!(wm.apply_list_action(ListAction::Pick));
     assert!(wm.settings_panel_open());
@@ -4861,7 +4861,7 @@ fn wm_with_status(
     kvm_active: bool,
 ) -> WindowManager {
     let (mut wm, _sink) = wm_with_fake_sink();
-    wm.kvm_active = kvm_active;
+    set_kvm(&mut wm, kvm_active);
     wm.set_app_config(cfg);
     wm.overlay = Some(crate::overlay::Overlay::default());
     wm.set_network_status(Some(status));
@@ -5122,7 +5122,7 @@ fn test_bar_hits() -> crate::overlay::BarHits {
 
 fn app_with_bar() -> WindowAppHandler {
     let (mut wm, _) = wm_with_fake_sink();
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     wm.bar_hits = test_bar_hits();
     wm.overlay = Some(crate::overlay::Overlay::default());
     WindowAppHandler::new(wm)
@@ -5241,7 +5241,7 @@ fn a_held_fullscreen_key_switches_only_once() {
     assert!(!held().fullscreen_key_still_held(f, true, ms(1000)));
     // During control the key is the source's.
     let mut app = held();
-    app.wm.kvm_active = true;
+    set_kvm(&mut app.wm, true);
     assert!(!app.fullscreen_key_still_held(f, true, ms(10)));
 }
 
@@ -5252,10 +5252,9 @@ fn fullscreen_key_works_only_with_nothing_in_the_way() {
     assert!(app.fullscreen_hotkey(f, true));
     assert!(!app.fullscreen_hotkey(f, false), "a release or repeat");
 
-    app.wm.kvm_active = true;
+    set_kvm(&mut app.wm, true);
     assert!(!app.fullscreen_hotkey(f, true), "control on");
-    app.wm.kvm_active = false;
-
+    set_kvm(&mut app.wm, false);
     app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
     assert!(!app.fullscreen_hotkey(f, true), "list open");
     app.wm.close_list();
@@ -5287,7 +5286,7 @@ fn double_click_switches_full_screen_only_on_the_empty_bar() {
     assert!(!app.handle_bar_double_click(Some(egui::pos2(950.0, 30.0))), "a button");
     assert!(!app.handle_bar_double_click(Some(egui::pos2(300.0, 200.0))), "the picture");
     assert!(!app.handle_bar_double_click(None));
-    app.wm.kvm_active = true;
+    set_kvm(&mut app.wm, true);
     assert!(!app.handle_bar_double_click(empty));
 }
 
@@ -5363,9 +5362,9 @@ fn nothing_drags_during_control_or_with_a_list_or_panel_open() {
     let far = EMPTY + egui::vec2(50.0, 0.0);
     let mut wm = app_with_bar().wm;
     wm.track_bar_press(true, true, EMPTY);
-    wm.kvm_active = true;
+    set_kvm(&mut wm, true);
     assert!(!wm.bar_drag_starts(far), "control began during the press");
-    wm.kvm_active = false;
+    set_kvm(&mut wm, false);
     assert!(!wm.bar_drag_starts(far), "and the press is forgotten");
 
     wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
