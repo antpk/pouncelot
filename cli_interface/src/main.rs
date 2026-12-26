@@ -43,7 +43,7 @@
 
 #[cfg(feature = "telemetry")]
 use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
-use device_manager::{app_paths, DeviceMonitor};
+use device_manager::app_paths;
 use log::{error, info, warn};
 
 use std::io::BufRead;
@@ -64,6 +64,7 @@ mod audio_start;
 mod cli_commands;
 mod config_start;
 mod window_start;
+mod monitor_start;
 mod log_setup;
 mod capture_loop;
 mod source_driver;
@@ -94,7 +95,7 @@ mod incus_start;
 #[cfg(all(test, unix))]
 mod incus_e2e;
 
-use capture_loop::{feed_info, spawn_capture_thread, LatestFrameSender};
+use capture_loop::{spawn_capture_thread, LatestFrameSender};
 use remote_input::InputRegistry;
 #[cfg(test)]
 use capture_loop::{
@@ -155,34 +156,7 @@ fn main() {
 
     let mut wm = window_start::create(&config, seed, &choice);
 
-    // Feed names/kinds for the overlay's feeds list. Capture-card presence
-    // (from the device monitor) and host reachability (from the window's
-    // probe workers) share one status channel that the window drains.
-    let (feed_status_tx, feed_status_rx) = crossbeam::channel::unbounded();
-    wm.set_feeds(
-        config.devices.iter().map(feed_info).collect(),
-        feed_status_tx.clone(),
-        feed_status_rx,
-    );
-
-    // Create device monitor
-    let mut monitor = DeviceMonitor::from_config(registry, &config.monitor);
-    monitor.on_presence(move |name, state| {
-        // A closed channel only means the window is gone (shutdown).
-        let _ = feed_status_tx.send(windowing::FeedStatusEvent::Presence {
-            name: name.to_string(),
-            present: *state == device_manager::DeviceState::Connected,
-        });
-    });
-
-    // Wire device monitor callback to WindowManager via channel
-    let (callback, device_state_rx) = windowing::wire_device_monitor();
-    monitor.on_state_change(callback);
-    let monitor_handle = monitor.start();
-    info!(
-        "Device monitor started (poll_interval={}ms)",
-        monitor.config().poll_interval.as_millis()
-    );
+    let (monitor, device_state_rx) = monitor_start::start(&mut wm, registry, &config);
 
     // Create crossbeam channel for frame transfer (bounded: capacity 1).
     // Single-slot backpressure: only the latest frame is kept. If the
@@ -473,9 +447,9 @@ fn main() {
     }
 
     // 2. Stop the device monitor
-    monitor.stop();
+    monitor.monitor.stop();
     // Wait for the monitor thread to exit cleanly.
-    if let Err(e) = monitor_handle.stop_and_join() {
+    if let Err(e) = monitor.handle.stop_and_join() {
         error!("Monitor thread panicked: {:?}", e);
     }
     info!("Device monitor stopped");
@@ -569,6 +543,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::capture_loop::feed_info;
     use crate::test_support::TestLoop;
     use device_manager::ConfigError;
     use std::env;
