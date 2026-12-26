@@ -44,7 +44,10 @@ mod tests {
             ffmpeg::Error::Eof,
             ffmpeg::Error::Other { errno: ffmpeg::error::EAGAIN },
         ];
+        // Fills FFmpeg's table of texts; without it most of them are empty.
+        ffmpeg::init().unwrap();
         for error in errors {
+            assert!(!error.to_string().is_empty());
             let capture = CaptureError::from(error);
             assert_eq!(format!("{}", capture), format!("{}", error));
             assert_eq!(format!("{:?}", capture), format!("{:?}", error));

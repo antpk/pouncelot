@@ -1306,11 +1306,10 @@ mod tests {
 
     /// An error is never NoFrameYet and never EndOfStream, also from a
     /// source that is exhausted — and its text survives every call.
-    /// Compared with to_string(), never with fixed text: without
-    /// ffmpeg::init() the text is empty for most errors, that is known
-    /// and right.
     #[test]
     fn test_capture_and_split_planes_error_keeps_its_text() {
+        // Fills FFmpeg's table of texts; without it most of them are empty.
+        ffmpeg::init().unwrap();
         let errors = [
             ffmpeg::Error::Unknown,
             ffmpeg::Error::InvalidData,
