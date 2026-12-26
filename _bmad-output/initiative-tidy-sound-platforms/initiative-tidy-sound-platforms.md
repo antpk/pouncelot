@@ -76,7 +76,7 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 
 1. Read this plan, `AGENTS.md` and the files named in your items. Line numbers are of 2026-12-26: search for the names again.
 2. Stay inside your row. Anything else you find goes to `deferred-work.md`.
-3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work.
+3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work. From T3 on (owner, 2026-12-26), Qwen at **medium** thinking explores the code and drafts that plan; the thread's own agent checks the draft against the code at the risky places instead of reading everything itself. This saves the owner's Opus usage.
 4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
 5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
 6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass. `check-macos` does not cover `windowing`, and GitHub skips the Mac job on pull requests: for changes there, start "Build downloads" by hand for the branch with `only=macos`.
