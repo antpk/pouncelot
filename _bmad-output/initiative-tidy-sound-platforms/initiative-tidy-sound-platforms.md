@@ -56,7 +56,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 |---|---|---|---|
 | T1 | `refactor/window-tests-and-old-kvm` | 4.3, then 7.1 | Tests are in their own file, the old KVM fields are gone, the same tests pass |
 | T2 | `refactor/split-main` | 4.4, 7.2 | `main()` only calls the start-up steps in order |
-| T3 | `refactor/split-window` | 7.3 | Welcome page and clipboard are out of `window.rs`. Pointer and key forwarding only if the owner agrees after seeing those |
+| T3 | `refactor/split-window` | 7.3 | Welcome page, clipboard and, as the owner agreed, pointer and key forwarding are out of `window.rs` |
 | T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
 | T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
@@ -175,7 +175,7 @@ Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the
 
 - 7.1 Remove the old single-target KVM fields from `WindowManager`; only tests set them. Split over several tasks: 24 test call sites. **Done 2026-12-26.**
 - 7.2 The rest of `main()` in pieces: command line, config start, window set-up. **Done 2026-12-26.**
-- 7.3 `window.rs`: the welcome page, then the clipboard. Pointer and key forwarding last, together.
+- 7.3 `window.rs`: the welcome page, then the clipboard. Pointer and key forwarding last, together. **Done 2026-12-26.**
 - 7.4 An error type of our own for `VideoCaptureProvider`, so VNC, SPICE and RDP no longer need FFmpeg. Two tasks.
 - 7.5 Optional: move the picture-placement functions from `gamestream_client` to `windowing`.
 
