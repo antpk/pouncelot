@@ -70,6 +70,9 @@ One commit per bullet, in this order. Before the first, record the test count (b
 **Task C (clipboard tests):**
 - [x] C1 commit: tests and helpers to `clipboard_flow_tests.rs`, verbatim.
 
+**Task D (forwarding, added by the owner):**
+- [x] D1 commit: `flush_kvm_mouse` to `forward_kvm_key_release` to `forward_flow.rs`, verbatim; tests stay in `window_tests.rs`.
+
 **Then (the thread's own agent):**
 - [x] Review, checks, tick the two finished parts of 7.3 in the initiative plan, answer about pointer and key forwarding (below).
 
@@ -115,6 +118,9 @@ Pushing (and with it the Mac build), opening the pull request, merging, showing 
 
 ## Plan Change Log
 
+- 2026-12-26, owner: forwarding may move too ("yes to all three" in the planning thread). This lifts the "Never" line and "do NOT move it" above; pushing, the pull request, the Mac build and the merge once all pass are approved. The advice below is carried out: task D, `ef2eed4`.
+- `scripts/check-source-kinds.sh` did need a change after all: `forward_flow.rs` uses `map_to_video_rect`, which `window.rs` was allowed to.
+
 ## Review Triage Log
 
 - low (Helium, Qwen): the two new flow files ended without a newline. Fixed in `8af3132`.
@@ -123,7 +129,7 @@ Pushing (and with it the Mac build), opening the pull request, merging, showing 
 
 ## Verification
 
-2026-12-26, at `a655809`: `make ci-local` (image `pouncelot-build-public`) passed, 2,026 tests, none failed; `make check-windows` and `make check-macos` passed; `scripts/check-source-kinds.sh` passed. `8af3132` only adds two newlines. Still open: the Mac job of "Build downloads", after the push.
+2026-12-26, at `a655809`: `make ci-local` (image `pouncelot-build-public`) passed, 2,026 tests, none failed; `make check-windows` and `make check-macos` passed; `scripts/check-source-kinds.sh` passed. `8af3132` only adds two newlines. Then at `ef2eed4` plus the script change: the same checks passed again (2,026 tests, none failed). `window.rs` is 4,996 lines. Helium and Qwen reviewed the move and found nothing: moved text identical, every press still gets its release. Clippy warnings in `forward_flow.rs` moved with the code. Still open: the Mac job of "Build downloads", after the push.
 
 - `make native-check` -- no errors, no new warnings.
 - `Xvfb :99 -screen 0 1024x768x24 & env -u WAYLAND_DISPLAY DISPLAY=:99 CARGO_TARGET_DIR=target/host cargo test -p windowing -- --test-threads=1` -- all pass, count unchanged. Never run tests on the owner's desktop: keep `env -u WAYLAND_DISPLAY`; stop the Xvfb afterwards.
