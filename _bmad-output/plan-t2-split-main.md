@@ -135,6 +135,9 @@ New files in `cli_interface/src/`:
 - Not run by the comparison: the message boxes on Windows and macOS, stopping by signal (Xvfb cannot show the window, so the program ends by itself first), a restart, a stuck capture thread. That code is unchanged text.
 - Three tests are new: `load` with and without a file, and `choose_feed`.
 
+- After the review, on the owner's word: 13 capture loop tests moved from `main.rs` to `capture_loop.rs` and one Incus test to `spice_feed.rs`, text unchanged. The 18 left in `main.rs` are for T5b.
+- Also the owner's wish: six files that hold only tests now end in `_tests.rs` (`spice_start`, `incus_start`, `vnc_e2e`, `rdp_e2e`, `spice_e2e`, `incus_e2e`), so that they are not taken for start-up steps. Older plans still use the old names.
+
 ## Plan Change Log
 
 ## Review Triage Log
