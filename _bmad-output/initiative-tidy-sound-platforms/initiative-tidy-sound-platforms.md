@@ -21,6 +21,7 @@ Written 2026-12-26 after reviews by Gemini Helium (everything) and Qwen (sound, 
 - CH9329 support is alpha and Linux only for now. Listing serial ports on Windows and macOS is on hold.
 - `run`, `run.sh`, `run_test.sh`, `.agent/` and the two `spike-*` folders are deleted.
 - Sound for SPICE and Incus comes before RDP.
+- Incus on Windows stays in the plan.
 - Refactoring first, the test round on real machines last.
 - Qwen does the building at low thinking, and planning and reviews at medium or high. Other models only when asked for.
 
@@ -65,9 +66,10 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
 | T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
 | T12 | `feat/windows-system-keys` | 6.2 | Alt+Tab reaches the source and no key ever stays stuck |
-| T13 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
+| T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
+| T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
-No thread yet: 6.3 (waits for the owner's answer) and 6.4 (last, needs a card on a real PC).
+No thread yet: 6.4 (last, needs a card on a real PC).
 
 ### Rules for every thread
 
@@ -145,7 +147,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 
 - 6.1 Whatever step 1 finds.
 - 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7.
-- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE on Windows to pass step 1.
+- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later.
 - 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
@@ -164,7 +166,3 @@ Not now: a separate crate for passwords and private files; rewriting `window.rs`
 
 - **Crate move first or last?** Helium said last, because of open branches. There are none, so it goes first.
 - **RDP sound:** Qwen said the protocol had to be written by hand. The library exists on crates.io.
-
-## Open question for the owner
-
-- Is Incus on Windows (6.3) wanted?
