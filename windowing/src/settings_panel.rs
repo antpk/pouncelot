@@ -1712,7 +1712,12 @@ impl SettingsPanel {
                         Vec2::splat(check_size),
                     );
                     let tag_right = check_rect.left() - 12.0 * s;
-                    let tag_left = tag_right - 74.0 * s;
+                    let tag = painter.layout_no_wrap(
+                        sources_list::tag(device).label().to_string(),
+                        FontId::proportional(17.0 * s),
+                        dim(OVERLAY_TEXT_DIM),
+                    );
+                    let tag_left = tag_right - tag.size().x;
                     let has_error = self.errors.iter().any(|e| device_index_of_path(&e.path) == Some(index));
                     if has_error {
                         painter.text(
@@ -1723,24 +1728,19 @@ impl SettingsPanel {
                             ERROR_COLOR,
                         );
                     }
-                    painter.text(
-                        Pos2::new(tag_right, cy),
-                        egui::Align2::RIGHT_CENTER,
-                        sources_list::tag(device).label(),
-                        FontId::proportional(17.0 * s),
-                        dim(OVERLAY_TEXT_DIM),
-                    );
-                    let name_clip = Rect::from_min_max(
-                        Pos2::new(rect.left() + 68.0 * s, rect.top()),
-                        Pos2::new(tag_left - 28.0 * s, rect.bottom()),
-                    );
-                    painter.with_clip_rect(name_clip).text(
-                        Pos2::new(name_clip.left(), cy),
-                        egui::Align2::LEFT_CENTER,
+                    painter.galley(Pos2::new(tag_left, cy - tag.size().y / 2.0), tag, OVERLAY_TEXT_DIM);
+                    // The name gets all the room up to the tag or the mark.
+                    let name_left = rect.left() + 68.0 * s;
+                    let name_right = tag_left - if has_error { 28.0 } else { 12.0 } * s;
+                    let name = crate::overlay::layout_truncated(
+                        ui.ctx(),
                         &device.name,
                         FontId::proportional(22.0 * s),
                         dim(if is_selected { Color32::WHITE } else { OVERLAY_TEXT }),
+                        name_right - name_left,
                     );
+                    let cut_off = name.elided;
+                    painter.galley(Pos2::new(name_left, cy - name.size().y / 2.0), name, OVERLAY_TEXT);
                     // Enabled checkbox.
                     painter.rect_stroke(
                         check_rect,
@@ -1760,6 +1760,7 @@ impl SettingsPanel {
                         egui::Id::new(("settings-source-enabled", index)),
                         Sense::click(),
                     );
+                    let response = if cut_off { response.on_hover_text(&device.name) } else { response };
                     if check_hit.clicked() {
                         actions.push(SourcesAction::ToggleEnabled(index));
                     } else if response.clicked() {
@@ -3673,6 +3674,36 @@ mod tests {
     /// popups in Order::Foreground, so dropdowns opened behind the panel.
     /// A popup-like Foreground area shown after the panel (also after a
     /// close and re-open) must be the topmost layer at the panel's centre.
+    #[test]
+    fn card_names_fit_and_longer_ones_end_in_dots() {
+        let long = "A capture card with a very long name indeed";
+        let mut config = config_abc();
+        config.devices[0].name = "MacroSilicon Camera 1".to_string();
+        config.devices[1].name = long.to_string();
+        let mut panel = SettingsPanel::default();
+        panel.open(&config, Section::Sources);
+        panel.select_source(2);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut cut_off = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                panel.render(ui.ctx());
+            });
+            cut_off = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.elided)),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(cut_off.contains(&("MacroSilicon Camera 1".to_string(), false)), "{cut_off:?}");
+        assert!(cut_off.contains(&(long.to_string(), true)), "{cut_off:?}");
+    }
+
     /// Every text of the panel on a 4K-high screen, where the scale is 2 and
     /// unscaled widgets stand out. The screen is extra tall, so that nothing
     /// is scrolled out of sight.
