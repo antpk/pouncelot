@@ -58,9 +58,10 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T2 | `refactor/split-main` | 4.4, 7.2 | `main()` only calls the start-up steps in order |
 | T3 | `refactor/split-window` | 7.3 | Welcome page, clipboard and, as the owner agreed, pointer and key forwarding are out of `window.rs` |
 | T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
-| T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back |
+| T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5, 4.7 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back; FFmpeg errors are logged with their text |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
+| T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
 | T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
 | T9 | `feat/sound-player` | 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
@@ -80,14 +81,14 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
 5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
 6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass. `check-macos` does not cover `windowing`, and GitHub skips the Mac job on pull requests: for changes there, start "Build downloads" by hand for the branch with `only=macos`.
-7. Tick the row's items here in the same pull request.
-8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
+7. Tick the row's items here in the same pull request. Before every push, search the whole diff and the commit messages for private details (names and addresses of computers, e-mail, home folders); never copy the owner's global instructions into the repository.
+8. Merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK. Pushing, opening the pull request and starting the Mac build do not (owner, 2026-12-26): the planning thread agrees to them after it has looked at the code and the reviews. The owner is asked about the merge when the checks and the Mac build are done.
 
 ### Saving Opus usage (from T3 on)
 
 Decided by the owner on 2026-12-26. Nearly all of the usage is reading: every step reads the whole conversation again, and about 90% of the tool output read was code, diffs and logs.
 
-1. **Model of the thread's own agent:** Sonnet for T5, T5b, T6, T7 and other simple rows; Opus for T4, T8, T9 and T13, where mistakes are harder to see. For the other rows the planning thread proposes one when it opens the thread. A Sonnet thread that gets stuck, or finds a decision with real risk, reports it instead of guessing.
+1. **Model of the thread's own agent:** Sonnet for T5, T5b, T6, T6b, T7 and other simple rows; Opus for T4, T8, T9 and T13, where mistakes are harder to see. For the other rows the planning thread proposes one when it opens the thread. A Sonnet thread that gets stuck, or finds a decision with real risk, reports it instead of guessing.
 2. **Fresh start after planning:** the plan file must be complete enough to build from alone. When it is committed, building goes on in a new session that reads only the plan, the rules here and `AGENTS.md`.
 3. **Few reports:** to the planning thread only when stuck, when the owner must decide something, and when merged. No "plan ready" or "building finished".
 4. **Long output stays in files:** builds, tests and diffs write to a file; read only the result line and the errors (`tail`, `grep`, `git diff --stat`, then the risky parts of the diff). Qwen looks into failures first.
@@ -114,6 +115,12 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - `docs/`, `AGENTS.md`
 - 2.5 Move `sample_config.yaml` to `assets/`, not `docs/`: it is compiled into the program, and the Mac test script does not copy `docs/`. Update `docs/configuration.md:19`.
 - 2.6 CH9329 is called alpha and Linux only in the README, `docs/configuration.md` and the settings page. The serial fields do not show off Linux; first check whether they can be reached there. 40 lines.
+- 2.7 Folders inside `src` for the two crates with too many files in one place: `windowing` (45 files) and `cli_interface` (36 on 2026-12-26). The other crates have 14 or fewer and stay flat. After 2.1 to 2.6, so that all big moves come together and before the updates.
+  - Rough groups, the thread settles them: `windowing`: `window`, `settings`, `menus`, `input`, `render`, `platform`. `cli_interface`: `startup`, `feeds`, `tests`, with `main.rs` at the top.
+  - One level of folders only. Pure moves (`git mv`), one group per commit; only paths, `use` lines and the visibility that a move needs may change. No `pub` that was not there before; `pub(crate)` at most.
+  - Mind the files that are pulled in with `#[path]`, `include_str!` and `include_bytes!`, and the paths in `scripts/`.
+  - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
+  - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files.
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
 
@@ -144,6 +151,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
   - Nothing is deleted before the owner has seen the list. Tests for past bugs, stuck keys, CH9329 and passwords stay unless the owner says otherwise.
   - After T1 to T5, because those moves need the tests as a safety net; before T7, so that the updates have fewer tests to repair.
   - Also look at the 60 ignored tests: which ones still get run by anyone?
+- 4.7 Bug found by T4: FFmpeg errors are logged without their text (`CaptureThread ERROR (#1): ` and then nothing). `ffmpeg::Error` prints from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. First check what else `init()` would do and whether filling only the table is enough. A test that shows the empty text, then the fix, in its own commit.
 
 ## Step 5: Sound
 
