@@ -41,10 +41,8 @@
 // The released Windows program opens no text window beside its own.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use device_manager::app_paths;
 use log::{error, info, warn};
 
-use std::io::BufRead;
 use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -70,6 +68,9 @@ mod monitor_start;
 mod log_setup;
 mod capture_loop;
 mod capture_start;
+mod stdin_commands;
+#[cfg(unix)]
+mod stop_signals;
 #[cfg(feature = "telemetry")]
 mod telemetry_start;
 mod source_driver;
@@ -173,116 +174,15 @@ fn main() {
         &audio_pipeline,
     );
 
-    // Spawn stdin command handler thread
-    {
-        let proxy_clone = capture.redraw_proxy_holder.clone();
-        std::thread::Builder::new()
-            .name("stdin-cmd".into())
-            .spawn(move || {
-                let stdin = std::io::stdin();
-                for line in stdin.lock().lines() {
-                    let line = match line {
-                        Ok(l) => l,
-                        Err(_) => break,
-                    };
-                    let parts: Vec<&str> = line.trim().split_whitespace().collect();
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    match parts[0] {
-                        "screenshot" | "ss" => {
-                            let path = if parts.len() > 1 {
-                                parts[1].to_string()
-                            } else {
-                                let ts = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis())
-                                    .unwrap_or(0);
-                                app_paths::fallback_dir()
-                                    .join(format!("pouncelot-screenshot-{ts}.png"))
-                                    .display()
-                                    .to_string()
-                            };
-                            info!("stdin: screenshot → {}", path);
-                            if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
-                                let _ = proxy.send_event(windowing::WindowCommand::Screenshot(path));
-                            }
-                        }
-                        "feed" | "f" => {
-                            if parts.len() > 1 {
-                                if let Ok(feed_num) = parts[1].parse::<usize>() {
-                                    info!("stdin: switch to feed {}", feed_num);
-                                    // Directly send via WM's event_loop_proxy
-                                    // The WindowCommand::SwitchFeed will be processed by the window app handler
-                                    if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
-                                        let _ = proxy.send_event(windowing::WindowCommand::SwitchFeed(feed_num));
-                                    }
-                                } else {
-                                    eprintln!("Invalid feed number: {}", parts[1]);
-                                }
-                            } else {
-                                eprintln!("Usage: feed <number>");
-                            }
-                        }
-                        "quit" | "exit" | "q" => {
-                            info!("stdin: quit requested");
-                            if let Some(ref proxy) = *proxy_clone.lock().unwrap() {
-                                let _ = proxy.send_event(windowing::WindowCommand::Shutdown);
-                            }
-                            break;
-                        }
-                        "help" | "h" => {
-                            println!("Commands:");
-                            println!("  screenshot [path] — capture current frame as PNG");
-                            println!("  feed <number>     — switch to a different feed");
-                            println!("  quit              — exit the application");
-                        }
-                        other => {
-                            eprintln!("Unknown command: {}. Type 'help' for usage.", other);
-                        }
-                    }
-                }
-            })
-            .expect("Failed to spawn stdin handler thread");
-    }
-
-    info!("Stdin command handler started. Type 'help' for commands.");
+    stdin_commands::start(&capture.redraw_proxy_holder);
 
     // Set the drop counter on WindowManager before starting the event loop
     wm.set_drop_counter(Arc::clone(&capture.drop_counter));
 
     window_start::install_kvm(&mut wm, &config, &capture.input_registry, choice.initial_feed);
 
-    // Register SIGINT/SIGTERM handler so `kill` can gracefully stop the app.
-    // The signal handler wakes up the winit event loop via Shutdown command,
-    // and sets the shutdown flag so the capture thread exits cleanly.
-    // Register SIGINT/SIGTERM via signal-hook's background-thread approach.
-    // Windows has no such signals: there the app ends through its window.
     #[cfg(unix)]
-    let proxy_holder = windowing::SIGNAL_PROXY.clone();
-    #[cfg(unix)]
-    std::thread::spawn(move || {
-        let mut signals = signal_hook::iterator::Signals::new([
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGINT,
-        ]).expect("Failed to create signal handler");
-        for sig in signals.forever() {
-            if sig == signal_hook::consts::SIGTERM || sig == signal_hook::consts::SIGINT {
-                info!("Signal {} received, sending Shutdown event", sig);
-                // Poison-safe: a panicked writer must not prevent the signal
-                // handler from reading the proxy and shutting the app down.
-                if let Some(proxy) = &*proxy_holder.lock().unwrap_or_else(|e| e.into_inner()) {
-                    if proxy.send_event(windowing::WindowCommand::Shutdown).is_ok() {
-                        info!("Shutdown event sent to winit event loop");
-                    } else {
-                        error!("Failed to send Shutdown event (event loop may have exited)");
-                    }
-                } else {
-                    error!("SIGNAL_PROXY is empty — signal received before event loop started");
-                }
-            }
-        }
-    });
+    stop_signals::start();
 
     // Start the winit event loop
     // The WindowManager's run() method accepts the frame receiver
