@@ -3,7 +3,7 @@ title: 'T4: own error type for video sources'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: in-review
+status: built
 baseline_revision: '09877264ba780d4ced39bd5a917d5c6441cbdfaa'
 route: full
 route_source: auto
