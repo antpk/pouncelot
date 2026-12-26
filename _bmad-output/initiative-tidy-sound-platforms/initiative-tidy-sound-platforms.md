@@ -1,0 +1,168 @@
+---
+type: initiative
+title: "Tidy up, sound, and Windows/macOS for real (Phase 5)"
+status: approved 2026-12-26, not started
+sources: [_bmad-output/initiative-windows-macos/initiative-windows-macos.md, _bmad-output/initiative-kvm-extension/deferred-work.md]
+risk: medium
+---
+
+# Tidy up, sound, and Windows/macOS for real (Phase 5)
+
+Written 2026-12-26 after reviews by Gemini Helium (everything) and Qwen (sound, platforms, tidying). Claims the order depends on were checked in the code. Nothing was run on Windows or a Mac for this plan.
+
+## Outcome
+
+- The repository root is easy to read, and everything we build with is current.
+- SPICE, Incus and RDP sources have sound.
+- What the README says works on Windows and macOS has been tried on real machines.
+
+## Decisions already made (owner, 2026-12-26)
+
+- CH9329 support is alpha and Linux only for now. Listing serial ports on Windows and macOS is on hold.
+- `run`, `run.sh`, `run_test.sh`, `.agent/` and the two `spike-*` folders are deleted.
+- Sound for SPICE and Incus comes before RDP.
+- Incus on Windows stays in the plan.
+- Refactoring first, the test round on real machines last.
+- Qwen does the building at low thinking, and planning and reviews at medium or high. Other models only when asked for.
+
+## Invariants
+
+- **INV-1:** No item sends CH9329 configuration or changes that code path.
+- **INV-2:** Linux behaves as before unless an item says otherwise.
+- **INV-3:** Moves and behaviour changes never share a commit.
+- **INV-4:** Sound code never blocks the window's event loop, and `cpal` stays behind the `audio` feature.
+
+## Order
+
+Set by the owner on 2026-12-26. The step numbers below are names, not the order.
+
+| Order | Step | Note |
+|---|---|---|
+| 1 | 7, larger refactoring | 4.3 goes before it: 7.1 changes the same tests, so moving them first keeps the changes readable |
+| 2 | 4, small refactoring | |
+| 3 | 2, tidy the repository | |
+| 4 | 3, updates | Keep a Windows zip and a Mac app built before 3.8 (drawing library), to compare with when testing finds a fault |
+| 5 | 5, sound | SPICE and Incus, then RDP |
+| 6 | 6, Windows and macOS gaps | 6.1 waits for step 1 |
+| 7 | 1, test round on real machines | Last, because finding people and computers takes time |
+
+Sizes are rough changed lines, tests included. Each numbered item is one task.
+
+## Threads
+
+Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own worktree, branch and pull request. One at a time: the next starts from the new `main` after the one before is merged, and only when the owner says so.
+
+| Thread | Branch | Items | Done when |
+|---|---|---|---|
+| T1 | `refactor/window-tests-and-old-kvm` | 4.3, then 7.1 | Tests are in their own file, the old KVM fields are gone, the same tests pass |
+| T2 | `refactor/split-main` | 4.4, 7.2 | `main()` only calls the start-up steps in order |
+| T3 | `refactor/split-window` | 7.3 | Welcome page and clipboard are out of `window.rs`. Pointer and key forwarding only if the owner agrees after seeing those |
+| T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
+| T5 | `refactor/small-cleanups` | 4.1, 4.2 | One `timer_precision.rs`; no unused telemetry call |
+| T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
+| T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
+| T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
+| T9 | `feat/sound-player` | 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
+| T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
+| T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
+| T12 | `feat/windows-system-keys` | 6.2 | Alt+Tab reaches the source and no key ever stays stuck |
+| T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
+| T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
+
+No thread yet: 6.4 (last, needs a card on a real PC).
+
+### Rules for every thread
+
+1. Read this plan, `AGENTS.md` and the files named in your items. Line numbers are of 2026-12-26: search for the names again.
+2. Stay inside your row. Anything else you find goes to `deferred-work.md`.
+3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work.
+4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
+5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
+6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass.
+7. Tick the row's items here in the same pull request.
+8. Opening a pull request, merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK.
+
+## Step 1: Test round
+
+- 1.1 Fresh Windows zip and Mac app from `main`; v0.1.0 has no RDP. No code.
+- 1.2 Owner on a Windows PC: zip on a computer without developer tools; VNC with a saved password; GameStream with sound; SPICE; RDP; restart from the settings.
+- 1.3 Friend on an Apple-processor Mac: first start; VNC to another computer (macOS asks for network access); GameStream with sound; RDP; saved passwords after a restart.
+- 1.4 README table: Incus on Windows is "no", not "not tested". 5 lines. After the tests, the rest of the table.
+
+## Step 2: Tidy the repository
+
+- 2.1 Remove `run`, `run.sh` and `run_test.sh`. Nothing refers to them, and the first two are identical.
+- 2.2 Remove `.agent/` (862 files), an older copy of `.agents/`. Every skill in it also exists in `.agents/`. BMad lists it only as a fallback; `_bmad/scripts` belongs to BMad and is not edited.
+- 2.3 Remove `spike-wgpu/` and `spike-spice/`; git keeps them. Update `docs/architecture.md`, `AGENTS.md`, `.gitignore` and the filter in `scripts/test-macos.sh:23`.
+- 2.4 Move the 14 crates to `crates/`. One commit of moves plus path fixes:
+  - `Cargo.toml` members, `.gitmodules`
+  - `device_manager/src/config.rs:496`, `windowing/src/welcome.rs:66`, `cli_interface/build.rs:14`
+  - `scripts/check-source-kinds.sh`; the version lookup in `build-appimage.sh`, `build-macos-app.sh`, `build-windows-zip.sh` and `.github/workflows/build.yml:151`
+  - `docs/`, `AGENTS.md`
+- 2.5 Move `sample_config.yaml` to `assets/`, not `docs/`: it is compiled into the program, and the Mac test script does not copy `docs/`. Update `docs/configuration.md:19`.
+- 2.6 CH9329 is called alpha and Linux only in the README, `docs/configuration.md` and the settings page. The serial fields do not show off Linux; first check whether they can be reached there. 40 lines.
+
+These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
+
+Verify: `make ci-local`, `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`; AppImage and Windows zip build; a GitHub Mac build before merging.
+
+## Step 3: Updates
+
+- 3.1 Routine updates inside the present limits (about 100 packages). Removes the old `quick-xml`. Check that `bindgen` still builds with the new `syn`; it broke once before.
+- 3.2 Rust 1.95 to 1.101, in the image and natively. New clippy errors are fixed here.
+- 3.3 moonlight-common-c (12 commits), including the new server identity check when pairing. Needs a pairing test with a real Sunshine computer.
+- 3.4 Remove `chrono`: unused in `input_forwarder`, one use in `core_pipeline/src/telemetry.rs:180`. 40 lines.
+- 3.5 Packages with larger version jumps, two or three per task: `dirs`, `signal-hook`, `png`; `notify`; `rcgen`, `tokio-tungstenite`, `rand`, `quick-xml`; `secret-service` with its keyring store (test that saved passwords can still be read).
+- 3.6 dav1d 1.6.0 in the image; newer GitHub actions.
+- 3.7 `heapless` (nine advisories) comes in through the smart card part of IronRDP's login library. Find out whether our login can reach it, and whether that part can be left out. Read only.
+- 3.8 wgpu 29 to 30 with egui 0.34 to 0.38. A change of its own, after step 1's tests. wgpu 31 is not possible until egui supports it. Compare pictures of every settings page and the overlay, on all three systems. Not a Qwen task as a whole; split after the first compile.
+
+Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older systems) and the patched `vnc-rs` (its fix is still not accepted).
+
+## Step 4: Small refactoring
+
+- 4.1 One copy of `timer_precision.rs`, in `remote_input`; VNC and RDP have identical copies. 60 lines.
+- 4.2 Remove `Overlay::record_telemetry`, which only its tests call. 40 lines.
+- 4.3 Move the tests of `window.rs` (about 5,600 of 11,781 lines) to `window_tests.rs`. Pure move.
+- 4.4 Move the sound set-up out of `main()` (`main.rs`, about lines 736-871). 150 lines.
+
+## Step 5: Sound
+
+- 5.1 cpal 0.17 to 0.18.
+- 5.2 The player uses a format the device offers: 16-bit or float, always correct for the number of channels. 150 lines in `audio.rs`.
+- 5.3 Too little sound in the buffer: `RingBuffer::read` leaves the end of the output untouched. Prove with a test whether old sound can be heard, then fill with silence. 30 lines.
+- 5.4 A source can hand over ready sound, not only GameStream's Opus. `source_driver.rs`, `network_feed.rs`, `capture_loop.rs`. 150 lines.
+- 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines.
+- 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself.
+- 5.7 SPICE and Incus: connect it to the player. 80 lines.
+- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines.
+- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines.
+- 5.10 One hour of sound from each kind: does the delay grow, does it click? Only then decide whether clock correction is needed.
+
+Not now: VNC sound (neither `vnc-rs` nor basic VNC carries it), microphones, surround sound.
+
+Verify: a tone of known pitch through a test VM; switching sources is silent at once; the owner listens.
+
+## Step 6: Windows and macOS gaps
+
+- 6.1 Whatever step 1 finds.
+- 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7.
+- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later.
+- 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
+
+Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
+
+## Step 7: Larger refactoring
+
+- 7.1 Remove the old single-target KVM fields from `WindowManager`; only tests set them. Split over several tasks: 24 test call sites.
+- 7.2 The rest of `main()` in pieces: command line, config start, window set-up.
+- 7.3 `window.rs`: the welcome page, then the clipboard. Pointer and key forwarding last, together.
+- 7.4 An error type of our own for `VideoCaptureProvider`, so VNC, SPICE and RDP no longer need FFmpeg. Two tasks.
+- 7.5 Optional: move the picture-placement functions from `gamestream_client` to `windowing`.
+
+Not now: a separate crate for passwords and private files; rewriting `window.rs` in one go.
+
+## Where the reviewers disagreed
+
+- **Crate move first or last?** Helium said last, because of open branches. There are none, so it goes first.
+- **RDP sound:** Qwen said the protocol had to be written by hand. The library exists on crates.io.
