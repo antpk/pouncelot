@@ -19,6 +19,7 @@ pub mod buffer_pool;
 pub mod config;
 pub mod frame_converter;
 pub mod capture_types;
+mod capture_error;
 #[cfg(target_os = "linux")]
 pub mod v4l2_capture;
 pub mod cli_discovery;
@@ -32,6 +33,7 @@ pub mod telemetry;
 pub use frame_converter::benchmark_yuv420_to_rgb24;
 pub use frame_converter::YuvPlanePool;
 pub use frame_converter::VideoConverter;
+pub use capture_error::CaptureError;
 
 #[cfg(feature = "benchmark")]
 pub mod benchmark;
