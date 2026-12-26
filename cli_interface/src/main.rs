@@ -41,14 +41,16 @@
 // The released Windows program opens no text window beside its own.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(feature = "telemetry")]
-use core_pipeline::telemetry::{LatencyLogger, Stage as TelemetryStage};
 use device_manager::app_paths;
 use log::{error, info, warn};
 
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -67,6 +69,9 @@ mod window_start;
 mod monitor_start;
 mod log_setup;
 mod capture_loop;
+mod capture_start;
+#[cfg(feature = "telemetry")]
+mod telemetry_start;
 mod source_driver;
 mod drivers;
 mod gamestream_feed;
@@ -95,7 +100,9 @@ mod incus_start;
 #[cfg(all(test, unix))]
 mod incus_e2e;
 
-use capture_loop::{spawn_capture_thread, LatestFrameSender};
+#[cfg(test)]
+use capture_loop::LatestFrameSender;
+#[cfg(test)]
 use remote_input::InputRegistry;
 #[cfg(test)]
 use capture_loop::{
@@ -158,155 +165,17 @@ fn main() {
 
     let (monitor, device_state_rx) = monitor_start::start(&mut wm, registry, &config);
 
-    // Create crossbeam channel for frame transfer (bounded: capacity 1).
-    // Single-slot backpressure: only the latest frame is kept. If the
-    // renderer can't keep up at 60fps, the capture thread swaps the unread
-    // frame for the new one instead of blocking (see `LatestFrameSender`).
-    // This prevents memory buildup and ensures we always present the most
-    // recent frame. The capture thread gets a clone of `frame_rx`, so the
-    // channel never disconnects under it — the capture thread ends through
-    // the shutdown flag instead (set as soon as the window loop returns).
-    let (frame_tx, frame_rx) = crossbeam::channel::bounded(1);
-
-    // Shared shutdown flag — capture thread checks this each iteration.
-    // Set during shutdown to request clean exit.
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    // Shared frame drop counter — capture thread increments when frames are dropped,
-    // WindowManager reads it to show instability indicator (yellow border).
-    let drop_counter = Arc::new(AtomicU64::new(0));
-
-    // Shared proxy holder — WindowManager sets it before starting the event loop.
-    // Capture thread uses it to wake the event loop when a new frame arrives.
-    let redraw_proxy_holder: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<windowing::WindowCommand>>>> =
-        Arc::new(Mutex::new(None));
-    let redraw_proxy_clone = redraw_proxy_holder.clone();
-
-    // Feed switch channel — WindowManager sends feed index changes to the capture thread.
-    // Bounded channel with capacity 16 to handle rapid key presses without dropping commands.
-    let (feed_switch_tx, feed_switch_rx) = crossbeam::channel::bounded(16);
-    // Story 5.2: app-menu selections go to the capture thread, which does
-    // the /cancel + /launch off this thread (bounded: a full channel drops
-    // the pick — the window logs a warning on send failure).
-    let (app_switch_tx, app_switch_rx) = crossbeam::channel::bounded(4);
-
-    // Wire feed switch sender to WindowManager so it can notify the capture thread
-    wm.set_feed_switch_tx(feed_switch_tx);
-    wm.set_app_switch_tx(app_switch_tx);
-
-    // Telemetry: create shared logger (FR14)
-    #[cfg(feature = "telemetry")]
-    let telemetry_logger: Arc<Mutex<LatencyLogger>> = Arc::new(Mutex::new(LatencyLogger::new()));
-
-    #[cfg(feature = "telemetry")]
-    {
-        // Set up PipelineEnd recorder callback for WindowManager (runs before present).
-        // Uses frame_id-aware recording for cross-thread correlation.
-        let logger_clone = telemetry_logger.clone();
-        wm.set_telemetry_recorder(Some(Box::new(
-            move |stage: windowing::telemetry::Stage,
-                  _frame_id: u64,
-                  timestamp: std::time::Instant| {
-                match stage {
-                    windowing::telemetry::Stage::PipelineEnd => {
-                        // Graceful degradation on poisoned lock — don't crash the pipeline
-                        let mut logger = logger_clone.lock().unwrap_or_else(|e| e.into_inner());
-                        logger.record_with_frame_id(TelemetryStage::PipelineEnd, _frame_id, timestamp);
-                    }
-                    _ => {}
-                }
-            },
-        )));
-    }
-
-    // Periodic telemetry flush thread (FR14) — handles both stdout and file output.
-    // Runs every 10 seconds on a single reporter thread; next_flush paces the
-    // loop, so each iteration flushes exactly once. Also calls compact() after
-    // each flush to prevent unbounded HashMap growth.
-    #[cfg(feature = "telemetry")]
-    {
-        let logger_clone = telemetry_logger.clone();
-
-        std::thread::Builder::new()
-            .name("telemetry-reporter".into())
-            .spawn(move || {
-                use std::time::Duration;
-
-                let mut next_flush = std::time::Instant::now() + Duration::from_secs(10);
-
-                loop {
-                    // Sleep until next scheduled flush time
-                    let sleep_duration = next_flush.saturating_duration_since(std::time::Instant::now());
-                    if !sleep_duration.is_zero() {
-                        std::thread::sleep(sleep_duration);
-                    }
-
-                    // next_flush paces this loop, so every iteration flushes
-                    // exactly once — no elapsed-time dedup needed. (The old
-                    // wall-clock check compared against a 10_000 ms threshold
-                    // that Instant/wall-clock drift could keep just out of
-                    // reach, silently skipping flushes.)
-                    // Acquire the logger and flush to both stdout and file
-                    if let Ok(mut logger) = logger_clone.lock() {
-                        // Stdout flush (parseable format for benchmarking)
-                        logger.report_to_stdout();
-
-                        // File flush (JSONL for post-hoc analysis)
-                        let path = match app_paths::telemetry_path() {
-                            Some(p) => p.into_os_string().into_string().unwrap_or_else(
-                                |_| String::from("~/.config/pouncelot/telemetry.jsonl"),
-                            ),
-                            None => String::from("~/.config/pouncelot/telemetry.jsonl"),
-                        };
-                        if let Err(e) = logger.flush_to_file(&path) {
-                            eprintln!("telemetry: file flush failed: {}", e);
-                        }
-
-                        // Compact to prevent unbounded HashMap growth
-                        logger.compact();
-                    }
-
-                    // Schedule next flush (drift-corrected)
-                    next_flush += Duration::from_secs(10);
-                }
-            })
-            .expect("Failed to spawn telemetry reporter thread");
-    }
-
-    // VNC input registry (story 9.3): one slot per VNC source, shared
-    // between the capture thread (the driver side) and the window's
-    // KvmManager (the sink side). Both compute a source's key with
-    // ConfigDevice::input_slot_key so they land on the same slot.
-    let input_registry = Arc::new(InputRegistry::new());
-
-    // Spawn capture thread — it will send frames through the latest-frame
-    // sender, which holds a receiver clone so the channel never disconnects.
-    // Clone config for the capture thread (devices + pipeline settings)
-    let capture_handle = spawn_capture_thread(
-        LatestFrameSender::new(frame_tx, frame_rx.clone()),
-        config.clone(),
+    let (capture, frame_rx) = capture_start::start(
+        &mut wm,
+        &config,
         choice.initial_feed,
-        shutdown.clone(),
-        drop_counter.clone(),
-        redraw_proxy_holder.clone(),
-        feed_switch_rx,
-        app_switch_rx,
-        Arc::clone(&input_registry),
-        drivers::driver_for,
         #[cfg(feature = "audio")]
-        Arc::clone(&audio_pipeline),
-        #[cfg(feature = "telemetry")]
-        telemetry_logger.clone(),
-    );
-
-    info!(
-        "Capture thread spawned (target FPS: {}, channel capacity: 1)",
-        config.pipeline.fps
+        &audio_pipeline,
     );
 
     // Spawn stdin command handler thread
     {
-        let proxy_clone = redraw_proxy_holder.clone();
+        let proxy_clone = capture.redraw_proxy_holder.clone();
         std::thread::Builder::new()
             .name("stdin-cmd".into())
             .spawn(move || {
@@ -380,9 +249,9 @@ fn main() {
     info!("Stdin command handler started. Type 'help' for commands.");
 
     // Set the drop counter on WindowManager before starting the event loop
-    wm.set_drop_counter(drop_counter);
+    wm.set_drop_counter(Arc::clone(&capture.drop_counter));
 
-    window_start::install_kvm(&mut wm, &config, &input_registry, choice.initial_feed);
+    window_start::install_kvm(&mut wm, &config, &capture.input_registry, choice.initial_feed);
 
     // Register SIGINT/SIGTERM handler so `kill` can gracefully stop the app.
     // The signal handler wakes up the winit event loop via Shutdown command,
@@ -419,7 +288,7 @@ fn main() {
     // The WindowManager's run() method accepts the frame receiver
     // and device state receiver, processing them in the event loop's `about_to_wait`
     info!("Starting winit event loop with capture pipeline...");
-    let run_result = wm.run(frame_rx, device_state_rx, redraw_proxy_clone);
+    let run_result = wm.run(frame_rx, device_state_rx, capture.redraw_proxy_holder.clone());
     if let Err(e) = &run_result {
         // Event loop could not be created (e.g. no usable display) or failed
         // to run. Report now so the message survives even if the shutdown
@@ -433,13 +302,13 @@ fn main() {
     info!("Shutting down...");
 
     // 1. Signal capture thread to stop (check on next iteration, within ~1/fps)
-    shutdown.store(true, Ordering::Relaxed);
+    capture.shutdown.store(true, Ordering::Relaxed);
     info!("Shutdown flag set — waiting for capture thread");
 
     // Give the capture thread time to notice the flag and exit.
     // It checks every ~16ms (at 60fps), so wait up to 500ms.
     for _ in 0..50 {
-        if !capture_handle.is_finished() {
+        if !capture.handle.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         } else {
             break;
@@ -459,10 +328,10 @@ fn main() {
     //    finished after a further grace period, exit this process directly
     //    rather than hang on join().
     let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !capture_handle.is_finished() && std::time::Instant::now() < join_deadline {
+    while !capture.handle.is_finished() && std::time::Instant::now() < join_deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if !capture_handle.is_finished() {
+    if !capture.handle.is_finished() {
         warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
         // No restart here: the stalled capture thread may still hold the
         // video device, so the new process could not take it over.
@@ -471,7 +340,7 @@ fn main() {
         }
         std::process::exit(if run_result.is_err() { 1 } else { 0 });
     }
-    if let Err(e) = capture_handle.join() {
+    if let Err(e) = capture.handle.join() {
         error!("Capture thread panicked: {:?}", e);
     }
     info!("Capture thread joined");
