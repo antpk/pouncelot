@@ -259,4 +259,30 @@ mod tests {
             assert_eq!(busy, loss == 3, "loss {loss}: {:?}", end.status);
         }
     }
+
+    /// No server is needed: the name is not in the empty folder's list.
+    #[test]
+    fn an_incus_remote_that_is_not_listed_is_a_vm_not_found() {
+        use core_pipeline::VideoCaptureProvider;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let incus = pouncelot_config::SpiceIncusConfig {
+            remote: "nowhere".to_string(),
+            project: "default".to_string(),
+            instance: "vm".to_string(),
+        };
+        let mut provider =
+            crate::spice_feed::start_incus(Some(dir.path().to_path_buf()), &incus, 30, None);
+        let handle = provider.handle();
+        for _ in 0..50 {
+            provider.next_frame_rgba();
+            if provider.is_end_of_stream() {
+                break;
+            }
+        }
+        assert!(provider.is_end_of_stream());
+        assert_eq!(
+            handle.end_action(),
+            crate::driver_feed::DriverFeedAction::Park(windowing::NetworkFeedStatus::VmNotFound)
+        );
+    }
 }
