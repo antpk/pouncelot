@@ -41,8 +41,9 @@
 // The released Windows program opens no text window beside its own.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use log::{error, info, warn};
+use log::info;
 
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -71,6 +72,7 @@ mod capture_start;
 mod stdin_commands;
 #[cfg(unix)]
 mod stop_signals;
+mod shutdown;
 #[cfg(feature = "telemetry")]
 mod telemetry_start;
 mod source_driver;
@@ -113,23 +115,16 @@ use capture_loop::{
 #[cfg(test)]
 use core_pipeline::VideoCapture;
 
-/// Main entry point for the Pouncelot application.
+/// Calls the start-up steps in order, runs the window, then shuts down.
 ///
-/// # Flow
-///
-/// 1. Initialize logging (`env_logger`)
-/// 2. Resolve config path (env var or default)
-/// 3. Load and validate configuration
-/// 4. Create the WindowManager with configured parameters
-/// 5. Create crossbeam channel (bounded, capacity 2)
-/// 6. Spawn capture thread (sends frames through channel)
-/// 7. Start the device monitor (background thread)
-/// 8. Run the winit event loop (receives frames from capture thread)
+/// The order matters: each step says in its own file what it needs. What the
+/// steps return stays here until shutdown, because dropping it early would
+/// stop the sound or the threads.
 ///
 /// # Exit Codes
 ///
 /// - `0` — Clean exit
-/// - `1` — Configuration error (malformed or missing config)
+/// - `1` — A start-up step or the window failed; the message says why
 fn main() {
     // Keep the SPICE library's GLib and GStreamer off host-system plugins
     // inside the AppImage. First statement: it changes the environment, and
@@ -184,103 +179,18 @@ fn main() {
     #[cfg(unix)]
     stop_signals::start();
 
-    // Start the winit event loop
-    // The WindowManager's run() method accepts the frame receiver
-    // and device state receiver, processing them in the event loop's `about_to_wait`
+    // On the main thread, as macOS requires. Takes the window manager along,
+    // and with it the KVM workers' senders.
     info!("Starting winit event loop with capture pipeline...");
     let run_result = wm.run(frame_rx, device_state_rx, capture.redraw_proxy_holder.clone());
-    if let Err(e) = &run_result {
-        // Event loop could not be created (e.g. no usable display) or failed
-        // to run. Report now so the message survives even if the shutdown
-        // sequence below exits without joining the capture thread; the
-        // shutdown itself still runs (capture-thread join, device monitor
-        // stop) and the process exits non-zero at the end.
-        error!("Event loop failed to start or run: {}", e);
-    }
 
-    // Shutdown sequence — execute in reverse dependency order
-    info!("Shutting down...");
-
-    // 1. Signal capture thread to stop (check on next iteration, within ~1/fps)
-    capture.shutdown.store(true, Ordering::Relaxed);
-    info!("Shutdown flag set — waiting for capture thread");
-
-    // Give the capture thread time to notice the flag and exit.
-    // It checks every ~16ms (at 60fps), so wait up to 500ms.
-    for _ in 0..50 {
-        if !capture.handle.is_finished() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        } else {
-            break;
-        }
-    }
-
-    // 2. Stop the device monitor
-    monitor.monitor.stop();
-    // Wait for the monitor thread to exit cleanly.
-    if let Err(e) = monitor.handle.stop_and_join() {
-        error!("Monitor thread panicked: {:?}", e);
-    }
-    info!("Device monitor stopped");
-
-    // 3. Join the capture thread. It can be stuck inside a blocking V4L2 call
-    //    (e.g. a card with no signal), so bound the wait: if it has not
-    //    finished after a further grace period, exit this process directly
-    //    rather than hang on join().
-    let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !capture.handle.is_finished() && std::time::Instant::now() < join_deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if !capture.handle.is_finished() {
-        warn!("Capture thread did not exit within the shutdown grace period; exiting without joining it");
-        // No restart here: the stalled capture thread may still hold the
-        // video device, so the new process could not take it over.
-        if windowing::config_save::restart_requested() {
-            warn!("Restart requested but skipped: capture thread still holds its device");
-        }
-        std::process::exit(if run_result.is_err() { 1 } else { 0 });
-    }
-    if let Err(e) = capture.handle.join() {
-        error!("Capture thread panicked: {:?}", e);
-    }
-    info!("Capture thread joined");
-    // An Incus console still sends its last input and frees the screen.
-    if !incus_client::bridge::wait_for_ends(std::time::Duration::from_secs(1)) {
-        warn!("An Incus console was still closing at shutdown");
-    }
-
-    // 5. WindowManager::run() has already returned, which means:
-    //    - The window has been destroyed (via WindowCommand::Shutdown or CloseRequested)
-    //    - The event loop has exited
-    //    - All windowing resources are freed
-    //
-    // Shutdown relies solely on this process's own threads and handles
-    // (joined above, with a bounded wait on the capture thread). Never signal
-    // other PIDs: the old `pgrep -f pouncelot` cleanup matched unrelated
-    // processes (editors, cargo, other instances) and killed them.
-
-    if run_result.is_err() {
-        // The event loop failed (reported above); shutdown completed, but
-        // the run error still means a non-zero exit.
-        #[cfg(any(windows, target_os = "macos"))]
-        app_start::show_error("Pouncelot stopped because of a problem with its window. The log file says more.");
-        std::process::exit(1);
-    }
-
-    // "Restart now" from the settings panel: release every device first (the
-    // audio pipeline holds an exclusive ALSA device; the KVM workers hold
-    // serial ports), then replace the process image. Only after a clean run.
-    #[cfg(feature = "audio")]
-    drop(audio_pipeline);
-    // `wm` (and the KvmManager inside it) was consumed by run(), so every
-    // worker's command sender is already dropped; give the threads a bounded
-    // moment to close their serial ports.
-    if !windowing::kvm_manager::join_workers(std::time::Duration::from_secs(2)) {
-        warn!("KVM workers still running at shutdown");
-    }
-    windowing::config_save::restart_if_requested();
-
-    info!("Shutdown complete (exit code 0)");
+    shutdown::finish(
+        monitor,
+        capture,
+        #[cfg(feature = "audio")]
+        audio_pipeline,
+        run_result,
+    );
 }
 
 #[cfg(test)]
