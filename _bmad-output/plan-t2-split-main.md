@@ -115,8 +115,8 @@ New files in `cli_interface/src/`:
 - [x] T2-3 `cli_commands.rs`, `config_start.rs`: the free functions and their tests only
 - [x] T2-4 `cli_commands.rs`: steps 3, 7, 10
 - [x] T2-5 `config_start.rs`: steps 6, 8, 9, 11, with a test each for `load` and `choose_feed`
-- [ ] T2-6 `window_start.rs`: step 13, and step 19
-- [ ] T2-7 `monitor_start.rs`: step 14 with the feeds channel
+- [x] T2-6 `window_start.rs`: step 13, and step 19
+- [x] T2-7 `monitor_start.rs`: step 14 with the feeds channel
 - [ ] T2-8 `telemetry_start.rs`, `capture_start.rs`: steps 15-17
 - [ ] T2-9 `stdin_commands.rs`, `stop_signals.rs`: steps 18, 20
 - [ ] T2-10 `shutdown.rs`: step 22; `main()`'s description brought up to date
