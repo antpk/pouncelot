@@ -1,11 +1,124 @@
 //! Start-up step: the commands that answer in the terminal and exit.
 
-use core_pipeline::benchmark_yuv420_to_rgb24;
+use core_pipeline::{benchmark_yuv420_to_rgb24, cli_discovery};
 use device_manager::app_paths;
+#[cfg(feature = "benchmark")]
+use log::error;
 use log::{info, warn};
+use std::path::Path;
+
+/// Run the commands that answer in the terminal; each of them ends the
+/// program. Runs before settings or devices are touched.
+pub(crate) fn run_early_commands(args: &[String]) {
+    // Early CLI flag check: --help / -h (before any device or window init)
+    handle_help_if_requested(args);
+
+    // Early CLI subcommand: pair (before any config loading or device init)
+    if args.get(1).map(String::as_str) == Some("pair") {
+        crate::config_start::carry_over_settings_or_exit();
+        std::process::exit(run_pair(&args[2..]));
+    }
+
+    // Early CLI flag check: --list-devices (before any config loading)
+    if args.iter().any(|a| a == "--list-devices") {
+        info!("Listing V4L2 devices (--list-devices flag detected)");
+        let devices = cli_discovery::enumerate_v4l2_devices();
+        let output = cli_discovery::format_devices_for_output(&devices);
+        print!("{}", output);
+        std::process::exit(0);
+    }
+
+    // Early CLI flag check: --benchmark (before any config loading)
+    if args.iter().any(|a| a == "--benchmark") {
+        info!("Running pipeline latency benchmark (--benchmark flag detected)");
+
+        #[cfg(feature = "benchmark")]
+        {
+            let use_mock = crate::capture_loop::use_mock_capture();
+            let target_fps: u32 = args
+                .iter()
+                .position(|a| a == "--fps")
+                .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
+                .unwrap_or(30);
+            let duration: f64 = args
+                .iter()
+                .position(|a| a == "--duration")
+                .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
+                .unwrap_or(5.0);
+            if target_fps == 0 {
+                eprintln!("Error: --fps must be positive");
+                std::process::exit(1);
+            }
+            if duration <= 0.0 {
+                eprintln!("Error: --duration must be positive");
+                std::process::exit(1);
+            }
+
+            match core_pipeline::benchmark::run_real_benchmark(duration, target_fps, use_mock) {
+                Ok(result) => {
+                    // Human-readable table to stdout
+                    result.print_table();
+                    // JSON for CI automation to stderr
+                    result.print_json();
+
+                    if !core_pipeline::validate_target(&result.stats) {
+                        std::process::exit(1);
+                    }
+
+                    // Benchmark succeeded — exit before normal application startup
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    error!("Benchmark failed: {}", e);
+                    eprintln!("Benchmark error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        #[cfg(not(feature = "benchmark"))]
+        {
+            warn!("Benchmarking not enabled. Build with --features benchmark to run benchmarks.");
+            eprintln!("Error: benchmark feature required for benchmarking.");
+            eprintln!("Rebuild with: cargo build --features benchmark");
+        }
+    }
+}
+
+/// `--generate-config`: write the sample settings and exit.
+pub(crate) fn generate_config_if_requested(args: &[String], config_path: &Path) {
+    // --generate-config: write the commented sample config for hand editing
+    // and exit. Never overwrites an existing file.
+    if args.iter().any(|a| a == "--generate-config") {
+        if config_path.exists() {
+            eprintln!("A config already exists at {}; not overwriting it.", config_path.display());
+            std::process::exit(1);
+        }
+        match crate::config_start::generate_sample_config(config_path) {
+            Ok(()) => {
+                println!("Wrote a sample config to {}", config_path.display());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Failed to create sample config: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+/// Run the conversion benchmarks when the environment asks for them.
+pub(crate) fn run_startup_benchmark_if_requested() {
+    // Conversion benchmarks cost ~150 CPU conversions and would delay the
+    // first frame, so they only run when POUNCELOT_STARTUP_BENCHMARK=1.
+    if app_paths::ENV_STARTUP_BENCHMARK.get().as_deref() == Some("1") {
+        info!("POUNCELOT_STARTUP_BENCHMARK=1 set — running startup conversion benchmarks");
+        run_benchmarks();
+    }
+}
 
 /// Run a quick benchmark of the YUV→RGB conversion at common resolutions.
-pub(crate) fn run_benchmarks() {
+fn run_benchmarks() {
     info!("Running YUV→RGB conversion benchmarks...");
 
     for (label, w, h) in &[
@@ -38,7 +151,7 @@ pub(crate) fn source_flag(args: &[String]) -> Option<String> {
 
 /// Print a short usage summary and exit. Runs before any device or window
 /// initialization so `--help` never touches hardware or the config file.
-pub(crate) fn handle_help_if_requested(args: &[String]) {
+fn handle_help_if_requested(args: &[String]) {
     if wants_help(args) {
         print!(
             "pouncelot — GPU-accelerated V4L2 capture pipeline\n\
@@ -71,7 +184,7 @@ pub(crate) fn handle_help_if_requested(args: &[String]) {
 /// Runs `pouncelot pair <host[:port]>`: generates a PIN, drives the
 /// GameStream pairing state machine against the host, and exits non-zero
 /// on failure. Runs before any config loading or device initialization.
-pub(crate) fn run_pair(args: &[String]) -> i32 {
+fn run_pair(args: &[String]) -> i32 {
     let Some(target) = args.first() else {
         eprintln!("Usage: pouncelot pair <host[:port]>");
         return 1;
