@@ -52,7 +52,7 @@ use buffer_pool::FramePool;
 use pouncelot_types::PoolBuffer;
 
 pub trait VideoCaptureProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error>;
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError>;
 
     /// Fast path for NV12 V4L2 capture — returns raw Y + expanded UV planes
     /// without allocating a Video frame.
@@ -192,7 +192,7 @@ struct FfmpegProvider {
 }
 
 impl VideoCaptureProvider for FfmpegProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         for (stream, packet) in self.format_context.packets() {
             if stream.index() == self.stream_index {
                 self.decoder.send_packet(&packet)?;
@@ -205,7 +205,7 @@ impl VideoCaptureProvider for FfmpegProvider {
                         return Ok(Some(PoolBuffer::from_video(0, frame)));
                     }
                     Err(ffmpeg::Error::Eof) => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -535,7 +535,7 @@ impl VideoCapture {
         self.provider.waits_for_frames()
     }
 
-    pub fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    pub fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         #[cfg(feature = "telemetry")]
         let capture_start = std::time::Instant::now();
 
@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     impl VideoCaptureProvider for RgbaProvider {
-        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
             Ok(None)
         }
 
@@ -1208,7 +1208,7 @@ mod tests {
     }
 
     impl VideoCaptureProvider for NoFrameRgbaProvider {
-        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
             panic!("next_frame must not run when next_frame_rgba reports NoFrame");
         }
 
@@ -1270,7 +1270,7 @@ mod tests {
     struct NoSignalProvider;
 
     impl VideoCaptureProvider for NoSignalProvider {
-        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
             Ok(None)
         }
     }
@@ -1300,7 +1300,7 @@ mod tests {
     /// A provider whose `next_frame` always fails with the same error.
     struct FailingProvider { error: ffmpeg::Error, end_of_stream: bool }
     impl VideoCaptureProvider for FailingProvider {
-        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> { Err(self.error.into()) }
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> { Err(self.error.into()) }
         fn is_end_of_stream(&self) -> bool { self.end_of_stream }
     }
 

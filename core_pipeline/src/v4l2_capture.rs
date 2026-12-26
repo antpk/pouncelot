@@ -2144,7 +2144,7 @@ impl V4l2CaptureProvider {
 }
 
 impl VideoCaptureProvider for V4l2CaptureProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, crate::ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, crate::CaptureError> {
         // Dequeue a buffer. Buffer-ownership rule for this whole function:
         // every buffer dequeued via dqbuf() is re-queued exactly once, and
         // only after all reads of its mmap data are finished. On the
@@ -2159,7 +2159,7 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
             }
             Err(e) => {
                 error!("V4L2 dequeue error: {}", e);
-                return Err(ffmpeg_next::Error::Unknown);
+                return Err(ffmpeg_next::Error::Unknown.into());
             }
         };
 
@@ -2187,14 +2187,14 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
 
         // Dispatch to format-specific frame extraction
         match self.format_kind {
-            CaptureFormatKind::NV12 => self.next_frame_nv12(buf_idx, data, count),
-            CaptureFormatKind::YUYV => self.next_frame_yuyv(buf_idx, data, count),
+            CaptureFormatKind::NV12 => self.next_frame_nv12(buf_idx, data, count).map_err(Into::into),
+            CaptureFormatKind::YUYV => self.next_frame_yuyv(buf_idx, data, count).map_err(Into::into),
             CaptureFormatKind::MJPG => {
                 // MJPEG is compressed — decode via FFmpeg avcodec.
                 if self.mjpeg_decoder.is_none() {
                     log::error!("MJPEG decoder not initialized (frame {})", count);
                     self.qbuf(buf_idx).ok();
-                    return Err(ffmpeg_next::Error::InvalidData);
+                    return Err(ffmpeg_next::Error::InvalidData.into());
                 }
 
                 // Attempt to decode. If it fails, dequeue the next buffer and retry.
@@ -2309,7 +2309,7 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                                 }
                                 Err(e) => {
                                     log::error!("Failed to dequeue next buffer for MJPEG retry: {}", e);
-                                    return Err(ffmpeg_next::Error::InvalidData);
+                                    return Err(ffmpeg_next::Error::InvalidData.into());
                                 }
                             }
                         }
@@ -2327,15 +2327,15 @@ impl VideoCaptureProvider for V4l2CaptureProvider {
                 // the mmap data and re-queues the buffer exactly once itself
                 // on every path (see extract_raw_yuv_from_mjpg_buffer).
                 if let Some(result) = self.extract_raw_yuv_from_mjpg_buffer(buf_idx, data) {
-                    return result;
+                    return result.map_err(Into::into);
                 }
                 // Extraction found the buffer unusable but already re-queued it.
-                Err(ffmpeg_next::Error::InvalidData)
+                Err(ffmpeg_next::Error::InvalidData.into())
             }
             CaptureFormatKind::Unknown(fmt) => {
                 error!("Unknown pixel format: 0x{:08X} on frame {}", fmt, count);
                 self.qbuf(buf_idx).ok();
-                Err(ffmpeg_next::Error::InvalidData)
+                Err(ffmpeg_next::Error::InvalidData.into())
             }
         }
     }

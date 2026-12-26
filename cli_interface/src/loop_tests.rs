@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
-use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
+use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use pouncelot_types::PoolBuffer;
 use device_manager::{AppConfig, ConfigDevice};
 use pouncelot_config::{GameStreamConfig, VncConfig};
@@ -76,7 +76,7 @@ impl Fake {
 struct FakeVideo;
 
 impl VideoCaptureProvider for FakeVideo {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg_next::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         Ok(None)
     }
 

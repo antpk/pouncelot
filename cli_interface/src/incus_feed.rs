@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use core_pipeline::{RawNv12Outcome, RgbaOutcome, VideoCaptureProvider};
+use core_pipeline::{CaptureError, RawNv12Outcome, RgbaOutcome, VideoCaptureProvider};
 use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender};
-use ffmpeg_next as ffmpeg;
 use incus_client::api::ApiError;
 use incus_client::bridge::Bridge;
 use pouncelot_types::PoolBuffer;
@@ -288,7 +287,7 @@ impl IncusProvider {
 }
 
 impl VideoCaptureProvider for IncusProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         match self.screen.as_mut() {
             Some(screen) => screen.next_frame(),
             None => Ok(None),
@@ -437,7 +436,7 @@ mod tests {
     }
 
     impl VideoCaptureProvider for FakeScreen {
-        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, ffmpeg::Error> {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
             Ok(None)
         }
 

@@ -28,7 +28,7 @@ use pouncelot_types::PoolBuffer;
 
 use crate::session::VideoFrame;
 use core_pipeline::buffer_pool::FramePool;
-use core_pipeline::VideoCaptureProvider;
+use core_pipeline::{CaptureError, VideoCaptureProvider};
 
 /// How long `next_frame` waits for a frame before returning `Ok(None)`.
 const POLL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -303,7 +303,7 @@ impl GameStreamProvider {
 }
 
 impl VideoCaptureProvider for GameStreamProvider {
-    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, Error> {
+    fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
         // Return any pending frames first (B-frame reorder).
         if let Some(buf) = self.pending.pop_front() {
             return Ok(Some(buf));
