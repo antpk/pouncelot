@@ -1,6 +1,6 @@
 //! A throwaway local QEMU with a SPICE server, shared by the SPICE test
 //! targets: `spice_client/tests/login.rs` and `cli_interface`'s
-//! `spice_e2e` (both pull this file in with a `#[path]` mod).
+//! `spice_e2e_tests` (both pull this file in with a `#[path]` mod).
 //!
 //! Diskless QEMU — its own boot text is picture enough. Dropping the
 //! `Server` kills the child, so no QEMU survives a failed test.

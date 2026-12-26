@@ -89,17 +89,17 @@ mod test_support;
 #[cfg(test)]
 mod loop_tests;
 #[cfg(test)]
-mod vnc_e2e;
+mod vnc_e2e_tests;
 #[cfg(test)]
-mod rdp_e2e;
+mod rdp_e2e_tests;
 #[cfg(test)]
-mod spice_start;
+mod spice_start_tests;
 #[cfg(test)]
-mod spice_e2e;
+mod spice_e2e_tests;
 #[cfg(all(test, unix))]
-mod incus_start;
+mod incus_start_tests;
 #[cfg(all(test, unix))]
-mod incus_e2e;
+mod incus_e2e_tests;
 
 /// Calls the start-up steps in order, runs the window, then shuts down.
 ///

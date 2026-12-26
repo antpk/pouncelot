@@ -5,7 +5,7 @@
 //! ```text
 //! POUNCELOT_TEST_RDP_HOST=... POUNCELOT_TEST_RDP_USER=... \
 //! POUNCELOT_TEST_RDP_PASSWORD=... \
-//! cargo test -p cli_interface rdp_e2e -- --ignored --test-threads=1
+//! cargo test -p cli_interface rdp_e2e_tests -- --ignored --test-threads=1
 //! ```
 
 use std::time::{Duration, Instant};

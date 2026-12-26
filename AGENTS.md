@@ -31,6 +31,7 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 ## Conventions that differ from defaults
 
 - One file per module in `<crate>/src/*.rs`; no nested module directories.
+- A file that holds only tests has a name ending in `_tests.rs`.
 - No `.unwrap()` in production code, especially on FFmpeg device, format, and decode calls — propagate with `?`. Release uses `panic = "abort"`, so a panic kills the app with no backtrace.
 - Library crates log through `log`; never `println!`/`eprintln!` outside `main`.
 - Add dependencies to a member crate's `Cargo.toml`, never the root `Cargo.toml`.

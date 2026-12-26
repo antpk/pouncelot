@@ -3,7 +3,7 @@
 //!
 //! Each test boots a diskless QEMU — its own boot text is picture enough —
 //! and talks SPICE to it through [`SpiceProvider`]. The QEMU itself lives
-//! in `support/server.rs`, shared with `cli_interface`'s `spice_e2e`. Run
+//! in `support/server.rs`, shared with `cli_interface`'s `spice_e2e_tests`. Run
 //! with: `cargo test -p spice_client --test login -- --ignored`
 
 #[path = "support/server.rs"]

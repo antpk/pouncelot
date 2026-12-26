@@ -7,7 +7,7 @@
 //! 2b-3 state machine.
 //!
 //! The config is written as YAML and parsed through device_manager's
-//! loader (like vnc_e2e), so the tests also cover the parse-and-validate
+//! loader (like vnc_e2e_tests), so the tests also cover the parse-and-validate
 //! path the app takes at startup. Each test has a 10 s deadline: the
 //! drivers fail fast against local listeners, so anything past a couple
 //! of seconds is a hang.

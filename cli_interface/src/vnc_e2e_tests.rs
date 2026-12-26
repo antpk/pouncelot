@@ -728,7 +728,7 @@ mod tests {
         };
         for saved in [false, true] {
             let mut feed = TestFeed::start(&config, 0, &InputRegistry::new());
-            crate::spice_start::tests::wait_end_of_stream(&mut feed.capture, "a refused login");
+            crate::spice_start_tests::tests::wait_end_of_stream(&mut feed.capture, "a refused login");
             if saved {
                 feed.driver.password_saved();
             }

@@ -15,9 +15,9 @@ use tempfile::TempDir;
 use windowing::NetworkFeedStatus;
 
 use crate::driver_feed::DriverFeedAction;
-use crate::incus_start::fake_incus::{DataMode, FakeIncus};
-use crate::incus_start::{console_requests, vm};
-use crate::spice_start::tests::{spice_config, wait_end_of_stream};
+use crate::incus_start_tests::fake_incus::{DataMode, FakeIncus};
+use crate::incus_start_tests::{console_requests, vm};
+use crate::spice_start_tests::tests::{spice_config, wait_end_of_stream};
 use crate::spice_feed::SpiceDriver;
 use crate::test_support::TestFeed;
 
