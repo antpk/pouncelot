@@ -25,3 +25,6 @@
 - source_plan: `_bmad-output/plan-t1-window-tests-and-old-kvm.md`
   summary: With the triple Right Ctrl gesture and no sources, the pointer is hidden and kept in the window, and the gesture does not give it back.
   evidence: Found by reading, not tried. `handle_keyboard_input` calls `set_kvm_state` without asking `can_control()`, unlike the hold gesture and the bar button. With no active target the state stays Passive, so each further gesture runs `toggle_to_active` again. It was so before T1.
+- source_plan: `_bmad-output/plan-t4-source-errors.md`
+  summary: Errors of FFmpeg are logged without their text: the line reads `CaptureThread ERROR (#1): ` and then nothing.
+  evidence: `ffmpeg::Error` prints its codes from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. Only `Other { errno }` has a text. The useful text is in the `error!` line before it. Was so before T4, which kept every log line as it was.

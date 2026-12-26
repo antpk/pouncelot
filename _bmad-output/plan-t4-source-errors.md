@@ -3,7 +3,7 @@ title: 'T4: own error type for video sources'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: ready-for-dev
+status: in-progress
 baseline_revision: '09877264ba780d4ced39bd5a917d5c6441cbdfaa'
 route: full
 route_source: auto
@@ -99,14 +99,14 @@ pub struct CaptureError(ffmpeg::Error);
 
 One commit per bullet, in this order. Record the baseline test count first.
 
-- [ ] T1 commit, tests before the change (~90 lines):
+- [x] T1 commit, tests before the change (~90 lines):
   - `core_pipeline/src/lib.rs` tests: a provider whose `next_frame` gives a scripted `Err`. For `Unknown`, `InvalidData`, `Eof` and `Other { errno: EAGAIN }`, `capture_and_split_planes` returns `Err(text)` with `text == error.to_string()`: never `NoFrameYet`, never `EndOfStream`, also when `is_end_of_stream()` is true. Compare with `to_string()`, never with a fixed text (see "Text seen today"). The provider makes its error with `.into()` or a plain value, so that only its signature changes in T3.
   - `cli_interface/src/loop_tests.rs`: new `Video::Broken` with a counter. While it is set, `next_frame_rgba` gives `RgbaOutcome::Failed("scripted")`: the same `Err` arm of the loop, without an FFmpeg type (this crate loses FFmpeg in T4). Two tests: ten errors, then a picture, then ten errors, then a picture: the loop still runs and never opened the source again; eleven errors in a row: the capture thread ends.
-- [ ] T2 commit: new `core_pipeline/src/capture_error.rs` (~35 lines) + `mod` and `pub use` in lib.rs + inline test: for the four errors above `Display` and `Debug` equal those of the FFmpeg error, and `?` turns one into the other (~20 lines).
-- [ ] T3 commit: trait change — lib.rs:53 signature; `FfmpegProvider` (:193-215, `Err(e.into())` at :206; `Eof => continue` stays); `VideoCapture::next_frame` (:536); v4l2 impl (:2147) converting its 8 Err sites with `.into()` and the helper call sites (:2192-2194); the four clients' signatures (vnc lib.rs:309, spice provider.rs:225, rdp lib.rs:154, incus_feed.rs:291,440, network_feed.rs:524, loop_tests.rs:77) deleting their now-unused `use ffmpeg_next as ffmpeg;` lines; gamestream video.rs:306; core_pipeline test impls (lib.rs:1102,1208,1270; mock_capture.rs:166). Helpers at v4l2 :2398,:2533,:2646,:2743,:2797 keep `ffmpeg::Error`; convert at the trait boundary. ~35 lines across 11 files.
-- [ ] T4 commit: remove `ffmpeg-next = "9.1"` from vnc_client/Cargo.toml:42, spice_client/Cargo.toml:32, rdp_client/Cargo.toml:38, cli_interface/Cargo.toml:47, and the stale comments naming the reason (~10 lines). gamestream_client keeps both ffmpeg deps.
-- [ ] T5 commit (item B, pure move): new `windowing/src/video_rect.rs` with `contain_fit`, `video_draw_rect`, `map_to_video_rect` and their 8 tests cut verbatim from `gamestream_client/src/input.rs` (:150-216, :315-417); `mod video_rect;` in windowing/src/lib.rs; imports at forward_flow.rs:7 and window.rs:9 point at `crate::video_rect`; delete the moved code from input.rs. ~170 lines moved, bodies, comments and tests unchanged.
-- [ ] T6 commit, after the move (~6 lines): the module doc of input.rs (:11) and the comment in gamestream_sink.rs (:4-5) no longer name the moved functions; take `window` and `forward_flow` off the second list in `scripts/check-source-kinds.sh`, as they use no source crate any more. Then a commit that ticks 7.4 and 7.5 in the initiative file and adds the deferred item.
+- [x] T2 commit: new `core_pipeline/src/capture_error.rs` (~35 lines) + `mod` and `pub use` in lib.rs + inline test: for the four errors above `Display` and `Debug` equal those of the FFmpeg error, and `?` turns one into the other (~20 lines).
+- [x] T3 commit: trait change — lib.rs:53 signature; `FfmpegProvider` (:193-215, `Err(e.into())` at :206; `Eof => continue` stays); `VideoCapture::next_frame` (:536); v4l2 impl (:2147) converting its 8 Err sites with `.into()` and the helper call sites (:2192-2194); the four clients' signatures (vnc lib.rs:309, spice provider.rs:225, rdp lib.rs:154, incus_feed.rs:291,440, network_feed.rs:524, loop_tests.rs:77) deleting their now-unused `use ffmpeg_next as ffmpeg;` lines; gamestream video.rs:306; core_pipeline test impls (lib.rs:1102,1208,1270; mock_capture.rs:166). Helpers at v4l2 :2398,:2533,:2646,:2743,:2797 keep `ffmpeg::Error`; convert at the trait boundary. ~35 lines across 11 files.
+- [x] T4 commit: remove `ffmpeg-next = "9.1"` from vnc_client/Cargo.toml:42, spice_client/Cargo.toml:32, rdp_client/Cargo.toml:38, cli_interface/Cargo.toml:47, and the stale comments naming the reason (~10 lines). gamestream_client keeps both ffmpeg deps.
+- [x] T5 commit (item B, pure move): new `windowing/src/video_rect.rs` with `contain_fit`, `video_draw_rect`, `map_to_video_rect` and their 8 tests cut verbatim from `gamestream_client/src/input.rs` (:150-216, :315-417); `mod video_rect;` in windowing/src/lib.rs; imports at forward_flow.rs:7 and window.rs:9 point at `crate::video_rect`; delete the moved code from input.rs. ~170 lines moved, bodies, comments and tests unchanged.
+- [x] T6 commit, after the move (~6 lines): the module doc of input.rs (:11) and the comment in gamestream_sink.rs (:4-5) no longer name the moved functions; take `window` and `forward_flow` off the second list in `scripts/check-source-kinds.sh`, as they use no source crate any more. Then a commit that ticks 7.4 and 7.5 in the initiative file and adds the deferred item.
 
 **Acceptance Criteria:**
 - WHEN a capture error occurs, every log line is byte-identical to 0987726 (the new type prints what the FFmpeg error prints).
@@ -131,6 +131,9 @@ The clients still get FFmpeg indirectly. The `Ok` payload of `next_frame` is `Po
 - After the push: `gh workflow run build.yml -R antpk/pouncelot --ref refactor/source-errors -f only=macos`, as GitHub skips the Mac job on pull requests.
 
 ## Implementation Notes
+
+- Tests: 2026 before, 2030 after (three of T1, one of T2), none deleted, 59 ignored as before.
+- `make ci-local` ran with the image `pouncelot-build-public`.
 
 ## Plan Change Log
 
