@@ -172,107 +172,91 @@ pub fn wire_key_code(vk: u16) -> i16 {
 mod tests {
     use super::*;
 
+    /// Every (winit key, expected Windows virtual-key code) pair the old
+    /// per-group tests checked; `None` rows are keys we deliberately drop.
     #[test]
-    fn letters_map_to_uppercase_vk() {
-        assert_eq!(vk_for_key(KeyCode::KeyA), Some(0x41));
-        assert_eq!(vk_for_key(KeyCode::KeyZ), Some(0x5A));
-        assert_eq!(vk_for_key(KeyCode::KeyQ), Some(0x51));
-    }
-
-    #[test]
-    fn digits_map_to_ascii_vk() {
-        assert_eq!(vk_for_key(KeyCode::Digit0), Some(0x30));
-        assert_eq!(vk_for_key(KeyCode::Digit9), Some(0x39));
-        assert_eq!(vk_for_key(KeyCode::Digit5), Some(0x35));
-    }
-
-    #[test]
-    fn function_keys_map_contiguously() {
-        assert_eq!(vk_for_key(KeyCode::F1), Some(0x70));
-        assert_eq!(vk_for_key(KeyCode::F12), Some(0x7B));
-        assert_eq!(vk_for_key(KeyCode::F13), Some(0x7C));
-        assert_eq!(vk_for_key(KeyCode::F24), Some(0x87));
-    }
-
-    #[test]
-    fn arrows_and_navigation() {
-        assert_eq!(vk_for_key(KeyCode::ArrowLeft), Some(0x25));
-        assert_eq!(vk_for_key(KeyCode::ArrowUp), Some(0x26));
-        assert_eq!(vk_for_key(KeyCode::ArrowRight), Some(0x27));
-        assert_eq!(vk_for_key(KeyCode::ArrowDown), Some(0x28));
-        assert_eq!(vk_for_key(KeyCode::Home), Some(0x24));
-        assert_eq!(vk_for_key(KeyCode::End), Some(0x23));
-        assert_eq!(vk_for_key(KeyCode::PageUp), Some(0x21));
-        assert_eq!(vk_for_key(KeyCode::PageDown), Some(0x22));
-        assert_eq!(vk_for_key(KeyCode::Insert), Some(0x2D));
-        assert_eq!(vk_for_key(KeyCode::Delete), Some(0x2E));
-    }
-
-    #[test]
-    fn modifiers_map_to_vk() {
-        assert_eq!(vk_for_key(KeyCode::ShiftLeft), Some(0xA0));
-        assert_eq!(vk_for_key(KeyCode::ShiftRight), Some(0xA1));
-        assert_eq!(vk_for_key(KeyCode::ControlLeft), Some(0xA2));
-        assert_eq!(vk_for_key(KeyCode::ControlRight), Some(0xA3));
-        assert_eq!(vk_for_key(KeyCode::AltLeft), Some(0xA4));
-        assert_eq!(vk_for_key(KeyCode::AltRight), Some(0xA5));
-        assert_eq!(vk_for_key(KeyCode::SuperLeft), Some(0x5B));
-        assert_eq!(vk_for_key(KeyCode::SuperRight), Some(0x5C));
-    }
-
-    #[test]
-    fn numpad_maps_to_vk() {
-        assert_eq!(vk_for_key(KeyCode::Numpad0), Some(0x60));
-        assert_eq!(vk_for_key(KeyCode::Numpad9), Some(0x69));
-        assert_eq!(vk_for_key(KeyCode::NumpadMultiply), Some(0x6A));
-        assert_eq!(vk_for_key(KeyCode::NumpadAdd), Some(0x6B));
-        assert_eq!(vk_for_key(KeyCode::NumpadSubtract), Some(0x6D));
-        assert_eq!(vk_for_key(KeyCode::NumpadDecimal), Some(0x6E));
-        assert_eq!(vk_for_key(KeyCode::NumpadDivide), Some(0x6F));
-        assert_eq!(vk_for_key(KeyCode::NumpadEnter), Some(0x0D));
-    }
-
-    #[test]
-    fn editing_and_misc() {
-        assert_eq!(vk_for_key(KeyCode::Escape), Some(0x1B));
-        assert_eq!(vk_for_key(KeyCode::Tab), Some(0x09));
-        assert_eq!(vk_for_key(KeyCode::Enter), Some(0x0D));
-        assert_eq!(vk_for_key(KeyCode::Space), Some(0x20));
-        assert_eq!(vk_for_key(KeyCode::Backspace), Some(0x08));
-        assert_eq!(vk_for_key(KeyCode::CapsLock), Some(0x14));
-        assert_eq!(vk_for_key(KeyCode::NumLock), Some(0x90));
-        assert_eq!(vk_for_key(KeyCode::ScrollLock), Some(0x91));
-        assert_eq!(vk_for_key(KeyCode::PrintScreen), Some(0x2C));
-        assert_eq!(vk_for_key(KeyCode::Pause), Some(0x13));
-        assert_eq!(vk_for_key(KeyCode::ContextMenu), Some(0x5D));
-    }
-
-    #[test]
-    fn punctuation_maps_to_vk() {
-        assert_eq!(vk_for_key(KeyCode::Backquote), Some(0xC0));
-        assert_eq!(vk_for_key(KeyCode::Minus), Some(0xBD));
-        assert_eq!(vk_for_key(KeyCode::Equal), Some(0xBB));
-        assert_eq!(vk_for_key(KeyCode::BracketLeft), Some(0xDB));
-        assert_eq!(vk_for_key(KeyCode::BracketRight), Some(0xDD));
-        assert_eq!(vk_for_key(KeyCode::Backslash), Some(0xDC));
-        assert_eq!(vk_for_key(KeyCode::Semicolon), Some(0xBA));
-        assert_eq!(vk_for_key(KeyCode::Quote), Some(0xDE));
-        assert_eq!(vk_for_key(KeyCode::Comma), Some(0xBC));
-        assert_eq!(vk_for_key(KeyCode::Period), Some(0xBE));
-        assert_eq!(vk_for_key(KeyCode::Slash), Some(0xBF));
-        assert_eq!(vk_for_key(KeyCode::IntlBackslash), Some(0xE2));
-    }
-
-    #[test]
-    fn unmapped_keys_return_none() {
-        assert_eq!(vk_for_key(KeyCode::NumpadComma), None);
-        assert_eq!(vk_for_key(KeyCode::NumpadEqual), None);
-        assert_eq!(vk_for_key(KeyCode::IntlRo), None);
-        assert_eq!(vk_for_key(KeyCode::IntlYen), None);
-        assert_eq!(vk_for_key(KeyCode::Lang1), None);
-        assert_eq!(vk_for_key(KeyCode::Convert), None);
-        assert_eq!(vk_for_key(KeyCode::NonConvert), None);
-        assert_eq!(vk_for_key(KeyCode::KanaMode), None);
+    fn vk_for_key_maps_every_key() {
+        const MAP: &[(KeyCode, Option<u16>)] = &[
+            // Letters: VK 'A'..'Z' == 0x41..0x5A
+            (KeyCode::KeyA, Some(0x41)),
+            (KeyCode::KeyZ, Some(0x5A)),
+            (KeyCode::KeyQ, Some(0x51)),
+            // Digits: VK '0'..'9' == 0x30..0x39
+            (KeyCode::Digit0, Some(0x30)),
+            (KeyCode::Digit9, Some(0x39)),
+            (KeyCode::Digit5, Some(0x35)),
+            // Function keys: VK_F1..VK_F24 == 0x70..0x87, contiguous
+            (KeyCode::F1, Some(0x70)),
+            (KeyCode::F12, Some(0x7B)),
+            (KeyCode::F13, Some(0x7C)),
+            (KeyCode::F24, Some(0x87)),
+            // Arrow / navigation cluster
+            (KeyCode::ArrowLeft, Some(0x25)),
+            (KeyCode::ArrowUp, Some(0x26)),
+            (KeyCode::ArrowRight, Some(0x27)),
+            (KeyCode::ArrowDown, Some(0x28)),
+            (KeyCode::Home, Some(0x24)),
+            (KeyCode::End, Some(0x23)),
+            (KeyCode::PageUp, Some(0x21)),
+            (KeyCode::PageDown, Some(0x22)),
+            (KeyCode::Insert, Some(0x2D)),
+            (KeyCode::Delete, Some(0x2E)),
+            // Modifiers
+            (KeyCode::ShiftLeft, Some(0xA0)),
+            (KeyCode::ShiftRight, Some(0xA1)),
+            (KeyCode::ControlLeft, Some(0xA2)),
+            (KeyCode::ControlRight, Some(0xA3)),
+            (KeyCode::AltLeft, Some(0xA4)),
+            (KeyCode::AltRight, Some(0xA5)),
+            (KeyCode::SuperLeft, Some(0x5B)),
+            (KeyCode::SuperRight, Some(0x5C)),
+            // Numpad; NumpadEnter shares the main Enter virtual key
+            (KeyCode::Numpad0, Some(0x60)),
+            (KeyCode::Numpad9, Some(0x69)),
+            (KeyCode::NumpadMultiply, Some(0x6A)),
+            (KeyCode::NumpadAdd, Some(0x6B)),
+            (KeyCode::NumpadSubtract, Some(0x6D)),
+            (KeyCode::NumpadDecimal, Some(0x6E)),
+            (KeyCode::NumpadDivide, Some(0x6F)),
+            (KeyCode::NumpadEnter, Some(0x0D)),
+            // Whitespace / editing
+            (KeyCode::Escape, Some(0x1B)),
+            (KeyCode::Tab, Some(0x09)),
+            (KeyCode::Enter, Some(0x0D)),
+            (KeyCode::Space, Some(0x20)),
+            (KeyCode::Backspace, Some(0x08)),
+            (KeyCode::CapsLock, Some(0x14)),
+            (KeyCode::NumLock, Some(0x90)),
+            (KeyCode::ScrollLock, Some(0x91)),
+            (KeyCode::PrintScreen, Some(0x2C)),
+            (KeyCode::Pause, Some(0x13)),
+            (KeyCode::ContextMenu, Some(0x5D)),
+            // Punctuation (US layout)
+            (KeyCode::Backquote, Some(0xC0)),
+            (KeyCode::Minus, Some(0xBD)),
+            (KeyCode::Equal, Some(0xBB)),
+            (KeyCode::BracketLeft, Some(0xDB)),
+            (KeyCode::BracketRight, Some(0xDD)),
+            (KeyCode::Backslash, Some(0xDC)),
+            (KeyCode::Semicolon, Some(0xBA)),
+            (KeyCode::Quote, Some(0xDE)),
+            (KeyCode::Comma, Some(0xBC)),
+            (KeyCode::Period, Some(0xBE)),
+            (KeyCode::Slash, Some(0xBF)),
+            (KeyCode::IntlBackslash, Some(0xE2)),
+            // No Windows virtual-key equivalent we care about forwarding
+            (KeyCode::NumpadComma, None),
+            (KeyCode::NumpadEqual, None),
+            (KeyCode::IntlRo, None),
+            (KeyCode::IntlYen, None),
+            (KeyCode::Lang1, None),
+            (KeyCode::Convert, None),
+            (KeyCode::NonConvert, None),
+            (KeyCode::KanaMode, None),
+        ];
+        for &(key, expected) in MAP {
+            assert_eq!(vk_for_key(key), expected, "vk_for_key({key:?})");
+        }
     }
 
     #[test]
