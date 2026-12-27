@@ -569,6 +569,7 @@ impl WindowManager {
                 }
                 LiveChange::FrameRate => {
                     self.config.show_frame_rate = merged.window.show_frame_rate;
+                    self.discard_replaced_frames();
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_show_frame_rate(self.config.show_frame_rate, Instant::now());
                     }
@@ -2140,9 +2141,7 @@ impl WindowManager {
             self.set_app_list(false, Vec::new(), None);
             self.panel_resume_kvm = false;
             self.hold_gesture.cancel();
-            if let Some(overlay) = self.overlay.as_mut() {
-                overlay.restart_frame_rate(Instant::now());
-            }
+            self.restart_frame_rate(Instant::now());
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -2469,9 +2468,7 @@ impl WindowManager {
         self.latency_tracker.record_transition(now);
         // The new source counts from zero; show a dash until its first
         // full second of pictures.
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.restart_frame_rate(now);
-        }
+        self.restart_frame_rate(now);
         // Update KVM connection status in overlay for the new target
         self.update_kvm_connection_status();
     }
@@ -2536,6 +2533,23 @@ impl WindowManager {
     /// The capture thread increments this when frames are dropped due to channel overflow.
     pub fn set_drop_counter(&mut self, counter: Arc<AtomicU64>) {
         self.drop_counter = Some(counter);
+    }
+
+    /// Restart the frame-rate display for a new source: the strip shows a
+    /// dash until the new source has a full second of pictures.
+    fn restart_frame_rate(&mut self, now: Instant) {
+        self.discard_replaced_frames();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.restart_frame_rate(now);
+        }
+    }
+
+    /// Empty the replaced-frames counter: pictures replaced before the new
+    /// counting window opened must not inflate its first rate.
+    fn discard_replaced_frames(&self) {
+        if let Some(counter) = &self.drop_counter {
+            counter.swap(0, Ordering::Relaxed);
+        }
     }
 
     /// Set the telemetry recorder callback for PipelineEnd timestamp recording.
@@ -2907,6 +2921,7 @@ impl WindowAppHandler {
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
         let mut overlay = crate::overlay::Overlay::default();
+        self.wm.discard_replaced_frames();
         overlay.set_show_frame_rate(self.wm.config.show_frame_rate, Instant::now());
         self.wm.overlay = Some(overlay);
         self.wm.visible = true;

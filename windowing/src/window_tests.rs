@@ -4972,6 +4972,31 @@ fn switching_feed_restarts_the_frame_rate_display() {
     assert_eq!(overlay.telemetry_text(), "– fps");
 }
 
+/// The replaced pictures were counted on the old source: the restart of
+/// the display empties the shared counter too, so the first rate of the
+/// new source leaves them out.
+#[test]
+fn the_first_frame_rate_leaves_out_pictures_replaced_before() {
+    let mut wm = wm_with_devices(2);
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let now = Instant::now();
+    wm.overlay.as_mut().expect("overlay installed").set_show_frame_rate(true, now);
+    // The capture thread already replaced 40 pictures of the old source.
+    wm.set_drop_counter(Arc::new(std::sync::atomic::AtomicU64::new(40)));
+
+    // A source switch restarts the frame-rate window ...
+    wm.restart_frame_rate(now);
+    // ... and the event loop then moves the replaced pictures into it.
+    wm.update_instability_indicator();
+    wm.overlay.as_mut().expect("overlay installed").tick_frame_rate(now + Duration::from_millis(1500));
+
+    assert_eq!(
+        wm.overlay.as_ref().expect("overlay installed").telemetry_text(),
+        "0 fps",
+        "the 40 pictures replaced before the switch must not count toward the new source's first rate"
+    );
+}
+
 /// A button held on the bar or a panel while the switch lands on a controlled
 /// source: its release goes to that source, so egui must be told now.
 #[test]
