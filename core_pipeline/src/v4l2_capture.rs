@@ -3563,34 +3563,22 @@ mod tests {
     // ---- Task 9.2.1: CaptureFormatKind tests ----
 
     #[test]
-    fn test_capture_format_kind_from_pixelformat_nv12() {
-        assert_eq!(
-            CaptureFormatKind::from_pixelformat(V4L2_PIX_FMT_NV12),
-            CaptureFormatKind::NV12
-        );
-    }
+    fn test_capture_format_kind_from_pixelformat() {
+        // Each case: (name, fourcc, expected kind). The unknown fourcc keeps the
+        // value in the variant, so the row pins both the variant and the number.
+        let cases: Vec<(&str, u32, CaptureFormatKind)> = vec![
+            ("NV12 fourcc maps to NV12", V4L2_PIX_FMT_NV12, CaptureFormatKind::NV12),
+            ("YUYV fourcc maps to YUYV", V4L2_PIX_FMT_YUYV, CaptureFormatKind::YUYV),
+            ("MJPEG fourcc maps to MJPG", V4L2_PIX_FMT_MJPEG, CaptureFormatKind::MJPG),
+            ("unknown fourcc keeps its value", 0xDEADBEEF, CaptureFormatKind::Unknown(0xDEADBEEF)),
+        ];
 
-    #[test]
-    fn test_capture_format_kind_from_pixelformat_yuyv() {
-        assert_eq!(
-            CaptureFormatKind::from_pixelformat(V4L2_PIX_FMT_YUYV),
-            CaptureFormatKind::YUYV
-        );
-    }
-
-    #[test]
-    fn test_capture_format_kind_from_pixelformat_mjpeg() {
-        assert_eq!(
-            CaptureFormatKind::from_pixelformat(V4L2_PIX_FMT_MJPEG),
-            CaptureFormatKind::MJPG
-        );
-    }
-
-    #[test]
-    fn test_capture_format_kind_unknown() {
-        match CaptureFormatKind::from_pixelformat(0xDEADBEEF) {
-            CaptureFormatKind::Unknown(val) => assert_eq!(val, 0xDEADBEEF),
-            other => panic!("Expected Unknown variant, got {:?}", other),
+        for (name, fourcc, expected) in cases {
+            assert_eq!(
+                CaptureFormatKind::from_pixelformat(fourcc),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -3885,54 +3873,50 @@ mod tests {
     // ---- expand_nv12_uv: NV12 UV plane row-doubling (odd-height safe) ----
 
     #[test]
-    fn test_expand_nv12_uv_even_height() {
-        // 4x4 NV12: 2 chroma rows of 4 bytes, expanded to 4 output rows
-        // (each chroma row duplicated). Even height behaves like the old
-        // duplicate-each-row logic.
-        let uv_base = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let out = expand_nv12_uv(&uv_base, 4, 4, 4);
-        assert_eq!(out.len(), 4 * 4);
-        assert_eq!(out, vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8]);
-    }
+    fn test_expand_nv12_uv() {
+        // Each case: (name, source UV bytes, src_stride, width, height,
+        // expected plane). expand_nv12_uv row-doubles the chroma rows of an
+        // NV12 plane into a full-height UV plane.
+        let cases: Vec<(&str, &[u8], usize, usize, usize, Vec<u8>)> = vec![
+            // 4x4 NV12: 2 chroma rows of 4 bytes, expanded to 4 output rows
+            // (each chroma row duplicated). Even height behaves like the old
+            // duplicate-each-row logic.
+            (
+                "even height duplicates each chroma row",
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                4, 4, 4,
+                vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8],
+            ),
+            // 4x3 (odd height): NV12 has (3+1)/2 = 2 chroma rows. The GPU texture
+            // is 3 rows tall; the last chroma row is written exactly once (not
+            // duplicated past the end), and the plane is exactly width*height.
+            (
+                "odd height writes the last chroma row once",
+                &[10, 20, 30, 40, 50, 60, 70, 80],
+                4, 4, 3,
+                vec![10, 20, 30, 40, 10, 20, 30, 40, 50, 60, 70, 80],
+            ),
+            // Padded source rows: src_stride (4) > width (2). Only the first
+            // `width` bytes of each chroma row are copied; padding is skipped.
+            ("padded source rows skip the padding", &[1, 2, 99, 99], 4, 2, 2, vec![1, 2, 1, 2]),
+            // Source holds only the first chroma row; the missing rows are
+            // zero-filled and nothing panics.
+            (
+                "truncated source zero-fills the missing rows",
+                &[7, 8, 9, 10],
+                4, 4, 4,
+                vec![7, 8, 9, 10, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            // Zero dimensions produce an empty plane and must not panic.
+            ("zero width gives an empty plane", &[], 4, 0, 4, vec![]),
+            ("zero height gives an empty plane", &[], 4, 4, 0, vec![]),
+        ];
 
-    #[test]
-    fn test_expand_nv12_uv_odd_height() {
-        // 4x3 (odd height): NV12 has (3+1)/2 = 2 chroma rows. The GPU texture
-        // is 3 rows tall; the last chroma row is written exactly once (not
-        // duplicated past the end), and the plane is exactly width*height.
-        let uv_base = [10u8, 20, 30, 40, 50, 60, 70, 80];
-        let out = expand_nv12_uv(&uv_base, 4, 4, 3);
-        assert_eq!(out.len(), 4 * 3);
-        assert_eq!(out, vec![10, 20, 30, 40, 10, 20, 30, 40, 50, 60, 70, 80]);
-    }
-
-    #[test]
-    fn test_expand_nv12_uv_respects_src_stride() {
-        // Padded source rows: src_stride (4) > width (2). Only the first
-        // `width` bytes of each chroma row are copied; padding is skipped.
-        let uv_base = [1u8, 2, 99, 99];
-        let out = expand_nv12_uv(&uv_base, 4, 2, 2);
-        assert_eq!(out.len(), 2 * 2);
-        assert_eq!(out, vec![1, 2, 1, 2]);
-    }
-
-    #[test]
-    fn test_expand_nv12_uv_truncated_source_no_panic() {
-        // Source holds only the first chroma row; the missing rows are
-        // zero-filled and nothing panics.
-        let uv_base = [7u8, 8, 9, 10];
-        let out = expand_nv12_uv(&uv_base, 4, 4, 4);
-        assert_eq!(out.len(), 4 * 4);
-        assert_eq!(
-            out,
-            vec![7, 8, 9, 10, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn test_expand_nv12_uv_zero_dims_no_panic() {
-        assert!(expand_nv12_uv(&[], 4, 0, 4).is_empty());
-        assert!(expand_nv12_uv(&[], 4, 4, 0).is_empty());
+        for (name, uv_base, src_stride, width, height, expected) in cases {
+            let out = expand_nv12_uv(uv_base, src_stride, width, height);
+            assert_eq!(out.len(), width * height, "{name}: wrong plane length");
+            assert_eq!(out, expected, "{name}: wrong UV plane");
+        }
     }
 
     #[test]
