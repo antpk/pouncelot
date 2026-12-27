@@ -8,3 +8,5 @@ description = "The input path of a remote source: one slot per source between th
 [dependencies]
 # Only the bounded channel between the window and a driver; no runtime.
 tokio = { version = "1", features = ["sync"] }
+# timer_precision logs a debug line when Windows refuses the 1 ms request.
+log = "0.4"

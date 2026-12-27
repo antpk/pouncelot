@@ -6,9 +6,14 @@ use ffmpeg::format::input;
 use ffmpeg::media::Type;
 use log::debug;
 
-/// Initialize FFmpeg device support (V4L2, etc.).
+/// Initialize FFmpeg device support (V4L2, etc.) and the error-text table.
 /// Must be called once before any capture device is opened.
 pub fn init_ffmpeg() {
+    // Fill FFmpeg's table of error texts, so errors log with their message
+    // instead of empty text. register_all writes a static mut, so it must be
+    // called before threads start. Deliberately not ffmpeg::init(): only the
+    // error texts and the device formats are needed here.
+    ffmpeg::error::register_all();
     unsafe {
         ffmpeg_sys_next::avdevice_register_all();
     }

@@ -3,6 +3,7 @@
 - source_plan: `_bmad-output/initiative-kvm-extension/plan-overlay-osd-timing-alpha.md`
   summary: `Overlay::record_telemetry` (windowing/src/overlay.rs) changes what is drawn (telemetry strip) without bumping `state_generation`, so a telemetry-only change never schedules a redraw on its own.
   evidence: Verified real but pre-existing — `record_telemetry` never bumped the counter before this change either, and the frozen intent for the overlay fix enumerated exactly five bump sites (flash_feed_id, show_pulse, show_toggle_indicator, show_osd, update_osd_info) which exclude it. Telemetry is recorded from the frame pipeline, so video frames normally drive the redraw; the gap only matters if frames stop while telemetry keeps being recorded. Not caused by the overlay fix; left for a follow-up that can also revisit the redraw-throttle contract. Note (2026-12-16): `record_telemetry` currently has no production callers, so the strip never shows; stale entries are now hidden after 1 s and `needs_repaint` includes fresh telemetry so the clear frame happens.
+  status: done 2026-12-27 — moot, `record_telemetry` was removed (T5). The strip now has no writer, see below.
 
 - source_plan: `_bmad-output/initiative-kvm-extension/tickets/epic-spice-sources/tickets/story-spice-driver-view-only-plan.md`
   summary: A malicious SPICE server can crash Pouncelot, and in two cases corrupt its memory, through faults inside spice-gtk that act before our own checks. Put on the backlog by the owner on 2026-12-23; until then connect only to trusted servers.
@@ -25,6 +26,23 @@
 - source_plan: `_bmad-output/plan-t1-window-tests-and-old-kvm.md`
   summary: With the triple Right Ctrl gesture and no sources, the pointer is hidden and kept in the window, and the gesture does not give it back.
   evidence: Found by reading, not tried. `handle_keyboard_input` calls `set_kvm_state` without asking `can_control()`, unlike the hold gesture and the bar button. With no active target the state stays Passive, so each further gesture runs `toggle_to_active` again. It was so before T1.
+  status: done 2026-12-27 — fixed in T5: the gesture only switches on when `can_control()`, and gives the pointer back otherwise.
 - source_plan: `_bmad-output/plan-t4-source-errors.md`
   summary: Errors of FFmpeg are logged without their text: the line reads `CaptureThread ERROR (#1): ` and then nothing.
   evidence: `ffmpeg::Error` prints its codes from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. Only `Other { errno }` has a text. The useful text is in the `error!` line before it. Was so before T4, which kept every log line as it was.
+  status: done 2026-12-27 — fixed in T5: `init_ffmpeg()` calls `ffmpeg::error::register_all()`.
+- source_plan: `_bmad-output/plan-t5-small-cleanups.md`
+  summary: The telemetry strip is still drawn but nothing writes to it.
+  evidence: `record_telemetry` had no production caller and was removed; `Overlay.telemetry` is only set by tests. Either give it a writer or remove the strip.
+- source_plan: `_bmad-output/plan-t5-small-cleanups.md`
+  summary: Switching the source while controlling (stdin `feed N`) leaves the pointer hidden.
+  evidence: Found by reading, not tried. The new source may be Passive, and nothing releases the pointer on the switch. Triple Right Ctrl gives it back, but with the hold gesture a view-only source cannot.
+- source_plan: `_bmad-output/plan-t5-small-cleanups.md`
+  summary: Closing the settings panel takes control again without asking `can_control()`, so a source that became view-only meanwhile hides the pointer.
+  evidence: Found by reading (both T5 reviewers). `apply_panel_action` (`windowing/src/window.rs`, `PanelAction::Closed`) calls `set_kvm_state(Active)`. Triple Right Ctrl gets the pointer back.
+- source_plan: `_bmad-output/plan-t5-small-cleanups.md`
+  summary: Holding Right Ctrl may count as the triple gesture through key repeat.
+  evidence: Found by reading, not tried. `handle_keyboard_input` counts every `Pressed` event and never looks at `repeat`.
+- source_plan: `_bmad-output/plan-t5-small-cleanups.md`
+  summary: `--benchmark` with real hardware opens devices before `init_ffmpeg()`, so its FFmpeg errors have no text and its devices are not registered.
+  evidence: Found by reading. `run_early_commands` runs before `init_ffmpeg()` in `cli_interface/src/main.rs`.

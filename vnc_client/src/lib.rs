@@ -17,7 +17,6 @@
 
 mod driver;
 mod screen;
-mod timer_precision;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

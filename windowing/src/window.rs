@@ -1677,6 +1677,16 @@ impl WindowManager {
         self.update_kvm_connection_status();
     }
 
+    /// Release cursor capture — mouse returns to host OS control.
+    fn release_pointer(&self) {
+        if let Some(ref window) = self.window {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            #[cfg(windows)]
+            window.set_cursor(winit::window::CursorIcon::Default);
+            window.set_cursor_visible(true);
+        }
+    }
+
     /// Transition to Passive: disable forwarding, send ReleaseAll (safety net), and notify the input forwarder.
     fn toggle_to_passive(&mut self) {
         info!("KVM: entering PASSIVE — forwarding disabled, releasing keys");
@@ -1684,13 +1694,7 @@ impl WindowManager {
         // tracked, so the last position, any pending delta and the tracked
         // button mask are stale.
         self.reset_kvm_mouse_state();
-        // Release cursor capture — mouse returns to host OS control.
-        if let Some(ref window) = self.window {
-            let _ = window.set_cursor_grab(CursorGrabMode::None);
-            #[cfg(windows)]
-            window.set_cursor(winit::window::CursorIcon::Default);
-            window.set_cursor_visible(true);
-        }
+        self.release_pointer();
         // Send ToggleForward(false) to stop relaying input to target.
         // If the channel is full, remember the value for retry in about_to_wait.
         if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.set_forwarding(false)) {
@@ -1735,6 +1739,28 @@ impl WindowManager {
             overlay.show_toggle_indicator(false);
         }
         self.update_kvm_connection_status();
+    }
+
+    /// Process the triple-Ctrl gesture — if it completes, toggle KVM state.
+    /// Returns true when the event was consumed and the caller must return,
+    /// false otherwise.
+    fn triple_ctrl_press(&mut self) -> bool {
+        let Some(new_state) = self.gesture_detector.on_ctrl_press(self.get_kvm_state()) else {
+            return false;
+        };
+        if new_state == KvmState::Active && !self.can_control() {
+            // Nothing to take control of. The pointer may still be hidden from a
+            // source switched away from while controlling: give it back.
+            self.release_pointer();
+            return true;
+        }
+        self.set_kvm_state(new_state);
+        // Consume the toggle key event. The triple-Ctrl press that
+        // activated or deactivated KVM must not also fall through
+        // into KVM forwarding: it would log a spurious Unknown-key
+        // warning and (on release) send an unnecessary ReleaseKeys.
+        debug!("handle_keyboard_input: KVM toggled to {:?} — toggle key event consumed", new_state);
+        true
     }
 
     /// Update the triple-Ctrl gesture time window.
@@ -3791,15 +3817,7 @@ impl WindowAppHandler {
                     PhysicalKey::Code(winit::keyboard::KeyCode::ControlRight)
                 );
                 if is_ctrl {
-                    // Process the gesture — if it completes, toggle KVM state.
-                    let new_state = self.wm.gesture_detector.on_ctrl_press(self.wm.get_kvm_state());
-                    if let Some(kvm_state) = new_state {
-                        self.wm.set_kvm_state(kvm_state);
-                        // Consume the toggle key event. The triple-Ctrl press that
-                        // activated or deactivated KVM must not also fall through
-                        // into KVM forwarding: it would log a spurious Unknown-key
-                        // warning and (on release) send an unnecessary ReleaseKeys.
-                        debug!("handle_keyboard_input: KVM toggled to {:?} — toggle key event consumed", kvm_state);
+                    if self.wm.triple_ctrl_press() {
                         return;
                     }
                 }

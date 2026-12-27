@@ -141,17 +141,17 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 
 ## Step 4: Small refactoring
 
-- 4.1 One copy of `timer_precision.rs`, in `remote_input`; VNC and RDP have identical copies. 60 lines.
-- 4.2 Remove `Overlay::record_telemetry`, which only its tests call. 40 lines.
+- 4.1 One copy of `timer_precision.rs`, in `remote_input`; VNC and RDP have identical copies. 60 lines. **Done 2026-12-27.**
+- 4.2 Remove `Overlay::record_telemetry`, which only its tests call. 40 lines. **Done 2026-12-27.**
 - 4.3 Move the tests of `window.rs` (about 5,600 of 11,781 lines) to `window_tests.rs`. Pure move. **Done 2026-12-26.**
 - 4.4 Move the sound set-up out of `main()` (`main.rs`, about lines 736-871). 150 lines. **Done 2026-12-26.**
-- 4.5 Bug found by reading during T1, not yet seen happening: triple Right Ctrl with no sources hides the mouse pointer and does not give it back. First a test that shows it, then the fix, in its own commit (INV-3).
+- 4.5 Bug found by reading during T1, not yet seen happening: triple Right Ctrl with no sources hides the mouse pointer and does not give it back. First a test that shows it, then the fix, in its own commit (INV-3). **Done 2026-12-27.**
 - 4.6 Are all the tests still needed? About 2,100 test functions on 2026-12-26, 959 of them in `windowing`. They run in about 2 of the 11 minutes of a GitHub check, so the gain is less code to keep up, not speed.
   - First only a list, crate by crate, starting with `windowing`: keep, merge (many near-copies into one table test), or delete (tests what the compiler or a library already guarantees, repeats another test, or tests code that only tests use). Every entry has a reason and, for a deletion, names the test that still covers the behaviour.
   - Nothing is deleted before the owner has seen the list. Tests for past bugs, stuck keys, CH9329 and passwords stay unless the owner says otherwise.
   - After T1 to T5, because those moves need the tests as a safety net; before T7, so that the updates have fewer tests to repair.
   - Also look at the 60 ignored tests: which ones still get run by anyone?
-- 4.7 Bug found by T4: FFmpeg errors are logged without their text (`CaptureThread ERROR (#1): ` and then nothing). `ffmpeg::Error` prints from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. First check what else `init()` would do and whether filling only the table is enough. A test that shows the empty text, then the fix, in its own commit.
+- 4.7 Bug found by T4: FFmpeg errors are logged without their text (`CaptureThread ERROR (#1): ` and then nothing). `ffmpeg::Error` prints from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. First check what else `init()` would do and whether filling only the table is enough. A test that shows the empty text, then the fix, in its own commit. **Done 2026-12-27.**
 
 ## Step 5: Sound
 

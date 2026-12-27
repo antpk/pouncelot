@@ -411,7 +411,7 @@ impl Session {
         frames: &Frames,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), RdpError> {
-        let _precision = crate::timer_precision::TimerPrecision::start();
+        let _precision = remote_input::timer_precision::TimerPrecision::start();
         let mut next_frame = Instant::now();
         loop {
             let due = self.dirty && self.drawn;
