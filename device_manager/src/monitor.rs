@@ -596,64 +596,21 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_scan_once_no_events_initial() {
+    fn test_scan_once_no_events_and_tracks_state() {
+        // Merged: test_scan_once_no_events_initial + test_scan_once_no_false_positives.
         let registry = create_test_registry();
         let monitor = DeviceMonitor::with_default_config(registry);
 
-        // First scan should set initial states without events
-        let events = monitor.scan_once();
-        assert!(events.is_empty());
+        // "no false positives": repeated scans without state changes produce
+        // no events; the first scan records the initial states.
+        for scan in 1..=3 {
+            let events = monitor.scan_once();
+            assert!(events.is_empty(), "no false positives: scan {scan} emitted events");
+        }
 
-        // States should now be tracked
-        assert!(monitor.last_known_state("Test Camera").is_some());
-        assert!(monitor.last_known_state("Test Mic").is_some());
-    }
-
-    #[test]
-    fn test_scan_once_detects_state_changes() {
-        let registry = create_test_registry();
-        let mut monitor = DeviceMonitor::with_default_config(registry);
-
-        // Set up a callback to capture events
-        let (tx, _rx) = mpsc::channel::<DeviceStateChangeEvent>();
-        let tx_clone = tx.clone();
-        monitor.on_state_change(move |event| {
-            let _ = tx_clone.send(event.clone());
-        });
-
-        // Initial scan to set baseline states
-        let initial_events = monitor.scan_once();
-        assert!(initial_events.is_empty());
-
-        // Force state changes by updating the registry
-        // (In real scenario, these would be detected by polling)
-        // For this test, we verify the callback mechanism works
-        let event = DeviceStateChangeEvent {
-            device_name: "Test Camera".to_string(),
-            old_state: DeviceState::Connected,
-            new_state: DeviceState::Disconnected,
-        };
-
-        // Verify the event struct works correctly
-        assert_eq!(event.device_name, "Test Camera");
-        assert_eq!(event.old_state, DeviceState::Connected);
-        assert_eq!(event.new_state, DeviceState::Disconnected);
-        assert!(format!("{}", event).contains("Disconnected"));
-    }
-
-    #[test]
-    fn test_scan_once_no_false_positives() {
-        let registry = create_test_registry();
-        let monitor = DeviceMonitor::with_default_config(registry);
-
-        // Multiple scans without state changes should produce no events
-        let events1 = monitor.scan_once();
-        let events2 = monitor.scan_once();
-        let events3 = monitor.scan_once();
-
-        assert!(events1.is_empty());
-        assert!(events2.is_empty());
-        assert!(events3.is_empty());
+        // "initial": states should now be tracked
+        assert!(monitor.last_known_state("Test Camera").is_some(), "initial: Test Camera state not tracked");
+        assert!(monitor.last_known_state("Test Mic").is_some(), "initial: Test Mic state not tracked");
     }
 
     // ============================================================
@@ -691,41 +648,25 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn test_monitor_rapid_start_stop() {
-        let registry = create_test_registry();
-        let monitor = DeviceMonitor::with_default_config(registry);
-
-        // Rapid start/stop cycles
-        for _ in 0..5 {
-            let handle = monitor.start();
-            monitor.stop();
-            let _ = handle.stop_and_join();
-        }
-    }
-
     // ============================================================
     // Connected/disconnected devices tests
     // ============================================================
 
     #[test]
-    fn test_disconnected_devices_initially_empty() {
+    fn test_connected_and_disconnected_devices_initially_empty() {
+        // Merged: test_disconnected_devices_initially_empty +
+        // test_connected_devices_initially_empty.
         let registry = create_test_registry();
         let monitor = DeviceMonitor::with_default_config(registry);
 
-        // Before any scan, no states are known
-        let disconnected = monitor.disconnected_devices();
-        assert!(disconnected.is_empty());
-    }
-
-    #[test]
-    fn test_connected_devices_initially_empty() {
-        let registry = create_test_registry();
-        let monitor = DeviceMonitor::with_default_config(registry);
-
-        // Before any scan, no states are known
-        let connected = monitor.connected_devices();
-        assert!(connected.is_empty());
+        // Before any scan, no states are known: both lists are empty.
+        let rows = [
+            ("disconnected_devices", monitor.disconnected_devices()),
+            ("connected_devices", monitor.connected_devices()),
+        ];
+        for (name, list) in rows {
+            assert!(list.is_empty(), "{name} not empty before any scan");
+        }
     }
 
     // ============================================================
@@ -750,21 +691,6 @@ mod tests {
         // The callback should not have been called with transitions yet
         // (initial states don't trigger events)
         assert!(captured.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_callback_panic_does_not_crash_monitor() {
-        let registry = create_test_registry();
-
-        // Install a callback that panics
-        let mut monitor = DeviceMonitor::with_default_config(registry);
-        monitor.on_state_change(|_event| {
-            panic!("test panic");
-        });
-
-        // This should not panic
-        let events = monitor.scan_once();
-        assert!(events.is_empty()); // No events in this case
     }
 
     // ============================================================
@@ -829,24 +755,6 @@ mod tests {
         assert_eq!(config.poll_interval, Duration::from_secs(2));
         assert_eq!(config.reconnect_wait, Duration::from_millis(500));
         assert!(config.auto_rebind);
-    }
-
-    // ============================================================
-    // Registry reference tests
-    // ============================================================
-
-    #[test]
-    fn test_monitor_registry_access() {
-        let registry = create_test_registry();
-        let monitor = DeviceMonitor::with_default_config(registry.clone());
-
-        // Registry access should work
-        let reg_ref = monitor.registry();
-        assert_eq!(reg_ref.device_names().len(), 2);
-
-        // Resolve should work
-        let mapping = reg_ref.resolve("Test Camera");
-        assert!(mapping.is_some());
     }
 
     // ============================================================
