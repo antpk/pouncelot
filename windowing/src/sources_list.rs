@@ -239,35 +239,33 @@ mod tests {
     }
 
     #[test]
-    fn tag_follows_gamestream_block() {
-        let mut d = dev("A", "/a");
-        assert_eq!(tag(&d), SourceTag::Card);
-        d.by_id.clear();
-        d.gamestream = Some(pouncelot_config::GameStreamConfig::default());
-        assert_eq!(tag(&d), SourceTag::Remote);
-        assert_eq!(SourceTag::Card.label(), "Card");
-        assert_eq!(SourceTag::Remote.label(), "Remote");
-    }
-
-    #[test]
-    fn a_spice_source_is_tagged_by_how_it_connects() {
-        let spice = pouncelot_config::SpiceConfig::default();
-        let incus = pouncelot_config::SpiceConfig {
+    fn tag_follows_the_device_and_its_label() {
+        // Rows: (row name, device, expected tag, expected label). A
+        // capture card has a by-id; a remote has a gamestream block;
+        // SPICE connects directly or through an Incus VM.
+        let card = dev("A", "/a");
+        let mut remote = dev("A", "/a");
+        remote.by_id.clear();
+        remote.gamestream = Some(pouncelot_config::GameStreamConfig::default());
+        let mut spice_dev = dev("A", "");
+        spice_dev.spice = Some(pouncelot_config::SpiceConfig::default());
+        let mut incus_dev = dev("A", "");
+        incus_dev.spice = Some(pouncelot_config::SpiceConfig {
             incus: Some(pouncelot_config::SpiceIncusConfig {
                 remote: "lab".to_string(),
                 project: "default".to_string(),
                 instance: "vm1".to_string(),
             }),
             ..Default::default()
-        };
-        for (block, expected, label) in [
-            (spice, SourceTag::Spice, "SPICE"),
-            (incus, SourceTag::Incus, "Incus"),
+        });
+        for (name, d, expected, label) in [
+            ("card", &card, SourceTag::Card, "Card"),
+            ("remote", &remote, SourceTag::Remote, "Remote"),
+            ("spice", &spice_dev, SourceTag::Spice, "SPICE"),
+            ("incus", &incus_dev, SourceTag::Incus, "Incus"),
         ] {
-            let mut d = dev("A", "");
-            d.spice = Some(block);
-            assert_eq!(tag(&d), expected);
-            assert_eq!(expected.label(), label);
+            assert_eq!(tag(d), expected, "{name}: tag");
+            assert_eq!(expected.label(), label, "{name}: label");
         }
     }
 

@@ -1317,31 +1317,28 @@ mod tests {
     }
 
     #[test]
-    fn offline_host_falls_back_to_free_text() {
-        let (mut editor, _) = editor_with(FakeBackend::new(HostProbe {
-            status: HostStatus::Unreachable("connection refused".to_string()),
-            apps: Vec::new(),
-        }));
-        editor.sync_for(0, &gs("pc.lan"));
-        wait_until(&mut editor, "unreachable", |e| matches!(e.status(), StatusPill::Unreachable(_)));
-        assert!(!editor.apps_from_host());
-        assert!(editor.host_apps().is_empty());
-    }
-
-    #[test]
-    fn not_paired_host_has_no_app_list() {
-        let (mut editor, _) = editor_with(FakeBackend::new(unpaired_probe()));
-        editor.sync_for(0, &gs("pc.lan"));
-        wait_until(&mut editor, "not paired", |e| *e.status() == StatusPill::NotPaired);
-        assert!(!editor.apps_from_host());
-    }
-
-    #[test]
-    fn paired_host_with_an_empty_app_list_uses_free_text() {
-        let (mut editor, _) = editor_with(FakeBackend::new(paired_probe(&[])));
-        editor.sync_for(0, &gs("pc.lan"));
-        wait_until(&mut editor, "paired", |e| *e.status() == StatusPill::Paired);
-        assert!(!editor.apps_from_host());
+    fn a_host_without_apps_falls_back_to_free_text() {
+        // An unreachable, not-paired or paired-with-an-empty-app-list host
+        // has no dropdown; the editor falls back to free text.
+        let rows: [(&str, HostProbe, fn(&RemoteEditor) -> bool); 3] = [
+            (
+                "unreachable",
+                HostProbe {
+                    status: HostStatus::Unreachable("connection refused".to_string()),
+                    apps: Vec::new(),
+                },
+                |e| matches!(e.status(), StatusPill::Unreachable(_)),
+            ),
+            ("not paired", unpaired_probe(), |e| *e.status() == StatusPill::NotPaired),
+            ("paired with an empty app list", paired_probe(&[]), |e| *e.status() == StatusPill::Paired),
+        ];
+        for (name, probe, done) in rows {
+            let (mut editor, _) = editor_with(FakeBackend::new(probe));
+            editor.sync_for(0, &gs("pc.lan"));
+            wait_until(&mut editor, name, done);
+            assert!(!editor.apps_from_host(), "{name}: no dropdown, free text");
+            assert!(editor.host_apps().is_empty(), "{name}: no app list");
+        }
     }
 
     #[test]

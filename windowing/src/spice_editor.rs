@@ -447,48 +447,36 @@ mod tests {
     }
 
     #[test]
-    fn the_plain_editor_warns_and_hides_the_ca_field() {
-        let mut dev = spice_device(spice_config());
-        let texts = rendered_texts(&mut dev);
-        assert!(
-            texts.iter().any(|t| t.contains(UNENCRYPTED_WARNING)),
-            "the plain editor warns: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|t| t.contains(ENCRYPTED_TEXT)),
-            "no TLS port: {texts:?}"
-        );
-        assert!(
-            !texts
-                .iter()
-                .any(|t| t.contains("CA file") || t.contains("/path/to/ca.pem")),
-            "the CA field is TLS-only: {texts:?}"
-        );
-    }
-
-    #[test]
-    fn the_tls_editor_shows_the_ca_field_and_says_encrypted() {
-        let mut cfg = spice_config();
-        cfg.tls_port = Some(DEFAULT_SPICE_TLS_PORT);
-        let mut dev = spice_device(cfg);
-        let texts = rendered_texts(&mut dev);
-        assert!(
-            texts.iter().any(|t| t.contains(ENCRYPTED_TEXT)),
-            "the TLS editor says so: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("CA file")),
-            "the CA label shows with TLS: {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("/path/to/ca.pem (only for a private CA)")),
-            "the CA hint shows with TLS: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|t| t.contains(UNENCRYPTED_WARNING)),
-            "the warning is for the plain editor: {texts:?}"
-        );
+    fn the_ca_field_shows_only_with_tls_and_the_warning_only_without() {
+        // Rows: (row name, config, texts that must show, texts that must
+        // not). The plain editor warns about the unencrypted connection
+        // and hides the TLS-only CA field; the TLS editor says it is
+        // encrypted and shows the CA field and its hint.
+        let mut tls_cfg = spice_config();
+        tls_cfg.tls_port = Some(DEFAULT_SPICE_TLS_PORT);
+        let rows: [(&str, SpiceConfig, &[&str], &[&str]); 2] = [
+            (
+                "plain",
+                spice_config(),
+                &[UNENCRYPTED_WARNING],
+                &[ENCRYPTED_TEXT, "CA file", "/path/to/ca.pem"],
+            ),
+            (
+                "tls",
+                tls_cfg,
+                &[ENCRYPTED_TEXT, "CA file", "/path/to/ca.pem (only for a private CA)"],
+                &[UNENCRYPTED_WARNING],
+            ),
+        ];
+        for (name, cfg, shown, hidden) in rows {
+            let mut dev = spice_device(cfg);
+            let texts = rendered_texts(&mut dev);
+            for want in shown {
+                assert!(texts.iter().any(|t| t.contains(want)), "{name}: '{want}' must show: {texts:?}");
+            }
+            for unwanted in hidden {
+                assert!(!texts.iter().any(|t| t.contains(unwanted)), "{name}: '{unwanted}' must not show: {texts:?}");
+            }
+        }
     }
 }

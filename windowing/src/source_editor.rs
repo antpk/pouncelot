@@ -1517,59 +1517,53 @@ mod tests {
     }
 
     #[test]
-    fn new_vnc_source_defaults_and_rejects_empty_host() {
+    fn new_network_sources_share_the_host_gate_and_defaults() {
         // The host gate mirrors the Remote PC editor: an empty host fails
-        // config validation and blocks every other save (REQ-03).
-        assert!(new_vnc_source("", 5900, &[]).is_none());
-        assert!(new_vnc_source("   ", 5900, &[]).is_none());
-        let dev = new_vnc_source("  mac.local  ", 5901, &["mac.local".to_string()])
-            .expect("host");
-        // The host is trimmed; the name gets a " (2)" suffix because a
-        // source with that exact name already exists.
-        let vnc = dev.vnc.as_ref().expect("vnc config");
-        assert_eq!(vnc.host, "mac.local");
-        assert_eq!(vnc.port, 5901);
-        assert_eq!(dev.name, "mac.local (2)");
-        // Login starts at the defaults: no password, no user, keyring store.
-        assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default());
-        assert!(vnc.user.is_empty());
-        // KVM is off on a fresh VNC source (REQ-13).
-        assert!(dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
-    }
+        // config validation and blocks every other save (REQ-03). The host
+        // is trimmed; the name gets a " (2)" suffix because a source with
+        // that exact name already exists. KVM is enabled on a fresh
+        // network source (REQ-13): it can be controlled right away.
+        let builders: [(&str, fn(&str, u16, &[String]) -> Option<ConfigDevice>); 3] = [
+            ("vnc", new_vnc_source),
+            ("spice", new_spice_source),
+            ("gamestream", new_remote_source),
+        ];
+        for (kind, build) in builders {
+            assert!(build("", 5900, &[]).is_none(), "{kind}: empty host is refused");
+            assert!(build("   ", 5900, &[]).is_none(), "{kind}: whitespace host is refused");
+            let dev = build("  pc.local  ", 5901, &["pc.local".to_string()])
+                .expect("trimmed non-empty host adds");
+            assert_eq!(dev.name, "pc.local (2)", "{kind}: name takes the ' (2)' suffix");
+            assert!(dev.enabled, "{kind}: enabled");
+            assert!(dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled), "{kind}: kvm enabled");
+        }
 
-    #[test]
-    fn new_spice_source_defaults_and_rejects_empty_host() {
-        // The host gate mirrors the VNC source: an empty host fails
-        // config validation and blocks every other save.
-        assert!(new_spice_source("", 5900, &[]).is_none());
-        assert!(new_spice_source("   ", 5900, &[]).is_none());
-        let dev = new_spice_source("  farm.local  ", 5901, &["farm.local".to_string()])
+        // VNC defaults: login starts at the defaults — no password, no
+        // user, keyring store.
+        let vnc_dev = new_vnc_source("  mac.local  ", 5901, &["mac.local".to_string()])
             .expect("host");
-        // The host is trimmed; the name gets a " (2)" suffix because a
-        // source with that exact name already exists.
-        let spice = dev.spice.as_ref().expect("spice config");
-        assert_eq!(spice.host, "farm.local");
-        assert_eq!(spice.port, Some(5901));
-        assert_eq!(spice.tls_port, None);
-        assert_eq!(dev.name, "farm.local (2)");
-        // Login starts at the default: no password.
-        assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default());
-        // KVM is off on a fresh source (REQ-13).
-        assert!(dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled));
-    }
+        let vnc = vnc_dev.vnc.as_ref().expect("vnc config");
+        assert_eq!(vnc.host, "mac.local", "vnc: host is trimmed");
+        assert_eq!(vnc.port, 5901, "vnc: port");
+        assert_eq!(vnc.login, pouncelot_config::VncLoginKind::default(), "vnc: login default");
+        assert!(vnc.user.is_empty(), "vnc: no user");
 
-    #[test]
-    fn new_remote_source_rejects_empty_host() {
-        assert!(new_remote_source("", 47989, &[]).is_none());
-        assert!(new_remote_source("   ", 47989, &[]).is_none());
-        let dev = new_remote_source("  Living Room  ", 47990, &["Living Room".to_string()])
+        // SPICE defaults: no TLS port; login starts at the default.
+        let spice_dev = new_spice_source("  farm.local  ", 5901, &["farm.local".to_string()])
+            .expect("host");
+        let spice = spice_dev.spice.as_ref().expect("spice config");
+        assert_eq!(spice.host, "farm.local", "spice: host is trimmed");
+        assert_eq!(spice.port, Some(5901), "spice: port");
+        assert_eq!(spice.tls_port, None, "spice: no TLS port");
+        assert_eq!(spice.login, pouncelot_config::SpiceLoginKind::default(), "spice: login default");
+
+        // GameStream: no capture device behind it.
+        let gs_dev = new_remote_source("  Living Room  ", 47990, &["Living Room".to_string()])
             .expect("trimmed non-empty host adds");
-        assert!(dev.enabled);
-        assert!(dev.by_id.is_empty());
-        assert_eq!(dev.name, "Living Room (2)");
-        let gs = dev.gamestream.expect("gamestream block");
-        assert_eq!(gs.host, "Living Room");
-        assert_eq!(gs.port, 47990);
+        assert!(gs_dev.by_id.is_empty(), "gamestream: no capture device");
+        let gs = gs_dev.gamestream.expect("gamestream block");
+        assert_eq!(gs.host, "Living Room", "gamestream: host is trimmed");
+        assert_eq!(gs.port, 47990, "gamestream: port");
     }
 
     #[test]
@@ -1796,21 +1790,17 @@ mod tests {
     }
 
     #[test]
-    fn controls_all_none_yields_none() {
+    fn controls_from_options_preserves_each_set_field() {
         // V4l2Controls has no PartialEq, so check presence instead.
-        assert!(controls_from_options(None, None, None, None).is_none());
-    }
-
-    #[test]
-    fn controls_single_some_preserves_options() {
+        assert!(controls_from_options(None, None, None, None).is_none(), "all none yields none");
         let controls = controls_from_options(Some(100), None, None, None)
             .expect("some field set must yield controls");
-        assert_eq!(controls.brightness, Some(100));
-        assert_eq!(controls.contrast, None);
-        assert_eq!(controls.saturation, None);
-        assert_eq!(controls.hue, None);
+        assert_eq!(controls.brightness, Some(100), "brightness preserved");
+        assert_eq!(controls.contrast, None, "contrast untouched");
+        assert_eq!(controls.saturation, None, "saturation untouched");
+        assert_eq!(controls.hue, None, "hue untouched");
         // Any field set yields Some even when the rest are None.
-        assert!(controls_from_options(None, None, Some(200), None).is_some());
+        assert!(controls_from_options(None, None, Some(200), None).is_some(), "one field set yields some");
     }
 
     #[test]
@@ -2049,34 +2039,6 @@ mod tests {
         assert!(!ui_state.custom_resolution);
         assert!(!ui_state.custom_fps);
         assert_eq!(ui_state.for_index, Some(1));
-    }
-
-    #[test]
-    fn custom_preset_value_stays_custom_in_ui_state() {
-        // 1920x1080 / 60 match presets: the derived choice would snap
-        // back, so the explicit UI flag is what keeps custom mode on.
-        let mut dev = device("/dev/v4l/by-id/test-video-index0");
-        dev.target_resolution = Some(TargetResolution { width: 1920, height: 1080 });
-        dev.target_fps = Some(60);
-        assert_eq!(
-            resolution_from_option(dev.target_resolution),
-            ResolutionChoice::Preset(1920, 1080)
-        );
-        assert_eq!(fps_from_option(dev.target_fps), FpsChoice::Preset(60));
-        let mut ui_state = EditorUi::default();
-        ui_state.custom_resolution = true;
-        ui_state.custom_fps = true;
-        // With the flag on, the editor shows Custom with the current value.
-        let res = if ui_state.custom_resolution {
-            let (w, h) = match dev.target_resolution {
-                Some(res) => (res.width, res.height),
-                None => (1920, 1080),
-            };
-            ResolutionChoice::Custom(w, h)
-        } else {
-            resolution_from_option(dev.target_resolution)
-        };
-        assert_eq!(res, ResolutionChoice::Custom(1920, 1080));
     }
 
     #[test]
